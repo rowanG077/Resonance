@@ -596,5 +596,4 @@ ids! {
     }
 }
 
-// resonance-events/src/native/skit.rs::SetPortraitTalking
 ids! { pub enum PortraitTalkMode: u32 { StopAll = 0x604F1, Exclusive = 0xAE71B, KeepOtherSpeakers = 0x604F0 } }

@@ -123,7 +123,7 @@ pub(crate) fn field_checkpoint(
         .collect::<anyhow::Result<_>>()?;
     party.restore_field_leader();
     let mut progress = SavedProgress::new(party);
-    // The field content stores its story counter in global word 16.
+    // Set the story counter for the field checkpoint.
     progress.script_globals[16] = 2500;
     progress.event_flags.extend([31, 520]);
     let mut camera = CameraRig::default();

@@ -2,8 +2,8 @@ use crate::animation::{Animation, slot};
 use std::collections::BTreeMap;
 use symphonia_constants::{MusicControl, MusicId};
 
-/// Transient player dimensions. Field entry resets these; the scenario may
-/// restore them for a narrow passage through native 0x79.
+/// Field entry resets the player's size. Scripts can use SetPlayerSize
+/// to shrink the player again for a narrow passage.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerSize {
     #[default]
@@ -672,8 +672,8 @@ impl Actor {
             ai.speed = speed;
         }
     }
-    /// The player controller (0x80023260) chooses a turn direction from raw
-    /// angles, quantizes the target, and snaps when both reach one 20-degree sector.
+    /// Choose the turn direction from raw angles before truncating the target
+    /// to whole degrees. Snap when both headings share a 20-degree sector.
     pub(crate) fn step_player_heading(&mut self) {
         const SPEED: f32 = 20.;
         let current = self.heading;

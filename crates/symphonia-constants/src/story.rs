@@ -1,104 +1,80 @@
 ids! {
     pub enum GlobalId: u16 {
         Story = 0,
-        /// Word 0x44 requests Colette's automatic wing actor. The original
-        /// native reader checks Colette actor 2 and a nonzero word before
-        /// creating accessory actor 90021; its update retires the accessory
-        /// when the request clears or its Colette owner is no longer present.
-        /// This request is separate from angel progression, animation, shadow
-        /// and collision settings, and does not guarantee immediate visibility.
+        /// Requests wings when Colette is present. The wings disappear when she leaves or the
+        /// request clears. The request is independent of angel progress, animation, shadow and
+        /// collision settings and does not guarantee immediate visibility.
         ColetteWingsRequested = 1,
-        /// Also consulted by the Hima/unicorn route. Character appearance reads
-        /// this same word at 0x4c as Colette's angel/crystal progression.
+        /// Tracks Colette's angel and crystal transformations. The Hima unicorn quest also
+        /// checks her progress.
         ColetteAngelProgress = 3,
         WorldMusicBank = 4,
-        /// Word 0x54 is the base of the indexed Katz expedition status array.
-        /// Receptionists read 0 as idle, 1 as returned and values above 1 as
-        /// still away. Starting an expedition writes 36000; collecting its
-        /// result or cancelling clears the selected cell. Indexing and the
-        /// separate result bytes at 0xa4 remain explicit script operations.
+        /// Each Katz expedition starts at 36000. Values above 1 mean the team is away, 1 means
+        /// it has returned and 0 means it is idle. Collecting the result or cancelling resets
+        /// the status to 0.
         KatzExpeditionStatusBase = 5,
         PalmacostaRanchAssaultRoute = 30,
         PalmacostaRanchDorrRoute = 31,
-        /// The retail field debug menu names these words explicitly (messages
-        /// 224-230, 240-246); normal script writes confirm the same quest scopes.
         FireSealProgress = 32,
         WaterSealProgress = 33,
         WindSealProgress = 34,
         LightSealProgress = 35,
-        /// BoltzmanTowerKeyStage: early Sophia invitation and Piccaring/key search.
+        /// Sophia's invitation and the search for Piccaring and the Tower of Mana key.
         BoltzmansBookRouteA = 36,
-        /// PietroInfiltrationStage: Sophia's death report and the later ranch bargain.
+        /// Sophia's report of Pietro's death and the later ranch bargain.
         BoltzmansBookRouteB = 37,
-        /// Initial Luin reaction before PalmacostaFirstArrivalComplete selects this route.
+        /// The first reaction to Luin occurs before PalmacostaFirstArrivalComplete.
         AsgardRanchFirstPartRouteA = 38,
-        /// Initial Luin reaction at/after that cutoff selects the later route.
+        /// The first reaction to Luin occurs at or after PalmacostaFirstArrivalComplete.
         AsgardRanchFirstPartRouteB = 39,
         AsgardRanch = 40,
         BookOfRegeneration = 41,
-        /// Word 0xe8, displayed as t_ice by the original debug menu. The
-        /// gloves/lake/Celsius route shares this physical storage with an earlier
-        /// Palmacosta 0206 battle counter; that counter's 0/20 are not pact phases.
+        /// Tracks the gloves, the lake and the pact with Celsius. Earlier in Palmacosta this
+        /// counts warp-room battles.
         CelsiusPactRoute = 42,
-        /// Word 0xec, displayed as t_earth. Tracks Gnomelette prerequisites,
-        /// escort/chasm attempts, Gnome's pact and the later five-Gnomelette gate.
+        /// Tracks the Gnomelette prerequisites, escort and chasm attempts, Gnome's pact and the
+        /// later requirement to gather all five Gnomelettes.
         GnomePactRoute = 43,
-        /// Word 0xf0, displayed as t_shadow by the original debug menu.
-        /// Includes the Blue Candle/Kate rescue prerequisite as well as the
-        /// five-fragment temple puzzle and Shadow pact. Kate's separate route
-        /// word and the individual fragment flags retain their own meanings.
+        /// Tracks the Blue Candle and Kate rescue prerequisite, the five fragments and the pact
+        /// with Shadow. Kate's rescue and individual fragments also have their own progress
+        /// markers.
         ShadowPactRoute = 44,
         LuinRebuilding = 46,
         LuinDonationProgress = 47,
-        /// Word 0x100, displayed as t_spike in the original debug menu.
-        /// Volt's aftermath sets 1 for the Undine/Volt link; completing the
-        /// Sylph/Gnome and Efreet/Celsius pairs increments this count. The
-        /// scripts use its value to select earthquake scenes and dialogue;
-        /// Linkite Tree also checks 3 alongside the separate Shadow pact flag.
-        /// This is a count, not a particular spirit's quest stage.
+        /// The link between Undine and Volt starts the count at 1. Severing the link between
+        /// Sylph and Gnome or between Efreet and Celsius adds one. This count determines
+        /// earthquake scenes and dialogue. The Linkite Tree quest also checks for a count of 3
+        /// and the pact with Shadow.
         SeveredManaLinkCount = 48,
-        /// Words 0x104/0x108, displayed as s_lig_0x/s_lig_0y. Tower of Mana
-        /// 0366 saves actor 480's X/Y positions and reuses them for spawning,
-        /// beam geometry and puzzle checks. Values remain ordinary coordinates.
-        /// The debug menu reuses 0x104/0x108/0x10c/0x110/0x114 for a saved
-        /// return field, X, Y, Z and heading. These are shared storage cells.
+        /// The Tower of Mana saves four pairs of coordinates to place mirrors, aim beams and
+        /// check the solution. The debug menu reuses the first five values to save the return
+        /// location and heading.
         TowerOfManaLightPuzzle0X = 49,
         TowerOfManaLightPuzzle0Y = 50,
-        /// Words 0x10c/0x110, s_lig_1x/s_lig_1y: actor 481's saved X/Y.
         TowerOfManaLightPuzzle1X = 51,
         TowerOfManaLightPuzzle1Y = 52,
-        /// Words 0x114/0x118, s_lig_2x/s_lig_2y: actor 482's saved X/Y.
         TowerOfManaLightPuzzle2X = 53,
         TowerOfManaLightPuzzle2Y = 54,
-        /// Words 0x11c/0x120, s_lig_3x/s_lig_3y: actor 483's saved X/Y.
         TowerOfManaLightPuzzle3X = 55,
         TowerOfManaLightPuzzle3Y = 56,
-        /// Flanoir 317 assigns a party character ID; Heimdall 484 reads it.
+        /// Heimdall uses the companion chosen in Flanoir.
         FlanoirCompanion = 57,
-        /// Word 0x128, displayed as t_kate in the original debug menu.
-        /// Tracks the Coliseum/prison/Ozette rescue route separately from the
-        /// Blue Candle word. An earlier Seles gossip scene also writes input2000.
+        /// Tracks Kate's rescue through the Coliseum, prison and Ozette. Earlier gossip about
+        /// Seles can also set this to 2000.
         KateRescueRoute = 58,
-        /// Word 0x12c, labelled s_leaf / Valley of the medicinal herb in the
-        /// original debug menu. Tracks the Ymir fruit, Heimdall admission and
-        /// Latheon Mana Leaf Herb route. Earlier Palmacosta scripts reuse this
-        /// storage as warp-room state; its room inputs are not quest stages.
+        /// Tracks the Ymir fruit, entry to Heimdall and the search for the Mana Leaf Herb in
+        /// Latheon Gorge. Earlier in Palmacosta this selects the warp-room layout.
         ManaLeafHerbRoute = 59,
         LinkiteTree = 60,
-        /// Word 0x138: Palmacosta orienteering's selected-checkpoint bit mask.
-        /// The selector rejects an already selected bit before setting it.
-        /// The count and current checkpoint are separate halfwords at
-        /// 0x134/0x136; retain the original count>=4 and checkpoint-5 exits.
+        /// Marks each selected checkpoint to prevent repeats. The checkpoint count and current
+        /// checkpoint are tracked separately.
         PalmacostaOrienteeringCheckpointMask = 62,
-        /// Word 0x13c, displayed as sub_no. A shared side-event selector/state,
-        /// including arena modes and encoded conversation/search counters.
-        /// Clearing it does not itself cancel tasks or clear their saved flags.
+        /// Selects side events and Coliseum modes and counts conversations and search contacts.
+        /// Clearing the selection leaves ongoing tasks and saved flags intact.
         SideEvent = 63,
-        /// Words 0x15c..0x178 save the eight formation members' costume
-        /// indices across the Altamira beach and Meltokio banquet scenes.
-        /// Cell 0 also serves as single-character costume scratch for Raine,
-        /// Sheena and Colette in other scenes. Querying costume -1 returns the
-        /// previous index; the saved values and formation bytes stay separate.
+        /// The Altamira beach and Meltokio banquet scenes save costumes for all eight formation
+        /// slots. Other scenes use the first slot to save Raine's, Sheena's or Colette's
+        /// costume. A costume query of -1 returns the previous costume.
         SavedCostume0 = 71,
         SavedCostume1 = 72,
         SavedCostume2 = 73,
@@ -107,46 +83,33 @@ ids! {
         SavedCostume5 = 76,
         SavedCostume6 = 77,
         SavedCostume7 = 78,
-        /// Word 0x17c saves Lloyd's equipped-title query result for restoration
-        /// after the Altamira beach and Meltokio banquet costume changes.
+        /// Lloyd's title to restore after changing costumes at Altamira beach or the Meltokio
+        /// banquet.
         SavedLloydEquippedTitle = 79,
-        /// Word 0x188: Sea-Katz's Red Light/Green Light highest cleared level,
-        /// displayed as such in bridge 0077 message 143. Retained game code
-        /// raises it to the number of completed levels, up to three.
+        /// Highest of the three Red Light/Green Light levels cleared.
         SeaKatzHighestClearedLevel = 82,
-        /// Word 0x18c starts three indexed per-level Red Light/Green Light
-        /// records. A successful round saves its play-loop tick count if the
-        /// old record is zero or greater. Message 143 formats these as times.
+        /// Best time in ticks for each Red Light/Green Light level. A successful round replaces
+        /// a zero or slower time.
         SeaKatzBestTimeBase = 83,
-        /// Word 0x19c holds the opaque result of loading LloydNeutral in the
-        /// test skit. The original loader returns a resource-slot handle,
-        /// consumed by the resource wait and portrait creation calls.
+        /// The test skit waits for Lloyd's neutral portrait to load using this handle.
         TestSkitLloydNeutralHandle = 87,
-        /// Word 0x1a0: Uncle Game's highest cleared-stage count in Triet 0485.
-        /// Five unlocks high-speed mode; that mode adds five to its record.
-        /// The test skit reuses this physical word as a Lloyd portrait handle.
-        /// Its values therefore retain their original scalar expressions.
+        /// Clearing five stages in Triet unlocks high-speed mode, which adds five to the stage
+        /// count. The test skit also uses this value for a Lloyd portrait.
         UncleGameBestClearedStage = 88,
-        /// Word 0x1a4 accumulates correct Uncle Game selections. The retained
-        /// correct-answer helper increments it; the display and Midlife Crisis
-        /// title gate read it independently of the best-stage record.
+        /// The Uncle Game displays the total correct selections and uses it to award Midlife
+        /// Crisis independently of the best stage.
         UncleGameCorrectSelections = 89,
-        /// Word 0x1a8 starts two Emotional Balloon round records in retained
-        /// Izoold 0354 code: mode 4 (Non-stop) and mode 5 (Endless), indexed by
-        /// mode minus four. Each keeps a maximum. The test skit also writes 1
-        /// into this physical word; it has no quest-stage value domain.
+        /// Highest round reached in each Emotional Balloon mode in Izoold. Subtract four from
+        /// the mode number to select Non-stop (4) or Endless (5). The test skit also sets the
+        /// first record to 1.
         EmotionalBalloonBestRoundsBase = 90,
-        /// Word 0x1b0 keeps the largest cafeteria Gald reward in Palmacosta
-        /// 0070. Zero accepts the first result; the same result is paid as Gald.
+        /// Highest Gald payout at the Palmacosta cafeteria. A zero record accepts the first
+        /// result.
         PalmacostaCafeteriaBestGaldReward = 92,
-        /// Word 0x1b4 keeps the smallest completed orienteering field-tick
-        /// time in Palmacosta 0056. Zero accepts the first result. This is
-        /// independent of the checkpoint mask and the in-progress flag.
+        /// Fastest completed orienteering time in field ticks. A zero record accepts the first
+        /// finish.
         PalmacostaOrienteeringBestTimeTicks = 93,
-        /// Words 0x308/0x30c/0x310 hold the common battle event's initial eye
-        /// position (0,1000,4000). SetPose passes these three signed coordinates
-        /// to the original camera initializer before pitch and heading.
-        /// They are coordinate storage, with no quest-stage value domain.
+        /// The battle camera starts at (0, 1000, 4000) before pitch and heading are applied.
         BattleCameraEyeX = 178,
         BattleCameraEyeY = 179,
         BattleCameraEyeZ = 180,
@@ -154,176 +117,149 @@ ids! {
 }
 
 ids! {
-    /// Alternate global indices at verified original Palmacosta instructions.
-    /// These share storage with later quest routes; field-wide replacement
-    /// would incorrectly rename the retained quest-debug routines.
+    /// Palmacosta's warp rooms share these values with the later Celsius and Mana Leaf Herb
+    /// quests.
     pub enum PalmacostaGlobalId: u16 {
-        /// Word0xe8 counts returns from the warp-room enemy battle handler.
-        /// Increment is outside its victory-only despawn branch. At20 it can
-        /// display a hint while the two ranch routes are still early. This is
-        /// the later Celsius route's storage, not a count of victories.
+        /// Counts returns from warp-room battles regardless of the outcome. At 20 battles a
+        /// hint can appear if both ranch routes are still in their early stages.
         WarpBattleCount = 42,
-        /// Word0x12c is copied to halfword0x0818 to select warp-room layouts
-        /// 0..8. Portal handlers update it; the card-door entries write7.
-        /// It is not a card-bit mask or later Mana Leaf Herb quest progress.
+        /// Portals select layouts 0 through 8. Entering through a card door selects layout 7.
         WarpRoomState = 59,
     }
 }
 
 ids! {
-    /// Optional names for signed-byte memory addresses, not their stored values.
-    /// These retain the original shared storage, indexing and signed narrowing.
+    /// Locations of signed 8-bit story values.
     pub enum ByteOffset: u16 {
-        /// Indexed Katz expedition result bytes, separate from status words.
-        /// Keep the original payload, 0x80 flag and signed-byte operations.
+        /// Each Katz expedition has a result separate from its status. The high bit is a flag.
         KatzExpeditionResultBase = 0xa4,
-        /// Eight saved formation character bytes. The normal setters query
-        /// formation slots 0..7; restoration reads these bytes independently
-        /// of the saved costume words. These are physical shared cells.
+        /// The eight saved party members can be restored independently of their costumes.
         SavedFormation0 = 0x150,
         SavedFormation1 = 0x151,
         SavedFormation2 = 0x152,
         SavedFormation3 = 0x153,
-        /// The debug menu also writes a truncated copy of its return heading
-        /// here; its actual return warp uses a separate full-word heading.
-        /// Preserve this original signed-byte store.
+        /// The debug menu also saves a truncated return heading here. Travel uses the full
+        /// heading saved separately.
         SavedFormation4 = 0x154,
         SavedFormation5 = 0x155,
         SavedFormation6 = 0x156,
         SavedFormation7 = 0x157,
-        /// Saved FieldLeader query byte used with the formation snapshots.
+        /// Field leader saved alongside the formation.
         SavedFieldLeader = 0x158,
-        /// Separate indexed formation backup in Hima 0300 and Meltokio 0399.
-        /// Hima restores and clears its cells; retain the original indexing.
+        /// Hima and Meltokio use a second formation backup. Hima clears it after restoring the
+        /// party.
         SecondarySavedFormationBase = 0x180,
     }
 }
 
 ids! {
-    /// Optional names for signed-halfword addresses, not quest value domains.
+    /// Locations of signed 16-bit story values.
     pub enum HalfwordOffset: u16 {
-        /// Palmacosta orienteering selector count, distinct from its bit mask.
-        /// The original count>=4 early exit and increment remain unchanged.
+        /// Checkpoint selection stops once the count reaches four.
         PalmacostaOrienteeringCheckpointCount = 0x134,
-        /// Current orienteering checkpoint; the selector's checkpoint5 early
-        /// exit writes14, while its count>=4 exit writes15. Keep these values.
+        /// Stopping at checkpoint 5 sets the current checkpoint to 14. Reaching the
+        /// four-checkpoint limit sets it to 15.
         PalmacostaOrienteeringCurrentCheckpoint = 0x136,
-        /// Heimdall 0284 maps the selected Flanoir companion to actor IDs2..8
-        /// and uses this halfword to query that actor's X/Y/Z positions.
+        /// Heimdall uses the companion chosen in Flanoir to find the corresponding party
+        /// member's position.
         HeimdallCompanionActor = 0x146,
     }
 }
 
 ids! {
-    /// GlobalId::KateRescueRoute, word 0x128. Separate from ShadowPactRoute's
-    /// Blue Candle prerequisite and from the individual rescue/affinity flags.
+    /// Kate's rescue progresses separately from the Blue Candle prerequisite and individual
+    /// rescue and affinity flags.
     pub enum KateRescueStage: u32 {
-        /// Meltokio 0399's Sebastian entry gate tests zero before his report.
+        /// Sebastian can report the planned execution when this value is zero.
         ExecutionReportNotHeardInput = 0,
-        /// Meltokio 0399 sub_0A9F reports Kate's planned execution and suggests
-        /// the Coliseum passage, but asks the party to visit the laboratory first.
-        /// Retained Meltokio test choices can also select this phase directly.
+        /// Sebastian suggests the Coliseum passage and asks the party to visit the laboratory
+        /// first. Meltokio's test menu can also select this stage.
         KateExecutionReportHeard = 1000,
-        /// Rescue-registration dispatch input. Laboratory 0394's conversation
-        /// writes it from1000, and Coliseum0390's test menu also selects it.
-        /// Meltokio0376's earlier Seles/new-Chosen gossip writes the same input;
-        /// this number alone does not prove that the rescue plan was heard.
+        /// The laboratory conversation prepares the party to register for the rescue bout.
+        /// Earlier gossip about Seles and the new Chosen or the Coliseum test menu can also
+        /// select this stage.
         ColiseumRescueRegistrationInput = 2000,
-        /// All eight entrant branches of Meltokio0390 sub_0354 write this after
-        /// accepted registration, before transfer to the waiting room.
+        /// All eight entrants reach this stage after registering and before entering the
+        /// waiting room.
         ColiseumRescueRegistrationAccepted = 3000,
-        /// Waiting-room0391's readiness scene writes this before entering the
-        /// arena. It is not the result of the subsequent rescue bout.
+        /// The entrant confirms readiness before entering the arena.
         ColiseumRescueBoutReady = 4000,
-        /// Arena0392 sub_02DA is called on the non-Defeat branch, writes this,
-        /// restores10percent HP/TP and returns to the waiting room's prison exit.
+        /// Any result except defeat restores 10% of HP and TP and returns the entrant to the
+        /// waiting room's prison exit.
         ColiseumRescueBoutCleared = 5000,
-        /// Prison0411 sub_02D3 finishes Kate's escape scene and party restoration,
-        /// removes her cell actor and transfers to Zelos's house0380.
+        /// Kate leaves her cell and the party regroups before returning to Zelos's house.
         KatePrisonEscapeComplete = 6000,
-        /// House0380 sub_0F4C: Kate requests escort to her ruined birthplace,
-        /// Ozette, and Lloyd agrees. The family discussion there remains later.
+        /// Lloyd agrees to escort Kate to the ruins of Ozette, her birthplace.
         KateOzetteEscortAgreed = 7000,
-        /// Tower of Mana0361's retained Kate-flag-set-to10000 choice writes it.
-        /// No normal writer or literal reader establishes a separate milestone.
+        /// A Tower of Mana test preset for Kate's rescue.
         RetainedKate10000Preset = 10000,
-        /// Ozette0433 and retained0425 finish Kate's Pope/half-elf discussion.
-        /// The shared Shadow route also advances separately in that scene.
+        /// Kate discusses the Pope and her half-elf heritage in Ozette. This also advances the
+        /// Shadow quest.
         KateOzetteFamilyDiscussionComplete = 11000,
     }
 }
 
 ids! {
-    /// GlobalId::SideEvent, word0x13c. These identify selectors and encoded
-    /// states, not global story milestones. Some ranges also count conversations
-    /// or search contacts; increments retain their original arithmetic.
+    /// Side events include Coliseum options and counters for conversations and search contacts.
     pub enum SideEventState: u32 {
-        /// No side-event state selected. Scripts clear this at many handoffs;
-        /// this store alone does not cancel tasks or reset quest flags.
+        /// No event is selected. Ongoing tasks and saved quest flags persist.
         Idle = 0,
-        /// Mizuho0326's retained exit scene uses >=2000, not20000. This is
-        /// the original inclusive reader bound, not a duel-permission milestone.
+        /// The Mizuho exit scene accepts values of at least 2000, well before the duel request
+        /// at 20000.
         MizuhoExitSceneLowerBound = 2000,
-        /// Zelos's house0399 accepts the noble-party invitations, snapshots
-        /// the party and starts the formal-costume/banquet route.
+        /// At Zelos's house the party accepts the invitations and saves its formation before
+        /// changing into formal attire.
         NoblePartyInvitationsAccepted = 10100,
-        /// Castle0405 finishes the audience/hall-entry scene and transfers0401.
+        /// The party enters the banquet hall after the castle audience.
         NoblePartyHallEntry = 10101,
-        /// Hall0401 records its terrace invitation and starts the conversation
-        /// counter here. Individual companion conversations increment the word.
+        /// The terrace invitation starts the count. Each conversation with a companion adds
+        /// one.
         NoblePartyConversationBase = 10102,
         NoblePartyOneConversation = 10103,
         NoblePartyTwoConversations = 10104,
         NoblePartyThreeConversations = 10105,
-        /// Four conversations from10102 reach this threshold. The hall/terrace
-        /// departure helpers also select it before returning to Zelos's house;
-        /// it is both a counter target and a return-dispatch input.
+        /// Four conversations reach this value. Leaving the hall or terrace for Zelos's house
+        /// also sets it.
         NoblePartyConversationTarget = 10106,
-        /// Mizuho0326 reports Kuchinawa's duel request and begins its permission
-        /// route. The duel, result flags and Corrine's bell remain separate.
+        /// The party learns of Kuchinawa's request in Mizuho. Permission to observe, the duel
+        /// outcome and Corrine's bell are separate.
         KuchinawaDuelReported = 20000,
-        /// Mizuho0327 and the retained0326 conversation accept Lloyd as observer
-        /// and direct the party to tell Orochi when ready.
+        /// Lloyd receives permission to observe the duel. The party must tell Orochi when
+        /// ready.
         KuchinawaObserverPermissionGranted = 20001,
-        /// Orochi's ready choice in0326 selects this before the isle transfer.
+        /// Telling Orochi the party is ready starts the trip to the isle.
         KuchinawaDuelDeparture = 20003,
-        /// Waiting-room0391 uses >=80000 for its Coliseum dispatch. Preserve
-        /// the unbounded comparison; this boundary is not itself an entry mode.
+        /// The waiting room treats any value of at least 80000 as a Coliseum visit.
         ColiseumDispatchLowerBound = 80000,
-        /// Solo Coliseum admission modes; original prices5000/10000/30000.
+        /// Solo entry costs 5,000, 10,000 or 30,000 Gald for Beginner, Intermediate or Advanced
+        /// respectively.
         ColiseumSingleBeginner = 80101,
         ColiseumSingleIntermediate = 80102,
         ColiseumSingleAdvanced = 80103,
-        /// Three-member team modes; the original menus offer Beginner15000 and
-        /// Advanced40000, with no intermediate team selector in these writers.
+        /// Teams of three can enter Beginner for 15,000 Gald or Advanced for 40,000 Gald.
         ColiseumTeamBeginner = 80111,
         ColiseumTeamAdvanced = 80112,
-        /// Toize mine0415's Tabatha/Presea scene, also selected by retained0414.
+        /// Presea and Tabatha visit the Toize Valley Mine.
         PreseaExsphereVoicesVisit = 120200,
-        /// Sybak0434 accepts the lost-child search. Subsequent contacts count
-        /// above this base; saved per-person information flags remain separate.
+        /// Accepting the search in Sybak starts a contact count. Each person's information is
+        /// tracked separately.
         SybakLostChildSearchBase = 130000,
-        /// Record301's first denial assigns130000+1, even if other contacts
-        /// already changed the counter; other contacts increment. Preserve that
-        /// assignment rather than repairing it into an increment. This value
-        /// can also be reached through other inquiry sequences.
+        /// One contact's first denial resets the count to one even after earlier inquiries.
+        /// Other contacts increment the count.
         SybakLostChildCounterOne = 130001,
-        /// Search counter base+3. Reunion entry requires this value together
-        /// with the relevant story, party and not-yet-reunited checks. It does
-        /// not identify three particular people or prove the reunion occurred.
+        /// The reunion requires a count of exactly three, the right story and party conditions,
+        /// and no previous reunion.
         SybakLostChildCounterTarget = 130003,
-        /// Palmacosta academy0068/0069 and retained0072/0073 prepare the study
-        /// session for Genis's examination, clearing the selector afterward.
+        /// Genis prepares for the Palmacosta Academy exam. The selection clears after the study
+        /// session.
         PalmacostaAcademyStudySession = 140100,
-        /// Helpful study responses increment140100. These are preparation
-        /// points, not the examination's displayed score or a title award.
+        /// Each helpful answer earns one preparation point.
         PalmacostaStudyOnePreparationPoint = 140101,
         PalmacostaStudyTwoPreparationPoints = 140102,
         PalmacostaStudyThreePreparationPoints = 140103,
-        /// The study scene adds100, retaining its0..3 preparation points for
-        /// the examination results. Zero shows Mighty400/Genis398; one/two
-        /// show398/398; three show Mighty398/Genis400. The arithmetic and both
-        /// inclusive tie-input comparisons are retained.
+        /// Adding 100 carries the preparation points into the exam results. With zero points
+        /// Mighty beats Genis 400 to 398. One or two points give a tie at 398. With three
+        /// points Genis wins 400 to 398.
         PalmacostaExamZeroPreparationPoints = 140200,
         PalmacostaExamOnePreparationPoint = 140201,
         PalmacostaExamTwoPreparationPoints = 140202,
@@ -332,885 +268,941 @@ ids! {
         KratosAsgardSwordLesson = 160200,
         KratosLuinSwordLesson = 160300,
         KratosHimaFinalSwordLesson = 160400,
-        /// Altamira0027 starts Presea's mascot-debut sequence with George.
+        /// George and Presea prepare for her mascot debut in Altamira.
         PreseaMascotDebut = 220100,
-        /// Castle0402 selects the return from Regal's cooking challenge; its
-        /// good/bad dish ending flags retain which outcome was chosen.
+        /// Return from Regal's cooking challenge. Separate flags record how the dish turned
+        /// out.
         RegalCookingChallengeReturn = 230000,
-        /// Castle0404's maid substitution and its later return to the entrance.
+        /// Colette fills in as a maid at the castle before returning to the entrance.
         ColetteMaidSubstitution = 240000,
         ColetteMaidJobReturn = 240001,
-        /// Reader-only input at Martel0307's exit: Colette says she must do
-        /// her best alone and is moved back inside. No literal writer recovered.
+        /// Colette says she must do her best alone and turns back inside Martel Temple.
         ColetteSoloTempleExitBlockedInput = 270100,
-        /// Janet0398's repeat response before the separate Horace conversation.
+        /// Janet's repeat response before the conversation with Horace.
         PreseaJanetRepeatVisit = 390100,
-        /// Janet's first conversation has been recorded, without the later
-        /// Horace-conditioned followup. This does not complete the whole quest.
+        /// Presea has spoken to Janet once. The follow-up depends on meeting Horace.
         PreseaJanetFirstVisit = 390101,
-        /// Horace's flag is already set; Janet's followup is selected for the
-        /// automatic exit scene, which advances390103 and marks the second visit.
+        /// After meeting Horace, leaving starts Janet's follow-up and marks the second visit.
         PreseaJanetHoraceFollowupPending = 390102,
         PreseaJanetSecondVisitReturn = 390103,
-        /// Altamira's mother accepts help finding Mary, Jo, Beth and Diana.
+        /// The party agrees to help a mother in Altamira find Mary, Jo, Beth and Diana.
         AltamiraLostDaughtersSearch = 470100,
-        /// All daughters have reunited; the hotel reward handoff is pending.
+        /// All four daughters have returned. The reward awaits at the hotel.
         AltamiraLostDaughtersHotelReward = 470101,
-        /// Retained Triet0487 inn branch transfers to0525 for the Kratos war
-        /// discussion. This is a side-scene selector, not a main story stage.
+        /// A stay at the Triet inn leads to a discussion with Kratos about the war.
         TrietKratosWarDiscussion = 520000,
     }
 }
 
 ids! {
-    /// GlobalId::CelsiusPactRoute, word 0xe8. Gloves and CelsiusTear inventory,
-    /// the frozen-lake geometry and pact flags remain separate from this word.
-    /// No zero/20 variants: earlier Palmacosta code uses them as counter values.
+    /// Tracks the Celsius pact separately from the gloves, Celsius Tear, frozen lake and pact
+    /// flags. Palmacosta uses the same counter for warp room battles.
     pub enum CelsiusPactStage: u32 {
-        /// Ice 0324 entry advances zero here without an introductory dialogue.
+        /// Entering the Temple of Ice advances progress from zero without dialogue.
         TempleEntryHandled = 100,
-        /// Flanoir 0320 tells a visitor with one or two PenguinistQuills to
-        /// bring three; Ice 0324 sub_4BE0 discusses the unfrozen lake, CelsiusTear
-        /// and protective gloves. Both can write this information phase, which
-        /// does not establish glove possession. The seal-test menu also writes it.
+        /// In Flanoir, bringing one or two Penguinist Quills prompts a request for three.
+        /// Discussing the unfrozen lake, Celsius Tear and the gloves at the temple also
+        /// reaches this stage. The party may still lack the gloves.
         PenguinistGlovesRequirementExplained = 1000,
-        /// Ice 0324 event 2001's three successful freeze branches write this.
-        /// The retained ICE=2000 test also selects the phase directly.
+        /// All three ways to freeze the lake reach this stage.
         LakeFrozen = 2000,
-        /// Ice 0325's retained ICE=3000 seal-test choice writes this number.
-        /// No normal event or literal reader establishes a further milestone.
+        /// Only available when testing the seal.
         RetainedSealTest3000 = 3000,
-        /// Ice 0325 entry uses <40000 for the initial Celsius encounter.
-        /// This is an exclusive dispatch limit, with no recovered literal writer.
+        /// The first Celsius encounter requires progress below this value.
         InitialBattleInputLimit = 40000,
-        /// Ice 0325 sub_075E: Defeat(3) revives the party, restores 10 percent
-        /// HP/TP and selects the Celsius retry encounter.
+        /// After defeat, the party revives with 10% HP and TP and can challenge Celsius again.
         CelsiusBattleRetryAvailable = 41000,
-        /// Ice 0325 sub_075E: Sapphire, summon techniques, pact flag and
-        /// the relevant departure dialogue precede this write.
+        /// The party has received the Sapphire and summon techniques, formed the pact and
+        /// finished the departure conversation.
         CelsiusPactRewardsComplete = 50000,
-        /// Ice 0323 sub_244B handles the post-pact exit earthquake and party
-        /// discussion before writing this, just before the return fade.
+        /// The party has discussed the earthquake on leaving the temple after the pact. The
+        /// return fade follows.
         ExitEarthquakeHandled = 51000,
     }
 }
 
 ids! {
-    /// GlobalId::GnomePactRoute, word 0xec. Individual Gnomelette/potion,
-    /// curry ownership, escort retry and exit-earthquake flags remain separate.
+    /// Tracks the Gnome pact separately from the individual Gnomelettes, potions, Curry, escort
+    /// retries and exit earthquake.
     pub enum GnomePactStage: u32 {
-        /// Earth 0235's initial entry input; Toize 0413's Gnomelette response
-        /// also reads zero. The entry helper advances it to 100.
+        /// Before entering the Temple of Earth, the Gnomelette in Toize Valley Mine responds
+        /// differently.
         InitialTempleEntryInput = 0,
-        /// Earth 0235 sub_0B96 advances the first entry without a dialogue.
+        /// The first temple visit advances progress from zero without dialogue.
         TempleEntryHandled = 100,
-        /// Earth 0235's Gnomelette 5 refuses passage while Big Brother is away
-        /// and directs the party to the mine. His separate returned flag is read.
+        /// The fifth Gnomelette blocks the gate until Big Brother returns and directs the party
+        /// to the mine.
         MissingGnomeletteSearchRequested = 1000,
-        /// Earth 0235's gate conversation permits passage after Big Brother
-        /// returns. The mine's potion and return flag are separate prerequisites.
+        /// The gate opens once Big Brother returns. The mine potion and his return have
+        /// separate flags.
         GnomeletteGatePassageGranted = 2000,
-        /// Earth 0236 event 3100 introduces the spicy-food request and writes
-        /// this before testing Curry recipe/ingredients. The recipe is not granted.
+        /// The request comes before the checks for the Curry recipe and ingredients. The request
+        /// itself grants no recipe.
         SpicyFoodRequested = 11000,
-        /// Earth 0236 event 3100 completes a curry scene and removes its trigger
-        /// before this write; ingredient decrements follow it separately.
+        /// The meal ends and the prompt disappears before the ingredients leave the inventory.
         GnomeletteCurryServed = 12000,
-        /// Earth 0236 event 3200: Gnomelette 3 offers help at the chasm and
-        /// says to meet at the secret passage. The escort is not yet completed.
+        /// The third Gnomelette offers help at the chasm and asks the party to meet at the
+        /// secret passage.
         GnomeletteChasmHelpAgreed = 22000,
-        /// Earth 0236 event 3300 introduces Big Brother's shortcut. Earth 0235
-        /// also restores this escort-ready phase when re-entering from 23100;
-        /// its retained reset event selects the same input.
+        /// Big Brother introduces the shortcut. Returning to the area during the escort resets
+        /// progress from 23100 to this stage.
         GnomeletteEscortReady = 23000,
-        /// Earth 0235 sub_1759 starts the escort; sub_1C0C resumes it after
-        /// the potion interruption. Area re-entry can reset it to 23000.
+        /// The escort starts or resumes after a potion break.
         GnomeletteEscortActive = 23100,
-        /// Earth 0235 event 1406 stops Gnomelette 3 after enemy contact,
-        /// displays his distress and restores his interaction label.
+        /// After contact with an enemy, the third Gnomelette stops in distress and the party
+        /// can talk to him again.
         EscortStoppedAfterEnemyContact = 23200,
-        /// Earth 0235 sub_1887 finds at least one of PalmaPotion, FlanoirPotion
-        /// or MizuhoPotion before opening the potion choice. None is consumed yet.
+        /// The party can choose a Palma, Flanoir or Mizuho Potion before consuming one.
         EscortPotionChoiceAvailable = 23300,
-        /// The other sub_1887 branch has none of those three potions. This is
-        /// the unavailable-potion state, not proof that a potion was handed over.
+        /// The party has none of the three suitable potions.
         EscortPotionUnavailable = 23400,
-        /// Earth 0235's escort reaches its final waypoint and removes actor1204.
-        /// Earth 0237's retained test event also writes this phase directly.
+        /// The Gnomelette reaches the final waypoint and leaves the area.
         GnomeletteEscortDestinationReached = 23500,
-        /// Earth 0237 sub_0DA6 says Do it right, records this failed earthquake
-        /// attempt and then offers retry/leave choices. The chasm is still open.
+        /// The chasm remains open. The party can try the joint earthquake again or leave.
         JointEarthquakeAttemptFailed = 23600,
-        /// Earth 0237 sub_0A7C completes the falling-path/landing sequence,
-        /// removes the Gnomelette and clears its earthquake-retry flag.
+        /// The path drops and the party lands. The Gnomelette leaves and the earthquake retry
+        /// flag clears.
         ChasmPathDropped = 24000,
-        /// Earth 0237 entry uses <40000 for the initial Gnome encounter.
-        /// This is an exclusive dispatch limit, not a recovered event at 40000.
+        /// The first Gnome encounter requires progress below this value.
         InitialBattleInputLimit = 40000,
-        /// Earth 0237 sub_21EE's defeat branch selects this retry phase and
-        /// marks TempleOfEarthArenaReloadPending before restoring the field view.
+        /// Defeat allows another challenge and marks the arena for reloading before the field
+        /// view returns.
         GnomeBattleRetryAvailable = 41000,
-        /// Earth 0237 sub_21EE: pact flag, Ruby, summon techniques and the
-        /// relevant departure conversation precede this write.
+        /// The party has formed the pact, received the Ruby and summon techniques and finished
+        /// the departure conversation.
         GnomePactRewardsComplete = 50000,
-        /// Earth 0235 event 1400 finishes the post-pact exit earthquake
-        /// discussion and camera restoration before the return fade.
+        /// The party has discussed the earthquake on leaving the temple after the pact. The
+        /// camera resets before the return fade.
         ExitEarthquakeHandled = 55000,
-        /// Earth 0236 event 3400 reunites the five Gnomelettes, removes actors
-        /// 601..605 and the blocking trigger, then writes this opened-gate phase.
+        /// Reuniting all five Gnomelettes clears the passage.
         AllGnomelettesPassageOpened = 60000,
     }
 }
 
 ids! {
-    /// GlobalId::ShadowPactRoute, word 0xf0. These are route phases and
-    /// explicitly identified dispatch inputs, separate from pact/fragment bits.
+    /// Tracks the Shadow pact route separately from the pact and individual fragment flags.
     pub enum ShadowPactStage: u32 {
-        /// Darkness 0125's entrance dispatch selects the first darkness
-        /// explanation at zero. This names the observed initial input.
+        /// At zero, entering the temple introduces the darkness blocking the party's path.
         InitialTempleVisitInput = 0,
-        /// Darkness 0125 sub_057A: the party cannot proceed in the darkness
-        /// and Sheena proposes consulting the Elemental Research Laboratory.
-        /// Meltokio 0380's retained Shadow-1000 test also selects this phase.
+        /// Sheena suggests consulting the Elemental Research Laboratory about the darkness.
         LaboratoryHelpForDarknessProposed = 1000,
-        /// Meltokio 0380 sub_1371: Lloyd proposes going to the laboratory and
-        /// Raine warns that they are wanted. This precedes the laboratory visit.
+        /// In Meltokio, Lloyd proposes visiting the laboratory and Raine warns that the party
+        /// is wanted.
         FirstLaboratoryVisitPlanned = 2000,
-        /// Meltokio 0380's retained Shadow-3000 debug preset writes this.
-        /// Its exit dispatch selects the laboratory-revisit conversation only
-        /// alongside main-story RegalAltamiraVisitRequested. No normal writer
-        /// for this input is recovered; do not invent an expedition milestone.
+        /// Leaving Zelos's house at this stage prompts a discussion about revisiting the
+        /// laboratory only at the point when Regal requests a trip to Altamira.
         LaboratoryRevisitDispatchInput = 3000,
-        /// Meltokio 0380 sub_14B0: Lloyd and Sheena hope the laboratory's
-        /// expedition has returned. Its door can still use the locked response.
+        /// Lloyd and Sheena hope the laboratory expedition has returned. The door may still be
+        /// locked.
         LaboratoryRevisitPlanned = 4000,
-        /// Meltokio 0394 sub_1613: staff discuss the Blue Candle and Kate's
-        /// execution; the party agrees to use the Coliseum passage to rescue her.
+        /// Laboratory staff explain the Blue Candle and Kate's execution. The party agrees to
+        /// rescue her through the Coliseum.
         BlueCandleKateRescuePlanAgreed = 10000,
-        /// Ozette 0433 sub_115D: Kate explains her relationship to the Pope
-        /// and the party discusses half-elves before returning for the candle.
-        /// This is later than the separate prison-rescue flag and route word.
+        /// After the prison rescue, Kate explains her relationship to the Pope in Ozette. The
+        /// party discusses half-elves before returning for the candle.
         KateOzetteDiscussionComplete = 20000,
-        /// Meltokio 0394 sub_1CA5 thanks the party and awards BlueCandle.
+        /// The laboratory staff thank the party and give them the Blue Candle.
         BlueCandleObtained = 30000,
-        /// Darkness 0125 sub_0C30: the Blue Candle lights the entrance and
-        /// the party remarks that the Summon Spirit's mana feels unstable.
+        /// The candle lights the entrance. The party senses instability in the Summon Spirit's
+        /// mana.
         BlueCandleUsedAtEntrance = 31000,
-        /// Darkness 0126 sub_3E4B explains the five physical fragments, their
-        /// aversion to light and the need to lead them back to the seal.
+        /// The party learns that the five fragments avoid light and must return to the seal.
         ShadowFragmentsExplained = 32000,
-        /// Darkness 0125 sub_114A: the controlled character agrees to inspect
-        /// the passage alone. This does not assert that the passage is traversed.
+        /// The controlled character agrees to inspect the passage alone before crossing it.
         SoloPassageEntryAgreed = 32100,
-        /// Darkness 0126 sub_4607: the first changed-ring trial and Lloyd's
-        /// Did anything change remark finish before this write.
+        /// The first trial of the changed ring ends with Lloyd asking if anything changed.
         DarknessRingFirstTrialComplete = 32200,
-        /// Darkness 0126 sub_47FA moves linked block 3101 to (-400,105,-133),
-        /// waits for the motion and restores the camera before writing this.
+        /// The first linked block has reached (-400, 105, -133) and the camera has reset.
         FirstLinkedBlockShiftComplete = 32300,
-        /// Darkness 0126 sub_57B3 writes this before its second block sequence,
-        /// which moves linked block 3102's Y toward -1715. It marks the start.
+        /// The second block sequence begins before the linked block moves toward Y = -1715.
         SecondLinkedBlockMoveStarted = 32400,
-        /// Darkness 0126 sub_28DF: all five gathered-fragment flags are set,
-        /// then the party discusses taking them down to the bottom-level seal.
+        /// After gathering all five fragments, the party discusses taking them to the
+        /// bottom-level seal.
         FiveShadowsGatheredOnUpperFloor = 32500,
-        /// Darkness 0126's monitor requires all five Z values below -1900 and
-        /// all five Y values above -1100, then starts the lower-floor handoff.
+        /// All five fragments must be below Z = -1900 and above Y = -1100 to begin the descent.
         FiveShadowsReadyForLowerFloor = 33000,
-        /// Darkness 0127 entry restoration and its retained event 8000 accept
-        /// this alongside 33000. No direct literal writer is recovered.
+        /// The lower floor accepts this value and 33000 when restoring the fragments.
         LowerFloorAlternateEntryInput = 33001,
-        /// Darkness 0127's monitor requires all five fragments below Z -8000,
-        /// then removes the transition triggers and starts the final seal scenes.
+        /// Once all five fragments are below Z = -8000, the transition ends and the final seal
+        /// scenes begin.
         FiveShadowsReachedFinalSealLevel = 34000,
-        /// Darkness 0127 sub_2522: battle outcome Defeat(3) takes Shadow's
-        /// Leave response, revives/restores the party and writes this retry phase.
+        /// After defeat, Shadow tells the party to leave. They revive and can try again.
         ShadowBattleRetryAvailable = 41000,
-        /// Darkness 0127 sub_2522: the pact, ShadowPactFormed bit, Amethyst,
-        /// summon-technique awards and departure discussion precede this write.
+        /// The party has formed the pact, received the Amethyst and summon techniques and
+        /// finished the departure conversation.
         ShadowPactRewardsComplete = 50000,
     }
 }
 
 ids! {
-    /// GlobalId::ManaLeafHerbRoute, word 0x12c. This route spans Ymir,
-    /// Heimdall and Latheon; it is independent of the main story word and of
-    /// item possession. Failed Ymir deliveries can restore FruitRouteReady.
-    /// Earlier Palmacosta warp-room state reuses the storage without these phases.
+    /// Tracks the Mana Leaf Herb quest through Ymir, Heimdall and Latheon independently of main
+    /// story progress and inventory. Palmacosta uses this counter to select warp rooms.
     pub enum ManaLeafHerbStage: u32 {
-        /// Ymir 0519 sub_32F1: Raine identifies Heimdall ahead and Genis recalls
-        /// his birthplace. The blue seed and fruit search still follow.
+        /// Raine identifies Heimdall ahead and Genis recalls his birthplace.
         YmirApproachToHeimdallConfirmed = 1000,
-        /// Ymir 0520 event 5100: the selected character notices a round blue
-        /// object. It is examined before the blue-seed pickup, not the fruit.
+        /// The selected character notices a round blue object before picking up the seed.
         YmirBlueObjectNoticed = 1010,
-        /// Ymir 0520 event 3600 grants BlueSeed and discusses planting it.
+        /// The party receives the Blue Seed and discusses planting it.
         YmirBlueSeedObtained = 1100,
-        /// Ymir 0519's flower-inspection dispatcher accepts 1101..1399 for
-        /// the one-more-seed-space dialogue. This is a reader boundary, not a
-        /// recovered event at 1101; the authored inclusive comparison remains.
+        /// From 1101 through 1399, inspecting the flowers reveals room for one more seed.
         YmirOneSeedSpaceDialogueLowerBound = 1101,
-        /// Ymir 0519 sub_2D48 grows the blue flowers after seed planting.
+        /// Blue flowers grow after the party plants the seed.
         YmirBlueSeedPlanted = 1200,
-        /// Ymir 0521 sub_3CEF: a small fish brings the chest to (-3126,-462,-64).
-        /// WhiteSeed is awarded separately by the chest's pickup event.
+        /// A small fish brings the chest to (-3126, -462, -64). The party must still collect
+        /// the White Seed.
         YmirWhiteSeedChestRecovered = 1300,
-        /// Ymir 0521 event 3400 awards WhiteSeed, retaining its <1400 guard.
+        /// The chest awards the White Seed only while progress is below 1400.
         YmirWhiteSeedObtained = 1400,
-        /// Ymir 0519's flower-inspection dispatcher accepts 1401..2999 for
-        /// the no-space-to-plant dialogue. No literal writer sets this boundary.
+        /// From 1401 through 2999, inspecting the flowers reveals no more room to plant.
         YmirNoSeedSpaceDialogueLowerBound = 1401,
-        /// Ymir 0519 sub_2FFE grows the white flowers after seed planting.
+        /// White flowers grow after the party plants the seed.
         YmirWhiteSeedPlanted = 1500,
-        /// Ymir 0520 sub_717E starts the fruit delivery puzzle at this phase.
-        /// Multiple failed fish routes and re-entry paths reset it here while
-        /// leaving seed progress intact; this does not assert a fruit pickup.
+        /// The fruit delivery puzzle begins here. Failed fish routes and returning to the area
+        /// can reset this stage without losing seed progress.
         YmirFruitRouteReady = 1600,
-        /// Ymir 0520 sub_39D4: the boar knocks down the fruit, marks
-        /// FruitKnockdownMarked and places interaction actor 3904 at (1042,-208,112).
+        /// The boar knocks down the fruit, leaving it at (1042, -208, 112).
         YmirFruitKnockedDown = 1700,
-        /// Ymir 0520 sub_421E advances from 1700 after the boar sequence,
-        /// placing fruit interaction actor 3904 at (2027,6,-50).
+        /// From 1700, the boar moves the fruit to (2027, 6, -50).
         YmirFirstBoarFruitShiftComplete = 1710,
-        /// Ymir 0520 sub_2432 advances from 1710 after the fish route,
-        /// placing fruit interaction actor 3904 at (-818,614,112).
+        /// From 1710, the fish moves the fruit to (-818, 614, 112).
         YmirFishFruitTransferComplete = 1720,
-        /// Ymir 0520 sub_2FD9 advances from 1720, removes interaction actor
-        /// 3904 and places carrier 3601 at (-2500,541,-70). This is an alternate
-        /// transfer route, distinct from the carrier placement at phase 1800.
+        /// One route from 1720 replaces the fruit with its carrier at (-2500, 541, -70).
         YmirFruitFirstTransferRouteReady = 1725,
-        /// Ymir 0520 sub_4BFF advances from 1720 after its boar sequence.
+        /// The other route from 1720 has the boar move the fruit again.
         YmirSecondBoarFruitShiftComplete = 1730,
-        /// Ymir 0520 sub_2FD9 advances from 1730, removes interaction actor
-        /// 3904 and places carrier 3601 at (-2532,-53,-70).
+        /// From 1730, the carrier replaces the fruit at (-2532, -53, -70).
         YmirFruitSecondTransferRouteReady = 1800,
-        /// Ymir 0521 sub_502B writes this before moving carrier 3900 and
-        /// small fish 3005 to (2000,-83,-70) and (2080,-83,-82), respectively.
+        /// The final route begins before the carrier and small fish move to (2000, -83, -70)
+        /// and (2080, -83, -82), respectively.
         YmirFinalFishRouteStarted = 1810,
-        /// Ymir 0521 sub_2E87 advances from 1810 only on the successful route
-        /// past the boulder, requiring both boulder-hit flags. Failure resets 1600.
+        /// Passing the boulder from 1810 requires both hits. Failure resets progress to 1600.
         YmirFruitCarriedPastBoulder = 1900,
-        /// Ymir 0519 event 4800 writes this before the return approach moves
-        /// carrier 3700 and fish 3004. The pickup is not yet available.
+        /// The carrier and fish begin their return before the party can pick up the fruit.
         YmirFruitReturnRouteStarted = 1910,
-        /// Ymir 0519 sub_3817 advances from 1910 after installing pickup actor
-        /// 3404 at (-429,576,-70) and removing the fish. Awarding the fruit follows.
+        /// From 1910, the fish leaves the fruit at (-429, 576, -70) for collection.
         YmirFruitPickupAvailable = 1920,
-        /// Ymir 0519 event 3404 marks YmirFruitObtained and grants YmirFruit.
+        /// The party picks up the Ymir Fruit.
         YmirFruitObtained = 2000,
-        /// Both reward-capacity branches of Ymir 0521's boy conversation write
-        /// this after handing over YmirFruit; the MetalSphere reward can be full.
+        /// The boy accepts the fruit even if the party cannot carry the Metal Sphere reward.
         YmirFruitGivenToBoy = 3000,
-        /// Heimdall 0282 sub_0A6F: the entrance exchange with Kratos and the
-        /// guard ends with Raine and Genis waiting outside under the half-elf ban.
+        /// After speaking with Kratos and the guard, Raine and Genis wait outside Heimdall
+        /// because of the ban on half-elves.
         HeimdallHalfElvesDeniedEntry = 4000,
-        /// Heimdall 0289 sub_02C4: the elder explains Latheon's location and
-        /// provides his staff for the watchman, after discussing Colette's illness.
+        /// After discussing Colette's illness, the elder gives directions to Latheon and lends
+        /// his staff to show the watchman.
         ElfEldersStaffReceived = 5000,
-        /// Latheon 0492 event 4001 explains feeding the air-blowing flowers.
+        /// The party learns how to feed the flowers that blow air.
         LatheonAirFlowersExplained = 6000,
-        /// Latheon 0499's first Storyteller interaction accepts the inclusive
-        /// range 0..8000. This is its upper reader boundary, not a quest event.
+        /// The first audience with the Storyteller is available from 0 through 8000 inclusive.
         StorytellerFirstAudienceUpperBound = 8000,
-        /// Latheon 0499 sub_01FB: the Storyteller accepts the elder's proof
-        /// and agrees to lead the party to the herb, which remains uncollected.
+        /// The Storyteller accepts the elder's proof and agrees to guide the party to the herb.
         StorytellerHerbGuidanceAgreed = 9000,
-        /// Latheon 0497 sub_058D: the Storyteller points to the cave ahead.
+        /// The Storyteller points to the cave ahead.
         StorytellerHerbCaveDirectionsHeard = 10000,
-        /// Reader-only alternate input accepted alongside 10000 by Latheon
-        /// 0495's cave-approach and 0499's Storyteller dispatchers. No direct
-        /// literal writer is recovered.
+        /// The cave approach and the Storyteller accept this value as well as 10000.
         LatheonWaterfallApproachAlternateInput = 11000,
-        /// Latheon 0495 sub_06C3: its three waterfall/cave dialogue variants
-        /// converge here, including the variant still looking for a way across.
-        /// This does not assert that the waterfall has already been split.
+        /// All three conversations about the waterfall and cave reach this stage, even when the
+        /// party is still looking for a way across.
         LatheonWaterfallCaveApproachDiscussed = 12000,
-        /// Latheon 0496 event 4003 defeats the guardian and awards ManaLeafHerb.
+        /// Defeating the guardian yields the Mana Leaf Herb.
         ManaLeafHerbObtained = 13000,
-        /// Latheon 0499 sub_08C1: after returning with the herb, the Storyteller
-        /// explains Mithos, his companions and the divided worlds. Many later
-        /// side-event readers use this threshold; it is not Colette's cure itself.
+        /// On returning with the herb, the party hears about Mithos, his companions and the
+        /// divided worlds. Several side events use this threshold before Colette's cure.
         StorytellerMithosHistoryHeard = 14000,
-        /// Ymir 0519's flower-inspection dispatcher accepts 3000..999999 for
-        /// the fruit-search aftermath remark. This is an upper reader bound,
-        /// distinct from the equal-valued controlled-actor selector namespace.
+        /// From 3000 through 999999, inspecting the flowers prompts a remark about the fruit
+        /// search.
         YmirFruitAftermathDialogueUpperBound = 999999,
     }
 }
 
 ids! {
-    /// The word at 0x4c. Fire writes 1; Wind/Water/Light read 1 for Remiel's
-    /// second-seal dialogue. Shared camp 0522 then adds 100 for each subsequent
-    /// seal night. The first Fire camp uses a separate main-story marker.
-    /// Retained camp 0240 assigns 201 inside a condition; preserve that operator.
+    /// The Fire Seal sets Colette's progress to 1. Remiel uses this for his second-seal
+    /// dialogue. Each seal night after the first adds 100. The first camp has a separate main
+    /// story milestone.
     pub enum ColetteAngelStage: u32 {
         BeforeFirstSeal = 0,
         FirstSealReleased = 1,
-        /// Camp 0522 sub_065F at input 1 discusses Colette being unable to sleep, then adds 100. Wind 0510 sub_0447 reads resulting 101 for Remiel's third-seal dialogue. This is the second seal's night, rather than the first Fire camp. The original debug menus retain their exact presets.
+        /// After the second seal, Colette cannot sleep. Remiel uses the resulting 101 for his
+        /// third-seal dialogue.
         SecondSealNightComplete = 101,
-        /// The shared camp's 101 branch discovers Colette's bleeding hand without pain and detours to the private coffee scene in retained 0240. The normal +100 continuation reaches 201; Remiel's next blessing opens the route to the Tower of Salvation. Camp 0240 also assigns 201 inside a condition, while 0522 compares its updated value with 201 before setting Luin ruined. Preserve that distinct assignment quirk.
+        /// After the third seal, Colette cannot feel her bleeding hand. The private coffee
+        /// scene also sets progress to 201. The usual camp checks for 201 before marking Luin
+        /// as ruined. Remiel's next blessing opens the route to the Tower of Salvation.
         ThirdSealNightComplete = 201,
-        /// Shared camp 0522 handles input 201 after the fourth pre-Tower seal, with Colette's voice loss and Sheena explaining Tethealla, then adds 100 to reach 301. Lake Umacy's cannot-speak debug option also assigns 301. The first Fire camp and the later Tower soul-loss phase remain separate.
+        /// After the fourth seal, Colette loses her voice and Sheena explains Tethe'alla.
+        /// Colette loses her soul later at the Tower.
         FourthSealNightComplete = 301,
-        /// Dog-naming, NPC greetings, academy/fake-Chosen side events and an Undine-pact response compare against 300. Most readers pair >=300 with <=SoulLost for Colette's silent branch, or <300 with >SoulLost for speech eligibility; the pact response uses <300 alone. Palmacosta 0056 shows an ellipsis instead of her greeting inside the range. This is an inclusive reader boundary, with no recovered constant setter or event at 300.
+        /// From 300 through SoulLost inclusive, Colette is silent when naming dogs, greeting
+        /// villagers and taking part in the academy and false Chosen scenes. An Undine pact
+        /// response requires progress below 300 even after her soul returns.
         VoicelessEligibilityLowerBound = 300,
         SoulLost = 1000,
         SoulRestored = 2000,
         CrystalDiseaseRevealed = 3000,
         CrystalDiseaseCured = 10000,
-        /// Iselia 0344 and 0346 entry call their Colette/Lloyd village-entry appeal helper only for ColetteAngelProgress <301 AND >=20000. Those conditions are mutually exclusive for an unchanged word. Preserve the original >=20000 operand and eager AND; do not repair it to 2000 or OR. The name describes the retained helper-selection bound, not a reachable angel milestone or recovered setter.
+        /// Lloyd and Colette's appeal on entering Iselia requires progress both below 301 and
+        /// at least 20000, so the scene cannot play at a single progress value.
         IseliaEntryAppealLowerBound = 20000,
     }
 }
 
 ids! {
-    /// GlobalId::FireSealProgress; seal scenes, camp and later pact scenes remain distinct.
+    /// Tracks the Fire Seal and Efreet's trial separately from the night at camp.
     pub enum FireSealStage: u32 {
-        /// Triet Ruins 0221 sub_0A13 runs formation 12, sets FireSealGuardianDefeated and writes this before Colette's altar prayer, Remiel's blessing and the separate main FireSealReleased stage. The retained Efreet debug choice also writes it directly. This word alone is not a completed pact or angel night.
+        /// The guardian falls before Colette's altar prayer, Remiel's blessing and the main
+        /// story milestone for releasing the Fire Seal.
         GuardianBattleAftermath = 21000,
-        /// Triet Ruins 0221 sub_4C8E writes this after Efreet accepts the request to test Sheena, before party reorganization and formation 23 or 39. Failed trials preserve this phase. The different battle formation and dialogue depend on the original main-story branch.
+        /// Efreet agrees to test Sheena before the party regroups for battle. The story
+        /// sets the battle formation and dialogue. A failed trial leaves this stage unchanged.
         EfreetTrialIntroduced = 41000,
-        /// Triet Ruins 0221 sub_54BA writes this before the vow, Garnet, summon
-        /// techniques and EfreetPactFormed bit. It persists through the success
-        /// scene and the shared synopsis checks.
+        /// Victory starts this stage before the vow, Garnet, summon techniques and pact flag.
+        /// It lasts through the ceremony and synopsis update.
         EfreetVictoryAftermathStarted = 50000,
-        /// Triet Ruins 0218 sub_3DF7 writes this after the exterior earthquake discussion only on its word-0x0100-equals-2 branch, before restoration. The Gnome/Sylph conditions select different dialogue. Preserve that original condition and the separate pending-earthquake flag.
+        /// The earthquake discussion outside the ruins reaches this stage only with two severed
+        /// mana links. The Gnome and Sylph pacts affect the dialogue. A separate flag tracks
+        /// the pending earthquake.
         ExitEarthquakeDiscussionComplete = 51000,
     }
 }
 
 ids! {
-    /// GlobalId::WaterSealProgress; seal scenes, camp and later pact scenes remain distinct.
+    /// Tracks the Water Seal, the night at camp and the Undine pact.
     pub enum WaterSealStage: u32 {
-        /// Thoda dock 0082 sub_059D tests zero before the first washtub and Raine-water-fear introduction. Subsequent departures use the >=1000 branch. This is the initial WaterSealProgress word, separate from other temples' equal-valued states.
+        /// The first washtub trip introduces Raine's fear of water. Departures from 1000 onward
+        /// skip the introduction.
         BeforeWashtubIntroduction = 0,
-        /// Thoda dock 0082 sub_059D writes this after the first washtub introduction and party restoration, before clearing SightseeingBoatDeparturePending and playing the travel cinematic. The arrival conversation on Thoda uses a separate later phase.
+        /// The party regroups before the departure flag clears and the travel scene begins.
         FirstWashtubDepartureMarked = 1000,
-        /// Thoda 0006 sub_25F5 plays the first washtub-arrival discussion, including Raine's relief and the optional Sheena/Altamira exchange. It writes this before the common restoration helper; the lookout sign and oracle stone are later phases.
+        /// Raine expresses relief on arrival. Sheena may also discuss Altamira.
         FirstThodaArrivalConversationComplete = 10000,
-        /// Thoda 0006 sub_2A58 discusses the geyser and Colette recognizes a familiar sign on the lookout platform. Party restoration precedes this write. The oracle-stone entrance sequence has not yet completed.
+        /// After discussing the geyser, Colette recognizes a familiar sign on the lookout
+        /// platform.
         GeyserLookoutSignNoticed = 11000,
-        /// Thoda 0006 sub_8943 identifies the oracle stone and handles the entrance scene with route-dependent book, Sheena, Corrine and Noishe material. Both setting paths write this before the shared helper. The BookConsulted and statue-retrieval branches keep their distinct dialogue; entering room 0007 is handled separately.
+        /// The party identifies the oracle stone. The entrance scene varies with the Book of
+        /// Regeneration, statue retrieval and the presence of Sheena, Corrine and Noishe.
         OracleStoneEntryMarked = 12000,
-        /// Thoda 0007 at the oracle-entry phase can play Kratos's assassin warning, Sheena's pact/Colette-consent discussion, or silently advance under its original conditions. All five setting paths share this entry-handled value; it does not guarantee that the consent discussion or any particular dialogue played.
+        /// The first temple entry can include Kratos's warning about an assassin, Sheena asking
+        /// for Colette's consent to a pact, or no dialogue.
         InitialTempleEntryHandled = 13000,
-        /// Thoda 0010 sub_0B71 writes this after formation 13 and before the guardian bit, altar prayer and Remiel's blessing. The second/third/fourth seal dialogue depends on ColetteAngelProgress. This early phase must not be treated as a completed Undine pact or a fixed ordinal seal release.
+        /// The guardian falls before the defeat flag, altar prayer and Remiel's blessing.
+        /// Colette's angel progress determines whether this is the second, third or fourth
+        /// seal.
         GuardianBattleAftermath = 20000,
-        /// Thoda 0010 sub_0B71 writes this after the branch-specific Remiel/blessing and party discussion, before the common helper and optional first Undine trial. Colette's angel progress determines which ordinal seal was released; this value does not identify a fixed second seal or a completed camp night.
+        /// Remiel's blessing and the party discussion end before the optional first Undine
+        /// trial.
         SealReleaseConversationComplete = 21000,
-        /// Thoda 0010 failure helpers sub_6320 and sub_63FA advance the pre-camp 21000 phase here after Undine says the party is not yet worthy. Later trial failures from 31000/40000 use the distinct 41000 phase. Repeated retries and the original battle-result conditions remain unchanged.
+        /// Before camp, a failed trial advances progress from 21000 to 22000 when Undine finds
+        /// the party unworthy. Later failures use 41000.
         UndineTrialFailedBeforeAngelNight = 22000,
-        /// Thoda 0010 sub_64C0 writes this from 21000 or 22000 after the Aquamarine, water summon techniques and UndinePactFormed bit. The following angel-toxicosis camp has separate pending and completed phases. This is the early pact route, not Fire's equal-numbered progress.
+        /// Winning from 21000 or 22000 grants the Aquamarine and water summon techniques and
+        /// establishes the pact before camp.
         UndinePactCompleteBeforeAngelNight = 23000,
-        /// Thoda 0006 sub_A0DC discusses Colette's post-seal illness, agrees to rest and writes this before transfer to camp 0522. The camp debug menu also directly selects 30000 for each of its three angel-night presets. This is not proof that the night conversation has finished.
+        /// The party discusses Colette's illness and agrees to rest before traveling to camp.
         AngelNightCampPending = 30000,
-        /// Camp 0522 sub_065F and retained camp 0240 sub_0048 update Colette's angel progression, advance WaterSealProgress from 30000 here and return to Thoda. Room 0240 retains its assignment-in-condition quirk. These are camp continuations, not merely debug presets or proof of an Undine pact.
+        /// The night at camp advances Colette's angel progress and returns the party to Thoda,
+        /// whether or not they formed the pact.
         PostSealAngelNightComplete = 31000,
-        /// Thoda 0007 entry at 31000 can play sub_0CF9's later Sheena/pact introduction under its original story, consent, party and pact conditions, or silently advance. Both setting paths use 40000; it does not prove the Undine trial was won.
+        /// Returning at 31000 can prompt Sheena's pact discussion or advance silently,
+        /// depending on the story, party, consent and pact status.
         UndineRevisitEntryHandled = 40000,
-        /// Thoda 0010 failure helpers sub_6320 and sub_63FA write this from 31000 or 40000 after Undine's not-yet-worthy response. The earlier pre-camp failed-trial phase is 22000. Preserve the distinction and all retry behavior.
+        /// A failed trial from 31000 or 40000 allows another attempt after camp.
         UndineTrialFailedAfterAngelNight = 41000,
-        /// Thoda 0010 sub_64C0 writes this from 31000, 40000 or 41000 after the Aquamarine, summon-technique awards and UndinePactFormed bit. The earlier 21000/22000 success path instead writes 23000. Fire's equal-valued phase is written earlier in its different pact ceremony.
+        /// Winning from 31000, 40000 or 41000 grants the Aquamarine and summon techniques and
+        /// establishes the pact after camp.
         UndinePactCompleteAfterAngelNight = 50000,
     }
 }
 
 ids! {
-    /// GlobalId::WindSealProgress; early Asgard phases preserve the optional Balacruf +500 offset.
+    /// An early visit to Balacruf adds 500 to cumulative Wind Seal progress through the Asgard
+    /// scenes.
     pub enum WindSealStage: u32 {
-        /// Balacruf 0507 entry tests zero before sub_236B discusses the building and adds 500. Asgard 0031 separately tests below 1000 before its ruin-history conversation and adds 1000. The optional prior Balacruf visit therefore offsets the early Asgard phases by 500; this word is not a set of independent flags.
+        /// At zero, discussing Balacruf adds 500. The Asgard ruin history conversation is
+        /// available below 1000.
         BeforeAsgardRuinHistory = 0,
-        /// Asgard 0031 event_1_03ED_r10 calls sub_0FB4 then adds 1000. The ordinary phase is 1000, or 1500 after the optional Balacruf visit. The following Harley/Linar bomb incident has its own increment; do not replace these additions with assignments.
+        /// The ruin history conversation adds 1000, bringing progress to 1500 if the party
+        /// visited Balacruf first.
         RuinHistoryConversationComplete = 1000,
-        /// Asgard 0031 events_1_07D3_r14 and_1_07D4_r15 run alternate Harley/Linar introductions, sub_1FD1 and sub_31DE, then add 1000. From the preceding phase this yields 2000 or 2500. Asgard 0029 tests those exact values before the follow-up discussion.
+        /// Either introduction to Harley and Linar adds 1000 after the bomb incident. The
+        /// follow-up requires exactly 2000 or 2500.
         RuinBombIncidentComplete = 2000,
-        /// Asgard 0029 entry accepts 2000 or 2500 before sub_1240 discusses the two men and the attempted destruction. The 2500 alternative retains the optional earlier Balacruf +500 offset. Entry then adds 1000 on either path; this is not a separate bomb scene or literal setter.
+        /// An earlier visit to Balacruf puts the party at 2500 for the same follow-up.
         RuinBombIncidentCompleteAfterBalacrufVisit = 2500,
-        /// Asgard 0029 entry calls sub_1240 at 2000 or 2500, adds 1000 and sets
-        /// synopsis entry 33 (The Sacrificial Altar) to status 1. Asgard 0046
-        /// accepts 3000..3999 for Aisha's explanation, including 3500 after the
-        /// optional Balacruf visit. The permission-refused bit is separate.
+        /// Discussing the attempted destruction adds 1000 and starts The Sacrificial Altar
+        /// synopsis. Aisha explains her situation at 3000 through 3999, including 3500 after
+        /// visiting Balacruf.
         BombIncidentFollowupComplete = 3000,
-        /// Asgard 0046 sub_02AA explains Aisha's sacrifice, Linar opening the
-        /// seal and the Balacruf writing, then adds 1000. Asgard 0031 uses the
-        /// resulting 4000 or 4500 for Raine's offer to dance. The synopsis
-        /// checks also select 4000 <= progress < 5000.
+        /// Aisha explains her sacrifice, Linar opening the seal and the Balacruf writing. This
+        /// adds 1000, bringing progress to 4000 or 4500. The synopsis covers 4000 through 4999.
         AishaSacrificeExplanationComplete = 4000,
-        /// Asgard 0031 event_1_07D1_r13 accepts 4000..4500 before sub_5BDE's Raine-as-dancer agreement. The 4500 endpoint is the same explanation after the optional earlier Balacruf visit adds 500; Asgard 0046 adds 1000 to either incoming phase. Preserve the cumulative additions and the separate permission-refused flag.
+        /// Raine can offer to dance from 4000 through 4500 inclusive. The upper endpoint
+        /// includes the earlier Balacruf visit. A separate flag records refused permission.
         AishaSacrificeExplanationCompleteAfterBalacrufVisit = 4500,
-        /// Asgard 0031 sub_5BDE has Raine volunteer as the dancer and the mayor consent, then adds 1000 before transfer to 0047. The resulting 5000..5999 range dispatches sub_3BA6's ritual and formation 18, and persists through its aftermath until inn 0033 advances it. It does not mean the guardian battle was already won at the addition.
+        /// The mayor accepts Raine's offer, adding 1000 before the ritual. Progress stays
+        /// between 5000 and 5999 through the guardian battle and its aftermath until the inn
+        /// visit.
         RaineDancerAgreementComplete = 5000,
-        /// Asgard inn 0033 sub_0278 says Raine is still researching with Linar, then adds 1000, heals the party and removes Raine. The resulting 6000..6999 range selects the return conversation in 0046, where the map is deciphered and awarded. The inn addition itself does not grant the map.
+        /// At the inn, the party heals while Raine stays to research with Linar. This adds
+        /// 1000. From 6000 through 6999, the party can return for the deciphered map.
         RaineResearchReturnPending = 6000,
-        /// Asgard 0046 sub_0823 explains the deciphered map, restores Raine and
-        /// grants MapOfBalacruf before adding 1000. Balacruf 0507 accepts both
-        /// 7000 and 7500. The synopsis update also checks for the map itself.
+        /// Raine rejoins the party and explains the deciphered Map of Balacruf. Receiving the
+        /// map adds 1000.
         BalacrufMapReceived = 7000,
-        /// Balacruf 0507 entry explicitly accepts 7500 alongside 7000 for
-        /// sub_2E03. The optional earlier sub_236B visit adds 500 to cumulative
-        /// Asgard progress. No literal assignment of 7500 was recovered.
+        /// Balacruf accepts both 7000 and 7500 for the altar discussion. An earlier visit
+        /// accounts for the extra 500.
         BalacrufMapReceivedAfterEarlierVisit = 7500,
-        /// The shared field scripts set synopsis entry 33 (The Sacrificial
-        /// Altar) to status 3 when the party holds MapOfBalacruf and
-        /// 7000 <= WindSealProgress < 8000. This exclusive bound includes both
-        /// 7000 and 7500. No literal assignment of 8000 was recovered.
+        /// The Sacrificial Altar synopsis reaches status 3 when the party holds the Map of
+        /// Balacruf and progress is at least 7000 but below 8000.
         BalacrufMapSynopsisUpperBound = 8000,
-        /// Balacruf 0507 sub_2E03 instructs Colette to climb the central stairway and offer the Map at the altar, then writes 10000. The later oracle-stone opening and initial interior conversation remain separate phases.
+        /// Colette must climb the central stairs and offer the map at the altar.
         BalacrufAltarPlanAgreed = 10000,
-        /// Balacruf 0507 event_1_07D0_r9 shows the Map responding, identifies the oracle stone and has Colette touch it. Scenery animation opens the entrance; the script writes 11000 before its shared helper and transfer to 0508. Preserve the original animations and transfer order.
+        /// The map responds and Colette touches the oracle stone, opening the entrance before
+        /// the party goes inside.
         OracleStoneEntranceOpened = 11000,
-        /// Balacruf 0508 sub_2394 plays Lloyd's exploration enthusiasm, Kratos's response and Colette hearing the wind, then writes 11400. Event_2_03E9_r1 later advances it before continuing deeper; this is not the guardian or Sheena battle aftermath.
+        /// Lloyd is eager to explore, Kratos responds and Colette hears the wind.
         FirstInteriorConversationComplete = 11400,
-        /// Balacruf 0508 event_2_03E9_r1 writes 11500 from 11400 before testing TowerOfManaSheenaEncounterSeen. The unseen branch transfers to 0507, whose entry selects sub_3C7E; the other branch directly writes 12000. Preserve the subsequent original transfer to 0509 and do not infer that the exterior cutaway has completed at this write.
+        /// Leaving the first interior area advances progress from 11400 before checking for the
+        /// Tower of Mana encounter with Sheena. That encounter skips the outside scene and
+        /// advances directly to 12000.
         InitialInteriorExitMarked = 11500,
-        /// Balacruf 0507 sub_3C7E writes 12000 after the Noishe growl and Sheena calling Corrine. Balacruf 0508 event_2_03E9_r1 also writes it when the TowerOfManaSheenaEncounterSeen bit skips that exterior cutaway. This phase does not prove that the cutaway played or that Sheena was defeated.
+        /// Outside, Noishe growls and Sheena calls Corrine. Skipping this scene also reaches
+        /// this stage.
         ExteriorSheenaCutawayHandled = 12000,
-        /// Balacruf 0510 entry calls sub_0447 for WindSealProgress <= 20000. That helper runs formation 14 and the branch-dependent Remiel blessing before writing 21000. This inclusive entry bound has no recovered constant setter and is not Water's equal-valued guardian-aftermath phase.
+        /// The initial guardian encounter requires progress at or below 20000.
         GuardianEntryUpperBound = 20000,
-        /// Balacruf 0510 sub_0447 runs formation 14 and Remiel's branch-dependent blessing/dialogue, then writes 21000 before its common helper and WindSealGuardianDefeated bit. ColetteAngelProgress 1/101/201 selects the second/third/fourth seal dialogue. Preserve this late write and the separate guardian flag.
+        /// After the guardian battle, Remiel's blessing and dialogue precede the guardian
+        /// defeat flag. Angel progress of 1, 101 or 201 selects the second, third or fourth
+        /// seal, respectively.
         SealReleaseConversationComplete = 21000,
-        /// Balacruf 0508 event_1_10D9_r29 runs formation 17, discusses Sheena's other world and shows her escape, then writes 22000 before its common helper and BalacrufSheenaEncounterSeen bit. The Tower Key/main-story branch selects different introductory dialogue; this does not change the assignment timing.
+        /// The Tower Key and main story affect the introduction. After battle, the party
+        /// discusses Sheena's other world and she escapes before the encounter flag is set.
         SheenaBattleConversationComplete = 22000,
-        /// Balacruf 0507 sub_415D discusses Colette's post-seal illness under its original angel-progress branches, agrees to rest and writes 30000 before camp 0522. The night completion and later Sylph pact remain separate phases.
+        /// Colette's symptoms depend on her angel progress. The party agrees to rest before
+        /// leaving for camp.
         AngelNightCampPending = 30000,
-        /// Camp 0522 sub_065F and retained camp 0240 sub_0048 update Colette's angel progression, advance WindSealProgress from 30000 to 31000 and return to Balacruf 0507. Camp 0240 retains its assignment-in-condition quirk. This does not establish a Sylph pact or a fixed ordinal night.
+        /// The night at camp advances Colette's angel progress and returns the party to
+        /// Balacruf. The Sylph pact follows separately.
         PostSealAngelNightComplete = 31000,
-        /// Balacruf 0510 sub_4BF5 tests battle result 3, plays Sylph's failure response and writes 41000. Entry permits retries at this value. Unlike Fire's equal-numbered trial-introduction phase, this is written after a failed trial, not before the battle.
+        /// After defeat, Sylph responds and the party can try again.
         SylphTrialFailed = 41000,
-        /// Balacruf 0510 sub_4BF5 writes 50000 near the success scene's end, after the vow, Opal, wind summon techniques, SylphPactFormed bit and conditional Elemental Summoner title. Battle formation, main-story dialogue and separate mana-pair earthquake bits keep their original conditions. Fire's equal-valued marker is written earlier in its ceremony.
+        /// This stage follows the vow, Opal, wind summon techniques, pact flag and any
+        /// Elemental Summoner title award. Separate flags track the mana link earthquakes.
         SylphPactComplete = 50000,
-        /// Balacruf 0507 event_1_0834_r16 writes 60000 after the exterior earthquake and Lloyd/Raine/Sheena discussion, before restoration. Gnome-related dialogue and the earthquake trigger remain separately conditional; this is not the pact flag itself.
+        /// Lloyd, Raine and Sheena discuss the earthquake outside Balacruf. The Gnome pact
+        /// affects the dialogue.
         ExitEarthquakeDiscussionComplete = 60000,
-        /// Asgard 0031 sub_0FB4 tests this exact value to select Lloyd's correct ruin-history answer, crediting a guide, instead of Genis answering. No recovered constant setter or ordinary quest milestone uses 999999. The name describes this retained reader only and does not assert a normal reachable progression phase.
+        /// At exactly this value, Lloyd answers the ruin history question correctly and credits
+        /// a guide. Otherwise Genis answers.
         RuinHistoryCorrectAnswerSelector = 999999,
     }
 }
 
 ids! {
-    /// GlobalId::LightSealProgress; team/puzzle, guardian, camp and later Light-pact state remain separate.
+    /// Tracks the Tower of Mana team split and puzzles, Light Seal guardian and night at camp.
+    /// The Light pact has separate progress.
     pub enum LightSealStage: u32 {
-        /// Tower exterior 0361 entry tests zero, sets TowerOfManaVisited and selects sub_0766 or sub_1DAA according to the main story. Hima 0304 also reads zero for its dialogue. Normal introduction helpers later write 1000; Tower Key possession and other quest words remain independent.
+        /// On the first visit, the main story determines the tower introduction. Hima dialogue
+        /// also varies before the introduction, independently of Tower Key possession.
         BeforeTowerIntroduction = 0,
-        /// Luin 0448 event_0_0067_r11 accepts LightSealProgress == 1 or the
-        /// Desian Orb for the lost Tower Key hint. Book and key possession
-        /// and synopsis status 48 also affect the update. No literal setter
-        /// for 1 was recovered. The normal introduction marker is 1000.
+        /// Luin's lost Tower Key hint accepts this exact value or the Desian Orb. Book and key
+        /// possession and synopsis progress also affect the hint.
         LuinLostTowerKeyHintSelector = 1,
-        /// Tower exterior 0361 sub_0766 and sub_1DAA write 1000 after their route-dependent introduction and lock/key discussion. The retained key-grant debug choice also sets it when progress <=1000. It does not prove that the key was acquired, the door opened or every introduction branch played.
+        /// The party discusses the locked tower and its key. They may still need to obtain the
+        /// key and open the door.
         TowerIntroductionHandled = 1000,
-        /// With BoltzmansBookRouteA == 40000, shared field scripts set
-        /// synopsis entry 49 (Key to the Tower) to status 3 when
-        /// LightSealProgress >= 1001. This excludes the introduction marker
-        /// 1000. No literal assignment of 1001 was recovered.
+        /// With BoltzmansBookRouteA at 40000, Key to the Tower reaches synopsis status 3 from
+        /// 1001 onward, excluding the introduction at 1000.
         PostIntroductionSynopsisLowerBound = 1001,
-        /// Library 0362 sub_09E3 identifies the oracle stone, demonstrates the three circles and agrees that some party members must remain behind. It writes 10000 before the shared restoration helper; party selection and the departure opening remain separate operations. ThreeMemberTeamAEnabled selects the original two- or three-member advance plan.
+        /// The party identifies the oracle stone and three circles in the library. Some members
+        /// must stay behind while a team of two or three advances.
         LibraryTeamSplitPlanAgreed = 10000,
-        /// Library 0362 sub_27D9 raises progress to 11000 before updating
-        /// the synopsis, opening the door and handling party departure.
-        /// Team selection, puzzle completion and regrouping remain separate.
+        /// Departure starts before the synopsis update, door opening and team movement.
         SplitPartyDepartureStarted = 11000,
-        /// Rooms 0363 sub_0391 and 0364 sub_04AD write 11500, set their respective return-location pending bits and transfer to exterior 0361. Their entry conditions retain the Balacruf encounter, Sheena-presence and room-0364 team-size checks. The exterior cutaway is still pending at this assignment.
+        /// A cutaway to Sheena outside the tower is pending. It depends on the Balacruf
+        /// encounter, Sheena's presence and, on one route, team size. The party returns to the
+        /// same room afterward.
         ExteriorSheenaCutawayPending = 11500,
-        /// Exterior 0361 sub_392A shows Sheena moving toward the tower, writes 12000 after the fade, then clears the originating room bit and returns to 0363 or 0364. This silent cutaway is separate from the later Sheena battle and its encounter-seen flag.
+        /// Sheena silently approaches the tower. The scene fades before the party returns
+        /// inside. The battle occurs later.
         ExteriorSheenaCutawayComplete = 12000,
-        /// Room 0365 event_0_FFFFFFFF_r4 handles actor 400 while progress <=12000, animates scenery and calls sub_0308 to remove that actor and start event 700, then writes 12100. Event 700 draws the light path and can call sub_0575; the subsequent path activation has its own early marker.
+        /// At 12000 or below, activating the light source removes the target and starts
+        /// the beam. Reflecting the beam activates the path separately.
         Room0365LightSourceActivated = 12100,
-        /// Room 0365 sub_0575 writes 12200 at its start, before the camera, light-path effects, actor replacements and collision restoration. The reflected-ray condition in event_2_02BC_r2 calls it. Preserve this early assignment; 12200 is not proof that the activation animation has finished.
+        /// The reflected beam starts the path sequence before the camera moves, the light
+        /// effects play and collision returns.
         Room0365LightPathActivationStarted = 12200,
-        /// Room 0366 entry at progress <=12200 initializes four pairs of persistent puzzle coordinates in words 0x0104..0x0120, then writes 12250. This marks the room setup, before the remote-team conversation and later light-puzzle solution. It does not grant an item or complete the puzzle.
+        /// On entry at 12200 or below, the puzzle saves four pairs of mirror coordinates before
+        /// the teams speak.
         Room0366MirrorPositionsInitialized = 12250,
-        /// Room 0366 event_2_044C_r7 writes 12300 when progress <13000 after its setup helper and before the first projector/remote-team conversation. The dialogue and Raine-team variants retain their original conditions. The later agreement and optional control switch occur after this early write.
+        /// Below 13000, the first projector conversation begins. Raine's team affects the
+        /// dialogue. The agreement and optional change of control follow.
         FirstRemoteTeamConversationStarted = 12300,
-        /// Room 0366 event_2_044C_r7 writes 13000 after the two teams discuss the opened door, proceeding and regrouping. It then calls the team helper before offering the control-switch choice. It is not proof that the other team has already reached the library or that the full party has reunited.
+        /// The teams discuss the open door and agree to advance and regroup before the player
+        /// can switch teams.
         RemoteTeamAdvanceAgreed = 13000,
-        /// Library 0362 entry in the 13000..13499 dispatch range calls sub_3437 to reconstruct team members. If its first team-member slot at i16[0x0816] is nonzero and progress ==13000, entry writes 13050 before further team/door setup. Preserve that guard; this entry marker is not full-party reunion.
+        /// The library restores the team from 13000 through 13499. Only entry at exactly 13000
+        /// with a member in the first slot advances to 13050.
         LibraryTeamReentryMarked = 13050,
-        /// Room 0363 event_0_FFFFFFFF_r5 handles actor 400 while progress <13100, animates scenery and calls sub_03B4 to remove that actor and start light-path event 800, then writes 13100 and Target400RemovalMarked. The next reflected-path activation is a separate phase.
+        /// Below 13100, activating the light source removes the target and starts the beam. The
+        /// reflected path follows separately.
         Room0363LightSourceActivated = 13100,
-        /// Room 0363 sub_0687 accepts exactly 13100, then writes 13200 before its light-path camera sequence, scenery actor replacements and collision restoration. Preserve the early assignment and exact prior-state test; it does not mean the animation has completed at that instruction.
+        /// Progress must be exactly 13100 to start the path sequence. The camera movement and
+        /// collision changes follow.
         Room0363LightPathActivationStarted = 13200,
-        /// Room 0366 event_0_FFFFFFFF_r15 handles actor 200 below 13300, animates scenery, sets the field countdown to 360 and calls sub_3453 to remove the actor and start light-path event 900. It then writes 13300. The three illuminated targets and final path activation have a later phase.
+        /// Below 13300, activating the light source starts a countdown of 360 and removes the
+        /// target. Three targets still need illumination.
         Room0366LightSourceActivated = 13300,
-        /// Room 0366 sub_3DB5 requires the three illuminated-target actors 603/604/605. After its light-path and platform sequence it writes 13400 before replacing the movable puzzle actors and restoring control. Its countdown-zero check only selects a sound and does not prevent completion. Team communication and reunion still follow.
+        /// Lighting all three targets completes the puzzle after the path and platform
+        /// sequence, before control returns. An expired countdown affects only the sound.
         Room0366LightPuzzleComplete = 13400,
-        /// Room 0366 sub_2AEF tells Lloyd that the other team has reached the inner area and asks him to regroup. After its remote-team and leader handling it writes 13500. Event_1_044D_r8 subsequently selects sub_2FA1; the full roster has not yet been restored at this assignment.
+        /// The other team reaches the inner area and asks Lloyd to regroup. The party is still
+        /// split.
         RegroupCallComplete = 13500,
-        /// Room 0366 sub_2FA1 performs the pedestal/door sequence and restores the saved party roster from bytes 0x0150..0x0155, then writes 13600. Entry uses >=13600 for the reunited setup. This is before the guardian and Remiel seal-release conversation, not a completed seal or Light pact.
+        /// The pedestal and door sequence restores the saved party. From 13600 onward, the
+        /// party enters together.
         PartyReunited = 13600,
-        /// Guardian room 0369 entry calls sub_09A4 when LightSealProgress <=20000 and LightSealGuardianDefeated is clear. The helper runs formation 15 and the seal-release scene before writing 21000. This inclusive bound has no recovered constant setter and is distinct from Water's equal-valued aftermath marker.
+        /// The guardian encounter requires progress at or below 20000 and the guardian defeat
+        /// flag clear.
         GuardianEntryUpperBound = 20000,
-        /// Guardian room 0369 sub_09A4 runs formation 15, the altar prayer, Luna's request for Aska and Remiel's angel-progress-dependent blessing. It writes 21000 after those conversations, before its common helper and LightSealGuardianDefeated bit. Second/third/final-pre-Tower dialogue remains conditional; this does not establish a Luna/Aska pact.
+        /// The battle, altar prayer, Luna's request for Aska and Remiel's blessing precede the
+        /// guardian defeat flag. Colette's angel progress determines the dialogue. The Luna and
+        /// Aska pact comes later.
         SealReleaseConversationComplete = 21000,
-        /// Library 0362 event_1_0FA0_r18 runs formation 17 and Sheena's other-world/escape conversation, then writes 22000 before its common helper and TowerOfManaSheenaEncounterSeen bit. SheenaEncounterBoltzmanBookVariantSelected chooses the introduction independently; the value is separate from the earlier silent exterior cutaway.
+        /// After the library battle, the party discusses Sheena's other world and she escapes
+        /// before the encounter flag is set. The Boltzman book route affects the introduction.
         SheenaBattleConversationComplete = 22000,
-        /// Exterior 0361 sub_3A96 plays the angel-progress-dependent post-seal illness discussion, agrees to rest and writes 30000 before transfer to camp 0522. The seal ordinal and Sheena-presence variants remain conditional. This assignment does not mean the night conversation has completed.
+        /// The party discusses Colette's illness and agrees to rest before leaving for camp.
+        /// The seal order and Sheena's presence affect the conversation.
         AngelNightCampPending = 30000,
-        /// Camp 0522 sub_065F and retained camp 0240 sub_0048 update Colette's angel progression, advance LightSealProgress from 30000 to 31000 and return to the Tower of Mana exterior. Camp 0240 preserves its assignment-in-condition quirk. A Light pact and its later main-story progression remain separate.
+        /// The night at camp advances Colette's angel progress and returns the party to the
+        /// Tower of Mana.
         PostSealAngelNightComplete = 31000,
-        /// Library 0362 entry accepts PartyReunited..99999 for its reunited scenery setup and TeamSelectionLocked bit. This inclusive reader bound has no recovered constant setter. Room 0366's guardian-room access uses a different, wider upper bound.
+        /// From reunion through 99999 inclusive, the library restores the reunited party's
+        /// surroundings and locks team selection.
         LibraryReunitedSetupUpperBound = 99999,
-        /// Room 0366 event_2_0BC0_r6 permits transfer to guardian room 0369 for PartyReunited..999999, after the room helper and camera setup. The other branch displays the blocked response. Preserve this wider inclusive bound separately from library 0362's 99999; neither is an additional completed seal or pact.
+        /// The guardian room is accessible from reunion through 999999 inclusive, beyond the
+        /// library's limit of 99999. Outside this range the way is blocked.
         GuardianRoomAccessUpperBound = 999999,
     }
 }
 
 ids! {
-    /// GlobalId::BoltzmansBookRouteA, word 0xd0; distinct from book ownership and Pietro's cure.
+    /// Sophia's invitation and the search for the Tower Key. Book ownership and Pietro's cure
+    /// are tracked separately.
     pub enum BoltzmanTowerKeyStage: u32 {
-        /// Hima 0300 entry requires main story before PalmacostaFirstArrivalComplete and this word zero before the Sheena/Sophia exchange and private invitation in sub_0E8C/sub_1294. It then writes 1000. Three later Hima dialogue readers distinguish zero from nonzero without proving book or key ownership.
+        /// Sheena and Sophia meet in Hima if the party arrives before completing its first
+        /// visit to Palmacosta.
         BeforeSophiaInvitation = 0,
-        /// Hima 0300 entry calls sub_0E8C and sub_1294, sets SophiaPrivateDiscussionInvited and writes 1000. Both friendship-choice branches invite the party to hear Sophia privately. The inn welcome, actual explanation of Pietro and acceptance bit occur later.
+        /// Both friendship choices lead to Sophia's invitation to speak privately.
         SophiaPrivateDiscussionInvited = 1000,
-        /// Hima 0303 event_0_00C8_r5 at 1000 has Sophia welcome the party to the inn, then writes 2000. Hima 0304 entry later selects sub_01FF at this value under the original early-story condition. This is not yet proof that the Pietro/Boltzman explanation has played.
+        /// Sophia welcomes the party to the inn before explaining Pietro's curse.
         SophiaInnWelcomeComplete = 2000,
-        /// Hima 0304 sub_01FF explains cursed Pietro and Boltzman, retains the separate help-choice bit, then writes 3000 on the LightSealProgress-zero branch after directions to the tower and Luin. The alternative 10000 path handles an already introduced tower. This marker does not imply acceptance of the separate healing request or possession of the book.
+        /// Sophia explains Pietro's curse and directs the party to the Tower of Mana and Luin
+        /// if the tower is still unfamiliar. Agreeing to help is optional.
         TowerSearchPlannedBeforeFirstVisit = 3000,
-        /// Hima 0304 sub_01FF writes 10000 after the already-visited-tower/Luin-key discussion. Tower 0361 sub_1DAA also advances 3000 to 10000 at its START, before the introduction and lock/key branches. Preserve that early write and the branch for an already possessed key; this phase does not guarantee any particular inquiry dialogue played.
+        /// The inquiry begins on reaching the tower, before checking the lock or the key. If
+        /// the party has visited the tower, Sophia's explanation leads straight here.
         TowerKeyInquiryPhase = 10000,
-        /// Luin church 0465 sub_018B says Pastor Piccaring holds the key and is on pilgrimage; the party agrees to follow him. It writes 20000 before the common helper and separate PiccaringPilgrimageLearned bit. The optional Pietro-help response remains independent of this progress word.
+        /// The party learns at Luin's church that Pastor Piccaring has the key and is on
+        /// pilgrimage.
         PiccaringPilgrimageLearned = 20000,
-        /// Asgard 0029 event_0_00D1_r23 at 20000 has the NPC say Pastor Piccaring went on pilgrimage to Balacruf Mausoleum, then writes 30000. This names learning his destination, not arriving there, obtaining the Tower Key or receiving Boltzman's Book.
+        /// In Asgard the party learns that Piccaring went to Balacruf Mausoleum.
         PiccaringBalacrufDestinationLearned = 30000,
-        /// Balacruf 0507 event_0_00CE_r18 grants the Tower Key before writing
-        /// 40000 and sets TowerKeyReceivedFromBalacrufPastor later. The synopsis
-        /// update also checks LightSealProgress >= 1001. Current inventory,
-        /// Boltzman's Book receipt and Pietro's cure are separate checks.
+        /// Piccaring gives the party the Tower Key at Balacruf. The synopsis also requires
+        /// Light Seal progress of at least 1001.
         TowerKeyReceivedFromPiccaring = 40000,
     }
 }
 
 ids! {
-    /// GlobalId::BoltzmansBookRouteB, word 0xd4; distinct from book ownership and Pietro's cure.
+    /// Sophia's account of Pietro's fate and the bargain to enter the ranch.
     pub enum PietroInfiltrationStage: u32 {
-        /// Hima 0303 sub_02D4 has Sophia say Pietro passed away, deny belongings and give his grave location, then writes 11000 after restoration. The later grave scene reveals Pietro alive and exposes her lie. Name the report rather than an actual death; ranch-route and subsequent grave-trigger conditions remain separate.
+        /// Sophia claims Pietro died and gives directions to his grave, where the party later
+        /// finds him alive.
         SophiaReportedPietroDead = 11000,
-        /// Hima 0300 event_1_07D8_r9 at 11000 calls sub_165B: Pietro is alive, Sophia agrees to help infiltrate the ranch in exchange for curing him, explains the blocked escape route and grants Desian Orb. After the helper returns, the caller sets SophiaBoltzmanBookQuestExplained and writes 12000. The healing bargain has been agreed, not fulfilled; book receipt and Pietro's cure remain separate.
+        /// Sophia offers help infiltrating the ranch in exchange for curing Pietro. She
+        /// explains the blocked escape route and gives the party the Desian Orb.
         RanchInfiltrationDealAgreed = 12000,
     }
 }
 
 ids! {
-    /// GlobalId::AsgardRanchFirstPartRouteA, word 0xd8; first infiltration before the separate AsgardRanch word.
+    /// First Asgard ranch infiltration when the party sees Luin's ruins before completing its
+    /// first visit to Palmacosta.
     pub enum AsgardRanchEarlyRouteStage: u32 {
-        /// Luin 0447 entry plays the ruined-city reaction and sets LuinDestructionWitnessed, then advances the selected route to 1000 if lower. The main-story cutoff PalmacostaFirstArrivalComplete selects the early or later route. Other Luin introduction and reconstruction words remain independent.
+        /// The party sees Luin in ruins. Rebuilding progress is tracked separately.
         LuinDestructionWitnessed = 1000,
-        /// Luin 0448 entry handles the attack-aftermath introduction and route-dependent Sheena conversation, including the original optional join responses, then writes 2000 in the route selected by the main-story cutoff. Ranch 0208 debug presets also select 2000 directly. This does not guarantee that Sheena joined or that a ranch infiltration has begun.
+        /// The party discusses the attack with Sheena. Her decision to join is separate.
         LuinAftermathIntroductionComplete = 2000,
-        /// Ranch exterior 0208 sub_0780 proposes disguising the party as Desians and hiding behind the trees to ambush the patrol. It advances this route from 2000 to 11000 after the discussion. The patrol battle and uniform preparation remain later phases.
+        /// The party plans to hide behind the trees, ambush the patrol and steal Desian
+        /// uniforms.
         DesianDisguiseAmbushPlanAgreed = 11000,
-        /// Ranch 0209 sub_0098 runs formation 27, discusses returning to Luin before discovery and advances this route from 11000 to 12000. Camp 0522 and retained 0241 subsequently handle the usable uniform and Raine disguise. This value does not mean that the camp preparation is finished.
+        /// After the patrol battle, the party discusses returning to Luin before anyone
+        /// notices.
         PatrolAmbushBattleAftermath = 12000,
-        /// Camp 0522 entry calls sub_38CA at 12000, where Raine takes the usable female Desian uniform and everyone else will pose as prisoners, then advances this route to 21000 before returning to 0208. Retained camp 0241 sub_0103 and exterior 0208 debug presets also write it. The gate bluff is still a separate scene.
+        /// At camp, Raine takes the one usable uniform. The others will pose as prisoners.
         RaineDisguisePreparationComplete = 21000,
-        /// Ranch exterior 0208 sub_0CF6 has disguised Raine present the wanted Lloyd as a captured criminal and obtain permission to enter. It advances this route from 21000 to 31000 before its common helper. The interior establishing cutaway and Botta/Kvar encounters occur later.
+        /// Disguised as a Desian, Raine gains entry by presenting Lloyd as a wanted criminal.
         WantedPrisonerGateBluffComplete = 31000,
-        /// Ranch 0213 entry at 31000 runs sub_1C8B: camera movement establishes the interior, then this route advances to 31500 before transfer to 0211. The cutaway has no dialogue and is not a completed Botta encounter or a defeated Kvar.
+        /// A silent cutaway shows the ranch interior before the party meets Botta.
         InnerRanchArrivalCutawayComplete = 31500,
-        /// Ranch 0211 sub_0F0D has Colette hear voices and warn the party, then advances this route from 31500 to 32000 BEFORE Botta appears, retreats in the presence of Kratos, and Kvar confronts the party. Preserve that early assignment rather than treating it as a completed confrontation.
+        /// Colette warns the party about voices just before Botta appears.
         VoicesBeforeBottaEncounterHeard = 32000,
-        /// Ranch 0211 sub_0F0D runs the Botta/Kratos exchange, Kvar revealing the Angelus Project and Colette helping the party leave the room. It advances this route from 32000 to 33000 near the end, before its common helper and the 0213 scene. The later Exsphere-host revelation and escape from the ranch remain separate.
+        /// Botta retreats at the sight of Kratos. Kvar reveals the Angelus Project and Colette
+        /// helps the party escape the room.
         BottaKvarRoomEscapeComplete = 33000,
-        /// Ranch 0213 sub_1D96 has Kvar reveal Exsphere cultivation, Anna and the Key Crest-less transformation. Sheena uses her final Guardian to get the party out under both Sheena-presence variants. The route advances from 33000 to 34000 after that scene. This is not a won Kvar boss battle or proof of a newly joined Sheena.
+        /// Kvar explains Exsphere cultivation, Anna's fate and the danger of losing a Key
+        /// Crest. Sheena uses her final Guardian to get everyone out, even if she hasn't
+        /// joined.
         ExsphereOriginsAndSheenaEscapeComplete = 34000,
-        /// Ranch exterior 0208 sub_1274 thanks Sheena and agrees to return to Luin, then advances this route from 34000 to 35000. The camp Exsphere discussion and Luin aftermath follow. The later second-infiltration word GlobalId::AsgardRanch remains separate.
+        /// The party thanks Sheena and agrees to return to Luin.
         ReturnToLuinAfterEscapeAgreed = 35000,
-        /// Camp 0522 sub_3BC0 and retained 0241 offer the original Exsphere-response choice. The rejection/private-reflection branch calls sub_40B1 or sub_148D, where Kratos discusses being useful to someone who can end the cycle, then advances this route from 35000 to 40000. The agreement branch can return to Luin at 35000 instead; preserve both aftermath entry phases.
+        /// Rejecting the use of Exspheres leads to a private talk with Kratos about ending the
+        /// cycle. Agreeing lets the party return to Luin at 35000.
         KratosPrivateExsphereDiscussionComplete = 40000,
-        /// The early route has no recovered constant setter at 41000. House of Salvation 0084 and Luin 0448 compare below it for NPC dialogue, Hima 0300 tests >=41000, and Luin's Pietro-hint NPC also accepts exact 41000. Normal early-route aftermath advances from 35000 or 40000 directly to 50000. This names the retained reader boundary, not an invented early-route event.
+        /// Dialogue changes at 41000 in Luin, Hima and the House of Salvation. This route
+        /// normally skips from 35000 or 40000 to 50000.
         PostEscapeNpcDialogueBoundary = 41000,
-        /// Luin 0448 entry accepts 35000 or 40000, handles the Exsphere aftermath and conditionally joins Sheena, restores the party through sub_40F2 and writes the early route to 50000. Ranch 0217 has a retained party debug preset at the same value. Luin exits later decide to return to Hima using a separate bit without changing this word. It is earlier than the later route's equal-valued Hima decision.
+        /// On return at 35000 or 40000, the party discusses Exspheres and Sheena may join. The
+        /// later decision to visit Hima leaves this stage unchanged.
         LuinEscapeAftermathComplete = 50000,
     }
 }
 
 ids! {
-    /// GlobalId::AsgardRanchFirstPartRouteB, word 0xdc; first infiltration before the separate AsgardRanch word.
+    /// First Asgard ranch infiltration when the party sees Luin's ruins after completing its
+    /// first visit to Palmacosta.
     pub enum AsgardRanchLaterRouteStage: u32 {
-        /// Luin 0447 entry plays the ruined-city reaction and sets LuinDestructionWitnessed, then advances the selected route to 1000 if lower. The main-story cutoff PalmacostaFirstArrivalComplete selects the early or later route. Other Luin introduction and reconstruction words remain independent.
+        /// The party sees Luin in ruins. Rebuilding progress is tracked separately.
         LuinDestructionWitnessed = 1000,
-        /// Luin 0448 entry handles the attack-aftermath introduction and route-dependent Sheena conversation, including the original optional join responses, then writes 2000 in the route selected by the main-story cutoff. Ranch 0208 debug presets also select 2000 directly. This does not guarantee that Sheena joined or that a ranch infiltration has begun.
+        /// The party discusses the attack with Sheena. Her decision to join is separate.
         LuinAftermathIntroductionComplete = 2000,
-        /// Ranch exterior 0208 sub_0780 proposes disguising the party as Desians and hiding behind the trees to ambush the patrol. It advances this route from 2000 to 11000 after the discussion. The patrol battle and uniform preparation remain later phases.
+        /// The party plans to hide behind the trees, ambush the patrol and steal Desian
+        /// uniforms.
         DesianDisguiseAmbushPlanAgreed = 11000,
-        /// Ranch 0209 sub_0098 runs formation 27, discusses returning to Luin before discovery and advances this route from 11000 to 12000. Camp 0522 and retained 0241 subsequently handle the usable uniform and Raine disguise. This value does not mean that the camp preparation is finished.
+        /// After the patrol battle, the party discusses returning to Luin before anyone
+        /// notices.
         PatrolAmbushBattleAftermath = 12000,
-        /// Camp 0522 entry calls sub_38CA at 12000, where Raine takes the usable female Desian uniform and everyone else will pose as prisoners, then advances this route to 21000 before returning to 0208. Retained camp 0241 sub_0103 and exterior 0208 debug presets also write it. The gate bluff is still a separate scene.
+        /// At camp, Raine takes the one usable uniform. The others will pose as prisoners.
         RaineDisguisePreparationComplete = 21000,
-        /// Ranch exterior 0208 sub_0CF6 has disguised Raine present the wanted Lloyd as a captured criminal and obtain permission to enter. It advances this route from 21000 to 31000 before its common helper. The interior establishing cutaway and Botta/Kvar encounters occur later.
+        /// Disguised as a Desian, Raine gains entry by presenting Lloyd as a wanted criminal.
         WantedPrisonerGateBluffComplete = 31000,
-        /// Ranch 0213 entry at 31000 runs sub_1C8B: camera movement establishes the interior, then this route advances to 31500 before transfer to 0211. The cutaway has no dialogue and is not a completed Botta encounter or a defeated Kvar.
+        /// A silent cutaway shows the ranch interior before the party meets Botta.
         InnerRanchArrivalCutawayComplete = 31500,
-        /// Ranch 0211 sub_0F0D has Colette hear voices and warn the party, then advances this route from 31500 to 32000 BEFORE Botta appears, retreats in the presence of Kratos, and Kvar confronts the party. Preserve that early assignment rather than treating it as a completed confrontation.
+        /// Colette warns the party about voices just before Botta appears.
         VoicesBeforeBottaEncounterHeard = 32000,
-        /// Ranch 0211 sub_0F0D runs the Botta/Kratos exchange, Kvar revealing the Angelus Project and Colette helping the party leave the room. It advances this route from 32000 to 33000 near the end, before its common helper and the 0213 scene. The later Exsphere-host revelation and escape from the ranch remain separate.
+        /// Botta retreats at the sight of Kratos. Kvar reveals the Angelus Project and Colette
+        /// helps the party escape the room.
         BottaKvarRoomEscapeComplete = 33000,
-        /// Ranch 0213 sub_1D96 has Kvar reveal Exsphere cultivation, Anna and the Key Crest-less transformation. Sheena uses her final Guardian to get the party out under both Sheena-presence variants. The route advances from 33000 to 34000 after that scene. This is not a won Kvar boss battle or proof of a newly joined Sheena.
+        /// Kvar explains Exsphere cultivation, Anna's fate and the danger of losing a Key
+        /// Crest. Sheena uses her final Guardian to get everyone out, even if she hasn't
+        /// joined.
         ExsphereOriginsAndSheenaEscapeComplete = 34000,
-        /// Ranch exterior 0208 sub_1274 thanks Sheena and agrees to return to Luin, then advances this route from 34000 to 35000. The camp Exsphere discussion and Luin aftermath follow. The later second-infiltration word GlobalId::AsgardRanch remains separate.
+        /// The party thanks Sheena and agrees to return to Luin.
         ReturnToLuinAfterEscapeAgreed = 35000,
-        /// Camp 0522 sub_3BC0 and retained 0241 offer the original Exsphere-response choice. The rejection/private-reflection branch calls sub_40B1 or sub_148D, where Kratos discusses being useful to someone who can end the cycle, then advances this route from 35000 to 40000. The agreement branch can return to Luin at 35000 instead; preserve both aftermath entry phases.
+        /// Rejecting the use of Exspheres leads to a private talk with Kratos about ending the
+        /// cycle. Agreeing lets the party return to Luin at 35000.
         KratosPrivateExsphereDiscussionComplete = 40000,
-        /// Luin 0448 entry accepts 35000 or 40000, handles the Exsphere aftermath
-        /// and conditional Sheena join, restores the party through sub_4161 and
-        /// sets the later route to 41000. Synopsis updates and NPC scripts read
-        /// this phase before the exit's Pietro/Hima decision. The early route
-        /// uses 50000 for its corresponding aftermath.
+        /// On return at 35000 or 40000, the party discusses Exspheres and Sheena may join. The
+        /// early route reaches 50000 at this point.
         LuinEscapeAftermathComplete = 41000,
-        /// Luin 0447 and 0448 exit events at later-route 41000 discuss heightened ranch security, Sheena identifies Pietro in Hima and the party agrees to go there. They advance this word to 50000 and set PietrosHimaLocationLearned at their original different positions around restoration. Hima's Sophia report and subsequent infiltration bargain use the separate PietroInfiltrationStage word. The early route's 50000 is written before its Hima decision.
+        /// On leaving Luin the party discusses tighter ranch security. Sheena identifies Pietro
+        /// in Hima and the party agrees to visit him.
         HimaPietroVisitAgreed = 50000,
     }
 }
 
 ids! {
-    /// GlobalId::PalmacostaRanchAssaultRoute; original progress is independent of other quest words.
+    /// Palmacosta crisis when the party attacks the ranch first.
     pub enum PalmacostaRanchAssaultStage: u32 {
-        /// Palmacosta 0200 sub_0091 writes this after choosing to attack the ranch despite Neil's trap warning. The Neil-assault conversation-pending bit and the main-story trap-response stage remain separate writes.
+        /// The party chooses to attack despite Neil's warning about a trap.
         AssaultChosen = 1000,
-        /// Ranch 0198 sub_0A17: Neil asks to accompany the assault, Lloyd agrees and the party discusses preparation and the inability to leave. This precedes opening the entrance doors, and clears the separate pending-conversation bit.
+        /// Neil asks to accompany the assault. Lloyd agrees and the party discusses
+        /// preparations before entering.
         NeilAssaultEscortAgreed = 1100,
-        /// Both 0198 door interactions animate opposite scenery-node pairs, despawn actors 250/401 and then write this. Preserve the two original animation-resource slot pairs and the shared phase.
+        /// Opening either entrance door advances the assault.
         RanchEntranceOpened = 1200,
-        /// Ranch 0204 sub_05BF assigns Neil and the arriving army to free the captives while the party rescues Chocolat. The conditional Blue Card flag/item grant precedes this route update. It does not mean every captive has already evacuated.
+        /// Neil and the army will free the captives while the party rescues Chocolat. Any Blue
+        /// Card award comes first.
         NeilCaptiveRescuePlanAgreed = 2000,
-        /// Ranch 0206 sub_0E07 runs formation 20, has Chocolat thank the party and agree to guide them toward the control room, then advances the assault word here. The 0207 debug menu also directly selects this phase before the next scene.
+        /// After the battle, Chocolat thanks the party and offers to guide them to the control
+        /// room.
         ChocolatRescuedAndGuiding = 3000,
-        /// Ranch 0207 sub_02E1 writes this at its start, before the control-room dialogue and Magnius revealing the surrounding guards. Debug choices in 0201/0207 also write it directly. It is not the later captive-projector observation or a won battle.
+        /// The ambush begins before Magnius reveals the guards surrounding the party.
         ControlRoomAmbushStarted = 4000,
-        /// Ranch 0201 sub_1052 explains the distant-image projector and shows Neil and the captives trapped, then advances from ControlRoomAmbushStarted. The following Chocolat abduction and guard battle occur later.
+        /// The projector shows Neil and the captives trapped. Chocolat's abduction follows.
         CaptiveTrapProjectionSeen = 4100,
-        /// Ranch 0207 sub_0EF4 marks ChocolatTakenByMagnius, runs formation 21 and advances here from CaptiveTrapProjectionSeen before calling the Magnius confrontation. The Pass award in this helper is conditional on the Dorr-route word, not a reward implied by this assault phase.
+        /// The party fights the guards after Magnius takes Chocolat. The Pass award here
+        /// depends on the Dorr route.
         ChocolatAbductionGuardBattleAftermath = 5000,
-        /// Ranch 0207 sub_2A3C advances to this at its start, before Magnius's challenge and formation 22. Preserve this early write rather than interpreting it as proof of a defeated boss.
+        /// The confrontation begins before Magnius challenges the party to battle.
         MagniusConfrontationStarted = 6000,
-        /// Ranch 0207 sub_2A3C writes this after formation 22 and Magnius's defeat conversation, before the Chocolat-removal cutaway in 0198. The cutaway has a separate completion value.
+        /// Magnius has lost the battle. The cutaway showing Chocolat's removal follows.
         MagniusBattleAftermath = 6100,
-        /// Ranch 0198 sub_1A09 shows Chocolat escorted away by guards, including the guard strike and Lloyd's offscreen Dammit line. It writes this after the cutaway fade and before returning to 0207. The 0207 debug menu can select the same phase directly.
+        /// The cutaway ends after the guards escort Chocolat away.
         ChocolatRemovalCutawayComplete = 6200,
-        /// Ranch 0207 sub_348F opens the captive route, discusses dangerous Exspheres and Dirk, starts the ten-minute self-destruct escape and plays Rodyle's Magnius cutaway before this write. Neil's later confirmation that the captives reached Palmacosta is a separate phase.
+        /// The escape route opens and the ten-minute countdown starts. This stage follows
+        /// Rodyle's scene with Magnius.
         SelfDestructEscapeActive = 7000,
-        /// Ranch 0198 sub_1612: Neil says the captives have all been moved to Palmacosta and the party warns him about the explosion, then this is written. The party's own escape aftermath in 0199 still follows.
+        /// Neil confirms that all captives have reached Palmacosta. The party warns him about
+        /// the explosion.
         NeilCaptiveEvacuationConfirmed = 8000,
-        /// Ranch 0199 sub_04F1: after the escape, Neil agrees to contact Dirk about Exsphere removal and asks to accompany the party to confront Dorr. This intermediate write is immediately followed by DorrVisitAfterRanchReady; preserve both original assignments.
+        /// After escaping, Neil agrees to contact Dirk about Exsphere removal and asks to join
+        /// the party to confront Dorr.
         NeilDorrVisitJoinAgreed = 9000,
-        /// Ranch 0199 sub_04F1 writes this immediately after NeilDorrVisitJoinAgreed, before restoration. It marks the post-ranch journey to Dorr, and is the authored terrain's assault-route destroyed-ranch threshold. Dorr's confrontation and farewell have not yet completed.
+        /// The journey to Dorr begins immediately after Neil's request. The world map now shows
+        /// the destroyed ranch.
         DorrVisitAfterRanchReady = 10000,
-        /// Palmacosta 0066 event 2000 calls sub_019D: Dorr explains Clara, Kilia is exposed, formation 19 runs, Dorr asks for help and the Pass is granted. The helper returns before this write. The optional Clara response and the later Neil farewell remain distinct.
+        /// Dorr explains Clara's fate and the party battles Kilia and receives the Pass.
+        /// Helping Clara remains optional.
         DorrKiliaConfrontationComplete = 14000,
-        /// Palmacosta 0065 sub_22A6: Neil discusses reorganizing the government, the party vows to find Chocolat and their farewell concludes before this phase and the main PalmacostaCrisisAftermath stage. This is the assault-first route's final aftermath, separate from Dorr-first ranch progression.
+        /// Neil discusses reorganizing the government and the party vows to find Chocolat
+        /// before saying farewell.
         CrisisAftermathComplete = 15000,
     }
 }
 
 ids! {
-    /// GlobalId::PalmacostaRanchDorrRoute; original progress is independent of other quest words.
+    /// Palmacosta crisis when the party investigates Dorr first.
     pub enum PalmacostaRanchDorrStage: u32 {
-        /// Palmacosta 0200 sub_0091 writes this after choosing to return to the city and investigate Dorr instead of attacking first. Neil stays to watch the ranch. The separate route-choice bit and main-story stage retain their original order.
+        /// The party returns to Palmacosta to investigate Dorr while Neil watches the ranch.
         DorrInvestigationChosen = 1000,
-        /// Ranch 0198 event_0_0064_r13 calls sub_10C1 for 1000..4000: Neil says he will wait for the party's return. The exact 5000 branch instead begins the card-key infiltration discussion. This is the inclusive pre-card-key dialogue bound, with no recovered constant setter at 4000.
+        /// From 1000 through 4000, Neil promises to wait for the party. At 5000 he discusses
+        /// the Card Key.
         NeilWaitBeforeCardKeyUpperBound = 4000,
-        /// Palmacosta 0066 event 2000 calls sub_28BB: Dorr's motive is revealed, Kilia's formation 19 runs, Dorr supplies the Card Key and passcode 3341, and the party resolves to rescue Chocolat. This is written after the helper. Helping Clara remains an optional response, not a fact implied by this value.
+        /// After the Kilia battle, Dorr supplies the Card Key and passcode 3341. The party
+        /// resolves to rescue Chocolat. Helping Clara remains optional.
         DorrConfrontationCardKeyReceived = 5000,
-        /// Ranch 0198 sub_0E46: Neil infers Dorr's fate, agrees to aid the Governor-General's last wish and Raine proposes using Dorr's key. This follows the dialogue and precedes the restoration helpers; it is not an assault-route stage or an evacuated ranch.
+        /// Neil agrees to honor Dorr's last wish and Raine suggests using the Card Key.
         NeilCardKeyInfiltrationAgreed = 6000,
-        /// Ranch 0204 sub_05BF assigns Neil and the army to free the captives while the party rescues Chocolat. The conditional Blue Card flag/item grant precedes the Dorr-route update from 6000 to 7000. The captives are not yet confirmed evacuated.
+        /// Neil and the army will free the captives while the party rescues Chocolat. Any Blue
+        /// Card award comes first.
         NeilCaptiveRescuePlanAgreed = 7000,
-        /// Ranch 0206 sub_0E07 runs formation 20, has Chocolat thank the party and agree to guide them to the control room, then advances the Dorr-route word from 7000 to 8000. The 0207 debug menu also directly selects 8000 before the following scene.
+        /// After the battle, Chocolat thanks the party and offers to guide them to the control
+        /// room.
         ChocolatRescuedAndGuiding = 8000,
-        /// Ranch 0207 sub_02E1 advances the Dorr-route word from 8000 at its start, before the control-room dialogue and Magnius revealing the surrounding guards. The later projector observation has its own 9100 phase; this is not a won battle.
+        /// The ambush begins before Magnius reveals the guards surrounding the party.
         ControlRoomAmbushStarted = 9000,
-        /// Ranch 0201 sub_1052 explains the distant-image projector and shows Neil and the captives trapped, then advances the Dorr word from 9000 to 9100. The 0207 debug menu can select this phase directly. The following Chocolat abduction and guard battle occur later.
+        /// The projector shows Neil and the captives trapped. Chocolat's abduction follows.
         CaptiveTrapProjectionSeen = 9100,
-        /// Ranch 0207 sub_0EF4 marks ChocolatTakenByMagnius, runs formation 21 and advances the Dorr word from 9100 before calling the Magnius confrontation. The original 9100 condition also enables the Pass award in this helper; the corresponding assault phase does not imply that reward.
+        /// The party fights the guards after Magnius takes Chocolat. Reaching the battle at
+        /// 9100 enables the Pass award.
         ChocolatAbductionGuardBattleAftermath = 10000,
-        /// Ranch 0207 sub_2A3C advances the Dorr word from 10000 at its start, before Magnius's challenge and formation 22. This is the confrontation start, not proof that the boss was defeated.
+        /// The confrontation begins before Magnius challenges the party to battle.
         MagniusConfrontationStarted = 11000,
-        /// Ranch 0207 sub_2A3C advances the Dorr word after formation 22 and Magnius's defeat conversation. The Chocolat-removal cutaway in 0198 follows and has its own completion value.
+        /// Magnius has lost the battle. The cutaway showing Chocolat's removal follows.
         MagniusBattleAftermath = 11100,
-        /// Ranch 0198 sub_1A09 shows Chocolat escorted away by guards, including the guard strike and Lloyd's offscreen Dammit line. It advances the Dorr word from 11100 after the cutaway fade, before returning to 0207. The direct 6200 debug preset belongs to the assault word, not this value.
+        /// The cutaway ends after the guards escort Chocolat away.
         ChocolatRemovalCutawayComplete = 11200,
-        /// Ranch 0207 sub_348F opens the captive route, discusses Exsphere removal and Dirk, starts the ten-minute self-destruct escape and plays Rodyle's Magnius cutaway. It then advances the Dorr word from 11200. Neil's later confirmation of captive evacuation remains separate.
+        /// The escape route opens and the ten-minute countdown starts. This stage follows
+        /// Rodyle's scene with Magnius.
         SelfDestructEscapeActive = 12000,
-        /// Ranch 0198 sub_1612: Neil says all captives have been moved to Palmacosta and the party warns him about the explosion, then advances the Dorr word from 12000. The party's own escape aftermath in 0199 still follows.
+        /// Neil confirms that all captives have reached Palmacosta. The party warns him about
+        /// the explosion.
         NeilCaptiveEvacuationConfirmed = 13000,
-        /// Ranch 0199 sub_04F1: after escaping, Neil hears the Exsphere-removal request for Dirk and promises to receive the party in Palmacosta. This intermediate marker is immediately followed by CrisisAftermathComplete; preserve both writes.
+        /// After escaping, Neil hears the request for Dirk's help with Exsphere removal and
+        /// promises to welcome the party in Palmacosta.
         RanchEscapeAftermathMarked = 14000,
-        /// Ranch 0199 sub_04F1 writes this immediately after RanchEscapeAftermathMarked, then writes the main PalmacostaCrisisAftermath stage. Dorr was confronted before the ranch on this route. Its timing differs from the assault word's equal-valued village farewell.
+        /// The crisis ends immediately after Neil's promise because the party already
+        /// confronted Dorr.
         CrisisAftermathComplete = 15000,
     }
 }
 
 ids! {
-    /// GlobalId::AsgardRanch; original progress is independent of other quest words.
+    /// Second Asgard ranch infiltration using the Desian Orb.
     pub enum AsgardRanchStage: u32 {
-        /// Asgard ranch 0208 entry interaction 7003 tests this initial value before marking the transfer into 0211. It is the AsgardRanch word, separate from the two earlier Luin/Pietro route words and the main story.
+        /// The party has yet to enter the ranch with the orb.
         BeforeOrbEntry = 0,
-        /// Asgard 0208 sub_188C discusses Pietro's mechanism and Desian Orb, then writes this before transfer to 0211. The silent entry interaction also advances zero to this same phase before that transfer. It does not prove the later guard battle or team selection completed.
+        /// Entry begins with or without the discussion of Pietro's mechanism and the Desian
+        /// Orb.
         OrbEntryMarked = 1000,
-        /// Asgard 0211 sub_3676 runs formation 29 and writes this before displaying the ranch map, explaining the guard/conveyor systems and asking Lloyd to choose teams. It is the briefing start, not completed party assignment.
+        /// After the guard battle, the party studies the ranch map, guards and conveyors before
+        /// choosing teams.
         RanchMapBriefingStarted = 2000,
-        /// Asgard 0211 sub_4B04 completes the chosen and remaining members' reactions and the optional refresher explanation, then writes this before restoration. The 0213 debug menu also directly chooses this phase. The team-slot flags and subsequent puzzle state remain separate.
+        /// Both teams have been chosen and the optional refresher is over.
         TeamsAssigned = 3000,
-        /// Asgard 0212 terminal 3100 at TeamsAssigned asks to shut down the system that turns captives into monsters. Choosing Shutdown writes this before the in-progress/completed announcement. Preserve the original early write and the cancel paths.
+        /// Choosing shutdown advances the quest before the announcement about the system that
+        /// turns captives into monsters.
         MonsterProductionShutdownRequested = 3010,
-        /// Asgard 0213 sub_428B writes this only when all six LongRangeFireTarget400..405Cleared flags are set. These puzzle bits remain independent; the stage does not imply the support team has already deactivated both guard switches.
+        /// All six long-range fire targets are clear. The two guard switches are tracked
+        /// separately.
         ConveyorTargetsCleared = 3020,
-        /// Asgard 0214 trigger 6001 saves team/leader flags, changes the selected group and writes this before transferring to 0211 for the support team. The 0211 debug preset can also write it directly; do not infer the normal team-switch operations from that preset alone.
+        /// Control switches to the support team before their arrival scene.
         SupportTeamArrivalPending = 3100,
-        /// Asgard 0211 sub_0921 stages the support team's Let's get started / do our part lines, then writes this. Their following guard encounter, captive rescue and switch operations have separate phases.
+        /// The support team agrees to get started before encountering the guards.
         SupportTeamActivated = 3110,
-        /// Retained base 0210 sub_0826 and interaction 300 both advance here after their guard battles, using formations 30 and 1 respectively. Preserve the differing encounters and their shared continuation, rather than claiming all ranch guards were defeated.
+        /// Either support team guard encounter leads here.
         SupportTeamGuardBattleAftermath = 3200,
-        /// Asgard 0216 sub_0487 runs formation 30, the selected support leader identifies the party and tells captives to follow them, and the group departs before this write. The Dorr-route Chocolat/Iselia inquiry remains conditional. Guard-switch and transporter phases are still separate.
+        /// After the battle, the support leader tells the captives to follow. Asking about
+        /// Chocolat and Iselia depends on the Dorr route.
         CaptiveEvacuationStarted = 4000,
-        /// Asgard 0214 trigger 6001 at CaptiveEvacuationStarted displays Guard system operational / Transmission halted and the leader's blocked-system line. It writes this before transfer to 0215. This does not mean the guard switches have been deactivated.
+        /// The guard system blocks the transporter after evacuation begins.
         TransporterGuardSystemDenied = 4100,
-        /// Asgard 0215 entry advances the 4100 return here before transferring back to 0214. Its sub_0F0C also restores the attacking party/leader and writes this before the same destination. Preserve both entry paths and their different positions.
+        /// The party returns to the transporter after being denied access or switching back to
+        /// the attack team.
         TransporterReturnPending = 4200,
-        /// Asgard 0214 sub_0CE7: Lloyd says the transporter moved and calls out to Kvar, then writes this. The following travel and Kvar confrontation occur later; this value is not proof that Kvar was defeated.
+        /// Lloyd notices the transporter move and calls out to Kvar before the confrontation.
         KvarTransporterActivated = 5000,
-        /// Asgard 0208 sub_15C2 chooses Asgard rather than ruined Luin so Colette can rest, then writes this. It is the post-ranch rest departure and the authored blocked-ranch threshold; the inn humanity discussion remains a later phase.
+        /// The party chooses Asgard over ruined Luin so Colette can rest. The ranch is now
+        /// blocked.
         AsgardRestDepartureAgreed = 6000,
-        /// Asgard inn 0039 entry at 6000 calls sub_00FD: the party discusses Colette losing human sensations and her resolve to regenerate the world, with an optional Unicorn Horn suggestion. It clears the Sophia invitation bit and writes this before the following helper.
+        /// At the inn the party discusses Colette's lost sensations and resolve to regenerate
+        /// the world. The Unicorn Horn may come up. Sophia's invitation clears.
         ColetteHumanityDiscussionComplete = 11000,
-        /// Ranch 0213 entry accepts ConveyorTargetsCleared..999999 before hiding scenery nodes 21..41, distinct from the earlier 3000/3010 setup. This names that cleared-conveyor scenery reader's inclusive upper limit; it has no recovered constant setter or new ranch event.
+        /// The cleared conveyor scenery applies from 3020 through this value.
         ClearedConveyorSceneryUpperBound = 999999,
     }
 }
 
 ids! {
-    /// GlobalId::BookOfRegeneration; each quest word has an independent value domain.
+    /// The Palma Potion dispute and the search for the Book of Regeneration.
     pub enum BookOfRegenerationStage: u32 {
-        /// Hakonesia 0124 uses 0..9999 for Koton's pre-pursuit passage-fee dialogue and collection-touch response. The upper limit is one below HakonesiaImposterPursuitAgreed. Zero is the inclusive lower bound of those readers; no book-receipt event or constant setter at zero is asserted.
+        /// From 0 through 9999, Koton discusses the passage fee and reacts to the party
+        /// touching his collection.
         PrePursuitDialogueLowerBound = 0,
-        /// Palmacosta 0054 event 2001 writes this alongside the main PalmaPotionReplacementAgreed stage after Colette agrees to replace the imposters' potion. This quest word later tracks the book; it does not identify book possession.
+        /// Colette agrees to replace the imposters' potion in Palmacosta.
         PalmaPotionReplacementAgreed = 1000,
-        /// Palmacosta 0063 sub_22AA writes this after Desians threaten Chocolat and Cacao over gel prices, and the shop is restored. It is the shop encounter during the potion sequence, not a book handover.
+        /// Desians threaten Chocolat and Cacao over gel prices during the potion dispute.
         CacaoShopDesianThreatSeen = 2000,
-        /// Palmacosta 0054 event 2003 writes this after sub_207F's potion delivery, alongside the main PalmaPotionDelivered stage. The Dorr/pastor information flags then determine whether the same event can advance to the Hakonesia pursuit plan.
+        /// After delivery, information about Dorr and the pastor can lead directly to the
+        /// pursuit plan.
         PalmaPotionDelivered = 3000,
-        /// Five setting paths in Palmacosta 0054/0056/0065 identify the false Chosen and plan to pursue them to Hakonesia Peak for the Book of Regeneration. Their prior Dorr, pastor and potion conditions remain distinct. This is the pursuit plan, not Koton's later agreement to show the book.
+        /// The party identifies the false Chosen and agrees to pursue them to Hakonesia Peak
+        /// for the book.
         HakonesiaImposterPursuitAgreed = 10000,
-        /// Hakonesia 0124 event_0_00C9_r1 handles exact pursuit phase 10000 separately, then accepts 10001..39999 for sub_06F5: Koton asks for money and the Spiritua Statue. The first ordinary phase in that range is KotonStatueExchangeRequested. This inclusive reminder bound has no recovered setter at 10001.
+        /// Koton repeats his demand for money and the Spiritua Statue from 10001 through 39999.
+        /// At 10000 he gives a different response.
         StatueDemandReminderLowerBound = 10001,
-        /// Hakonesia 0124 sub_02F8: Koton says he bought the book from the Chosen and demands the House of Salvation's Spiritua Statue before he will consider showing it. The original restoration helper follows the write.
+        /// Koton says he bought the book from the Chosen and wants the House of Salvation's
+        /// Spiritua Statue before he will show it.
         KotonStatueExchangeRequested = 20000,
-        /// Salvation 0095 sub_16D8 and 0099 sub_144E reveal the displayed statue is a fake, locate the real one at Thoda and discuss freezing the geyser with Genis's magic. The 0095 branch can still lack Icicle; this phase does not prove that technique or statue has been obtained.
+        /// The displayed statue is a fake. The party plans to freeze Thoda's geyser to recover
+        /// the real one, even if Genis still lacks Icicle.
         ThodaStatueRecoveryPlanAgreed = 30000,
-        /// Thoda 0006 sub_30CC writes this after Genis's Icicle line and fade, before restoring control and spawning the timed retrieval events 7000/7100/7200. It persists afterward into Koton's exchange branch. This early write is not proof that the statue retrieval has already succeeded.
+        /// This phase starts after Genis mentions Icicle, before the timed retrieval, and lasts
+        /// until the exchange with Koton.
         ThodaStatueRetrievalPhase = 40000,
-        /// Hakonesia 0124 event 201 writes this after sub_0719 on the pre-Rheaird-departure branch. Koton accepts the statue in dialogue but explicitly only allows the party to read the book; Colette or Raine reads the seal passages. Preserve the separate late-conversation flag and later Golden Armor conditions; this is not an inventory grant of the book.
+        /// Before the Rheaird departure, Koton accepts the statue and lets Colette or Raine
+        /// read the seal passages. He keeps the book.
         BookConsulted = 50000,
-        /// Shared field scripts update the Book and Spiritua Statue synopsis
-        /// entries for HakonesiaImposterPursuitAgreed <= BookOfRegeneration
-        /// < 50001. This includes BookConsulted at 50000. No literal assignment
-        /// of 50001 was recovered.
+        /// The book and statue synopsis entries update from 10000 up to but excluding 50001,
+        /// including the consultation at 50000.
         ConsultationSynopsisUpperBound = 50001,
     }
 }
 
 ids! {
-    /// GlobalId::LinkiteTree; each quest word has an independent value domain.
+    /// The search for Aska and the revival of the Linkite Tree.
     pub enum LinkiteTreeStage: u32 {
-        /// Tower of Mana 0361 sub_539B tests zero separately from EarlyHospitalityReceived before its Aska/Nova search discussion. The zero branch says Nova was absent when the party met the family; the 500 branch instead identifies the zoologist and his family. NovaSearchSuggested independently selects the repeat reminder. This is the initial tracked caravan progress, with no claim that the family has never been encountered.
+        /// At the Tower of Mana, the party recalls that Nova was absent when they met his
+        /// family. A separate reminder tracks the search for Nova.
         BeforeCaravanProgress = 0,
-        /// Nova caravan 0243 entry before the first-seal departure phase calls sub_02A9's early rest invitation and hospitality flag, then writes 500. The full Nova family inquiry starts later at 10000.
+        /// Nova's family offers hospitality before departure for the first seal. The tower
+        /// discussion now identifies Nova as a zoologist.
         EarlyHospitalityReceived = 500,
-        /// Nova caravan 0243 entry after Ossa and the three retained 0239 destination branches call the Nova introduction and write this base. Nova explains the glowing bird and directs Lloyd to ask his family. Later first interviews add Sarah 1000, May 3000 and Alduin 6000 to this word.
+        /// After Ossa, Nova describes the glowing bird and asks Lloyd to question his family.
+        /// Each first interview adds to the total.
         FamilyInquiryStarted = 10000,
-        /// The standard family-inquiry base 10000 plus Sarah's first-interview addition 1000. Sarah explains the bird must live somewhere inaccessible on foot. Both caravan copies recognize this value when suppressing a duplicate Sarah interview; it is a computed combination, not a constant-written milestone.
+        /// Sarah says the bird must live somewhere inaccessible on foot. Her clue adds 1000.
         SarahClueCollected = 11000,
-        /// The standard inquiry base plus May's addition 3000. Her first interview grants a Linkite Nut and discusses its sound. Both caravan copies recognize this value when suppressing a duplicate May interview; later clue combinations have their own values.
+        /// May gives the party a Linkite Nut and describes its sound. Her interview adds 3000.
         MayNutReceived = 13000,
-        /// Computed as the inquiry base 10000 plus Sarah 1000 and May 3000. Both caravan copies test this combination in the Sarah and May repeat-interview gates. Preserve the additions and independent original item operation, rather than replacing them with a literal assignment.
+        /// Sarah and May have both answered, adding 4000 to the starting total.
         SarahClueAndMayNutCollected = 14000,
-        /// The standard inquiry base plus Alduin's addition 6000. He recounts the Ossa peak, strong wind, the tree-nut melody and the vanished tree. Both caravan copies recognize this value when suppressing a duplicate Alduin interview.
+        /// Alduin recalls the wind on Ossa peak, the melody of the nuts and the vanished tree.
+        /// His clue adds 6000.
         AlduinClueCollected = 16000,
-        /// Computed as inquiry base 10000 plus Sarah 1000 and Alduin 6000. Both caravan copies test this in their repeat-interview gates. It does not include May's nut interview and grant.
+        /// Sarah and Alduin have both answered. May's nut is still missing.
         SarahAndAlduinCluesCollected = 17000,
-        /// Computed as inquiry base 10000 plus Alduin 6000 and May 3000. Both caravan copies test this in their repeat-interview gates. It does not include Sarah's inaccessible-location clue.
+        /// Alduin and May have both answered. Sarah's clue is still missing.
         AlduinClueAndMayNutCollected = 19000,
-        /// The standard base 10000 plus Sarah 1000, May 3000 and Alduin 6000. Either caravan copy calls the summary helper when the last first interview reaches this exact sum. The requirements memo and later revival/flute plans are separate writes; preserve the original arithmetic and equality checks.
+        /// All three interviews bring the total to exactly 20000 and trigger the summary.
         FamilyCluesCollected = 20000,
-        /// Nova 0239 sub_0AA6 and 0243 sub_1433 write this on their no-Wing-Pack branch after Raine summarizes the inaccessible tree, melody, wind and revival problem. NovaAskaRequirementsRecorded is set separately. Obtaining Rheairds later does not by itself rewrite this quest word.
+        /// Without the Wing Pack, Raine summarizes the inaccessible tree, melody, wind and
+        /// revival problem. Obtaining Rheairds alone leaves this stage unchanged.
         InitialAskaRequirementsRecorded = 22000,
-        /// Linkite Tree 0523 sub_20BD identifies the dead tree and has Raine and Lloyd decide to return to Nova to reconfirm the information, then writes this. This is the request for a renewed discussion, not a revived tree or completed flute plan.
+        /// After finding the dead tree, Raine and Lloyd decide to check their information with
+        /// Nova.
         DeadTreeReconfirmationRequested = 22500,
-        /// Six Nova conversation paths write this after discussing the nut, Exsphere, Unicorn Horn and summon-spirit revival plan, when the flute-idea branch has not advanced to 30000. The party can still lack the tree location, Exsphere shard or Sylph pact; the separate flags and item checks remain authoritative.
+        /// The party discusses using the nut, an Exsphere, the Unicorn Horn and summon spirits.
+        /// They may still lack the tree's location, the shard or Sylph's pact.
         RevivalPlanRecorded = 25000,
-        /// Nine paths across both Nova copies and the tree scene write this after Lloyd proposes making a flute like Mithos's with Presea's help. They depend on the main PalmacostaMithosFluteDebriefComplete stage, but can still lack the tree or revival resources. This is a plan, not an ocarina grant or Aska pact.
+        /// After discussing Mithos's flute in Palmacosta, Lloyd proposes making a similar flute
+        /// with Presea's help. The party may still lack revival supplies.
         FluteConstructionPlanAgreed = 30000,
-        /// Linkite Tree 0523 event 100 writes this after the revival/construction helpers and the Linkite Ocarina item grant. The subsequent helper, field reload and Aska-related handling remain separate. This word also selects the restored-tree world model; it does not establish the Light pact.
+        /// The party receives the Linkite Ocarina after reviving the tree. The world map now
+        /// shows the restored tree. The Light pact is separate.
         LinkiteOcarinaReceived = 40000,
     }
 }
 
 ids! {
-    /// GlobalId::LuinRebuilding, word 0x00f8. Credited gald lives separately in
-    /// GlobalId::LuinDonationProgress (0x00fc); exit handlers apply queued goals.
+    /// Luin's rebuilding stages. Credited Gald accumulates separately. Leaving town applies one
+    /// pending funding goal at a time.
     pub enum LuinRebuildingStage: u32 {
-        /// Original Luin and world readers use equality with zero for the undamaged town. The authored world model also selects normal Luin below Ruined. This is the initial reconstruction word, not the main story or donation total.
+        /// The world map shows undamaged Luin below 1000.
         Undamaged = 0,
-        /// Original Luin entries treat 1000..3000 as ruins. Synopsis updates
-        /// use this lower bound. Camp 0522 sub_065F writes it when the updated
-        /// angel progress equals 201. Retained camp 0240 sub_0048 instead assigns
-        /// 201 inside its condition and consequently writes it on that path.
-        /// Pietro's pledge and the donation stages come later.
+        /// Luin falls into ruin when Colette's angel progress reaches 201. The ruins remain
+        /// through stage 3000.
         Ruined = 1000,
-        /// Hima 0304 event 201, after PietroHealed, writes this after Pietro vows to use his saved life to rebuild Luin. Luin creates Pietro from this threshold; the first reconstruction-fund conversation advances to ReconstructionFundActive.
+        /// After recovering in Hima, Pietro vows to rebuild Luin. The party can now find him in
+        /// Luin.
         PietroRebuildingPledgeHeard = 1500,
-        /// Pietro's first Luin fund conversation writes this at its start, before explaining the need for people and money or asking for a donation. Reaching 5000 credited gald only queues an update; leaving town then applies FundingGoal5000Applied.
+        /// Pietro starts explaining the fund before asking for the first donation.
         ReconstructionFundActive = 1600,
-        /// All eight retained Luin exit handlers advance from ReconstructionFundActive to this when the local RebuildingUpdateOnExitRequested bit is set. The donation helper queues that update at 5000 cumulative credited gald. The next goal is 17000; these numbers are credited totals, not rebuilding stage IDs or required single payments.
+        /// The fund has reached 5,000 Gald. The next goal is 17,000.
         FundingGoal5000Applied = 2000,
-        /// Luin exits advance from FundingGoal5000Applied to this after the queued 17000 credited-gald goal. The next goal is 38500. The original snapshot permits one rebuilding-phase transition per exit, with the separate donation counter and request bit unchanged.
+        /// The next goal is 38,500 Gald, which starts visible reconstruction.
         FundingGoal17000Applied = 3000,
-        /// Luin exits apply the queued 38500 credited-gald goal after FundingGoal17000Applied. Pietro's 10000..99999 dialogue says restoration is beginning little by little, and the entry switches to the early reconstruction layout. The next funding goal is 53500.
+        /// At 38,500 Gald, early reconstruction begins. The next goal is 53,500. Pietro
+        /// describes gradual progress through stage 99999.
         EarlyReconstructionStarted = 10000,
-        /// Luin exits advance from EarlyReconstructionStarted after the queued 53500 credited-gald goal. This remains within the early reconstruction layout/dialogue range. The next goal is 73500.
+        /// At 53,500 Gald, the town remains in early reconstruction. The next goal is 73,500.
         FundingGoal53500Applied = 11000,
-        /// Luin exits advance from FundingGoal53500Applied after the queued 73500 credited-gald goal. This remains within the early reconstruction range. The next goal is 98500.
+        /// The fund has reached 73,500 Gald. The next goal is 98,500.
         FundingGoal73500Applied = 12000,
-        /// Luin exits advance from FundingGoal73500Applied after the queued 98500 credited-gald goal. This remains within the early reconstruction range. The next goal is 133500, which enables work throughout the city.
+        /// The fund has reached 98,500 Gald. Work can begin throughout the city at 133,500.
         FundingGoal98500Applied = 13000,
-        /// Authored scripts/world/rules.sym preserves this existing model boundary between LuinRebuilding and Luin. No direct original field assignment or comparison at 40000 is recovered. This names that authored rendering threshold, not an additional normal rebuilding phase.
+        /// The world map switches from rebuilding to restored Luin at this threshold between
+        /// funding stages.
         WorldModelRestoredBoundary = 40000,
-        /// Luin exits apply the queued 133500 credited-gald goal after FundingGoal98500Applied. Pietro's 100000..199999 dialogue says work can begin in all districts. The next 173500 goal is additionally gated by main-story SylvarantGateReturnDebriefComplete.
+        /// At 133,500 Gald, Pietro announces work in all districts. Further progress requires
+        /// the debrief after returning through the Sylvarant Gate.
         AllDistrictsRebuilding = 100000,
-        /// Luin exits apply the queued 173500 credited-gald goal from AllDistrictsRebuilding. Its donation helper requires main-story SylvarantGateReturnDebriefComplete before queuing that goal. Pietro's dialogue says basic everyday functions are restored; the next goal is 218500.
+        /// The 173,500 Gald goal requires the Sylvarant Gate debrief. Basic services resume.
         BasicFunctionsRestored = 200000,
-        /// Luin exits apply the queued 218500 credited-gald goal from BasicFunctionsRestored. Pietro's dialogue says city functions are almost completely restored, with a little more to go. The next goal is 268500.
+        /// At 218,500 Gald, Pietro reports that city services are nearly back to normal.
         CityFunctionsNearlyRestored = 300000,
-        /// Luin exits apply the queued 268500 credited-gald goal from CityFunctionsNearlyRestored. Pietro announces that Luin has been rebuilt and separately explains the expansion plan under LuinExpansionPlanExplained. This phase does not imply that later expansion or statue funding is complete.
+        /// At 268,500 Gald, Pietro announces that Luin has been rebuilt. He explains expansion
+        /// separately.
         CityRebuilt = 400000,
-        /// Luin exits apply the queued 343500 credited-gald goal from CityRebuilt. Pietro describes the expansion as proceeding smoothly. The next goal is 443500, leading to the expanded-city statue phase.
+        /// At 343,500 Gald, expansion is underway. The next goal is 443,500.
         ExpansionInProgress = 500000,
-        /// Luin exits apply the queued 443500 credited-gald goal from ExpansionInProgress. Subsequent 448500, 453500 and 458500 credited-gald goals build Sheena, Lloyd and Raine statues through separate flags while this word remains unchanged. Pietro's final thanks also requires the Raine statue flag; this value alone does not mean all statues or thanks are complete.
+        /// At 443,500 Gald, the city is ready for statues. Totals of 448,500, 453,500 and
+        /// 458,500 add Sheena, Lloyd and Raine respectively without advancing this stage.
+        /// Pietro gives his final thanks once Raine's statue is in place.
         ExpandedCityStatuePhase = 600000,
-        /// Seven retained Luin transfer readers accept ExpansionInProgress..699999 and choose the expanded layouts 0455/0456/0457. The interval includes ExpandedCityStatuePhase; its upper endpoint has no recovered constant setter or additional reconstruction milestone. Statue flags and credited gald remain separate.
+        /// The expanded layouts apply from 500000 through 699999.
         ExpandedLayoutTransferUpperBound = 699999,
     }
 }
 
 ids! {
-    /// Reviewed bases used with a dynamic offset, separate from individual bits.
-    /// Darkness 0126 iterates 0..5 over flags 623..627 and actors 2301..2305.
+    /// Starting flags for groups of related story events.
     pub enum StoryFlagBase: u16 {
-        /// World entry explicitly clears offsets 0..50. These are reused by
-        /// unrelated scenes; no single scene meaning applies to the whole bank.
+        /// Entering the world clears this group of temporary flags shared by unrelated scenes.
         WorldResetSceneBank150 = 150,
+        /// Tracks the five shadows gathered in the Temple of Darkness.
         TempleOfDarknessGatheredShadows = 623,
-        /// Long-range map flags starting at 900. The sixteen mapping-service
-        /// copies set offsets 0..10 in their all-Sylvarant loop. Individual
-        /// region/stone identities and the native travel grid remain separate.
+        /// The mapping service unlocks all eleven Sylvarant map flags. Travel destinations are
+        /// tracked separately.
         LongRangeSylvarantBank = 900,
-        /// Long-range map flags starting at 911. The sixteen mapping-service
-        /// copies set only offsets 0..9: that loop leaves flags 921 and 922
-        /// untouched. This base does not mean every Tethe'alla flag was unlocked.
+        /// The mapping service unlocks the first ten Tethe'alla map flags, leaving the last two
+        /// unchanged.
         LongRangeTetheallaBank = 911,
-        /// Thirty persistent named-dog flags, 1214..1243. Completion helpers
-        /// count offsets 0..29 and award Colette's Dog Lover title only at 30
-        /// when it is not already owned. The retained Thoda debug setter can
-        /// set the whole bank without the individual dog-naming conversations.
+        /// Naming all thirty dogs earns Colette the Dog Lover title if she doesn't already have
+        /// it.
         DogNamingBank = 1214,
         WorldResetSceneBank1700 = 1700,
         WorldResetSceneBank1800 = 1800,
@@ -1219,760 +1211,1111 @@ ids! {
 
 ids! {
     pub enum StoryStage: u32 {
-        /// New-game settings sub_07E2 resets this word after the GRADE Shop and startup helper, immediately before entering Iselia 0340. This does not itself reset other globals or flags. Retained Ossa 0351 Normal and Mana 0361 route-A debug choices also write zero.
+        /// After the GRADE Shop, the story resets just before entering Iselia. This leaves other
+        /// flags and globals unchanged.
         NewGameStart = 0,
-        /// New-game settings sub_0428 writes this after the completion-data notice and session command 10, before opening save menu 9997. On entry this value selects sub_07E2's GRADE Shop/new-game flow. It identifies clear data, not proof that saving or GRADE purchases have already completed.
+        /// The completion notice appears before the save menu opens. Loading clear data leads to
+        /// the GRADE Shop and new game setup.
         GameClearData = 1,
-        /// Iselia 0340 sub_0DC0: the oracle light interrupts Raine's Day of Prophecy lesson, and she leaves to check the chapel while telling the pupils to stay and study. The stage is set after that classroom sequence, before the pastor warning and party escort.
+        /// The oracle's light interrupts Raine's Day of Prophecy lesson. She leaves to check the
+        /// chapel and tells the pupils to stay in class.
         DayOfProphecyClassInterrupted = 1000,
-        /// Iselia 0340 sub_29E3: after the dying pastor warns of the temple attack, both choices ultimately send Lloyd and Genis with Colette. Their party join and skit instructions precede this write. It is the escort departure from class, not receipt of the oracle.
+        /// After the dying pastor warns of the temple attack, either reply sends Lloyd and Genis
+        /// with Colette. They join the party and learn about skits before leaving class.
         ColetteFirstTempleEscortStarted = 2000,
-        /// Iselia 0332 sub_0925: Frank explains the Desians passed through the village to the temple, says Phaidra is preparing the ritual there, and agrees Lloyd and Genis may accompany Colette. Both prior classroom dialogue variants converge before this stage.
+        /// Frank says the Desians passed through Iselia on their way to the temple, where Phaidra
+        /// is preparing the ritual. He agrees that Lloyd and Genis may go with Colette.
         FrankTempleAttackWarningHeard = 2500,
-        /// Iselia 0332 sub_0F32: the party completes formations 1 and 2, discusses Lloyd's Exsphere, magical versus physical enemies, and target selection, then sets this before proceeding to the temple. This is the pair of first outdoor combat tutorials, separate from the later Training Manual.
+        /// The two outdoor combat tutorials cover Lloyd's Exsphere, magical and physical enemies,
+        /// and target selection. The party receives the Training Manual later.
         IseliaFirstCombatTutorialsComplete = 3000,
-        /// Martel 0306 sub_023B: after seeing the temple's light and commotion, the applicable pastor/escort dialogue and final approach complete before this write. The Botta confrontation and Kratos hiring occur afterward.
+        /// The party reaches Martel Temple amid the light and commotion, before confronting Botta.
         MartelTempleApproachComplete = 101000,
-        /// Martel 0306: after the entrance battles and Botta's retreat, Phaidra hires Kratos to guard Colette through the oracle trial. Both Lloyd reply choices permit him and Genis to accompany them. sub_2E06 and its caller both write this same stage; keep the duplicate writes.
+        /// After Botta retreats, Phaidra hires Kratos to guard Colette during the oracle trial.
+        /// Either reply lets Lloyd and Genis accompany them.
         KratosHiredForOracleTrial = 103000,
-        /// Martel 0307 sub_0CD3: Kratos criticizes Lloyd's self-taught swordplay; the basic manual topics are marked learned and the Training Manual item is awarded before this stage. It precedes the golem and Sorcerer's Ring sequences.
+        /// Kratos criticizes Lloyd's self-taught swordplay. The party learns the basic topics and
+        /// receives the Training Manual before facing the golem.
         TrainingManualReceived = 104000,
-        /// Martel 0308 sub_0F17: the first golem battle and falling-block explanation precede this stage and MartelTempleGolemPuzzleStarted flag. The retained camera/debug interaction also forces the same stage for its create/remove-golem menu, so the stage does not assert a currently live golem.
+        /// The first golem battle and the explanation of falling blocks introduce the puzzle. A
+        /// golem need not be present at this stage.
         MartelTempleGolemPuzzleStarted = 105000,
-        /// Martel 0308 block monitor advances from 105000 only when floor-block flags 5003 and 5004 are both set. Entry treats this stage or later as placing both of those required blocks. The other three floor-block flags remain independent; this is not Sorcerer's Ring possession.
+        /// Both required blocks must be in place to advance from the start of the puzzle. They stay
+        /// in place on later visits. The other three floor blocks are independent.
         MartelTempleRequiredFloorBlocksPlaced = 106000,
-        /// Martel 0308 sub_1BB4: either sealed-door dialogue variant introduces the Church's Sorcerer's Ring, then marks SorcerersRingObtained, grants the item and displays the X Button instruction before this stage.
+        /// Both sealed-door conversations introduce the Church's Sorcerer's Ring. The party
+        /// receives the ring and sees the X Button instructions.
         SorcerersRingReceived = 107000,
-        /// Martel 0307 sub_2FD1: the ring-door sequence moves the nodes selected by resource slots 56 and 57 apart by -200/+200, removes the old barrier actors, and plays Lloyd's Is this all the ring does remark before this stage. The oracle altar scene has not yet happened.
+        /// The two halves of the door slide apart and the barrier disappears. Lloyd wonders if that
+        /// is all the ring does.
         MartelTempleFirstRingDoorOpened = 108000,
-        /// Martel 0309 sub_0E9F: Remiel identifies Colette as the seventh Chosen, grants the Cruxis Crystal, reveals the Tower of Salvation and instructs her to head south to the Fire Seal. This stage follows the oracle sequence, before Kratos leads her away.
+        /// Remiel names Colette the seventh Chosen, grants her the Cruxis Crystal, reveals the
+        /// Tower of Salvation and directs her south to the Fire Seal.
         ColetteOracleReceived = 109000,
-        /// Martel 0309 sub_2FFC: Kratos and Colette leave the altar, Colette invites Lloyd and Genis to her house, and the boys discuss her claimed angel father before this write. Raine's temple reprimand remains a later stage.
+        /// As Colette leaves the altar with Kratos, she invites Lloyd and Genis to her house. The
+        /// boys discuss her claim that her father is an angel.
         ColetteTempleDepartureComplete = 110000,
-        /// Martel 0307 sub_323D: Raine finds and reprimands the boys for leaving class, tells them to go home, and says she has permission to continue studying the temple. The later laugh reaction is a separate stage.
+        /// Raine scolds the boys for leaving class and sends them home. She has permission to stay
+        /// and study the temple.
         RaineTempleReprimandComplete = 111000,
-        /// Martel 0307 sub_3C57: after Raine's research laugh, Lloyd asks what it was and Genis says he is better off not knowing, then this stage is set. It is that short departure reaction, not a second oracle.
+        /// As they leave, Lloyd asks about Raine's laugh. Genis says he is better off not knowing.
         RaineTempleLaughHeard = 112000,
-        /// Iselia 0336 sub_05B6: the mayor approves Kratos and Raine as Colette's escorts, Phaidra grants the Collector's Book, and Lloyd and Genis are told to stay home. This is the finished escort council scene at Colette's house.
+        /// At Colette's house, the mayor approves Kratos and Raine as her escorts. Phaidra gives
+        /// the party the Collector's Book and the boys must stay home.
         IseliaJourneyEscortCouncilComplete = 201000,
-        /// Iselia 0331 sub_07FE: Genis gives Colette birthday cookies, Lloyd promises to finish her necklace by tomorrow, and Genis asks to travel home together to visit a friend. Colette's later terrace conversation and the finished necklace remain separate stages.
+        /// Genis gives Colette birthday cookies and Lloyd promises to finish her necklace by
+        /// tomorrow. Genis asks Lloyd to visit a friend on their way home.
         ColetteBirthdayNecklacePromised = 202000,
-        /// Iselia 0330 sub_0BB5: Lloyd retrieves Noishe and the gatekeeper relays the mayor's warning to stay away from the human ranch. Lloyd and Genis deny visiting it before this stage is written.
+        /// Lloyd retrieves Noishe. The gatekeeper relays the mayor's warning to avoid the human
+        /// ranch, and the boys deny going there.
         IseliaRanchWarningHeard = 202500,
-        /// Iselia Forest 0192 sub_05B4: Noishe flees the monster-filled forest while Lloyd and Genis discuss his fear. The write precedes their ranch detour agreement and also marks the forest visited.
+        /// Noishe flees the monsters in Iselia Forest. This also marks the forest as visited.
         NoisheFledIseliaForest = 301000,
-        /// Iselia Forest 0192 region 3001: Genis says his friend at the ranch must hear about the oracle, and Lloyd agrees to accompany him despite the treaty. This marks the agreed detour, before reaching Marble.
+        /// Genis wants to tell his friend at the ranch about the oracle. Lloyd agrees to go despite
+        /// the treaty.
         GenisRanchVisitAgreed = 301500,
-        /// Iselia Human Ranch 0193 sub_0660 completes the first arrival camera/actor setup and marks the shared visit bit after this stage. Marble's introduction, Key Crest explanation and removal to the back of the ranch happen later.
+        /// The boys arrive at Iselia Human Ranch for the first time, before they meet Marble.
         FirstIseliaRanchArrivalComplete = 302000,
-        /// Iselia Human Ranch 0193 region 3002: after Marble's introduction and the Key Crest discussion, guards take her to the back for punishment and Lloyd proposes finding higher ground. This is set before the climb tutorial, not after her rescue.
+        /// After the discussion about Marble's Key Crest, guards take her away for punishment.
+        /// Lloyd suggests finding higher ground.
         MarbleTakenAwayByDesians = 303000,
-        /// Iselia Human Ranch 0193 region 3003: Lloyd notices the climbable route and the Action Button instruction appears before this stage. The subsequent spawned rescue scene checks this exact stage before Genis attacks from above and Lloyd acts as decoy.
+        /// Lloyd spots a way up and the Action Button instructions appear. The rescue begins at
+        /// this stage, with Genis attacking from above and Lloyd acting as a decoy.
         IseliaRanchClimbTutorialShown = 304000,
-        /// Iselia Human Ranch 0193 spawned event 3004 writes this immediately after formation 6 returns from Lloyd's guard battle. The remaining escape animation still runs before stage 306000; preserve this intermediate write rather than combining the two stages.
+        /// Lloyd's battle with the guards has ended. The escape sequence still has to finish.
         MarbleRescueGuardBattleComplete = 305000,
-        /// The same ranch rescue event finishes the escape animation and writes this immediately before returning to Iselia Forest 0192. Forest entry dispatches the apology/homework/farewell scene from this stage; it advances separately to 307000.
+        /// The boys escape from the ranch. Returning to Iselia Forest starts the scene where Genis
+        /// apologizes.
         MarbleRescueForestAftermathPending = 306000,
-        /// Iselia Forest 0192 sub_1121: Lloyd reassures Genis about being seen at the ranch, asks him to do his homework, and sends him back to the village before setting this. The surveillance cutaway and equipment return are later stages.
+        /// Lloyd reassures Genis about being seen at the ranch, asks him to do his homework and
+        /// sends him back to the village.
         GenisSentHomeAfterMarbleRescue = 307000,
-        /// Iselia Human Ranch 0193 sub_6D17: the Desian cutaway orders analysis of the gate surveillance and asks how a mere human made that jump. It sets this before returning to the forest; it does not claim the requested analysis is complete.
+        /// The Desians order a review of the gate surveillance to find out how a human could make
+        /// that jump.
         LloydGateSurveillanceInvestigationOrdered = 307500,
-        /// Iselia Forest 0192 entry at 307500 shows Received Genis equipment and advances to this stage. Keep this return separate from sending Genis home and from his later permanent journey with Lloyd.
+        /// Back in the forest after the surveillance scene, Lloyd receives Genis's equipment.
         GenisEquipmentReturnedAfterRanchVisit = 308000,
-        /// Dirk's House 0372 sub_24D0: Lloyd says he is home to his mother at her grave, the camera sequence completes, and this stage is set before control returns. The Key Crest argument with Dirk follows in room 0374.
+        /// Lloyd greets his mother at her grave outside Dirk's house. Control returns before the
+        /// argument with Dirk.
         AnnaGraveGreetingComplete = 501000,
-        /// Dirk's House 0374 sub_02A4: Lloyd asks for Marble's Key Crest, admits visiting the ranch, and Dirk explains Lloyd's special Exsphere was his murdered mother's keepsake. Their argument ends with this stage, before the terrace invitation.
+        /// Lloyd asks Dirk for a Key Crest for Marble and admits visiting the ranch. Dirk explains
+        /// that Lloyd's Exsphere belonged to his murdered mother.
         DirkExsphereKeepsakeExplanationHeard = 502000,
-        /// Dirk's House 0373: both the immediate Sure branch and the retained Just a minute branch set this after Colette proposes talking on the terrace. The first immediately calls the conversation; the other leaves her waiting at the bench. It marks availability/pending talk, not completion.
+        /// Colette invites Lloyd onto the terrace. Accepting starts the conversation immediately.
+        /// Asking for a moment leaves her waiting on the bench.
         ColetteBirthdayTerraceTalkPending = 503000,
-        /// Dirk's House 0373 sub_0A70 finishes Colette's birthday/angel-father terrace conversation, including her stated noon departure, then writes this as Lloyd decides to finish her present. The morning finished-necklace stage is separate.
+        /// On the terrace, Colette talks about her birthday, her angel father and her plans to
+        /// leave at noon. Lloyd decides to finish her present.
         ColetteBirthdayTerraceTalkComplete = 504000,
-        /// Dirk's House 0375 sub_0218: Lloyd announces It is finished and decides to talk to Dirk before this stage. The preceding terrace scene supplies the birthday necklace context; travel supplies and the Key Crest are not received until 506000.
+        /// Lloyd finishes the necklace in the morning and decides to speak to Dirk.
         ColetteBirthdayNecklaceFinished = 505000,
-        /// Dirk's House 0372 sub_284E: Dirk hands over the Key Crest and journey supplies (two Apple Gels, a Life Bottle, 500 Gald and the Sylvarant Map). Genis then reports Colette has already left, and they leave for the village before this stage is written.
+        /// Dirk gives Lloyd the Key Crest, two Apple Gels, a Life Bottle, 500 Gald and the
+        /// Sylvarant Map. Genis reports that Colette has already left and they head to the village.
         DirkKeyCrestAndTravelSuppliesReceived = 506000,
-        /// Iselia 0330 sub_10F5: on returning after Dirk's farewell, the gatekeeper says Phaidra is looking for Lloyd. Lloyd acknowledges the summons before this stage; Colette's farewell letter has not yet been read.
+        /// At Iselia's gate, Lloyd learns that Phaidra wants to see him.
         PhaidraDepartureSummonsHeard = 801000,
-        /// Iselia 0336 sub_0EE4: Frank passes on Colette's letter explaining her early departure, then begins to reveal what the Chosen's journey really entails. A rumble interrupts him before this stage and the Desian-raid camera sequence.
+        /// Frank delivers Colette's letter explaining her early departure. A rumble interrupts him
+        /// as he begins to explain the Chosen's journey.
         ColetteFarewellLetterRead = 802000,
-        /// Iselia 0342 entry at 802000 calls sub_0819, stages Lloyd/Genis's shocked reaction and a long camera pan over the Desian raid using scenery banks 311/312. It writes this immediately before changing to 0341 for Forcystus's entrance; it does not mark the Marble battle won.
+        /// Lloyd and Genis watch in shock as the camera pans over the Desian raid, just before
+        /// Forcystus appears.
         IseliaDesianRaidPanComplete = 803000,
-        /// Iselia 0341 sub_0800 stages Forcystus (loaded by name), his Desian escort and his advance through the burning village. It writes this immediately before the transfer back to 0342; that entry restores the camera/layout before the separate free-roam stage 901000.
+        /// Forcystus and his escort advance through the burning village. The camera returns to the
+        /// boys before exploration resumes.
         ForcystusIseliaEntranceComplete = 804000,
-        /// Iselia 0342 entry at 804000 restores the post-entrance layout/camera and sets this before enabling input. Burning Iselia 0341 uses it to stage the Forcystus approach triggers and formation 8/Marble confrontation. It precedes the mayor's banishment declaration, not a defeated Forcystus marker.
+        /// The player can explore burning Iselia. Approaching Forcystus leads to the confrontation
+        /// with Marble.
         BurningIseliaExplorationActive = 901000,
-        /// Iselia 0341 sub_299F: after the Marble confrontation, the mayor banishes Lloyd and Genis, Phaidra asks them to protect Colette, and Genis accepts Marble's Exsphere. This stage precedes their departure animation/title and the existing IseliaExile stage 903000.
+        /// After the confrontation, the mayor banishes Lloyd and Genis. Phaidra asks them to
+        /// protect Colette and Genis accepts Marble's Exsphere before they depart.
         IseliaBanishmentDeclared = 902000,
         IseliaExile = 903000,
         FirstCampComplete = 1000000,
         TrietWantedPostersSeen = 1001000,
-        /// Triet 0485 sub_3E48 and retained 0525 sub_2DDF discuss Lloyd's wanted poster, set TrietWantedPosterExamined and add 500 to Story. From TrietWantedPostersSeen this computes 1001500. Both copies use it as the inclusive poster/crater dialogue upper bound and as an exact ellipsis-response selector. The crater conversation sets its own flag without advancing Story. Preserve the addition and the interaction's captured pre-dialogue story value.
+        /// Examining Lloyd's wanted poster adds 500 to the story stage and marks the poster as
+        /// examined. Discussing the crater only sets its own flag. Both conversations use the stage
+        /// at the start of the interaction, with this value as the inclusive upper bound for
+        /// dialogue and the exact stage for the ellipsis response.
         TrietWantedPosterExamined = 1001500,
-        /// Triet 0485 trigger 2060 invokes sub_1E3F at this exact value: the guards identify Lloyd, formation 9 runs and the scene writes LloydCapturedInTriet. The 0485/0525 exit reminders use this as their exclusive upper limit. No constant setter for this trigger value is recovered.
+        /// At this exact stage the guards recognize Lloyd and the fight leading to his capture
+        /// begins. Triet's exit reminders stop here.
         TrietWantedCaptureTrigger = 1002000,
-        /// Triet 0485 sub_1E3F: after formation 9 and Lloyd's complacent remark, he is seized and Genis begs not to be hurt. This stage follows the capture sequence and precedes arrival at the base, not merely winning the wanted-poster guard battle.
+        /// After the fight, Lloyd makes a complacent remark and is seized. Genis begs the guards to
+        /// spare him.
         LloydCapturedInTriet = 1003000,
-        /// Base 0281 sub_040C sets this after Genis tricks the guards into releasing him and meets Noishe. Base 0268's recapture branch also restores it, clears Cell300Open and sends Lloyd back to the cell. The shared phase means Lloyd is imprisoned; it cannot mean only GenisFreed or an irreversible rescue milestone.
+        /// Genis tricks the guards into releasing him and meets Noishe. Lloyd remains in his cell.
+        /// Recapture also returns Lloyd to this stage and closes the cell.
         SylvarantBaseLloydImprisoned = 1101000,
-        /// Base 0267 sub_05CA: Lloyd wakes in the cell, hears the execution threat, notices his equipment is gone and decides to hit the guard with the Sorcerer's Ring. The stage is set after that plan, before the guard is driven off.
+        /// Lloyd wakes in the cell, hears the execution threat and finds his equipment missing. He
+        /// decides to hit the guard with the Sorcerer's Ring.
         SylvarantBaseCellEscapePlanReady = 1102000,
-        /// Base 0267 ring-contact event for actor 1000 moves and despawns the hurt guard, then writes this. The subsequent fades and 100-tick cell-door animation run before Cell300Open is set. Keep the stage write earlier than the completed opening animation.
+        /// The injured guard flees before the cell door opens. The door counts as open only after
+        /// its 100-tick animation finishes.
         SylvarantBaseCellGuardDrivenOff = 1103000,
-        /// Base 0267 actor interaction 1096 displays Recovered equipment and writes this after restoring Lloyd's gear. The following prison-break guard battle has its own stage.
+        /// Lloyd recovers his gear before fighting the prison guards.
         SylvarantBaseLloydEquipmentRecovered = 1104000,
-        /// Base 0267 sub_0C84: a guard calls out the prison break; formation 10 returns before this write. It precedes the electric-orb mechanism demonstration, the rotating-door room and the later Botta boss fight.
+        /// A guard raises the alarm and Lloyd finishes the first battle of the escape.
         SylvarantBaseFirstEscapeBattleComplete = 1105000,
-        /// Base 0268 sub_18CE: hiding from searching guards lets Lloyd watch their electrify-and-move-over-panels door mechanism. This stage is set after their demonstration and puzzle setup, before Lloyd's final red-outfit complaint. It does not mean Lloyd has solved or passed the passage himself.
+        /// While hiding, Lloyd watches the guards use electricity and the floor panels to open the
+        /// door. He has yet to use the passage himself.
         SylvarantBaseOrbMechanismDemonstrated = 1105100,
-        /// Entries to both base 0267 and 0269 advance from 1105100 while ElectricOrbPassageEnabled is set, then clear that passage latch. This is the common first passage traversal, including returning toward the cells, not a permanent all-doors-unlocked stage.
+        /// Crossing the enabled passage in either direction, including back toward the cells,
+        /// clears the temporary passage flag.
         SylvarantBaseFirstOrbPassageTraversed = 1105200,
-        /// Base 0270 entry advances from 1105200 before Lloyd's Doors in this room are locked too remark. It is entry into the rotating-door puzzle, before the first rotation feedback.
+        /// Lloyd enters the rotating-door room just before remarking that these doors are locked
+        /// too.
         SylvarantBaseRotatingDoorRoomEntered = 1105300,
-        /// Base 0270 sub_1DD7 handles the selected entrance/hangar/control-room passage, then advances from 1105300 before Lloyd comments on the spinning center and lit button. The later angle-hint stage remains separate.
+        /// The first rotation finishes just before Lloyd comments on the spinning center and the
+        /// lit button.
         SylvarantBaseFirstDoorRotationComplete = 1105400,
-        /// Base 0270 sub_1DD7 advances from 1105400 before Lloyd proposes that the central mechanism rotates by the angle on the floor. That branch is checked before the first-rotation branch, so one invocation does not advance twice. The name does not claim the explanation has already finished.
+        /// On a later rotation, Lloyd suggests that the angle marked on the floor determines how
+        /// far the center turns. This hint cannot begin during the first rotation.
         SylvarantBaseRotationAngleHintStarted = 1105500,
-        /// Sylvarant Base 0274 entry uses < for blocker actor 200 and >= for exit record 6001; sub_03DA and sub_043F use >= for southern touch exits 7010..7013 to room 0281. This is the observed access threshold, with no recovered constant setter.
+        /// The blocker disappears and the southern exits open at this stage or later.
         SylvarantBase0274SouthExitThreshold = 1106000,
-        /// Base 0275 sub_0424: a guard spots Lloyd and he reacts Uh-oh. The write precedes the transfer to 0276 and the Yuan/Botta confrontation; it is not a cleared hangar or a defeated boss marker.
+        /// A guard spots Lloyd just before the confrontation with Yuan and Botta.
         SylvarantBaseGuardsSpotLloyd = 1107000,
-        /// Base 0276 sub_029A: Lloyd meets Yuan, the Chosen's group arrives, formation 11 ends, and Raine opens an escape route before this write. Botta flees rather than being killed; the exterior/Noishe departure stage is later.
+        /// Lloyd meets Yuan and reunites with the Chosen's group. After the battle, Botta flees and
+        /// Raine opens an escape route.
         SylvarantBaseBottaBattleComplete = 1108000,
-        /// Base 0281 sub_0AE5: the party reunites with Noishe, notices the Exsphere on the recovered weapon and agrees to discuss it in Triet. A retained Triet 0525 Menu Dog helper also forces this phase while inviting the player outside, so that debug write does not itself prove another base escape occurred.
+        /// Outside the base, the party reunites with Noishe, notices the Exsphere on the recovered
+        /// weapon and agrees to discuss it in Triet.
         ReturningToTrietAfterBaseEscape = 1109000,
-        /// Triet 0485 exit trigger 2050 enables mapped input at this exact value; retained 0525 has an empty equality branch. Authored world rules also use it as the Skit02 upper bound. No recovered constant writer establishes a broader completed-story event.
+        /// Leaving Triet at this exact stage restores player control. This is also the upper bound
+        /// for the second skit.
         TrietExitInputReleaseMarker = 1201000,
-        /// Triet 0485 sub_3029: exhausted Genis asks to rest and Lloyd proposes going to the inn to talk. The write precedes Raine's Exsphere/Key Crest explanation and the night repair.
+        /// Genis asks to rest and Lloyd suggests talking at the inn.
         TrietPostEscapeInnRestRequested = 1202000,
-        /// Triet 0527 sub_0188: Raine produces a worn Key Crest among her research materials and Lloyd agrees to repair it. This write occurs before the intervening work/fade sequence and Lloyd's It is done remark. It is not delivery of the repaired crest.
+        /// Raine finds a worn Key Crest among her research materials. Lloyd agrees to repair it
+        /// before starting work.
         RaineKeyCrestRepairAgreed = 1203000,
-        /// Triet room variants 0490 sub_045A and 0529 sub_0445 both finish Lloyd handing Raine her repaired Key Crest and her accepting the Exsphere. Their separate doorway good-night event advances to 1205000 afterward.
+        /// Lloyd delivers the repaired Key Crest and Raine accepts the Exsphere.
         RaineKeyCrestDelivered = 1204000,
-        /// Triet room variants 0490 and 0529: the exit event at 1204000 exchanges Lloyd/Raine's good-night lines and her delighted Exsphere reaction before this write. This is separate from the earlier delivery and the later choice about following Kratos.
+        /// As Lloyd and Raine say good night at the door, Raine expresses her delight at receiving
+        /// the Exsphere.
         RaineTrietNightFarewellComplete = 1205000,
-        /// Both Triet inn variants 0487 and 0526 set this for either following Kratos outside or leaving him alone. Only the latter sets TrietKratosNightDepartureSeen at this point. Do not label the shared stage as following him, seeing his advice scene or choosing to rest.
+        /// Lloyd can follow Kratos outside or leave him alone. Both choices reach this stage, but
+        /// only the latter immediately marks Kratos's departure as seen.
         TrietKratosNightDepartureChoiceResolved = 1206000,
-        /// Triet 0485/0525 write this after Kratos's optional sword-advice scene and transfer to daytime room 0488. Room 0527 also writes it after choosing sleep and transfers to 0488. That room applies its morning audio fade from this stage. It is their shared morning phase, not proof of the optional advice conversation.
+        /// Morning arrives whether Lloyd heard Kratos's sword advice or went to sleep.
         TrietFirstInnMorning = 1207000,
-        /// Triet 0485 and retained 0525 departure helpers give the Monster List and agree to visit the Fire Seal at the ruins southwest of town before this write. The 0485 variant also marks RaineExsphereReceived and shows her party join; preserve the differing helper bodies rather than assuming those extra writes in both variants.
+        /// The party receives the Monster List and agrees to visit the Fire Seal southwest of
+        /// Triet. One version of the departure also shows Raine joining and records that she
+        /// received the Exsphere.
         TrietFirstSealDepartureReady = 1208000,
         GuardTechniqueTutorialComplete = 1301000,
-        /// Triet Ruins 0218 sub_2BC7: Raine identifies the oracle stone, Colette retracts the entrance slab and the blocker/slab bits are set before the party prepares to enter. This stage follows the Archaeological Mania title and entrance sequence, not the Fire Seal battle.
+        /// Raine identifies the oracle stone and Colette retracts the entrance slab. The party is
+        /// ready to enter after the Archaeological Mania title award.
         TrietRuinsEntranceOpened = 1302000,
-        /// Each of room 0220's three torch-approach events writes this before Lloyd notices a torch and Raine suggests lighting it. The early write suppresses repeating the introduction while its dialogue runs; it does not prove a fire switch has been activated.
+        /// Each of the three torch approaches can start the conversation. This stage prevents it
+        /// from repeating while Raine suggests lighting a torch.
         TrietRuinsTorchIntroductionStarted = 1302100,
-        /// Retained room 0220 ring handler unused_17F8 advances to this from lower story values in five fire-switch branches (5020/5031/5022/5023/5024). Some write before testing that switch's current activation flag. This marks switch interaction progress, not all torches lit or the entire puzzle solved, and does not establish that the retained helper is live in normal play.
+        /// This stage can mark an interaction with one of five fire switches before the game
+        /// checks whether that switch is active. The number of lit torches remains independent.
         TrietRuinsFireSwitchUseMarked = 1302200,
-        /// Triet Ruins 0221 sub_0A13: after formation 12, the Fire Seal guardian flag and seal-progress word advance; Remiel grants Colette her first angel power and announces the next seal to the east before this main-story write. This is the first seal, separate from the later Efreet pact.
+        /// The party defeats the Fire Seal guardian. Remiel grants Colette her first angel power
+        /// and directs her east to the next seal. The Efreet pact comes later.
         FireSealReleased = 1303000,
-        /// Triet Ruins 0218 sub_37D4: Colette becomes ill after receiving wings, Kratos recommends rest and Lloyd proposes camping before this stage and the camp transfer. Camp 0250's Angel Toxicosis1 debug selection can also force it. It does not mark the night complete.
+        /// Colette falls ill after receiving her wings. Kratos recommends rest and Lloyd suggests
+        /// camping.
         FirstAngelNightCampPending = 1304000,
-        /// Camp 0250 sub_141D plays Colette's walk departure, Lloyd and Genis's
-        /// exchange and the private cough scene, then restores and heals the
-        /// party. This write precedes the synopsis update and world transfer.
-        /// The later camp nights add 100 to the separate ColetteAngelProgress.
+        /// Colette takes a walk, Lloyd and Genis talk, and Colette coughs in private. The party
+        /// regroups and heals before returning to the world map. Later camp nights add 100 to
+        /// Colette's separate angel progress.
         FirstAngelNightCampDepartureReady = 1305000,
-        /// Ossa 0347 region 3003: the assassin challenges the Chosen and falls through the hidden maintenance passage; the party discusses whether to help her before this write. No battle is fought in this first encounter; her return and formation 16 are later.
+        /// The assassin challenges the Chosen at Ossa and falls through a hidden maintenance
+        /// passage. The party discusses helping her. Their first encounter ends without a fight.
         OssaAssassinFirstEncounterComplete = 1402000,
-        /// Ossa 0350 region 3000: the assassin catches up, formation 16 ends, she threatens to return and the party resumes seeking a ship before this write. The Unison Attack tutorial at 1403000 remains its own event.
+        /// The assassin catches up and threatens to return after the battle. The party resumes its
+        /// search for a ship before the Unison Attack tutorial.
         OssaAssassinBattleComplete = 1402500,
         UnisonAttackTutorialComplete = 1403000,
-        /// Izoold 0353 entry advances from UnisonAttackTutorialComplete when first arriving to seek sea passage. This stage precedes the Aifread rumor, Lyla's request and the Max negotiation.
+        /// After the Unison Attack tutorial, the party arrives in Izoold seeking a ship.
         IzooldFirstArrivalMarked = 1501000,
-        /// Izoold 0353 actor 507 explains that no passenger ships are running, that Aifread provided his boat ride, and that Aifread has returned to his hometown before this stage. The next scene lets Genis relay the rumor to Lyla.
+        /// A traveler explains that passenger ships have stopped running. Aifread gave the traveler
+        /// a ride and has since returned to his hometown.
         AifreadDepartureRumorHeard = 1502000,
-        /// Izoold 0357 actor 101 at 1502000: Genis and Lloyd tell Lyla Aifread went home, and she announces this is her chance before this write. Delivering her letter or securing passage has not happened yet.
+        /// Genis and Lloyd tell Lyla that Aifread went home. She sees her chance to reach him.
         LylaToldAifreadReturnedHome = 1503000,
-        /// Izoold 0354 sub_156E converges here after either accepting Lyla's letter request or declining and having Raine/Kratos pressure Max into providing passage. Only the acceptance branch grants and marks LylasLetterReceived immediately. This common stage is the ship agreement, not proof of possessing the letter.
+        /// Accepting Lyla's request gives the party her letter. If they decline, Raine and Kratos
+        /// pressure Max into taking them anyway. Either way, Max agrees to provide passage.
         MaxSeaPassageSecured = 1504000,
-        /// Izoold 0354 sub_2B52: Max agrees to set sail and the party's small-boat/Genis excitement sequence runs before this write and the continuing voyage transfer. It precedes Palmacosta's dock arrival.
+        /// Max agrees to set sail. Genis is excited about the small boat as the party sets out for
+        /// Palmacosta.
         IzooldSeaVoyageStarted = 1505000,
-        /// Palmacosta 0055 sub_1084: Max delivers the party and plans to seek a warship escort; Lloyd thanks him and the group sets out to find the next seal. Retained Dirk 0370 uses this number for a different scene and requires its scoped stage enum.
+        /// Max drops off the party in Palmacosta and plans to seek a warship escort. Lloyd thanks
+        /// him and the party sets out to find the next seal. A scene at Dirk's house shares this
+        /// value.
         PalmacostaFirstArrivalComplete = 1601000,
-        /// Palmacosta 0054 region 2001: Colette collides with the potion carriers and agrees to buy a replacement before this stage and BookOfRegeneration step 1000. Retained Dirk 0371 uses the same number for an unrelated Key Crest repair night and receives a scoped alias.
+        /// Colette bumps into the potion carriers and agrees to replace the potion. The Book of
+        /// Regeneration quest advances to 1000. A separate Key Crest repair scene at Dirk's house
+        /// shares this story stage.
         PalmaPotionReplacementAgreed = 1602000,
-        /// Palmacosta 0054 region 2003 calls sub_207F while the party has Palma Potion. The potion is handed over and removed, the carriers reveal their plan to sell Dorr's treasure to a Hakonesia collector, and this stage precedes BookOfRegeneration step 3000 and its conditional follow-up dialogue.
+        /// The party hands over the Palma Potion. The carriers plan to sell Dorr's treasure to a
+        /// collector in Hakonesia. The Book of Regeneration quest then advances to 3000.
         PalmaPotionDelivered = 1604000,
-        /// Hakonesia 0123 sub_0D89: a traveler warns that the Desians and Magnius are heading to Palmacosta and recommends waiting at the peak. This stage follows the warning, before the city execution confrontation.
+        /// A traveler warns that Magnius and the Desians are heading to Palmacosta and recommends
+        /// waiting at Hakonesia Peak.
         MagniusPalmacostaApproachWarningHeard = 1701000,
-        /// Palmacosta 0058 sub_0725: Magnius attempts Cacao's execution, the party intervenes, and formation 18 returns before this write. Magnius has left his soldiers to fight; the stage does not mark Magnius himself defeated or the ranch destroyed.
+        /// The party intervenes in Cacao's execution. Magnius leaves his soldiers behind to fight
+        /// and the party defeats them.
         PalmacostaCacaoRescueBattleComplete = 1802000,
-        /// Palmacosta 0064 sub_0488: Cacao and Chocolat thank the party, explain their lost family, and discuss Chocolat's pilgrimage-guide job and faith in Martel. Both the prior-tour and new-explanation variants converge before this stage.
+        /// Cacao and Chocolat thank the party and discuss their family, Chocolat's work as a
+        /// pilgrimage guide and her faith in Martel. Both versions of the conversation end here.
         CacaoFamilyPostRescueThanksComplete = 1803000,
-        /// Palmacosta 0054 sub_2903: Neil identifies the real Chosen, invites the party to meet Dorr, and Colette agrees. He says he will wait in front of the government building before this stage. It is the invitation, not the completed audience.
+        /// Neil recognizes the real Chosen and invites the party to meet Dorr. Colette accepts and
+        /// Neil offers to wait outside the government building.
         NeilDorrAudienceInvitationAccepted = 1804000,
-        /// Palmacosta 0056 region 4010: Neil says the party has been expected and asks them to follow, then writes this for the government-building approach. Room 0065 dispatches the Dorr audience from this phase afterward.
+        /// Neil asks the party to follow him into the government building for the audience with
+        /// Dorr.
         NeilGovernmentBuildingEscortStarted = 1805000,
-        /// Palmacosta 0065 finishes the Dorr audience and Book of Regeneration explanation, sets DorrRegenerationBookLossDiscussed and writes this. Palmacosta 0054 also skips directly here from 1803000 when that discussion flag is already set. The stage does not prove a fresh audience occurred on that entry or that the book was recovered.
+        /// Dorr explains the loss of the Book of Regeneration. If the party has already heard this
+        /// explanation, the story can skip here directly after Cacao and Chocolat give thanks.
         DorrRegenerationBookDiscussionHandled = 1806000,
-        /// Ranch 0198 entry accepts DayOfProphecyClassInterrupted..1901000 before sub_1589: Lloyd warns that this is a human ranch and not to get too close. The next exact rescue-request phase selects the ranch-entrance pan instead. This inclusive approach-warning bound has no recovered constant setter.
+        /// From the interrupted Day of Prophecy lesson through this stage, Lloyd warns the party to
+        /// keep away from the ranch. Once the party accepts the rescue request, the entrance scene
+        /// plays instead.
         PalmacostaRanchApproachWarningUpperBound = 1901000,
-        /// Both Hakonesia 0123 sub_07CB and Salvation House 0083 sub_0781 deliver Dorr's request to rescue the kidnapped Chocolat in concert with the militia attack. The ordinary agree/prioritize-seals replies converge on helping her and this stage. Neil's later trap revelation and assault-versus-Dorr choice remain separate.
+        /// At Hakonesia Peak or the House of Salvation, the party receives Dorr's request to rescue
+        /// Chocolat during the militia attack. Both replies lead to an agreement to help.
         ChocolatRanchRescueRequestAccepted = 1902000,
-        /// Palmacosta Ranch 0198 sub_10E6 hides the courtyard actors, pans over the patrolling Desians and restores the entrance layout before this stage. It records that initial ranch approach sequence, not defeating its guards or learning of Dorr's trap.
+        /// The camera pans over the Desian patrols in the courtyard before returning to the ranch
+        /// entrance.
         PalmacostaRanchEntrancePanComplete = 2001000,
-        /// Ranch 0200 sub_0091: Neil reveals Dorr's trap and the party selects either an immediate assault or returning to question Dorr. The chosen route goes into its separate assault/Dorr progress word; both paths share this main-stage write, so it cannot identify one choice.
+        /// Neil reveals Dorr's trap. The party chooses to attack immediately or return to question
+        /// Dorr. Separate quest stages track the chosen route.
         PalmacostaRanchTrapResponseChosen = 2002000,
-        /// The Dorr-last route writes this after Neil's government/recovery farewell in Palmacosta 0065; the ranch-last route writes it after the escape aftermath and Neil's return to town in 0199. Chocolat is still missing and the party promises to find her. Lake Umacy's debug menu also forces it for route A; it is a shared aftermath phase, not proof of rescuing Chocolat or completing every local quest.
+        /// Both routes reach this stage after Neil's farewell in town or his return from the ranch.
+        /// Chocolat is still missing and the party promises to find her.
         PalmacostaCrisisAftermath = 2100000,
-        /// Either Hakonesia 0123 pass-check trigger advances a lower story value here after the guards recognize the road pass and permit passage. Mana 0361 and Lake Umacy debug menus also use this value for route B. It is the northern-route phase, not proof that the Palmacosta ranch/Dorr storyline was completed first.
+        /// The guards accept the road pass and open the northern route. The party can reach this
+        /// stage before resolving the crisis in Palmacosta.
         HakonesiaNorthernRouteActive = 2101000,
-        /// Hima 0300 sub_3A08: with the last seal ahead, Raine asks everyone to split up for the night and Kratos announces a morning departure. The party is dispersed before this stage; the individual companion conversations and Colette's private talk are later.
+        /// With the last seal ahead, Raine asks the party to split up for the night and Kratos
+        /// announces a morning departure. The individual conversations follow.
         HimaPreTowerNightStarted = 2201000,
-        /// Hima 0300 sub_3D3A: choosing to stay and talk with Colette rather than visit the others calls the shared affinity-bonus helper, then writes this. The night conversation itself is dispatched from Hima 0301 entry afterward; this is not its completion.
+        /// Choosing to stay with Colette grants an affinity bonus before their private conversation
+        /// begins.
         HimaColettePrivateTalkChosen = 2202000,
-        /// Hima 0301 entry at 2202000 calls the hilltop conversation about Colette becoming an angel, Lloyd's unfinished gift and whether she regrets her choice, then writes this. The morning attack on Kratos and dragon passenger selection occur later.
+        /// On the hilltop, Lloyd and Colette discuss her transformation into an angel, his
+        /// unfinished gift and whether she regrets her choice.
         HimaColettePreTowerTalkComplete = 2203000,
-        /// Asgard 0037, Luin 0458, Palmacosta 0059 and Triet 0487 inn handlers require the main story below this value, at least TrietFirstSealDepartureReady, and Colette below FourthSealNightComplete before their angel-night handling. This is an exclusive eligibility limit, not a recovered completed event.
+        /// Inns in Asgard, Luin, Palmacosta and Triet can start angel nights from
+        /// TrietFirstSealDepartureReady up to but excluding this stage. Colette must also be below
+        /// FourthSealNightComplete.
         AngelNightInnUpperBound = 2204000,
-        /// Hima 0300 sub_43BA: Lloyd interrupts the attack on Kratos, they discuss the fleeing assassin, Kratos warns Lloyd not to die and the Assassin's Ring item is found. This write follows that morning sequence and party restoration, before dragon boarding.
+        /// Lloyd interrupts the attack on Kratos. After the assassin flees, Kratos warns Lloyd to
+        /// stay alive. The party finds the Assassin's Ring and regroups before boarding the
+        /// dragons.
         HimaMorningAssassinEncounterComplete = 2205000,
-        /// Hima 0301 region 3000 at 2205000 calls the pair-selection scene: Kratos rides with Colette, and Lloyd chooses Genis, Raine or Sheena. The distinct companion flags are set by that choice before this shared stage, which precedes the flight handoff.
+        /// Kratos rides with Colette. Lloyd chooses Genis, Raine or Sheena as his passenger.
+        /// Separate flags record that choice before takeoff.
         HimaDragonPassengersChosen = 2206000,
-        /// Retained shared skit helpers use <= with this value for WhyIsColette and KratosAndNoishe, alongside their original angel-progress, party, Hima and affinity conditions. Preserve those independent requirements. No constant setter identifies a milestone at this inclusive upper limit.
+        /// WhyIsColette and KratosAndNoishe remain eligible through this stage, subject to their
+        /// angel progress, party, Hima and affinity requirements.
         PreTowerCompanionSkitsUpperBound = 2301000,
-        /// Salvation 0147 sub_0264 restores the selected dragon companion at arrival; Lloyd asks where Colette and the others are and Raine says they already went inside. This stage precedes the interior Remiel/Kratos sequence, not the later escape.
+        /// Lloyd arrives with his chosen companion. Raine explains that Colette and the others have
+        /// already entered the Tower of Salvation.
         FirstTowerDragonArrivalComplete = 2302000,
-        /// Palmacosta 0057 trigger 3001 requires the main story below this value for IsabelleSteamshipIntroduced, alongside her flag, Colette angel progress and both Asgard ranch route conditions. This is an exclusive introduction limit, with no recovered constant setter.
+        /// Isabelle's steamship introduction in Palmacosta requires an earlier stage. It also
+        /// depends on her flag, Colette's angel progress and both Asgard ranch routes.
         IsabelleSteamshipIntroductionUpperBound = 2303000,
-        /// Salvation interior variants 0150/0535 write this after their initial-tower sequence and Kratos equipment removal, then set ColetteAngelProgress to SoulLost and transfer to base 0277. Preserve the variants' differing helpers and the separate angel-progression write. This main phase queues the Renegade-base awakening, rather than asserting a particular battle outcome on every retained variant.
+        /// After the first Tower visit, Kratos's equipment is removed. Colette's angel progress
+        /// then advances to SoulLost before Lloyd wakes at the Renegade base.
         FirstTowerEscapeBaseReturnPending = 2306000,
-        /// Base 0277 sub_017B: Lloyd wakes after the Tower escape, the party explains the Renegades and Kratos/Cruxis, and an attendant invites him to meet the leader before this stage. Yuan's ensuing confrontation is later.
+        /// Lloyd wakes and hears about the Renegades, Kratos and Cruxis. An attendant invites him
+        /// to meet the leader.
         RenegadeBaseAwakeningBriefingComplete = 2401000,
-        /// Base 0276 sub_25AE: Yuan explains Cruxis and the Renegades' aim, tries to seize Lloyd and falters from his Hima wound. Sheena helps the party escape, Colette is re-added and the shared block-transfer position is recorded before this intermediate stage. The common reset helper runs before the separate 2403000 write.
+        /// Yuan explains the Renegades' aims and tries to seize Lloyd, but his Hima wound stops
+        /// him. Sheena helps the party escape. Colette rejoins and the block position is saved.
         RenegadeLeaderConfrontationEscapeComplete = 2402000,
-        /// The same 0276 confrontation helper writes this after its common restoration helper, immediately before healing the party and changing to 0275. Keep it separate from intermediate 2402000; it starts the second base-escape exploration and subsequent block/ring puzzle phases.
+        /// The party regroups just before healing and resuming exploration. The second escape
+        /// continues with the block and Sorcerer's Ring puzzles.
         RenegadeBaseSecondEscapeStarted = 2403000,
-        /// Base 0279 event 3001 monitors actor 303 at X/Y (525,450) while the story is below this value. It lowers the block to Z -145 and the scenery node selected by resource slot 6 by Y -600, restores the camera and then writes this. It is this particular block/switch operation, not all escape puzzles complete.
+        /// The block reaches (525, 450) and drops to Z -145. The switch moves and the camera
+        /// returns to the party.
         SylvarantBase0279Block303Lowered = 2403100,
-        /// Base 0280 event 3000 sees movable actor 303 at (75,1650), replaces it with actor 304, lowers it to Z -445 and moves the scenery node selected by resource slot 11 before this stage. The actor-ID replacement and original position test remain; it is separate from the ring-door phase.
+        /// At (75, 1650), the second block drops to Z -445 and the scenery moves. The ring door
+        /// opens separately.
         SylvarantBase0280Block303Lowered = 2403200,
-        /// Base 0280 ring-contact handler for actor 203, in Sylvarant Electric Orb mode and below this stage, plays the controlled character's door-open reaction before this write. It then removes actors 203/318 and calls the passage helper. The adjacent timed energy-charge contacts are separate; do not move this write past that cleanup or treat it as the entire escape complete.
+        /// The Sylvarant Electric Orb releases the door after the lead character reacts, before the
+        /// passage opens. The nearby timed charges work independently.
         SylvarantBase0280RingDoorReleaseMarked = 2403300,
-        /// Base 0268 sub_0D4C: the party decides to seek Tethe'alla's Exsphere/Cruxis Crystal research to save Colette. Sheena explains that Rheairds can cross the dimensional distortion and should be on the base before this stage. The craft boarding and departure are later.
+        /// To save Colette, the party decides to seek Exsphere and Cruxis Crystal research in
+        /// Tethe'alla. Sheena explains how Rheairds can cross the dimensional distortion.
         TetheAllaRheairdPlanAgreed = 2404000,
-        /// Base 0278 sub_03B8: the party finds the Rheairds, Sheena urges them to hurry and Lloyd announces departure for Tethe'alla before this stage and the following flight helper. RheairdsAvailable and the Tethe'alla music-bank write follow separately; preserve that order.
+        /// The party finds the Rheairds and Lloyd announces their departure for Tethe'alla. The
+        /// craft become available and the music changes afterward.
         RheairdsFirstDepartureStarted = 2405000,
-        /// This read-only boundary lies between the initial Sylvarant stages and Fooji arrival at 10001000. Tower 0147 exit 1000 blocks departure with Lloyd dialogue below it, while Luin 0447 uses <= for actor 101 under the ranch-route conditions. Keep the differing operators; no constant assignment to this number is recovered.
+        /// The Tower blocks departure below this threshold. The ranch route in Luin includes the
+        /// threshold itself.
         TetheAllaPhaseBoundary = 10000000,
-        /// Fooji 0416 sub_0878: after the emergency landing, the party discusses the empty Rheairds, Volt as fuel and the two worlds' seemingly duplicated Tower/Holy Ground history. They decide to leave the craft and move on before this write. The RheairdsAvailable bit is cleared afterward, not at the stage assignment itself.
+        /// After the emergency landing on Fooji, the party discusses Volt as fuel and the two
+        /// worlds' shared history. They leave the empty Rheairds behind before losing access to
+        /// them.
         FoojiRheairdLandingDiscussionComplete = 10001000,
-        /// Meltokio 0376 sub_107D: Sheena leaves to report to Mizuho's chief, explains that her letter asks the King to help Colette and grants Sheena's Letter before this stage. The subsequent party-departure helper remains separate.
+        /// Sheena gives the party a letter asking the King to help Colette before leaving to report
+        /// to Mizuho's chief.
         SheenasLetterReceivedInMeltokio = 10101000,
-        /// Meltokio 0376 sub_1A16: Genis notices the dog, Colette reacts violently, Lloyd recalls she used to love dogs and the watching Zelos comments. The dedicated dog-encounter flag and this main stage are written after that scene, before the fuller Zelos introduction.
+        /// Genis spots a dog. Colette reacts violently and Lloyd recalls how much she loved dogs.
+        /// Zelos watches before his introduction.
         MeltokioColetteDogEncounterComplete = 10101500,
-        /// Meltokio 0376 sub_1F90: the party meets Zelos and his followers, Colette startles him with her strength and Raine notices his Exsphere. This stage follows the street encounter; his status as Tethe'alla's Chosen and later supervision deal are not yet revealed.
+        /// Colette startles Zelos with her strength and Raine notices his Exsphere. His identity as
+        /// Tethe'alla's Chosen comes out later.
         MeltokioFirstZelosEncounterComplete = 10102000,
-        /// Meltokio 0377 sub_25B2: castle guards refuse an audience because the King is ill, explain the church's prayer ritual and change shifts. The party resolves to ask at the church before this stage. It is not permission to enter the castle.
+        /// The castle guards refuse an audience because the King is ill. Hearing of the prayer
+        /// ritual, the party decides to ask at the church.
         MeltokioRoyalAudienceDenied = 10103000,
-        /// Meltokio Cathedral 0395 sub_0277: the priest directs Presea's sacred wood to the royal chambers, and Lloyd proposes pretending to help carry it to get inside. The party agrees to ask Presea before this stage; she has not yet accepted their help.
+        /// A priest directs Presea's sacred wood to the royal chambers. Lloyd proposes posing as a
+        /// porter to get inside.
         SacredWoodCastleEntryPlanChosen = 10104000,
-        /// Meltokio 0377 sub_0DF2: after Vharley leaves, the party asks Presea to help them reach the King by letting them carry her sacred wood. She agrees, Lloyd struggles with its weight and they decide to follow her before this stage. The gate authorization is later.
+        /// Presea agrees to let the party carry the wood. Lloyd struggles with its weight and the
+        /// party follows her to the gate.
         PreseaSacredWoodDeliveryAgreed = 10105000,
-        /// Meltokio 0377 sub_1C31: guards question Presea's companions, Raine says they are helping with the sacred wood and Presea confirms it. The guards permit them through and comment on her unusual speech before this stage. The interior party-join sequence remains separate.
+        /// Presea confirms Raine's story and the guards let the party through. Presea joins inside
+        /// the castle.
         MeltokioCastleEntryAuthorized = 10106000,
-        /// Meltokio 0405 sub_0A93: the wood is left inside and the party decides taking Presea along is less suspicious. Her join and initial equipment/EX-gem setup precede this stage. It is her first castle party join, not the much later PreseaAwakened milestone.
+        /// Presea joins the party inside the castle with her initial equipment and EX Gems. Her
+        /// awakening comes much later.
         PreseaJoinedInMeltokioCastle = 10200000,
-        /// Meltokio 0405 sub_0EC5: a guard challenges the party, Raine claims the Pope ordered them to help with prayer preparations and the guard says he will ask. This stage marks the resulting royal-chamber approach, before delivering Sheena's letter to the King.
+        /// Raine claims the Pope requested help with prayer preparations. The guard leaves to check
+        /// before the party reaches the King.
         RoyalChamberGuardConsultsPope = 10201000,
-        /// Meltokio 0410 sub_016D: Zelos is revealed as Tethe'alla's Chosen, Lloyd hands Sheena's letter to the King and the party is sent to the Crimson Chamber before this stage. The narrative handover does not add an item-consumption operation absent from the original helper.
+        /// Zelos reveals himself as Tethe'alla's Chosen. Lloyd hands Sheena's letter to the King,
+        /// who sends the party to the Crimson Chamber. The letter stays in inventory.
         SheenasLetterDeliveredToTetheAllaKing = 10202000,
-        /// Meltokio 0409 sub_01B0: the Pope's attack fails and Raine negotiates to save Colette. Both Lloyd replies converge on the bargain; travel is authorized under Zelos's supervision and a cathedral meeting is arranged before this stage. Zelos has not joined the party yet.
+        /// After the Pope's failed attack, either of Lloyd's replies secures permission to travel
+        /// under Zelos's supervision. The party will meet him at the cathedral.
         TetheAllaTravelUnderZelosApproved = 10203000,
-        /// Meltokio Cathedral 0395 sub_0D39: Zelos explains the Research Academy permission and the party agrees to travel to Sybak via the Grand Tethe'alla Bridge, dropping Presea off on the way. This stage is written before the following join message and Zelos equipment/EX-gem setup, not after them.
+        /// Zelos explains the Academy's permission. The party agrees to travel to Sybak via the
+        /// Grand Tethe'alla Bridge and drop Presea off along the way. Zelos joins afterward.
         ZelosSybakJourneyAgreed = 10204000,
-        /// Grand Tethealla Bridge 0078 sub_06A2: Zelos describes the bridge and its 3000 Exspheres; the party explains their human origin and asks about Zelos and Presea. This stage follows that first bridge discussion, before the Sybak diagnosis.
+        /// Zelos describes the bridge's 3,000 Exspheres and the party explains their human origin.
         GrandBridgeExsphereDiscussionComplete = 10301000,
-        /// Sybak 0434 sub_0884: Presea asks to hurry to Ozette, Genis apologizes and Zelos and Lloyd promise to finish their business quickly before this stage. The Academy reception and Colette diagnosis are later.
+        /// Presea asks to hurry home to Ozette. Genis apologizes and Zelos and Lloyd promise to
+        /// finish quickly.
         SybakPreseaHomeRequestHeard = 10401000,
-        /// Sybak 0437 sub_02B5: an Academy attendant recognizes Zelos and invites the party inside. The hall and room-door selection bits precede this stage; the Cruxis Crystal explanation follows separately.
+        /// An Academy attendant recognizes Zelos and invites the party inside before Colette's
+        /// diagnosis.
         SybakAcademyReceptionComplete = 10402000,
-        /// Sybak variants 0437 sub_048A and 0439 sub_4D79 explain Colette's parasitic Cruxis Crystal and propose a Key Crest before this shared stage. Only the 0439 version awards Ill-Fated Girl; the stage does not assert that title was granted in both variants.
+        /// The Academy explains Colette's parasitic Cruxis Crystal and proposes a Key Crest. Only
+        /// one version of the scene awards Ill-Fated Girl.
         ColetteCruxisCrystalDiagnosisExplained = 10403000,
-        /// Sybak 0434 sub_0A91: the junk collector demands 10000 Gald, but Zelos reveals his identity and obtains the Key Crest without that payment. This write follows the collector's concession, before Lloyd thanks Zelos and proposes borrowing a lab; preserve the absence of an added item or money operation.
+        /// Zelos reveals his identity and persuades the junk collector to waive the 10,000 Gald
+        /// price. The exchange leaves inventory and funds unchanged.
         SybakJunkKeyCrestSecured = 10404000,
-        /// Sybak 0434 sub_0A91: after obtaining the junk Key Crest and thanking Zelos, Lloyd says he will borrow an Academy lab to fix it. This second write follows that plan; lab permission and the repair remain later phases.
+        /// Lloyd thanks Zelos and proposes borrowing an Academy lab to repair the Key Crest.
         SybakKeyCrestLabPlanAgreed = 10405000,
-        /// Both Sybak 0435 sub_063B and 0437 sub_1CFC have the Academy attendant authorize use of the previous room to make the Key Crest before this stage. The 0437 variant calls the necklace and arrest scene directly afterward.
+        /// The Academy attendant authorizes the party to use the previous room. One version
+        /// proceeds directly to the necklace and arrest scene.
         SybakKeyCrestLabAuthorized = 10406000,
-        /// Sybak 0439 sub_53EB: Lloyd tells the others to wait at the entrance while he repairs the Key Crest. This write occurs during the fade, before the camera returns and his completion remark. This intermediate phase does not mean Colette has recovered.
+        /// Lloyd asks the others to wait at the entrance. The repair begins during the fade, before
+        /// he announces completion.
         SybakKeyCrestRepairStarted = 10406500,
-        /// Sybak 0437 sub_06EA: the necklace does not immediately restore Colette; Papal Knights declare the travelers traitors, identify Raine and Genis as half-elves and order their detention. ColetteAlternateCrystalAppearance is cleared before this stage; the basement and Kate escape scene follow later.
+        /// The necklace fails to restore Colette immediately. The Papal Knights declare the party
+        /// traitors and order Raine and Genis detained as half-elves.
         SybakPapalArrestOrdered = 10407000,
-        /// Both Sybak 0437 sub_1F77 and 0443 sub_039E reveal Presea's experiment, bring Sheena back and have Kate promise a hidden escape route in exchange for returning with the rescued half-elves. This write precedes the passage exit and party-join operations.
+        /// Sheena returns and the party learns of Presea's experiment. Kate offers a secret escape
+        /// route in exchange for a promise to return with the rescued half-elves.
         KateSybakEscapePassageOffered = 10408000,
-        /// Sybak variants 0437 sub_1F77 and 0443 sub_039E write this after Kate's escape route and Sheena's join, as the party heads for the bridge to rescue Raine and Genis. Only 0443 grants the Tethealla Map here. Bridge 0075's retained event-start debug menu also forces this pursuit phase; it is not a completed rescue.
+        /// Sheena rejoins after the escape. The party heads to the bridge to rescue Raine and
+        /// Genis. Only one version grants the Tethe'alla Map.
         SybakRescuePursuitReady = 10409000,
-        /// Bridge 0075 sub_0D55: after the drawbridge jump, Undine rescue and formation 37, the party accepts its half-elf friends, discusses recovering the Rheairds and re-adds Genis and Raine. This stage follows their join, before the return to Fooji.
+        /// After the drawbridge jump, Undine's rescue and the battle, the party welcomes Genis and
+        /// Raine back and discusses recovering the Rheairds.
         GrandBridgeHalfElfRescueComplete = 10502000,
-        /// Fooji 0416 sub_1725: Colette refuses removal of Lloyd's Key Crest, speaks again and frees the party. This stage is written after her thanks and Pronyma's threat, immediately before formation 38; it does not mark that battle won.
+        /// Colette refuses to give up Lloyd's Key Crest, speaks again and frees the party. Pronyma
+        /// threatens them just before the battle.
         ColetteRestoredPronymaBattlePending = 10601000,
-        /// Fooji 0416 sub_1725: following formation 38 and Kratos and Yuan's departure, Colette confirms her senses have returned and the party chooses to seek help in Meltokio. This stage follows Lloyd's welcome-back exchange and affinity helpers; SoulRestored is then written again and SideEventsSuppressed cleared separately.
+        /// After the battle and the departure of Kratos and Yuan, Colette confirms her senses have
+        /// returned. Lloyd welcomes her back and the party decides to seek help in Meltokio.
         FoojiColetteRecoveryAftermathComplete = 10602000,
-        /// Meltokio 0380 exit 7100 invokes sub_12EA through this value, where Lloyd says there is nothing to do here. Sewer-entry phases and the later laboratory choice are handled separately by the same event. This is an inclusive reminder limit, with no recovered constant setter.
+        /// Through this stage, Lloyd says there is nothing to do at the sewer entrance.
         MeltokioSewerEntranceReminderUpperBound = 10700000,
-        /// Meltokio 0376 sub_3CCB: a guard refuses passage because the party is wanted, and Zelos offers to show a special entrance. This stage follows that offer, before the sewer introduction.
+        /// A guard refuses passage to the wanted party. Zelos offers to show them a secret
+        /// entrance.
         MeltokioSecretEntrancePlanOffered = 10701000,
-        /// Meltokio 0380 sub_09EF: Zelos explains the underground sewer entrance, the party discusses his late-night use of it and Presea detects enemies. This stage follows their decision to proceed carefully, before the shrink and block puzzles.
+        /// Zelos explains the sewer entrance. Presea senses enemies and the party decides to
+        /// proceed carefully.
         MeltokioSewerInfiltrationStarted = 10801000,
-        /// Meltokio sewer 0466 ring-change interaction 3500 advances here only from the infiltration start. It first toggles between Fire and Shrink modes, then writes this and enables tutorial trigger 1505. This stage does not guarantee the current mode is Shrink, since both toggle branches converge.
+        /// The first switch between Fire and Shrink after entering the sewer enables the tutorial.
+        /// Either mode can be active afterward.
         Sewer0466FirstRingChangeHandled = 10801008,
-        /// Meltokio sewer 0466 trigger 1505 writes this and removes itself before calling sub_436C. That helper selects Lloyd, enables his small form when needed and explains that small characters can walk on spider webs. The assignment precedes the tutorial, rather than recording its completion.
+        /// The tutorial begins before Lloyd demonstrates how a shrunken character can walk on
+        /// spider webs.
         Sewer0466SpiderWebTutorialStarted = 10801024,
-        /// Meltokio sewer 0466 trigger 1506 writes this before sub_44DD stages the party at the locked door. Zelos admits it was open before, Presea suggests the city lockdown and Lloyd proposes finding a way to open it. The stage is the start of that discussion, not unlocking the door.
+        /// The party begins discussing the locked door. Presea suspects the city lockdown and Lloyd
+        /// suggests looking for a way to open it.
         Sewer0466LockedDoorDiscussionStarted = 10801040,
-        /// Meltokio sewer 0466 trigger 1507 writes this before sub_482E introduces the trash compactor and its transportable blocks. Later arithmetic adds low-bit block-placement state to the same word; preserve those calculations rather than treating this as an independent permanent flag.
+        /// The trash compactor explanation begins. Each block placement adds to this stage value.
         Sewer0466TrashCompactorExplanationStarted = 10801120,
-        /// During the pre-lever phase this is TrashCompactorExplanationStarted 10801120 plus the three block-placement additions 1, 2 and 4. Entry and all three handlers compare >= before suppressing actor 1100. Later lever phases also satisfy that comparison, so it is not a general all-blocks-present flag. Preserve the original subsequent 0x0828 resets.
+        /// Before the lever moves, the three blocks add 1, 2 and 4 to 10801120. Later lever stages
+        /// also satisfy this threshold, even if a block is missing.
         Sewer0466AllBlocksSumThreshold = 10801127,
-        /// Sewer 0466 uses this boundary to restore blocks 3002/3003 and the first gate, allow the lower exit and suppress lever 1200. The lever event adds 74 to the current story word; it does not assign this number. Starting at 10801126 yields this value, while 10801127 yields 10801201. The original equality-only 0x0828 reset and all comparison operators remain intact.
+        /// At or above this threshold, the first gate and two blocks return, the lower exit opens
+        /// and the lever disappears. The lever adds 74, so 10801126 reaches the threshold exactly
+        /// and 10801127 exceeds it by one.
         Sewer0466FirstLeverThreshold = 10801200,
-        /// Meltokio sewer 0466 interaction 1300 requires normal size, removes its interaction actor and moves the scenery part selected by resource slot 26 by (160,50,0). After the movement waits it writes this; the exit to 0467 at Z 775 requires this threshold. This is distinct from interaction 1200, which changes the story word arithmetically.
+        /// A normal-sized character can open the upper passage. The exit at Z 775 becomes available
+        /// once the mechanism stops moving.
         Sewer0466UpperPassageOpened = 10801280,
-        /// Meltokio sewer 0467 event 3608 waits for movable block 3002 to fall, replaces it with collidable actor 3003 at (1145,1900,-540), restores the camera and releases its resource before this stage. Entry restores that fixed block from this phase.
+        /// The falling block settles at (1145, 1900, -540) and stays fixed on return visits.
         Sewer0467Block3003Placed = 10801300,
-        /// Meltokio sewer 0467 interaction 1302 requires normal size, removes its triggers and collider 3105, rotates the scenery part selected by resource slot 66 by Z -100 and waits 60 ticks before this stage. Returning on the upper route later starts the first spider-web hint at a separate value.
+        /// A normal-sized character can remove the barrier. The mechanism turns and the party waits
+        /// 60 ticks before advancing.
         Sewer0467Barrier3105Removed = 10801400,
-        /// Meltokio sewer 0467 entry advances from barrier-removed phase 10801400 only when the controlled character is above Z 700. This write precedes sub_5A1C, whose camera points toward (888,1504,775) and Lloyd notices a new spider web. It is the hint start, not another block placement.
+        /// Entering above Z 700 just after removing the barrier prompts Lloyd to point out a new
+        /// spider web.
         Sewer0467FirstSpiderWebHintStarted = 10801401,
-        /// Meltokio sewer 0467 event 3609 waits for block 3002 to descend below Z 0, replaces it with collidable actor 3004 at (245,2950,-20) and restores the camera before this stage. The later relocation to (-355,2950,-40) has its own phase.
+        /// The block falls below Z 0 and settles at (245, 2950, -20) before its later relocation.
         Sewer0467Block3004FirstPlacementComplete = 10801500,
-        /// Meltokio sewer 0467 event 3612 writes this immediately on entry, before waiting for block 3002 to descend, replacing it with actor 3004 at (-355,2950,-40), removing collider 3109 and moving the scenery part selected by resource slot 84 by Y 630. Keep this early write; it is not proof that the relocation animation has finished.
+        /// Relocation begins before the block descends to (-355, 2950, -40) and the barrier moves.
         Sewer0467Block3004RelocationStarted = 10801600,
-        /// Meltokio sewer 0467 entry advances from block-relocation phase 10801600 only when the controlled character is above Z 700. It writes this before sub_5B79 points the camera toward (-400,3048,775) and Lloyd remarks on another spider web.
+        /// Entering above Z 700 during the relocation phase prompts Lloyd to point out another
+        /// spider web.
         Sewer0467SecondSpiderWebHintStarted = 10801601,
-        /// Meltokio sewer 0467 event 3610 waits for the movable block to reach Z 370 or below, replaces it with collidable actor 3005 at (-505,4150,350), restores the camera and writes this. The alternate landing at (-655,4300,350) writes 10801701 instead.
+        /// Once the block reaches Z 370 or lower, it settles at (-505, 4150, 350). The alternate
+        /// landing has a separate stage.
         Sewer0467Block3005PlacementAComplete = 10801700,
-        /// Meltokio sewer 0467 event 3611 replaces the falling block with collidable actor 3005 at (-655,4300,350) before this stage. Preserve the original entry restoration, which uses movable actor 3002 at (-505,4150,350) for both landing phases; do not silently correct that discrepancy.
+        /// The alternate landing is at (-655, 4300, 350). Returning after either landing restores a
+        /// movable block at (-505, 4150, 350).
         Sewer0467Block3005PlacementBComplete = 10801701,
-        /// Meltokio sewer 0467 event 3613 waits for the falling block to pass Z -520, replaces it with collidable interaction actor 3006 at (245,3700,-540), restores the camera and writes this. This phase enables interaction actor 1303; opening the exit remains a separate stage.
+        /// The block falls past Z -520 and settles at (245, 3700, -540), enabling the exit
+        /// mechanism.
         Sewer0467Block3006Placed = 10801800,
-        /// Meltokio sewer 0467 interaction 1303 requires normal size, removes its actor, operates the scenery parts selected by resource slots 56 through 59 and completes the camera sequence before this stage. The transition to sewer 0468 is gated by this value; it is not the ensuing ambush outcome.
+        /// A normal-sized character can operate the mechanism. The passage opens once the camera
+        /// sequence ends.
         Sewer0467ExitPassageOpened = 10801900,
-        /// Sewer 0467 entry handles exact exit phase 10801900 separately, then accepts 10801901..EndingClearDataPending for the post-exit scenery, blocks 3003/3004/3006 and record 1510 setup. This inclusive reader bound is one above the exit phase and has no recovered constant setter; preserve >= and the original literal.
+        /// The sewer restores the post-exit scenery and blocks from one stage after the passage
+        /// opens through EndingClearDataPending, inclusive.
         Sewer0467PostExitSetupLowerBound = 10801901,
-        /// Sewer 0468 entry starts event 3702 only through this value. That event watches the controlled actor coordinates while the story is below MeltokioSewerAmbushStarted, then calls the ambush scene sub_191F. The value gates watcher creation; no constant setter for it is recovered.
+        /// Entering through this stage enables the ambush when the party reaches the target area.
         Sewer0468AmbushWatcherUpperBound = 10802000,
-        /// Meltokio sewer 0468 sub_191F writes this at the beginning, before restoring normal size, the prisoners' ambush dialogue, formation 40 and the unnamed Regal hostage scene. This early assignment must not be named as a completed battle or city arrival.
+        /// The ambush starts before the party returns to normal size, fights the prisoners and
+        /// encounters Regal in the hostage scene.
         MeltokioSewerAmbushStarted = 10803000,
-        /// Meltokio 0380 sub_15CD: after reaching the city through the sewer, Sheena names the Elemental Research Laboratory as the place to meet her contacts and explains its connection to Corrine. Lloyd agrees to go there before this stage.
+        /// After reaching Meltokio, Sheena explains Corrine's connection to the Elemental Research
+        /// Laboratory. Lloyd agrees to meet her contacts there.
         MeltokioElementalLaboratoryVisitPlanned = 10803100,
-        /// Meltokio 0394 sub_04E7: Sheena introduces Kuchinawa, explains the need to cross the bridge and goes to speak with the laboratory staff. This intermediate stage precedes the direct call to the Elemental Cargo proposal scene.
+        /// Sheena introduces Kuchinawa and asks the laboratory staff for help crossing the bridge.
         KuchinawaMetAtElementalLaboratory = 10901000,
-        /// Meltokio 0394 sub_0943: the laboratory proposes an Undine-powered EC, agrees to prepare it in a day and the party decides to rest at Zelos's mansion. This stage is the preparation agreement, not receiving the finished craft.
+        /// The laboratory agrees to prepare an Undine-powered Elemental Cargo in a day. The party
+        /// decides to rest at Zelos's mansion.
         ModifiedElementalCargoCommissioned = 10902000,
-        /// Meltokio 0399 sub_02D5: Sebastian welcomes Zelos and Sir Bud, agrees to ignore the order to report their return and offers hospitality. Party-state capture precedes this stage, while the evening actor setup follows; it does not assert the overnight rest is finished.
+        /// Sebastian welcomes Zelos and Sir Bud and agrees to keep their return secret. The party's
+        /// formation is saved for the evening.
         ZelosMansionFirstEveningStarted = 10903000,
-        /// Meltokio 0399 sub_07AC: Lloyd proposes returning to the Elemental Research Laboratory, notices Colette's stiff shoulder and restores the party before this stage. The subsequent laboratory handover and Wing Pack item are separate.
+        /// Lloyd proposes returning to the laboratory and notices Colette's stiff shoulder. The
+        /// party regroups before leaving.
         ZelosMansionFirstMorningComplete = 10904000,
-        /// Meltokio 0394 sub_0E59: staff explain Kuchinawa has taken the EC to the bridge beach, Corrine says goodbye and the Wing Pack is granted before this stage. The EC itself is demonstrated at the bridge afterward.
+        /// The staff say Kuchinawa took the Elemental Cargo to the bridge beach. Corrine says
+        /// goodbye and the party receives the Wing Pack.
         WingPackReceivedAtElementalLaboratory = 10905000,
-        /// Grand Tethealla Bridge 0078 sub_10DD writes this after Sheena directs the party to Kuchinawa beneath the right staircase. Door event 2500 also writes it after Lloyd unlocks the route and the party discusses the bridge's Exspheres. Both reach the EC-pickup approach; this value does not identify which of those scenes ran.
+        /// Either Sheena's directions to the right staircase or Lloyd unlocking the door can start
+        /// the approach to the Elemental Cargo.
         GrandBridgeEcPickupApproachActive = 11001000,
-        /// Bridge 0078 sub_1E22: Kuchinawa hands over the EC, Lloyd tries the Wing Pack, Sheena receives Kuchinawa's charm and the EC controls are explained. This stage follows that sequence and precedes the common helper and ElementalCargoAvailable bit; preserve that ordering.
+        /// Kuchinawa delivers the Elemental Cargo and gives Sheena his charm. Lloyd tries the Wing
+        /// Pack and the party learns the controls before the craft becomes available.
         GrandBridgeElementalCargoDepartureStarted = 11002000,
-        /// Sybak 0434 sub_116E: Kratos overpowers Lloyd and warns Colette to remove the Key Crest, which she refuses. The party decides to see Kate, marks KratosSybakConfrontationSeen and writes this before the renewed Academy visit.
+        /// Kratos overpowers Lloyd and warns Colette to remove her Key Crest. She refuses and the
+        /// party decides to visit Kate again.
         SybakKratosKeyCrestWarningHeard = 11101000,
-        /// Both Sybak 0437 sub_28BE and 0443 sub_1DCD fulfill the promise to return with the rescued half-elves, explain Presea's experimental Key Crest and refer the party to Altessa beyond Gaoracchia. Their dialogue differs, but both choose that journey before this shared stage.
+        /// The party returns with the rescued half-elves. Kate explains Presea's experimental Key
+        /// Crest and directs them to Altessa beyond Gaoracchia.
         KateAltessaReferralReceived = 11102000,
-        /// Gaoracchia 0511 sub_05FE: Lloyd remarks on the creepy forest, Colette notes its darkness and Zelos comments on her cheerfulness. This stage follows the first arrival exchange, before the Papal Knights confrontation.
+        /// Lloyd and Colette remark on the dark forest and Zelos comments on Colette's
+        /// cheerfulness.
         GaoracchiaFirstArrivalDiscussionComplete = 11201000,
-        /// Gaoracchia 0511 event 3002: the Papal Knights threaten Zelos, formation 41 returns and the party decides to hurry toward Altessa before reinforcements arrive. This stage precedes the later encounter with Regal.
+        /// After fighting the Papal Knights, the party hurries toward Altessa before reinforcements
+        /// can arrive.
         GaoracchiaPapalKnightsBattleComplete = 11203000,
-        /// Gaoracchia 0517 event 3000: after formation 42 against the unnamed Regal, Corrine reports approaching soldiers. Sheena chooses refuge in Mizuho and Colette carries the captive before this stage and the following transition helper. It is not Regal's party join.
+        /// After the fight with Regal, Corrine warns of approaching soldiers. Sheena chooses Mizuho
+        /// as a refuge and Colette carries Regal there as a captive.
         GaoracchiaMizuhoRetreatAgreed = 11205000,
-        /// Mizuho 0326 sub_0ED7: Orochi questions Sheena for bringing outsiders, directs her to the Vice-Chief and tells the party to wait at the Chief's house. The captive wakes and accepts his situation before this stage; the alliance audience follows later.
+        /// Orochi sends Sheena to the Vice-Chief and asks the party to wait at the Chief's house.
+        /// Regal wakes before the audience.
         MizuhoFirstArrivalReceptionComplete = 11301000,
-        /// Mizuho 0327 sub_0A64: Lloyd and Tiga agree to seek prosperity for both worlds, Mizuho offers its intelligence network and Tiga appoints Sheena its representative. This stage follows the agreement but precedes the cleanup helper and Lloyd's Gentle Idealist title award.
+        /// Lloyd and Tiga agree to seek prosperity for both worlds. Tiga offers Mizuho's
+        /// intelligence network and appoints Sheena as its representative. Lloyd receives Gentle
+        /// Idealist afterward.
         MizuhoAllianceAgreed = 11303000,
-        /// Mizuho 0326 sub_1A6F: Regal identifies himself, swears not to betray the party and is accepted as a companion. His join, equipment and conditional EX-gem setup precede this stage; his earlier captive arrival is separate.
+        /// Regal identifies himself and promises loyalty. He joins with his equipment and any
+        /// applicable EX Gems.
         RegalJoinedInMizuho = 11304000,
-        /// Mizuho 0326 event 3050: Orochi says the pursuers have left, Lloyd proposes Altessa and Presea asks to go home first. Raine agrees to visit Ozette before this stage. It records the chosen destination, not arrival or completion of Presea's treatment.
+        /// Orochi reports that the pursuers have left. Raine agrees to visit Ozette at Presea's
+        /// request before going to Altessa.
         MizuhoOzetteDepartureAgreed = 11305000,
-        /// Ozette variants 0425 sub_0783 and 0426 sub_26AD have Genis urge Lloyd to follow Presea and write this. The 0425 variant removes her party member first; 0426 calls its wood-delivery encounter afterward. It is the pursuit phase, not the completed encounter at her home.
+        /// Genis urges Lloyd to follow Presea. In one version she has already left the party.
         OzetteFollowPreseaStarted = 11501000,
-        /// Ozette variants 0426 sub_05B1 and 0433 sub_03FF show Presea identifying the party as porters and returning to her work despite Genis's Key Crest request. After the half-elf wood broker leaves, Regal proposes talking with Presea before this shared stage.
+        /// Presea introduces the party as porters and returns to work despite Genis's request.
+        /// After the wood broker leaves, Regal suggests talking to her.
         OzettePreseaWoodDeliveryEncounterComplete = 11502000,
-        /// Ozette 0431 sub_02A7: the party discovers the condition of the person in Presea's bed and Raine explains her unawareness as an Exsphere effect. They agree to leave Presea at home and consult Altessa before this stage and the following helper. Her treatment and awakening are later.
+        /// Raine attributes Presea's unawareness of the person in her bed to her Exsphere. The
+        /// party decides to leave her home while consulting Altessa.
         PreseaHomeWaitAgreed = 11503000,
-        /// Both Ozette 0425 sub_09CC and 0426 sub_27BC have Lloyd check on Colette after she stumbles. She insists she is unharmed before this stage. It precedes the first Altessa visit and does not establish that her underlying condition has been cured.
+        /// Lloyd checks on Colette after she stumbles in Ozette. She insists she is unharmed.
         OzetteColetteStumbleDiscussionComplete = 11504000,
-        /// Altessa exterior 0138 entry calls sub_05B9 when arriving at story 11504000. That helper only gates input, writes this and releases input; it contains no audience or Key Crest repair. The interior meeting with Altessa and Tabatha follows afterward.
+        /// The party reaches Altessa's house after Colette stumbles. The meeting with Altessa and
+        /// Tabatha takes place inside.
         AltessaFirstVisitStarted = 11701000,
-        /// Altessa interior 0139 sub_0AAB: Altessa refuses to help Presea, and Tabatha advises finding inhibitor ore while promising to persuade him. This stage follows that advice; the party has neither located the mine nor obtained the ore yet.
+        /// Altessa refuses to help Presea. Tabatha recommends finding inhibitor ore and promises to
+        /// persuade him.
         TabathaInhibitorOreAdviceReceived = 11702000,
-        /// Altessa exterior 0138 sub_05C3: Regal offers to guide the party to an Exsphere mine on the southern continent, where inhibitor ore is found near the surface. They agree to go before this stage; the Toize guard-system battle remains later.
+        /// Regal offers to guide the party to a southern Exsphere mine where inhibitor ore lies
+        /// near the surface.
         InhibitorOreMineJourneyAgreed = 11704000,
-        /// Toize entrance 0415 sub_057B: the party destroys the malfunctioning guard system in formation 43 and discusses searching for inhibitor ore. The first-visit branch sets ToizeValleyMineVisited and this main phase after the battle and common helper. Preserve the first-visit condition.
+        /// On the first visit to Toize, the party destroys the malfunctioning guard system and
+        /// discusses searching for inhibitor ore.
         ToizeMineFirstGuardBattleComplete = 11801000,
-        /// Toize 0412 Bomb-mode handler: a blast within 400 XY units of actor 102 plays its breaking animation, fades it, removes actors 102 and 103 and updates trigger 1001 before this stage. The same handler's non-Bomb cart-switch branch uses separate flags and does not write this value.
+        /// A bomb blast within 400 horizontal units breaks the barrier. The cart switch operates
+        /// independently.
         ToizeMine0412BombBarrierRemoved = 11803000,
-        /// Toize mining area 0414 sub_08CB: Regal identifies the inhibitor ore area and suggests searching wooden boxes; Lloyd and Zelos choose to blow them up. This stage follows that introduction and its helpers, before the item is found.
+        /// Regal suggests searching wooden boxes for inhibitor ore. Lloyd and Zelos decide to blow
+        /// them up.
         ToizeInhibitorOreSearchStarted = 11804000,
-        /// Toize 0414 interaction 130, while below this stage, grants one Inhibitor Ore, displays the found-item message and calls sub_0B56 before writing this. It precedes the subsequent helper and the Vharley confrontation on the return route.
+        /// The party receives one Inhibitor Ore before confronting Vharley on the way back.
         ToizeInhibitorOreReceived = 11805000,
-        /// Toize 0412 sub_1BEF: Regal confronts Vharley over the Pope's broken promise; Vharley flees and Regal acknowledges his murder conviction. Lloyd and Colette offer support before the cleanup helpers and this stage. It does not record capturing Vharley or clearing Regal's crime.
+        /// Regal confronts Vharley over the Pope's broken promise. Vharley escapes and Lloyd and
+        /// Colette support Regal after he admits his murder conviction.
         ToizeVharleyRegalConfrontationComplete = 11806000,
-        /// Ozette 0425 sub_0C0D: the Knights identify the wanted party and demand Colette alive. Formation 44 returns before this intermediate stage; the apology, Colette's fever and Rodyle's abduction are still ahead in the same helper.
+        /// The Papal Knights demand Colette alive. The battle ends before her fever and abduction.
         OzettePapalKnightsBattleComplete = 11901000,
-        /// Ozette 0425 sub_0C0D: Colette falls ill, Presea intervenes and Rodyle takes Colette. The script removes Colette from the party before this stage and sets SideEventsSuppressed afterward. Preserve that order and the earlier post-battle phase.
+        /// Colette falls ill and Rodyle takes her despite Presea's intervention. Colette leaves the
+        /// party before side events are suspended.
         RodyleColetteAbductionAftermath = 11902000,
-        /// Ozette 0425 advances here after Presea asks where her father is.
-        /// StoryFlag::PreseaAwakeningStarted was set before Lloyd helped her.
+        /// Presea asks where her father is. Her awakening began before Lloyd helped her.
         PreseaAwakened = 11903000,
-        /// Ozette variants 0426 sub_0F83 and 0433 sub_0765: after her father's burial, Presea explains Vharley's experiment and both response choices welcome her and Regal on Colette's rescue. Kratos directs them to the Rheairds, and they choose Mizuho before this shared stage; PreseaWelcomedAfterAwakening is set afterward.
+        /// After the burial, Presea explains Vharley's experiment. Either reply welcomes her and
+        /// Regal on the rescue mission. Kratos points them toward the Rheairds and they choose
+        /// Mizuho.
         PreseaPostAwakeningRescueJourneyAgreed = 11904000,
-        /// Mizuho 0327 sub_2413: Tiga reports locating the Rheairds but requires Sheena to form the Volt pact first, explaining her previous failure and the Chief's coma. This stage follows the assignment and her refusal; her agreement to try again is separate.
+        /// Tiga requires a pact with Volt before revealing the Rheairds' location. He recounts the
+        /// Chief's coma after Sheena's earlier failure, and she refuses the trial.
         MizuhoVoltTrialAssigned = 12001000,
-        /// Mizuho 0326 event 3200: Corrine and Lloyd reassure Sheena about her previous Volt failure, and Lloyd promises to stop Volt if needed. She agrees to try again before this stage; no pact or temple battle has happened yet.
+        /// Corrine and Lloyd reassure Sheena. She agrees to try again after Lloyd promises to stop
+        /// Volt if necessary.
         SheenaVoltRetryAgreed = 12002000,
-        /// Mizuho 0327 sub_2E0E: Tiga says Orochi will bring the Rheaird location to the temple and directs the party north to the Temple of Lightning. This stage follows that departure briefing, before the temple arrival.
+        /// Tiga sends the party north to the Temple of Lightning, where Orochi will bring the
+        /// Rheairds' location.
         MizuhoLightningTempleDepartureBriefed = 12003000,
-        /// Temple of Lightning 0475 sub_1340: Lloyd notices the easy entry and missing oracle stone, and Raine explains that a flourishing-world temple is not currently functioning as a seal. This stage follows that first arrival discussion, before the Volt approach and pact.
+        /// Lloyd notices the missing oracle stone. Raine explains that temples in a flourishing
+        /// world no longer function as seals.
         LightningTempleFirstArrivalDiscussionComplete = 12101000,
-        /// Temple of Lightning 0475 sub_1522: after Corrine's sacrifice, formation 46 and Sheena's vow, the party learns that opposing pacts sever the worlds' mana link. VoltPactFormed, Corrine's Bell, Sardonyx, the lightning techniques and Sheena's Summoner title are granted before this stage. The later Orochi briefing is separate.
+        /// After Corrine's sacrifice and Sheena's vow, the party learns that opposing pacts sever
+        /// the mana link. The Volt pact, Corrine's Bell, Sardonyx, lightning techniques and
+        /// Sheena's Summoner title precede this stage.
         VoltPactAftermathComplete = 12104000,
-        /// Temple of Lightning 0475 event 3000: Orochi reports the Rheaird guardian signal beneath an icy fjord southeast of the temple and offers to prepare the underwater approach. The party agrees to retrieve the craft and rescue Colette; the cleanup helpers precede this stage, not the base infiltration itself.
+        /// Orochi locates the guardian signal beneath an icy fjord southeast of the temple. The
+        /// party agrees to retrieve the Rheairds and rescue Colette.
         RheairdUnderseaBaseLocationReceived = 12105000,
-        /// Tethealla base entrance 0251 sub_016B: Orochi identifies the guard as a Mizuho infiltrator and the on-duty guard permits entry. The party decides to retrieve the Rheairds before this stage and the following helper; the pass-code briefing is later.
+        /// Orochi identifies a Mizuho infiltrator and the guard admits the party to the base.
         TetheAllaBaseInfiltrationAuthorized = 12201000,
-        /// Tethealla base 0255 sub_03E8: the party notices Zelos missing; he returns claiming to have checked for traps, and Orochi invites them to hear the infiltration procedure. This stage follows that exchange and precedes the actual pass-code briefing.
+        /// Zelos returns claiming to have checked for traps. Orochi invites the party to hear the
+        /// infiltration plan.
         TetheAllaBaseZelosReconnaissanceReturnComplete = 12202000,
-        /// Tethealla base 0252 sub_034E: Orochi explains the hangar lock, its three separately held pass codes and the limitation on interworld flight without a base energy charge. The party chooses to retrieve the Rheairds before this stage; the codes and craft have not yet been acquired.
+        /// Orochi explains the hangar's three pass codes and the base energy charge required for
+        /// interworld flight.
         TetheAllaBasePassCodeSearchBriefed = 12203000,
-        /// Tethealla base 0254 Tethealla Electric Orb contact with actor 43, from X greater than -1325 and Z at least 150, starts its animation and shows the scenery nodes selected by resource slots 19 and 20 before this stage. The ring-contact disable, 30-tick wait and sound cleanup follow. Target 45 uses a separate story flag.
+        /// The first Tethe'alla Electric Orb target activates from X greater than -1325 and Z at
+        /// least 150. The animation begins before the 30-tick wait.
         TetheAllaBase0254OrbTarget43Activated = 12203100,
-        /// Tethealla base 0254 Tethealla Electric Orb contact with actor 44 starts its animation and shows the scenery nodes selected by resource slots 21 and 22 before this stage. The contact disable, wait and sound cleanup follow. This phase is distinct from target 43 and the separately flagged target 45.
+        /// The second Electric Orb target begins its animation. A separate flag tracks the third
+        /// target.
         TetheAllaBase0254OrbTarget44Activated = 12203200,
         RheairdsRecovered = 12204000,
-        /// Flying Dragon 0137 sub_0269: after formation 48, Presea interrupts the magic-circle trap and Lloyd urges Colette to live as the platform collapses. This stage follows Colette's agreement, before the separate landing debrief and party rejoin in field 0242.
+        /// After the battle, Presea interrupts the magic-circle trap. Colette agrees to live as the
+        /// platform collapses. She rejoins after landing.
         FlyingDragonColetteRescueEscapeStarted = 12301000,
-        /// Authored world::rules shows a blocked Flying Dragon marker from RheairdsRecovered through 12400000 inclusive and hides it outside that range. No direct original .ssb operand or setter at 12400000 was recovered. This names the existing authored visibility threshold, not a game event; the normal landing debrief writes ColetteRejoinedAfterFlyingDragonRescue at 12401000.
+        /// The blocked Flying Dragon marker appears from RheairdsRecovered through this value,
+        /// inclusive.
         FlyingDragonWorldVisibilityUpperBound = 12400000,
-        /// Field 0242 sub_0089: the party survives the Flying Dragon escape, discusses Rodyle's Mana Cannon and chooses to seek Gnome next. Colette's party rejoin and the common helper precede this stage; the following helper and world transfer remain afterward.
+        /// After landing, the party discusses Rodyle's Mana Cannon and decides to seek Gnome.
+        /// Colette rejoins before the return to the world map.
         ColetteRejoinedAfterFlyingDragonRescue = 12401000,
         OzetteAttack = 12601000,
-        /// Ozette variants 0425 sub_3AEF and 0433 sub_1DA5 find the ruined village, meet the half-elf survivor Mithos and hear that Altessa blames himself. The party decides to follow Altessa and take Mithos along before this shared stage. This escort agreement does not add Mithos as an ordinary playable party member.
+        /// The party finds Mithos in ruined Ozette and agrees to escort him while following
+        /// Altessa. Mithos travels as a guest.
         MithosOzetteSurvivorEscortAgreed = 12701000,
-        /// Altessa exterior 0138 sub_11F1: Altessa explains his Cruxis work, Rodyle's coercion, the Presea experiment and why he blames himself for Ozette. Presea cannot forgive him yet but agrees to listen to his information about Cruxis before this stage and the common helper.
+        /// Altessa explains Rodyle's coercion, the experiment on Presea and his guilt over Ozette.
+        /// Presea agrees to listen to his account of Cruxis despite being unable to forgive him.
         AltessaOzetteExperimentConfessionHeard = 12801000,
-        /// Altessa interior 0139 sub_3225: Colette wakes Lloyd and announces that the Professor has gone. Lloyd reacts before this stage. The note, southern Rheaird sighting and decision to search for Raine are discussed in the following exterior sequence.
+        /// Colette wakes Lloyd to report Raine's disappearance. The party discusses the note and
+        /// the Rheaird sighting outside.
         RainesAltessaDepartureDiscovered = 12802000,
-        /// Altessa exterior 0138 sub_28E2: the party learns Raine left toward Altamira and both initial responses ultimately let Mithos accompany the search on Genis's Rheaird. Altessa offers Presea a better Key Crest and Raine is removed from the party before this stage; SideEventsSuppressed follows separately.
+        /// Raine leaves the party for Altamira. Either reply allows Mithos to join the search on
+        /// Genis's Rheaird. Altessa offers Presea a better Key Crest.
         RaineSearchWithMithosAgreed = 12803000,
-        /// Altamira 0011 sub_0E3B: Regal refuses to enter and Lloyd agrees to meet him on the way out. The helper removes Regal from the party, then advances here only if the previous story value is 12803000. The dialogue can occur on other visits without forcing this main-story phase.
+        /// Regal waits outside Altamira. His departure advances the story only during the search
+        /// for Raine at 12803000.
         RegalAltamiraWaitStarted = 12901000,
-        /// Altamira 0011 sub_12C5: George mistakes Presea for Alicia, reports Alicia's death and directs the party to her grave on the Lezareno Sky Terrace. He gives the Employee ID before this stage. The apparent discrepancy over which sister is older remains in the original dialogue.
+        /// George mistakes Presea for Alicia, reports Alicia's death and gives the party an
+        /// Employee ID to visit her grave on the Sky Terrace.
         AliciaGraveEmployeeIdReceived = 12902000,
-        /// Both Altamira 0024 reception helpers sub_0592 and sub_06D2 recognize George's identification and permit the party inside to visit the Sky Terrace before this stage. It is entry permission, not the conversation with Alicia's Exsphere.
+        /// Lezareno reception accepts George's identification and permits access to the Sky
+        /// Terrace.
         LezarenoSkyTerraceEntryAuthorized = 12902500,
-        /// Altamira 0026 sub_03A9: Alicia's consciousness speaks from the grave's Exsphere and asks Presea to find Master Bryant. Lloyd and Genis agree to help before this stage. This records the search request, not finding Bryant or learning Regal's full history.
+        /// Alicia speaks through the Exsphere at her grave and asks Presea to find Master Bryant.
+        /// Lloyd and Genis agree to help.
         AliciaBryantSearchRequestAccepted = 12903000,
         OtherworldlyGateSearch = 12904000,
-        /// Otherworldly Gate 0234 sub_00DB: Raine explains where she and Genis were abandoned, Kuchinawa attacks and formation 52 returns. Zelos interrupts Sheena's surrender and the party flees through the gate. This stage precedes the Sylvarant music-bank write and clearing SideEventsSuppressed; the arrival debrief is later.
+        /// Raine explains where she and Genis were abandoned. After the battle with Kuchinawa,
+        /// Zelos stops Sheena from surrendering and the party flees through the gate.
         KuchinawaGateEscapeToSylvarantStarted = 13001000,
-        /// Palmacosta academy 0072 event_0_012D_r3 accepts PalmacostaCrisisAftermath..13100099 for the instructor's dedicate-ourselves-to-study response. Later return ranges use the do-not-interfere-with-class response. This inclusive NPC-dialogue bound has no recovered constant setter or new main-story event.
+        /// From PalmacostaCrisisAftermath through this value, the instructor encourages study.
+        /// Later visits prompt a warning against interrupting class.
         PalmacostaAcademyCrisisDialogueUpperBound = 13100099,
-        /// Field 0238 sub_0A59: the party identifies its Sylvarant landing, discusses Kuchinawa's connection to the Pope and rejects Sheena's self-sacrifice. They decide to investigate the Desians and ask Neil to look after Mithos before this stage and the common helper.
+        /// Back in Sylvarant, the party discusses Kuchinawa's ties to the Pope and rejects Sheena's
+        /// self-sacrifice. They plan to investigate the Desians and leave Mithos with Neil.
         SylvarantGateReturnDebriefComplete = 13101000,
         MithosPanpipeReceived = 13201000,
-        /// Palmacosta Ranch 0199 sub_22BF writes this before calling sub_09F8, the Yuan and Botta alliance audience. The assignment starts that discussion; it does not mean the Great Seed explanation or alliance decision has already completed.
+        /// The meeting with Yuan and Botta begins at Palmacosta Ranch before Yuan explains the
+        /// Great Seed.
         RenegadeAllianceAudienceStarted = 13301000,
-        /// Palmacosta Ranch 0199 sub_09F8: Yuan explains the Great Seed, Martel and his leadership of the Renegades. Lloyd agrees to cooperate on Rodyle's ranch and the Mana Cannon, accepting temporary loss of dimensional travel. The restoration helper precedes this stage; Botta still waits for departure confirmation.
+        /// Yuan explains the Great Seed, Martel and the Renegades. Lloyd agrees to cooperate
+        /// against Rodyle and the Mana Cannon despite temporarily losing dimensional travel. Botta
+        /// awaits confirmation.
         RenegadeGreatSeedAllianceAgreed = 13302000,
-        /// Palmacosta Ranch 0199 Botta interaction 111: only choosing readiness has Lloyd agree to leave and Botta say to follow him before this stage. RheairdsAvailable is cleared afterward. The wait and canceled-choice paths do not advance here.
+        /// Only confirming readiness to Botta starts the journey. The Rheairds become unavailable
+        /// afterward.
         BottaIslandRanchDepartureStarted = 13303000,
-        /// This is exactly one below IslandRanchManaReactorBriefingComplete 13401000. Entries 0269, 0271, 0272 and 0275 use a strict > comparison when restoring their later ranch scenery and access. Name the original predecessor literal and retain the operator; it is not a separate completed event.
+        /// The ranch restores its later scenery and access only above this value, beginning with
+        /// the reactor briefing at 13401000.
         IslandRanchBriefingPredecessor = 13400999,
-        /// Island Ranch 0222 sub_0134: Botta explains that the mana reactor must remain intact, and the party decides to seek the control room on the top floor. This stage follows that entrance briefing, before the Rodyle and flooding sequences.
+        /// Botta warns the party to keep the mana reactor intact. They decide to seek the top-floor
+        /// control room.
         IslandRanchManaReactorBriefingComplete = 13401000,
-        /// Island Ranch control room 0232 sub_015B: Rodyle taunts the party and introduces his underwater projector show, then writes this before transferring to room 0225 for the flooding cutaway. It does not record defeating Rodyle or saving Botta.
+        /// Rodyle introduces his underwater projection in the control room before the scene cuts to
+        /// the flooding.
         IslandRanchFloodProjectionStarted = 13401100,
-        /// Island Ranch flooding variants 0223 sub_01FE and 0225 sub_0274 write this after the prisoner and flood cutaway, then return to 0232. Control-room entry at this same value starts sub_0627, including formation 53 and Botta's sacrifice; that helper writes the value again before transferring to escape room 0231. Preserve the shared phase and repeated write: it cannot mean Botta has already died on every entry.
+        /// The flooding scene and the escape share this stage. Returning to the control room starts
+        /// the battle and Botta's sacrifice, and the stage remains active afterward.
         IslandRanchFloodingSequenceActive = 13401200,
-        /// Island Ranch 0231 sub_014D: after formation 54, the flute and mysterious attack disperse the dragons, and Mithos calls the party onto the Rheairds. This stage follows their decision to board and precedes the RheairdsAvailable bit. The rescue explanation is a separate Flying Dragon scene.
+        /// The flute and a mysterious attack scatter the dragons. The party agrees to board the
+        /// Rheairds at Mithos's invitation before the craft become available.
         MithosIslandRanchRheairdRescueStarted = 13401300,
-        /// Flying Dragon 0137 sub_2A06: Mithos explains borrowing a Rheaird and describes the golden bird, while the party discusses Aska and the flute. They choose to return to Neil in Palmacosta and Genis thanks Mithos before this stage.
+        /// Mithos describes the borrowed Rheaird and the golden bird. After discussing Aska and the
+        /// flute, the party decides to return to Neil in Palmacosta.
         MithosRheairdRescueDebriefComplete = 13406000,
-        /// Palmacosta 0065 sub_3251: Neil welcomes the survivors, Genis discovers the broken flute and Mithos identifies its extinct-tree origin. Both Nova-search-flag dialogue variants converge on reporting Botta's fate to Yuan and seeking Mithos's return to Tethealla before this stage.
+        /// Neil welcomes the survivors. Genis discovers the broken flute and Mithos explains its
+        /// origin. Both versions of the Nova conversation lead to reporting Botta's fate to Yuan
+        /// and taking Mithos home.
         PalmacostaMithosFluteDebriefComplete = 13501000,
-        /// Sylvarant base 0281 sub_0E2C: Mithos asks to wait alone outside, promises not to leave and agrees the party should return the borrowed Rheaird. This stage precedes the interior Yuan report and dimensional-travel restoration.
+        /// Mithos promises to wait outside the Sylvarant base while the party returns the borrowed
+        /// Rheaird and reports to Yuan.
         MithosWaitsOutsideSylvarantBase = 13502000,
         RheairdsDimensionalTravelUnlocked = 13503000,
-        /// Sylvarant base 0281 sub_1016: Mithos greets the returning party and Lloyd agrees to take him to Altessa before this stage and the following helper. This is not the earlier dimensional-travel unlock or Regal's later Altamira request.
+        /// Mithos greets the returning party and Lloyd agrees to take him to Altessa.
         MithosAltessaReturnAgreed = 13504000,
-        /// Meltokio 0376 exit 2009 uses <= with this value, when word 0x00F0 is 2000/3000/4000, for Lloyd and Sheena saying the door is locked and the occupants may be on an expedition. The later branches animate the door and enter 0394. This is an inclusive conditional access limit, with no recovered constant setter.
+        /// Through this stage, Shadow pact progress of 2000, 3000 or 4000 prompts Lloyd and Sheena
+        /// to discuss the locked laboratory door and a possible expedition.
         Meltokio0394LockedDoorUpperBound = 13600000,
-        /// Altessa exterior 0138 sub_3E87: the party leaves Mithos with Altessa, tells Regal about Alicia and hears his request to go to Altamira. This stage precedes the restoration helper and Mithos placement bit. Meltokio 0376 and 0380 retained event-test menus also force it for their test presets, so the value alone does not prove that conversation ran on a debug path.
+        /// The party leaves Mithos with Altessa. After hearing about Alicia, Regal asks to visit
+        /// Altamira.
         RegalAltamiraVisitRequested = 13601000,
-        /// Synopsis updates use this as an exclusive Ozette upper bound, an
-        /// inclusive Rheairds and pact upper bound, and an inclusive lower
-        /// bound for the next range. The inclusive checks overlap. Dirk 0374
-        /// event_0_00C9_r2 also tests < 20000000 for dialogue and figurines with
-        /// separate Asgard, book and introduction checks. The normal Light-pact
-        /// approach is 20001000. No literal assignment of 20000000 was recovered.
+        /// The Ozette synopsis ends just before this point. The Rheaird and pact entries include
+        /// it, as does the next range. Earlier dialogue and figurines at Dirk's house also depend
+        /// on Asgard, the book and the figurine introduction.
         LightPactEraBoundary = 20000000,
-        /// Tower of Mana 0361 entry calls the write-only sub_5393 with the seven prior pact flags, LinkiteTree step 40000, RegalFullNameRevealed, story in 13601000..20001000 and arrival word 11000. This activates the final Light-pact approach phase; no pact battle or reward occurs in that helper.
+        /// The final Tower of Mana approach requires all seven prior pacts, Linkite Tree stage
+        /// 40000, Regal's full name, story progress in the range 13601000..20001000 and arrival
+        /// stage 11000. The Light pact battle follows later.
         LightPactTowerApproachActive = 20001000,
-        /// Tower of Mana 0366 event 2000: Kratos warns that losing the Great Seed's last protection is dangerous, but Yuan holds him off and sends Lloyd to form the Light pact. After the cleanup helper this stage and the two Light/Aska sequence bits are written before the transfer to room 0369. They precede the battle.
+        /// Kratos warns against removing the Great Seed's last protection. Yuan holds him off and
+        /// sends Lloyd to form the Light pact. Both the Light and Aska sequences advance before the
+        /// battle.
         YuanHoldsOffKratosForLightPact = 20002000,
-        /// Tower of Mana 0369 sub_420B: formation 58 returns, Sheena makes her vow to Luna and Aska, and Topaz plus the Light techniques are awarded. Yuan and Kratos react before this stage; the Light/Aska bits are written again and the Great Seed movie plays afterward. The stage is not the earlier warning encounter.
+        /// After the battle, Sheena vows to Luna and Aska. The party receives Topaz and the Light
+        /// techniques. Yuan and Kratos react before the Great Seed movie.
         LightPactRewardsReceived = 20003000,
-        /// Field 0238 sub_18ED: Kratos explains the runaway Great Seed and the party agrees to stop Iselia's mana reactor while Sheena prepares the Mana Cannon. Kratos joins, his Traitor title is learned twice and his equipment/EX-gem setup precedes this stage. Keep the duplicate title operation and selected-team plan.
+        /// Kratos explains the runaway Great Seed and joins the party to stop Iselia's mana reactor
+        /// while Sheena prepares the Mana Cannon. He receives the Traitor title twice before this
+        /// stage, along with his equipment and EX Gems.
         KratosJoinedForIseliaManaReactorOperation = 20101000,
-        /// Altessa exterior 0138 sub_4E6A: Mithos thinks he hears Genis, the ground shakes and Mithos and Tabatha react to the danger, ending with his Ma...r... line. The actor, resource and camera cleanup precede this stage and the transfer to Iselia Ranch 0193. This names that cutaway rather than claiming the later Mana Cannon has already fired.
+        /// At Altessa's house, Mithos thinks he hears Genis. He and Tabatha react to the quake
+        /// before the scene returns to Iselia Ranch.
         AltessaMithosTabathaQuakeCutawayComplete = 20201000,
-        /// Iselia Human Ranch 0193 entry creates the Rune Helm chest only when the main story is strictly greater than this value. The chest has its separate treasure flag; this boundary alone does not mean the helm has been obtained. No constant setter to this story number is recovered.
+        /// The Rune Helm chest appears at Iselia Ranch only above this value. A separate flag
+        /// tracks whether the party has opened it.
         IseliaRanchRuneHelmSpawnBoundary = 20301000,
-        /// Iselia Ranch 0193 sub_6FFA: Lloyd explains why he is keeping Kratos nearby; Kratos offers to fly over the shut gate. The gate-entry animation, barrier actor removal, scenery visibility changes and party restoration precede this stage. Team selection happens in room 0194 afterward.
+        /// Lloyd explains why he keeps Kratos nearby. Kratos offers to fly over the closed gate,
+        /// and the party gets inside before choosing teams.
         IseliaRanchKratosGateEntryComplete = 20302000,
-        /// Iselia Ranch 0194 sub_12B7: Lloyd confirms his three companions and the rescue leader explains that everyone stays together until reaching Chocolat. Branch-specific encouragement and facility preparation advice precede this stage. The actual captive rescue and team split are later.
+        /// Lloyd chooses three companions for the reactor team. The rescue leader asks everyone to
+        /// stay together until they reach Chocolat.
         IseliaRanchReactorTeamChosen = 20303000,
-        /// Iselia Ranch 0195 sub_0383: formation 59 frees Chocolat and the captives; the survivors thank the party and report that the other rooms escaped. This intermediate stage is written before the rescue-team farewell and Lloyd's separate reactor team is installed.
+        /// Defeating the guards frees Chocolat and the other captives. The survivors report that
+        /// the others escaped, and the two teams are still together.
         IseliaRanchCaptiveGuardBattleComplete = 20304000,
-        /// Iselia Ranch 0195 sub_0383: the selected rescue leader takes the captives away and Lloyd tells Chocolat to regard the Chosen as her rescuer if necessary. The party is replaced with the selected reactor team before this second stage and the common helper. Forcystus and the reactor shutdown remain ahead.
+        /// The rescue leader leads the captives away. Lloyd tells Chocolat she can credit the
+        /// Chosen with her rescue, then takes his chosen team to the reactor.
         IseliaRanchRescueTeamDeparted = 20305000,
-        /// Iselia Ranch reactor room 0197 sub_09EB: affinity-selected companions debate Forcystus and formation 60 returns. Lloyd says they can now stop the reactor before this intermediate stage. The machinery operation follows, and Forcystus's final attack occurs later outside.
+        /// Affinity determines who debates Forcystus. After the battle, Lloyd says the team can now
+        /// stop the reactor.
         IseliaRanchForcystusBattleComplete = 20306000,
-        /// Iselia Ranch 0197 sub_09EB: after the Forcystus battle, the retained companion branches operate or break the reactor machinery. The common actor cleanup precedes this stage and sub_30E0. It is the reactor shutdown phase, not the subsequent exterior ambush or Mana Cannon firing.
+        /// The companions shut down the reactor by operating or breaking the machinery. Forcystus
+        /// attacks again outside.
         IseliaRanchManaReactorStopped = 20307000,
-        /// Iselia Ranch 0193 sub_7988: the teams reunite, Forcystus launches his final attack and Colette hides her altered body. Kratos urges Lloyd to send the message before this stage; CrystalDiseaseRevealed is written to ColetteAngelProgress separately, then the script transfers to Island Ranch 0080. Do not merge the two saved-word writes.
+        /// The teams reunite, Forcystus attacks and Colette hides her altered body. Kratos urges
+        /// Lloyd to send the message. Colette's angel progress records the disease separately.
         ColetteCrystalDiseaseRevealedAtIseliaRanch = 20308000,
         ManaCannonFired = 20401000,
-        /// Sylvarant base 0276 sub_40CE, dispatched at ManaCannonFired, shows Yuan's silent reaction. After its resource and camera cleanup and common helper, this stage is written before the transfer to Altessa interior 0139. No additional report dialogue or reward occurs in the helper.
+        /// At the Sylvarant base, Yuan reacts silently to the Mana Cannon firing. The scene then
+        /// shifts to Altessa's house.
         YuanPostManaCannonSilentCutawayComplete = 20501000,
-        /// Altessa interior 0139 sub_3520: Mithos stirs in bed with Altessa and Tabatha nearby, and Altessa tells him not to get up. The animation, fade, resource and camera cleanup precede this stage and the return transfer to Iselia Ranch 0193.
+        /// Mithos stirs in bed with Altessa and Tabatha nearby. Altessa tells him to stay in bed
+        /// before the scene returns to Iselia Ranch.
         MithosAltessaBedsideCutawayComplete = 20601000,
-        /// Sylvarant base 0276 sub_41E8, dispatched at 20601000, shows Yuan saying the news may be good for the others but not for him. The common restoration helper precedes this stage and the transfer back to Iselia Ranch 0193. It remains separate from his earlier silent cutaway.
+        /// After the bedside scene, Yuan says the news may be good for the others but bad for him.
+        /// The scene returns to Iselia Ranch.
         YuanPostManaCannonReactionComplete = 20602000,
         IseliaRanchRescueComplete = 20701000,
-        /// Iselia 0343/0344/0346 entry accepts ReturningToTrietAfterBaseEscape..20800000 for the village-entry refusal handling. Room 0343 calls Colette's appeal; 0344/0346 keep their original <301 AND >=20000 angel-word guard and otherwise show the prohibition. The later Phaidra briefing/reconciliation phases remain separate. This inclusive reader bound has no recovered constant setter.
+        /// Iselia can refuse entry from ReturningToTrietAfterBaseEscape through this value. One
+        /// entrance shows Colette's appeal. At the others, the exception requires angel progress
+        /// both below 301 and at least 20000, so the prohibition always applies.
         IseliaEntryRefusalUpperBound = 20800000,
-        /// Iselia 0336 sub_156E: Phaidra learns the truth about Cruxis and reports that the Tower of Salvation disappeared with the giant tree after the earthquake. The party discusses blame falling on Colette and decides to investigate the village while Kratos stays behind. The party-restoration helper precedes this stage.
+        /// Phaidra learns the truth about Cruxis and reports that the Tower of Salvation and giant
+        /// tree disappeared after the quake. The party discusses the blame falling on Colette and
+        /// investigates the village while Kratos stays behind.
         PhaidraTowerDisappearanceBriefingComplete = 20801000,
-        /// Iselia 0346 sub_0ABE: Chocolat and the children challenge the Mayor, the villagers welcome the party and rescued captives, and Chocolat thanks Lloyd for helping Marble. This stage follows that reconciliation, before the common restoration helpers.
+        /// Chocolat and the children challenge the Mayor. The villagers welcome the party and the
+        /// captives, and Chocolat thanks Lloyd for helping Marble.
         IseliaWelcomesPartyAndCaptives = 20802000,
-        /// Iselia 0344 sub_0A05: Raine says the village may still have hope and dismisses the idea of lecturing the Mayor. The conversation and its restoration helpers precede this stage; arranging Colette's visit to Dirk happens afterward.
+        /// Raine sees hope for Iselia and dismisses the idea of lecturing the Mayor.
         IseliaRaineMayorAftermathComplete = 20803000,
-        /// Iselia 0344 sub_0D10: Colette says she is feeling better, Kratos reports his escort request from Phaidra and Frank, and Lloyd agrees to consult Dirk about Cruxis Crystals. Party restoration precedes this stage; Kratos has not yet returned to Cruxis.
+        /// Colette feels better, Kratos reports Phaidra and Frank's escort request, and Lloyd
+        /// agrees to ask Dirk about Cruxis Crystals.
         ColetteDirkConsultationAgreed = 20804000,
-        /// Dirk 0374 sub_0BDC: Dirk admits he does not understand Cruxis Crystals and recommends asking a Tethealla dwarf. He offers an overnight rest while Kratos declines before this stage. The exterior farewell and companion night scenes are separate.
+        /// Dirk recommends asking a dwarf in Tethe'alla about Cruxis Crystals. He offers the party
+        /// a night's rest, which Kratos declines.
         DirkCruxisCrystalConsultationComplete = 20901000,
-        /// Dirk exterior 0372 sub_322B: Lloyd questions Kratos before his departure, Sheena returns and the highest-affinity Kratos or Sheena can receive additional dialogue. The common restoration helper precedes this stage. It starts the remaining night phase, rather than proving every companion conversation occurred.
+        /// Lloyd questions Kratos before he leaves, and Sheena returns. Kratos or Sheena may have
+        /// extra dialogue if they have the highest affinity. Other companions' night scenes follow.
         DirkPostTreeNightStarted = 20902000,
-        /// The eighteen selected-companion handlers for Colette, Genis, Raine, Zelos, Presea and Regal across Dirk 0372/0374/0375 write this after their extended conversation, before returning to exterior 0372. Dirk 0374 also writes it when Lloyd accepts bed, and 0373 entry writes it after its retained Affection level event placeholder. All twenty writers queue the morning; the value does not identify a particular completed conversation.
+        /// An extended talk with Colette, Genis, Raine, Zelos, Presea or Regal leads to morning.
+        /// Going straight to bed or taking the alternate affinity scene also leads to morning.
         DirkPostTreeMorningPending = 20903000,
-        /// Dirk exterior 0372 sub_3D8C: the party chooses to return to Tethealla and seek Altessa's help for Colette despite doubts about Kratos. The night-to-morning and party restoration helpers precede this stage and the final common helper.
+        /// Despite doubts about Kratos, the party decides to return to Tethe'alla and seek
+        /// Altessa's help for Colette.
         AltessaReturnForColetteAgreed = 20904000,
-        /// Altessa interior 0139 sub_3806: the party hears how Mithos protected Tabatha during the earthquake. Altessa diagnoses Colette's crystal-rejection illness and recommends Ancient War records; they agree to visit Sybak's archive with Mithos before this stage. The cure recipe is not yet known.
+        /// The party learns how Mithos protected Tabatha during the quake. Altessa diagnoses
+        /// Colette's crystal rejection and recommends Ancient War records. Mithos agrees to visit
+        /// Sybak's archive with the party.
         AltessaCrystalDiseaseDiagnosisHeard = 21001000,
-        /// Sybak archive 0445 sub_029E: the unicorn record offers a clue but Raine's healing arts alone cannot cure Colette. Both Kratos-trust responses converge on consulting the royal Kharlan War records in Meltokio, while Mithos offers to return alone. This stage precedes the restoration helpers.
+        /// Sybak's unicorn record offers a clue, but Raine's healing arts alone cannot cure
+        /// Colette. Both answers about trusting Kratos lead to Meltokio's royal Kharlan War
+        /// records. Mithos offers to return alone.
         SybakRoyalWarRecordsReferralReceived = 21101000,
-        /// Altamira 0027 George event 200 uses >= with this value for sub_0BBD when Regal is present and lacks Eternal Sinner. The conversation about Vharley, Alicia and the emptiness of revenge grants that title. A separate later >= RuneCrestMaterialsSearchActive branch has its own archive/title handling. This is a reader-only eligibility boundary.
+        /// From this point, Regal can earn Eternal Sinner by talking with George in Altamira about
+        /// Vharley, Alicia and revenge. Regal must be present and lack the title. The archive and
+        /// title conditions change during the Rune Crest search.
         RegalEternalSinnerConversationLowerBound = 21201000,
-        /// Meltokio sewer 0468 event 3600: the party overhears Vharley's poison arrangement, confronts him and connects the Pope, Rodyle and the Exsphere experiments. Lloyd resolves to pursue the Pope before this stage; the common helper and PopeExsphereConspiracyLearned flag follow separately. Do not insert a battle or inventory operation absent from the scene.
+        /// In Meltokio's sewers, the party overhears Vharley's poison deal and confronts him about
+        /// the Pope, Rodyle and the Exsphere experiments. Lloyd decides to pursue the Pope. The
+        /// conspiracy flag follows separately.
         VharleyPopePoisonPlotConfrontationComplete = 21202000,
-        /// Meltokio castle approach 0377 sub_22AE: Lloyd and Regal claim to have captured the Chosen and wanted travelers for delivery to the Pope. The guards accept the explanation despite recognizing the sacred-wood infiltrators before this stage.
+        /// The castle guards recognize the sacred-wood intruders but accept Lloyd and Regal's claim
+        /// that they are delivering the Chosen and wanted travelers to the Pope.
         MeltokioPrisonerRuseEntryAuthorized = 21301000,
-        /// Meltokio 0396 sub_0237: the Pope reveals the antidote location under threat, Colette finds it, and the party confronts his treatment of Kate and half-elves. Guards arrive as he escapes and Presea offers to handle them before this stage. Preserve the narrative antidote discovery without adding an inventory grant.
+        /// The Pope reveals the antidote's location under threat. Colette finds it without adding
+        /// it to inventory. The party confronts the Pope about Kate and half-elves, then Presea
+        /// offers to face the guards as he escapes.
         PopeAntidoteConfrontationComplete = 21302000,
-        /// Meltokio 0403 sub_0848: Zelos presents Colette as Spiritua, orders the Pope and his soldiers captured and the party's wanted status revoked, and the guards agree. Colette's Spiritua Reborn title precedes this stage; the King's treatment and archive permission are later.
+        /// Zelos presents Colette as Spiritua. The guards agree to capture the Pope and his
+        /// soldiers and revoke the party's wanted status. Colette receives Spiritua Reborn before
+        /// the King receives treatment.
         SpirituaRuseWantedRevocationOrdered = 21303000,
-        /// Meltokio royal chamber 0410 sub_07B0: Raine administers the antidote, the King regains consciousness and grants access to the second-floor war archive. This stage follows that authorization, before the restoration helpers and before discovering the Rune Crest recipe.
+        /// Raine administers the antidote. The King wakes and grants access to the second-floor war
+        /// archive.
         TetheAllaRoyalArchiveAccessGranted = 21304000,
-        /// Meltokio archive 0408 sub_0210 writes this after discovering the Rune Crest recipe and choosing to seek its materials in Heimdall or Altamira. Royal hall 0405 sub_11E3 writes the same value again after Hilda obtains and grants the King's Letter for Heimdall. This is the shared material-search phase, not proof that the letter has been received on every setting path.
+        /// The party finds the Rune Crest recipe and decides to seek materials in Heimdall or
+        /// Altamira. Receiving the King's Letter from Hilda also sets this stage, so the search can
+        /// begin before the party holds the letter.
         RuneCrestMaterialsSearchActive = 21305000,
-        /// Shared synopsis checks split the range starting at 20000000 at
-        /// 21306000. RuneCrestMaterialsSearchActive (21305000) falls below
-        /// this boundary. In the later range, SeekingZelosCruxisCrystal plus
-        /// Zircon and Mana Leaf Herb sets synopsis entry 149 (To Derris-Kharlan)
-        /// to status 1. No literal assignment of 21306000 was recovered.
+        /// The material search begins below this synopsis boundary. From here on, seeking Zelos's
+        /// Cruxis Crystal with both Zircon and Mana Leaf Herb sets the "To Derris-Kharlan" synopsis
+        /// to status 1.
         RuneCrestMaterialsSynopsisBoundary = 21306000,
         SeekingZelosCruxisCrystal = 21400000,
-        /// SE Abbey 0118 sub_0302: Zelos asks Seles to return his Cruxis Crystal, she agrees and their awkward farewell follows before this stage. The separate acquisition helper in abbey 0117 advances to ZelosCruxisCrystalRecovered afterward; do not merge the two phases or invent an item grant here.
+        /// At the abbey, Seles agrees to return Zelos's Cruxis Crystal. Their awkward farewell
+        /// precedes the actual handover.
         SelesCruxisCrystalReturnAgreed = 21400500,
         ZelosCruxisCrystalRecovered = 21401000,
-        /// Tethealla Tower approach 0148 sub_0707: Zelos approaches the entrance and the helper creates eighteen stair actors 201 through 218, then restores the party, camera and input transition before this stage. The subsequent cure-journey entry discussion has a separate value.
+        /// Eighteen steps appear as Zelos approaches Tethe'alla's Tower of Salvation. The party
+        /// discusses entering afterward.
         TetheAllaTowerStairwayCreated = 21402000,
-        /// Tethealla Tower approach 0148 sub_09BF: the party recalls the regeneration journey, Raine urges Zelos to open the way and Presea notices his unusual behavior. Party and camera restoration precede this stage, which dispatches the interior Kratos encounter afterward.
+        /// The party recalls the regeneration journey. Raine urges Zelos to open the way, and
+        /// Presea notices his unusual behavior before the encounter with Kratos.
         ZelosCureJourneyTowerEntryPrepared = 21502000,
-        /// Altamira 0011, Meltokio 0379 and Sybak 0434 require story < this value for the Rosa money-delivery, forced-engagement and Joshua-reply branches. Each preserves its own lower bound, route flags, side-event suppression and party conditions. No constant setter establishes an event at this exclusive upper limit.
+        /// Rosa's money delivery, the forced engagement and Joshua's reply are available only below
+        /// this value. Each also depends on its own start point, quest flags, side-event
+        /// restrictions and party members.
         RosaJoshuaQuestUpperBound = 21503000,
-        /// Tower 0150 entry at 21502000 calls the Kratos encounter and formation 65, retaining both battle-result continuations and his warning against resistance. Entry then sets the TetheallaLate music bank and this stage before transferring to prison room 0500. The stage does not assert victory over Kratos or an escape from captivity.
+        /// After either outcome of the tower battle, Kratos warns the party against resistance. The
+        /// music changes to late Tethe'alla before the transfer to Welgaia prison.
         SecondTowerKratosPrisonTransferPending = 21505000,
-        /// Welgaia prison 0500 sub_5954: Lloyd, Zelos and Regal discuss being captured again and kept alive while Colette's treatment is prepared. This stage follows that exchange and immediately precedes the cell-door helper sub_5DCD.
+        /// Lloyd, Zelos and Regal discuss why their captors are keeping them alive while preparing
+        /// Colette's treatment. The cell door is still closed.
         WelgaiaPrisonAwakeningDiscussionComplete = 21601000,
-        /// Welgaia prison 0500 sub_5DCD: Lloyd, Sheena, Colette and Presea cannot open the cell, but Regal uses his hands to break the barrier and explains his vow. Lloyd calls for an escape before this stage and the following helper. The vow is not a new restriction added by the decompiler.
+        /// After Lloyd, Sheena, Colette and Presea fail to open the cell, Regal breaks the barrier
+        /// with his hands and explains his vow. Lloyd calls for an escape.
         RegalWelgaiaCellDoorBroken = 21601100,
-        /// Welgaia prison 0500 sub_6998: the transporter fails and Raine suspects its destination. Colette offers to fly over and investigate, Lloyd cautions her and Raine agrees to let her handle it before this stage. The obstructing box is identified in room 0501 afterward.
+        /// When the transporter fails, Raine suspects the destination is blocked. Colette offers to
+        /// fly over and investigate, and Raine agrees after Lloyd cautions her.
         ColetteWelgaiaTransporterScoutingStarted = 21601200,
-        /// Welgaia 0501 sub_2ADD: Colette flies to the transporter destination and says the box must be in the way. This stage follows that discovery and precedes the scout-proxy actor cleanup. Removing the obstruction is a separate phase.
+        /// Colette flies to the destination and spots a box blocking the transporter.
         ColetteWelgaiaTransporterBoxLocated = 21601300,
-        /// Welgaia 0501 sub_2EEC: Colette's clearing sequence removes actors 400, 401 and 402; she says That should do it and walks back before this stage. The party's successful transporter response is recorded separately in prison room 0500.
+        /// Colette clears the obstruction and walks back. The party checks the transporter
+        /// afterward.
         ColetteWelgaiaTransporterObstructionCleared = 21601400,
-        /// Welgaia prison 0500 sub_6F05: Lloyd remarks on Colette's quick return, Raine confirms the problem appears resolved and Colette agrees. Lloyd says to go before this stage. The later angel-city prisoner disguise is not yet chosen.
+        /// Lloyd remarks on Colette's quick return. Raine and Colette agree the transporter works
+        /// again, and Lloyd urges everyone onward.
         WelgaiaTransporterRestored = 21602000,
-        /// Welgaia 0501 sub_2549: Lloyd notices the angels and Raine proposes pretending to be Colette's prisoners, since she is an angel. Lloyd agrees before this stage and the party, camera and field-control helpers.
+        /// Lloyd spots angels in Welgaia. Since Colette is an angel, Raine suggests posing as her
+        /// prisoners, and Lloyd agrees.
         WelgaiaColettePrisonerDisguiseAgreed = 21603000,
-        /// Welgaia 0504 sub_0146: the party poses as research assistants and then as Kratos's couriers after his call. The attendant finally grants one Mana Fragment before this stage and the restoration helper. The identification-requirement dialogue remains conditional on its own flag.
+        /// The party poses as research assistants and then as Kratos's couriers after his call. The
+        /// attendant gives them one Mana Fragment. The identification dialogue has its own flag.
         WelgaiaManaFragmentReceived = 21604000,
-        /// Welgaia 0503 sub_5927: angels discover the party at the emergency exit, and Lloyd urges everyone to flee. After the common helper and the pursuers' report exchange, this stage is written before clearing GiantTransporterHintShown and the exit helper. It is not the later weightless-tower escape complete.
+        /// Angels discover the party at the emergency exit, and Lloyd urges everyone to flee. The
+        /// pursuers report the escape before the giant transporter hint resets.
         WelgaiaEmergencyExitEscapeStarted = 21605000,
-        /// Retained shared skit helpers require story <= this value and >= PopeAntidoteConfrontationComplete for A Fine Chosen, with Lloyd and Zelos present and the skit unviewed. This is the inclusive skit limit, not a recovered written milestone.
+        /// "A Fine Chosen" is available from PopeAntidoteConfrontationComplete through this value
+        /// if Lloyd and Zelos are present and the skit is still unseen.
         AFineChosenSkitUpperBound = 21701000,
-        /// Tower 0155 sub_02CA: Lloyd starts floating, Raine and Genis explain Gnome and gravity, and Raine warns about stopping only on contact. Zelos demonstrates the danger before Lloyd agrees to be careful and this stage is written.
+        /// Lloyd starts floating, and Raine and Genis explain Gnome and gravity. Raine warns that
+        /// contact is the only way to stop. Zelos demonstrates the danger, and Lloyd agrees to be
+        /// careful.
         TowerWeightlessnessTutorialComplete = 21702000,
-        /// Tower 0159 interaction 101, while below this phase, flashes its console, announces disengaging the Red Gate lock and changes the scenery nodes selected by resource slots 6 and 7 before this stage. Console actor 101 is removed afterward. Preserve the ordered story threshold rather than replacing it with an independent Boolean.
+        /// Until this point, the Red Gate console can unlock the gate. The console disappears after
+        /// the gate opens.
         TowerRedGateUnlockMarked = 21703000,
-        /// Tower 0164 interaction 101, while below this phase, flashes its console, announces disengaging the Blue Gate lock and changes the scenery nodes selected by resource slots 7 and 8 before this stage. Console actor 101 is removed afterward; its progress threshold remains distinct from the Red Gate.
+        /// The Blue Gate console opens its gate and disappears at this later threshold, separately
+        /// from the Red Gate.
         TowerBlueGateUnlockMarked = 21704000,
-        /// Tower 0161 interaction 101, while below this phase, grants one Elevator Key and displays its found-item message before this stage. The elevator slot in room 0162 uses a separate later phase.
+        /// The party receives one Elevator Key. Using it at the elevator advances the story again.
         TowerElevatorKeyReceived = 21705000,
-        /// Tower 0162 interaction 110, between key-received phase 21705000 and this value, displays Used Elevator Key, creates passage trigger 1100 and removes actor 101 before this stage. Actor 110 is removed afterward. Preserve the absence of an extra item-consumption call.
+        /// Once the party has the Elevator Key, using it opens the passage without consuming the
+        /// key.
         TowerElevatorKeyUsed = 21710000,
-        /// Tower 0536 entry at 21710000 calls the Eternal Sword encounter: Yggdrasill explains his plan, formation 66 returns, and Pronyma interrupts before he leaves. The party chooses to hurry Colette's treatment. This stage follows the whole helper before the transfer to 0150, not a permanent defeat of Yggdrasill.
+        /// Yggdrasill explains his plan and battles the party at the Eternal Sword. Pronyma
+        /// interrupts and he leaves. The party resolves to hurry Colette's treatment.
         YggdrasillEternalSwordEncounterAftermath = 21802000,
-        /// Altessa interior 0139 sub_45A7: Raine explains the Rune Crest process, Altessa and Tabatha complete treatment and report that Colette will recover when she wakes. The party celebrates and Lloyd goes to bed before this stage. CrystalDiseaseCured is then written to ColetteAngelProgress separately before the exterior transfer.
+        /// Raine explains the Rune Crest process. Altessa and Tabatha finish treating Colette and
+        /// expect her to recover when she wakes. After Lloyd goes to bed, Colette's angel progress
+        /// records the cure separately.
         ColetteRuneCrestTreatmentComplete = 21901000,
-        /// Altessa bedroom 0140 sub_0545: Lloyd cannot move, Yuan asks whether he wants to meet his father and Lloyd demands to know what happened to Dirk. The scene and actor cleanup precede this stage, immediately before transfer to exterior room 0143 for the Kratos revelation.
+        /// Lloyd cannot move. Yuan asks whether he wants to meet his father, and Lloyd demands to
+        /// know what happened to Dirk. The revelation follows outside.
         YuanLloydFatherMeetingTransferPending = 21902000,
-        /// Gaoracchia 0515 allows the second Sword Dancer encounter at or
-        /// below this value. Iselia Forest 0233 allows the third above it.
-        /// Both check earlier victories and party members separately.
-        /// No literal assignment of this value was recovered.
+        /// The second Sword Dancer encounter in Gaoracchia is available through this value. The
+        /// third in Iselia Forest requires a higher value. Both also depend on earlier victories
+        /// and party members.
         ThirdSwordDancerEncounterBoundary = 21903000,
-        /// Altessa exterior 0143 sub_07B1: Yuan reveals Kratos as Lloyd's father, Kratos protects him and Colette helps him regain resolve. Mithos exposes himself as Yggdrasill, attacks Altessa and Tabatha, and formation 68 returns. Affinity-dependent Zelos staging remains intact before this shared stage and restoration helper.
+        /// Yuan reveals that Kratos is Lloyd's father. Kratos protects Lloyd, and Colette restores
+        /// his resolve. Mithos reveals himself as Yggdrasill and attacks Altessa and Tabatha.
+        /// Zelos's part in the scene depends on affinity.
         MithosIdentityAltessaAttackAftermath = 21904000,
-        /// All three Altessa exterior 0143 aftermath helpers, for Yuan, Altessa and Tabatha, set their own conversation bit and write this only when all three bits are set. Yuan explains Origin's seal and the Eternal Sword restriction, while the other two scenes address the injured victims. Any conversation can be last; this stage does not identify that order.
+        /// The party must complete the three conversations with Yuan, Altessa and Tabatha in any
+        /// order. Yuan explains Origin's seal and the Eternal Sword restriction. The other
+        /// conversations concern the injured victims.
         AltessaAttackAftermathConversationsComplete = 21904100,
-        /// Altessa interior 0139 sub_60C5 shows the injured Altessa in bed and Raine beside him, with no dialogue beyond her ellipsis emote. Its fade, actor and camera cleanup precede this stage and transfer to room 0142. The following doctor-search discussion is separate; the stage does not mean Altessa is healed.
+        /// Raine stands silently beside the injured Altessa in bed. The discussion about finding a
+        /// doctor follows.
         AltessaRaineBedsideCutawayComplete = 21904200,
-        /// Altessa 0142 sub_0480: Raine says she administered first aid but needs a doctor, Sheena recalls the Flanoir physician and the party agrees to fetch him for Altessa. This stage precedes the common helper and the journey; it does not assert the doctor has arrived.
+        /// Raine has given first aid but needs a doctor. Sheena recalls the physician in Flanoir,
+        /// and the party agrees to fetch him.
         FlanoirDoctorSearchAgreed = 21905000,
-        /// Flanoir 0310 sub_11DD: Lloyd and Sheena notice Zelos has wandered off and decide to see the doctor first. This stage precedes the restoration helpers; it is not the doctor agreement or the nighttime companion selection.
+        /// In Flanoir, Lloyd and Sheena notice Zelos has wandered off and decide to see the doctor
+        /// first.
         ZelosMissingAtFlanoirDoctorVisit = 22001000,
-        /// Flanoir 0322 sub_01B4: the physician agrees to see Altessa on payment upon success, with travel costs separate, and requests three escorts. Affinity-based escort selection precedes Lloyd agreeing to wait in the city and this stage. Preserve the original per-character branches and flags, rather than assuming every branch sets identical escort metadata.
+        /// The doctor agrees to treat Altessa for payment upon success plus travel costs. Affinity
+        /// determines the three escorts, whose individual flags can differ. Lloyd agrees to wait in
+        /// Flanoir.
         FlanoirDoctorEscortArranged = 22002000,
-        /// The eight Flanoir 0317 invitation helpers each have two writes: the rank-four fallback and an accepted invitation both store the chosen FlanoirCompanion and this stage before transfer to 0313. Declining dispatches another invitation instead. The shared stage identifies selection, while the companion word identifies whom; the private conversation is still ahead.
+        /// Accepting an invitation or falling back to the fourth-ranked companion selects Lloyd's
+        /// companion for the night. Declining leads to the next invitation. FlanoirCompanion
+        /// records the choice before the private conversation.
         FlanoirNightCompanionSelected = 22003000,
-        /// All eight private-night helpers in Flanoir 0313 write this after their selected conversation and fade, before restoration and return to the inn. Only Colette grants Snow Hare, and only the Kratos helper sets flag 26 at its start. The shared main stage must not imply either route-specific operation occurred for all companions.
+        /// All eight private conversations end here before the return to the inn. Only Colette
+        /// gives Lloyd the Snow Hare. Kratos's conversation selects his route at the start.
         FlanoirNightConversationComplete = 22004000,
-        /// Flanoir 0314 sub_05AD: the returning escorts report Altessa is safe, Lloyd proposes striking Cruxis and releasing Origin, and the party agrees Colette will accompany them. This intermediate stage precedes the final Zelos trust exchange and the separate departure-ready write.
+        /// The returning escorts report that Altessa is safe. Lloyd proposes attacking Cruxis and
+        /// releasing Origin, and the party agrees to bring Colette.
         FlanoirCruxisAssaultPlanAgreed = 22005000,
-        /// Flanoir 0314 sub_05AD writes this after its final Lloyd and Zelos exchange, whose wording depends on the selected Flanoir companion. It follows the separate assault-plan stage and precedes the restoration helper; the Tower arrival is later.
+        /// Lloyd and Zelos finish discussing trust before leaving Flanoir. The wording depends on
+        /// Lloyd's chosen companion.
         FlanoirCruxisAssaultDepartureReady = 22006000,
-        /// Retained shared skit helpers use >= this value and <= LateJourneySkitsUpperBound for Maxwell, requiring Sheena and Presea present and the skit unviewed. This is a skit eligibility threshold, not the Maxwell pact or a recovered constant-written event.
+        /// The "Maxwell" skit is available from here through LateJourneySkitsUpperBound if Sheena
+        /// and Presea are present and the skit is unseen. The Maxwell pact is separate.
         MaxwellSkitLowerBound = 22082000,
-        /// Tower approach 0148 entry advances here only from Flanoir assault-departure phase 22006000. The blocked route, enemy pressure and Yuan escape invitation are handled afterward, so this arrival marker is not their completion.
+        /// The party reaches the tower after preparing to leave Flanoir for the assault. The
+        /// blocked route and pursuit follow.
         FinalTowerAssaultArrival = 22101000,
-        /// Tower approach 0148 sub_0E28: Lloyd finds the way blocked, Raine warns about their escape route and Sheena sees more pursuers. Yuan calls Lloyd to another route and Colette urges him to follow before this stage.
+        /// Lloyd finds the way blocked. Raine warns about their escape route, and Sheena spots more
+        /// pursuers. Yuan offers another way out, and Colette urges Lloyd to follow.
         YuanTowerEscapeRouteOffered = 22102000,
-        /// Tower 0151 sub_0A44: Yuan explains why his exposure to Yggdrasill forces him to work with the party, and Lloyd thanks him before continuing. The party restoration helper precedes this stage and the next common helper; Zelos's betrayal encounter occurs afterward.
+        /// Yuan explains that Yggdrasill has discovered his involvement, forcing him to work with
+        /// the party. Lloyd thanks him before continuing into the tower.
         YuanTowerRescueThanksComplete = 22103000,
-        /// Tower 0150 entry calls sub_37DB, preserving either formation 71 against Zelos on the Kratos route or formation 70 with the Mizuho intervention on the other route. This first aftermath write follows the helper and is immediately followed by 22105000. It does not identify which branch or battle occurred.
+        /// On the Kratos route, the party battles Zelos. Otherwise, Mizuho intervenes. Both
+        /// outcomes immediately lead to the final descent.
         ZelosBetrayalEncounterAftermath = 22104000,
-        /// Tower 0150 entry writes this immediately after the separate 22104000
-        /// aftermath value. It then sets synopsis entry 161 (Betrayal) to status
-        /// 0 on the Kratos route or 2 otherwise and transfers to 0168.
+        /// Just before the descent, the "Betrayal" synopsis takes status 0 on the Kratos route or 2
+        /// otherwise.
         FinalTowerDescentPending = 22105000,
-        /// Tower 0168 entry at 22105000 calls its retained empty sub_0575, writes this and calls sub_05EB. The stage marks this entrance into the final descent, not a completed companion rescue or a new reward hidden in the empty helper.
+        /// The party begins the final descent through the tower. The companion rescues follow
+        /// later.
         Tower0168FinalDescentStarted = 22201000,
-        /// Tower 0183 trigger 2000, only at descent phase 22201000, calls sub_0FEE for Lloyd's one-way-road warning before this stage. The trap crossing and final door sequence have their own later phases.
+        /// During the descent, Lloyd warns that the road ahead is one-way. The trap crossing
+        /// follows.
         Tower0183OneWayWarningHeard = 22212000,
-        /// Tower 0183 trigger 2002 at 22212000 calls sub_115D, which carries Lloyd across the trap and selects Snow Hare, Zelos crystal, Kratos pendant or the other continuation. The helper restores him before this stage and sub_1AD0. Preserve the distinct companion-dependent animations and dialogue.
+        /// Lloyd crosses the trap. The animation and dialogue depend on his companion, with
+        /// variations for the Snow Hare, Zelos's crystal and Kratos's pendant.
         Tower0183TrapCrossingComplete = 22213000,
-        /// Tower 0183 trigger 2001 at 22213000 calls sub_18D6: actor 3100 fades, scenery parts selected by resource slots 26 and 27 move apart, and actor 300 or 301 approaches according to the Kratos-route bit. Lloyd continues before this stage and the common helper.
+        /// The final door opens after the trap crossing. Who approaches Lloyd depends on whether he
+        /// took the Kratos route.
         Tower0183FinalDoorSequenceComplete = 22214000,
-        /// Tower 0184 helpers sub_3581 and sub_6C35 reunite Lloyd with the rescuing Zelos or Kratos and write this before Martel's farewell and formation 73 against Mithos. Kratos's equipment swap also follows the write. The value remains through the aftermath, so it cannot mean Mithos was already defeated on every setting path.
+        /// Lloyd reunites with Zelos or Kratos before Martel's farewell and the battle with Mithos.
+        /// Kratos changes equipment after the reunion. This stage lasts through the aftermath.
         GreatSeedHallRescueAlliesReunited = 22301000,
-        /// Tower approach 0148 entry at 22301000 optionally questions Zelos about the Eternal Ring, then has Lloyd decide to go to Heimdall despite uncertainty about fighting Kratos. Those helpers precede this stage; the later village rest and duel are separate.
+        /// The party may question Zelos about the Eternal Ring. Lloyd decides to go to Heimdall
+        /// despite his doubts about fighting Kratos.
         HeimdallOriginSealJourneyAgreed = 22302000,
-        /// Heimdall 0282/0283 event_1_0BB8_r8 use NewGameStart..22401000 for the early Raine/Genis separation and rejoin choices. HeimdallHalfElvesWaitingApart independently selects the welcome-back dialogue; exact rest phase 22402000 and later return phases have separate handling. This inclusive bound has no recovered constant setter.
+        /// From NewGameStart through this value, Raine and Genis can separate from or rejoin the
+        /// party in Heimdall. HeimdallHalfElvesWaitingApart determines the welcome-back dialogue.
+        /// The pre-duel rest and later returns have separate scenes.
         HeimdallEarlySeparationUpperBound = 22401000,
-        /// Heimdall 0282 sub_11D6: the Elder temporarily admits Raine and Genis, and the party persuades Lloyd to rest before facing Kratos. The party and common restoration helpers precede this stage. It records the rest agreement, not the night conversation or Origin pact.
+        /// The Elder temporarily admits Raine and Genis. The party persuades Lloyd to rest before
+        /// facing Kratos.
         HeimdallPreDuelRestAgreed = 22402000,
-        /// Heimdall 0284 sub_0169 writes this before staging the selected companion's walk to room 0285. On the Kratos selection it instead proceeds through its direct morning-pending branch. Keep this early write and the route distinction.
+        /// The night begins before the chosen companion walks over. On the Kratos route, the party
+        /// goes straight to the morning transition.
         HeimdallPreDuelCompanionNightStarted = 22402200,
-        /// Heimdall 0285 sub_055D: the chosen companion invites the sleepless Lloyd outside and he accepts before this stage. The Kratos selection uses Colette for this invitation condition; preserve the original selection logic rather than inventing a Kratos visit here.
+        /// The chosen companion invites the sleepless Lloyd outside, and he accepts. Colette stands
+        /// in for Kratos if he was the selected companion.
         HeimdallStarTalkInvitationAccepted = 22402500,
-        /// Heimdall 0284 sub_070B writes this after the selected star conversation. The Kratos branch of sub_0169 also writes it directly before its rest and morning transition, without that outdoor conversation. Both paths prepare the morning; the stage does not prove a specific night discussion occurred.
+        /// The conversation under the stars leads to morning. The Kratos route skips the outdoor
+        /// conversation and goes straight to rest.
         HeimdallPreDuelMorningPending = 22403000,
-        /// Heimdall 0282 exit 1000 advances from 22403000 here on the Ymir route, and 0283 exit 1001 writes it from 22403000 or again from this value before Torent-area room 0479. The shared phase marks leaving the village after the night, not necessarily entering Torent or beginning the duel.
+        /// Leaving Heimdall after the night marks this stage on either the Ymir or Torent route.
+        /// Taking the Torent exit again keeps the same stage.
         HeimdallPreDuelVillageExitMarked = 22404000,
-        /// Origin site 0484 sub_01A9: formation 74 ends, Lloyd forgives Kratos, Kratos releases his seal and Yuan supplies mana to keep him alive. Yuan urges Sheena to form the Origin pact before this stage and sub_2105. The pact itself remains a later operation.
+        /// After the duel, Lloyd forgives Kratos. Kratos releases Origin's seal, and Yuan supplies
+        /// mana to keep him alive. Yuan urges Sheena to make the pact with Origin.
         KratosDuelOriginSealReleased = 22501000,
-        /// Heimdall 0292 entry at 22501000 calls sub_054C: a camera track and scenery bank -1179643 show the village destruction while five elf actors react. Actor cleanup precedes this stage and sub_14EC. The original scene state remains in place for subsequent elf rescues; this is not proof they have all been saved.
+        /// Five elves react to Heimdall's destruction after Kratos releases the seal. The damaged
+        /// village remains in place for the rescues.
         Heimdall0292DestructionCutawayComplete = 22601000,
-        /// Heimdall 0291 sub_0693 plays camera bank -1179645, scenery bank -1179646, the destruction event and timed sounds. It stops the track and clears the original scenery channel before this stage, then performs sound cleanup. The elf-rescue conditions remain separate.
+        /// The next scene shows Heimdall collapsing. The three elf rescues have separate
+        /// conditions.
         Heimdall0291CollapseCutawayComplete = 22602000,
-        /// Heimdall 0291 trigger 4200 requires all three elf-rescue flags. Yuan, Kratos and Tabatha explain Derris-Kharlan's movement, the missing companion and the need for the Ring of the Pact. Lloyd chooses Dirk and agrees Kratos may accompany them before this stage and the restoration helper.
+        /// After all three elf rescues, Yuan, Kratos and Tabatha explain Derris-Kharlan's movement,
+        /// the missing companion and the need for the Ring of the Pact. Lloyd chooses Dirk and
+        /// agrees to let Kratos come along.
         DirkEternalRingJourneyAgreed = 22605000,
-        /// Dirk 0374 sub_0E86: Kratos supplies the gathered materials and Dirk forges the Ring of the Pact. The route-dependent Kratos join and Judgment setup precede this stage; the Eternal Ring inventory grant and conditional Judgment title follow. Preserve that ordering rather than naming the stage as item receipt.
+        /// Kratos supplies the materials, and Dirk forges the Ring of the Pact. The route
+        /// determines Kratos's return and Judgment. The Eternal Ring and any Judgment title come
+        /// afterward.
         DirkEternalRingForged = 22701000,
-        /// Salvation 0096 event_0_0083_r4 uses <=22701999 for its Dumb word-game sequence, then >=22701999 for the Aisha/Izoold and later word chains. Preserve the overlapping inclusive bounds and branch order. This names the dialogue boundary, not the next Dirk departure event or a recovered setter at 22701999.
+        /// The "Dumb" word game is available through this value. The Aisha and Izoold dialogue and
+        /// later word chains start here. Both ranges include the boundary, with the word game
+        /// taking priority.
         SalvationWordGameLateDialogueBoundary = 22701999,
-        /// Dirk exterior 0372 sub_40AC stages the available party, Lloyd calls everyone onward and the common restoration helper runs before this stage. The following helper and Kratos-route handling remain afterward; Eternal Sword acquisition is a separate later phase.
+        /// Outside Dirk's house, Lloyd gathers the available party and urges everyone onward. The
+        /// Eternal Sword comes later.
         DirkFinalJourneyDepartureReady = 22702000,
-        /// Retained shared skit helpers use <= this value for Colette Dressed Up, My Sister, I'm a Pirate and Maxwell. Each keeps its original lower bound, party, costume, viewed-skit and quest-flag conditions. This inclusive availability limit has no recovered constant setter.
+        /// "Colette Dressed Up", "My Sister", "I'm a Pirate" and "Maxwell" are available through
+        /// this value. Each also has its own start point, party, costume, viewing and quest
+        /// requirements.
         LateJourneySkitsUpperBound = 22704000,
-        /// Tower 0152 sub_0A46 grants Lloyd's Eternal Swordsman title and marks EternalSwordObtained. Lloyd asks the sword to carry the party to Mithos and their captured friend, then the TetheallaLate bank and this stage are written before sub_4459. The destination trap is later.
+        /// Lloyd obtains the Eternal Sword and the Eternal Swordsman title. He asks the sword to
+        /// carry the party to Mithos and their captured friend. The late Tethe'alla music returns
+        /// before departure.
         EternalSwordDerrisKharlanDepartureStarted = 22801000,
-        /// Derris-Kharlan 0129 sub_0ACC: the trap removes Lloyd's companions, the sword assures him they are still present somewhere in the city and he resolves to find them. This stage precedes the common helper and subsequent party cleanup; it does not mean the Derris Emblem has been found.
+        /// A trap on Derris-Kharlan separates Lloyd from his companions. The sword assures him they
+        /// are still somewhere in the city, and Lloyd resolves to find them.
         DerrisKharlanCompanionTrapTriggered = 22802000,
-        /// Welgaia 0502 sub_433E: Lloyd and the available rescued companion note the abandoned city and Mithos's rejection of his own people. Lloyd refuses to abandon his friends and chooses to continue before this stage. The rescued-companion flag controls its original staging and dialogue.
+        /// Lloyd and his rescued companion see the abandoned city and discuss Mithos's rejection of
+        /// his people. The dialogue depends on whom Lloyd rescued. He refuses to abandon his
+        /// friends.
         AbandonedWelgaiaArrivalDiscussionComplete = 22901000,
-        /// Welgaia 0502 sub_4824 retains an alternate companion-trap scene: the available party disappears, Lloyd hears that they are elsewhere in the city and chooses to find them. This stage precedes the common helper and party cleanup. Keep it distinct from the analogous 0129 trap phase.
+        /// In the alternate Welgaia trap scene, Lloyd's companions disappear. He learns they are
+        /// elsewhere in the city and sets out to find them.
         WelgaiaCompanionTrapTriggered = 22902000,
-        /// Welgaia 0500..0503 entry readers accept AbandonedWelgaiaArrivalDiscussionComplete..22903000 for companion-search staging: missing Chipped Dagger/Spider Figurine/Mirror Shard triggers, room 0502's actor 320 and record 521. Their item flags remain independent. The three rescue helpers each add 1000; the bound alone does not establish which companions or items were recovered.
+        /// From AbandonedWelgaiaArrivalDiscussionComplete through this value, Welgaia offers
+        /// searches for the Chipped Dagger, Spider Figurine and Mirror Shard. Separate item flags
+        /// determine which searches remain.
         WelgaiaCompanionSearchSetupUpperBound = 22903000,
-        /// Welgaia 0502 entry at this value dispatches one of eight missing-companion memory-return scenes when MithosMemoryReturnPending is set. The ordinary arrival writes 22901000; the Chipped Dagger, Spider Figurine and Mirror Shard rescue helpers each add 1000, once per respective flag. Retained trap phase 22902000 is separate. Preserve the arithmetic and flags instead of replacing them with a literal assignment.
+        /// Each of the three item rescues adds 1000 once to the usual arrival value of 22901000. At
+        /// this total, MithosMemoryReturnPending allows one of eight memory scenes for the missing
+        /// companion. The alternate trap has a separate stage.
         WelgaiaCompanionMemoryReturnPhase = 22904000,
-        /// Welgaia 0502 sub_360D explains that the Derris Emblem opens the path to Mithos and disarms the trap, with Zelos/Kratos dialogue variants. The Emblem is granted and its found message displayed before this stage. The common helper and SideEventsSuppressed clear follow.
+        /// The Derris Emblem opens the way to Mithos and disarms the trap. The explanation varies
+        /// between Zelos and Kratos. Side events resume after the party receives the emblem.
         DerrisEmblemReceived = 22905000,
-        /// Dirk 0374 sub_7AEF selects season 9 in word 0x0954 at story >= this value. The caller processes pellets and the reward helpers select season-dependent figurine pools; messages 754/755 explicitly label season 9 common/rare. This is a figurine availability threshold, with no recovered constant setter.
+        /// From this point, Dirk uses the season 9 common and rare figurine pools when turning
+        /// pellets into figurines.
         FigurineSeasonNineLowerBound = 22907000,
-        /// Derris-Kharlan 0136 sub_0318: the party confirms its resolve to recover the Great Seed, reunite the worlds and reject sacrifice. Their shared decision to proceed precedes this stage and the restoration helper. The final battles are still ahead.
+        /// On Derris-Kharlan, the party resolves to recover the Great Seed, reunite the worlds and
+        /// reject sacrifice before the final battles.
         FinalMithosBattleApproachReady = 23001000,
-        /// Izoold 0353 entry and region 1500 accept RegalAltamiraVisitRequested..24002000 for Clara's monster setup and sub_77BB restoration scene. SideEventsSuppressed, word 0x013c and ClaraRestoredToHuman remain independent gates. This inclusive availability bound has no recovered constant setter and does not mean Clara has already been cured.
+        /// Clara can appear as a monster and regain human form in Izoold from
+        /// RegalAltamiraVisitRequested through this value. The current side event, side-event
+        /// restrictions and Clara's restoration flag also affect availability.
         ClaraIzooldRestorationUpperBound = 24002000,
-        /// Derris-Kharlan 0136 sub_0E8C: formations 79 and 81 return, Lloyd destroys Mithos's crystal after his farewell and asks the Eternal Sword to restore the two worlds. This stage precedes SideEventsSuppressed and the ensuing world-link attempt; the Great Seed has not yet been awakened.
+        /// After both final battles and Mithos's farewell, Lloyd destroys Mithos's crystal and asks
+        /// the Eternal Sword to restore the two worlds. Side events then stop, and the attempt to
+        /// link the worlds begins.
         FinalMithosDefeatedWorldRestorationRequested = 25001000,
-        /// Tower 0152 sub_193C: after the worlds return to their true form, the sword warns that the land still needs a link and that retrieving Derris-Kharlan may destroy Lloyd's body. Lloyd insists and the sword agrees before this stage. The following camera sequence and failed seed-awakening attempt are distinct.
+        /// The worlds have regained their true form but still need a link. The sword warns that
+        /// retrieving Derris-Kharlan may destroy Lloyd's body. Lloyd insists, and the sword agrees.
         EternalSwordDerrisKharlanLinkAttemptStarted = 30000000,
-        /// Great Seed Awakening sub_0095 constructs actors 200, 210, 220 and 260 for its first ending camera sequence and waits for the track to finish. It writes this before its concluding sounds, stops the camera and returns to Tower 0152. No dialogue or completed awakening is asserted by this intermediate value.
+        /// The first Great Seed ending sequence finishes before the closing sounds and the return
+        /// to the tower. The seed has yet to awaken.
         GreatSeedFirstEndingCameraSequenceComplete = 30000100,
-        /// Tower 0152 sub_35C6: Lloyd says the mana is being deflected, Colette says the Great Seed is already dead and Lloyd pleads for it to wake. This stage follows that failed attempt; the later final wish uses a separate value.
+        /// Lloyd sees the mana deflect, and Colette says the Great Seed is already dead. Lloyd
+        /// pleads for it to wake. Their final wish comes later.
         GreatSeedAwakeningFailureMarked = 30000200,
-        /// Great Seed Awakening sub_02B6: Lloyd and Colette see the Eternal Sword return and make their final request to awaken the seed and raise the Giant Kharlan Tree. This stage follows that wish, before the epilogue chain beginning at Iselia; it is separate from the earlier failed attempt.
+        /// When the Eternal Sword returns, Lloyd and Colette make their final wish to awaken the
+        /// seed and raise the Giant Kharlan Tree. The epilogue begins in Iselia.
         GreatSeedFinalAwakeningWishComplete = 30001000,
-        /// Iselia 0344 entry at 30001000 calls Colette's homecoming with Phaidra and Frank, then writes this before transfer to Altessa interior 0139. The stage queues the Raine and Genis epilogue rather than claiming it has already played.
+        /// Colette returns home to Phaidra and Frank in Iselia. Raine and Genis's visit to Altessa
+        /// follows.
         EpilogueAltessaVisitPending = 30002000,
-        /// Altessa interior 0139 entry at 30002000 calls Raine and Genis's discussion of their new journey and enduring Iselia home. It then writes this before transfer to Mizuho 0326. The Mizuho epilogue is still pending.
+        /// At Altessa's house, Raine and Genis discuss their new journey and how Iselia will always
+        /// be home. Sheena's homecoming in Mizuho follows.
         EpilogueMizuhoVisitPending = 30003000,
-        /// Mizuho 0326 entry at 30003000 plays Sheena's homecoming and writes this only when ZelosDied is clear, before transfer to Meltokio 0405. The Zelos-dead route skips that visit and writes the separate Altamira-pending value.
+        /// After Sheena's homecoming, the epilogue continues to Meltokio only if Zelos survived.
+        /// Otherwise it goes straight to Altamira.
         EpilogueMeltokioVisitPending = 30004000,
-        /// Meltokio 0405 writes this after Zelos's royal peace-emissary discussion, while the Zelos-dead branch in Mizuho 0326 writes it directly after Sheena's homecoming. Both transfer to Altamira 0026. The shared value therefore does not prove the Meltokio epilogue was played.
+        /// Altamira follows Zelos's discussion of his role as a royal peace emissary. If Zelos
+        /// died, the epilogue skips Meltokio and comes here from Mizuho.
         EpilogueAltamiraVisitPending = 30005000,
-        /// Altamira 0026 entry at 30005000 plays Presea and Regal's scene at Alicia's grave, including the mine closure and rebuilding plans. It writes this before transfer to Tower 0152 for Lloyd and Kratos's farewell.
+        /// At Alicia's grave, Presea and Regal discuss the mine closure and rebuilding plans. Lloyd
+        /// and Kratos's farewell at the tower follows.
         EpilogueKratosFarewellPending = 30006000,
-        /// Tower 0152 entry at 30006000 calls the farewell in which Kratos accepts responsibility for Cruxis and Lloyd calls him Dad. This stage is written before transfer to field 0360, whose final Kratos line and media wait have not yet completed.
+        /// At the tower, Kratos accepts responsibility for Cruxis and Lloyd calls him Dad. Kratos
+        /// still has a final wish to share.
         EpilogueKratosFinalWordsPending = 30007000,
-        /// Field 0360 sub_0087 presents Kratos's final wish that Lloyd not die before him, waits for the media and fades out. It restores the controlled actor's visibility before this stage, then transfers to field 0532. Preserve that final handoff.
+        /// Kratos asks Lloyd to outlive him. The farewell fades out before the next scene.
         EpilogueKratosFinalWordsComplete = 30008000,
-        /// Altamira 0026 entry selects ThankForAll for EternalSwordDerrisKharlanLinkAttemptStarted..31000000 (and separately at RegalAltamiraVisitRequested), otherwise DanceInTheSunshine. This inclusive ending-music reader bound has no recovered constant setter or new epilogue event.
+        /// Altamira plays ThankForAll from EternalSwordDerrisKharlanLinkAttemptStarted through this
+        /// value and at RegalAltamiraVisitRequested. Otherwise it plays DanceInTheSunshine.
         AltamiraEndingMusicUpperBound = 31000000,
-        /// Dirk exterior 0372 entry writes this after sub_455B's farewell at Anna's grave and its fade, before transferring to new-game settings. That field dispatches this value to the completion-data sequence; the separate clear-data marker is written there before opening the save menu.
+        /// The farewell at Anna's grave leads to the completion save. The game marks the clear data
+        /// before opening the save menu.
         EndingClearDataPending = 99999999,
-        /// Ossa 0350 entry uses OssaAssassinBattleComplete..999999999 for scenery animation (0,0,278,120,100,2). Ossa 0347 entry also retains a late range ending here with an empty body. Preserve the different lower bounds and the no-op branch. This is a local entry-dispatch limit, not the greatest valid Story value or a recovered event/setter.
+        /// Ossa's scenery animates from OssaAssassinBattleComplete through this value. Another Ossa
+        /// entrance shares the upper limit but has a different lower bound and no special effect.
+        /// This limit applies only to Ossa.
         OssaEntryDispatchUpperBound = 999999999,
     }
 }
 
 ids! {
     pub enum StoryFlag: u16 {
-        /// Pact completion events award the matching summon technique and gem:
-        /// Triet Ruins 221, Thoda 10, Balacruf 510, Earth 237, Lightning 475,
-        /// Ice 325 and Darkness 127. These are pacts, not the earlier seals.
+        /// Forming each pact awards the matching summon technique and gem. The earlier seal
+        /// battles have separate flags.
         EfreetPactFormed = 1,
         UndinePactFormed = 2,
         SylphPactFormed = 3,
@@ -1980,44 +2323,48 @@ ids! {
         VoltPactFormed = 5,
         CelsiusPactFormed = 6,
         ShadowPactFormed = 7,
-        /// The Mana 0361 debug event explicitly marks the Aska quest cleared with this bit. Normal 0366 also sets it, together with flag 9, before entering the Light-pact battle; 0369 sets both again afterward. Preserve that early write rather than treating this as proof the pact battle was won.
+        /// The Tower of Mana marks Aska's quest complete both before and after the fight with
+        /// Luna and Aska.
         AskaQuestCompletionMarked = 8,
-        /// Tower of Mana 0366 sets this alongside AskaQuestCompletionMarked after Kratos is stopped and Yuan sends the party onward, before changing to room 0369 for the Luna/Aska battle. Room 0369 writes it again after the Light pact, Topaz and summon-technique rewards, before the Great Seed movie. This names the observed Light-pact sequence marker; its early write does not prove the battle was won or the pact formed, and no literal reader is recovered.
+        /// The Light pact flag is set when Yuan sends the party onward before the battle, then
+        /// again after the Topaz and summon technique rewards, before the Great Seed movie.
         LightPactSequenceMarked = 9,
-        /// Heimdall 484 and Exire 190: Origin and Maxwell pact events.
+        /// The party forms pacts with Origin in Heimdall and Maxwell in Exire.
         OriginPactFormed = 10,
         MaxwellPactFormed = 11,
         VeriusReawakened = 12,
         EternalSwordObtained = 13,
-        /// Ozette 0425 sets this as the awakening scene starts, before Lloyd
-        /// is asked to help. StoryStage::PreseaAwakened follows her dialogue.
+        /// Presea's awakening begins in Ozette before Lloyd is asked to help. Her awakening is
+        /// complete after the dialogue.
         PreseaAwakeningStarted = 17,
-        /// Appearance selectors: content/src/appearance.rs::costume_frame.
+        /// Affects Raine's appearance.
         RaineExsphereReceived = 18,
-        /// Selects Colette's crystal appearance frame 2. Tower of Salvation
-        /// 0535 sets it during the vessel scene and Sybak 0437 clears it
-        /// after the necklace scene. The crystal's actual activity is unclear.
+        /// Colette's crystal changes appearance during the vessel scene at the Tower of
+        /// Salvation and reverts after the necklace scene in Sybak. Whether the crystal is
+        /// active is unclear.
         ColetteAlternateCrystalAppearance = 19,
-        /// Niflheim 0524 sub_3873 subtracts ten additional Soulfire from word 0x08c0 when this bit is set. Soulfire reward dialogue and the zero-flame checks establish the word; no literal setter identifies how this switch is enabled.
+        /// Drains an additional ten Soulfire in Niflheim. The condition that enables this drain
+        /// is unknown.
         NiflheimExtraSoulfireDrainEnabled = 21,
-        /// Sylvarant Base 0278 enables the Rheairds and Fooji 0416 clears
-        /// this on landing. Tethe'alla Base 0266 restores it. Palmacosta
-        /// Ranch 0199 clears it until Mithos's rescue in Island Ranch 0231.
+        /// The party gains the Rheairds at Sylvarant Base and loses access on landing at Fooji.
+        /// Access returns at Tethe'alla Base, then lapses again from Palmacosta Ranch until
+        /// Mithos's rescue at Island Ranch.
         RheairdsAvailable = 22,
-        /// Tethe'alla Bridge 0078 sets this after explaining the controls.
-        /// Tethe'alla Base 0266 clears it when the Rheairds become available.
+        /// The Elemental Cargo becomes available after the controls are explained at Tethe'alla
+        /// Bridge and remains available until the party regains the Rheairds at Tethe'alla Base.
         ElementalCargoAvailable = 23,
         ColetteCruxisCrystalReceived = 24,
         GenisExsphereReceived = 25,
-        /// Flanoir 0313 sub_742A sets this at the start of Kratos's private conversation, before its dialogue. It is the only recovered setter. The 0150 Tower betrayal uses it to select the Zelos battle/death branch rather than the Mizuho intervention, and later readers select Kratos-route staging. Other companions complete their night conversations without setting it; this is a route selection, not a generic night-complete bit.
+        /// Starting Kratos's private conversation in Flanoir selects his route. At the tower
+        /// betrayal, the party fights Zelos and he dies. The other routes lead to the Mizuho
+        /// intervention.
         FlanoirKratosRouteSelected = 26,
         RegalFullNameRevealed = 27,
-        /// Ozette 0425 sets this alongside PreseaAwakeningStarted just before
-        /// restoring costume 0. Presea's appearance then uses frame 0.
+        /// Presea's default costume returns as her awakening begins in Ozette.
         PreseaDefaultCostumeEnabled = 28,
         LloydExsphereUncovered = 29,
-        /// First-entry/name-caption bits, set by the corresponding field entry.
-        /// Room numbers distinguish separate original flags for the same location.
+        /// First visits control the location captions. Some locations track visits to individual
+        /// rooms separately.
         DirksHouseVisited = 30,
         IseliaVisited = 31,
         TrietVisited = 32,
@@ -2039,7 +2386,8 @@ ids! {
         IslandRanch0079Visited = 48,
         OtherworldlyGateVisited = 49,
         IseliaForestVisited = 50,
-        /// Shared original visit marker: Iselia Ranch 0193 records it after the early visit, and Palmacosta Ranch 0201 also sets it on entry. Map-service helpers consult this same bit. Preserve the original two-ranch coupling.
+        /// The map uses a shared visit flag for the early visit to Iselia Ranch and entry into
+        /// Palmacosta Ranch.
         Iselia0193OrPalmacosta0201VisitRecorded = 51,
         MartelTempleVisited = 52,
         SylvarantBaseVisited = 53,
@@ -2074,7 +2422,6 @@ ids! {
         DerrisKharlanVisited = 82,
         HakonesiaPeakVisited = 85,
         LakeUmacyVisited = 86,
-        /// Linkite Tree 523: set on the first field entry.
         LinkiteTreeVisited = 87,
         HouseOfSalvation0081Visited = 88,
         ThodaDockVisited = 89,
@@ -2085,7 +2432,7 @@ ids! {
         HouseOfGuidance0091Visited = 98,
         SEAbbeyVisited = 99,
         HouseOfGuidance0093Visited = 100,
-        /// Luin 0447/0448 set this when displaying the ruined-city caption. The recovery-caption branch also sets it to suppress a later ruined caption, so it does not prove the ruined caption was actually shown.
+        /// Showing either Luin caption suppresses future displays of the ruined-city caption.
         LuinRuinedCaptionHandled = 102,
         ManualMovementLearned = 104,
         ManualBasicAttacksLearned = 105,
@@ -2117,1007 +2464,1096 @@ ids! {
         ManualSpecialAttackChangesLearned = 131,
         ManualBattleAdviceLearned = 132,
         ManualReversingRanksLearned = 133,
-        /// Triet 485 trigger calls sub_49A6 then sets this even when Lloyd declines the customizer's invitation (170-180).
+        /// The prompt counts as dismissed even if Lloyd declines the customizer's invitation.
         TrietCustomizerPromptDismissed = 134,
-        /// Triet 485 customizer introduces himself and requests a Beast Hide, then offers Soft Leather and the customization tutorial (182-202).
+        /// The Triet customizer requests a Beast Hide, then offers Soft Leather and a
+        /// customization lesson.
         TrietBeastHideCustomizationRequested = 135,
-        /// Triet 485 sets this only after the special customization menu returns with ItemId::HardLeather in inventory; messages 204-210 explain the free armor.
+        /// The customization lesson ends when the party leaves the menu with Hard Leather in its
+        /// inventory. The customizer explains that the armor is free.
         TrietHardLeatherCustomizationComplete = 136,
-        /// Meltokio 392: first-clear prizes for each Coliseum division.
+        /// Each Coliseum division awards a prize on the first clear.
         ColiseumSoloBeginnerCleared = 137,
         ColiseumSoloIntermediateCleared = 138,
         ColiseumSoloAdvancedCleared = 139,
         ColiseumTeamNormalCleared = 140,
         ColiseumTeamManiaCleared = 141,
-        /// The recovering-city entry caption sets this bit in Luin 0447/0448 at rebuilding step >=10000 and in 0449/0450 at >=300000; the older caption/visited bits are updated alongside it.
+        /// Luin's recovery caption requires a rebuilding stage of at least 10000 or 300000,
+        /// depending on the part of town. It also counts as a visit and suppresses the
+        /// ruined-city caption.
         LuinRecoveryCaptionShown = 142,
-        /// Palmacosta 63 suggests the academy cafeteria waitress job to Colette (90-94); the separate shop-visit flag is always set after shopping.
+        /// If funds are low on the first shop visit, Colette hears about a waitress job at the
+        /// academy cafeteria.
         PalmacostaWaitressJobSuggested = 143,
-        /// Palmacosta 63 item-shop interaction always sets this after opening the shop; the low-funds waitress suggestion occurs only on a qualifying first visit.
+        /// Opening the shop counts as a visit whether or not Colette hears about the job.
         MarbleItemShopVisited = 144,
-        /// Palmacosta 56 sets this when the orienteering race starts and clears it on completion; other Palmacosta fields use it to provide checkpoints.
+        /// Checkpoints across Palmacosta stay active from the start of the race until completion.
         PalmacostaOrienteeringInProgress = 145,
-        /// Ossa Trail 0352 sets this after formation 87. The regular encounter
-        /// grants the Yata Mirror before setting it.
+        /// Defeating the first Sword Dancer on Ossa Trail normally awards the Yata Mirror.
         FirstSwordDancerDefeated = 146,
-        /// Gaoracchia 0515 and retained Palmacosta Ranch 0199 set this after
-        /// formation 88 and the Yasakani Jewel reward. Iselia Forest 0233
-        /// requires it for the third encounter. The preview reveals the tail.
+        /// The second victory awards the Yasakani Jewel, reveals the tail in the preview and
+        /// unlocks the third encounter in Iselia Forest. The alternate Palmacosta Ranch encounter
+        /// shares this flag with the one in Gaoracchia.
         SecondSwordDancerDefeated = 147,
-        /// Iselia Forest 0233 sets this after formation 89 and the Kusanagi
-        /// Blade reward. It prevents a repeat and reveals the wings in preview.
+        /// The final victory in Iselia Forest awards the Kusanagi Blade, reveals the wings in the
+        /// preview and prevents another encounter.
         ThirdSwordDancerDefeated = 148,
-        /// Seal bosses: Triet Ruins 221, Thoda 10, Balacruf 510 and Mana 369.
-        /// These flags are set after the guardian battles, before angel events.
+        /// Each seal guardian's defeat is recorded before the corresponding angel scene.
         FireSealGuardianDefeated = 200,
         WaterSealGuardianDefeated = 201,
         WindSealGuardianDefeated = 202,
         LightSealGuardianDefeated = 203,
-        /// Iselia 340, messages 179-194: optional Genis/Colette temple discussion.
+        /// Genis and Colette can discuss the temple in Iselia.
         IseliaGenisTempleConversationSeen = 204,
-        /// Entering room 0375 from 0372 clears this bit; the return to 0372 sets it. Dirk's room 0370 consults it at story 1602000 before its next scene.
+        /// The round trip at Dirk's House clears this flag on departure and sets it on return.
+        /// The next scene checks it at story stage 1602000.
         DirksHouseReturnedFrom0375 = 205,
-        /// Martel 307 messages 38-55: the sealed door needs the temple's Sorcerer's Ring.
+        /// The sealed door requires the temple's Sorcerer's Ring.
         MartelTempleSealedDoorExamined = 206,
-        /// Martel Temple 308 tutorial and debug golem-spawn paths set story 105000, reveal the first floor block and enable the replenishing golem puzzle.
+        /// Starting the golem puzzle advances the story to stage 105000, reveals the first floor
+        /// block and makes golems respawn.
         MartelTempleGolemPuzzleStarted = 207,
-        /// Martel Temple 308 dropped-block position selects floor block actor 5002, makes it visible and enables its collision; entry restores the same state from this bit.
+        /// Where the dropped block lands determines which floor block appears. Placed blocks
+        /// remain visible and solid on return.
         MartelTemple0308FloorBlock5002Placed = 208,
-        /// Martel Temple 308 dropped-block position selects floor block actor 5003, makes it visible and enables its collision; entry restores the same state from this bit.
         MartelTemple0308FloorBlock5003Placed = 209,
-        /// Martel Temple 308 dropped-block position selects floor block actor 5004, makes it visible and enables its collision; entry restores the same state from this bit.
         MartelTemple0308FloorBlock5004Placed = 210,
-        /// Martel Temple 308 dropped-block position selects floor block actor 5005, makes it visible and enables its collision; entry restores the same state from this bit.
         MartelTemple0308FloorBlock5005Placed = 211,
-        /// Martel Temple 308 dropped-block position selects floor block actor 5006, makes it visible and enables its collision; entry restores the same state from this bit.
         MartelTemple0308FloorBlock5006Placed = 212,
-        /// Burning Iselia 343 school approach shows a defender threatened by the Desians and Genis asks Lloyd to save him (7-9).
+        /// As the Desians threaten a school defender in burning Iselia, Genis asks Lloyd to save
+        /// him.
         IseliaSchoolDesianThreatSeen = 213,
-        /// Iselia 343 formation 136 victory rescues the school defender, who gives two Apple Gels and one Orange Gel and points toward remaining villagers (10-29).
+        /// The rescued defender gives two Apple Gels and one Orange Gel and points out the
+        /// remaining villagers.
         IseliaSchoolDefenderRescued = 214,
-        /// Triet 485 messages 135-140: Lloyd and Genis examine Lloyd's wanted poster.
+        /// Lloyd and Genis examine Lloyd's wanted poster.
         TrietWantedPosterExamined = 215,
-        /// Triet 491 messages 23-29: the oracle points to the oasis destroyed by Efreet.
+        /// The oracle points to the oasis destroyed by Efreet.
         TrietOracleRevealedRuinsLocation = 216,
-        /// Triet 485 messages 434-436: Genis reacts to damage and bloodstains left by Desians.
+        /// Genis reacts to the damage and bloodstains the Desians left behind.
         TrietDesianDamageConversationSeen = 217,
-        /// Triet 485 messages 389-394: the Chosen's impression is mistaken for Desian damage.
+        /// The party mistakes the imprint left by the Chosen for Desian damage.
         TrietChosenCraterConversationSeen = 218,
-        /// Triet 489 messages 20-26: Lloyd's nighttime conversation ends with Colette's promise.
+        /// Lloyd's nighttime conversation ends with Colette's promise.
         TrietColetteNightConversationSeen = 219,
-        /// Triet 490 messages 45-51: Raine discusses Lloyd's exile and changing the world.
+        /// Raine discusses Lloyd's exile and changing the world.
         TrietRaineExileConversationSeen = 220,
-        /// Triet 490 messages 65-71: Lloyd and Raine hear Genis talking in his sleep.
+        /// Lloyd and Raine hear Genis talking in his sleep.
         TrietGenisSleepConversationSeen = 221,
-        /// Triet 487 messages 222-229: Lloyd notices Kratos leaving and chooses whether to follow.
+        /// Lloyd notices Kratos leaving and chooses whether to follow.
         TrietKratosNightDepartureSeen = 222,
-        /// Triet 485 messages 128-134: Kratos warns Lloyd about vulnerabilities in his swordsmanship.
+        /// Kratos warns Lloyd about weaknesses in his swordsmanship.
         TrietKratosSwordAdviceSeen = 223,
-        /// Triet 527: Lloyd chooses to go to sleep during the inn's nighttime event.
+        /// Lloyd chooses to go to sleep at the inn.
         TrietNightRestChosen = 224,
-        /// Izoold 354: the setting event grants ItemId::LylaSLetter.
+        /// The party receives Lyla's letter in Izoold.
         LylasLetterReceived = 225,
-        /// Izoold 354 message 387: Max's fishing boat is the only ship still operating.
+        /// Max's fishing boat is the only ship still operating.
         IzooldMaxBoatRumorHeard = 226,
-        /// Palmacosta Ranch 202: this interaction grants ItemId::PurpleCard.
         PalmacostaRanchPurpleCardObtained = 227,
-        /// Palmacosta Ranch 202: Colette investigates a sparkle and receives ItemId::RedCard.
+        /// Colette investigates a sparkle and finds the Red Card.
         PalmacostaRanchRedCardObtained = 228,
-        /// Palmacosta Ranch 202/204: either source grants ItemId::BlueCard and sets this bit.
+        /// Both sources of the Blue Card share this flag.
         PalmacostaRanchBlueCardObtained = 229,
-        /// Triet Ruins 220 stone block 5001 placed at z=-150; entry restores the socket at x=-1275, y=75. The two sockets have separate bits; retain the original x-test/else behavior.
+        /// At Z = -150, the stone block's X coordinate determines which of two sockets it
+        /// occupies. This socket restores the block at X = -1275 and Y = 75.
         TrietRuins0220Block5001AtSocketXMinus1275 = 230,
-        /// Triet Ruins 220 checks block actor 5002 at z=-150 and records its placed state; entry restores its fixed socket position.
+        /// The second block settles at Z = -150 and returns to its fixed socket on reentry.
         TrietRuins0220Block5002Placed = 231,
-        /// Triet Ruins 220 fire contact with target 5020 lights its fire effect and raises platform 5010; entry restores the lit state, and early temple entry can reset these puzzle bits.
+        /// Each switch lights and raises its platform when struck by fire. Lit switches stay lit
+        /// on return, though entering the temple early can reset the puzzle.
         TrietRuins0220FireSwitch5020Activated = 232,
-        /// Triet Ruins 220 fire contact with target 5031 lights its fire effect and raises platform 5011; entry restores the lit state, and early temple entry can reset these puzzle bits.
         TrietRuins0220FireSwitch5031Activated = 233,
-        /// Triet Ruins 220 fire contact with target 5022 lights its fire effect and raises platform 5012; entry restores the lit state, and early temple entry can reset these puzzle bits.
         TrietRuins0220FireSwitch5022Activated = 234,
-        /// Triet Ruins 220 fire contact with target 5023 lights its fire effect and raises platform 5013; entry restores the lit state, and early temple entry can reset these puzzle bits.
         TrietRuins0220FireSwitch5023Activated = 235,
-        /// Triet Ruins 220 fire contact with target 5024 lights its fire effect and raises platform 5014; entry restores the lit state, and early temple entry can reset these puzzle bits.
         TrietRuins0220FireSwitch5024Activated = 236,
-        /// Luin 465 messages 15-29: Piccaring has the Tower of Mana key and is on a pilgrimage.
+        /// In Luin, the party learns that Piccaring has the Tower of Mana key and is on a
+        /// pilgrimage.
         PiccaringPilgrimageLearned = 237,
-        /// Luin 448: set in the post-1601000 route before the affinity check that determines whether Sheena joins.
+        /// After story stage 1601000, the conversation precedes the affinity check that
+        /// determines whether Sheena joins.
         LuinSheenaLateRouteConversationSeen = 238,
-        /// The only observed literal writer is the Mana 0361 debug menu, which grants Boltzman's Book and sets this bit, or clears it on request. Mana 0362 reads it to select Sheena's already-obtained-the-book encounter dialogue. This is separate from actual inventory ownership.
+        /// Selects the dialogue in which Sheena treats Boltzman's Book as already obtained,
+        /// independently of the party's inventory.
         SheenaEncounterBoltzmanBookVariantSelected = 239,
-        /// Mana 362 messages 170-176: the encounter ends with Kratos refusing to explain his recognition of Sheena.
+        /// At the Tower of Mana, Kratos refuses to explain how he recognizes Sheena.
         TowerOfManaSheenaEncounterSeen = 240,
-        /// Mana 361 message 1: the examined entrance is locked.
+        /// The party finds the Tower of Mana entrance locked.
         TowerOfManaLockedDoorExamined = 241,
-        /// Hima 300 both answers to Sophia's question about Sheena end with an invitation to speak privately at her house (41-66), before this first-visit marker.
+        /// Either answer to Sophia's question about Sheena leads to an invitation to speak
+        /// privately at her house.
         SophiaPrivateDiscussionInvited = 242,
-        /// Hima 304 messages 28-35: Lloyd agrees to seek Boltzman's healing technique.
+        /// Lloyd agrees to seek Boltzman's healing technique.
         PietroHealingRequestAccepted = 243,
-        /// Palmacosta 0065 uses this bit to create Clara actor 202 alongside Neil and enable her three responses in his follow-up. No literal setter establishes whether it denotes healing or some other prerequisite.
+        /// Clara appears alongside Neil in Palmacosta and can give three responses during the
+        /// follow-up conversation.
         ClaraAtNeilFollowupEnabled = 245,
-        /// The original Mana 0361 debug menu displays Getting the Tower of Mana key and sets this bit. No literal reader is present in the corpus; this name records the explicit debug operation rather than inventing a live quest condition.
+        /// Marks acquisition of the Tower of Mana key in the debug menu.
         TowerOfManaDebugKeyAcquisitionMarked = 246,
-        /// Palmacosta Ranch 207 messages 65-73: Magnius orders Chocolat to be taken away.
+        /// Magnius orders Chocolat taken away at Palmacosta Ranch.
         ChocolatTakenByMagnius = 248,
-        /// House of Salvation 95 message 269: the unicorn may appear on Lake Umacy's surface.
+        /// At the House of Salvation, the party hears that a unicorn may appear on the surface of
+        /// Lake Umacy.
         UnicornRumorHeard = 249,
-        /// Lake Umacy 359: the unicorn appears, but the party cannot reach it.
+        /// The unicorn appears, but the party cannot reach it.
         LakeUmacyUnicornSighted = 250,
-        /// Lake Umacy 359: the party learns it needs the water spirit and heads for Thoda Geyser.
+        /// The party learns it needs the water spirit and heads for Thoda Geyser.
         UnicornRequiresUndineLearned = 251,
-        /// Lake Umacy 359 messages 414-420: the party has obtained the horn to heal Pietro.
+        /// The party obtains the horn to heal Pietro.
         UnicornHornObtained = 252,
-        /// Palmacosta 67 Marche discusses the Book of Regeneration, its lack of a church copy and the impostors, then this conversation marker is set.
+        /// Pastor Marche discusses the impostors and explains that the church lacks a copy of the
+        /// Book of Regeneration.
         PastorMarcheRegenerationBookDiscussed = 255,
-        /// Palmacosta 65 initial and post-ranch audience variants explain Dorr gave the Book of Regeneration to impostors; the common audience-exit routine and entry continuation set this marker.
+        /// Either the initial audience or the one after the ranch reveals that Dorr gave the Book
+        /// of Regeneration to impostors.
         DorrRegenerationBookLossDiscussed = 256,
-        /// Hakonesia 124 messages 7-13: Koton recommends the paid Asgard ruin tour.
+        /// At Hakonesia Peak, Koton recommends the paid tour of the Asgard ruins.
         KotonPassageFeeLearned = 258,
-        /// House of Salvation 99: the Grand Priest identifies where the Spiritua Statue is displayed.
+        /// The Grand Priest identifies where the Spiritua Statue is on display.
         SpirituaStatueLocationLearned = 259,
-        /// House of Salvation 95/99: Colette talks with Sheena about her prayer to kill the Chosen.
+        /// At the House of Salvation, Colette talks with Sheena about her prayer to kill the
+        /// Chosen.
         SheenaChurchPrayerConversationSeen = 260,
-        /// House of the Goddess 105: the alternate Sheena prayer conversation has its own flag.
+        /// The prayer conversation at the House of the Goddess has a separate flag.
         SheenaGoddessPrayerConversationSeen = 261,
-        /// Luin 453/456: Sheena plays hide-and-seek with the children before speaking with Lloyd.
+        /// Sheena plays hide-and-seek with the children in Luin before speaking with Lloyd.
         SheenaLuinChildrenEncounterSeen = 262,
-        /// Balacruf 508 messages 100-106: the Sheena encounter ends with Kratos refusing to explain his recognition.
+        /// At Balacruf, Kratos refuses to explain how he recognizes Sheena.
         BalacrufSheenaEncounterSeen = 263,
-        /// Martel 308: the setting event grants ItemId::SorcererSRing and explains its use.
+        /// The party receives the Sorcerer's Ring in Martel Temple and learns how to use it.
         SorcerersRingObtained = 264,
-        /// Palmacosta 57 both party-Sheena and hostile-Sheena variants introduce the steamship Isabelle and its allegedly ancient technology.
+        /// The party learns about the steamship Isabelle and its supposedly ancient technology
+        /// whether Sheena is an ally or an enemy.
         IsabelleSteamshipIntroduced = 265,
-        /// Thoda Dock 97 messages 127-133: Candy explains the sightseeing boat and its 200 Gald fare.
+        /// Candy explains the sightseeing boat's 200 Gald fare.
         ThodaBoatFareExplained = 266,
-        /// Thoda Dock 97 messages 114-117: Candy recognizes the Chosen and waives the fare.
+        /// Candy recognizes the Chosen and waives the fare.
         ThodaBoatChosenRecognized = 267,
-        /// After the Pastor Marche book discussion, Palmacosta 0056 runs the applicable Dorr/impostor/Book of Regeneration follow-up and records this bit. The branch depends on prior book-route progress; it is not proof the book has been recovered.
+        /// After speaking with Pastor Marche, the party follows up on Dorr and the impostors
+        /// according to its progress in the search for the Book of Regeneration. The book may
+        /// still be missing.
         PalmacostaPastorBookFollowupHandled = 268,
-        /// After Sheena falls into the Ossa trapdoor, this bit enables Lloyd saying she may have attacked the party at the inn. No literal setter is present, so the name describes this optional reference rather than claiming an inn event completed.
+        /// After Sheena falls through the Ossa trapdoor, Lloyd can suggest that she attacked the
+        /// party at the inn.
         OssaInnAttackReferenceEnabled = 269,
-        /// Palmacosta 67 messages 332-338: Chocolat offers a discounted future pilgrimage tour.
+        /// Chocolat offers a discount on a future pilgrimage tour.
         ChocolatDiscountTourOffered = 270,
-        /// Triet Ruins 219: actors 7551/7552 despawn and the obstruction-opening animation completes.
+        /// The way into Triet Ruins is clear once the opening animation finishes.
         TrietRuinsEntranceObstructionCleared = 271,
-        /// Thoda 6 messages 484-489: the party examines the missing stairs and Kratos explains their response to the Chosen.
+        /// The party examines the missing stairs and Kratos explains how they respond to the
+        /// Chosen.
         ThodaRetractingStairsExamined = 272,
-        /// Triet 525 messages 12-18: Genis reminds Lloyd about finding the party and examining the wanted poster.
+        /// Genis reminds Lloyd to find the party and examine Lloyd's wanted poster.
         TrietDepartureWarningSeen = 273,
-        /// Triet 491 sets this after paying, refusing or lacking the 100 Gald fee; it does not prove the fortune-teller's location clue was heard.
+        /// The offer counts even if Lloyd declines or cannot afford the 100 Gald fee and misses
+        /// the fortune-teller's clue.
         TrietFortuneTellerFeeOfferSeen = 274,
-        /// Iselia 338: Genis grants three each of Bread, Lettuce and Beef after the cooking introduction.
+        /// After the cooking lesson, Genis gives three each of Bread, Lettuce and Beef.
         CookingTutorialSuppliesReceived = 275,
-        /// Luin rebuilding step 600000 constructs the statues in order 277,278,279 after the corresponding donation thresholds. This bit restores Sheena's statue scenery and its related interactions; statue-examined bits are separate.
+        /// At rebuilding stage 600000, donations fund statues of Sheena, Lloyd and Raine in that
+        /// order. Each statue and its interactions persist once built. Examining a statue has a
+        /// separate flag.
         LuinSheenaStatueBuilt = 277,
-        /// Luin rebuilding step 600000 constructs the statues in order 277,278,279 after the corresponding donation thresholds. This bit restores Lloyd's statue scenery and its related interactions; statue-examined bits are separate.
         LuinLloydStatueBuilt = 278,
-        /// Luin rebuilding step 600000 constructs the statues in order 277,278,279 after the corresponding donation thresholds. This bit restores Raine's statue scenery and its related interactions; statue-examined bits are separate.
         LuinRaineStatueBuilt = 279,
-        /// Both Toize 413 first Gnomelette conversations introduce his journey to find potion and run the offer/refuse menu; return to the temple is a separate flag.
+        /// Both versions of the first conversation at Toize explain the Gnomelette's search for a
+        /// potion and let the party offer or refuse it. His return to the temple is tracked
+        /// separately.
         ToizeGnomelettePotionRequestIntroduced = 280,
-        /// Toize 413 messages 88-94: Gnomelette 1 finishes the potion and leaves for the Temple of Earth.
+        /// The first Gnomelette finishes the potion and leaves for the Temple of Earth.
         GnomeletteOneReturnedToTemple = 281,
-        /// Altessa 139 messages 647-653: Gnomelette 2 agrees to go home after Lloyd explains they are looking for him.
+        /// At Altessa's house, the second Gnomelette agrees to go home after Lloyd explains the
+        /// party is looking for him.
         GnomeletteTwoReturnedToTemple = 282,
-        /// Toize 412 messages 75-81: the party discusses the mine and helping Presea.
+        /// The party discusses the mine and helping Presea.
         ToizeMineEntryConversationSeen = 289,
-        /// Toize Valley Mine 0412 entry hides scenery actor 999998 node 8 when this bit is clear. When set it retains the resource default; no literal setter or verified node identity establishes what object this represents.
+        /// Keeps part of the mine scenery in its default state on entry. Otherwise it is hidden.
         ToizeValley0412SceneryNode8Retained = 290,
-        /// Toize 412 messages 53-59: Regal explains the Sorcerer's Ring's delayed explosive.
+        /// Regal explains the delay before the Sorcerer's Ring bomb explodes.
         ToizeBombRingExplained = 291,
-        /// Toize 412: first set while the party discusses hitting the inaccessible lever; also set by its activation event.
+        /// Both discussing how to reach the lever and activating it count as discovering the
+        /// switch.
         ToizeMineCartSwitchDiscovered = 292,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 111's breaking animation, fades it, removes it and contact actor 121, then records this bit; entry omits that destroyed target.
+        /// A bomb blast within 400 units breaks the target. Once it fades, it no longer blocks
+        /// movement and stays gone on return.
         ToizeMine0413BombTarget111Destroyed = 293,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 112's breaking animation, fades it, removes it and contact actor 122, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget112Destroyed = 294,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 113's breaking animation, fades it, removes it and contact actor 123, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget113Destroyed = 295,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 114's breaking animation, fades it, removes it and contact actor 124, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget114Destroyed = 296,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 115's breaking animation, fades it, removes it and contact actor 125, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget115Destroyed = 297,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 116's breaking animation, fades it, removes it and contact actor 126, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget116Destroyed = 298,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 117's breaking animation, fades it, removes it and contact actor 127, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget117Destroyed = 299,
-        /// Toize Mine 413 Bomb-mode blast within 400 units plays actor 118's breaking animation, fades it, removes it and contact actor 128, then records this bit; entry omits that destroyed target.
         ToizeMine0413BombTarget118Destroyed = 300,
-        /// Toize 0413: starting a boulder run sets this latch; finishing the run or either collision sequence clears it. Entry clears it as well, and the trigger refuses another run while it is set.
+        /// A second boulder run cannot start until the current run finishes or a collision stops
+        /// it. Reentering the mine also resets the run.
         ToizeMineRollingBoulderActive = 301,
-        /// Altamira 27: George unlocks the mining records room; Altamira 25:
-        /// Sheena exchanges Corrine's bell for the zircon shipment document.
+        /// George unlocks the mining records room in Altamira. Sheena trades Corrine's bell for
+        /// the zircon shipment document.
         LezarenoMiningArchivesUnlocked = 302,
         KuchinawaDuelPromised = 303,
-        /// Sybak 437, messages 297-303: zircon is in the unlocked next room.
+        /// The zircon is in the newly unlocked room next door.
         SybakZirconStorageUnlocked = 304,
-        /// Heimdall 292 messages 23-30: the elf thanks the party after being rescued.
+        /// The rescued elf thanks the party.
         Heimdall0292ElfRescued = 305,
-        /// Heimdall 291 messages 18-23: the elf thanks the party; Kratos checks whether all villagers are rescued.
+        /// The rescued elf thanks the party and Kratos checks whether all villagers are safe.
         Heimdall0291ElfRescued = 306,
-        /// Heimdall 291: a brother and sister escape together; the elder evacuation in room 295 and a room-291 transition also set this same bit.
+        /// The siblings' escape, the elder's evacuation and a room transition in Heimdall share
+        /// this flag.
         HeimdallSiblingsOrElderRescued = 307,
-        /// Salvation 503: either reunion variant grants ItemId::MirrorShard and sets this flag.
+        /// Either version of the reunion awards the Mirror Shard.
         MirrorShardObtained = 308,
-        /// Salvation 501: the setting event grants ItemId::SpiderFigurine.
         SpiderFigurineObtained = 309,
-        /// Salvation 500: either reunion variant grants ItemId::ChippedDagger and sets this flag.
+        /// Either version of the reunion awards the Chipped Dagger.
         ChippedDaggerObtained = 310,
-        /// Salvation 503: set after battle formation 76, mapped to the-neglected by the original formation data.
+        /// The Neglected, the Fugitive and the Judged each have a separate victory flag.
         TheNeglectedDefeated = 311,
-        /// Salvation 501: set after battle formation 77, mapped to the-fugitive by the original formation data.
         TheFugitiveDefeated = 312,
-        /// Salvation 500: set after battle formation 78, mapped to the-judged by the original formation data.
         TheJudgedDefeated = 313,
-        /// Sybak 434 Kratos confronts Lloyd, warns Colette about the Key Crest and leaves the party to seek Kate (58-91).
+        /// In Sybak, Kratos confronts Lloyd, warns Colette about the Key Crest and leaves the
+        /// party to seek Kate.
         KratosSybakConfrontationSeen = 314,
-        /// Both Ozette 426 and 433 variants officially welcome Presea into the group after her awakening and advance story to 11904000.
+        /// Both versions of the Ozette welcome scene advance the story to stage 11904000 after
+        /// Presea awakens.
         PreseaWelcomedAfterAwakening = 315,
-        /// Meltokio 376, messages 173-202; Altamira 11, messages 59-64.
+        /// Kratos's warnings in Meltokio and Altamira share this flag.
         KratosSacredWoodWarningSeen = 316,
         RegalInformedOfAliciasGrave = 318,
-        /// Altamira 24 messages 103-112: the wounded guard reports Vharley's intrusion and the party enters; an unused later reveal variant also sets this bit.
+        /// A wounded guard reports Vharley's intrusion and the party enters. An alternate scene
+        /// marks the confrontation at a later reveal.
         LezarenoVharleyConfrontationStarted = 319,
-        /// Both room 0468 exits set this before restoring full player size and changing to Meltokio 0380; that destination consumes and clears it to run the story-dependent exit scene.
+        /// Both sewer exits queue a scene before restoring the party to normal size. Arrival in
+        /// Meltokio clears the flag and plays the scene for the current story stage.
         Meltokio0468ExitScenePending = 320,
-        /// Toize Mine 414 Bomb-mode explosions mark target 111 destroyed, and entry omits its model/collider when this bit is set.
+        /// Bomb targets stay gone on return and no longer block movement.
         ToizeMine0414BombTarget111Destroyed = 321,
-        /// Toize Mine 414 Bomb-mode explosions mark target 112 destroyed, and entry omits its model/collider when this bit is set. Targets 112-114 are destroyed together by any blast on their group.
+        /// A blast hitting any of the next three targets destroys all three.
         ToizeMine0414BombTarget112Destroyed = 322,
-        /// Toize Mine 414 Bomb-mode explosions mark target 113 destroyed, and entry omits its model/collider when this bit is set. Targets 112-114 are destroyed together by any blast on their group.
         ToizeMine0414BombTarget113Destroyed = 323,
-        /// Toize Mine 414 Bomb-mode explosions mark target 114 destroyed, and entry omits its model/collider when this bit is set. Targets 112-114 are destroyed together by any blast on their group.
         ToizeMine0414BombTarget114Destroyed = 324,
-        /// Toize Mine 414 Bomb-mode explosions mark target 115 destroyed, and entry omits its model/collider when this bit is set. Targets 115,117,118 are coupled; hitting 116 also destroys any remaining members of that group.
+        /// Of the last four targets, the first, third and fourth break together. Hitting the
+        /// second destroys the whole group.
         ToizeMine0414BombTarget115Destroyed = 325,
-        /// Toize Mine 414 Bomb-mode explosions mark target 116 destroyed, and entry omits its model/collider when this bit is set.
         ToizeMine0414BombTarget116Destroyed = 326,
-        /// Toize Mine 414 Bomb-mode explosions mark target 117 destroyed, and entry omits its model/collider when this bit is set. Targets 115,117,118 are coupled; hitting 116 also destroys any remaining members of that group.
         ToizeMine0414BombTarget117Destroyed = 327,
-        /// Toize Mine 414 Bomb-mode explosions mark target 118 destroyed, and entry omits its model/collider when this bit is set. Targets 115,117,118 are coupled; hitting 116 also destroys any remaining members of that group.
         ToizeMine0414BombTarget118Destroyed = 328,
-        /// Tower of Salvation 165 sets this on the accepted Go down choice and clears it on the accepted Go up choice; entry restores the corresponding platform/collision state.
+        /// Choosing to go down selects the lower level. Going up clears the selection. The
+        /// platform and its collision surface return to the selected level on entry.
         TowerOfSalvation0165LowerLevelSelected = 329,
-        /// Luin 448 wounded Sheena explains the Desian raid and abduction of the population; two Asgard Ranch debug menus can also force this aftermath marker.
+        /// Wounded in the attack on Luin, Sheena explains the Desian raid and the villagers'
+        /// abduction.
         LuinAttackAftermathIntroduced = 330,
-        /// World entry clears this bit; world region event 44 sets it before routing through Luin rebuilding variants, including the field 0241 detour. This records the selected original entrance, not a Luin quest milestone.
+        /// Entering the world map clears this selection. Approaching Luin from this entrance sets
+        /// it before the route changes according to rebuilding progress.
         LuinWorldEntrance44Selected = 331,
-        /// Salvation 0152 sub_0695 omits the Presea-or-Regal dais observation and Lloyd identifying the Eternal Sword when this bit is set. The following final-battle readiness prompt still runs. No literal setter establishes an earlier milestone.
+        /// Skips Presea's or Regal's comment on the dais and Lloyd's identification of the
+        /// Eternal Sword. The final battle readiness prompt still appears.
         FinalSwordDaisDescriptionSuppressed = 332,
-        /// Balacruf 0509: pinwheel sequence 1,4,2,3,5 requests the door sequence; this persistent flag is set after the door opens and entry restores access to seal room 0510.
+        /// Turning the pinwheels in order 1, 4, 2, 3, 5 opens the seal room door. The door stays
+        /// open on return.
         BalacrufMausoleum0509SealRoomDoorOpened = 333,
-        /// Ymir 519 messages 66-72: the party discusses why the new ring ability only works in certain places.
+        /// The party discusses why the new ring ability works only in certain places.
         YmirRingAbilityExamined = 334,
-        /// Ymir 519 messages 111-117: the party connects the ring's animal call with flowers and tree stumps.
+        /// The party connects the ring's animal call with flowers and tree stumps.
         YmirAnimalCallingExplained = 335,
-        /// Ymir 519: the fruit pickup grants ItemId::YmirFruit and sets this flag.
         YmirFruitObtained = 336,
-        /// Salvation 502 messages 237-243: the party lacks identification and plans to use the emergency route.
+        /// Without identification, the party plans to take the emergency route.
         WelgaiaIdentificationRequirementLearned = 337,
-        /// Salvation 503 messages 188-194: the party examines the terminal/emergency route and discusses the Mana Fragment prerequisite.
+        /// The party examines the terminal and discusses the Mana Fragment needed for the
+        /// emergency route.
         WelgaiaEmergencyRouteExamined = 338,
-        /// Balacruf 0509: sequence 5,1,4,3,2 opens BlueStoneDoor actor 201 and spawns encounter actor 8102, formation 42. The flag prevents that trap from triggering again; it does not mark a won battle.
+        /// The pinwheel order 5, 1, 4, 3, 2 opens the door and triggers an encounter. The trap
+        /// cannot trigger again, even without a victory.
         BalacrufMausoleum0509TrapDoor201Opened = 339,
-        /// Balacruf 0509: sequence 1,2,4,3,5 opens BlueStoneDoor actor 202 and spawns encounter actor 8103, formation 44. The flag prevents that trap from triggering again; it does not mark a won battle.
+        /// The pinwheel order 1, 2, 4, 3, 5 opens the door and triggers an encounter. The trap
+        /// cannot trigger again, even without a victory.
         BalacrufMausoleum0509TrapDoor202Opened = 340,
-        /// Both Hima quest routes explain Pietro's curse, the Boltzman healing technique and the Tower of Mana; this does not imply the unconditional promise tracked by PietroHealingRequestAccepted.
+        /// On both Hima routes, Sophia explains Pietro's curse, Boltzman's healing technique and
+        /// the Tower of Mana. Lloyd's promise to help is tracked separately.
         SophiaBoltzmanBookQuestExplained = 341,
-        /// Hima 304: Pietro is cured and explains the Angelus Project.
+        /// After his recovery in Hima, Pietro explains the Angelus Project.
         PietroHealed = 342,
-        /// Hima 300: Clara's key is identified as the Tower of Mana key and ItemId::TowerKey is granted.
+        /// In Hima, the party receives Clara's key and learns that it opens the Tower of Mana.
         TowerOfManaKeyObtained = 343,
-        /// Hima 304 messages 169-175: Raine tells Sophia she found the technique but cannot use it yet.
+        /// Raine tells Sophia she found the healing technique but cannot use it yet.
         PietroHealingTechniqueNotMasteredExplained = 344,
-        /// Hima 301 initial lookout conversation introduces the merchant's planned Dragon Tours business (3-33); transport booking is separate.
+        /// At the Hima lookout, the merchant describes his plans for Dragon Tours. Booking a ride
+        /// is a separate conversation.
         HimaDragonToursIntroduced = 345,
-        /// Hima 300 messages 178-184: Lloyd proposes using the dragon-tour operator's dragons to reach Salvation.
+        /// Lloyd proposes riding the tour operator's dragons to the Tower of Salvation.
         HimaDragonRidePlanMade = 346,
-        /// Hima 300 messages 185-188: Raine proposes observing the Tower from the mountain behind the village.
+        /// Raine suggests viewing the tower from the mountain behind Hima.
         HimaTowerViewSuggested = 347,
-        /// Both Hima 301 booking variants arrange three free dragons for the Chosen for the next morning, whether or not the earlier business introduction occurred.
+        /// The merchant arranges three free dragons for the Chosen the next morning, even if the
+        /// party never heard his plans for Dragon Tours.
         HimaDragonTransportArranged = 348,
-        /// Latheon 497: the party chooses to drop the rock to split the waterfall and the scenery sequence sets this bit.
+        /// The party drops the rock to split the waterfall in Latheon Gorge.
         LatheonWaterfallRockDropped = 349,
-        /// Hima 300 messages 222-228: Lloyd reassures Genis during the nighttime farewell conversations.
+        /// Lloyd reassures Genis during the nighttime farewells in Hima.
         HimaGenisNightConversationSeen = 350,
-        /// Hima 300 messages 236-242: Raine discusses Colette's angel transformation and sends Lloyd to her.
+        /// Raine discusses Colette's transformation into an angel and sends Lloyd to her.
         HimaRaineNightConversationSeen = 351,
-        /// Hima 300 messages 254-260: Lloyd and Sheena discuss the two worlds and two Chosen.
+        /// Lloyd and Sheena discuss the two worlds and their two Chosen.
         HimaSheenaNightConversationSeen = 352,
-        /// Hima 300: Kratos's farewell conversation ends with his warning not to do anything regrettable.
+        /// Kratos warns Lloyd against doing anything he might regret.
         HimaKratosNightConversationSeen = 353,
-        /// Luin 447 messages 51-54: Lloyd and Colette react to the destroyed town on entry.
+        /// Lloyd and Colette react to the destruction of Luin as they enter town.
         LuinDestructionWitnessed = 354,
-        /// Bridge 75 messages 25-31: Genis compares Tethe'alla's supposedly thin mana with Sylvarant.
+        /// On the bridge, Genis compares Tethe'alla's supposedly thin mana with Sylvarant's.
         TetheAllaBridgeManaConversationSeen = 355,
-        /// Bridge 76 and Fooji 418: the party discusses the sudden monsters and possible mana decline/Cruxis involvement.
+        /// On the bridge or at Fooji, the party wonders whether declining mana or Cruxis caused the
+        /// sudden appearance of monsters.
         TetheAllaMonsterAppearanceDiscussed = 356,
-        /// Sybak 0443 creates door record 6002 toward room 0435 only when this bit is clear. Transfers to/from 0435 and the Sheena reunion set it; the exit toward room 0442 clears it. Preserve the retail clear-then-set sequence on one 0435 exit.
+        /// Passing through the Sybak doorway or reuniting with Sheena hides the door. Leaving by
+        /// the other exit restores it.
         Sybak0443Door6002Suppressed = 357,
-        /// Heimdall 0282/0283 use this state while Genis and Raine wait apart from the party because half-elves cannot use village facilities. The helpers snapshot the original formation and remove them; rejoining or leaving clears the bit.
+        /// Genis and Raine wait apart because Heimdall bars half-elves from village facilities. The
+        /// party saves its formation before they leave. Rejoining or leaving the village clears
+        /// this flag.
         HeimdallHalfElvesWaitingApart = 358,
-        /// Room 0466 switch 1100: after its first scenery animation sequence, the flag is set. Subsequent uses skip the camera sequence and use shorter animation timing; it does not encode the current switch position.
+        /// After the first use, the switch skips the camera sequence and animates faster. Its
+        /// current position is tracked separately.
         Meltokio0466Switch1100FirstUseSequenceSeen = 359,
-        /// Palmacosta Ranch 198 messages 75-79: the password entry succeeds and the lock disengages.
+        /// The correct password disengages the lock at Palmacosta Ranch.
         PalmacostaRanchPasswordAccepted = 360,
-        /// Meltokio 376 messages 70-76: Colette's interaction with the dog is observed by the mysterious man.
+        /// The mysterious man watches Colette interact with the dog in Meltokio.
         MeltokioColetteDogEncounterSeen = 361,
-        /// Exire 189 messages 16-22: Raine realizes the strange elf woman's house may be her mother's.
+        /// In Exire, Raine realizes the strange elf woman's house may be her mother's.
         VirginiasHouseLocated = 362,
-        /// Exire 188 messages 35-41: Virginia fails to recognize Raine and Genis during the reunion.
+        /// Virginia fails to recognize Raine and Genis during their reunion in Exire.
         VirginiaReunionSeen = 363,
-        /// Exire 189 messages 44-52: the elder explains Virginia and Kloitz's history and offers Virginia's diary.
+        /// Exire's elder explains Virginia and Kloitz's history and offers Virginia's diary.
         VirginiasHistoryHeard = 364,
-        /// Exire 185: the setting event grants ItemId::VirginiaSDiary.
+        /// The party receives Virginia's diary in Exire.
         VirginiasDiaryObtained = 365,
-        /// Iselia variants: Colette refuses to re-enter while the villagers continue excluding Lloyd.
+        /// Colette refuses to re-enter Iselia while the villagers exclude Lloyd.
         IseliaLloydEntryRefusalSeen = 366,
-        /// Iselia 342 messages 1-7: Lloyd confronts the Desians attacking surviving villagers.
+        /// Lloyd confronts the Desians attacking Iselia's surviving villagers.
         IseliaDesianAttackEncounterSeen = 367,
-        /// Iselia 341 messages 179-185: Genis laments losing another possible home before fighting the Desians.
+        /// Before fighting the Desians in Iselia, Genis laments losing another possible home.
         IseliaGenisLostHomeConversationSeen = 369,
-        /// Ymir 521 messages 56-63: the party agrees to search with guidance from the forest butterflies.
+        /// The party agrees to follow Ymir Forest's butterflies to find the missing child.
         YmirMissingChildRescueRequested = 370,
-        /// Ymir 0519: the animal sequence removes blocker 3800 and creates the Solar Guard chest, then sets this bit. Entry restores that chest; the opened-treasure flag is separate.
+        /// The animals uncover the Solar Guard chest in Ymir Forest. It stays visible on return. A
+        /// separate flag tracks whether the party opened it.
         YmirSolarGuardChestUncovered = 371,
-        /// Altessa's house 0139: once Gnomelette 1 has returned, Gnomelette 2 agrees to go home. Both dialogue variants set this bit; entry omits him and Earth 0236 checks his departure separately from his returned-to-temple flag.
+        /// Once the first Gnomelette returns, the second agrees to leave Altessa's house. His
+        /// arrival at the Temple of Earth is tracked separately.
         GnomeletteTwoDepartedAltessasHouse = 372,
-        /// Iselia 331 messages 13-19: Genis reminds Lloyd about the Chosen's test and Colette's house.
+        /// Genis reminds Lloyd about the Chosen's test and Colette's house.
         IseliaColetteHouseReminderSeen = 373,
-        /// Iselia 330 messages 23-29: the detour reminder directs Lloyd to Genis's house before Colette's.
+        /// Lloyd gets a reminder to visit Genis's house before Colette's.
         IseliaGenisHouseReminderSeen = 374,
-        /// Bridge 76 messages 23-30: the blocked passage forces the party to return to Sybak.
+        /// The blocked bridge forces the party to return to Sybak.
         TetheAllaBridgeClosureLearned = 375,
-        /// Meltokio 468 messages 103-109: the party connects the Pope, Vharley and Rodyle's experiments.
+        /// In Meltokio, the party connects the Pope and Vharley to Rodyle's experiments.
         PopeExsphereConspiracyLearned = 376,
-        /// Heimdall 283 messages 296-304: an elf explains that Aionis and the elves came from Derris-Kharlan.
+        /// An elf in Heimdall explains that Aionis and the elves came from Derris-Kharlan.
         AionisOriginLearned = 377,
-        /// Thoda 7 messages 35-41: Lloyd explicitly asks whether Colette still agrees to release the seal.
+        /// At Thoda, Lloyd asks whether Colette still agrees to release the seal.
         ThodaSealReleaseConsentDiscussed = 378,
-        /// Altamira 0011: the flashback shows Vharley demanding the mine and revealing Alicia as a failed Exsphere experiment; its completion changes to room 0026, which reads this flag to continue Regal's story.
+        /// In the Altamira flashback, Vharley demands the mine and reveals that Alicia was the
+        /// victim of a failed Exsphere experiment. Regal's story continues after the flashback.
         RegalAliciaExsphereFlashbackSeen = 379,
-        /// Gaoracchia 0513: clearing animation for barrier actor 710 removes its blocking collider; the entry branch replays the cleared state from this bit.
+        /// Cleared barriers in Gaoracchia Forest leave the path open on subsequent visits.
         GaoracchiaForest0513Barrier710Cleared = 380,
-        /// Gaoracchia 0513: clearing animation for barrier actor 713 removes its blocking collider; the entry branch replays the cleared state from this bit. Retail entry uses actor 714 rather than the clearing branch's actor 713; this mismatch is preserved.
+        /// For this barrier only, returning to the forest applies the cleared state to a different
+        /// barrier.
         GaoracchiaForest0513Barrier713Cleared = 381,
-        /// Gaoracchia 0513: clearing animation for barrier actor 714 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0513Barrier714Cleared = 382,
-        /// Gaoracchia 0513: clearing animation for barrier actor 715 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0513Barrier715Cleared = 383,
-        /// Gaoracchia 0512: clearing animation for barrier actor 710 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0512Barrier710Cleared = 384,
-        /// Gaoracchia 0514: clearing animation for barrier actor 720 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0514Barrier720Cleared = 385,
-        /// Gaoracchia 0515: clearing animation for barrier actor 710 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0515Barrier710Cleared = 386,
-        /// Gaoracchia 0515: clearing animation for barrier actor 712 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0515Barrier712Cleared = 387,
-        /// Gaoracchia 0515: clearing animation for barrier actor 713 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0515Barrier713Cleared = 388,
-        /// Gaoracchia 0513: clearing animation for barrier actor 711 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0513Barrier711Cleared = 389,
-        /// Gaoracchia 0513: clearing animation for barrier actor 712 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0513Barrier712Cleared = 390,
-        /// Gaoracchia 0515: clearing animation for barrier actor 711 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0515Barrier711Cleared = 391,
-        /// Gaoracchia 0514: clearing animation for barrier actor 721 removes its blocking collider; the entry branch replays the cleared state from this bit.
         GaoracchiaForest0514Barrier721Cleared = 392,
-        /// All seven Latheon room variants explain feeding flowers Kirima and enable the feeding menu; this introduction does not prove any fruit was fed.
+        /// The party learns how to feed Kirima to the flowers in Latheon Gorge. This unlocks the
+        /// feeding menu before any fruit is used.
         LatheonFlowerFeedingIntroduced = 393,
-        /// Latheon 0492: the lower-entry branch builds flowers/carriers 3000..3002/3400..3402 and sets this bit; the upper-entry layout clears it. The flight controller selects its interaction loop from this layout state.
+        /// Entering from below selects the lower flower arrangement and its flight path. Entering
+        /// from above clears this flag.
         LatheonGorge0492LowerFlightLayoutActive = 394,
-        /// Returning from Latheon 0494 to 0492 at Z 1906/2097 sets this upper-entry layout selector; the lower returns from 0493 or the middle exit clear it. Room 0492 builds the matching flower/flight layout.
+        /// Returning from the upper route selects the upper flower and flight layout. The lower and
+        /// middle exits clear this selection.
         LatheonGorge0492UpperEntrySelected = 395,
-        /// The early caravan visitor scene has Lloyd and Genis describe their journey as a pilgrimage and accept hospitality; later resident dialogue in caravan variants 0239/0243 remembers this meeting.
+        /// Lloyd and Genis call their journey a pilgrimage and accept the caravan's hospitality.
+        /// The residents remember them on later visits.
         NovaCaravanEarlyHospitalityReceived = 396,
-        /// Toize 0415: the first trap scene shows the Papal Knights complaining about Bryant's traps; Zelos recognizes them and Lloyd urges the party to run. Later visits use only the short warning.
+        /// The Papal Knights complain about Bryant's traps. Zelos recognizes them and Lloyd urges
+        /// the party to run. Later visits give only a short warning.
         ToizeMinePapalKnightsEncounterSeen = 397,
-        /// Iselia Ranch 0194: Mana-mode ring contact removes target actor(s) 730, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
+        /// The ring's Mana mode removes each target it hits and leaves a persistent mana effect.
         IseliaRanch0194ManaTarget730Activated = 398,
-        /// Iselia Ranch 0194: Mana-mode ring contact removes target actor(s) 731, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0194ManaTarget731Activated = 399,
-        /// Iselia Ranch 0194: Mana-mode ring contact removes target actor(s) 732And733, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
+        /// The two targets disappear together when hit in Mana mode.
         IseliaRanch0194ManaTarget732And733Activated = 400,
-        /// Iselia Ranch 0194: the lift's upward journey to Z 300 sets this bit and its downward journey to Z -600 clears it. Entry initializes it from the player's arrival level before positioning lift actor 740.
+        /// The lift starts at the party's arrival level. Rising to Z 300 sets this flag and
+        /// descending to Z -600 clears it.
         IseliaRanch0194LiftAtUpperLevel = 401,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 730, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
+        /// Each of the eight targets here responds independently to the ring's Mana mode.
         IseliaRanch0196ManaTarget730Activated = 402,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 731, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget731Activated = 403,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 732, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget732Activated = 404,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 733, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget733Activated = 405,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 734, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget734Activated = 406,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 735, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget735Activated = 407,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 736, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget736Activated = 408,
-        /// Iselia Ranch 0196: Mana-mode ring contact removes target actor(s) 737, sets this bit and creates the corresponding persistent mana effect; other ring modes do not activate it.
         IseliaRanch0196ManaTarget737Activated = 409,
-        /// Latheon 0492 entry creates script record 4025 only while this bit is clear. If set and flag 411 is clear, it instead calls the helper creating record 4026. No literal writer establishes a broader puzzle-completion meaning.
+        /// Suppresses the first trigger on entry to Latheon Gorge, allowing the second to appear
+        /// unless it too is suppressed.
         LatheonGorge0492Record4025Suppressed = 410,
-        /// Latheon 0492 entry calls sub_42D2 to create script record 4026 only with flag 410 set and this bit clear. No literal setter establishes the trigger's wider puzzle meaning.
+        /// Suppresses the second trigger on entry to Latheon Gorge. It can appear only when the
+        /// first is suppressed.
         LatheonGorge0492Record4026Suppressed = 411,
-        /// All seven Latheon room variants identify the Kirima plant and suggest collecting some; actual pickups follow separate repeated code.
+        /// The party identifies Kirima and suggests collecting some before picking any fruit.
         LatheonKirimaPlantIntroduced = 412,
-        /// All seven Latheon room variants identify Amango and discuss its possible use despite flowers preferring Kirima; actual pickups are separate.
+        /// The party identifies Amango and considers its uses despite the flowers' preference for
+        /// Kirima. Picking the fruit is a separate action.
         LatheonAmangoPlantIntroduced = 413,
-        /// Dirk 374 and Altessa 139 both explicitly award an Exsphere Shard.
+        /// The party can receive an Exsphere Shard at either Dirk's or Altessa's house.
         ExsphereShardObtained = 414,
-        /// Hakonesia: a rescued captive reports someone resembling Chocolat was sent to Iselia Human Ranch; the party discusses waiting for an opportunity to rescue her, then records this report.
+        /// At Hakonesia, a freed captive reports seeing someone like Chocolat sent to Iselia Human
+        /// Ranch. The party decides to wait for a chance to rescue her.
         ChocolatsIseliaRanchLocationLearned = 415,
-        /// Triet's first intruder aftermath has Lloyd explain that a strange man entered, Raine warn the group and Sheena deny involvement if present. Later incidents use a shorter reaction after this flag is set.
+        /// After the first intrusion at the Triet inn, Lloyd describes the stranger and Raine warns
+        /// the group. Sheena denies involvement if present. Later incidents get a shorter reaction.
         TrietInnIntruderIncidentSeen = 416,
-        /// The Triet inn receptionist sets this before sending the party to room 0488 for the mandatory first intruder scene or a later random incident; the room's incident handler clears it afterward.
+        /// At the Triet inn, this flag marks an upcoming intrusion. The first is guaranteed and
+        /// later ones are random. The incident clears the flag.
         TrietInnIntruderScenePending = 417,
-        /// Asgard and Palmacosta inn routes share this bit: Colette screams, says a strange person approached and that she struck him, then the room handler clears the bit before returning to reception.
+        /// At either the Asgard or Palmacosta inn, Colette screams and says she struck a stranger
+        /// who approached her. The flag clears before the party returns to reception.
         ColetteInnIntruderScenePending = 418,
-        /// Luin's inn routes a random night incident through room 0459; Kratos says their friend was back and hardly a threat, then the bit is cleared before returning to reception.
+        /// During a random night incident in Luin, Kratos says their visitor was hardly a threat.
+        /// The flag clears before the party returns to reception.
         LuinKratosIntruderScenePending = 419,
-        /// Palmacosta: Neil discusses the freed captives and asks the party not to expose Dorr's betrayal yet; both answer choices converge, and the party wishes the Acting Governor-General luck before this bit is set.
+        /// Neil discusses the freed captives and asks the party to keep Dorr's betrayal quiet.
+        /// Whatever their answer, they wish the Acting Governor-General luck.
         NeilActingGovernorConversationSeen = 420,
-        /// One shared first-interaction bonus: accepting Colette's good-night offer awards +120 affinity, talking to Genis or Raine awards +60, and talking to Kratos awards +180. Any one sets this latch and prevents the other three bonuses; conversations can still repeat.
+        /// Only the first of these evening conversations at Dirk's house grants affinity. Accepting
+        /// Colette's good-night offer gives +120. Talking to Genis or Raine gives +60, and talking
+        /// to Kratos gives +180. Conversations can still repeat.
         DirksHouseFirstEveningAffinityBonusClaimed = 421,
-        /// Across four Luin variants, Pietro thanks the party for rebuilding the city at steps 400000..499999 and proposes expanding it as a sign of resistance. This bit records that explanation, separately from the final completion thanks.
+        /// At rebuilding stages 400000 through 499999, Pietro thanks the party for rebuilding Luin
+        /// and proposes expanding it as a sign of resistance. His final thanks are separate.
         LuinExpansionPlanExplained = 422,
-        /// Balacruf 0508: blue switch block 5000 reaches socket (-2475,525,-10), is replaced with a stationary collision block, and entry restores that placed state.
+        /// The blue block locks into the socket at (-2475, 525, -10) and stays there on return.
         BalacrufMausoleum0508Block5000Placed = 423,
-        /// Balacruf 0508: blue switch block 5001 reaches socket (1275,3525,-10), is replaced with a stationary collision block, and entry restores that placed state.
+        /// The blue block locks into the socket at (1275, 3525, -10) and stays there on return.
         BalacrufMausoleum0508Block5001Placed = 424,
-        /// Toize 0413: wall switch 102 toggles this bit and its pressed animation; the boulder trigger runs only while the bit is clear, matching Regal's explanation that the switch stops the boulders.
+        /// Pressing the wall switch stops the boulders. Toggling it again restarts the trap.
         ToizeMineBoulderTrapDisabled = 425,
-        /// Toize 0413: the first boulder chase moves Lloyd out of its path; Zelos complains and Regal explains the wall switch. This bit skips that introduction on later runs.
+        /// During the first chase, Lloyd dodges the boulder, Zelos complains and Regal explains the
+        /// wall switch. Later chases skip the introduction.
         ToizeMineBoulderTrapIntroduced = 427,
-        /// Toize 0413: the boulder crushes Bacura actor 140, replacing it with wreckage actor 142 and an Evil Eye pickup trigger. Entry restores the wreckage; obtaining the Devil's Arm uses a separate flag.
+        /// The boulder crushes Bacura, leaving wreckage and exposing the Evil Eye. The wreckage
+        /// persists on return. A separate flag tracks the pickup.
         ToizeMineBacuraDestroyed = 429,
-        /// Latheon 0492 flower actor 3000: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
+        /// Kirima makes each Latheon flower blow air. Feeding it Amango stops the wind, except
+        /// where the flower refuses the fruit.
         LatheonGorge0492Flower3000Blowing = 430,
-        /// Latheon 0492 flower actor 3001: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3001Blowing = 431,
-        /// Latheon 0492 flower actor 3002: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3002Blowing = 432,
-        /// Latheon 0492 flower actor 3003: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0492Flower3003Blowing = 433,
-        /// Latheon 0492 flower actor 3004: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3004Blowing = 434,
-        /// Latheon 0492 flower actor 3005: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3005Blowing = 435,
-        /// Latheon 0492 flower actor 3006: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3006Blowing = 436,
-        /// Latheon 0492 flower actor 3007: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3007Blowing = 437,
-        /// Latheon 0492 flower actor 3008: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0492Flower3008Blowing = 438,
-        /// Latheon 0492 flower actor 3009: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3009Blowing = 439,
-        /// Latheon 0492 flower actor 3010: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0492Flower3010Blowing = 440,
-        /// Latheon 0492 flower actor 3011: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0492Flower3011Blowing = 441,
-        /// Latheon 0492 bubble-flight segment 12, carrier actor 3412: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
+        /// Each bubble flight flag stays active only during its stretch of the flight.
         LatheonGorge0492BubbleFlightSegment12Active = 442,
-        /// Latheon 0492 bubble-flight segment 13, carrier actor 3413: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0492BubbleFlightSegment13Active = 443,
-        /// Latheon 0492 bubble-flight segment 14, carrier actor 3414: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0492BubbleFlightSegment14Active = 444,
-        /// Latheon 0493 flower actor 3000: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0493Flower3000Blowing = 445,
-        /// Latheon 0493 flower actor 3001: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0493Flower3001Blowing = 446,
-        /// Latheon 0493 flower actor 3002: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0493Flower3002Blowing = 447,
-        /// Latheon 0493 bubble-flight segment 3, carrier actor 3403: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0493BubbleFlightSegment3Active = 448,
-        /// Latheon 0494 flower actor 3000: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0494Flower3000Blowing = 449,
-        /// Latheon 0494 flower actor 3001: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0494Flower3001Blowing = 450,
-        /// Latheon 0494 flower actor 3002: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0494Flower3002Blowing = 451,
-        /// Latheon 0494 flower actor 3003: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0494Flower3003Blowing = 452,
-        /// Latheon 0494 flower actor 3004: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0494Flower3004Blowing = 453,
-        /// Latheon 0494 flower actor 3005: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0494Flower3005Blowing = 454,
-        /// Latheon 0494 flower actor 3006: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0494Flower3006Blowing = 455,
-        /// Latheon 0494 flower actor 3007: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0494Flower3007Blowing = 456,
-        /// Latheon 0494 bubble-flight segment 8, carrier actor 3408: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0494BubbleFlightSegment8Active = 457,
-        /// Latheon 0494 bubble-flight segment 9, carrier actor 3409: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0494BubbleFlightSegment9Active = 458,
-        /// Latheon 0494 bubble-flight segment 10, carrier actor 3410: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0494BubbleFlightSegment10Active = 459,
-        /// Latheon 0498 flower actor 3000: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// These two flowers refuse Amango.
         LatheonGorge0498Flower3000Blowing = 460,
-        /// Latheon 0498 flower actor 3001: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
         LatheonGorge0498Flower3001Blowing = 461,
-        /// Latheon 0498 flower actor 3002: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0498Flower3002Blowing = 462,
-        /// Latheon 0498 flower actor 3003: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0498Flower3003Blowing = 463,
-        /// Latheon 0495 flower actor 3000: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// The first four flowers here refuse Amango.
         LatheonGorge0495Flower3000Blowing = 464,
-        /// Latheon 0495 flower actor 3001: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it. Room 0496 also uses this bit for flower actor 3000 in its feeding callback; preserve that original reuse.
+        /// A flower in another room shares this state.
         LatheonGorge0495Flower3001Blowing = 465,
-        /// Latheon 0495 flower actor 3002: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
         LatheonGorge0495Flower3002Blowing = 466,
-        /// Latheon 0495 flower actor 3003: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
         LatheonGorge0495Flower3003Blowing = 467,
-        /// Latheon 0495 flower actor 3004: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0495Flower3004Blowing = 468,
-        /// Latheon 0495 flower actor 3005: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0495Flower3005Blowing = 469,
-        /// Latheon 0495 flower actor 3006: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0495Flower3006Blowing = 470,
-        /// Latheon 0495 flower actor 3007: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0495Flower3007Blowing = 471,
-        /// Latheon 0495 flower actor 3008: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// These two flowers refuse Amango.
         LatheonGorge0495Flower3008Blowing = 472,
-        /// Latheon 0495 flower actor 3009: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
         LatheonGorge0495Flower3009Blowing = 473,
-        /// Latheon 0495 flower actor 3010: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0495Flower3010Blowing = 474,
-        /// Latheon 0495 flower actor 3011: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// These three flowers refuse Amango.
         LatheonGorge0495Flower3011Blowing = 475,
-        /// Latheon 0495 flower actor 3012: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
         LatheonGorge0495Flower3012Blowing = 476,
-        /// Latheon 0495 flower actor 3013: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
         LatheonGorge0495Flower3013Blowing = 477,
-        /// Latheon 0495 bubble-flight segment 14, carrier actor 3414: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective. Its retail condition reads flower flag 454 from another room; preserve that original cross-room dependency.
+        /// This stretch of the bubble flight depends on a flower in another room. The flag clears
+        /// when the flight leaves this stretch.
         LatheonGorge0495BubbleFlightSegment14Active = 478,
-        /// Latheon 0495 bubble-flight segment 15, carrier actor 3415: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0495BubbleFlightSegment15Active = 479,
-        /// Latheon 0495 bubble-flight segment 16, carrier actor 3416: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0495BubbleFlightSegment16Active = 480,
-        /// Latheon 0497 flower actor 3000: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0497Flower3000Blowing = 481,
-        /// Latheon 0497 flower actor 3001: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0497Flower3001Blowing = 482,
-        /// Latheon 0497 flower actor 3002: Kirima feeding sets this wind/healthy state; permitted Amango feeding clears it.
         LatheonGorge0497Flower3002Blowing = 483,
-        /// Latheon 0497 flower actor 3003: Kirima feeding sets this wind/healthy state; this callback refuses Amango instead of clearing it.
+        /// This flower refuses Amango.
         LatheonGorge0497Flower3003Blowing = 484,
-        /// Latheon 0497 bubble-flight segment 4, carrier actor 3404: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0497BubbleFlightSegment4Active = 485,
-        /// Latheon 0497 bubble-flight segment 5, carrier actor 3405: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0497BubbleFlightSegment5Active = 486,
-        /// Latheon 0497 bubble-flight segment 6, carrier actor 3406: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0497BubbleFlightSegment6Active = 487,
-        /// Latheon 0497 bubble-flight segment 7, carrier actor 3407: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0497BubbleFlightSegment7Active = 488,
-        /// Latheon 0497 bubble-flight segment 8, carrier actor 3408: set when that extra wind segment starts and cleared by the flight controller; this is transient route state, not a cleared dungeon objective.
         LatheonGorge0497BubbleFlightSegment8Active = 489,
-        /// Island Ranch 0226: all 13 tiles in the trigger-500 grid must be active; the completion helper sets this bit, removes its tile triggers and opens the corresponding route. Entry restores the solved arrangement.
+        /// Activating all 13 tiles opens the route. The grid stays solved and inactive on return.
         IslandRanch0226TileGrid500Solved = 490,
-        /// Island Ranch 0226: all 28 tiles in the trigger-400 grid must be active; the completion helper sets this bit, removes its tile triggers and opens the corresponding route. Entry restores the solved arrangement.
+        /// Activating all 28 tiles opens the route. The grid stays solved and inactive on return.
         IslandRanch0226TileGrid400Solved = 491,
-        /// At orienteering checkpoint 14 the attendant gives a voucher using this flag rather than an inventory item; the Wonder Chef takes it and clears the bit before his quiz. Starting the related route also clears it.
+        /// The attendant at checkpoint 14 gives a voucher that takes no inventory slot. The Wonder
+        /// Chef collects it before the quiz. Restarting the route also clears it.
         PalmacostaOrienteeringVoucherHeld = 492,
-        /// Flanoir: either the merchant's initial explanation or his immediate request when the party already has Celsius' Tear sets this bit. Both accepting and declining that request count; it also gates Penguinist Gloves guidance elsewhere.
+        /// The Flanoir merchant explains Celsius' Tear or asks for it if the party already has it.
+        /// Either answer unlocks guidance about Penguinist Gloves elsewhere.
         CelsiusTearMerchantIntroductionSeen = 493,
-        /// All three Ice 0324 routes use Celsius' Tear to freeze the lake and permit crossing; they set this flag, advance the local quest word to 2000 and remove blocker 5014. Entry and nearby enemy setup restore the frozen-lake state.
+        /// Using Celsius' Tear freezes the lake, opens the crossing and advances the pact quest to
+        /// stage 2000. The lake stays frozen on return.
         TempleOfIceLakeFrozen = 494,
-        /// Island Ranch 0230: the script displays Lock 1 disengaged, sets this bit and removes trigger 400; all three lock bits are required to open the main door.
+        /// The main door opens once all three locks are disengaged.
         IslandRanch0230Lock1Disengaged = 495,
-        /// Island Ranch 0230: the script displays Lock 2 disengaged, sets this bit and removes trigger 401; all three lock bits are required to open the main door.
         IslandRanch0230Lock2Disengaged = 496,
-        /// Island Ranch 0230: the script displays Lock 3 disengaged, sets this bit and removes trigger 402; all three lock bits are required to open the main door.
         IslandRanch0230Lock3Disengaged = 497,
-        /// Earth 0235: the earthquake sequence drops scenery actor 1300, then sets this bit and removes it and collision actor 1305; entry omits the obstacle.
+        /// The earthquake topples the obstacle. The path stays clear on return.
         TempleOfEarth0235Obstacle1300Collapsed = 498,
-        /// Earth 0235: the earthquake sequence changes the passage scenery and removes collision actor 1306; entry and the scenery-visibility helper restore the cleared state from this bit.
+        /// The earthquake opens this passage. It remains clear on return.
         TempleOfEarth0235Passage1306Cleared = 499,
-        /// Earth 0235: the earthquake sequence animates obstacle actor 1301 to collapse, hides its blocking parts and sets this bit; entry seeks its animation to the final state.
+        /// The earthquake collapses the obstacle. It remains in its fallen position on return.
         TempleOfEarth0235Obstacle1301Collapsed = 500,
-        /// Room 0475: after the first ring-changer use, Lloyd and Raine discuss blue electricity and what it can destroy.
+        /// After the first ring change, Lloyd and Raine discuss what blue electricity can destroy.
         TempleOfLightningBlueElectricityExplanationSeen = 502,
-        /// Room 0475: after the switch shocks Lloyd, Raine explains that lightning strikes higher ground; requires Raine, Sheena and story 12101000.
+        /// After the switch shocks Lloyd, Raine explains that lightning strikes higher ground. This
+        /// requires Raine and Sheena at story stage 12101000.
         TempleOfLightningLightningRodExplanationSeen = 503,
-        /// Room 0476: both the water-shock and rod-switch paths call the same Raine/Presea explanation about a higher lightning rod before setting this flag.
+        /// After a shock from the water or a press of the rod switch, Raine and Presea explain the
+        /// higher lightning rod.
         TempleOfLightningElectrifiedWaterExplanationSeen = 504,
-        /// Room 0478: the controlled character comments on the dark walkway, then the A Button hanging-on instruction is shown before this flag is set.
+        /// The lead character comments on the dark walkway before the game explains how to hang on
+        /// with the A Button.
         TempleOfLightningDarkPathExplanationSeen = 505,
-        /// Palmacosta: accepting an escort to either Hakonesia Peak or the House of Salvation sets this bit before travel; the selected destination plays the arrival event and clears it.
+        /// An escort from Palmacosta to Hakonesia Peak or the House of Salvation sets this flag
+        /// until the arrival scene.
         PalmacostaEscortArrivalPending = 507,
-        /// The food peddler's escort travel sets this bit in either direction between Luin and Hima; the destination plays its arrival scene and clears it. It is not a permanent completed-escort flag.
+        /// The food peddler's escort sets this flag in either direction between Luin and Hima. The
+        /// arrival scene clears it.
         LuinHimaEscortArrivalPending = 508,
-        /// The Sylph-pact route sets this bit before returning through room 0508; entry creates trigger 4314, whose earthquake/mana-flow conversation clears it and removes that trigger.
+        /// On the return to Balacruf during Sylph's pact quest, the party discusses the earthquake
+        /// and the flow of mana. The conversation clears this flag.
         BalacrufEarthquakeConversationPending = 510,
-        /// Meltokio 0401: after the receptionist invites Lloyd to meet a companion on the rear terrace and he selects whom he expects, this bit routes both terrace exits to room 0402.
+        /// The receptionist invites Lloyd to meet a companion on the rear terrace. Once he chooses
+        /// whom he expects, both exits lead to the meeting.
         Meltokio0401TerraceInvitationReceived = 513,
-        /// Luin 0447 region 1101, during rebuilding stages 1000..2999, plays scenery bank -1179648 on channel 0, waits 100 ticks, then sets this. Entry tests it to restore bank -1179645. Original scene.json and mesh part 0 identify these two animation banks with joints ATrap01_001..007; their GLB clips are local-motion-0 and local-motion-3. The name retains that original model-group identity without inventing a building or quest reward. Preserve the post-wait write.
+        /// During Luin rebuilding stages 1000 through 2999, this flag is set 100 ticks after the
+        /// animation begins. Returning restores the final pose.
         LuinATrapAnimationPlayed = 514,
-        /// Luin 0447 region 1102, during rebuilding stages 1000..2999, sets this before spawning dust event 3000 and playing scenery bank -1179647 on channel 1. It plays sounds 171/172, later clears that channel and plays bank -1179646 on channel 2; entry restores bank -1179646 on channel 1. Original scene.json and mesh part 0 identify the two banks with Btrap_A00..04/Btrap_B01..06, using local-motion-1/2. This is set at sequence start, unlike ATrap bit 514, not proof that the animation finished.
+        /// During Luin rebuilding stages 1000 through 2999, this flag is set before the dust
+        /// appears and the animation begins. Returning restores the final pose.
         LuinBTrapAnimationStarted = 515,
-        /// Ice 324 introduces the ring's freezing function before selecting SorcerersRingMode::Ice.
+        /// The Temple of Ice introduces the ring's freezing ability before switching to ice mode.
         IceRingIntroductionSeen = 516,
-        /// Thoda 7 introduces the ring's long-distance water function (messages 61-63).
+        /// At Thoda, the party learns how to shoot water over long distances with the ring.
         WaterRingIntroductionSeen = 517,
-        /// Balacruf 508 first wind-mode change plays the Lloyd/Genis introduction once (177-181).
+        /// Lloyd and Genis discuss wind mode the first time they activate it at Balacruf.
         WindRingIntroductionSeen = 518,
-        /// Gaoracchia 511 selects sunlight mode and runs sub_0F16 only on the first activation.
+        /// The first use of sunlight mode in Gaoracchia Forest introduces the ring's new ability.
         SunlightRingIntroductionSeen = 519,
         SavePointTutorialSeen = 520,
-        /// Sylvarant Base 270 sets this after either accepting or declining the memory-gem explanation; it does not prove the explanation was read.
+        /// At Sylvarant Base, either answer dismisses the Memory Gem tutorial prompt.
         MemoryGemTutorialPromptDismissed = 521,
-        /// Heimdall 0291: the frightened boy refuses evacuation without his sister; Lloyd hears his request before setting this flag.
+        /// A frightened boy in Heimdall tells Lloyd he refuses to evacuate without his sister.
         HeimdallMissingSisterRequestHeard = 522,
-        /// Heimdall 0291: the sister says she cannot find her brother before he has been located; this changes her later dialogue but does not start the escort.
+        /// The girl says she cannot find her brother. This changes her later dialogue. The escort
+        /// begins only after the party finds him.
         HeimdallMissingBrotherRequestHeard = 523,
-        /// Heimdall 0291: after the brother is found, his sister asks Lloyd to lead her out; she is respawned with following behavior and this flag enables their reunion.
+        /// Once the party finds her brother, the girl asks Lloyd to lead her out. She follows him
+        /// until they reunite.
         HeimdallSisterFollowing = 524,
-        /// Heimdall before the Kratos duel: set when Lloyd answers Colette that he is ready for bed; distinct from her optional reassurance conversation.
+        /// Before the Kratos duel, Lloyd tells Colette he is ready for bed.
         HeimdallColetteGoodNightAccepted = 525,
-        /// Heimdall before the Kratos duel: Lloyd declines bed and Colette reassures him through her good luck and optimism; set after this optional conversation.
+        /// When Lloyd declines to go to bed before the duel, Colette reassures him with her good
+        /// luck and optimism.
         HeimdallColetteReassuranceConversationSeen = 526,
-        /// Heimdall before the Kratos duel, story 22402000: Genis shows Mithos' Cruxis Crystal and tells Lloyd not to do anything he will regret.
+        /// At story stage 22402000, Genis shows Lloyd Mithos's Cruxis Crystal and warns him against
+        /// doing anything he might regret.
         HeimdallGenisMithosCrystalConversationSeen = 527,
-        /// Heimdall before the Kratos duel: set after Lloyd asks Raine to leave the village and she reminds him Kratos is waiting; her optional decision conversation has a separate flag.
+        /// When Lloyd asks to leave Heimdall, Raine reminds him that Kratos is waiting. Their
+        /// conversation about his decision is separate.
         HeimdallRaineLeaveVillageReminderSeen = 528,
-        /// Heimdall before the Kratos duel: Raine discusses releasing Origin and preparing to kill Kratos; Lloyd says he will decide that night.
+        /// Raine discusses releasing Origin and preparing to kill Kratos. Lloyd says he will decide
+        /// that night.
         HeimdallRaineKratosDecisionConversationSeen = 529,
-        /// Heimdall before the Kratos duel: Sheena tries to cheer Lloyd up about a father and son fighting to the death, and Lloyd promises to think carefully.
+        /// Sheena tries to cheer Lloyd up about a father and son fighting to the death. Lloyd
+        /// promises to think carefully.
         HeimdallSheenaKratosDuelConversationSeen = 530,
-        /// Heimdall before the Kratos duel: Zelos criticizes Kratos and gives Lloyd his magic words, whatever will be, will be.
+        /// Zelos criticizes Kratos and shares his magic words, "Whatever will be, will be."
         HeimdallZelosMagicWordsConversationSeen = 531,
-        /// Heimdall before the Kratos duel: Presea questions whether saving the world defies nature and encourages Lloyd to choose what he believes.
+        /// Presea wonders whether saving the world defies nature and encourages Lloyd to follow his
+        /// beliefs.
         HeimdallPreseaChooseYourPathConversationSeen = 532,
-        /// Heimdall before the Kratos duel: Regal discusses choosing between what Lloyd desires and what he must do.
+        /// Regal discusses the choice between what Lloyd wants and what he must do.
         HeimdallRegalDesireOrDutyConversationSeen = 533,
-        /// Hima: Lloyd notices a commotion in front of the inn while seeking the Tower Key. This enables the follow-up scene; it does not grant the key.
+        /// While seeking the Tower Key, Lloyd notices a commotion outside Hima's inn. This enables
+        /// the next scene. The key comes later.
         HimaInnCommotionNoticed = 534,
-        /// Zelos' house 0399: Genis stammers that Presea is pretty and she returns the compliment; later interactions use brief embarrassed reactions.
+        /// At Zelos's house, Genis stammers that Presea is pretty and she returns the compliment.
+        /// Later conversations are brief and embarrassed.
         MeltokioGenisPreseaComplimentSeen = 535,
-        /// Derris Kharlan 530 has eight companion variants, each setting this bit after the selected companion rejoins; it is not Colette-specific.
+        /// The chosen companion rejoins the party in Derris-Kharlan. All eight companions share
+        /// this flag.
         DerrisKharlanCompanionRescued = 536,
-        /// Tower of Salvation 502 has eight companion-rescue variants sharing this bit; the chosen companion describes the crystal's influence ending.
+        /// At the Tower of Salvation, the rescued companion describes how the crystal lost its hold
+        /// on them. All eight companions share this flag.
         TowerOfSalvationCompanionRescued = 537,
-        /// Meltokio 392 declares the party winners over warriors from another world (935-937), then records Garr, Farah and Meredy monster knowledge.
+        /// After the party defeats the otherworldly warriors, the Monster List records Garr, Farah
+        /// and Meredy.
         ColiseumCameoTeamDefeated = 539,
-        /// Altamira hotel: the player pays for a room and chooses to go out at night; the next hotel-entry greeting asks about last night and clears this transient flag. Room 0533 also clears it.
+        /// After paying for a room and choosing a night out in Altamira, the party gets a special
+        /// greeting on its next hotel visit. The greeting clears this flag.
         AltamiraNightOutReturnPending = 540,
-        /// Base 0253: the raising trigger and powered lift control set this bit as the lift goes to its upper level; the lowering trigger clears it. The upper control also reports a burnt smell.
+        /// Raising the lift sets this flag and lowering it clears it. At the upper control, the
+        /// party notices a burnt smell.
         TetheAllaBase0253LiftRaised = 542,
-        /// Base 0253: block actor 330 reaches (75,1275,900), the placement sequence sets this flag and entry restores the placed arrangement.
+        /// The block stays at (75, 1275, 900) once placed, even after the party leaves and returns.
         TetheAllaBase0253Block330Placed = 543,
-        /// Base 0254: the electric-orb ring activates target actor 45; its animation and lift controls read this bit. The original all-on/all-off debug menu also changes it.
+        /// The ring's electric orb activates this target, changing its animation and the lift
+        /// controls.
         TetheAllaBase0254OrbTarget45Activated = 544,
-        /// Derris-Kharlan 0134: defeating encounter actor 8105 reveals chest actor 1000 and sets this bit. Opening it separately grants the Past Stone; this flag is not item ownership.
+        /// Winning the encounter reveals the Past Stone chest. The party must open it to receive
+        /// the stone.
         DerrisKharlanPastStoneChestRevealed = 545,
-        /// Derris-Kharlan 0132: defeating encounter actor 8001 reveals chest actor 1000 and sets this bit. Opening it separately grants the Future Stone; this flag is not item ownership.
+        /// Winning the encounter reveals the Future Stone chest. The party must open it to receive
+        /// the stone.
         DerrisKharlanFutureStoneChestRevealed = 546,
-        /// Triet 486 explains the old city's destruction by Efreet's hellfire (185-203).
+        /// The party learns how Efreet's hellfire destroyed old Triet.
         TrietEfreetHistoryHeard = 547,
-        /// Derris Kharlan 130 Past Stone door scene ends by reading the anger, fire and lightning inscription (24-33).
+        /// At the Past Stone door, the party reads the inscription about anger, fire and lightning.
         DerrisKharlanPastDoorInscriptionRead = 548,
-        /// Derris Kharlan 130 Future Stone door scene ends by reading the earth, wind, water and light inscription (34-43).
+        /// At the Future Stone door, the party reads the inscription about earth, wind, water and
+        /// light.
         DerrisKharlanFutureDoorInscriptionRead = 549,
-        /// Tower of Mana 361 suggests looking for Professor Nova near his hometown Asgard (205-211).
+        /// At the Tower of Mana, the party hears a suggestion to look for Professor Nova near his
+        /// hometown of Asgard.
         NovaSearchSuggested = 550,
-        /// Returning to Mizuho for the promised Kuchinawa duel without Zircon prompts Sheena's rebuke. The first occurrence applies -180 affinity and sets this bit; later returns do not repeat that penalty.
+        /// Returning to Mizuho for the Kuchinawa duel without Zircon earns a rebuke from Sheena.
+        /// Only the first such visit costs 180 affinity.
         MizuhoMissingZirconAffinityPenaltyApplied = 551,
-        /// Derris-Kharlan 0130: interaction with blocker 1200 while holding the Vinheim Key removes the blocker and opens the double door; entry restores that unlocked state.
+        /// Using the Vinheim Key opens the double door. It stays unlocked on return.
         DerrisKharlanVinheimDoorUnlocked = 552,
-        /// Tower of Mana 362 grants Boltzman's Book on three routes, but sets this only while ColetteAngelStage is FourthSealNightComplete (301).
+        /// Receiving Boltzman's Book at the Tower of Mana sets this flag only at angel stage 301,
+        /// during Colette's crisis after the fourth seal.
         BoltzmansBookObtainedDuringAngelCrisis = 553,
-        /// Lake Umacy 359 sets this alongside UnicornHornObtained only while ColetteAngelStage is FourthSealNightComplete (301).
+        /// At Lake Umacy, acquiring the Unicorn Horn also sets this flag if Colette is at angel
+        /// stage 301 after the fourth seal.
         UnicornHornObtainedDuringAngelCrisis = 554,
-        /// Dirk's House 374 introduces Dirk's customization service; 316-318 ask what to customize and close the interaction.
+        /// Dirk introduces his customization service and asks what to customize.
         DirkCustomizationIntroduced = 555,
-        /// Luin 448 early story branch sets this immediately before adding Sheena to the party; the late-route conversation uses a separate flag.
+        /// On the early Luin route, this flag is set just before Sheena joins the party. The later
+        /// route tracks her conversation separately.
         SheenaJoinedOnEarlyLuinRoute = 556,
-        /// At stories 22802000/22904000, the selected companion guides Lloyd through Mithos' memory in field 0238. Return entry in Derris-Kharlan 0530 or Salvation 0502 consumes and clears this bit for the aftermath dialogue.
+        /// At story stage 22802000 or 22904000, the chosen companion guides Lloyd through Mithos's
+        /// memory. Returning to Derris-Kharlan or the Tower of Salvation starts the aftermath
+        /// dialogue and clears this flag.
         MithosMemoryReturnPending = 557,
-        /// Altessa's House 139 offers customization as repayment (467-469).
+        /// Altessa offers customization as repayment.
         AltessaCustomizationIntroduced = 558,
-        /// House of Salvation 81 unlocks Iselia-region long-range mode (28); the optional explanations may be declined before this flag is set.
+        /// The House of Salvation unlocks long-range mode around Iselia even if the party declines
+        /// the optional explanations.
         IseliaLongRangeModeIntroduced = 559,
-        /// Both Toize 0413 variants set this when Lloyd notices the large blocking boulder: the early route explains the mine's special item, while the later route recalls blowing up the previous boulder.
+        /// When Lloyd notices the boulder, the party discusses the mine's special item on the early
+        /// route or recalls blowing up the previous boulder on the later route.
         ToizeMineBlockingBoulderNoticed = 560,
-        /// Entry into bridge room 0076 records this bit separately from its location-caption visited flag; both bridge variants consult it before their crossing event outside story 10409000.
+        /// Outside story stage 10409000, both crossing scenes check whether the party has entered
+        /// the bridge. The location caption tracks visits separately.
         TetheAllaBridge0076Entered = 561,
-        /// All eight Flanoir-companion branches set this after the reunion/rescue conversation on returning from Mithos' memory at story 22802000; entry suppresses its memory trigger once this conversation has run.
+        /// At story stage 22802000, the reunion with any Flanoir companion after Mithos's memory
+        /// prevents the memory scene from repeating on re-entry.
         DerrisKharlanCompanionRescueConversationSeen = 562,
-        /// All eight companion memory-entry helpers in Derris-Kharlan 0530 set this before changing to field 0238. That field reads it to return to 0530 instead of the default Salvation 0502 route.
+        /// Entering Mithos's memory from Derris-Kharlan sets the return destination there for any
+        /// of the eight companions. The default destination is the Tower of Salvation.
         MithosMemoryDerrisKharlanReturnSelected = 563,
-        /// Bridge 0076: Lloyd comments that the raised bridge cannot be crossed, then this bit prevents repetition on entry.
+        /// Lloyd remarks once that the raised bridge cannot be crossed.
         TetheAllaRaisedBridgeCommentSeen = 565,
-        /// Ymir 0520: after the child-rescue request, the party notices the unreachable Ymir Fruit, dangerous fish and the possibility of asking the little fish to help; this records the hint.
+        /// After the rescue request, the party spots the unreachable Ymir Fruit and dangerous fish.
+        /// They consider asking the little fish for help.
         YmirFruitFishHelpHintSeen = 566,
-        /// Ymir 0521: the one-time fish observation has Lloyd ask whether it is guarding its territory; this removes trigger 5200 and records that introduction.
+        /// On first seeing the fish, Lloyd wonders whether it is guarding its territory.
         YmirTerritorialFishNoticed = 567,
-        /// Balacruf 0508: wind-ring target 3006 toggles its lighting/ambient emitter 5706 and this bit; both target states together open the entrance gate. Entry restores the active emitters, while the opposite wind interaction clears them.
+        /// The wind ring toggles each target and its light. Both must be active to open the
+        /// entrance gate. Active targets light up again on re-entry.
         BalacrufMausoleum0508WindTarget3006Active = 568,
-        /// Balacruf 0508: wind-ring target 3007 toggles its lighting/ambient emitter 5707 and this bit; both target states together open the entrance gate. Entry restores the active emitters, while the opposite wind interaction clears them.
         BalacrufMausoleum0508WindTarget3007Active = 569,
-        /// Heimdall: before entering Torent Forest, the elder explains Kratos' search for Aionis and tells Lloyd not to forget his ninth companion, then removes the conversation trigger.
+        /// Before the party enters Torent Forest, Heimdall's elder explains Kratos's search for
+        /// Aionis and reminds Lloyd of his ninth companion.
         HeimdallElderAionisConversationSeen = 570,
-        /// Salvation 0171: the first floor-tilting sequence sets this flag and explains that the floor needs a counterweight. Later tilts skip this introduction; this is not the balanced-floor state.
+        /// The first time the floor tilts, the party learns it needs a counterweight. Later tilts
+        /// skip this explanation.
         TowerOfSalvationTiltingFloorIntroduced = 571,
-        /// Fooji 0418: Lloyd admits he does not know where to go; Sheena explains Meltokio is the Imperial City north of the mountain and the trigger is removed.
+        /// When Lloyd admits he is lost, Sheena explains that Meltokio, the Imperial City, lies
+        /// north of Fooji.
         FoojiMeltokioDirectionsHeard = 572,
-        /// Room 0475 rod actor 4111: set at bone Z offset 0 and cleared at -230; restored on entry and used to choose the lightning target.
+        /// The positions of the three rods determine where lightning strikes and persist on return.
         TempleOfLightning0475Rod4111Raised = 573,
-        /// Room 0475 rod actor 4112: set at bone Z offset 0 and cleared at -230; restored on entry and used to choose the lightning target. The debug menu can also force this state.
         TempleOfLightning0475Rod4112Raised = 574,
-        /// Room 0475 rod actor 4113: set at bone Z offset 0 and cleared at -230; restored on entry and used to choose the lightning target.
         TempleOfLightning0475Rod4113Raised = 575,
-        /// Room 0475: lightning from raised rod 4111 launches and destroys actor 4220, removes its collision actor 523, then sets this persistent obstacle flag.
+        /// Lightning from the raised rod launches and destroys the obstacle, permanently clearing
+        /// the path.
         TempleOfLightning0475Obstacle4220Destroyed = 576,
-        /// Room 0475: matching ring electricity destroys stack block 305; the remaining actors are lowered and entry restores their positions from these flags.
+        /// Matching ring electricity destroys each block and lowers the rest of the stack. The new
+        /// positions persist on return.
         TempleOfLightning0475StackBlock305Destroyed = 577,
-        /// Room 0475: matching ring electricity destroys stack block 315; the remaining actors are lowered and entry restores their positions from these flags.
         TempleOfLightning0475StackBlock315Destroyed = 578,
-        /// Room 0475: matching ring electricity destroys stack block 323; the remaining actors are lowered and entry restores their positions from these flags.
         TempleOfLightning0475StackBlock323Destroyed = 579,
-        /// Room 0475: destroying the last stack block 323 lowers rod 4114 and creates confirmed trigger 4400; entry restores that trigger while the Volt pact is incomplete.
+        /// Destroying the last block lowers the rod and opens the approach to Volt. The approach
+        /// remains available on return until the pact is complete.
         TempleOfLightning0475VoltApproachEnabled = 580,
-        /// Room 0476 rod 102: its switch sets this at bone Z offset 0 and clears it at -230; the raised rod intercepts lightning before rod 106 or 101.
+        /// At height 0, this rod intercepts lightning before it reaches the other two. Lowering
+        /// the rod to -230 clears this flag.
         TempleOfLightning0476Rod102Raised = 581,
-        /// Room 0476: lightning activates the apparatus through rod 106. Room 0477 uses the same flag to run the connected large machine and its ambient sound.
+        /// Lightning through the rod that drops from its support powers the apparatus. The
+        /// connected machine starts running and can be heard in the next room.
         TempleOfLightningMachineryPowered = 582,
-        /// Room 0476 rod 106: its switch sets this at bone Z offset 0 and clears it at -230, after the rod has landed; raising it with rod 102 down can activate the apparatus.
+        /// After landing, the rod can be raised to 0 or lowered to -230. Raising it can power the
+        /// apparatus if the higher-priority rod is down.
         TempleOfLightning0476Rod106Raised = 583,
-        /// Room 0477: the machine sequence strikes and animates obstacle actor 700, then despawns it and collision actor 711; entry omits both when set.
+        /// The machine strikes and destroys the obstacle, leaving the passage clear on later
+        /// visits.
         TempleOfLightning0477Obstacle700Removed = 584,
-        /// Room 0477: Lloyd, Raine and Genis discuss the newly powered large machine before this flag is set; later interactions proceed directly to its controls.
+        /// Lloyd, Raine and Genis discuss the newly powered machine once. Later visits go
+        /// straight to its controls.
         TempleOfLightningPoweredMachineConversationSeen = 585,
-        /// Room 0476 rod 101: its switch sets this at bone Z offset 0 and clears it at -230; when rods 102 and 106 are down, lightning can electrify the water.
+        /// Its switch raises the rod to 0 or lowers it to -230. With both other rods down,
+        /// lightning can electrify the water.
         TempleOfLightning0476Rod101Raised = 586,
-        /// Room 0476: destroying support actor 311 with matching electricity moves rod 106 to (1981,2188,450); this flag restores its landed position and enables its switch.
+        /// Matching electricity destroys the support. The rod lands at (1981, 2188, 450) and its
+        /// switch becomes usable.
         TempleOfLightning0476Rod106Landed = 587,
-        /// Triet Ruins 220 stone block 5000 placed at z=-150; entry restores the socket at x=-1275, y=75. The two sockets have separate bits; retain the original x-test/else behavior.
+        /// Each socket records its block separately. At Z = -150 the block stays in the socket at
+        /// (-1275, 75) on later visits.
         TrietRuins0220Block5000AtSocketXMinus1275 = 588,
-        /// Triet Ruins 220 stone block 5000 placed at z=-150; entry restores the socket at x=-1125, y=75. The two sockets have separate bits; retain the original x-test/else behavior.
+        /// Either block stays in the socket at (-1125, 75) after settling at Z = -150.
         TrietRuins0220Block5000AtSocketXMinus1125 = 589,
-        /// Triet Ruins 220 stone block 5001 placed at z=-150; entry restores the socket at x=-1125, y=75. The two sockets have separate bits; retain the original x-test/else behavior.
         TrietRuins0220Block5001AtSocketXMinus1125 = 590,
-        /// Nova's Caravan 239/243: Nova records the requirements to meet Aska.
+        /// Nova records the requirements for meeting Aska.
         NovaAskaRequirementsRecorded = 591,
-        /// Welgaia 0501: either of two speakers starts the shared discussion about reversing mana flow, sustaining the Great Seed and Yggdrasill's planned Age of Half-elves; this bit prevents repeating it.
+        /// Either speaker in Welgaia can start this one-time discussion of reversing mana flow,
+        /// sustaining the Great Seed and Yggdrasill's planned Age of Half-elves.
         WelgaiaManaManagementConversationHeard = 592,
-        /// Welgaia data terminal: selecting World Prolongation Project displays the account of splitting the world and limiting prosperity, then sets this bit. Reading Derris-Kharlan alone does not set it.
+        /// The World Prolongation Project entry describes how the world was split to limit
+        /// prosperity. Reading only the Derris-Kharlan entry leaves this flag clear.
         WelgaiaWorldProlongationDataRead = 593,
-        /// Welgaia data terminal: selecting Eternal Sword displays its pact with Origin and power over time and space, then sets this bit independently of the World Prolongation entry.
+        /// The Eternal Sword entry describes its pact with Origin and its power over time and
+        /// space. The terminal tracks each required entry separately.
         WelgaiaEternalSwordDataRead = 594,
-        /// After both required terminal entries have been read, Lloyd calls the information mind-numbing and Raine urges the party to leave; the emergency-route variant shares this conclusion flag.
+        /// After reading both entries, Lloyd calls the information mind-numbing and Raine urges
+        /// the party to leave. The emergency route shares this conclusion.
         WelgaiaDataBankConclusionSeen = 595,
-        /// Salvation 0147 entry and its inner-door transition set this bit and clear flag 597; interior room 0149 uses it to choose the matching camera arrangement. This is separate from the location-visited bit.
+        /// The camera angle inside the Tower of Salvation depends on which entrance the party
+        /// used. Using this entrance clears the other entrance flag.
         TowerOfSalvationEnteredVia0147 = 596,
-        /// Salvation 0148 entry and its inner-door transition set this bit and clear flag 596; interior room 0149 reads it when choosing the exit back to 0148.
+        /// The route back from the tower interior depends on which entrance the party used. Using
+        /// this entrance clears the other entrance flag.
         TowerOfSalvationEnteredVia0148 = 597,
-        /// Luin's pastor says a monster has the Tower Key. The Light Seal or
-        /// Desian Orb branch records the hint and may set synopsis entry 47
-        /// (Clara and the Key) to status 1. Hima checks this bit to select
-        /// entry 47 or 48 when setting status 3.
+        /// Luin's pastor says a monster has the Tower Key. The Light Seal and Desian Orb routes
+        /// can start the Clara and the Key synopsis here. The hint determines which synopsis
+        /// entry Hima updates.
         LuinTowerKeyMonsterHintRecorded = 598,
-        /// Balacruf 0508 gate-opening helper sets this bit only to play sound 319 once; the two wind-target flags determine whether the gate is currently open.
+        /// The gate chimes only the first time it opens. The two wind targets determine whether
+        /// it stays open.
         BalacrufMausoleum0508GateOpeningChimePlayed = 599,
-        /// At story 11301000, entering room 0327 through the front sets this bit; its guard calls the party scoundrels and drives them out, clearing it and requesting Orochi's hint with flag 601.
+        /// At story stage 11301000, entering Mizuho through the front prompts the guard to drive
+        /// the party out. This clears the flag and prompts Orochi's hint.
         MizuhoGuardRejectionPending = 600,
-        /// After the guard rejects front-door entry, this bit causes Orochi to explain the hidden door in the wall on his right on return to room 0326; that hint clears the bit.
+        /// After the guard refuses entry, Orochi points out the hidden door in the wall to his
+        /// right. Giving the hint clears this flag.
         MizuhoOrochiHiddenDoorHintPending = 601,
-        /// Room 0476 interaction key 400: set on use and consulted by both ring changers to unlock later electricity variants; this records use, not the current ring mode.
+        /// Both ring changers unlock more types of electricity based on which stations the party
+        /// has used. Changing modes preserves this history.
         TempleOfLightning0476RingChanger400Used = 602,
-        /// Room 0476 interaction key 410: set on use and consulted by both ring changers to unlock later electricity variants; this records use, not the current ring mode.
+        /// Using this station also helps unlock more types of electricity at both ring changers.
         TempleOfLightning0476RingChanger410Used = 603,
-        /// Luin party-discussion and resident-dialogue routes all direct the party to the escaped ranch prisoner Pietro in Hima and set this bit; it also enables the peddler escort route.
+        /// In Luin, the party learns that Pietro escaped from the ranch to Hima. Either the party
+        /// discussion or a resident's directions unlock the peddler escort.
         PietrosHimaLocationLearned = 604,
-        /// Meltokio 0376: the captain refuses the wanted party entry, apologizes to Zelos and Presea, and urges them to hide after monsters appear in Tethe'alla.
+        /// After monsters appear in Tethe'alla, the captain denies the wanted party entry to
+        /// Meltokio, apologizes to Zelos and Presea and urges them to hide.
         MeltokioWantedPartyGateWarningSeen = 605,
-        /// Latheon 0495: Zelos complains about the climb, Presea criticizes him, and Colette encourages everyone to keep going before this flag is set.
+        /// During the Latheon ascent, Zelos complains about the climb, Presea criticizes him and
+        /// Colette encourages everyone to keep going.
         LatheonAscentEncouragementConversationSeen = 606,
-        /// Latheon 0495: the party discusses a cave hidden beyond the still-flowing waterfall; this flag selects a different follow-up after the waterfall is split.
+        /// Discussing the hidden cave while the waterfall still flows changes the conversation
+        /// after the party splits the waterfall.
         LatheonHiddenCaveDiscussionSeen = 607,
-        /// All six setting paths grant 5,000 Gald after accepting the Celsius' Tear merchant's request, then remove the merchant. The retail script does not decrement the tear item here.
+        /// Accepting the merchant's request earns 5,000 Gald. The merchant leaves and the party
+        /// keeps Celsius' Tear.
         CelsiusTearMerchantRewardReceived = 608,
-        /// Toize 0413: Regal identifies the spinning Naploosa Bacura, explains that ordinary attacks cannot harm it and suggests a powerful impact; the first explanation sets this bit.
+        /// Regal explains that ordinary attacks cannot harm the spinning Naploosa Bacura and
+        /// suggests a powerful impact.
         ToizeMineBacuraExplained = 609,
-        /// Dorr's mansion: the party finds the room empty, Colette hears voices below and Kratos directs them to the basement; entry suppresses repeating this conversation with this bit.
+        /// In Dorr's empty room, Colette hears voices below and Kratos directs the party to the
+        /// basement. This conversation happens only once.
         DorrMansionBasementVoicesHeard = 610,
-        /// Palmacosta: Kilia nearly says she must report to Pro..., then requests another display of the Chosen's angel wings. With or without Dorr's interruption, the first conversation sets this bit.
+        /// Kilia nearly mentions reporting to "Pro..." before asking to see the Chosen's wings
+        /// again. The first request counts even if Dorr interrupts.
         KiliaAngelWingsRequestSeen = 611,
-        /// Toize 0413 sets this before the boulder knocks the player down,
-        /// suppressing the Bacura collision. The original ladder/return helper
-        /// clears it. The importer also clears it at the start of each attempt
-        /// so an earlier hit cannot block the puzzle on a retry.
+        /// If the boulder hits the player, it cannot hit the Bacura on the same attempt.
+        /// Returning by ladder or starting another attempt clears the flag.
         ToizeMineBoulderHitPlayerThisRun = 612,
-        /// The Gnome-pact route sets this after the world-separation discussion; Earth 0235 creates earthquake conversation trigger 1400 while the quest word is 50000. The trigger progresses the route rather than clearing this persistent request bit.
+        /// After the discussion about separating the worlds, Gnome pact stage 50000 enables the
+        /// earthquake conversation at the temple exit. The conversation advances the quest and
+        /// leaves this flag set.
         TempleOfEarthExitEarthquakeRequested = 613,
-        /// Gnome battle completion sets this before reloading Earth 0237 on both the lost-battle and won-battle paths. Entry hides the arena node, initializes local state and clears the bit; it is not pact completion.
+        /// After either victory or defeat against Gnome, returning to the arena hides the arena
+        /// scenery and clears this flag. Pact completion is tracked separately.
         TempleOfEarthArenaReloadPending = 614,
-        /// All four Luin variants set this after Pietro's final thanks at rebuilding step 600000: he credits the residents and intends to help other Desian victims. Later scenes omit him and refer to his journey.
+        /// At rebuilding stage 600000, Pietro thanks the party, credits Luin's residents and sets
+        /// out to help other Desian victims.
         LuinRebuildingCompletionThanksHeard = 615,
-        /// Darkness 0126: moving the linked block to Y -1245 starts event 4011 and removes collision actor 3001; entry restores the corresponding scenery state.
+        /// Moving the linked block to Y = -1245 clears the obstruction permanently.
         TempleOfDarkness0126Block3001Removed = 616,
-        /// Darkness 0126: when block 3000 reaches (-975,-1475), a one-time sequence repositions small Shadow 2304 beyond it and restores the block; entry uses this released arrangement.
+        /// When the block reaches (-975, -1475), the small Shadow moves past it and the block
+        /// returns to its place. The Shadow stays free on later visits.
         TempleOfDarknessShadow2304ReleasedFromBlock = 617,
-        /// Darkness 0126: when small Shadow 2302 reaches Y >= -789, it is moved to Y -496 and resumes following; this bit suppresses repeating that move and selects its restored entry position.
+        /// When the small Shadow reaches Y >= -789, it moves to Y = -496 and resumes following.
+        /// Later visits restore its new position.
         TempleOfDarknessShadow2302MoveSequenceSeen = 618,
-        /// Darkness 0127: all five small Shadows 2101..2105 passing Z -3765 records this descent checkpoint. Entry restores them near Z -4942; reaching the final seal level is a later quest-word transition.
+        /// Once all five small Shadows pass Z = -3765, they appear near Z = -4942 on later
+        /// visits. Reaching the final seal is a later milestone.
         TempleOfDarkness0127FiveShadowsDescended = 619,
-        /// Darkness 0126: linked blocks 3101/3102 reaching their fully shifted coordinates sets this persistent latch and suppresses earlier interaction triggers; scratch flags 160/161 still describe their current position.
+        /// Fully shifting both linked blocks disables their earlier interactions permanently.
+        /// Their current positions are tracked separately.
         TempleOfDarknessLinkedBlocksFullyShiftedOnce = 620,
-        /// Darkness 0126: crossing lower-block trigger 5004 removes it and sets this bit; the block controller then stops recreating triggers 5002/5004 for this passage.
+        /// Crossing the lower passage disables both of its block interactions on later visits.
         TempleOfDarkness0126LowerBlockTrigger5004Crossed = 621,
-        /// Darkness 0126: controller event_2_0FAA_r37 loops index 0..4 and sets flag 623+index for Shadow 2301+index reaching X <= -684 and Z <= -1800. Helper sub_28DF moves it to the gathering point; entry restores Shadow 2301 from flag 623, and all five bits advance the gathering stage to 32500.
+        /// Each small Shadow moves to the gathering point at X <= -684 and Z <= -1800. Later
+        /// visits restore the Shadows gathered so far. Gathering all five advances the quest to
+        /// stage 32500.
         TempleOfDarknessShadow2301Gathered = 623,
-        /// Darkness 0126: controller event_2_0FAA_r37 loops index 0..4 and sets flag 623+index for Shadow 2301+index reaching X <= -684 and Z <= -1800. Helper sub_28DF moves it to the gathering point; entry restores Shadow 2302 from flag 624, and all five bits advance the gathering stage to 32500.
         TempleOfDarknessShadow2302Gathered = 624,
-        /// Darkness 0126: controller event_2_0FAA_r37 loops index 0..4 and sets flag 623+index for Shadow 2301+index reaching X <= -684 and Z <= -1800. Helper sub_28DF moves it to the gathering point; entry restores Shadow 2303 from flag 625, and all five bits advance the gathering stage to 32500.
         TempleOfDarknessShadow2303Gathered = 625,
-        /// Darkness 0126: controller event_2_0FAA_r37 loops index 0..4 and sets flag 623+index for Shadow 2301+index reaching X <= -684 and Z <= -1800. Helper sub_28DF moves it to the gathering point; entry restores Shadow 2304 from flag 626, and all five bits advance the gathering stage to 32500.
         TempleOfDarknessShadow2304Gathered = 626,
-        /// Darkness 0126: controller event_2_0FAA_r37 loops index 0..4 and sets flag 623+index for Shadow 2301+index reaching X <= -684 and Z <= -1800. Helper sub_28DF moves it to the gathering point; entry restores Shadow 2305 from flag 627, and all five bits advance the gathering stage to 32500.
         TempleOfDarknessShadow2305Gathered = 627,
-        /// Dirk's house: Kratos thanks Dirk for raising Lloyd and changing his way of life; Dirk replies that he is Lloyd's father too. Either interaction can invoke this conversation.
+        /// Kratos thanks Dirk for raising Lloyd and changing his way of life. Dirk replies that
+        /// he is Lloyd's father too. Either interaction can start this conversation.
         DirkKratosFatherhoodConversationSeen = 628,
-        /// Base 0278 early Lloyd route: Lloyd wonders what the machine does, uses its shop menu, then recognizes that it sells items before setting this one-time introduction flag.
+        /// Lloyd tries the vending machine at the Sylvarant Base and realizes it sells items.
+        /// This introduction plays once.
         SylvarantBaseVendingMachineIntroduced = 629,
-        /// Triet room 0488 entry at story 1207000 applies its audio fade only once and records this bit; it does not mark an additional dialogue or reward.
+        /// At story stage 1207000, the morning audio fade at the Triet inn plays only once.
         TrietInnMorningAudioFadeApplied = 630,
-        /// After the Luin rescue, Sheena promises to repay her debt and leaves despite Colette's concern. This bit also suppresses a later solitary Sheena prayer scene if she has not joined.
+        /// After the Luin rescue, Sheena promises to repay her debt and leaves despite Colette's
+        /// concern. This also skips her later solitary prayer if she has yet to join.
         LuinSheenaRescueFarewellSeen = 631,
-        /// After the attack on Altessa at story 21904000, room 0143 saves the eight formation slots and leader, snapshots the party and removes Raine while she treats the wounded. This bit prevents repeating that preparation on reentry.
+        /// After the attack on Altessa at story stage 21904000, Raine leaves to treat the
+        /// wounded. The eight formation slots and leader are saved only on the first visit.
         AltessaRecoveryPartyPrepared = 632,
-        /// Luin variants: donation progress reaches the current rebuilding goal.
+        /// Donations have reached the current goal for rebuilding Luin.
         LuinDonationGoalReached = 633,
-        /// Koton's late Book of Regeneration routes share this bit: Lloyd can say the book is no longer needed, or Raine can read the seal locations after all seals are released. It does not prove the text was read on both routes.
+        /// Lloyd can tell Koton the Book of Regeneration is no longer needed, or Raine can read
+        /// the seal locations after all seals are released. Either conversation counts.
         KotonLateBookConversationHandled = 634,
-        /// Asgard: the mayor refuses Raine permission to study the ruins, blames a local scholar for harming tourism and directs her to Linar.
+        /// Asgard's mayor refuses Raine permission to study the ruins, blames a local scholar for
+        /// hurting tourism and directs her to Linar.
         AsgardRuinsResearchPermissionRefused = 635,
-        /// The early-ranch route sets this before the wounded Sheena explains Luin's destruction in room 0448; room 0447 consults it to avoid repeating the first aftermath introduction.
+        /// On the early ranch route, the introduction to Luin's destruction plays only once,
+        /// before the wounded Sheena explains what happened.
         LuinEarlyAftermathIntroductionSeen = 636,
-        /// Base 0270: Raine or Genis tells Lloyd the apparatus can be controlled with that machine; Lloyd reacts and the party asks if he said something. Both companion variants share this bit.
+        /// Raine or Genis tells Lloyd that the machine controls the apparatus. Lloyd reacts and
+        /// the others ask whether he said something.
         SylvarantBaseMachineControlConversationSeen = 637,
-        /// Derris-Kharlan 0135: block 3000 reaches its designated slot and sinks to Z -150; entry restores the placed state and room 0130 omits the corresponding movable piece.
+        /// Each of the first six blocks sinks to Z = -150 in its slot. Placed blocks stay in
+        /// their slots and disappear from the room where they could be moved.
         DerrisKharlan0135Block3000Placed = 638,
-        /// Derris-Kharlan 0135: block 3001 reaches its designated slot and sinks to Z -150; entry restores the placed state and room 0130 omits the corresponding movable piece.
         DerrisKharlan0135Block3001Placed = 639,
-        /// Derris-Kharlan 0135: block 3002 reaches its designated slot and sinks to Z -150; entry restores the placed state and room 0130 omits the corresponding movable piece.
         DerrisKharlan0135Block3002Placed = 640,
-        /// Derris-Kharlan 0135: block 3003 reaches its designated slot and sinks to Z -150; entry restores the placed state and room 0130 omits the corresponding movable piece.
         DerrisKharlan0135Block3003Placed = 641,
-        /// Derris-Kharlan 0135: block 3004 reaches its designated slot and sinks to Z -150; entry restores the placed state and room 0130 omits the corresponding movable piece.
         DerrisKharlan0135Block3004Placed = 642,
-        /// Derris-Kharlan 0135: block 3005 reaches its designated slot and sinks to Z -150; entry restores the placed state and room 0130 omits the corresponding movable piece.
         DerrisKharlan0135Block3005Placed = 643,
-        /// Derris-Kharlan 0135: block 3006 reaches its designated slot and sinks to Z -32; entry restores the placed state and room 0130 omits the corresponding movable piece. The two final blocks 3006/3007 together enable the passage; preserve the retail entry actor IDs.
+        /// The last two blocks sink to Z = -32 and also stay in place. Both must be in their
+        /// slots to open the passage.
         DerrisKharlan0135Block3006Placed = 644,
-        /// Derris-Kharlan 0135: block 3007 reaches its designated slot and sinks to Z -32; entry restores the placed state and room 0130 omits the corresponding movable piece. The two final blocks 3006/3007 together enable the passage; preserve the retail entry actor IDs.
         DerrisKharlan0135Block3007Placed = 645,
-        /// Dorr's mansion helper sets this as he greets the Chosen and thanks her for saving people from the Desians; Kilia's dialogue uses it to distinguish whether Dorr participates.
+        /// Dorr greets the Chosen and thanks her for saving people from the Desians. Kilia's
+        /// dialogue changes depending on whether Dorr joins in.
         DorrRanchRescueThanksIntroduced = 646,
-        /// Palmacosta 0056: after Dorr reassures a child, residents explain his resistance to Desians and raising Kilia alone; Lloyd and Colette praise the city and this bit prevents repeating the introduction.
+        /// After Dorr reassures a child, Palmacosta residents describe his resistance to the
+        /// Desians and how he raised Kilia alone. Lloyd and Colette praise the city.
         DorrPublicReputationIntroduced = 647,
-        /// Meltokio 398 sub_0CE4 has Janet sing the childhood song Presea taught her and explain its significance; leaving immediately does not set this.
+        /// Janet sings the childhood song Presea taught her and explains its significance.
+        /// Leaving immediately skips this conversation.
         JanetChildhoodSongHeard = 648,
-        /// Balacruf 0507: the pastor hands over ItemId::TowerKey for the Boltzman route, advances its quest counter and sets this bit; later interactions use his farewell.
+        /// The Balacruf pastor hands over the Tower Key and advances the Boltzman quest. Later
+        /// visits use his farewell.
         TowerKeyReceivedFromBalacrufPastor = 650,
-        /// After the relevant Sylph-pact route, this flag selects earthquake reactions from people outside Balacruf 0507; the exit event there clears it. It is a temporary reaction state, not a conversation-complete flag.
+        /// After the Sylph pact, people outside Balacruf react to the earthquake until the party
+        /// leaves.
         BalacrufEarthquakeReactionsPending = 651,
-        /// Ymir 0519: the blue-seed planting helper sets this bit, consumes Blue Seed and starts growth at quest step 1200. The fish-route helpers across rooms 0519..0521 read this planted state.
+        /// Planting the Blue Seed consumes it and starts growth at quest stage 1200. The fish's
+        /// route depends on whether the seed has been planted.
         YmirBlueSeedPlanted = 653,
-        /// Ymir 0519: the white-seed planting helper sets this marker, consumes White Seed and starts its growth sequence at quest step 1500; this does not represent seed inventory.
+        /// Planting the White Seed consumes it and starts growth at quest stage 1500.
         YmirWhiteSeedPlanted = 654,
-        /// Hima 0301: Lloyd chooses Genis as his dragon passenger; Salvation 0147 reads the same flag to stage that companion at arrival.
+        /// Lloyd chooses Genis, Raine or Sheena to ride with him from Hima. The chosen
+        /// companion joins him on arrival at the Tower of Salvation.
         HimaDragonCompanionGenisChosen = 655,
-        /// Hima 0301: Lloyd chooses Raine as his dragon passenger; Salvation 0147 reads the same flag to stage that companion at arrival.
         HimaDragonCompanionRaineChosen = 656,
-        /// Hima 0301: Lloyd chooses Sheena as his dragon passenger; Salvation 0147 reads the same flag to stage that companion at arrival.
         HimaDragonCompanionSheenaChosen = 657,
-        /// Hima 0300: Lloyd tells Raine he is ready for the Tower of Salvation and the scene changes to the dragon departure area; declining does not set this flag.
+        /// Lloyd tells Raine he is ready for the Tower of Salvation and proceeds to the dragon
+        /// departure area.
         HimaTowerDepartureConfirmed = 658,
-        /// At story 2302000, Lloyd notices the bodies and Raine suggests the coffins contain Chosen who failed regeneration. The scene removes its trigger and records this bit.
+        /// At story stage 2302000, Lloyd notices the bodies and Raine suggests the coffins
+        /// contain Chosen who failed regeneration.
         TowerOfSalvationFailedChosenCoffinsExplained = 659,
-        /// The unregistered word-chain event in Salvation 0096 reaches Wonder Chef and grants Spirit Bottle on first completion; this bit prevents a second reward. The already-rewarded branch also writes the same bit.
+        /// Reaching Wonder Chef in the word chain awards a Spirit Bottle only once.
         SalvationWordChainRewardReceived = 660,
-        /// The Earth ring station sets this for the first changed-function scene: the party is startled by the quake and Raine explains it could reshape the dungeon.
+        /// The first quake startles the party and Raine explains that the ring could reshape the
+        /// dungeon.
         EarthquakeRingIntroduced = 661,
-        /// Iselia Ranch 0194: the first Mana ring station use prompts Lloyd's warm-light observation and Kratos' explanation that releasing too much bodily mana causes exhaustion.
+        /// At Iselia Ranch, Lloyd notices the ring's warm light. Kratos explains that releasing
+        /// too much of one's mana causes exhaustion.
         ManaRingIntroduced = 662,
-        /// Exire 0185: after a resident recognizes Virginia's name and discourages a reunion, Raine asks Lloyd to find her; this enables the search scene with the elder.
+        /// After a resident discourages a reunion with Virginia, Raine asks Lloyd to find her.
+        /// This opens the search with Exire's elder.
         ExireVirginiaSearchRequested = 663,
-        /// Exire 0188: with Virginia's diary already obtained, Raine learns Virginia fled; Lloyd and Genis reassure her that they will meet again.
+        /// After acquiring Virginia's diary, Raine learns Virginia has fled. Lloyd and Genis
+        /// reassure her that they will meet again.
         ExireVirginiaDepartureAfterDiarySeen = 664,
-        /// Exire 0188: the late-story route with the search requested but Virginia's house not located reveals Virginia has fled; Raine says she abandoned them again. Distinct from the post-diary version in flag 664.
+        /// If the search is underway but the party has yet to find Virginia's house late in the
+        /// story, Raine learns that Virginia fled and says she abandoned them again.
         ExireVirginiaDepartureBeforeReunionSeen = 665,
-        /// Room 0475: matching ring electricity destroys block actor 303 and removes collision actor 503; entry omits that block when set.
+        /// Matching ring electricity destroys each of these blocks permanently, leaving the way
+        /// clear on later visits.
         TempleOfLightning0475Block303Destroyed = 667,
-        /// Room 0475: matching ring electricity destroys block actor 313 and removes collision actor 513; entry omits that block when set.
         TempleOfLightning0475Block313Destroyed = 668,
-        /// Room 0475: matching ring electricity destroys block actor 314 and removes collision actor 514; entry omits that block when set.
         TempleOfLightning0475Block314Destroyed = 669,
-        /// Pastor Marche's late greeting asks Colette about regeneration and wishes her luck; her hesitant response and this bit suppress that greeting on subsequent interactions.
+        /// Pastor Marche asks Colette about regeneration and wishes her luck. After her hesitant
+        /// reply he skips this greeting on later visits.
         PastorMarcheLateGreetingSeen = 670,
-        /// Tower of Salvation 150 sets this in Zelos's death scene after his final request to destroy his Cruxis Crystal (213-238); Seles's revenge variant consults it.
+        /// Zelos dies at the Tower of Salvation after asking the party to destroy his Cruxis
+        /// Crystal. His death enables Seles's revenge challenge.
         ZelosDied = 671,
-        /// The Asgard and Palmacosta ranch routes share Raine's explanation that a refresher is a magitechnology healing machine. Either route sets this one-time introduction bit; only the Palmacosta variant includes immediate use.
+        /// Raine explains once, at either ranch, that a refresher is a magitechnology healing
+        /// machine. Only the Palmacosta scene includes immediate use.
         RefresherHealingMachineExplained = 672,
-        /// After solo advanced coliseum completion, Seles and Tokunaga hurry to Zelos' match, notice him and depart. This introduction bit enables the later Seles challenge branch at the coliseum.
+        /// After the advanced solo Coliseum match, Seles and Tokunaga hurry in, spot Zelos and
+        /// leave. This enables Seles's later challenge.
         MeltokioSelesMatchArrivalSeen = 673,
-        /// Flanoir: only declining the merchant's initial automatic request sets this bit; later direct interactions offer another chance to accept.
+        /// Declining the Flanoir merchant's initial request still leaves the option to accept by
+        /// speaking to the merchant again.
         CelsiusTearMerchantInitialOfferDeclined = 674,
-        /// Altamira 0012: the downward lift event sets this at the lower landing and the upward event clears it. Boarding the casino/theater transport also sets this same bit; entry restores the lift from it.
+        /// The lift remembers its last landing. Boarding the casino or theater transport also
+        /// leaves the lift at the lower landing.
         Altamira0012LiftLowered = 675,
-        /// Both Flanoir 0312 trigger variants show Zelos wondering about the Aionis he ingested and the ring of the pact; Lloyd interrupts him and the triggers are removed.
+        /// In Flanoir, Lloyd interrupts Zelos as he wonders about the Aionis he ingested and the
+        /// ring of the pact.
         FlanoirZelosAionisSoliloquySeen = 676,
-        /// Pietro's healing scene sets this alongside the separate PietroHealed bit. It keeps the recovery aftermath arrangement in Hima until the Luin entry that stages Pietro clears it.
+        /// Pietro's recovery scene in Hima persists until he appears in Luin.
         HimaPietroRecoveryAftermathActive = 677,
-        /// On leaving Ice 0323 at the OzetteAttack story stage, this bit is set before world cinematic 521. Returning through entry uses it to show the party reacting to the lightning in Ozette's direction.
+        /// After leaving the Temple of Ice during the Ozette attack, the party reacts on return
+        /// to lightning in Ozette's direction.
         TempleOfIceOzetteAttackFollowupRequested = 678,
-        /// Room 0475 rod 4112 switch: set on either raising or lowering the rod, independently of its current raised state in flag 574.
+        /// Raising or lowering the rod counts as using the switch. The rod's current height is
+        /// tracked separately.
         TempleOfLightning0475Rod4112SwitchUsed = 679,
-        /// Triet: Genis reminds Lloyd to look for Raine and the others as the party tries to leave before the ruins oracle is consulted; this route records the reminder separately from flag 681.
+        /// Trying to leave Triet before consulting the oracle prompts Genis to remind Lloyd to
+        /// search for Raine and the others.
         TrietCompanionSearchReminderSeen = 680,
-        /// Triet: Genis reminds Lloyd to inspect the wanted poster when the party tries to leave; this route records that reminder separately from the companion-search reminder.
+        /// Trying to leave Triet can also prompt a separate reminder from Genis to inspect
+        /// Lloyd's wanted poster.
         TrietWantedPosterReminderSeen = 681,
-        /// The Lloyd Irving statue interaction sets this after either its inscription or the optional Kratos/Anna birthplace conversation; examining it does not guarantee the inscription was displayed.
+        /// Examining Lloyd Irving's statue can show the inscription or start the optional
+        /// conversation with Kratos about Anna's birthplace.
         LuinLloydStatueExamined = 682,
-        /// Luin 0457: examining the statue displays Raine Sage's inscription about supporting the hearts of the people, then records this bit.
+        /// Raine Sage's inscription describes how she supported the hearts of Luin's people.
         LuinRaineStatueExamined = 683,
-        /// Luin 0455: examining the statue displays Sheena Fujibayashi's inscription about saving people from Desians, then records this bit.
+        /// Sheena Fujibayashi's inscription describes how she saved people from the Desians.
         LuinSheenaStatueExamined = 684,
-        /// Both Luin variants share this one-time post-infiltration discussion: Kvar will increase security, so Raine suggests returning to Hima to consult Pietro.
+        /// After the infiltration, Raine expects Kvar to increase security and suggests returning
+        /// to Hima to consult Pietro.
         LuinReturnToHimaDecisionSeen = 685,
-        /// Niflheim 524 Living Armor victory checks this one-shot flag before unconditionally granting ItemId::PersianBoots (264).
+        /// Defeating Living Armor in Niflheim awards the Persian Boots only once.
         NiflheimPersianBootsReceived = 686,
-        /// The Efreet-pact sequence sets this if the Celsius pact already exists; Triet Ruins 0218 plays the exit earthquake/mana-flow discussion, clears the bit and advances Fire Seal progress.
+        /// If the party already has the Celsius pact, forming the Efreet pact prompts the
+        /// discussion of the earthquake and mana flow on leaving Triet Ruins. The discussion
+        /// clears this flag and advances the Fire Seal quest.
         TrietRuinsExitEarthquakePending = 687,
-        /// The Celsius-pact sequence sets this if the Efreet pact already exists; Ice 0323 plays the exit earthquake/mana-flow discussion and clears the bit.
+        /// If the party already has the Efreet pact, forming the Celsius pact prompts the
+        /// discussion of the earthquake and mana flow on leaving the Temple of Ice. The
+        /// discussion clears this flag.
         TempleOfIceExitEarthquakePending = 688,
-        /// Linkite Tree 0523: Lloyd examines the tree and says it is dead. Nova's caravan dialogue uses this bit to distinguish having already seen the dead tree from still needing to find it.
+        /// Lloyd examines the Linkite Tree and declares it dead. Nova's caravan dialogue changes
+        /// once the party has seen the tree.
         DeadLinkiteTreeExamined = 689,
-        /// Room 0476: set immediately before the EXGemLv2 chest falls after its supporting block is destroyed; entry restores the interactive chest at its lower position. This is separate from the opened-treasure flag.
+        /// Destroying the support starts the Lv. 2 EX Gem chest's fall. The chest stays
+        /// accessible below on later visits, with its contents tracked separately.
         TempleOfLightning0476EXGemLv2ChestLoweringStarted = 710,
-        /// Room 0476: set immediately before the ThunderScepter chest falls after its supporting block is destroyed; entry restores the interactive chest at its lower position. This is separate from the opened-treasure flag.
+        /// Destroying the support starts the Thunder Scepter chest's fall. The chest stays
+        /// accessible below on later visits, with its contents tracked separately.
         TempleOfLightning0476ThunderScepterChestLoweringStarted = 711,
-        /// Shared retail flag: room 0476 sets this before lowering the Duel Helm chest, and room 0477 also sets it before lowering the Battle Cloak chest. Only room 0476 reads it; preserve this cross-room write.
+        /// Either the Duel Helm or Battle Cloak chest starting to fall sets this flag. Only the
+        /// Duel Helm chest uses it to restore its position.
         TempleOfLightningDuelHelmOrBattleCloakChestLoweringStarted = 712,
-        /// Room 0476: set immediately before the EXGemLv3 chest falls after its supporting block is destroyed; entry restores the interactive chest at its lower position. This is separate from the opened-treasure flag.
+        /// Destroying the support starts the Lv. 3 EX Gem chest's fall. The chest stays
+        /// accessible below on later visits, with its contents tracked separately.
         TempleOfLightning0476EXGemLv3ChestLoweringStarted = 713,
-        /// Room 0477: set after the Battle Cloak chest lands and becomes interactive; entry restores it at the lower position. Its lowering sequence also writes shared flag 712.
+        /// The Battle Cloak chest has landed and can be opened. It stays at the lower position on
+        /// later visits.
         TempleOfLightning0477BattleCloakChestLanded = 714,
-        /// triet-ruins-0220: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
+        /// Each enemy's Memory Gem can be claimed once. Only receiving the gem counts, so a full
+        /// inventory leaves the reward available.
         TrietRuins0220MemoryGemObtained = 800,
-        /// thoda-geyser-0008: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         ThodaGeyser0008MemoryGemObtained = 801,
-        /// balacruf-mausoleum-0508: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         BalacrufMausoleum0508MemoryGemObtained = 802,
-        /// tower-of-mana-0364: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         TowerOfMana0364MemoryGemObtained = 803,
-        /// sylvarant-base-0269: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         SylvarantBase0269MemoryGemObtained = 804,
-        /// palmacosta-ranch-0203: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         PalmacostaRanch0203MemoryGemObtained = 805,
-        /// asgard-ranch-0213: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         AsgardRanch0213MemoryGemObtained = 806,
-        /// meltokio-0466: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         Meltokio0466MemoryGemObtained = 807,
-        /// gaoracchia-forest-0515: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         GaoracchiaForest0515MemoryGemObtained = 808,
-        /// tethealla-base-0253: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         TetheAllaBase0253MemoryGemObtained = 809,
-        /// toize-valley-mine-0412: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         ToizeValleyMine0412MemoryGemObtained = 810,
-        /// temple-of-lightning-0477: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         TempleOfLightning0477MemoryGemObtained = 811,
-        /// temple-of-darkness-0126: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         TempleOfDarkness0126MemoryGemObtained = 813,
-        /// latheon-gorge-0496: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         LatheonGorge0496MemoryGemObtained = 816,
-        /// heimdall-0481: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         Heimdall0481MemoryGemObtained = 819,
-        /// iselia-human-ranch-0194: one-shot enemy Memory Gem reward sets this only after the item fits in inventory and is granted.
         IseliaHumanRanch0194MemoryGemObtained = 822,
+        /// Each Memory Circle records separately whether its save point is unsealed.
         TrietRuins0220MemoryCircleUnlocked = 850,
         ThodaGeyser0009MemoryCircleUnlocked = 851,
-        /// Memory Circle unlock bits supplied to create_sealed_save_point.
         BalacrufMausoleum0508MemoryCircleUnlocked = 852,
         TowerOfMana0366MemoryCircleUnlocked = 853,
         SylvarantBase0270MemoryCircleUnlocked = 854,
@@ -3133,7 +3569,8 @@ ids! {
         Heimdall0482MemoryCircleUnlocked = 869,
         IslandRanch0230MemoryCircleUnlocked = 871,
         IseliaHumanRanch0196MemoryCircleUnlocked = 872,
-        /// Salvation 0081 explicitly unlocks Long-range Mode in the Iselia region and sets this bit. The map-making services can also grant it when filling in the Iselia/Triet map group.
+        /// Long-range Mode in the Iselia region unlocks at the House of Salvation or when the
+        /// Katz map service fills in the Iselia and Triet area.
         LongRangeIseliaRegionUnlocked = 900,
         LongRangeTrietDesertFlag1 = 901,
         LongRangeOssaMountainsAndIzooldFlag1 = 902,
@@ -3144,13 +3581,9 @@ ids! {
         LongRangeELuinAndAsgardFlag2 = 907,
         LongRangeWLuinAndHimaFlag1 = 908,
         LongRangeKatzIslandFlag1 = 909,
-        /// The native world travel-permission grid uses region code 10 in 38
-        /// Sylvarant cells. REL fn_2_1AB88 queries world*11 + region through DOL
-        /// fn_800810D4, which tests event bit 900 + index: world 0/code 10 is 910.
-        /// This grid is separate from the named stone-discovery table, which has
-        /// no entry for this region. Katz map-service group 8 and its all-Sylvarant
-        /// loop set this bit. Keep the native region index without guessing a
-        /// geographical name or treating it as another Katz Island flag.
+        /// This unnamed region covers 38 map cells in Sylvarant and has no associated discovery
+        /// stone. The Katz map service unlocks it independently of Katz Island, either through
+        /// a regional map or the full Sylvarant map.
         LongRangeSylvarantRegion10Unlocked = 910,
         LongRangeMeltokioRegionFlag1 = 911,
         LongRangeMeltokioRegionFlag2 = 912,
@@ -3164,490 +3597,553 @@ ids! {
         LongRangeTheMiningMountainRangeFlag1 = 920,
         LongRangeTheMiningMountainRangeFlag2 = 921,
         LongRangeSybakAndNEArchipelagoFlag3 = 922,
-        /// All 151 original reads require this bit to be zero before optional events; story segments set it while party members are unavailable, then clear it when normal exploration resumes.
+        /// Optional events pause while story scenes make party members unavailable and resume
+        /// when normal exploration returns.
         SideEventsSuppressed = 1000,
-        /// Meltokio 399 Sebastian delivers royal outfits and invitations, with Lloyd sent to collect his missing outfit (132-159).
+        /// Sebastian delivers royal outfits and invitations in Meltokio. Lloyd must collect his
+        /// missing outfit.
         NoblePartyInvitationsReceived = 1001,
-        /// Meltokio 399 Lloyd and Zelos discuss the previous evening's party (160-165).
+        /// Lloyd and Zelos discuss the previous evening's party.
         NoblePartyAftermathSeen = 1002,
-        /// Mizuho 326 Orochi discusses Kuchinawa's duel challenge; Sheena goes to report the details to Tiga (861-874).
+        /// Orochi discusses Kuchinawa's duel challenge in Mizuho, and Sheena reports the details
+        /// to Tiga.
         KuchinawaDuelReported = 1003,
-        /// Mizuho 329 completes the duel scene on either victory or defeat; both paths return Corrine's Bell.
+        /// Sheena finishes the duel and gets Corrine's Bell back whether she wins or loses.
         KuchinawaDuelComplete = 1005,
-        /// Altessa's House 139 Raine collapses with a fever and the party splits up to find doctors (686-729).
+        /// Raine collapses with a fever at Altessa's house and the party splits up to find
+        /// doctors.
         RaineOzetteColdEventStarted = 1006,
-        /// Altessa's House 138 Genis and Mithos leave for Fooji to find Fandalia nectar; Lloyd may follow or stay (314-343).
+        /// Genis and Mithos leave for Fooji to find Fandalia nectar. Lloyd can follow or stay
+        /// behind.
         GenisMithosFlowerTripStarted = 1007,
-        /// Fooji 418 Lloyd secretly watches Genis and Mithos fight a monster on their flower trip (39-63).
+        /// Lloyd secretly watches Genis and Mithos fight a monster on Fooji during their search
+        /// for the flower.
         GenisMithosFoojiBattleSeen = 1008,
-        /// Fooji 416 Genis and Mithos find the flower and discuss their friendship before returning to cure Raine (325-374).
+        /// Genis and Mithos find the flower and discuss their friendship before returning to cure
+        /// Raine.
         FandaliaFlowerFound = 1009,
-        /// Altessa's House 139 both Lloyd-followed and Lloyd-stayed scenes confirm the nectar cured Raine's fever (730-813).
+        /// The nectar cures Raine's fever whether Lloyd followed Genis and Mithos or stayed
+        /// behind.
         RaineOzetteColdCured = 1010,
-        /// Martel Temple 307 Sheena senses Corrine and asks to go farther inside (92-99).
+        /// Sheena senses Corrine at Martel Temple and asks to go farther inside.
         CorrinePresenceSensedAtMartelTemple = 1011,
-        /// Within the late Corrine presence/bell/Sheena prerequisites, Martel 0309 entry uses this bit to spawn Corrine actor 20 and light actor 21 instead of calling sub_51EC. No literal setter establishes completion of the later Verius scene.
+        /// Corrine can appear in the light at Martel Temple once Sheena has sensed Corrine's
+        /// presence and the bell and party requirements are met. The Verius scene comes later.
         MartelTempleCorrineApparitionEnabled = 1012,
-        /// Abyssion gives Nebilim and Nebilim's Key after the party accepts his request; Flanoir and unused Hakonesia variants agree.
+        /// Abyssion gives the party Nebilim and Nebilim's Key after they accept his request.
         DevilsArmsQuestStarted = 1013,
-        /// Six location variants share Abyssion's conversation about the Devil's Arms causing Presea's symptoms (Altamira 547-565).
+        /// Abyssion discusses how the Devil's Arms cause Presea's symptoms.
         DevilsArmsPreseaSymptomsDiscussed = 1014,
-        /// Six variants introduce the bankrupt kendama seller before the buy/refuse choices; this flag does not prove a purchase.
+        /// The party meets the bankrupt kendama seller before deciding whether to buy.
         DisasterKendamaSellerMet = 1015,
-        /// Six variants discuss the Devil's Arms choosing a person and whispering to them (Altamira 572-589).
+        /// The party discusses how the Devil's Arms choose a person and whisper to them.
         DevilsArmsVoicesDiscussed = 1016,
-        /// Flanoir and unused Hakonesia variants suggest Koton owns the last Devil's Arm (Flanoir 658-671).
+        /// The party learns that Koton may own the last Devil's Arm.
         DevilsArmsKotonSearchSuggested = 1017,
-        /// Seven location variants show Presea recovering from possession and the Necronomicon being broken apart (Altamira 626-647).
+        /// Presea recovers from possession and the Necronomicon breaks apart.
         DevilsArmsPreseaPossessionSceneSeen = 1018,
-        /// Meltokio 390 and unused 391 receptionist scene introduces the controlled party member to the arena; the flag is set before the optional rules explanation, so it does not mean rules were read or registration completed.
+        /// The receptionist introduces the current party member to the Coliseum before the
+        /// optional rules explanation and registration.
         ColiseumReceptionistIntroductionSeen = 1019,
-        /// Meltokio 380 Tokunaga asks Zelos about someone defeating him at the Coliseum (559-586).
+        /// In Meltokio, Tokunaga asks Zelos about someone defeating him at the Coliseum.
         TokunagaColiseumInquirySeen = 1020,
-        /// Meltokio 380 Zelos spots Seles while Tokunaga insists she could not be there (587-604).
+        /// Zelos spots Seles in Meltokio while Tokunaga insists she could not be there.
         SelesSpottedInMeltokio = 1021,
-        /// Meltokio 392 sets this before Seles's first challenge, whose waiting-room follow-up explains she wanted to accompany Zelos; this does not imply victory.
+        /// Seles issues her first challenge. The waiting-room conversation later explains that
+        /// she wants to travel with Zelos.
         SelesTravelChallengeStarted = 1022,
-        /// Meltokio 392 first Seles challenge victory branch has her concede defeat and requests a waiting-room conversation (538-563).
+        /// Seles concedes defeat after her first challenge, unlocking the waiting-room
+        /// conversation.
         SelesTravelChallengeWon = 1023,
-        /// Both Meltokio 390 and 391 waiting-room variants explain Seles's wish to travel with Zelos and his concern for her (930-983 in 390).
+        /// In the waiting room, Seles explains her wish to travel with Zelos and he expresses
+        /// concern for her.
         ZelosSelesColiseumReunionSeen = 1024,
-        /// Meltokio 392 sets this before Seles declares she will avenge her brother and starts formation 82; this does not imply victory.
+        /// Seles declares she will avenge her brother and starts the fight.
         SelesRevengeChallengeStarted = 1025,
-        /// Meltokio 392 revenge challenge victory branch has Seles concede and Tokunaga explain her grief over her brother's death (594-621).
+        /// Seles concedes defeat and Tokunaga explains her grief over her brother's death.
         SelesRevengeChallengeWon = 1026,
-        /// Meltokio 399 and unused 400 variant deliver the king's urgent summons because Princess Hilda's life is in danger.
+        /// The king urgently summons the party because Princess Hilda's life is in danger.
         PrincessRescueSummonsReceived = 1027,
-        /// Meltokio 405 king explains the princess-for-Zelos exchange and the party agrees to the bridge operation (276-313).
+        /// The king explains the plan to exchange Zelos for the princess. The party agrees to the
+        /// operation at the bridge.
         PrincessHostageExchangePlanAgreed = 1028,
-        /// Tethe'alla Bridge 75 reveals the poisoned hostage is Kate; Raine takes her to Meltokio for treatment (193-216).
+        /// At Tethe'alla Bridge the party discovers the poisoned hostage is Kate. Raine takes her
+        /// to Meltokio for treatment.
         KateRescuedAtBridge = 1029,
-        /// Both Meltokio 399 and 400 variants have Zelos say he will stop hating half-elves after recognizing Kate and his mother's killer as the Pope's victims.
+        /// Zelos recognizes Kate and his mother's killer as victims of the Pope and says he will
+        /// stop hating half-elves.
         ZelosHalfElfPrejudiceDiscussionSeen = 1030,
-        /// Gaoracchia 517 princess rescue finale awards TitleId::ZelosPrincessGuard before returning to report to the king.
+        /// Zelos earns the Princess Guard title in Gaoracchia before the party returns to report
+        /// to the king.
         ZelosPrincessGuardTitleReceived = 1031,
-        /// Meltokio 399 and unused 400 follow-up says Kate is resting and the king requests a castle visit.
+        /// The party learns Kate is resting and the king requests a visit to the castle.
         PrincessRescueRoyalAudienceRequested = 1032,
-        /// Meltokio 405 royal audience confirms the Pope's dismissal, discusses half-elf laws and announces the celebration (386-419).
+        /// At the royal audience the king confirms the Pope's dismissal, discusses the laws
+        /// concerning half-elves and announces a celebration.
         PrincessRescueRoyalAudienceComplete = 1033,
-        /// Meltokio 405 after Zelos's death, before the rescue briefing, the king dismisses the party and Hilda blames them for losing Zelos (316-335).
+        /// If Zelos dies before the rescue briefing, the king dismisses the party and Hilda
+        /// blames them for losing Zelos.
         PrincessRescueDismissalBeforeBriefingSeen = 1034,
-        /// Meltokio 405 after Zelos's death between briefing and bridge, the king reproaches the party for missing the exchange (337-344).
+        /// If Zelos dies between the briefing and the bridge encounter, the king reproaches the
+        /// party for missing the exchange.
         PrincessRescueMissedExchangeReprimandSeen = 1035,
-        /// Meltokio 405 after Zelos's death following the bridge but before the rescue, the king reproaches the party for abandoning Hilda (346-353).
+        /// If Zelos dies after the bridge encounter but before the rescue, the king reproaches
+        /// the party for abandoning Hilda.
         PrincessRescueAbandonmentReprimandSeen = 1036,
-        /// Meltokio 405 after Hilda was rescued but Zelos died before the audience, the king thanks the party and agrees to help protect the people (356-383).
+        /// If Hilda is rescued and Zelos dies before the audience, the king thanks the party and
+        /// agrees to help protect the people.
         PrincessRescueRoyalAudienceAfterZelosDeathSeen = 1037,
-        /// Both Luin 453 and 456 boat-offer variants set this after Lloyd declines and the seller invites him to reconsider.
+        /// Lloyd declines the boat offer in Luin and the seller invites him to reconsider.
         AifreadBoatOfferDeclined = 1038,
-        /// Both Luin 453 and 456 variants reveal the supposed boat purchase was a 3,000 Gald lease and deduct the payment.
+        /// The party pays 3,000 Gald for what turns out to be a boat lease.
         AifreadBoatLeaseSigned = 1039,
-        /// Both Luin variants set this after Lloyd refuses Aifread's errand and learns monthly rent will otherwise be charged.
+        /// Lloyd initially refuses Aifread's errand and learns he will owe monthly rent if he
+        /// declines.
         AifreadErrandInitiallyRefused = 1040,
-        /// Both Luin 453 and 456 Aifread scene variants award TitleId::LloydArrghMeHearties before setting this flag.
+        /// Lloyd earns the Arrgh, Me Hearties title during Aifread's scene in Luin.
         LloydArrghMeHeartiesTitleReceived = 1041,
-        /// Shared interior 95 uses outer room 81's flag 192 to record this house's Auguste-search conversation; it can be any of the three clues depending on visit order.
+        /// Each House of Salvation records its own conversation about Auguste. The order of
+        /// visits determines which of the three clues each house provides.
         AugusteSearchHouseOfSalvation0081Visited = 1042,
-        /// Shared interior 95 uses outer room 83's flag 194 to record this house's Auguste-search conversation; clue progression is tracked separately.
         AugusteSearchHouseOfSalvation0083Visited = 1043,
-        /// Shared interior 95 uses outer room 84's flag 195 to record this house's Auguste-search conversation; clue progression is tracked separately.
         AugusteSearchHouseOfSalvation0084Visited = 1044,
-        /// Any of the three House of Salvation branches may first explain Spiritua's ring and the pilgrim descended from the Seven Saints (275).
+        /// The first clue concerns Spiritua's ring and the pilgrim descended from the Seven
+        /// Saints.
         SpirituasRingPilgrimClueHeard = 1045,
-        /// Any of the three house branches may next identify High Priest Auguste and his plan to offer Spiritua's treasure at the end of his pilgrimage (277-287).
+        /// The second clue identifies High Priest Auguste and his plan to offer Spiritua's
+        /// treasure at the end of his pilgrimage.
         AugusteOfferingPilgrimageClueHeard = 1046,
-        /// Any remaining house branch may give the final clue that Auguste is at the Thoda boat-dock House of Salvation at Aifread's request (313-321).
+        /// The last clue reveals that Auguste is at the House of Salvation by Thoda Dock at
+        /// Aifread's request.
         AugusteAtThodaDockReported = 1047,
-        /// Thoda Dock 82 and unused House of Salvation 95 variant grant ItemId::SpirituaSRing in Auguste's Aifread scene.
+        /// The party receives Spiritua's Ring during Auguste's conversation about Aifread at
+        /// Thoda Dock.
         SpirituasRingReceived = 1048,
-        /// Hima 300 grants ItemId::AifreadSLetter and directs the party to Izoold.
+        /// The party receives Aifread's Letter in Hima and directions to Izoold.
         AifreadsLetterReceived = 1049,
-        /// Izoold 357 Lyla sends Max with the party to raise the debt payment by selling to Koton, then changes to Hakonesia Peak.
+        /// In Izoold, Lyla sends Max with the party to Hakonesia Peak to raise money for the debt
+        /// by selling to Koton.
         AifreadDebtFundraisingStarted = 1050,
-        /// Hakonesia Peak 124 Koton pays the negotiated 100,000,000 Gald to Max, and the party returns to Lyla (203-220).
+        /// At Hakonesia Peak, Koton pays Max the agreed 100,000,000 Gald and the party returns to
+        /// Lyla.
         AifreadDebtMoneyRaised = 1051,
-        /// Izoold 357 Max pays Lyla, who explicitly marks the debt as paid (257-262).
+        /// Max pays Lyla in Izoold and she confirms the debt is settled.
         AifreadDebtRepaid = 1052,
-        /// Unused Izoold 354 Max finale grants ItemId::AifreadSHat before setting this flag.
+        /// In an unused ending to Max's story in Izoold, the party receives Aifread's Hat.
         AifreadsHatReceived = 1053,
-        /// Mizuho 326 and unused 327 variant have Orochi report moaning from the unconscious chief's house.
+        /// Orochi reports moaning from the unconscious chief's house in Mizuho.
         IgaguriMoaningReported = 1054,
-        /// Both Mizuho variants hear Igaguri counting missing guardians and decide to investigate the Temple of Lightning.
+        /// The party hears Igaguri counting missing guardians and decides to investigate the
+        /// Temple of Lightning.
         IgaguriTempleInvestigationStarted = 1055,
-        /// Lightning Temple 475 Sheena recognizes Igaguri's counting voice and Lloyd suggests going farther in (295-299).
+        /// Sheena recognizes Igaguri's counting voice at the Temple of Lightning and Lloyd
+        /// suggests going farther inside.
         IgaguriVoiceHeardAtLightningTemple = 1056,
-        /// Lightning Temple 475 Igaguri's spirit goes ahead to the village and the party follows (350-361).
+        /// Igaguri's spirit goes ahead to Mizuho and the party follows.
         IgaguriSpiritReturnedToMizuho = 1057,
-        /// Both Mizuho variants reunite Sheena with the awakened Igaguri and leave them alone together.
+        /// Sheena reunites with the awakened Igaguri and the party leaves them alone together.
         SheenaIgaguriReunionSeen = 1058,
-        /// Both Mizuho variants leave Sheena in the village overnight for the chief's orders; the subsequent ceremony awards the separate Successor title flag.
+        /// Sheena stays in Mizuho overnight on the chief's orders. The Successor title comes at
+        /// the subsequent ceremony.
         SheenaSuccessionRitualStarted = 1059,
-        /// Mizuho 326 and unused 327 variant award TitleId::SheenaSuccessor after Igaguri entrusts Sheena to the party.
+        /// Sheena earns the Successor title after Igaguri entrusts her to the party.
         SheenaSuccessorTitleReceived = 1060,
-        /// Both Mizuho variants explain the twelve guardians, the three given to Sheena, and why Igaguri's spirit was searching for the missing ones.
+        /// The party learns about the twelve guardians, the three given to Sheena and why
+        /// Igaguri's spirit was searching for the missing ones.
         IgaguriGuardiansExplained = 1061,
-        /// Altessa's House 139 sets this after choosing a companion to leave behind so Tabatha can ride a Rheaird to Toize Valley Mine.
+        /// The party chooses who stays at Altessa's house so Tabatha can ride a Rheaird to Toize
+        /// Valley Mine.
         TabathaMineExcursionStarted = 1062,
-        /// Toize 414 and unused 415 variant have Tabatha explain the living Exspheres' loneliness and Presea resolve to understand them.
+        /// In the mine, Tabatha explains the living Exspheres' loneliness and Presea resolves to
+        /// understand them.
         TabathaExsphereVoicesSceneSeen = 1063,
-        /// Altessa's House 139 post-mine conversation has Presea reflect that hatred gives birth to nothing, then restores the companion who stayed behind.
+        /// Back at Altessa's house, Presea reflects that hatred gives birth to nothing. The
+        /// companion who stayed behind rejoins the party.
         TabathaMineExcursionComplete = 1064,
-        /// Sybak 434 the party agrees to find the lost child's mother (897-920).
+        /// The party agrees to find a lost child's mother in Sybak.
         SybakLostChildSearchStarted = 1065,
-        /// Sybak 434 soldiers find the child's mother and Zelos offers her work at his house before this finale flag (1006-1043).
+        /// Soldiers find the child's mother in Sybak and Zelos offers her work at his house.
         SybakLostChildReunited = 1066,
-        /// All four academy scene variants set this after the challenge dialogue whether Genis accepts or refuses; acceptance uses another flag.
+        /// Genis hears the academy challenge in Palmacosta. Both accepting and declining it count.
         PalmacostaAcademyChallengeOffered = 1067,
-        /// Eight setting paths across four academy variants arrange intensive training with Raine, on accepting the challenge or trying again; this is not the exam-win flag.
+        /// Accepting the challenge or trying again leads to intensive training with Raine.
         PalmacostaAcademyStudySessionRequested = 1068,
-        /// All four Palmacosta academy variants award TitleId::GenisHonorRoll in the examination finale.
+        /// Genis earns the Honor Roll title at the end of the Palmacosta academy exam.
         GenisHonorRollTitleReceived = 1069,
-        /// Asgard 31 exposes the impostors, returns the townspeople's donations and accepts an overnight stay; both mercy-choice paths converge before this marker.
+        /// Both choices about showing mercy lead to the same outcome in Asgard. The party exposes
+        /// the impostors, returns the donations and agrees to stay overnight.
         AsgardFakeChosenExposed = 1070,
-        /// Balacruf 507 the impostors leave for another city and the party discusses whether they are bad people (366-379).
+        /// The impostors leave Balacruf for another city, and the party debates whether they are
+        /// bad people.
         BalacrufFakeChosenEncounterSeen = 1071,
-        /// Both Luin 454 and 457 variants have Colette release Christopher and ask him to stop his brother's fraud.
+        /// In Luin, Colette releases Christopher and asks him to stop his brother's fraud.
         LuinFakeChosenMercySceneSeen = 1072,
-        /// Asgard 29 impostors defend Colette from townspeople blaming her for the failed regeneration and thank her for saving Christopher (588-674).
+        /// In Asgard, the impostors defend Colette from blame for the failed regeneration and thank
+        /// her for saving Christopher.
         FakeChosenDefendedColette = 1073,
-        /// Palmacosta 0056 gates the first Kratos sword-lesson helper on this bit being clear, separately from its completion flag 1075 and the other story, party and orienteering prerequisites. No literal setter establishes why it is blocked.
+        /// Blocks Kratos's first Palmacosta sword lesson independently of lesson completion, story
+        /// progress, party membership and orienteering.
         KratosPalmacostaSwordLessonBlocked = 1074,
-        /// Field 238 lesson returns to Palmacosta 56 after Kratos explains the vulnerability of Lloyd's two-sword style (336-351).
+        /// Kratos points out a weakness in Lloyd's two-sword style before they return to
+        /// Palmacosta.
         KratosPalmacostaSwordLessonComplete = 1075,
-        /// Asgard 33 inn stay sets this before sub_2832 starts the next Kratos lesson; completion in field 242 uses flag 1077.
+        /// A stay at the Asgard inn starts Kratos's next lesson. Completion is tracked separately.
         KratosAsgardSwordLessonStarted = 1076,
-        /// Field 242 lesson ends with Lloyd comparing Kratos to a big brother and returns to Asgard 33 (65-80).
+        /// Lloyd compares Kratos to a big brother before they return to Asgard.
         KratosAsgardSwordLessonComplete = 1077,
-        /// Luin 447 sets this only when Lloyd accepts Kratos's practice offer, then changes to field 238.
+        /// Lloyd accepts Kratos's offer to practice in Luin.
         KratosLuinSwordLessonStarted = 1078,
-        /// Field 238 Kratos teaches Lloyd to pause and breathe when frustrated, then returns to Luin 447 (359-374).
+        /// Kratos teaches Lloyd to pause and breathe when frustrated before they return to Luin.
         KratosLuinSwordLessonComplete = 1079,
-        /// Hima 300 sets this only when Lloyd accepts the lesson, then changes to field 242.
+        /// Lloyd accepts Kratos's offer of a lesson in Hima.
         KratosHimaSwordLessonStarted = 1080,
-        /// Field 242 final lesson has Lloyd thank Kratos as his master, then returns to Hima 300 (84-99).
+        /// Lloyd thanks Kratos as his master after their final lesson and returns to Hima.
         KratosHimaSwordLessonComplete = 1081,
-        /// Sybak 434 resident reports Kratos entering the academy; the scene and unused caller both set this before the investigate/ignore choice.
+        /// A Sybak resident reports seeing Kratos enter the academy. Lloyd can then investigate.
         KratosSybakVisitsReported = 1082,
-        /// Sybak 434 sets this only when Lloyd chooses to investigate Kratos's academy visits via the rear entrance (891-896).
+        /// Lloyd chooses to investigate Kratos's visits through the academy's rear entrance.
         KratosSybakInvestigationChosen = 1083,
-        /// Sybak 443 Kate reports Kratos repaired an Ancient War machine and produced adamantite (200-227).
+        /// In Sybak, Kate says Kratos repaired an Ancient War machine and made adamantite.
         KratosAdamantiteRefiningReported = 1084,
-        /// Ozette 427 and unused 425 variant report Kratos seeking wood hot enough to melt Aionis, before the worry/ignore choice.
+        /// In Ozette, the party hears that Kratos seeks wood that burns hot enough to melt Aionis.
+        /// Lloyd's response comes afterward.
         KratosAionisFirewoodSearchReported = 1085,
-        /// Meltokio 377 trigger and called scene set this when Lloyd sees Kratos leaving the castle, before the pursue/ignore choice.
+        /// Lloyd sees Kratos leave Meltokio Castle before deciding whether to follow him.
         KratosCastleExitSeen = 1086,
-        /// Meltokio 377 sets this only when Lloyd decides to follow Kratos rather than ignore him (507-510).
+        /// Lloyd chooses to follow Kratos from the castle.
         KratosCastlePursuitChosen = 1087,
-        /// Meltokio 376 Lloyd confronts Kratos about sacred wood and Aionis, and Kratos urges him to cure Colette quickly (700-734).
+        /// In Meltokio, Lloyd confronts Kratos about sacred wood and Aionis. Kratos urges him to
+        /// cure Colette quickly.
         KratosSacredWoodConfrontationSeen = 1088,
-        /// Altessa's House 142 guard scene, its caller and unused 138 copy advise not to tire Altessa and lead the party inside.
+        /// The guard asks the party to avoid tiring Altessa and leads them inside his house.
         AltessaRecoveryVisitStarted = 1089,
-        /// Altessa's House 139 convalescing Altessa explains Aionis's mana conversion and suggests Kratos or Pronyma may know its location (833-852).
+        /// While recovering, Altessa explains how Aionis converts mana and suggests asking Kratos
+        /// or Pronyma where to find it.
         AltessaAionisRecoveryAdviceHeard = 1090,
-        /// Altessa's House 142 and unused 138 copy show Zelos speaking secretly with Kratos and denying it when Lloyd arrives.
+        /// At Altessa's house, Zelos speaks privately with Kratos and denies it when Lloyd arrives.
         ZelosKratosSecretConversationSeen = 1091,
-        /// Heimdall 295 elder reveals Kratos begged the elves to give the party Mana Leaf Herb (22-41).
+        /// Heimdall's elder reveals that Kratos begged the elves to give the party Mana Leaf Herb.
         KratosManaLeafAppealRevealed = 1092,
-        /// Hima 300 Yuan is found looking for something important and refuses to explain (743-756).
+        /// In Hima, Yuan says he is searching for something important but refuses to explain.
         YuanSearchInHimaSeen = 1102,
-        /// Fooji 416 Raine reads ancient elven letters on the engagement ring and Sheena identifies it as what Yuan was seeking (309-324).
+        /// At Fooji, Raine reads ancient elven letters on the engagement ring. Sheena recognizes it
+        /// as the object Yuan was seeking.
         YuansEngagementRingFound = 1103,
-        /// Palmacosta Ranch 199 Yuan explicitly thanks Lloyd for returning his ring; the party discusses Yuan and Martel (233-290).
+        /// At Palmacosta Ranch, Yuan thanks Lloyd for returning his ring. The party discusses Yuan
+        /// and Martel.
         YuansEngagementRingReturned = 1104,
-        /// Meltokio 379 awards TitleId::ZelosMaskedSwordsman before setting this flag.
+        /// Zelos receives the Masked Swordsman title in Meltokio.
         ZelosMaskedSwordsmanTitleReceived = 1105,
-        /// Altamira 27 starts the Klonoa mascot substitution and Altamira 11 presentation also sets this flag; Dream Traveler completion is separate.
+        /// Both the Klonoa mascot substitution and the presentation in Altamira count. The Dream
+        /// Traveler title is tracked separately.
         AltamiraMascotDebutStarted = 1106,
-        /// Altamira 27 awards and equips TitleId::PreseaDreamTraveler in the costume scene.
+        /// Presea receives and equips the Dream Traveler title during the Altamira costume scene.
         PreseaDreamTravelerTitleReceived = 1107,
-        /// Meltokio 377 Regal accepts the cooking battle and learns the stew recipe before changing to the contest location.
+        /// In Meltokio, Regal accepts the cooking challenge and learns the stew recipe before going
+        /// to the contest.
         RegalCookingChallengeStarted = 1108,
-        /// Meltokio 402 sub_2B8B praises Regal's dish and the rival acknowledges overestimating his own skill (430-451).
+        /// Regal's dish wins praise in Meltokio. His rival admits he overestimated his skill.
         RegalCookingChallengeGoodDishEnding = 1109,
-        /// Meltokio 402 sub_2E5A serves a demonic-flavored dish, the rival flees and Raine laughs (452-471); this is not simply a contest-loss flag.
+        /// Regal serves a dish with a demonic flavor. His rival flees and Raine laughs.
         RegalCookingChallengeBadDishEnding = 1110,
-        /// Meltokio 377 awards TitleId::RegalGodOfTheKitchen in the cooking finale.
+        /// Regal earns the God of the Kitchen title at the end of the Meltokio cooking contest.
         RegalGodOfTheKitchenTitleReceived = 1111,
-        /// Meltokio 404 Colette agrees to replace the maid before beginning the castle job (326-333).
+        /// Colette agrees to stand in for the maid before starting work at Meltokio Castle.
         ColetteMaidJobStarted = 1112,
-        /// Meltokio 377 Colette reports the maid work was praised, her pay rose and she received new clothes; the scene equips her Maid title.
+        /// Colette reports praise for her work, a raise and new clothes. She equips the Maid title.
         ColetteMaidJobComplete = 1113,
-        /// Heimdall 291 sub_7464 has Crowley teach Genis Meteor Storm and awards TitleId::GenisManaMaster, before the trigger sets this flag.
+        /// Crowley teaches Genis Meteor Storm in Heimdall. Genis earns the Mana Master title.
         GenisCrowleyLessonComplete = 1131,
-        /// Meltokio 411 prisoner explains Levin's role in Regal's fighting style and directs him to the hot spring, before the visit/decline choice.
+        /// A prisoner in Meltokio explains Levin's influence on Regal's fighting style and points
+        /// the party to the hot spring before Lloyd decides whether to visit.
         LevinLocationReported = 1146,
-        /// Meltokio 411 sets this only when Lloyd agrees to visit Levin and help Regal clear his hesitation (115-118).
+        /// Lloyd agrees to visit Levin to help Regal overcome his hesitation.
         LevinVisitAgreed = 1147,
-        /// Hot Spring 89 Levin and Lloyd reassure Regal about his vow not to fight with his hands (51-66).
+        /// At the hot spring, Levin and Lloyd reassure Regal about his vow to avoid fighting with
+        /// his hands.
         RegalLevinReunionSeen = 1148,
-        /// Ozette 433 Ralph offers Presea stories of Sieg and urges her to trust her companions (387-400).
+        /// In Ozette, Ralph offers to tell Presea about Sieg and encourages her to trust her
+        /// companions.
         PreseaRalphReunionSeen = 1149,
         SandWormSightingHeard = 1150,
         CursedSwordRumorHeard = 1151,
         CaravanRoaming = 1152,
-        /// All six Nova caravan variants award TitleId::RaineMonsterCollector before setting this flag.
+        /// Raine earns the Monster Collector title from Nova's caravan.
         RaineMonsterCollectorTitleReceived = 1153,
-        /// Mizuho 327 Tiga links Maxwell to the floating city and its Stone of Power, and the party agrees to search for it (545-590).
+        /// In Mizuho, Tiga connects Maxwell with the floating city and its Stone of Power. The
+        /// party agrees to search for it.
         TigaMaxwellClueHeard = 1155,
-        /// Exire 190 first stone interaction reads the elemental-proof inscription in either the informed or uninformed dialogue variant.
+        /// The party first reads the inscription asking for proof of the elements in Exire, with or
+        /// without prior knowledge of the stone.
         MaxwellStoneInscriptionRead = 1156,
-        /// Both Exire 190 setting paths require four equipped elemental jewels and call sub_3E32, where Maxwell appears; an Origin pact is separately required to proceed.
+        /// Maxwell appears in Exire when all four elemental jewels are equipped. Continuing
+        /// requires a pact with Origin.
         MaxwellSummonedAtExire = 1157,
-        /// Exire 190 sets this before requiring Sheena in the active formation and starting Maxwell battle formation 84; pact completion uses its own flag.
+        /// The challenge starts before the party must put Sheena in the active formation to battle
+        /// Maxwell. The pact is tracked separately.
         MaxwellChallengeStarted = 1158,
-        /// Hakonesia Peak 124 sub_55EF introduces Koton's collector challenge and notices Genis's book before this flag; collection completion is separate.
+        /// At Hakonesia Peak, Koton notices Genis's book and introduces the collector challenge.
+        /// Completing the collection is tracked separately.
         KotonCollectorsBookConversationSeen = 1159,
-        /// Both Hakonesia Peak 124 collection-completion variants award TitleId::GenisItemCollector.
+        /// Genis earns the Item Collector title for completing the collection at Hakonesia Peak.
         GenisItemCollectorTitleReceived = 1160,
-        /// Iselia 340 awards TitleId::GenisBrotherlyLove before setting this flag.
+        /// Genis earns the Brotherly Love title in Iselia.
         GenisBrotherlyLoveTitleReceived = 1161,
-        /// Iselia 340 Raine explains she came to say goodbye to her classroom (340-345), only on the first such conversation.
+        /// Raine says she came to say goodbye to her classroom in Iselia. She explains this only
+        /// the first time the subject comes up.
         RaineClassroomFarewellDiscussed = 1162,
-        /// Iselia 340 early-story exit trigger (story 202000-301000) runs the classroom farewell (336-339) and sets this; it is not the later Brotherly Love event.
+        /// Leaving the Iselia classroom at story stages 202000 through 301000 prompts the early
+        /// farewell. Brotherly Love comes later.
         FirstIseliaClassroomDepartureSeen = 1163,
-        /// Both Heimdall 282 and 291 variants have Elan identify Noishe as an ancient protozoan and ask Lloyd to bring him back.
+        /// In Heimdall, Elan identifies Noishe as an ancient protozoan and asks Lloyd to bring him
+        /// back.
         NoisheProtozoanNatureExplained = 1165,
-        /// Asgard 49 awards TitleId::GenisFigurineCollector before setting this flag.
+        /// Genis earns the Figurine Collector title in Asgard.
         GenisFigurineCollectorTitleReceived = 1170,
-        /// Dirk's House 374 introduces projecting thoughts onto pellets for the Figurine Book and sets this before the optional first crafting attempt (645-660).
+        /// Dirk explains how to project thoughts onto pellets for the Figurine Book before the
+        /// first optional crafting attempt.
         DirkFigurineCraftingIntroduced = 1171,
-        /// Both setting paths in Meltokio 398 have Presea encourage Janet's music practice; the Horace-known variant differs in wording.
+        /// In Meltokio, Presea encourages Janet to keep practicing music. Her wording depends on
+        /// whether the party knows Horace.
         PreseaJanetFirstConversationSeen = 1172,
-        /// Meltokio 379 sets this after either asking Presea about Janet's resemblance or simply leaving; it does not prove the optional explanation was heard.
+        /// Lloyd can ask Presea about Janet's resemblance or leave without asking. Either choice
+        /// ends the first visit.
         PreseaJanetFirstVisitAftermathSeen = 1173,
-        /// Meltokio 398 exit from the second Janet visit sets this after either the song conversation or leaving immediately.
+        /// The second visit to Janet ends whether the party discusses the song or leaves
+        /// immediately.
         PreseaJanetSecondVisitComplete = 1174,
-        /// Meltokio 379 Lloyd and Presea discuss Janet remembering her and Presea's painful happiness (491-498).
+        /// Lloyd and Presea discuss the joy and pain of Janet remembering her.
         PreseaJanetReunionAftermathSeen = 1175,
-        /// Sybak 435 Presea recognizes Horace and his sister Janet but does not reveal her own identity (382-393).
+        /// In Sybak, Presea recognizes Horace and his sister Janet but keeps her own identity
+        /// secret.
         PreseaHoraceConversationSeen = 1176,
-        /// Sybak 435 sets this after either asking Presea why she will not tell Horace the truth or simply leaving; the choice paths converge.
+        /// The visit ends whether Lloyd asks why Presea hides the truth from Horace or simply
+        /// leaves.
         PreseaHoraceVisitAftermathSeen = 1177,
-        /// Triet 485 awards TitleId::RaineSisterlyLove after the conversation about her care for Genis.
+        /// Raine earns the Sisterly Love title in Triet after discussing her care for Genis.
         RaineSisterlyLoveTitleReceived = 1178,
-        /// Ozette 425 sub_720F has Wells call Presea a monster and ask the party to take her out of the village; either response reaches this marker.
+        /// Wells calls Presea a monster and asks the party to take her away from Ozette. Either
+        /// response counts.
         PreseaOstracismInOzetteSeen = 1185,
-        /// Altamira 11 sub_6F61 has Wells apologize for driving Presea out and awards TitleId::PreseaMatureKid before this flag.
+        /// In Altamira, Wells apologizes for driving Presea away, and she earns the Mature Kid
+        /// title.
         PreseaMatureKidTitleReceived = 1186,
-        /// Mizuho 326 shop introduction asks for Puninja's lost account book; the well-return scene also sets this marker, so it does not by itself prove completion.
+        /// Both the request for Puninja's lost account book at the Mizuho shop and its return at
+        /// the well set this flag. The reward is tracked separately.
         PuninjaNotebookRequestKnown = 1187,
-        /// Mizuho 326 sub_A3EB returns the lost account book and unconditionally grants ItemId::SecretNotebook before the caller sets this flag.
+        /// Returning the lost account book in Mizuho always earns the Secret Notebook.
         PuninjaSecretNotebookReceived = 1188,
-        /// Sybak 434 Joshua grants ItemId::PinkPearlRing (718-722).
+        /// Joshua gives the party the Pink Pearl Ring in Sybak.
         PinkPearlRingReceived = 1189,
-        /// Altamira 11 and unused 17 variant introduce the missing daughters before Lloyd's accept/refuse choice.
+        /// The mother in Altamira explains that her daughters are missing before Lloyd decides
+        /// whether to help.
         AltamiraLostDaughtersRequestHeard = 1190,
-        /// Both mother-dialogue variants set this only after Lloyd agrees to search Altamira for her daughters.
+        /// Lloyd agrees to search Altamira for the missing daughters.
         AltamiraLostDaughtersSearchAccepted = 1191,
-        /// Altamira 15 Beth first says she will return to her mother (637-638); the later return requires a separate interaction.
+        /// Beth promises to return to her mother. She needs another reminder before she goes.
         AltamiraBethFirstReturnRequestHeard = 1192,
-        /// Altamira 15 Beth finally returns after the repeat request (641-642).
+        /// Beth returns to her mother after another request.
         AltamiraBethReturnedToMother = 1193,
-        /// Altamira 11 and unused 17 mother variants explain that Beth may need to be asked several times before returning.
+        /// The mother explains that Beth may need several reminders to come back.
         AltamiraBethRepeatRequestHintHeard = 1194,
-        /// Altamira 17 and unused 11 variant have Diana agree to return to her mother; the surrounding scene requires a charming man.
+        /// Diana agrees to return to her mother when a charming man is present.
         AltamiraDianaReturnedToMother = 1195,
-        /// Altamira 14 Mary agrees to go home once everyone else has returned (380-381).
+        /// Mary agrees to go home once everyone else has returned.
         AltamiraMaryReturnedToMother = 1197,
-        /// Altamira 14 Jo agrees to return to her mother (382-383).
+        /// Jo agrees to return to her mother.
         AltamiraJoReturnedToMother = 1198,
-        /// Both mother-finale variants confirm all daughters are found and arrange a reward at the hotel; swimsuit pickup is separate.
+        /// The mother confirms that all her daughters have returned and arranges a reward at the
+        /// hotel. The party picks up the swimsuits separately.
         AltamiraLostDaughtersReunited = 1199,
-        /// Altamira 16 awards TitleId::LloydBeachBoy in the beach vacation introduction before choosing companions.
+        /// Lloyd earns the Beach Boy title in Altamira before choosing his companions.
         LloydBeachBoyTitleReceived = 1200,
-        /// Altamira 14 after the third selected companion interaction, sub_464C restores the saved roster, costumes, leader and Lloyd's title, then returns to the hotel.
+        /// After the third companion interaction, the party restores its roster, costumes, leader
+        /// and Lloyd's title before returning to the hotel.
         AltamiraBeachOutingComplete = 1201,
-        /// Triet 525 night scene discusses whether human conflicts can end and Lloyd's determination to work for that future (211-224).
+        /// During the night in Triet, Kratos and Lloyd discuss whether human conflict can end and
+        /// Lloyd's resolve to work toward that goal.
         TrietKratosWarDiscussionSeen = 1202,
-        /// Altamira 11 Rosa asks the party to deliver money to Joshua before the accept/refuse choice (737-751).
+        /// In Altamira, Rosa asks the party to take money to Joshua before Lloyd decides whether to
+        /// accept.
         RosaMoneyDeliveryRequested = 1203,
-        /// Altamira 11 Lloyd accepts Rosa's request, receives 5,000 Gald and agrees to report to her in Meltokio (756-765).
+        /// Lloyd accepts 5,000 Gald from Rosa in Altamira and agrees to report back to her in
+        /// Meltokio.
         RosaMoneyDeliveryAccepted = 1204,
-        /// Sybak 434 Joshua refuses Rosa's payment as charity and Lloyd agrees to return it (771-784).
+        /// In Sybak, Joshua refuses Rosa's money as charity. Lloyd agrees to return it.
         JoshuaRefusedRosasMoney = 1205,
-        /// Meltokio 379 reveals Rosa was forced to marry Cromwell to repay her parents' debt and returns the 5,000 Gald (542-554).
+        /// In Meltokio, the party returns the 5,000 Gald and learns Rosa was forced to marry
+        /// Cromwell to repay her parents' debt.
         RosasForcedEngagementRevealed = 1206,
-        /// Sybak 434 tell-the-truth branch explains Rosa's sacrifice, and Joshua leaves for Cromwell's house (807-820).
+        /// Lloyd tells Joshua about Rosa's sacrifice in Sybak. Joshua leaves for Cromwell's house.
         JoshuaToldOfRosasEngagement = 1207,
-        /// Sybak 434 keep-the-truth-hidden branch only reports the money was returned, leaving Joshua to concentrate on his studies (821-832).
+        /// Lloyd tells Joshua only that he returned the money. Joshua stays in Sybak to focus on
+        /// his studies.
         JoshuaMoneyReturnOnlyEndingChosen = 1208,
-        /// Meltokio 378 reunion finale thanks the party and discusses Joshua resuming his studies (499-512).
+        /// After reuniting in Meltokio, Joshua and Rosa thank the party and discuss Joshua resuming
+        /// his studies.
         JoshuaRosaReunited = 1209,
-        /// Sybak 434 Sheena returns ItemId::PinkPearlRing to Joshua, removing it from inventory as a memory of Rosa (861-872).
+        /// In Sybak, Sheena gives Joshua the Pink Pearl Ring as a keepsake of Rosa, removing it
+        /// from the party's inventory.
         JoshuaPinkPearlRingReturned = 1210,
-        /// Asgard 31 Aisha asks Raine to visit the mayor and the party changes to his house (268-279).
+        /// Aisha asks Raine to visit Asgard's mayor, and the party goes to his house.
         RaineAsgardMayorAudienceRequested = 1211,
-        /// Asgard 50 Raine agrees to perform the ceremonial dance again and the party proceeds to the dais (245-258).
+        /// Raine agrees to perform the ceremonial dance again in Asgard, and the party goes to the
+        /// dais.
         RaineAsgardDanceAgreed = 1212,
-        /// Asgard 31 awards TitleId::RaineMaiden after the dance scene.
+        /// Raine earns the Maiden title after the dance in Asgard.
         RaineMaidenTitleReceived = 1213,
-        /// Colette's dog-naming event: Bob; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
+        /// Each of the thirty dogs counts once Colette names it while leading the party.
         DogBobNamed = 1214,
-        /// Colette's dog-naming event: Lulu; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogLuluNamed = 1215,
-        /// Colette's dog-naming event: Hal; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogHalNamed = 1216,
-        /// Colette's dog-naming event: Murry; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogMurryNamed = 1217,
-        /// Colette's dog-naming event: Teddy; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogTeddyNamed = 1218,
-        /// Colette's dog-naming event: Pepe; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogPepeNamed = 1219,
-        /// Colette's dog-naming event: Kenny; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogKennyNamed = 1220,
-        /// Colette's dog-naming event: Kitty; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogKittyNamed = 1221,
-        /// Colette's dog-naming event: Binky; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogBinkyNamed = 1222,
-        /// Colette's dog-naming event: Caramel; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogCaramelNamed = 1223,
-        /// Colette's dog-naming event: Monmon; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogMonmonNamed = 1224,
-        /// Colette's dog-naming event: Simon; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogSimonNamed = 1225,
-        /// Colette's dog-naming event: Coco; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogCocoNamed = 1226,
-        /// Colette's dog-naming event: Cookie; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogCookieNamed = 1227,
-        /// Colette's dog-naming event: Boo; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogBooNamed = 1228,
-        /// Colette's dog-naming event: Rockie; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogRockieNamed = 1229,
-        /// Colette's dog-naming event: Poochi; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogPoochiNamed = 1230,
-        /// Colette's dog-naming event: Penny; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogPennyNamed = 1231,
-        /// Colette's dog-naming event: Tiggy; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogTiggyNamed = 1232,
-        /// Colette's dog-naming event: Bunz; the flag is set after her naming dialogue, with Colette as field leader. All 2 field variant(s) agree.
         DogBunzNamed = 1233,
-        /// Colette's dog-naming event: Pookie; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogPookieNamed = 1234,
-        /// Colette's dog-naming event: Chibi; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogChibiNamed = 1235,
-        /// Colette's dog-naming event: Pudding; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogPuddingNamed = 1236,
-        /// Colette's dog-naming event: Sammy; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogSammyNamed = 1237,
-        /// Colette's dog-naming event: Kalcy; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogKalcyNamed = 1238,
-        /// Colette's dog-naming event: Chappy; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogChappyNamed = 1239,
-        /// Colette's dog-naming event: Turbie; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogTurbieNamed = 1240,
-        /// Colette's dog-naming event: Lucky; the flag is set after her naming dialogue, with Colette as field leader. All 4 field variant(s) agree.
         DogLuckyNamed = 1241,
-        /// Colette's dog-naming event: Chuchu; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogChuchuNamed = 1242,
-        /// Colette's dog-naming event: Cammy; the flag is set after her naming dialogue, with Colette as field leader. All 1 field variant(s) agree.
         DogCammyNamed = 1243,
-        /// Sybak 445 first book inspection hears the warning that the sealed book leads to Niflheim; Origin's warning is separate (543-560).
+        /// On first inspecting the sealed book in Sybak, the party hears it leads to Niflheim.
+        /// Origin's warning comes later.
         NiflheimCursedBookRumorHeard = 1244,
-        /// Sybak 445 Origin warns the party it may be trapped in the book before the enter/ask-for-help choice (568-574).
+        /// Origin warns the party it may become trapped in the book before the choice to enter or
+        /// ask for help.
         OriginNiflheimEntryWarningHeard = 1245,
-        /// Both Sybak 445 setting paths mark entry immediately before changing to Niflheim 524, including the direct reentry path.
+        /// Set just before the party enters Niflheim from Sybak, including on direct reentry.
         NiflheimEntered = 1246,
-        /// Sybak 445 Origin confirms the book can no longer harm anyone and the party reflects on human evil after destroying it (590-606).
+        /// After the book is destroyed, Origin confirms it can no longer harm anyone. The party
+        /// reflects on human evil.
         NiflheimDestructionAftermathSeen = 1247,
-        /// Niflheim 524 Origin explains strengthening Soulfire, burning the book and the danger of the flame running out (189-200).
+        /// Origin explains how to strengthen Soulfire and burn the book in Niflheim. He warns of
+        /// the danger if the flame dies.
         NiflheimSoulfireRulesExplained = 1248,
-        /// Niflheim 524 unseen speaker insists outsiders must obey its world's rules and Presea notes the book's danger (201-208).
+        /// An unseen speaker demands that outsiders obey Niflheim's rules, and Presea remarks on
+        /// the danger of the book.
         NiflheimWorldRulesConfrontationSeen = 1249,
-        /// Niflheim 524 companion variants reassure Lloyd that Soulfire prevents the monsters from readily harming them (ending 225-228).
+        /// Lloyd's companion reassures him that Soulfire protects the party from monsters.
         NiflheimSoulfireProtectionDiscussed = 1250,
-        /// Niflheim 524 another sealed enemy opposes burning the book; the party realizes more than one monster was sealed inside (231-242).
+        /// Another enemy opposes burning the book, revealing that it holds more than one monster.
         NiflheimMultipleSealedMonstersRevealed = 1251,
-        /// Niflheim 524 sets this after the Hell Knight battle, formation 98, which has game-over-on-defeat behavior (245-250).
+        /// The party defeats the Hell Knight in Niflheim. Losing this battle ends the game.
         NiflheimHellKnightDefeated = 1252,
-        /// Niflheim 524 sets this after Living Armor, formation 99, and before choosing whether to burn Soulfire; it does not prove the book was burned.
+        /// The party defeats Living Armor before deciding whether to burn Soulfire.
         NiflheimLivingArmorDefeated = 1253,
-        /// Niflheim 524 sets this with the Living Armor victory; Sybak 445 clears it after the book-destruction aftermath, unlike the permanent victory marker.
+        /// Victory over Living Armor leaves the finale pending until the aftermath of the book's
+        /// destruction in Sybak. The victory flag persists.
         NiflheimFinaleAftermathPending = 1254,
-        /// Niflheim 524 sets this only on the Burn the Soulfire choice after Living Armor; the Don't burn choice leaves it unset.
+        /// The party chooses to burn Soulfire after defeating Living Armor.
         NiflheimBookBurned = 1255,
-        /// Izoold 353 Raine restores Clara's human form; Clara explicitly confirms she has returned to normal (460-473).
+        /// Raine restores Clara's human form in Izoold, and Clara confirms she is back to normal.
         ClaraRestoredToHuman = 1256,
-        /// Altessa's House 138 sets this only when Lloyd lets Genis and Mithos go alone rather than secretly following their Fandalia flower trip.
+        /// Lloyd stays at Altessa's house and lets Genis and Mithos go alone to find Fandalia
+        /// flowers.
         LloydStayedDuringFlowerTrip = 1257,
-        /// All three Hot Spring 89 first-reception variants set this, including the maintenance-closed and baths-open cases; it does not mean the baths were used.
+        /// The first reception visit counts even when the hot spring is closed for maintenance. No
+        /// bath is required.
         HotSpringReceptionIntroduced = 1258,
-        /// Hot Spring 89 first men's bath ends by suggesting the women bathe afterward (135-144).
+        /// The first men's bath ends with a suggestion that the women bathe next.
         HotSpringFirstMensBathSeen = 1259,
-        /// Hot Spring 89 later men's bath has the group joke about Zelos's thoughts (145-154), separate from the first bath and peeping incident.
+        /// During a later men's bath, the group jokes about what Zelos is thinking. The peeping
+        /// incident is tracked separately.
         HotSpringRepeatMensBathSeen = 1260,
-        /// Hot Spring 89 peeping incident ends by awarding Lloyd's Peeping Tom title; Colette and Sheena title awards are part of the same scene.
+        /// Colette and Sheena receive titles during the peeping incident. Lloyd earns Peeping Tom
+        /// at the end.
         HotSpringPeepingIncidentSeen = 1261,
-        /// Luin 456 Kratos thanks Lloyd for rebuilding Anna's birthplace and they promise to protect it (468-481).
+        /// Kratos thanks Lloyd for rebuilding Luin, Anna's birthplace. They vow to protect it.
         AnnasLuinBirthplaceRevealed = 1262,
-        /// Altessa's House 139 selects character 2, Colette, to wait behind and lend Tabatha a Rheaird; completion uses this same bit to restore her.
+        /// The chosen companion stays at Altessa's house to lend Tabatha a Rheaird and rejoins
+        /// the party after the mine trip.
         ColetteStayedBehindForTabathaMineTrip = 1263,
-        /// Altessa's House 139 selects character 3, Genis, to wait behind and lend Tabatha a Rheaird; completion restores him using this bit.
         GenisStayedBehindForTabathaMineTrip = 1264,
-        /// Altessa's House 139 selects character 4, Raine, to wait behind and lend Tabatha a Rheaird; completion restores her using this bit.
         RaineStayedBehindForTabathaMineTrip = 1265,
-        /// Altessa's House 139 selects character 5, Sheena, to wait behind and lend Tabatha a Rheaird; completion restores her using this bit.
         SheenaStayedBehindForTabathaMineTrip = 1266,
-        /// Altessa's House 139 selects character 6, Zelos, to wait behind and lend Tabatha a Rheaird; completion restores him using this bit.
         ZelosStayedBehindForTabathaMineTrip = 1267,
-        /// Altessa's House 139 selects character 8, Regal, to wait behind and lend Tabatha a Rheaird; completion restores him using this bit.
         RegalStayedBehindForTabathaMineTrip = 1268,
-        /// Hakonesia Peak 124 Koton grants HeartOfChaos and the party prepares to return to the Temple of Darkness (465-468).
+        /// At Hakonesia Peak, Koton gives the party Heart of Chaos. They prepare to return to the
+        /// Temple of Darkness.
         KotonDevilsArmExchangeComplete = 1269,
-        /// Darkness Temple 127 Abyssion requests the collected Devil's Arms before sub_58BA begins the final encounter; this is not the battle-win marker.
+        /// Abyssion asks for the collected Devil's Arms at the Temple of Darkness before the final
+        /// battle.
         AbyssionFinalMeetingStarted = 1270,
-        /// Battle event 4 awards Soul Eater after the Sand Worm encounter,
-        /// then sets this bit and SoulEaterDevilsArmObtained in that order.
+        /// The party receives Soul Eater after the Sand Worm battle. This reward flag is set before
+        /// the Devil's Arm acquisition flag.
         SandWormSoulEaterRewardReceived = 1271,
-        /// Sybak 445 sets this after Origin's book-destruction finale and clearing the pending-aftermath flag, immediately before restoring the library scene.
+        /// After Origin's finale in Sybak, the pending aftermath clears and the book's destruction
+        /// is marked complete just before the library scene resumes.
         NiflheimBookDestructionComplete = 1272,
-        /// Meltokio 378 Genis asks the party to bring a Katz to Vice, beginning the costume search (545-558).
+        /// In Meltokio, Genis asks the party to bring a Katz to Vice, starting the costume search.
         GenisKatzCostumeSearchStarted = 1273,
-        /// Both Meltokio 389 Katz variants refuse to help Noah's friend and direct Genis to the village elder without revealing the village location.
+        /// The Katz in Meltokio refuse to help Noah's friend and direct Genis to the elder without
+        /// revealing the village's location.
         KatzElderVisitSuggested = 1274,
-        /// Katz Village 419 elder gives Genis the suit Noah used while hunting Katz, to try deceiving Noah; the later Katz title uses a separate marker.
+        /// The Katz Village elder gives Genis the suit Noah wore to hunt Katz so Genis can fool
+        /// him. The title comes later.
         KatzDisguiseReceived = 1275,
-        /// Meltokio 378 awards TitleId::GenisKatzKatzKatz before setting this flag.
+        /// Genis earns the Katz Katz Katz title in Meltokio.
         GenisKatzKatzKatzTitleReceived = 1276,
-        /// Palmacosta 63 Cacao asks the party to rescue Chocolat and Lloyd promises to do so (0-9).
+        /// In Palmacosta, Lloyd promises Cacao that the party will rescue Chocolat.
         CacaoChocolatRescuePromiseSeen = 1277,
-        /// Palmacosta 63 the party reports Marble's fate and that Chocolat was moved to another ranch; Lloyd renews his rescue promise (22-35).
+        /// The party tells Cacao about Marble's fate and Chocolat's transfer to another ranch.
+        /// Lloyd renews his promise to rescue Chocolat.
         CacaoMarbleDeathReported = 1278,
-        /// Altessa's House 139 Mithos and the party discuss the extinct Linkite Tree and he offers to help them (512-525).
+        /// At Altessa's house, Mithos discusses the extinct Linkite Tree with the party and offers
+        /// to help.
         MithosLinkiteTreeConversationSeen = 1279,
-        /// Triet Ruins 219 grants a Spirit Bottle immediately before this one-shot pickup flag.
+        /// Collecting the Spirit Bottle in Triet Ruins prevents a second pickup.
         TrietRuins0219SpiritBottlePickupTaken = 1280,
-        /// Meltokio 468 grants an Elixir immediately before this one-shot pickup flag.
+        /// Collecting the Elixir in Meltokio prevents a second pickup.
         Meltokio0468ElixirPickupTaken = 1281,
-        /// Latheon Gorge 496 grants an Elixir immediately before this one-shot pickup flag.
+        /// Collecting the Elixir in Latheon Gorge prevents a second pickup.
         LatheonGorge0496ElixirPickupTaken = 1283,
-        /// Both Thoda Dock 97 Candy interactions share this flag; the variant after Regal's identity reveal can discuss Lezareno's annual turnover.
+        /// Both encounters with Candy at Thoda Dock count. After Regal's identity is revealed, the
+        /// conversation can cover Lezareno's annual turnover.
         CandyAtThodaDockMet = 1284,
-        /// Heimdall 292 an elf explains the cursed book and Sacred Stone and asks Lloyd to burn the book before its sealed evils escape (93-105).
+        /// In Heimdall, an elf explains the cursed book and the Sacred Stone and asks Lloyd to burn
+        /// the book before the evils inside escape.
         NiflheimBookDestructionRequested = 1285,
-        /// All six Devil's Arms scene copies set this after granting ItemId::EvilEye; a copied task may contain several consecutive arm scenes.
+        /// The party receives Evil Eye. Several Devil's Arms may be awarded in succession.
         EvilEyeDevilsArmObtained = 1286,
-        /// Flanoir 0310 counts this as one Devil's Arm. With Evil Eye and
-        /// Disaster absent, message 597 names Soul Eater (item 241) alone.
-        /// Battle event 4 sets this after SandWormSoulEaterRewardReceived.
+        /// Soul Eater counts as one Devil's Arm in Flanoir. Without Evil Eye or Disaster, the
+        /// dialogue names Soul Eater alone. The Sand Worm reward is recorded first.
         SoulEaterDevilsArmObtained = 1287,
-        /// Flanoir and unused Hakonesia variants grant Nebilim and Nebilim's Key before this acquisition marker, separate from the general quest-start flag.
+        /// The party receives Nebilim and Nebilim's Key in Flanoir. The start of the quest is
+        /// tracked separately.
         NebilimDevilsArmObtained = 1288,
-        /// All six kendama-seller variants grant ItemId::Disaster before this purchase marker; seller introduction has a separate flag.
+        /// The party buys Disaster from the kendama seller. Meeting the seller is tracked
+        /// separately.
         DisasterDevilsArmObtained = 1289,
-        /// All six Devil's Arms scene copies associate this marker with the ItemId::Fafnir grant.
+        /// Each Devil's Arm counts toward the collection once the party receives it.
         FafnirDevilsArmObtained = 1290,
-        /// All six Devil's Arms scene copies associate this marker with the ItemId::GatesOfHell grant.
         GatesOfHellDevilsArmObtained = 1291,
-        /// All six Devil's Arms scene copies associate this marker with the ItemId::Diablos grant.
         DiablosDevilsArmObtained = 1292,
-        /// All six Devil's Arms scene copies associate this marker with the ItemId::Apocalypse grant.
         ApocalypseDevilsArmObtained = 1293,
-        /// Hakonesia Peak 124 grants ItemId::HeartOfChaos before setting this acquisition marker alongside Koton's exchange-complete flag.
+        /// Receiving Heart of Chaos at Hakonesia Peak also completes Koton's exchange.
         HeartOfChaosDevilsArmObtained = 1294,
-        /// Either Genis exit reminder sets this shared latch; the oracle's ruins-location conversation in room 0491 clears it. It is temporary reminder suppression, not a permanent story milestone.
+        /// Either exit reminder from Genis in Triet suppresses further reminders until the oracle
+        /// reveals the location of the ruins.
         TrietExitReminderSuppressed = 1731,
-        /// Zelos Personal-skill interactions share numbered slots across towns.
-        /// A slot records that its flirt/gift interaction has been used.
+        /// Zelos's Personal skill uses shared slots across towns. Each records whether he has
+        /// already used the corresponding flirt or gift interaction.
         ZelosFlirtSlot00Used = 1800,
         ZelosFlirtSlot01Used = 1801,
         ZelosFlirtSlot02Used = 1802,
@@ -3685,8 +4181,8 @@ ids! {
         ZelosFlirtSlot34Used = 1834,
         ZelosFlirtSlot35Used = 1835,
         ZelosFlirtSlot36Used = 1836,
-        /// Exit routines sum the relevant flirt slots into town completion bits,
-        /// then sum towns into Sylvarant/Tethe'alla and finally overall completion.
+        /// Leaving a town updates its completion from Zelos's interactions. Towns count toward
+        /// completion in Sylvarant and Tethe'alla, and both worlds count toward overall completion.
         ZelosFlirtAllComplete = 1850,
         ZelosFlirtSylvarantComplete = 1851,
         ZelosFlirtTetheAllaComplete = 1852,
@@ -3721,53 +4217,58 @@ ids! {
 }
 
 ids! {
-    /// Reader-only debug access in the retained Thoda dog-name helper.
+    /// Thoda's dog-naming debug menu.
     pub enum Field0006StoryStage: u32 {
-        /// Thoda 0006 sub_C4C0 exposes its Debug Flag checker / All flags ON menu only at this exact story value, before the normal dog-name count and title check. The all-on choice sets the thirty dog flags starting at 1214. This reader-only debug selector is local to 0006, with no recovered constant setter.
+        /// Only this story value opens the menu before the usual dog count and title check. The
+        /// option to mark every dog as named sets all thirty flags.
         DogFlagsDebugMenu = 1208001,
     }
 }
 
 ids! {
-    /// A field-local preset in the retained Fire Temple debug menu.
+    /// A pact preset in the Fire Temple debug menu at Triet Ruins.
     pub enum Field0221StoryStage: u32 {
-        /// Triet Ruins 0221 debug event 1001: selecting the Already made the pact with Celsius preset writes this main-story number and then sets CelsiusPactFormed. It is not the normal Efreet pact-completion writer or a recovered Tethe'alla chapter event. The field-specific alias preserves that unusual debug assignment without inventing a global milestone.
+        /// The Celsius preset sets this stage and marks the pact with Celsius as complete.
         CelsiusPactDebugPreset = 10002000,
     }
 }
 
 ids! {
-    /// Story-word presets in Ossa's retained bottle-test menu, not global milestones.
+    /// Bottle test presets on the Ossa Trail.
     pub enum Field0351StoryStage: u32 {
-        /// Ossa 0351 event 101, Checker choice 3 (Dark Bottle test), writes this directly to the story word. Choice 4 (Normal) resets it to zero.
+        /// The Dark Bottle test is the third option. The fourth option restores the normal
+        /// value of zero.
         DarkBottleTestPreset = 100,
-        /// Ossa 0351 event 101, Checker choice 2 (Holy Bottle test), writes this directly to the story word. Preserve this unusual debug use rather than inventing a prologue milestone.
+        /// The Holy Bottle test is the second option.
         HolyBottleTestPreset = 200,
     }
 }
 
 ids! {
-    /// Local phases in retained Dirk scenes, sharing the original global word.
+    /// Local stages for the alternate sequence at Dirk's house. These share values with the
+    /// Palmacosta story.
     pub enum Field0370StoryStage: u32 {
-        /// Retained Dirk's House 0370 sub_0374: Lloyd mistakes the prone Dirk for dead, Dirk says he is alive and scolds him, then this stage is written. The same value marks Palmacosta dock arrival in the main route; only this field's explicit enum supplies the prototype meaning.
+        /// Lloyd mistakes Dirk for dead until Dirk scolds him. The main story uses this value
+        /// for arriving at the Palmacosta docks.
         DirkFoundAlive = 1601000,
-        /// Shared with room 0371: its repair-night discussion sets this before
-        /// returning here. Room 0370 dispatches from the saved story word.
+        /// The party returns after agreeing to make Genis's Key Crest that night.
         GenisKeyCrestRepairNightAgreed = 1602000,
-        /// Retained Dirk's House 0370 sub_0929: Dirk finishes fitting Genis's Key Crest, says his spells can be stronger and exchanges the Dwarven Vow farewell before this stage. It belongs to this older Dirk sequence; do not invent a Palmacosta event for the value.
+        /// Dirk fits Genis's Key Crest and explains that it strengthens his spells. They
+        /// exchange a Dwarven Vow in farewell.
         GenisKeyCrestFittedAndDepartureComplete = 1603000,
     }
 }
 
 ids! {
-    /// Local phases in retained Dirk scenes, sharing the original global word.
+    /// Local stages for the overnight repairs at Dirk's house.
     pub enum Field0371StoryStage: u32 {
-        /// Shared with room 0370: its prone-Dirk greeting sets this before this
-        /// room dispatches the repair-night discussion from its saved story word.
+        /// Finding Dirk alive leads to the discussion of the overnight repairs.
         DirkFoundAlive = 1601000,
-        /// Retained Dirk's House 0371 sub_00CB: after discussing the Desian damage and following Colette for atonement or revenge, Dirk agrees to stay up making a Key Crest for Genis with Lloyd's help. This stage is not Palmacosta's potion dispute despite sharing its number.
+        /// After discussing the Desians' damage and why Lloyd wants to follow Colette, Dirk
+        /// agrees to stay up making Genis's Key Crest with Lloyd's help. The main story uses
+        /// this value for the Palmacosta potion dispute.
         GenisKeyCrestRepairNightAgreed = 1602000,
-        /// Shared with room 0370's final Key Crest fitting and departure scene.
+        /// The fitting and farewell at Dirk's house complete this sequence.
         GenisKeyCrestFittedAndDepartureComplete = 1603000,
     }
 }

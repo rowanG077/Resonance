@@ -286,5 +286,5 @@ ids! { pub enum TreasureFlag: u16 {
     PalmacostaRanch0206MelangeGel = 244,
 } }
 
-// TreasureReward::from_source treats values below 1024 as item identities.
+// Reward values below 1024 identify items.
 ids! { pub enum TreasureRewardEncoding: u16 { GaldBase = 1024 } }

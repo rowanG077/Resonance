@@ -4,8 +4,7 @@ ids! {
     /// Generic field props that follow a playable character's equipped item.
     /// Other models on weapon joints retain their authored appearance, including
     /// scene-local props and specific story weapons. This is an opt-in list.
-    /// GenisKendamaField and KratosShield use the field and alternate paths
-    /// from the importer's mesh-model-aliases.json for their shared models.
+    /// Genis's kendama and Kratos's shield use alternate versions of shared models.
     pub enum FieldEquipmentModelId: u32 {
         GenisKendamaField = FieldModelId::GenisKendamaField as u32 => "props/model-131310/field",
         ColetteChakram = FieldModelId::ColetteChakram as u32 => FieldModelId::ColetteChakram.resource_name().unwrap(),
@@ -25,8 +24,8 @@ ids! {
     }
 }
 
-// Script native2B/2D selectors differ from the six fields' physical save order:
-// selectors3/4 are accessories; selector5 is the shield/gauntlet/bracelet slot.
+// Scripts place both accessories before the arm slot, which holds a shield,
+// gauntlet or bracelet.
 ids! {
     #[index_base(0)]
     pub enum EquipmentSlot: u8 {

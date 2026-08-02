@@ -158,16 +158,15 @@ pub(super) fn argument<'a>(
     if call == SelectPartyMember && known::<PartySelection>(at(index)).is_some() {
         return Some("scenario::PartySelection");
     }
-    // get_title (80041318) reads the character only for the equipped-title
-    // query. Ownership tests use the character packed into the title itself.
+    // Only the equipped-title query takes a character argument.
+    // Ownership tests use the character packed into the title itself.
     if call == GetTitle && index == 0 && known(at(1)) != Some(TitleLookup::Equipped) {
         return None;
     }
     if call == GetTitle && index == 1 && known(at(1)) == Some(TitleLookup::Equipped) {
         return Some("scenario::TitleLookup");
     }
-    // configure_ex_gem (8004D550) consumes the skill only when assigning
-    // a gem. A query or clear ignores the entire fourth operand.
+    // Only assigning a gem uses the skill. Queries and removals ignore it.
     if call == ConfigureExGem && index == 3 && at(2).is_none_or(|level| level <= 0) {
         return None;
     }

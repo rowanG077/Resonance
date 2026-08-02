@@ -18,7 +18,7 @@ pub struct Travel {
     pub field_countdown: u32,
     /// Story and minigame scripts may suppress automatic skit announcements.
     pub skit_prompts_disabled: bool,
-    /// Saved by event command 0x89, independent of the current party order.
+    /// Formation captured by a script, independent of later party changes.
     pub saved_formation: Vec<resonance_content::characters::Key>,
     pub current_location: Option<resonance_content::overworld::landmarks::Key>,
     pub visited_locations: BTreeSet<resonance_content::overworld::landmarks::Key>,

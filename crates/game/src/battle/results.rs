@@ -104,7 +104,7 @@ pub struct PreparedEnemy {
 
 #[derive(Clone)]
 pub struct Setup {
-    /// Saved event flag 0x3FA, immutable while the field is suspended.
+    /// The Devil's Arms unlock state stays fixed while the field is suspended.
     pub devils_arms_unlocked: bool,
     pub enemies: Vec<PreparedEnemy>,
     pub level_difference: i8,

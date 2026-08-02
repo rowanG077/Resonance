@@ -1,15 +1,15 @@
-//! Native battle selectors, independent of catalogue row numbers and runtime handles.
+//! Battle action IDs are independent of catalogue row numbers and runtime handles.
 use crate::TechniqueId;
 
 /// The spell action directory starts here. Some spells have no stored sequence.
 pub const FIRST_SPELL_ACTION: u16 = ResidentSpellId::AquaEdge.raw();
 
 // The same physical action can have several character-specific techniques.
-// The importer verifies each named selector against the first matching DOL row.
+// The first matching technique is the primary technique.
 macro_rules! martial_actions {
     ($($name:ident = $id:literal => $primary:ident),* $(,)?) => {
         ids! {
-            /// BTLusual common action directory slots with engine-specific behavior.
+            /// Common martial actions with special combat behavior.
             pub enum MartialActionId: u16 { $($name = $id,)* }
         }
         impl MartialActionId {
@@ -55,8 +55,8 @@ impl MartialActionId {
     }
 }
 
-// DOL technique rows select BTLusual spell parameters by action, not by
-// catalogue number. Some characters have separate rows for the same action.
+// The action determines the spell parameters. Some characters have separate
+// techniques for the same action.
 macro_rules! spell_actions {
     ($(#[$attr:meta])* $kind:ident { $($name:ident = $slot:literal => $($row:ident)|+),* $(,)? }) => {
         ids! {
@@ -75,7 +75,7 @@ macro_rules! spell_actions {
 }
 
 spell_actions! {
-    /// Resident attacks with hit parameters in BTLusual member 9.
+    /// Resident attacks with their own hit parameters.
     ResidentSpellId {
         AquaEdge = 200 => AquaEdge,
         FireBall = 204 => FireBallGenis | FireBallZelosAndKratos,
@@ -102,8 +102,8 @@ spell_actions! {
 }
 
 ids! {
-    /// One-based rows in the Unison table at 0x802086c8. Mirage Thrust
-    /// and Power Thrust have different voices but share a stored sequence.
+    /// One-based Unison recipes. Mirage Thrust and Power Thrust have different
+    /// voices but share a stored sequence.
     pub enum UnisonRecipeId: u8 {
         PowBlade = 1,
         CrossThrust = 2,

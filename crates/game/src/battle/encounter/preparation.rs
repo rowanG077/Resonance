@@ -91,13 +91,13 @@ fn prepare_conversation<A>(
 pub struct PrepareOptions {
     pub event_flags: BTreeSet<u16>,
     pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
-    /// Saved event flag 0x3FA; story acquisition remains field-owned.
+    /// Field events determine when the party unlocks the Devil's Arms.
     pub devils_arms_unlocked: bool,
     pub random_seed: u64,
     pub field: Option<resonance_content::field::document::Key>,
     pub world_music: i32,
     pub story: i32,
-    /// Saved script word 0x4C; the first seal changes zero to an acquired-wing state.
+    /// Colette's angel progression starts at zero. She gains wings at the first seal.
     pub colette_state: i32,
     pub victory_story_flags: [bool; 2],
     pub overlimit_boost: bool,

@@ -1,4 +1,4 @@
-//! Fixed native sound selectors. Bindings supply the actual audio resources.
+//! Battle sound IDs. Bindings supply the audio resources.
 use crate::EffectId;
 
 ids! {

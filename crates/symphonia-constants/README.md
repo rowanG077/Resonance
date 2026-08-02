@@ -19,9 +19,9 @@ script files or parallel importer name tables. Derived subsets such as playable
 party characters and caravan stops reference the original enum's discriminants.
 Use Rust documentation comments (`///`) on enums and members for reviewed notes
 that modders should see. `KnownId` retains them and the cooker publishes them as
-ordinary comments beside the corresponding `.sym` declarations. Story notes
-include original writer/reader context, shared-bit limitations and the remaining
-unidentified operands; adding documentation does not declare a new identity.
+ordinary comments beside the corresponding `.sym` declarations. Describe when
+a value changes, what it affects and where a bit has multiple meanings. Keep
+addresses and research notes out of the published definitions.
 
 Technique, recipe, EX skill, packed title, skit, portrait and shared model/motion
 catalogs also supply the importer's publication names. `FieldModelId` and
@@ -52,22 +52,20 @@ The `formation_id` arguments of `start_battle` and `start_battle_simple` select
 formations directly.
 
 `BattleOutcome` names the same escape (1), victory (2) and defeat (3) result
-codes as `resonance_events::battle::Outcome`. Script word `0x24` is shared with
-other services. Its comparisons gain outcome names only when control flow proves
-a battle origin, including copies of the result.
+codes as `resonance_events::battle::Outcome`. Scripts reuse the result slot for
+other tasks. Comparisons gain outcome names only when control flow proves
+that a value came from a battle, including copies of the result.
 Aliasing writes, arithmetic, unrelated calls and external task entries discard
-that proof. The native audit verifies the original result handoff and writers.
+that proof.
 
 `TriggerKind` names touch (1), automatic (2) and confirmed (3) trigger records
 queried by `trigger_exists`. The runtime shares these discriminants. `EventKind`
-remains the separate event-registry namespace: a confirmed trigger has record
-type 3 and uses event registry 2. The original query and constructor instructions
-are audited against the executable.
+identifies which registry holds the event. A confirmed trigger has type 3
+and uses event registry 2.
 
-`DialogueFlag::Yellow` selects native fixed frame tint `E8C800FF`, after Green
-and Red precedence. `TimedClose` selects the native 300-count message-end close
-timer, subject to the parser's persistent, automatic-page and choice branches.
-The original executable audit verifies both flag consumers and the color data.
+`DialogueFlag::Yellow` selects frame tint `E8C800FF` unless Green or Red takes
+precedence. `TimedClose` starts a 300-tick close timer. At message end,
+persistent windows, automatic paging and choices take priority.
 
 `ActorProperty::EmitterParameter0` through `EmitterParameter9` identify the ten
 recipe-dependent constructor slots of `create_effect_emitter`. Native property
@@ -100,12 +98,11 @@ Colette's completion count. The long-range map bases identify the Sylvarant and
 Tethe'alla banks; the original mapping loops set only 900..910 and 911..920.
 Their bank names do not turn those loops into an unlock of every region flag.
 
-`PalmacostaGlobalId` supplies alternate names at verified original word loads:
+`PalmacostaGlobalId` gives two shared values names specific to the warp room.
 `WarpRoomState` shares index 59 with the later Mana Leaf Herb route, and
 `WarpBattleCount` shares index 42 with the Celsius route. The room input is
-0..8, rather than a card-bit mask. Profiles select the early roles by complete
-image hash and instruction address; later quest-debug uses in the same script
-retain their route names. The aliases change source names only.
+a number from 0 to 8. Only warp room queries use these aliases. Later quest
+checks in the same script retain their route names.
 
 Enum names describe the original numeric ABI. Resource names seed publication
 names; authored resources use full typed keys and localized captions are separate
@@ -117,8 +114,8 @@ Only established story flag names and unresolved values used by behavior are
 listed. Numeric gaps do not get invented placeholder identities. Model node names
 are strings from model data; `MODEL_NODES` records only reviewed semantic aliases.
 `ColetteAngelStage` belongs specifically to `GlobalId::ColetteAngelProgress`;
-unrelated quest counters do not share its stage names. Reviewed source and reader
-context lives beside the declarations. Exact operand-specific annotations use
+unrelated quest counters do not share its stage names. The declarations
+describe how each stage is used. Operand-specific annotations use
 the compiler's digest-bound `scenario-operand-domains.tsv`; generic corpus tools
 verify that readable source preserves every native byte.
 `LuinRebuildingStage` belongs specifically to `GlobalId::LuinRebuilding`.
@@ -180,9 +177,7 @@ the separate empty equality at 1401000 still has no established event meaning
 and remains numeric.
 Copied globals can use these names in comparisons when control-flow analysis
 proves their origin on every path. The temporary remains shared memory and gains
-no permanent type. Snapshot evidence records its load, source-global address and
-comparison operator separately from direct-global uses; unknown range limits
-remain numeric until reviewed.
+no permanent type. Unknown range limits remain numeric until reviewed.
 Inclusive stage upper limits one below a supplied name can use the checked
 `bound_before(Name)` constant constructor. It emits the original single literal
 and adds no invented enum value or runtime subtraction. This inference does not

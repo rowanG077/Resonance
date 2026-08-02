@@ -1,5 +1,5 @@
-//! Reusable enemy sources from native 0xC6. Removing the source actor retires its
-//! controller; the already materialized enemy has an independent lifetime.
+//! Removing a reusable enemy source stops further spawns.
+//! An enemy that has already appeared remains active.
 use crate::{Actor, GameWorld};
 
 const MATERIALIZE_TICKS: u32 = 120;

@@ -1,22 +1,19 @@
-//! Native shared model and motion resources. Names preserve the cooker catalog;
-//! motion labels describe resource identity, not an inferred animation behavior.
+//! Shared model and motion resources. Motion names identify the resource
+//! independently of how an actor uses it.
 
 /// Smaller keys depend on the scene's model bindings and standalone resources.
 pub const FIRST_SHARED_FIELD_RESOURCE: u32 = 53;
 
-// Shared TPL images cooked by importer/src/field_overlays.rs. These packed
-// resource IDs name overlays rather than models or motion banks.
+// Shared images used as field overlays.
 ids! { pub enum FieldOverlayId: u32 {
     RadialBurst = 68611 => "effects/overlays/radial-burst",
     OrnateRing = 68614 => "effects/overlays/ornate-ring",
 } }
 
 ids! { pub enum BuiltinFieldModelId: i32 {
-    /// Native field model resolver 8005D138 handles key24 before all banks,
-    /// returning the built-in nc.gpl descriptor with node Sphere01. Ordinary
-    /// field spawns initially hide this model and disable shadow, collision
-    /// and grounding. It is a real model descriptor, not a missing asset.
-    /// Later property edits and other model consumers keep their own behavior.
+    /// Built-in model with a single Sphere01 node. Field actors using it
+    /// start hidden with shadows, collision and grounding disabled. Scripts
+    /// can change those properties after spawning.
     Sphere = 24,
 } }
 
@@ -145,8 +142,7 @@ ids! { pub enum FieldModelId: u32 {
     Woman3TetheAllaId343 = 343 => "characters/woman-3-tethe-alla",
     GenisKendamaField = 350 => "props/model-131310",
     EncounterBirdId361 = 361 => "props/encounter-bird",
-    // All original ring-station constructors bind this model. Preserve its
-    // established publication path when giving the script identity a name.
+    // All ring stations share this model.
     SorcerersRingStation = 363 => "props/model-363",
     Man2OzetteId378 = 378 => "characters/man-2-ozette",
     Pastor2TetheAllaId384 = 384 => "characters/pastor-2-tethe-alla",
@@ -1254,9 +1250,8 @@ ids! { pub enum FieldAnimationId: u32 {
     KratosMotion50 = 721088 => "characters/kratos/motion-50",
 } }
 
-// Original voice directory802A30A0: the high word selects a source archive.
-// Preload7E preserves but ignores the low member word. These are reference bases,
-// composed with voice_archive(base,member) in readable original-VM source.
+// The high word selects a voice archive and the low word selects a member.
+// Preloading uses only the archive.
 ids! { pub enum VoiceArchiveReference: u32 {
     EventScenes001Through009 = 0x000A0000 => "ev/sce_001_009.afs",
     EventScenes011Through020 = 0x000B0000 => "ev/sce_011_020.afs",
@@ -1278,10 +1273,9 @@ ids! { pub enum VoiceArchiveReference: u32 {
 } }
 
 ids! {
-    /// Reviewed scene-local models in Ymir Forest 0519. Native FFEE handles
-    /// select this scene's MAP packages. Names describe models rather than actor
-    /// keys, seed inventory or completed puzzle steps; other fields have their
-    /// own bindings even when a numeric handle is equal.
+    /// Scene-local models for Ymir Forest 0519. The same number can select
+    /// different models in other fields. These IDs identify the models
+    /// independently of the seed inventory or puzzle state.
     pub enum Field0519ModelId: i32 {
         /// Pink flowers present before the blue/white seed planting sequences.
         PinkFlower = -1179648,

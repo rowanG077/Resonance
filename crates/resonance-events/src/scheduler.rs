@@ -810,7 +810,7 @@ impl EventRuntime {
         Ok(started)
     }
     /// World landmarks share registry kind 1 with automatic field crossings.
-    /// The native world dispatcher supplies the octant in result word 0x24.
+    /// The event receives the entry direction as one of eight octants.
     pub fn enter_landmark(
         &mut self,
         key: &resonance_content::overworld::landmarks::Key,

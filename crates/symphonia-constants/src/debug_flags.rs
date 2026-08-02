@@ -1,6 +1,5 @@
-//! Operand-specific aliases in the original field debug menu.
-//! These deliberately overlap: the menu shares bits between unrelated features.
-//! A verified binary/PC profile selects the applicable enum, never a whole-file alias.
+//! The field debug menu reuses some bits for unrelated features.
+//! Choose the flag set for the operation being performed.
 
 ids! { pub enum DebugLightningFlag: u16 {
     /// The lightning ring selector cycles 000/001 -> 100 (blue), 100 -> 010

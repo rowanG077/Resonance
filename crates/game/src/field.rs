@@ -954,7 +954,7 @@ impl FieldSession {
             && let Some(actor) = self.events.world.actors.get_mut(&id)
             && actor.target_heading == automatic_heading
         {
-            // A script may select its own return heading (Colette uses 0x14).
+            // A script may select its own return heading.
             // Restore the previous target only if the script left ours alone.
             actor.target_heading = heading;
         }

@@ -1,8 +1,7 @@
-//! Fixed resident battle resource selectors. A member number is local to
-//! its archive directory. Stored scenes and authored programs own their slots.
+//! Battle effect IDs are local to each group of effects.
 
 ids! {
-    /// Common effect programs, BTLusual member 2.
+    /// Common effect programs.
     pub enum CommonEffect: u16 {
         GuardBreak = 0,
         Guard = 1,
@@ -40,7 +39,7 @@ ids! {
 }
 
 ids! {
-    /// Technique effect programs, BTLusual member 3.
+    /// Technique effect programs.
     pub enum TechniqueEffect: u16 {
         SpecialGuard = 1,
         GenisForceField = 2,
@@ -86,7 +85,7 @@ impl TechniqueEffect {
 }
 
 ids! {
-    /// Resident projectile templates, BTLusual member 7.
+    /// Projectile templates.
     pub enum ResidentProjectile: u16 {
         SpellContact = 1,
         FireBall = 3,

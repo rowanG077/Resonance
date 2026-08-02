@@ -165,7 +165,7 @@ impl State {
             Some(Op::Native(op)) => match track {
                 Tracking::Snapshots { .. } => {
                     *self = Self::default();
-                    // These waits publish the completed battle result at 0x24.
+                    // Battle waits return the outcome and update the shared result slot.
                     if matches!(op, 0x0f | 0x37 | 0xcd) {
                         let fact = Fact::Snapshot(Origin::BattleOutcome);
                         self.memory.insert(0x24, fact);

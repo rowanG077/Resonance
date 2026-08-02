@@ -1,4 +1,4 @@
-//! Native battle formation IDs, named from the original BTLusual enemy groups.
+//! Battle formation IDs named after their enemy groups.
 //! Reused compositions retain distinct IDs through explicit VariantNNNN names.
 //! These are direct formation requests, separate from weighted encounter pools.
 ids! {
@@ -1006,13 +1006,11 @@ ids! {
     }
 }
 
-// Original battle completion status returned by the wait-command handler and
-// written to shared script word 0x24. That word also has non-battle users.
+// Result of waiting for a battle to end.
 ids! { pub enum BattleOutcome: i32 { Escaped = 1, Victory = 2, Defeat = 3 } }
 
-// All three battle-entry handlers pass this operand to the same setup helper.
-// Only bit 0 is stored: 123 is an original script's encoding of ResumeEvent,
-// not a third gameplay policy. Keep its distinct value for matching compilation.
+// Only the low bit determines whether the event resumes after defeat.
+// Some scripts use 123 for ResumeEvent.
 ids! {
     pub enum BattleDefeatPolicy: i32 {
         GameOver = 0,
@@ -1021,9 +1019,8 @@ ids! {
     }
 }
 
-// The long battle-entry handler converts zero to -1, then stores a signed
-// halfword. The battle loader selects its automatic theme for -1; positive
-// overrides use MusicId. In this argument -1 does not mean MusicControl::Stop.
+// Both zero and -1 select the automatic battle theme. Positive values
+// select a specific track.
 ids! {
     pub enum BattleMusicSelection: i32 {
         Automatic = -1,

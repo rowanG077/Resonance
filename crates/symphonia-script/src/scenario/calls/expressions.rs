@@ -584,7 +584,7 @@ mod tests {
         argument(&mut state, 0xd0000);
         state.step(Op::Native(NativeCall::YieldCommand as u8));
         assert_eq!(portrait(&mut state), Some(0xd0000));
-        // Choice completion writes 0x24..0x28, invalidating overlapping byte facts.
+        // Completing a choice overwrites the result slot, invalidating overlapping values.
         state.store(Slot {
             value: Some(Value::Scalar(7)),
             reference: Reference::Memory(0x23, Width::S32),

@@ -3,7 +3,7 @@ use super::motion::Tween;
 use symphonia_constants::BattleCameraCommand;
 
 const LOOK_DISTANCE: f32 = 500.;
-// Original battle REL rodata+296C; this differs from rounding PI/180 today.
+// Battle cameras use a slightly different scale than rounded PI / 180.
 const DEGREES_TO_RADIANS: f32 = f32::from_bits(0x3c8e_fa33);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -136,7 +136,7 @@ impl Camera {
             Command::Heading(angle, timing, relative) => {
                 self.heading.request(angle, timing, relative);
             }
-            // Lens timing is ignored by the original service.
+            // Lens changes take effect immediately.
             Command::Lens(lens) => self.frame.vertical_fov_degrees = lens,
         }
         Ok(())

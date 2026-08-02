@@ -461,7 +461,7 @@ fn rheaird_rider_finishes_his_seated_pose_blend_while_attached() -> Result<()> {
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn rheaird_crash_runs_the_debris_effect_and_restores_control() -> Result<()> {
-    // Field 416's arrival branch compares story against 0x24B288.
+    // Enter at the story stage that triggers the crash landing.
     let mut field = enter(BASE_GENERATOR, 416, Some(2_405_000))?;
     field.advance_until(|field| {
         field

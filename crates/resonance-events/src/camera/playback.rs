@@ -30,8 +30,8 @@ impl CameraTrack {
         self.frame = frame;
     }
 
-    /// Native80048E40 divides duration by the range, then scales the offset
-    /// in double precision and rounds only the final, bounded frame to f32.
+    /// Scale the offset in double precision and round to f32 only after
+    /// clamping the frame to the track duration.
     pub(crate) fn map_position(&mut self, position: i32, start: i32, end: i32, duration: f32) {
         let duration = f64::from(duration);
         let step = duration / (f64::from(end) - f64::from(start));
@@ -43,8 +43,8 @@ impl CameraTrack {
         });
     }
 
-    /// Native8005E268 advances once after publishing the sampled camera pose.
-    /// Keep each single-precision operation and the original one-wrap branches.
+    /// Advance once after publishing the sampled camera pose. Each update
+    /// uses single precision and wraps at most once in either direction.
     pub(crate) fn advance(&mut self, duration: f32) {
         if !self.playing {
             return;
@@ -155,7 +155,6 @@ mod tests {
 
     #[test]
     fn native_advancement_keeps_single_precision_wrap_and_completion_semantics() {
-        // Original DOL8005E628..8005E6A8 instruction snapshots from readable-scripts.
         for (frame, duration, rate, repeat, playing, updates, bits, completed, active) in [
             (0., 100., 0.005, 0, true, 10000, 0x42480183, false, true),
             (20., 20., 0.5, 0, true, 1, 0x41a00000, true, false),

@@ -78,8 +78,8 @@ impl Converter {
     }
 
     // Niflheim builds rooms and stores the pre-challenge formation in field
-    // locals. Quicksaves only captured globals. Mirror the dungeon's exit
-    // (sub_2F91), including clearing its temporary solo battle restrictions.
+    // locals. Quicksaves only captured globals. Clear the temporary solo battle
+    // restrictions just as a normal dungeon exit does.
     fn leave_niflheim(&self, field: &mut FieldCheckpoint) -> Result<()> {
         field.field = self
             .original

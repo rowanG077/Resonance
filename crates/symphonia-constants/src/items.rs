@@ -532,8 +532,8 @@ ids! {
 }
 
 ids! {
-    /// Category byte at offset 0x1a of an original item row. The same order
-    /// indexes the menu captions and, starting at Gel, the inventory sprites.
+    /// Item categories follow the order of the menu captions.
+    /// The inventory sprites use the same order starting at Gel.
     #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
     #[index_base(0)]
     pub enum ItemCategory: u8 {
@@ -669,9 +669,9 @@ impl ItemCategory {
 }
 
 ids! {
-    /// Primary and active effect bytes in the original item table. Only values
-    /// with a description key have published text. The other selectors are
-    /// named for the equipment carrying them, or left unassigned.
+    /// Primary and active item effects. Only effects with a description
+    /// key have published text. Other effects take their names from the
+    /// equipment that carries them or remain unassigned.
     pub enum EquipmentEffectId: u8 {
         None = 0,
         PoisonImmunity = 1 => "poison-immunity",

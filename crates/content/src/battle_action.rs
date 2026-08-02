@@ -302,8 +302,7 @@ pub enum TargetPolicy {
 }
 
 impl TargetPolicy {
-    /// Native party strategy slots, in saved/menu order. Cooking recovers the
-    /// actual handlers independently from the REL dispatch relocations.
+    /// Party strategy slots in the order used by saves and the menu.
     pub const PARTY: [Self; 8] = [
         Self::Nearest,
         Self::Farthest,

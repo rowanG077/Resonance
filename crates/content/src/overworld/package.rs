@@ -25,7 +25,7 @@ pub struct Visuals {
     pub native_actors: crate::resources::NativeBindings<document::Model>,
     /// Original normal and late-story sky models.
     pub skies: [document::ModelKey; 2],
-    /// Numbered original presentations, selected by native command 0x4c.
+    /// Overworld cinematics selected by scenario scripts.
     #[serde(default)]
     pub cinematics: BTreeMap<document::cinematics::Key, Cinematic>,
 }

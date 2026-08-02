@@ -399,9 +399,8 @@ impl NativeHost<'_> {
             CollectorsBookComplete => i32::from(party?.collectors_book_complete),
             MonsterBookComplete => i32::from(party?.monster_book_complete),
             FigurineBookComplete => i32::from(party?.figurine_book_complete),
-            // All three original setters (800435FC..80043634) leave the pushed
-            // result register unassigned. Resonance supplies the previous flag
-            // for the value required by field_system's shared signature.
+            // Book completion setters have no specified result. Return the
+            // previous flag to satisfy the shared field_system signature.
             SetCollectorsBookComplete => i32::from(std::mem::replace(
                 &mut party?.collectors_book_complete,
                 value & 1 != 0,
@@ -2258,8 +2257,8 @@ impl NativeHost<'_> {
         actor.face(a[6] as f32);
         actor.visible = actor.resource.is_some();
         actor.radius = 32.;
-        // Native B6=6 selects enemy contact; B4 (property 17) is the action
-        // label and remains zero. Enemies are not ordinary action targets.
+        // Enemy contact bypasses ordinary action targeting, so leave
+        // the action label at zero.
         let behavior = crate::Behavior::enemy(a[11] as u8);
         actor.autonomy = Some(crate::Autonomy::new(
             behavior,

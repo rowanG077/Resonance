@@ -1,8 +1,7 @@
-//! Named field-system selectors. 0x100 is Resonance’s combined-battle extension.
+//! Field system commands.
 ids! {
-    /// Book completion setters (9, 10 and 11) store the low bit of the argument.
-    /// Resonance returns the previous flag for each. The original executable
-    /// leaves the result unspecified for all three setters.
+    /// Book completion commands use the low bit of the argument.
+    /// Resonance also returns the previous completion flag.
     pub enum FieldSystemCommand: u16 {
         PlayTime = 1,
         UndiscoveredMonsters = 2,
