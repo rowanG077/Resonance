@@ -232,6 +232,8 @@ pub struct BasicBlock {
 #[derive(Debug, Clone)]
 pub struct Analysis {
     pub data: Arc<[u8]>,
+    /// Encoding of text spans in this binary's auxiliary section.
+    pub text_encoding: crate::message::TextEncoding,
     pub header: Header,
     pub records: Vec<RegistryRecord>,
     pub instructions: Arc<BTreeMap<u32, Instruction>>,
@@ -326,7 +328,7 @@ impl Analysis {
             .data
             .get(self.header.auxiliary_offset()..)
             .ok_or(crate::message::MessageError::Table)?;
-        crate::message::parse(region)
+        crate::message::parse_with_encoding(region, self.text_encoding)
     }
 
     #[must_use]
@@ -885,6 +887,7 @@ fn analyze_code(
     );
     let mut analysis = Analysis {
         data: data.into(),
+        text_encoding: crate::message::TextEncoding::ShiftJis,
         header,
         records,
         instructions: Arc::default(),
