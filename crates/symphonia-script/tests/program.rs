@@ -193,3 +193,26 @@ fn skit_portrait_contexts_include_pure_children_but_reject_overlapping_or_unknow
         );
     }
 }
+
+fn string_program(auxiliary: &[u8]) -> Program {
+    let mut data = bytes(&[4, 0, 5, 0, 0x20ff]);
+    data.extend_from_slice(auxiliary);
+    Program::decode_utf8(&data).unwrap()
+}
+
+#[test]
+fn normalized_identifiers_are_utf8_without_encoding_guesses() {
+    let mut auxiliary = vec![0, 0, 0, 4];
+    auxiliary.extend("羽 café".as_bytes());
+    auxiliary.push(0);
+    let program = string_program(&auxiliary);
+    assert_eq!(program.string(0).as_deref(), Some("羽 café"));
+    assert!(program.string(1).is_none());
+    let short = string_program(&[0, 2, b'A', 0]);
+    assert_eq!(short.string(0).as_deref(), Some("A"));
+    let legacy = string_program(&[0, 0, 0, 4, 0x82, 0xa0, 0]);
+    assert!(
+        legacy.string(0).is_none(),
+        "runtime must not guess a legacy encoding"
+    );
+}

@@ -1,7 +1,8 @@
 //! Static dialogue and inline expressions from the scenario auxiliary section.
 mod expression;
-use encoding_rs::SHIFT_JIS;
+use encoding_rs::{SHIFT_JIS, WINDOWS_1252};
 pub use expression::Expression;
+use std::borrow::Cow;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,9 +31,96 @@ pub struct Message {
     pub tokens: Vec<Token>,
 }
 
-/// Offsets are relative to the auxiliary region, with 16- or 32-bit entries.
-/// Validate the complete candidate table; its first offset also gives its size.
+/// Encodings of original or normalized text spans, selected before VM execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    ShiftJis,
+    Windows1252,
+    /// Steam dialogue uses Windows-1252 with retained Japanese symbols and diagnostics.
+    WesternWithShiftJisSymbols,
+}
+
+impl TextEncoding {
+    /// Only literal Shift-JIS always consumes a trailing byte. Mixed encodings
+    /// identify pairs inside text spans, after separating controls and padding.
+    pub fn is_lead_byte(self, byte: u8) -> bool {
+        self == Self::ShiftJis && matches!(byte, 0x81..=0x9f | 0xe0..=0xfc)
+    }
+
+    /// Decode a source text span while leaving unsupported glyph bytes explicit.
+    pub fn decode(self, bytes: &[u8]) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Utf8 => std::str::from_utf8(bytes).ok().map(Cow::Borrowed),
+            Self::ShiftJis => SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes),
+            Self::Windows1252 => {
+                WINDOWS_1252.decode_without_bom_handling_and_without_replacement(bytes)
+            }
+            Self::WesternWithShiftJisSymbols => western_with_shift_jis_symbols(bytes),
+        }
+    }
+}
+
+/// All five Western releases retain Shift-JIS symbols and whole Japanese
+/// diagnostic strings. Trying Shift-JIS first also turns “clichéd” into “clich馘”.
+fn western_with_shift_jis_symbols(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    // Some diagnostic labels are entirely half-width kana with a numeric suffix.
+    if matches!(bytes, [0xb1..=0xdd, 0xa1..=0xdf, ..])
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, 0xa1..=0xdf | b'0'..=b'9' | b'\n'))
+    {
+        return TextEncoding::ShiftJis.decode(bytes);
+    }
+    let mut rest = bytes;
+    let mut text = String::new();
+    loop {
+        let end = rest
+            .iter()
+            .position(|&byte| byte == 0x81)
+            .unwrap_or(rest.len());
+        let (western, symbol) = rest.split_at(end);
+        // Outside symbols, these lead bytes mark retained Japanese text.
+        // Western ellipses, apostrophes and œ also occupy this range.
+        if western
+            .iter()
+            .any(|&byte| (0x82..=0x9f).contains(&byte) && !matches!(byte, 0x85 | 0x92 | 0x9c))
+            && let Some(original) = TextEncoding::ShiftJis.decode(bytes)
+        {
+            return Some(original);
+        }
+        let run = TextEncoding::Windows1252.decode(western)?;
+        if symbol.is_empty() && text.is_empty() {
+            return Some(run);
+        }
+        text.push_str(&run);
+        if symbol.is_empty() {
+            return Some(Cow::Owned(text));
+        }
+        let (pair, remaining) = symbol.split_at_checked(2)?;
+        match pair[1] {
+            // PAL aliases for the heart (81 CD) and note (81 F4).
+            0x91 => text.push('∀'),
+            0x92 => text.push('♪'),
+            // Tower of Salvation 502, Lloyd's reply on the Kratos route.
+            // The alternate route uses the correct 81 48 for the same question.
+            0x3f => text.push('？'),
+            _ => text.push_str(&TextEncoding::ShiftJis.decode(pair)?),
+        }
+        rest = remaining;
+    }
+}
+
+/// Original scenario binaries and `j` literals use Shift-JIS.
 pub fn parse(region: &[u8]) -> Result<Vec<Message>, MessageError> {
+    parse_with_encoding(region, TextEncoding::ShiftJis)
+}
+
+/// Offsets remain relative to a 16- or 32-bit auxiliary table.
+pub fn parse_with_encoding(
+    region: &[u8],
+    encoding: TextEncoding,
+) -> Result<Vec<Message>, MessageError> {
     let Some(table) = offset_table(region)? else {
         return Ok(Vec::new());
     };
@@ -46,7 +134,7 @@ pub fn parse(region: &[u8]) -> Result<Vec<Message>, MessageError> {
                 .copied()
                 .find(|&o| o > start)
                 .unwrap_or(region.len());
-            parse_body(&region[start..end], index)
+            parse_body(&region[start..end], index, encoding).map(|(message, _)| message)
         })
         .collect()
 }
@@ -96,6 +184,14 @@ pub fn text_ranges(region: &[u8], table: &OffsetTable) -> Vec<std::ops::Range<us
 /// Source locations validated by the same parser as the runtime message tokens.
 /// Padding, terminators and malformed bodies remain explicit raw data.
 pub fn source_ranges(region: &[u8], table: &OffsetTable) -> SourceRanges {
+    source_ranges_with_encoding(region, table, TextEncoding::ShiftJis)
+}
+
+pub fn source_ranges_with_encoding(
+    region: &[u8],
+    table: &OffsetTable,
+    encoding: TextEncoding,
+) -> SourceRanges {
     let mut ranges = SourceRanges::default();
     for (index, &start) in table.offsets.iter().enumerate() {
         if index > 0 && table.offsets[index - 1] == start {
@@ -109,8 +205,7 @@ pub fn source_ranges(region: &[u8], table: &OffsetTable) -> SourceRanges {
         let Some(body) = region.get(start..end) else {
             continue;
         };
-        let mut local = SourceRanges::default();
-        if parse_body_ranges(body, index, &mut local).is_ok() {
+        if let Ok((_, local)) = parse_body(body, index, encoding) {
             ranges.text.extend(
                 local
                     .text
@@ -153,30 +248,28 @@ fn offsets(region: &[u8], width: usize) -> Option<Vec<usize>> {
     Some(result)
 }
 
-fn flush(bytes: &mut Vec<u8>, tokens: &mut Vec<Token>) {
+fn flush(bytes: &mut Vec<u8>, tokens: &mut Vec<Token>, encoding: TextEncoding) {
     if bytes.is_empty() {
         return;
     }
-    let (text, _, errors) = SHIFT_JIS.decode(bytes);
-    if errors {
-        tokens.extend(bytes.iter().copied().map(|value| Token::Raw { value }));
-    } else {
+    if let Some(text) = encoding.decode(bytes) {
         tokens.push(Token::Text {
             text: text.into_owned(),
         });
+    } else {
+        tokens.extend(bytes.iter().copied().map(|value| Token::Raw { value }));
     }
     bytes.clear();
 }
 
-fn parse_body(body: &[u8], index: usize) -> Result<Message, MessageError> {
-    parse_body_ranges(body, index, &mut SourceRanges::default())
-}
-
-fn parse_body_ranges(
+/// Parse a single table entry. The ranges are relative to the start of the body,
+/// so importers can transcode only text and copy binary control expressions verbatim.
+pub fn parse_body(
     body: &[u8],
     index: usize,
-    ranges: &mut SourceRanges,
-) -> Result<Message, MessageError> {
+    encoding: TextEncoding,
+) -> Result<(Message, SourceRanges), MessageError> {
+    let mut ranges = SourceRanges::default();
     let mut run_start = None;
     let mut tokens = Vec::new();
     let mut text = Vec::new();
@@ -193,13 +286,13 @@ fn parse_body_ranges(
         }
         match byte {
             0 => {
-                flush(&mut text, &mut tokens);
-                return Ok(Message { tokens });
+                flush(&mut text, &mut tokens, encoding);
+                return Ok((Message { tokens }, ranges));
             }
             // Skip padding without escaping the next byte, which may be a voice control.
             0x1f => {}
             _ if control => {
-                flush(&mut text, &mut tokens);
+                flush(&mut text, &mut tokens, encoding);
                 // Control expressions may start at either byte
                 // parity. Their embedded NULs are operands, not text terminators.
                 let size = body[cursor..]
@@ -218,7 +311,7 @@ fn parse_body_ranges(
                 });
                 cursor += size;
             }
-            0x81..=0x9f | 0xe0..=0xfc => {
+            byte if encoding.is_lead_byte(byte) => {
                 let &next = body
                     .get(cursor)
                     .filter(|&&b| b != 0)
@@ -235,6 +328,36 @@ fn parse_body_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn western_text_and_shift_jis_have_independent_character_boundaries() {
+        let western = b"\0\0\0\x04caf\xe9\0";
+        assert_eq!(
+            parse_with_encoding(western, TextEncoding::Windows1252).unwrap()[0].tokens,
+            [Token::Text {
+                text: "café".into()
+            }]
+        );
+        assert!(parse_with_encoding(western, TextEncoding::ShiftJis).is_err());
+        let japanese = b"\0\0\0\x04\x82\xa0\0";
+        assert_eq!(
+            parse_with_encoding(japanese, TextEncoding::ShiftJis).unwrap()[0].tokens,
+            [Token::Text { text: "あ".into() }]
+        );
+    }
+
+    #[test]
+    fn utf8_text_preserves_multibyte_characters() {
+        let mut bytes = vec![0, 0, 0, 4];
+        bytes.extend("羽 café".as_bytes());
+        bytes.push(0);
+        assert_eq!(
+            parse_with_encoding(&bytes, TextEncoding::Utf8).unwrap()[0].tokens,
+            [Token::Text {
+                text: "羽 café".into()
+            }]
+        );
+    }
 
     #[test]
     fn expressions_containing_zero_and_padding_do_not_terminate_text() {
