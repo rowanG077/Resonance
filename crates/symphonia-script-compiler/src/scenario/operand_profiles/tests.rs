@@ -65,6 +65,7 @@ fn decompile(
         definitions,
         context,
         OperandProfiles::from_catalog(bytes, context, catalog),
+        symphonia_script::message::TextEncoding::ShiftJis,
     )
     .unwrap();
     assert_eq!(

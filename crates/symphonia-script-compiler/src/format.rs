@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
+use symphonia_script::message::TextEncoding;
 
 /// Normalize indentation and spacing while preserving every comment and text
 /// literal. The formatter first parses, so invalid input is never rewritten.
@@ -34,7 +35,7 @@ pub fn format_modules(
         if scenarios.contains(module) {
             continue;
         }
-        let source = sources.source(module).ok_or_else(|| {
+        let source = sources.original_source(module).ok_or_else(|| {
             Location {
                 file: module.clone(),
                 line: 1,
@@ -52,6 +53,13 @@ pub fn format_modules(
             result.insert(module.clone(), render(&tokens, false));
         } else {
             scenarios.insert(module.clone());
+            // Resolve message names against the selected table, but never
+            // write a joined translation back into the shared script.
+            let tokens = if crate::message_separator(source.as_bytes()).is_some() {
+                lex(module, sources.source(module).unwrap_or(source))?
+            } else {
+                tokens
+            };
             Source::from_modules(module, tokens, sources, |id| {
                 scenarios.insert(id);
             })?
@@ -67,7 +75,12 @@ pub fn format_modules(
     }
     // Render the original files, preserving directives and comments.
     for id in scenarios {
-        let tokens = lex(&id, sources.source(&id).expect("resolved scenario source"))?;
+        let tokens = lex(
+            &id,
+            sources
+                .original_source(&id)
+                .expect("resolved scenario source"),
+        )?;
         result.insert(id, render(&tokens, true));
     }
     Ok(result)
@@ -87,7 +100,7 @@ fn render(tokens: &[Token], scenario: bool) -> String {
             Kind::End => break,
             Kind::Word(v) | Kind::Number(v) | Kind::Symbol(v) | Kind::Comment(v) => v.clone(),
             Kind::Text(v) => quote(v),
-            Kind::Jis(bytes) => quote_jis(bytes),
+            Kind::Bytes(bytes, encoding) => quote_bytes(bytes, *encoding),
         };
         if text == "}" {
             indent = indent.saturating_sub(1);
@@ -112,9 +125,9 @@ fn render(tokens: &[Token], scenario: bool) -> String {
             && parentheses == 0
             && !previous.is_empty()
             && tokens[index - 1].at.line < token.at.line
-            && tokens
-                .get(index + 1)
-                .is_some_and(|next| matches!(next.kind, Kind::Jis(_)) || next.is("message_control"))
+            && tokens.get(index + 1).is_some_and(|next| {
+                matches!(next.kind, Kind::Bytes(..)) || next.is("message_control")
+            })
         {
             output.push_str("\n        ");
         }
@@ -170,7 +183,7 @@ fn render(tokens: &[Token], scenario: bool) -> String {
             || matches!(text.as_str(), ")" | "]")
             || matches!(
                 token.kind,
-                Kind::Word(_) | Kind::Number(_) | Kind::Text(_) | Kind::Jis(_)
+                Kind::Word(_) | Kind::Number(_) | Kind::Text(_) | Kind::Bytes(..)
             ) && (previous == "::" || !matches!(text.as_str(), "argument" | "push"));
         previous = text;
     }
@@ -203,8 +216,12 @@ fn quote(value: &str) -> String {
 
 /// Keep readable text on either side of any byte that cannot be represented
 /// exactly. Some distinct Shift-JIS spellings decode to the same character.
-pub(crate) fn quote_jis(mut bytes: &[u8]) -> String {
-    let mut text = String::from("j\"");
+pub(crate) fn quote_bytes(mut bytes: &[u8], encoding: TextEncoding) -> String {
+    let mut text = String::from(if encoding == TextEncoding::Utf8 {
+        "u\""
+    } else {
+        "j\""
+    });
     while let Some(&byte) = bytes.first() {
         match byte {
             0 => text.push_str("\\0"),
@@ -216,21 +233,22 @@ pub(crate) fn quote_jis(mut bytes: &[u8]) -> String {
             b'"' => text.push_str("\\\""),
             0x20..=0x7e => text.push(char::from(byte)),
             _ => {
-                let width = if matches!(byte, 0x81..=0x9f | 0xe0..=0xfc) {
+                let width = if encoding == TextEncoding::Utf8 {
+                    byte.leading_ones().clamp(1, 4) as usize
+                } else if encoding.is_lead_byte(byte) {
                     2
                 } else {
                     1
                 };
                 if byte > 0x80
                     && let Some(raw) = bytes.get(..width)
+                    && let Some(decoded) = encoding.decode(raw)
+                    && (encoding == TextEncoding::Utf8
+                        || encoding_rs::SHIFT_JIS.encode(&decoded).0.as_ref() == raw)
                 {
-                    let (decoded, errors) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(raw);
-                    let (encoded, _, unrepresentable) = encoding_rs::SHIFT_JIS.encode(&decoded);
-                    if !errors && !unrepresentable && encoded.as_ref() == raw {
-                        text.push_str(&decoded);
-                        bytes = &bytes[width..];
-                        continue;
-                    }
+                    text.push_str(&decoded);
+                    bytes = &bytes[width..];
+                    continue;
                 }
                 write!(text, "\\x{byte:02X}").unwrap();
             }

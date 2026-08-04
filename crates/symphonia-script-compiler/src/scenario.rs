@@ -13,11 +13,14 @@ mod operand_profiles;
 mod provenance;
 mod source;
 
+pub use auxiliary::decompile_utf8_messages;
 pub use catalog::Definitions;
 pub(crate) use decode::wrap_calls;
 pub use decode::{
-    Decompilation, IdentityUse, MessageIdentityUse, decompile, decompile_with_context,
+    Decompilation, IdentityUse, MessageIdentityUse, decompile, decompile_utf8_with_context,
+    decompile_with_context,
 };
+pub(crate) use encode::validate_messages;
 pub use encode::{compile, compile_program};
 pub use source::Source;
 

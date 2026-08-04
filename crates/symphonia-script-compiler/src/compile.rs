@@ -313,6 +313,41 @@ struct ModuleGraph {
     visiting: BTreeSet<String>,
 }
 
+/// Message declarations cannot introduce imports or includes. Discover the
+/// project files needing translations from the shared sources alone. Native
+/// and standard imports outside this tree are resolved by the eventual host.
+pub fn selected_sources(
+    roots: &[String],
+    sources: &impl SourceResolver,
+) -> Result<BTreeSet<String>, Diagnostic> {
+    let mut graph = ModuleGraph::default();
+    let mut selected = BTreeSet::new();
+    for root in roots {
+        if graph.modules.contains_key(root) || selected.contains(root) {
+            continue;
+        }
+        let Some(source) = sources.source(root) else {
+            continue;
+        };
+        let tokens = syntax::lex(root, source)?;
+        let mut input = syntax::Cursor::new(&tokens);
+        // Formatting a directory may encounter a scenario part before its entry.
+        if !input.token().is("script") {
+            continue;
+        }
+        if let Some(module) = input.authored_entry()? {
+            graph.load(root, module, sources, &|_| true)?;
+        } else {
+            selected.insert(root.clone());
+            crate::scenario::Source::from_modules(root, tokens, sources, |part| {
+                selected.insert(part);
+            })?;
+        }
+    }
+    selected.extend(graph.modules.into_keys());
+    Ok(selected)
+}
+
 impl ModuleGraph {
     fn load(
         &mut self,
