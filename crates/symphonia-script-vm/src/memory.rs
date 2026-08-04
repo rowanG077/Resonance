@@ -32,6 +32,11 @@ impl Default for Memory {
     }
 }
 impl Memory {
+    /// Retire importer-owned transient state at a nested scene boundary.
+    pub fn reset_compiler_transient(&mut self) -> Result<(), Fault> {
+        self.write(symphonia_script::COMPILER_TRANSIENT_BYTE, Width::S8, 0)
+    }
+
     fn range(&self, offset: u16, width: Width) -> Result<Range<usize>, Fault> {
         let range = usize::from(offset)..usize::from(offset) + width.bytes();
         self.bytes.get(range.clone()).ok_or(Fault::Memory(offset))?;
