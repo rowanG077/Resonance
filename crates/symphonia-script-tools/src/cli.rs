@@ -1,9 +1,9 @@
 use crate::{Error, SourceTree, module_id};
-use std::{fs, io::Write};
+use std::{fs, io::Write, path::Path};
 use symphonia_script::authored::NativeDeclaration;
 use symphonia_script_compiler::{SourceResolver, check, format_modules, native_reference};
 
-const USAGE: &str = "usage: symphonia-script check ROOT MODULE...\n       symphonia-script fmt [--check] ROOT [MODULE...]\n       symphonia-script api\n       symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
+const USAGE: &str = "usage: symphonia-script check [--messages-root DIR] ROOT MODULE...\n       symphonia-script fmt [--check] [--messages-root DIR] ROOT [MODULE...]\n       symphonia-script api\n       symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT] [--utf8]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT] [--messages FILE]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
 
 /// Shared CLI entry point. Game tools pass their actual declaration table; the
 /// standalone binary checks language-only modules with an empty native API.
@@ -32,7 +32,14 @@ pub fn run(
     if check_format {
         root = args.next().ok_or_else(|| Error::Usage(USAGE.into()))?;
     }
-    let tree = SourceTree::load(root)?;
+    let messages = if root == "--messages-root" {
+        let path = args.next().ok_or_else(|| Error::Usage(USAGE.into()))?;
+        root = args.next().ok_or_else(|| Error::Usage(USAGE.into()))?;
+        Some(path)
+    } else {
+        None
+    };
+    let mut tree = SourceTree::load(root)?;
     let mut modules = args.collect::<Vec<_>>();
     if modules.is_empty() {
         if command == "check" {
@@ -43,6 +50,9 @@ pub fn run(
     for module in &modules {
         module_id(module)?;
     }
+    if command == "check" || messages.is_some() {
+        tree = tree.with_messages(messages.as_deref().map(Path::new), &modules)?;
+    }
     if command == "check" {
         for module in &modules {
             check(module, &tree, natives)?;
@@ -51,7 +61,7 @@ pub fn run(
     } else {
         let mut changes = Vec::new();
         for (module, formatted) in format_modules(&modules, &tree)? {
-            if tree.source(&module) != Some(&formatted) {
+            if tree.original_source(&module) != Some(&formatted) {
                 changes.push((module, formatted));
             }
         }
