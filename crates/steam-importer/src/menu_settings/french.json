@@ -1,0 +1,113 @@
+{
+  "options": {
+    "flexible_battle_party": {
+      "name": "Équipe flexible",
+      "description": "Laissez les personnages requis en réserve\ncontre les boss et gardez votre équipe."
+    },
+    "combined_battles": {
+      "name": "Combats groupés",
+      "description": "Les ennemis à 500 unités ou moins participent.\nChaque groupe en plus ajoute 50 % à l'EXP,\naux Flouz, aux POINTS et aux chances de butin."
+    },
+    "learn_elemental_artes": {
+      "name": "Techniques élémentaires",
+      "description": "Apprenez les variantes élémentaires après\n50 utilisations hors attaque U.\nDésactiver cette option fait oublier ces\nvariantes à tout le groupe."
+    },
+    "learn_both_arte_paths": {
+      "name": "Techniques T et F",
+      "description": "Apprenez les techniques T et F. Les conditions\nde niveau et d'utilisation restent les mêmes.\nEn désactivant, chacun oublie les techniques\ndu type opposé au sien."
+    },
+    "display_mode": {
+      "name": "Mode d'affichage",
+      "description": "Fenêtré, sans bordure ou plein écran.\nLe changement est immédiat.\nConfirmez dans les 15 secondes."
+    },
+    "resolution": {
+      "name": "Résolution",
+      "description": "Validez pour ouvrir la liste puis choisir.\nConfirmez dans les 15 secondes.\nNative utilise la résolution de votre écran."
+    },
+    "vsync": {
+      "name": "VSync",
+      "description": "Synchronisez l'image avec l'écran\npour limiter les déchirures."
+    },
+    "experimental_high_fps": {
+      "name": "FPS élevés (expérimental)",
+      "description": "Fluidifie les mouvements au-delà de 60 FPS.\nPeut causer de légers défauts visuels."
+    },
+    "graphics_backend": {
+      "name": "API graphique",
+      "description": "Redémarrez le jeu pour changer d'API graphique."
+    },
+    "anti_aliasing": {
+      "name": "Anticrénelage",
+      "description": "Validez pour ouvrir la liste puis choisir.\nLisse les contours sans flou temporel.\nMSAA et SMAA S2x nécessitent un GPU compatible."
+    },
+    "controls": {
+      "name": "Commandes",
+      "description": "Affectez les touches, boutons, croix et sticks.\nRéglez les combos dans la liste des techniques."
+    }
+  },
+  "confirmations": {
+    "forget_elemental_artes": "Désactiver les techniques élémentaires ?\nTout le groupe oubliera les variantes\nélémentaires apprises.\nConfirmer ?",
+    "forget_arte_paths": "Désactiver les deux voies T et F ?\nChacun oubliera les techniques\ndu type opposé au sien.\nConfirmer ?",
+    "forget_artes": "Désactiver les deux options ?\nChacun oubliera les variantes\nélémentaires et les techniques\ndu type opposé au sien.\nConfirmer ?"
+  },
+  "labels": {
+    "text_language": "Langue du texte",
+    "text_language_help": "La langue des textes et des images\nchange à la fermeture de ce menu.",
+    "audio_language": "Langue des voix",
+    "audio_language_help": "La langue des voix change à la\nfermeture de ce menu.",
+    "display_native": "Native",
+    "display_unsupported": "Le GPU ne prend pas en charge cette résolution.",
+    "display_timeout": "Rétablissement dans %d secondes.",
+    "display_keep": "Conserver",
+    "display_revert": "Rétablir",
+    "backend_unavailable": "indisponible",
+    "backend_current": "API active %s",
+    "backend_unknown": "Inconnue",
+    "backend_override": "WGPU_BACKEND est prioritaire.",
+    "backend_saved": "Réglage enregistré en quittant ce menu.",
+    "keymap_capture": "Relâchez la touche de validation. Maintenez puis relâchez une commande.",
+    "keymap_record": "Affecter",
+    "keymap_clear": "Effacer",
+    "keymap_defaults": "Défaut",
+    "keymap_select": "Choisissez une action pour modifier sa commande.",
+    "keymap_assigned": "Commande affectée.",
+    "keymap_reset": "Commandes par défaut rétablies.",
+    "keymap_single": "Choisissez une seule touche, un bouton ou une direction du stick.",
+    "keymap_unsupported": "Commande non prise en charge. Choisissez une autre touche ou un autre bouton.",
+    "keymap_exchange": "Commande requise pour naviguer. Affectez d'abord une commande libre, puis échangez-les.",
+    "keymap_required": "Action requise pour naviguer. Affectez une autre commande.",
+    "display_windowed": "Fenêtré",
+    "display_borderless": "Sans bordure",
+    "backend_automatic": "Automatique",
+    "aa_off": "Désactivé",
+    "aa_smaa_low": "SMAA faible",
+    "aa_smaa_medium": "SMAA moyen",
+    "aa_smaa_high": "SMAA élevé",
+    "aa_smaa_ultra": "SMAA ultra",
+    "action_confirm": "Valider / Attaquer",
+    "action_alternate": "Anneau / Se protéger",
+    "action_previous": "Précédent / Retarder le sort",
+    "action_next": "Suivant / Cible",
+    "action_skit": "Saynète / Attaque U",
+    "action_start": "Pause / Détails",
+    "action_move_down": "Aller en bas",
+    "action_move_up": "Aller en haut",
+    "action_order_left": "Naviguer / Ordre gauche",
+    "action_order_right": "Naviguer / Ordre droit",
+    "action_order_cancel": "Bas / Annuler les ordres",
+    "action_order_up": "Naviguer / Ordre haut",
+    "action_camera_left": "Caméra / Aperçu gauche",
+    "action_camera_right": "Caméra / Aperçu droit",
+    "action_camera_down": "Caméra / Page suivante",
+    "action_camera_up": "Caméra / Page précédente",
+    "action_perspective": "Changer de vue",
+    "action_fullscreen": "Activer/désactiver le plein écran",
+    "action_performance_overlay": "Afficher les performances",
+    "action_performance_snapshot": "Enregistrer les performances",
+    "action_speed_toggle": "Vitesse normale / double",
+    "action_pause": "Pause / Reprendre le jeu",
+    "action_skip_event": "Passer la scène"
+  },
+  "delay_spell": "Retarder le sort",
+  "audio_output": "Sortie audio"
+}
