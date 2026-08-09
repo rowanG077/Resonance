@@ -1,0 +1,113 @@
+{
+  "options": {
+    "flexible_battle_party": {
+      "name": "Gruppo flessibile",
+      "description": "Lascia in riserva i personaggi richiesti\ncontro i boss e mantieni il tuo gruppo."
+    },
+    "combined_battles": {
+      "name": "Battaglie combinate",
+      "description": "Si uniscono i nemici entro 500 unità.\nOgni gruppo in più aumenta del 50 % ESP,\nGald, grado e probabilità di ottenere oggetti."
+    },
+    "learn_elemental_artes": {
+      "name": "Tecniche elementali",
+      "description": "Impara le varianti elementali dopo 50 usi\nal di fuori dell'attacco unisono.\nSe disattivi l'opzione, tutto il gruppo\ndimenticherà queste varianti."
+    },
+    "learn_both_arte_paths": {
+      "name": "Tecniche T e V",
+      "description": "Impara le tecniche T e V. Restano i requisiti\ndi livello e utilizzo. Disattivando l'opzione,\nognuno dimenticherà le tecniche del tipo\nopposto al proprio."
+    },
+    "display_mode": {
+      "name": "Modalità schermo",
+      "description": "Finestra, senza bordi o schermo intero.\nIl cambio è immediato.\nConferma entro 15 secondi."
+    },
+    "resolution": {
+      "name": "Risoluzione",
+      "description": "Conferma per aprire la lista e scegliere.\nAccetta l'anteprima entro 15 secondi.\nNativa usa la risoluzione dello schermo."
+    },
+    "vsync": {
+      "name": "VSync",
+      "description": "Sincronizza i fotogrammi con lo schermo\nper ridurre gli strappi dell'immagine."
+    },
+    "experimental_high_fps": {
+      "name": "FPS elevati (sperimentale)",
+      "description": "Rende più fluidi i movimenti oltre i 60 FPS.\nPossibili piccoli difetti grafici."
+    },
+    "graphics_backend": {
+      "name": "API grafica",
+      "description": "Riavvia il gioco per cambiare API grafica."
+    },
+    "anti_aliasing": {
+      "name": "Anti-aliasing",
+      "description": "Conferma per aprire la lista e scegliere.\nSmussa i bordi senza sfocatura temporale.\nMSAA e SMAA S2x richiedono una GPU compatibile."
+    },
+    "controls": {
+      "name": "Comandi",
+      "description": "Assegna tasti, pulsanti, croce e levette.\nImposta le combo nella lista delle tecniche."
+    }
+  },
+  "confirmations": {
+    "forget_elemental_artes": "Disattivare le tecniche elementali?\nTutto il gruppo dimenticherà le\nvarianti elementali apprese.\nConfermi?",
+    "forget_arte_paths": "Disattivare le due vie T e V?\nOgnuno dimenticherà le tecniche\ndel tipo opposto al proprio.\nConfermi?",
+    "forget_artes": "Disattivare entrambe le opzioni?\nOgnuno dimenticherà le varianti\nelementali e le tecniche del tipo\nopposto al proprio.\nConfermi?"
+  },
+  "labels": {
+    "text_language": "Lingua del testo",
+    "text_language_help": "La lingua dei testi e delle immagini\ncambia alla chiusura di questo menu.",
+    "audio_language": "Lingua delle voci",
+    "audio_language_help": "La lingua delle voci cambia\nalla chiusura di questo menu.",
+    "display_native": "Nativa",
+    "display_unsupported": "La GPU non supporta questa risoluzione.",
+    "display_timeout": "Ripristino tra %d secondi.",
+    "display_keep": "Mantieni",
+    "display_revert": "Ripristina",
+    "backend_unavailable": "non disponibile",
+    "backend_current": "API in uso %s",
+    "backend_unknown": "Sconosciuta",
+    "backend_override": "WGPU_BACKEND ha la precedenza.",
+    "backend_saved": "Le modifiche si salvano uscendo dal menu.",
+    "keymap_capture": "Rilascia il tasto di conferma. Tieni premuto un comando e rilascialo.",
+    "keymap_record": "Assegna",
+    "keymap_clear": "Cancella",
+    "keymap_defaults": "Ripristina",
+    "keymap_select": "Scegli un'azione per modificarne il comando.",
+    "keymap_assigned": "Comando assegnato.",
+    "keymap_reset": "Comandi predefiniti ripristinati.",
+    "keymap_single": "Scegli un solo tasto, pulsante o direzione della levetta.",
+    "keymap_unsupported": "Comando non supportato. Scegli un altro tasto o pulsante.",
+    "keymap_exchange": "Comando necessario per navigare. Assegna prima un comando libero, poi scambiali.",
+    "keymap_required": "Azione necessaria per navigare. Assegna un altro comando.",
+    "display_windowed": "Finestra",
+    "display_borderless": "Senza bordi",
+    "backend_automatic": "Automatica",
+    "aa_off": "Disattivato",
+    "aa_smaa_low": "SMAA basso",
+    "aa_smaa_medium": "SMAA medio",
+    "aa_smaa_high": "SMAA alto",
+    "aa_smaa_ultra": "SMAA ultra",
+    "action_confirm": "Conferma / Attacca",
+    "action_alternate": "Anello / Difendi",
+    "action_previous": "Precedente / Ritarda incantesimo",
+    "action_next": "Successivo / Bersaglio",
+    "action_skit": "Sketch / Attacco unisono",
+    "action_start": "Pausa / Dettagli",
+    "action_move_down": "Giù",
+    "action_move_up": "Su",
+    "action_order_left": "Naviga / Ordine a sinistra",
+    "action_order_right": "Naviga / Ordine a destra",
+    "action_order_cancel": "Giù / Annulla ordini",
+    "action_order_up": "Naviga / Ordine in alto",
+    "action_camera_left": "Telecamera / Anteprima sinistra",
+    "action_camera_right": "Telecamera / Anteprima destra",
+    "action_camera_down": "Telecamera / Pagina successiva",
+    "action_camera_up": "Telecamera / Pagina precedente",
+    "action_perspective": "Cambia visuale",
+    "action_fullscreen": "Attiva/disattiva schermo intero",
+    "action_performance_overlay": "Mostra prestazioni",
+    "action_performance_snapshot": "Salva dati sulle prestazioni",
+    "action_speed_toggle": "Velocità normale / doppia",
+    "action_pause": "Pausa / Riprendi gioco",
+    "action_skip_event": "Salta scena"
+  },
+  "delay_spell": "Ritarda incantesimo",
+  "audio_output": "Uscita audio"
+}

@@ -1,0 +1,113 @@
+{
+  "options": {
+    "flexible_battle_party": {
+      "name": "Flexible Gruppe",
+      "description": "Pflichtfiguren können bei Bosskämpfen\nin Reserve bleiben. Die Aufstellung bleibt."
+    },
+    "combined_battles": {
+      "name": "Gemeinsame Kämpfe",
+      "description": "Gegner im Umkreis von 500 Einheiten kämpfen mit.\nJede weitere Gruppe erhöht ERF, Gald,\nGrad und Beutechance um 50 %."
+    },
+    "learn_elemental_artes": {
+      "name": "Elementartechniken",
+      "description": "Elementvarianten nach 50 Einsätzen\nohne Unisono-Attacke lernen.\nBeim Ausschalten vergisst die ganze Gruppe\ndiese Varianten."
+    },
+    "learn_both_arte_paths": {
+      "name": "T- und S-Techniken",
+      "description": "Beide Wege lernen. Stufen und nötige\nEinsätze bleiben gleich. Beim Ausschalten\nvergisst jede Figur die Techniken des\njeweils anderen Typs."
+    },
+    "display_mode": {
+      "name": "Anzeigemodus",
+      "description": "Fenster, randlos oder Vollbild wählen.\nÄnderungen werden sofort angezeigt.\nInnerhalb von 15 Sekunden bestätigen."
+    },
+    "resolution": {
+      "name": "Auflösung",
+      "description": "Mit Bestätigen Liste öffnen und Größe wählen.\nVorschau innerhalb von 15 Sekunden bestätigen.\nNativ entspricht der Bildschirmauflösung."
+    },
+    "vsync": {
+      "name": "VSync",
+      "description": "Bildausgabe mit dem Bildschirm abgleichen,\num Bildrisse zu vermeiden."
+    },
+    "experimental_high_fps": {
+      "name": "Hohe FPS (experimentell)",
+      "description": "Flüssigere Bewegungen über 60 FPS.\nKleine Grafikfehler sind möglich."
+    },
+    "graphics_backend": {
+      "name": "Grafik-API",
+      "description": "Zum Wechsel der Grafik-API das Spiel neu starten."
+    },
+    "anti_aliasing": {
+      "name": "Kantenglättung",
+      "description": "Mit Bestätigen Liste öffnen und Modus wählen.\nGlättet Kanten ohne zeitliche Unschärfe.\nMSAA und SMAA S2x erfordern eine passende GPU."
+    },
+    "controls": {
+      "name": "Tastenbelegung",
+      "description": "Tasten, Steuerkreuz und Sticks zuweisen.\nKombos in der Technikenliste festlegen."
+    }
+  },
+  "confirmations": {
+    "forget_elemental_artes": "Elementartechniken ausschalten?\nAlle Gruppenmitglieder vergessen\nihre erlernten Elementvarianten.\nFortfahren?",
+    "forget_arte_paths": "Beide T/S-Wege ausschalten?\nJede Figur vergisst die Techniken\ndes jeweils anderen Typs.\nFortfahren?",
+    "forget_artes": "Beide Lernoptionen ausschalten?\nJede Figur vergisst Elementvarianten\nund die Techniken des jeweils\nanderen Typs.\nFortfahren?"
+  },
+  "labels": {
+    "text_language": "Textsprache",
+    "text_language_help": "Die Sprache für Texte und Bilder\nändert sich beim Schließen dieses Menüs.",
+    "audio_language": "Sprachausgabe",
+    "audio_language_help": "Die Sprache der Stimmen ändert sich\nbeim Schließen dieses Menüs.",
+    "display_native": "Nativ",
+    "display_unsupported": "Die GPU unterstützt diese Auflösung nicht.",
+    "display_timeout": "Zurücksetzen in %d Sekunden.",
+    "display_keep": "Behalten",
+    "display_revert": "Zurücksetzen",
+    "backend_unavailable": "nicht verfügbar",
+    "backend_current": "Aktive Grafik-API %s",
+    "backend_unknown": "Unbekannt",
+    "backend_override": "WGPU_BACKEND hat Vorrang.",
+    "backend_saved": "Beim Verlassen des Menüs wird gespeichert.",
+    "keymap_capture": "Bestätigen loslassen. Eine Eingabe halten und wieder loslassen.",
+    "keymap_record": "Belegen",
+    "keymap_clear": "Löschen",
+    "keymap_defaults": "Standard",
+    "keymap_select": "Aktion wählen, um die Belegung zu ändern.",
+    "keymap_assigned": "Belegung gespeichert.",
+    "keymap_reset": "Standardbelegung wiederhergestellt.",
+    "keymap_single": "Nur eine Taste oder Stickrichtung wählen.",
+    "keymap_unsupported": "Eingabe nicht unterstützt. Eine andere Taste wählen.",
+    "keymap_exchange": "Zum Navigieren nötig. Erst eine freie Taste zuweisen, dann die Belegungen tauschen.",
+    "keymap_required": "Zum Navigieren nötig. Eine andere Taste zuweisen.",
+    "display_windowed": "Fenster",
+    "display_borderless": "Randlos",
+    "backend_automatic": "Automatisch",
+    "aa_off": "Aus",
+    "aa_smaa_low": "SMAA niedrig",
+    "aa_smaa_medium": "SMAA mittel",
+    "aa_smaa_high": "SMAA hoch",
+    "aa_smaa_ultra": "SMAA Ultra",
+    "action_confirm": "Bestätigen / Angriff",
+    "action_alternate": "Ring / Verteidigung",
+    "action_previous": "Zurück / Zauber verzögern",
+    "action_next": "Weiter / Ziel",
+    "action_skit": "Skit / Unisono-Attacke",
+    "action_start": "Pause / Details",
+    "action_move_down": "Nach unten bewegen",
+    "action_move_up": "Nach oben bewegen",
+    "action_order_left": "Navigation / Befehl links",
+    "action_order_right": "Navigation / Befehl rechts",
+    "action_order_cancel": "Abwärts / Befehle aufheben",
+    "action_order_up": "Navigation / Befehl oben",
+    "action_camera_left": "Kamera / Vorschau links",
+    "action_camera_right": "Kamera / Vorschau rechts",
+    "action_camera_down": "Kamera / Seite ab",
+    "action_camera_up": "Kamera / Seite auf",
+    "action_perspective": "Perspektive wechseln",
+    "action_fullscreen": "Vollbild umschalten",
+    "action_performance_overlay": "Leistungsanzeige",
+    "action_performance_snapshot": "Leistungsdaten speichern",
+    "action_speed_toggle": "Normales / doppeltes Tempo",
+    "action_pause": "Spiel pausieren / fortsetzen",
+    "action_skip_event": "Szene überspringen"
+  },
+  "delay_spell": "Zauber verzögern",
+  "audio_output": "Audioausgabe"
+}
