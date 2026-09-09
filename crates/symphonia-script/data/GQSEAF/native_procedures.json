@@ -1,0 +1,3889 @@
+{
+  "schema_version": 2,
+  "game": "Tales of Symphonia USA Rev 0 (GQSEAF)",
+  "dispatch_entry_count": 237,
+  "procedures": [
+    {
+      "opcode": 1,
+      "name": "jump",
+      "arguments": [],
+      "argument_types": [],
+      "control_flow": true,
+      "authoring_available": false
+    },
+    {
+      "opcode": 2,
+      "name": "call",
+      "arguments": [],
+      "argument_types": [],
+      "control_flow": true,
+      "authoring_available": false
+    },
+    {
+      "opcode": 3,
+      "name": "return",
+      "arguments": [],
+      "argument_types": [],
+      "control_flow": true,
+      "authoring_available": false
+    },
+    {
+      "opcode": 4,
+      "name": "branch_false",
+      "arguments": [],
+      "argument_types": [],
+      "control_flow": true,
+      "authoring_available": false
+    },
+    {
+      "opcode": 10,
+      "name": "close_dialogue",
+      "arguments": [
+        "slot"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 11,
+      "name": "expand_message",
+      "arguments": [
+        "message"
+      ],
+      "argument_types": [
+        "message_id"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 12,
+      "name": "configure_dialogue",
+      "arguments": [
+        "slot",
+        "flags",
+        "attachment",
+        "actor_id",
+        "x",
+        "y",
+        "primary_message",
+        "secondary_message"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "actor_id",
+        "i32",
+        "i32",
+        "message_id",
+        "message_id"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 13,
+      "name": "native_0d",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 14,
+      "name": "native_0e",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 15,
+      "name": "native_0f",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 16,
+      "name": "spawn_actor",
+      "arguments": [
+        "actor_id",
+        "x",
+        "y",
+        "z",
+        "yaw",
+        "resource_id",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 17,
+      "name": "native_11",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 18,
+      "name": "despawn_actor",
+      "arguments": [
+        "actor_id"
+      ],
+      "argument_types": [
+        "actor_id"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 19,
+      "name": "native_13",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 20,
+      "name": "set_actor_heading",
+      "arguments": [
+        "actor_id",
+        "value"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 21,
+      "name": "native_15",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 22,
+      "name": "move_actor",
+      "arguments": [
+        "actor_id",
+        "x",
+        "y",
+        "z",
+        "speed_or_duration"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 23,
+      "name": "native_17",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 24,
+      "name": "native_18",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 25,
+      "name": "set_actor_position",
+      "arguments": [
+        "actor_id",
+        "x",
+        "y",
+        "z"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 26,
+      "name": "native_1a",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 27,
+      "name": "native_1b",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 28,
+      "name": "get_actor_property",
+      "arguments": [
+        "actor_id",
+        "property"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 29,
+      "name": "set_actor_property",
+      "arguments": [
+        "actor_id",
+        "property",
+        "value"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 30,
+      "name": "native_1e",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 31,
+      "name": "native_1f",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13",
+        "arg14",
+        "arg15"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 32,
+      "name": "change_item_count",
+      "arguments": [
+        "item_id",
+        "amount"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "item_id",
+        "i32"
+      ],
+      "result_type": "bool"
+    },
+    {
+      "opcode": 33,
+      "name": "get_item_count",
+      "arguments": [
+        "item_id"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "item_id"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 34,
+      "name": "select_party_member",
+      "arguments": [
+        "member_or_mode"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 35,
+      "name": "native_23",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 36,
+      "name": "register_input_value",
+      "arguments": [
+        "input_value"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 37,
+      "name": "native_25",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 38,
+      "name": "native_26",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 39,
+      "name": "native_27",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 40,
+      "name": "set_actor_orientation",
+      "arguments": [
+        "actor_id",
+        "operation",
+        "value"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 41,
+      "name": "set_event_sound_bit",
+      "arguments": [
+        "packed_sound_bit"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 42,
+      "name": "native_2a",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 43,
+      "name": "native_2b",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 44,
+      "name": "native_2c",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 45,
+      "name": "native_2d",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 46,
+      "name": "native_2e",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 47,
+      "name": "native_2f",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 48,
+      "name": "native_30",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 49,
+      "name": "native_31",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 50,
+      "name": "create_script_record",
+      "arguments": [
+        "record_key",
+        "value_18",
+        "value_1a",
+        "value_1c",
+        "value_1e",
+        "value_20",
+        "value_22",
+        "value_24"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 51,
+      "name": "native_33",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 52,
+      "name": "native_34",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 53,
+      "name": "native_35",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 54,
+      "name": "native_36",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 55,
+      "name": "native_37",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 56,
+      "name": "native_38",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 57,
+      "name": "allocate_resource_instance",
+      "arguments": [
+        "resource_key"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "i32"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 58,
+      "name": "release_resource_instance",
+      "arguments": [
+        "instance"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32"
+      ]
+    },
+    {
+      "opcode": 59,
+      "name": "create_script_record_variant",
+      "arguments": [
+        "record_key",
+        "value_10",
+        "value_12",
+        "value_14",
+        "value_18",
+        "value_1a",
+        "value_1c",
+        "value_1e",
+        "value_20",
+        "value_22",
+        "value_24"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 60,
+      "name": "native_3c",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 61,
+      "name": "native_3d",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13",
+        "arg14",
+        "arg15",
+        "arg16"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 62,
+      "name": "native_3e",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 63,
+      "name": "native_3f",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 64,
+      "name": "change_field",
+      "arguments": [
+        "field_id",
+        "x",
+        "y",
+        "z",
+        "yaw"
+      ],
+      "argument_types": [
+        "field_id",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "yields": true,
+      "authoring_available": true
+    },
+    {
+      "opcode": 65,
+      "name": "native_41",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 66,
+      "name": "native_42",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 67,
+      "name": "native_43",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 68,
+      "name": "native_44",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 69,
+      "name": "native_45",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 70,
+      "name": "native_46",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 71,
+      "name": "native_47",
+      "arguments": [],
+      "argument_types": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 72,
+      "name": "native_48",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 73,
+      "name": "native_49",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 74,
+      "name": "native_4a",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 75,
+      "name": "native_4b",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 76,
+      "name": "native_4c",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 77,
+      "name": "native_4d",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 78,
+      "name": "native_4e",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 79,
+      "name": "set_effect_setting",
+      "arguments": [
+        "effect_index",
+        "selector",
+        "value0",
+        "value1",
+        "value2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 80,
+      "name": "audio_command",
+      "arguments": [
+        "command"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 81,
+      "name": "set_audio_fade",
+      "arguments": [
+        "selector",
+        "limit",
+        "amount"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 82,
+      "name": "play_sound_simple",
+      "arguments": [
+        "sound_id",
+        "raw_velocity"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "sound_id",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 83,
+      "name": "native_53",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 84,
+      "name": "request_field_transition",
+      "arguments": [
+        "field_or_resource_id"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 85,
+      "name": "native_55",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 86,
+      "name": "change_music",
+      "arguments": [
+        "music_id"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 87,
+      "name": "native_57",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 88,
+      "name": "native_58",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 89,
+      "name": "native_59",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 90,
+      "name": "native_5a",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 92,
+      "name": "native_5c",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 93,
+      "name": "finish_actor_action",
+      "arguments": [
+        "action_id"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 94,
+      "name": "native_5e",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 95,
+      "name": "native_5f",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 96,
+      "name": "disable_mapped_input",
+      "arguments": [],
+      "authoring_available": true,
+      "argument_types": []
+    },
+    {
+      "opcode": 97,
+      "name": "reset_event_state",
+      "arguments": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 98,
+      "name": "is_mapped_input_disabled",
+      "arguments": [],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [],
+      "result_type": "bool"
+    },
+    {
+      "opcode": 99,
+      "name": "set_transition_mode",
+      "arguments": [
+        "mode",
+        "duration"
+      ],
+      "argument_types": [
+        "int",
+        "int"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 100,
+      "name": "yield_command",
+      "arguments": [
+        "command",
+        "value"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "yields": true,
+      "authoring_available": true
+    },
+    {
+      "opcode": 101,
+      "name": "random_mod",
+      "arguments": [
+        "divisor"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 102,
+      "name": "show_choice",
+      "arguments": [
+        "slot",
+        "first_line",
+        "last_line",
+        "timeout",
+        "default_line"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "yields": true,
+      "authoring_available": true
+    },
+    {
+      "opcode": 103,
+      "name": "native_67",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 104,
+      "name": "set_event_bit",
+      "arguments": [
+        "bit"
+      ],
+      "argument_types": [
+        "event_bit"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 105,
+      "name": "clear_event_bit",
+      "arguments": [
+        "bit"
+      ],
+      "argument_types": [
+        "event_bit"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 106,
+      "name": "test_event_bit",
+      "arguments": [
+        "bit"
+      ],
+      "argument_types": [
+        "event_bit"
+      ],
+      "returns_value": true,
+      "result_type": "bool",
+      "authoring_available": true
+    },
+    {
+      "opcode": 107,
+      "name": "native_6b",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 108,
+      "name": "native_6c",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 109,
+      "name": "native_6d",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 110,
+      "name": "native_6e",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 111,
+      "name": "native_6f",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 112,
+      "name": "native_70",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 113,
+      "name": "native_71",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 114,
+      "name": "set_scenario_timer",
+      "arguments": [
+        "timer_id",
+        "value0",
+        "value1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 115,
+      "name": "native_73",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 116,
+      "name": "native_74",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 117,
+      "name": "native_75",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 118,
+      "name": "native_76",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 119,
+      "name": "adjust_character_affinity",
+      "arguments": [
+        "character_id",
+        "delta"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 120,
+      "name": "set_global_eab_eac",
+      "arguments": [
+        "value_eab",
+        "value_eac"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 121,
+      "name": "native_79",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 122,
+      "name": "native_7a",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 123,
+      "name": "native_7b",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 124,
+      "name": "native_7c",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 125,
+      "name": "discard_value",
+      "arguments": [
+        "value"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 126,
+      "name": "native_7e",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 127,
+      "name": "native_7f",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 128,
+      "name": "native_80",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 129,
+      "name": "native_81",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 130,
+      "name": "set_dialogue_slot_flag",
+      "arguments": [
+        "slot",
+        "operation",
+        "enabled"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "bool"
+      ]
+    },
+    {
+      "opcode": 131,
+      "name": "start_encounter",
+      "arguments": [
+        "encounter_id",
+        "enabled",
+        "skip_if_loaded"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "bool",
+        "bool"
+      ],
+      "yields": true
+    },
+    {
+      "opcode": 132,
+      "name": "native_84",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 133,
+      "name": "native_85",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 134,
+      "name": "native_86",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 135,
+      "name": "native_87",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 136,
+      "name": "native_88",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 137,
+      "name": "snapshot_input_state",
+      "arguments": [
+        "operation"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32"
+      ]
+    },
+    {
+      "opcode": 138,
+      "name": "native_8a",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 139,
+      "name": "native_8b",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 140,
+      "name": "native_8c",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 141,
+      "name": "native_8d",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 142,
+      "name": "get_scenario_timer_value",
+      "arguments": [
+        "timer_id"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 143,
+      "name": "native_8f",
+      "arguments": [],
+      "argument_types": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 144,
+      "name": "native_90",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 145,
+      "name": "native_91",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 146,
+      "name": "native_92",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 147,
+      "name": "stage_command",
+      "arguments": [
+        "command",
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 148,
+      "name": "stage_command_44",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 149,
+      "name": "native_95",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 150,
+      "name": "native_96",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 151,
+      "name": "native_97",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 152,
+      "name": "resolve_script_resource",
+      "arguments": [
+        "packed_resource"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 153,
+      "name": "native_99",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 154,
+      "name": "release_script_resource",
+      "arguments": [
+        "encoded_resource"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "i32"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 155,
+      "name": "configure_actor_animation",
+      "arguments": [
+        "actor_id",
+        "resource_id",
+        "resource_index",
+        "duration_or_frame",
+        "flags"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 156,
+      "name": "native_9c",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 157,
+      "name": "native_9d",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 158,
+      "name": "native_9e",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 159,
+      "name": "set_actor_animation_property",
+      "arguments": [
+        "actor_id",
+        "property",
+        "value"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 160,
+      "name": "select_camera",
+      "arguments": [
+        "camera"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 161,
+      "name": "set_camera_property",
+      "arguments": [
+        "property",
+        "value"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 162,
+      "name": "native_a2",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 163,
+      "name": "native_a3",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 164,
+      "name": "set_camera_transition_values",
+      "arguments": [
+        "value0",
+        "value1",
+        "value2",
+        "value3"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 165,
+      "name": "native_a5",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 166,
+      "name": "select_actor",
+      "arguments": [
+        "actor_id"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 167,
+      "name": "set_camera_position",
+      "arguments": [
+        "x",
+        "y",
+        "z"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 168,
+      "name": "configure_camera_parameters",
+      "arguments": [
+        "parameter0",
+        "parameter1",
+        "parameter2",
+        "parameter3",
+        "parameter4",
+        "parameter5",
+        "global_5c",
+        "global_60"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 169,
+      "name": "native_a9",
+      "arguments": [],
+      "argument_types": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 170,
+      "name": "native_aa",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 171,
+      "name": "native_ab",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 172,
+      "name": "configure_camera_auxiliary",
+      "arguments": [
+        "mode",
+        "unused",
+        "x",
+        "y",
+        "value0",
+        "value1"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 173,
+      "name": "native_ad",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 174,
+      "name": "native_ae",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 175,
+      "name": "native_af",
+      "arguments": [],
+      "argument_types": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 176,
+      "name": "measure_actor_geometry",
+      "arguments": [
+        "first_actor_id",
+        "second_actor_id",
+        "operation"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 177,
+      "name": "native_b1",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 178,
+      "name": "set_actor_mode",
+      "arguments": [
+        "actor_id",
+        "mode"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "actor_id",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 179,
+      "name": "set_actor_behavior",
+      "arguments": [
+        "actor_id",
+        "behavior"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 180,
+      "name": "get_actor_resource_index",
+      "arguments": [
+        "actor_id",
+        "resource_kind"
+      ],
+      "argument_types": [
+        "actor_id",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 181,
+      "name": "native_b5",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 182,
+      "name": "native_b6",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 183,
+      "name": "attach_actor_to_member",
+      "arguments": [
+        "actor_id",
+        "owner_id",
+        "member_index"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 184,
+      "name": "read_mapped_input",
+      "arguments": [
+        "player",
+        "mapping"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 185,
+      "name": "native_b9",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 186,
+      "name": "native_ba",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 187,
+      "name": "native_bb",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 188,
+      "name": "find_actor_animation",
+      "arguments": [
+        "actor_id",
+        "animation_resource_slot"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 189,
+      "name": "native_bd",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 190,
+      "name": "native_be",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 191,
+      "name": "native_bf",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13",
+        "arg14",
+        "arg15",
+        "arg16",
+        "arg17"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 192,
+      "name": "native_c0",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 193,
+      "name": "configure_actor_attachment",
+      "arguments": [
+        "actor_id",
+        "value",
+        "part_index",
+        "x",
+        "y",
+        "z",
+        "scale"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 194,
+      "name": "configure_actor_head_neck",
+      "arguments": [
+        "actor_id",
+        "neck_value",
+        "head_value",
+        "x",
+        "y",
+        "z",
+        "scale"
+      ],
+      "authoring_available": true,
+      "argument_types": [
+        "actor_id",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ]
+    },
+    {
+      "opcode": 195,
+      "name": "native_c3",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 196,
+      "name": "native_c4",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 197,
+      "name": "set_actor_animation",
+      "arguments": [
+        "actor_id",
+        "animation_id",
+        "loop_or_mode"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 198,
+      "name": "native_c6",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12",
+        "arg13",
+        "arg14",
+        "arg15",
+        "arg16",
+        "arg17",
+        "arg18",
+        "arg19",
+        "arg20"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 199,
+      "name": "native_c7",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 200,
+      "name": "native_c8",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 201,
+      "name": "native_c9",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 202,
+      "name": "native_ca",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 203,
+      "name": "native_cb",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 204,
+      "name": "native_cc",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 205,
+      "name": "native_cd",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 206,
+      "name": "stage_command_54",
+      "arguments": [
+        "arg1",
+        "arg0",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6"
+      ],
+      "returns_value": true,
+      "authoring_available": true,
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "result_type": "i32"
+    },
+    {
+      "opcode": 207,
+      "name": "native_cf",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 208,
+      "name": "native_d0",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 209,
+      "name": "set_effect_property",
+      "arguments": [
+        "effect_handle",
+        "property",
+        "value"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 210,
+      "name": "native_d2",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 211,
+      "name": "create_effect_object",
+      "arguments": [
+        "resource_group",
+        "resource_id",
+        "x",
+        "y",
+        "z",
+        "scale_x",
+        "scale_y",
+        "scale_z",
+        "duration",
+        "layer",
+        "rotation_x",
+        "rotation_y",
+        "flags",
+        "variant"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 212,
+      "name": "native_d4",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 213,
+      "name": "native_d5",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10",
+        "arg11",
+        "arg12"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 214,
+      "name": "native_d6",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 215,
+      "name": "motion_command",
+      "arguments": [
+        "operation",
+        "x_or_value",
+        "y_or_value",
+        "z_or_value",
+        "speed_or_duration",
+        "auxiliary"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 216,
+      "name": "native_d8",
+      "arguments": [],
+      "argument_types": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 217,
+      "name": "native_d9",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 218,
+      "name": "native_da",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 219,
+      "name": "native_db",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 220,
+      "name": "native_dc",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 221,
+      "name": "native_dd",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+        "arg8",
+        "arg9",
+        "arg10"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 222,
+      "name": "native_de",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 223,
+      "name": "native_df",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 224,
+      "name": "play_sound",
+      "arguments": [
+        "sound_id",
+        "raw_velocity",
+        "channel",
+        "note"
+      ],
+      "argument_types": [
+        "sound_id",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 225,
+      "name": "configure_input_binding",
+      "arguments": [
+        "binding_index",
+        "operation",
+        "value"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 226,
+      "name": "native_e2",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 227,
+      "name": "native_e3",
+      "arguments": [],
+      "argument_types": [],
+      "authoring_available": true
+    },
+    {
+      "opcode": 228,
+      "name": "native_e4",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 229,
+      "name": "native_e5",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 230,
+      "name": "native_e6",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 231,
+      "name": "native_e7",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 232,
+      "name": "native_e8",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 233,
+      "name": "run_resource_callback",
+      "arguments": [
+        "resource_handle"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 234,
+      "name": "native_ea",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 235,
+      "name": "native_eb",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 236,
+      "name": "native_ec",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 237,
+      "name": "native_ed",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 238,
+      "name": "native_ee",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 240,
+      "name": "native_f0",
+      "arguments": [],
+      "argument_types": [],
+      "returns_value": true,
+      "result_type": "i32",
+      "authoring_available": true
+    },
+    {
+      "opcode": 241,
+      "name": "native_f1",
+      "arguments": [
+        "arg0",
+        "arg1"
+      ],
+      "argument_types": [
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 242,
+      "name": "native_f2",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 243,
+      "name": "native_f3",
+      "arguments": [
+        "arg0"
+      ],
+      "argument_types": [
+        "i32"
+      ],
+      "authoring_available": true
+    },
+    {
+      "opcode": 244,
+      "name": "native_f4",
+      "arguments": [
+        "arg0",
+        "arg1",
+        "arg2"
+      ],
+      "argument_types": [
+        "i32",
+        "i32",
+        "i32"
+      ],
+      "authoring_available": true
+    }
+  ]
+}
