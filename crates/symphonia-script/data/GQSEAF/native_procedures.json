@@ -97,12 +97,12 @@
     },
     {
       "opcode": 14,
-      "name": "native_0e",
+      "name": "create_save_point",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3"
+        "x",
+        "y",
+        "z",
+        "reserved"
       ],
       "argument_types": [
         "i32",
@@ -110,6 +110,7 @@
         "i32",
         "i32"
       ],
+      "returns_value": false,
       "authoring_available": true
     },
     {
@@ -135,8 +136,8 @@
         "z",
         "yaw",
         "resource_id",
-        "arg6",
-        "arg7"
+        "movement_kind",
+        "speed_or_emote_duration"
       ],
       "argument_types": [
         "actor_id",
@@ -518,7 +519,7 @@
     },
     {
       "opcode": 39,
-      "name": "native_27",
+      "name": "find_party_member",
       "arguments": [
         "arg0"
       ],
@@ -546,9 +547,9 @@
     },
     {
       "opcode": 41,
-      "name": "set_event_sound_bit",
+      "name": "learn_title",
       "arguments": [
-        "packed_sound_bit"
+        "packed_title"
       ],
       "argument_types": [
         "i32"
@@ -557,11 +558,13 @@
     },
     {
       "opcode": 42,
-      "name": "native_2a",
+      "name": "get_title",
       "arguments": [
-        "arg0"
+        "character",
+        "packed_title"
       ],
       "argument_types": [
+        "i32",
         "i32"
       ],
       "returns_value": true,
@@ -932,10 +935,10 @@
     },
     {
       "opcode": 63,
-      "name": "native_3f",
+      "name": "control_event",
       "arguments": [
-        "arg0",
-        "arg1"
+        "event_handle",
+        "command"
       ],
       "argument_types": [
         "i32",
@@ -1097,21 +1100,21 @@
     },
     {
       "opcode": 75,
-      "name": "native_4b",
+      "name": "create_overlay",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10",
-        "arg11",
-        "arg12"
+        "actor_id",
+        "resource",
+        "x",
+        "y",
+        "width",
+        "height",
+        "angle",
+        "red",
+        "green",
+        "blue",
+        "alpha",
+        "fade_in_ticks",
+        "depth_or_caption_hold"
       ],
       "argument_types": [
         "i32",
@@ -1153,12 +1156,12 @@
     },
     {
       "opcode": 77,
-      "name": "native_4d",
+      "name": "set_trigger_metadata",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3"
+        "record_key",
+        "value_10",
+        "value_12",
+        "value_14"
       ],
       "argument_types": [
         "i32",
@@ -1166,6 +1169,7 @@
         "i32",
         "i32"
       ],
+      "returns_value": false,
       "authoring_available": true
     },
     {
@@ -1286,9 +1290,9 @@
     },
     {
       "opcode": 86,
-      "name": "change_music",
+      "name": "play_movie",
       "arguments": [
-        "music_id"
+        "media_id"
       ],
       "argument_types": [
         "i32"
@@ -1297,7 +1301,7 @@
     },
     {
       "opcode": 87,
-      "name": "native_57",
+      "name": "create_portrait",
       "arguments": [
         "arg0",
         "arg1",
@@ -1332,7 +1336,7 @@
     },
     {
       "opcode": 88,
-      "name": "native_58",
+      "name": "load_portrait",
       "arguments": [
         "arg0"
       ],
@@ -1345,7 +1349,7 @@
     },
     {
       "opcode": 89,
-      "name": "native_59",
+      "name": "wait_media_position",
       "arguments": [
         "arg0"
       ],
@@ -1403,7 +1407,7 @@
     },
     {
       "opcode": 94,
-      "name": "native_5e",
+      "name": "scale_portrait",
       "arguments": [
         "arg0",
         "arg1",
@@ -1973,11 +1977,11 @@
     },
     {
       "opcode": 131,
-      "name": "start_encounter",
+      "name": "play_skit",
       "arguments": [
-        "encounter_id",
-        "enabled",
-        "skip_if_loaded"
+        "skit_id",
+        "skippable",
+        "repeat_if_seen"
       ],
       "authoring_available": true,
       "argument_types": [
@@ -2039,7 +2043,7 @@
     },
     {
       "opcode": 136,
-      "name": "native_88",
+      "name": "forget_recipe",
       "arguments": [
         "arg0"
       ],
@@ -2137,7 +2141,7 @@
     },
     {
       "opcode": 144,
-      "name": "native_90",
+      "name": "actor_exists",
       "arguments": [
         "arg0"
       ],
@@ -2257,22 +2261,22 @@
     },
     {
       "opcode": 150,
-      "name": "native_96",
+      "name": "create_area_trigger",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10",
-        "arg11",
-        "arg12",
-        "arg13"
+        "record_key",
+        "x0",
+        "y0",
+        "z0",
+        "x1",
+        "y1",
+        "z1",
+        "x2",
+        "y2",
+        "z2",
+        "x3",
+        "y3",
+        "z3",
+        "height"
       ],
       "argument_types": [
         "i32",
@@ -2290,6 +2294,7 @@
         "i32",
         "i32"
       ],
+      "returns_value": false,
       "authoring_available": true
     },
     {
@@ -2445,9 +2450,9 @@
     },
     {
       "opcode": 162,
-      "name": "native_a2",
+      "name": "get_camera_property",
       "arguments": [
-        "arg0"
+        "property"
       ],
       "argument_types": [
         "i32"
@@ -3144,7 +3149,7 @@
     },
     {
       "opcode": 199,
-      "name": "native_c7",
+      "name": "has_recipe",
       "arguments": [
         "arg0"
       ],
@@ -3157,7 +3162,7 @@
     },
     {
       "opcode": 200,
-      "name": "native_c8",
+      "name": "learn_recipe",
       "arguments": [
         "arg0"
       ],
@@ -3817,14 +3822,15 @@
     },
     {
       "opcode": 238,
-      "name": "native_ee",
+      "name": "preview_skit",
       "arguments": [
-        "arg0"
+        "skit_id"
       ],
       "argument_types": [
         "i32"
       ],
-      "authoring_available": true
+      "authoring_available": true,
+      "yields": true
     },
     {
       "opcode": 240,
@@ -3837,7 +3843,7 @@
     },
     {
       "opcode": 241,
-      "name": "native_f1",
+      "name": "set_portrait_talking",
       "arguments": [
         "arg0",
         "arg1"
@@ -3872,7 +3878,7 @@
     },
     {
       "opcode": 244,
-      "name": "native_f4",
+      "name": "set_skit_subtitle",
       "arguments": [
         "arg0",
         "arg1",
