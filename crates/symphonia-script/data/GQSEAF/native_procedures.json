@@ -1174,12 +1174,12 @@
     },
     {
       "opcode": 78,
-      "name": "native_4e",
+      "name": "set_touch_trigger_metadata",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3"
+        "record_key",
+        "action_hint",
+        "preload_hint",
+        "destination_hint"
       ],
       "argument_types": [
         "i32",
@@ -1187,6 +1187,7 @@
         "i32",
         "i32"
       ],
+      "returns_value": false,
       "authoring_available": true
     },
     {
@@ -1531,13 +1532,15 @@
     },
     {
       "opcode": 103,
-      "name": "native_67",
+      "name": "open_menu",
       "arguments": [
-        "arg0"
+        "selector"
       ],
       "argument_types": [
         "i32"
       ],
+      "returns_value": true,
+      "yields": true,
       "authoring_available": true
     },
     {
@@ -2463,12 +2466,12 @@
     },
     {
       "opcode": 163,
-      "name": "native_a3",
+      "name": "set_camera_eye",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3"
+        "mode",
+        "x",
+        "y",
+        "z"
       ],
       "argument_types": [
         "i32",
@@ -2476,6 +2479,7 @@
         "i32",
         "i32"
       ],
+      "returns_value": false,
       "authoring_available": true
     },
     {
@@ -2563,9 +2567,11 @@
     },
     {
       "opcode": 169,
-      "name": "native_a9",
+      "name": "reset_camera_bounds",
       "arguments": [],
       "argument_types": [],
+      "returns_value": false,
+      "yields": false,
       "authoring_available": true
     },
     {
