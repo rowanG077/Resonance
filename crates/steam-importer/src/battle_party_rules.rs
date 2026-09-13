@@ -1,0 +1,504 @@
+//! Party profiles and policies directly into the shared named rules document.
+use crate::{
+    audio_effects, battle_profiles, battle_voices, characters, package::Package, pe, recoil,
+    source::Source, techniques,
+};
+use anyhow::{Context, Result, ensure};
+use resonance_content::{
+    battle_action::{ActionPose, TargetPolicy},
+    battle_martial, battle_profile as profile,
+    battle_rules::{self, Party},
+    battle_voice::Sound,
+    strategy::TechniqueStrategy,
+};
+use resonance_importer::{authoring::read_json, battle_party_rules as shared, output};
+use std::{collections::BTreeMap, path::Path};
+use symphonia_constants::{ExSkillId, ItemId, MartialActionId, PartyCharacterId};
+
+pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+    let image = source.executable.as_ref();
+    let usual = source.require("btlusual.pac")?;
+    let durations = Package::parse(&usual)?
+        .member(12)?
+        .context("missing casting voice durations")?;
+    let table = read(image, library, durations)?;
+    table.validate()?;
+    output::write_files(library, shared::profile_files(&table)?)?;
+    output::json(&library.join(battle_rules::PARTY), &table.common)
+}
+
+pub(crate) fn localized(english: &Path, stage: &Path) -> Result<()> {
+    let mut rules: Party = read_json(english, battle_rules::PARTY)?;
+    rules.lethal_rescue_names = rescue_names(stage)?.into();
+    output::json(&stage.join(battle_rules::PARTY), &rules)
+}
+
+/// Party strategies, enemy defaults and individual action overrides share
+/// the same target functions. Self-targeting bypasses the table entirely.
+pub(crate) fn target_policy(image: &pe::Image, index: u8) -> Result<TargetPolicy> {
+    if index == image.byte(0x4338eb)? {
+        return Ok(TargetPolicy::SelfTarget);
+    }
+    let table = pe::word(image.slice(0x4338fa, 7)?, 3)?;
+    Ok(
+        match pe::word(image.slice(table, 12 * 4)?, usize::from(index) * 4)? {
+            0x447ac0 => TargetPolicy::Nearest,
+            0x447be0 => TargetPolicy::Farthest,
+            0x447cf0 => TargetPolicy::Leader,
+            0x447d10 => TargetPolicy::Spread,
+            0x448260 => TargetPolicy::Flying,
+            0x448420 => TargetPolicy::Casting,
+            0x447e90 => TargetPolicy::LowestHp,
+            0x447f80 => TargetPolicy::Protect,
+            0x448110 => TargetPolicy::Random,
+            0x448170 => TargetPolicy::NearestIncapacitated,
+            handler => anyhow::bail!("unknown battle target handler {handler:#x}"),
+        },
+    )
+}
+
+/// Steam constructs these nine-byte columns on the stack.
+fn party_column(image: &pe::Image, first: u32, second: u32, last: u32) -> Result<[u8; 9]> {
+    let mut result = [0; 9];
+    result[..4].copy_from_slice(image.slice(first, 4)?);
+    result[4..8].copy_from_slice(image.slice(second, 4)?);
+    result[8] = image.byte(last)?;
+    Ok(result)
+}
+
+/// The guard callback indexes one effect byte (0x407f2c) and one voice
+/// halfword (0x408110) per owner. The final voice is initialized through DX.
+fn guard_voice(image: &pe::Image, index: usize) -> Result<Option<Sound>> {
+    let selector = if index == 8 {
+        pe::half(image.slice(0x407de5, 2)?, 0)?
+    } else {
+        let row = image.slice(0x407e1c + (index / 2) as u32 * 8, 8)?;
+        pe::half(row, 4 + index % 2 * 2)?
+    };
+    battle_voices::sound(u32::from(selector))
+}
+
+/// The hidden commands are selected by the executable, outside the learning table.
+fn finishers(image: &pe::Image, owner: PartyCharacterId) -> Result<Vec<battle_rules::Finisher>> {
+    use crate::techniques::source_key as arte;
+    use battle_rules::{Finisher, FinisherCondition::*, FinisherTrigger::*};
+
+    let word = |at| pe::word(image.slice(at, 4)?, 0);
+    let uses = |at| -> Result<u16> {
+        let compare = image.slice(at, 5)?;
+        ensure!(
+            compare[..3] == [0x66, 0x83, 0xf8] && compare[4] == 0x7c,
+            "finisher training check changed at {at:#x}"
+        );
+        Ok(u16::from(compare[3]))
+    };
+    let rule = |output, trigger| -> Result<Finisher> {
+        Ok(Finisher {
+            output: arte(output)?,
+            trigger,
+            event_flag: match owner {
+                PartyCharacterId::Lloyd => Some(image.byte(0x47605e)?.into()),
+                PartyCharacterId::Presea => Some(image.byte(0x476980)?.into()),
+                PartyCharacterId::Regal => Some(word(0x43484e)?.try_into()?),
+                _ => None,
+            },
+            minimum_story: None,
+            learn_on_victory: None,
+        })
+    };
+    Ok(match owner {
+        PartyCharacterId::Colette => {
+            let input = arte(word(0x4259ff)?)?;
+            // After both training checks, Steam tests the low bits of the roll for zero.
+            let one_in = u16::from(image.byte(0x425a3b)?) + 1;
+            ensure!(
+                one_in.is_power_of_two(),
+                "unknown Holy Judgment chance mask"
+            );
+            vec![rule(
+                word(0x425a67)?,
+                ChanceCast {
+                    required_uses: [
+                        (input.clone(), uses(0x425a0a)?),
+                        (arte(word(0x425a11)?)?, uses(0x425a1c)?),
+                    ]
+                    .into(),
+                    input,
+                    one_in,
+                },
+            )?]
+        }
+        PartyCharacterId::Genis => vec![rule(
+            word(0x425acc)?,
+            OverlimitCast {
+                input: arte(word(0x425a99)?)?,
+                uses: uses(0x425aa4)?,
+            },
+        )?],
+        PartyCharacterId::Raine => {
+            // Sacred Light checks action selectors rather than arte IDs.
+            let actions = crate::techniques::primary_actions(image)?;
+            let mut rules = vec![rule(
+                word(0x425b73)?,
+                OverlimitCast {
+                    input: arte(word(0x425b20)?)?,
+                    uses: uses(0x425b2b)?,
+                },
+            )?];
+            for selector in [word(0x425b90)?, word(0x425b9a)?] {
+                let input = actions
+                    .get(&u16::try_from(selector)?)
+                    .context("missing Sacred Light spell selector")?;
+                rules.push(rule(
+                    word(0x425bfc)?,
+                    OverlimitCast {
+                        input: crate::techniques::logical_key((*input).into())?,
+                        uses: uses(0x425bb1)?,
+                    },
+                )?);
+            }
+            rules
+        }
+        PartyCharacterId::Zelos => {
+            let judgment = word(0x425c35)?;
+            let mut binds = rule(
+                word(0x476adb)?,
+                OverlimitAttack {
+                    input: arte(word(0x476a9f)?)?,
+                    uses: uses(0x476ab2)?,
+                    condition: LowHp {
+                        maximum_hp_percent: image.byte(0x476ace)?,
+                    },
+                },
+            )?;
+            // 0x40ebdb requests the award. Victory grants it at 0x47f47d.
+            binds.learn_on_victory = Some(arte(image.byte(0x47f49e)?.into())?);
+            binds.minimum_story = Some(word(0x476a8a)? as i32);
+            let mut divine = rule(
+                word(0x425c94)?,
+                OverlimitCast {
+                    input: arte(judgment)?,
+                    uses: uses(0x425c49)?,
+                },
+            )?;
+            divine.minimum_story = Some(word(0x425c2e)? as i32);
+            vec![binds, divine]
+        }
+        PartyCharacterId::Presea => {
+            let beast = arte(word(0x4769a1)?)?;
+            // The LEA at 0x476a08 reuses ECX from the training comparison.
+            let training = word(0x4769ff)?;
+            let output = training.wrapping_add_signed(i32::from(image.byte(0x476a0a)? as i8));
+            vec![
+                rule(
+                    output,
+                    OverlimitAttack {
+                        input: beast.clone(),
+                        uses: training.try_into()?,
+                        condition: LastSurvivorStrongCharge {
+                            maximum_hp_percent: image.byte(0x4769ef)?,
+                        },
+                    },
+                )?,
+                rule(
+                    word(0x476a2a)?,
+                    OverlimitAttack {
+                        input: beast,
+                        uses: uses(0x476a23)?,
+                        condition: Charged,
+                    },
+                )?,
+            ]
+        }
+        PartyCharacterId::Regal => vec![rule(
+            word(0x4348a6)?,
+            OverlimitAttack {
+                input: arte(word(0x434868)?)?,
+                uses: uses(0x43487a)?,
+                condition: GroundAntiAirAerialCombo,
+            },
+        )?],
+        PartyCharacterId::Lloyd => vec![rule(
+            word(0x476083)?,
+            Buttons {
+                hp_below_percent: image.byte(0x47607b)?,
+                weapon: Some(crate::items::source_key(word(0x47604e)?)?),
+                item: None,
+                unless_equipped: None,
+            },
+        )?],
+        PartyCharacterId::Kratos => {
+            // The inventory test indexes the party's item counts directly.
+            let ring = word(0x47609c)?
+                .checked_sub(0xf5d)
+                .context("invalid finisher item offset")?;
+            vec![rule(
+                word(0x4760cc)?,
+                Buttons {
+                    hp_below_percent: image.byte(0x4760b6)?,
+                    weapon: None,
+                    item: Some(crate::items::source_key(ring)?),
+                    unless_equipped: Some((
+                        characters::source_key(image.byte(0x4760be)?.into())?,
+                        crate::items::source_key(word(0x4760d8)?)?,
+                    )),
+                },
+            )?]
+        }
+        _ => Vec::new(),
+    })
+}
+
+fn chant(image: &pe::Image) -> Result<Vec<(u16, ActionPose)>> {
+    let rows = image.slice(0x8e9dc8, 48)?;
+    ensure!(
+        pe::half(rows, 36)? == 0xfffe && rows[38..].iter().all(|&v| v == 0),
+        "invalid chant termination"
+    );
+    rows[..36]
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let rate = f32::from_bits(pe::word(row, 8)?);
+            let repeat = row[6] & 0x40 != 0;
+            ensure!(
+                row[4..6] == [0, 0]
+                    && row[6] & !0x40 == 8
+                    && row[7] == 255
+                    && rate > 0.
+                    && repeat == (index == 2),
+                "unsupported chant pose"
+            );
+            Ok((
+                pe::half(row, 0)?
+                    .checked_add(index as u16)
+                    .context("chant time overflow")?,
+                ActionPose {
+                    clip: u16::from(row[2]),
+                    start: 0.,
+                    end: None,
+                    rate,
+                    blend: row[3],
+                    repeat,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn rescue_names(library: &Path) -> Result<[String; 5]> {
+    let caption = |text: &serde_json::Value| -> Result<String> {
+        Ok(text["name"]
+            .as_str()
+            .context("missing rescue caption")?
+            .into())
+    };
+    let skill = |id: ExSkillId| -> Result<String> {
+        let key = crate::ex_skills::source_key(id.into())?;
+        let skill: resonance_content::ex_skills::Skill = read_json(library, &key.entry_path())?;
+        caption(&skill.text)
+    };
+    let item = |id: ItemId| -> Result<String> {
+        let key = crate::items::source_key(id.into())?;
+        let item: resonance_content::items::Entry = read_json(library, &key.entry_path())?;
+        caption(&item.text)
+    };
+    Ok([
+        skill(ExSkillId::AngelsTear)?,
+        skill(ExSkillId::Revive)?,
+        skill(ExSkillId::Resurrect)?,
+        item(ItemId::ReviveRing)?,
+        item(ItemId::ReverseDoll)?,
+    ])
+}
+
+fn read(image: &pe::Image, library: &Path, durations: &[u8]) -> Result<profile::Table> {
+    let records = battle_profiles::party(image)?;
+    let audio = resonance_importer::battle_audio::sound_keys(library)?;
+    let columns = recoil::strategy_defaults(image)?;
+    let mut death_voice_pairs = Vec::new();
+    for index in 0..7u32 {
+        let code = image.slice(0x4310c3 + index * 8, 8)?;
+        ensure!(
+            code[..4] == [0xc7, 0x44, 0x24, 0x20 + index as u8 * 4],
+            "death voice pairs changed"
+        );
+        for &[first, second] in code[4..].as_chunks::<2>().0 {
+            death_voice_pairs.push([
+                characters::source_key(first.into())?,
+                characters::source_key(second.into())?,
+            ]);
+        }
+    }
+    let cue = |address| audio_effects::id(audio_effects::selector(image, address)?);
+    let slash = cue(0x4658fa)?;
+    let blunt = cue(0x465907)?;
+    // After choosing a neutral party hit, the executable skips weapon overrides
+    // for projectiles (volume flag 0x1000 passed at 0x4650a2).
+    let mut weapon_contact_sounds = BTreeMap::new();
+    for address in [0x4659db, 0x4659e8, 0x4659f7] {
+        let code = image.slice(address, 15)?;
+        let weapon = pe::word(code, 1)?;
+        // Two selectors form the cue relative to the compared item ID with LEA.
+        let cue = match (code[0], &code[10..]) {
+            (0xb9, [0x8d, 0x79, offset, ..]) => {
+                (weapon as i32 + i32::from(*offset as i8)).try_into()?
+            }
+            (0xba, [0xbf, ..]) => pe::word(code, 11)?.try_into()?,
+            _ => anyhow::bail!("weapon contact cue changed at {address:#x}"),
+        };
+        weapon_contact_sounds.insert(
+            crate::items::source_key(weapon)?,
+            audio(Sound::Cue(audio_effects::id(cue)?))?,
+        );
+    }
+    ensure!(
+        image.slice(0x4659ad, 8)? == [0x0f, 0xb7, 0x3c, 0x55, 0x50, 0x91, 0x91, 0],
+        "elemental contact table changed"
+    );
+    let elements: [resonance_content::sound::Key; 8] = (1..=8)
+        .map(|index| {
+            let id = pe::half(image.slice(0x919150, 20)?, index * 2)?;
+            audio(Sound::Cue(audio_effects::id(id)?))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .unwrap();
+    ensure!(
+        image.slice(0x488ea9, 7)? == [0x8d, 0x04, 0x85, 0x5c, 0x93, 0x91, 0],
+        "item offset table changed"
+    );
+    let item_use_offsets: [[f32; 3]; 9] = image
+        .slice(0x919368, 9 * 12)?
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|row| {
+            Ok([
+                f32::from_bits(pe::word(row, 8)?),
+                f32::from_bits(pe::word(row, 4)?),
+                f32::from_bits(pe::word(row, 0)?),
+            ])
+        })
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .unwrap();
+    let targets: [TargetPolicy; 8] = (1..=8)
+        .map(|index| target_policy(image, index))
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .unwrap();
+    let tp = party_column(image, 0x42e074, 0x42e07b, 0x42e082)?;
+    let healing = party_column(image, 0x42eba3, 0x42ebaa, 0x42eb98)?;
+    let buffs = party_column(image, 0x42ebb4, 0x42ebbb, 0x42ebc2)?;
+    let idle = party_column(image, 0x42f3ac, 0x42f3b3, 0x42f3a4)?;
+    let limits: [_; 9] = std::array::from_fn(|i| profile::CompanionLimits {
+        tp_reserve_percent: tp[i],
+        healing_threshold_percent: healing[i],
+        buff_max_level_advantage: buffs[i] as i8,
+        idle_tp_reserve_percent: idle[i],
+    });
+    for limit in limits {
+        limit.validate()?;
+    }
+    let native_normals = read_json(library, battle_rules::NORMAL_ATTACKS)?;
+    let martial_attacks: battle_martial::Catalogue =
+        read_json(library, battle_rules::MARTIAL_ATTACKS)?;
+    let guard_effects = party_column(image, 0x407e0c, 0x407e14, 0x407e02)?;
+    let guard_sound = audio(Sound::Cue(cue(0x4080d5)?))?;
+    let casting = battle_voices::casting_policies(image, library, durations)?;
+    let overlimit = battle_voices::overlimit(image)?;
+    let contacts = [
+        slash, slash, blunt, blunt, blunt, slash, slash, blunt, slash,
+    ];
+    ensure!(
+        records.len() == PartyCharacterId::ALL.len() && casting.len() == records.len(),
+        "incomplete party profiles"
+    );
+    let mut members = BTreeMap::new();
+    for (original, (profile, casting_voices)) in PartyCharacterId::ALL
+        .into_iter()
+        .zip(records.into_iter().zip(casting))
+    {
+        let index = original.index();
+        // The learning list binds each owner's own arte to the same guard action.
+        let guard = martial_attacks
+            .bindings
+            .iter()
+            .find_map(|(&arte, owners)| {
+                let binding = owners.get(&original.raw())?;
+                (binding.member == MartialActionId::Guardian.raw()).then_some(arte)
+            })
+            .with_context(|| format!("missing guard for {original:?}"))?;
+        members.insert(
+            characters::source_key(original.into())?,
+            battle_rules::Character {
+                finishers: finishers(image, original)?,
+                profile: profile.try_map(&audio)?,
+                body_collider: shared::body_collider(original),
+                default_strategy: battle_rules::Strategy::from_ids(std::array::from_fn(|kind| {
+                    columns[kind * 10 + index]
+                }))?,
+                normal_attacks: shared::normal_attacks(&native_normals, original)?,
+                special_guard: Some(battle_rules::SpecialGuard {
+                    arte: techniques::logical_key(guard.into())?,
+                    effect: guard_effects[index].into(),
+                    sound: guard_sound.clone(),
+                    voice: guard_voice(image, index)?.map(&audio).transpose()?,
+                }),
+                chant_sequence: if original == PartyCharacterId::Genis {
+                    chant(image)?
+                } else {
+                    Vec::new()
+                },
+                casting_voices,
+                contact_sound: audio(Sound::Cue(contacts[index]))?,
+                overlimit_voice: overlimit[index].map(&audio).transpose()?,
+                item_use_offset: item_use_offsets[index],
+            },
+        );
+    }
+    Ok(profile::Table {
+        members,
+        native_normals: native_normals.into(),
+        martial_attacks: martial_attacks.into(),
+        native_openers: Default::default(),
+        common: Party {
+            target_strategies: TargetPolicy::PARTY.into_iter().zip(targets).collect(),
+            technique_strategies: TechniqueStrategy::ALL
+                .into_iter()
+                .map(|kind| (kind, limits[kind as usize]))
+                .collect(),
+            companion_positioning: profile::CompanionPositioning {
+                idle_arrival_distance: image.float(0x72f838)?,
+                formation_radius: image.double_as_float(0x883028)?,
+                formation_occupancy_unit: image.double_as_float(0x882968)?,
+                // Steam advances the counter by two ticks per update at 0x4858b6.
+                approach_timeout_ticks: pe::half(image.slice(0x485bdc, 2)?, 0)?,
+            },
+            companion_normal_selection: profile::CompanionNormalSelection {
+                airborne_target_height: image.double_as_float(0x882968)?,
+                colette_melee_gap: image.float(0x72f400)?,
+            },
+            entry: profile::Entry {
+                // The entry clips pass a 60 Hz rate, doubled for playback at 0x4409d4.
+                replacement_motion_rate: image.float(0x72f3b8)?,
+                fade_color: image.slice(0x47e512, 3)?.try_into()?,
+            },
+            death_voice_pairs,
+            affinity_voice: Some(battle_rules::AffinityVoice {
+                center: characters::source_key(PartyCharacterId::Lloyd.into())?,
+                among: PartyCharacterId::ALL
+                    .into_iter()
+                    .filter(|&id| id != PartyCharacterId::Lloyd)
+                    .map(|id| characters::source_key(id.into()))
+                    .collect::<Result<_>>()?,
+            }),
+            elemental_contact_sounds: elements.into(),
+            weapon_contact_sounds,
+            lethal_rescue_names: rescue_names(library)?.into(),
+        },
+    })
+}
