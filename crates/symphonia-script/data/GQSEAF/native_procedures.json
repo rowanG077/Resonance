@@ -115,16 +115,18 @@
     },
     {
       "opcode": 15,
-      "name": "native_0f",
+      "name": "start_enemy_battle",
       "arguments": [
-        "arg0",
-        "arg1"
+        "actor_id",
+        "defeat_policy"
       ],
       "argument_types": [
-        "i32",
+        "actor_id",
         "i32"
       ],
-      "authoring_available": true
+      "authoring_available": true,
+      "returns_value": true,
+      "result_type": "i32"
     },
     {
       "opcode": 16,
@@ -272,7 +274,7 @@
     },
     {
       "opcode": 24,
-      "name": "native_18",
+      "name": "move_actor_relative",
       "arguments": [
         "arg0",
         "arg1",
@@ -308,13 +310,13 @@
     },
     {
       "opcode": 26,
-      "name": "native_1a",
+      "name": "face_actor_after_movement",
       "arguments": [
-        "arg0",
-        "arg1"
+        "actor_id",
+        "heading_degrees"
       ],
       "argument_types": [
-        "i32",
+        "actor_id",
         "i32"
       ],
       "authoring_available": true
@@ -364,7 +366,7 @@
     },
     {
       "opcode": 30,
-      "name": "native_1e",
+      "name": "set_actor_path_point",
       "arguments": [
         "arg0",
         "arg1",
@@ -385,7 +387,7 @@
     },
     {
       "opcode": 31,
-      "name": "native_1f",
+      "name": "spawn_enemy_actor",
       "arguments": [
         "arg0",
         "arg1",
@@ -478,7 +480,7 @@
     },
     {
       "opcode": 36,
-      "name": "register_input_value",
+      "name": "add_party_member",
       "arguments": [
         "input_value"
       ],
@@ -573,7 +575,7 @@
     },
     {
       "opcode": 43,
-      "name": "native_2b",
+      "name": "get_equipped_item",
       "arguments": [
         "arg0",
         "arg1"
@@ -588,7 +590,7 @@
     },
     {
       "opcode": 44,
-      "name": "native_2c",
+      "name": "equip_item",
       "arguments": [
         "arg0",
         "arg1"
@@ -601,7 +603,7 @@
     },
     {
       "opcode": 45,
-      "name": "native_2d",
+      "name": "unequip_item",
       "arguments": [
         "arg0",
         "arg1"
@@ -614,7 +616,7 @@
     },
     {
       "opcode": 46,
-      "name": "native_2e",
+      "name": "learn_technique",
       "arguments": [
         "arg0",
         "arg1"
@@ -642,7 +644,7 @@
     },
     {
       "opcode": 48,
-      "name": "native_30",
+      "name": "create_automatic_event_trigger",
       "arguments": [
         "arg0",
         "arg1",
@@ -667,7 +669,7 @@
     },
     {
       "opcode": 49,
-      "name": "native_31",
+      "name": "remove_automatic_event_triggers",
       "arguments": [
         "arg0"
       ],
@@ -703,7 +705,7 @@
     },
     {
       "opcode": 51,
-      "name": "native_33",
+      "name": "remove_touch_triggers",
       "arguments": [
         "arg0"
       ],
@@ -714,7 +716,7 @@
     },
     {
       "opcode": 52,
-      "name": "native_34",
+      "name": "heal_party",
       "arguments": [
         "arg0"
       ],
@@ -725,7 +727,7 @@
     },
     {
       "opcode": 53,
-      "name": "native_35",
+      "name": "create_treasure_chest",
       "arguments": [
         "arg0",
         "arg1",
@@ -789,7 +791,7 @@
     },
     {
       "opcode": 57,
-      "name": "allocate_resource_instance",
+      "name": "spawn_event",
       "arguments": [
         "resource_key"
       ],
@@ -844,22 +846,22 @@
     },
     {
       "opcode": 60,
-      "name": "native_3c",
+      "name": "create_confirmed_triangle_trigger",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10",
-        "arg11",
-        "arg12",
-        "arg13"
+        "key",
+        "action",
+        "destination",
+        "preload",
+        "x1",
+        "y1",
+        "z1",
+        "x2",
+        "y2",
+        "z2",
+        "x3",
+        "y3",
+        "z3",
+        "height"
       ],
       "argument_types": [
         "i32",
@@ -881,25 +883,25 @@
     },
     {
       "opcode": 61,
-      "name": "native_3d",
+      "name": "create_confirmed_area_trigger",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10",
-        "arg11",
-        "arg12",
-        "arg13",
-        "arg14",
-        "arg15",
-        "arg16"
+        "key",
+        "action",
+        "destination",
+        "preload",
+        "x1",
+        "y1",
+        "z1",
+        "x2",
+        "y2",
+        "z2",
+        "x3",
+        "y3",
+        "z3",
+        "x4",
+        "y4",
+        "z4",
+        "height"
       ],
       "argument_types": [
         "i32",
@@ -924,7 +926,7 @@
     },
     {
       "opcode": 62,
-      "name": "native_3e",
+      "name": "remove_confirmed_triggers",
       "arguments": [
         "arg0"
       ],
@@ -968,7 +970,7 @@
     },
     {
       "opcode": 65,
-      "name": "native_41",
+      "name": "get_current_field",
       "arguments": [],
       "argument_types": [],
       "returns_value": true,
@@ -977,7 +979,7 @@
     },
     {
       "opcode": 66,
-      "name": "native_42",
+      "name": "configure_scenery_animation",
       "arguments": [
         "arg0",
         "arg1",
@@ -1041,7 +1043,7 @@
     },
     {
       "opcode": 70,
-      "name": "native_46",
+      "name": "configure_rendering",
       "arguments": [
         "arg0",
         "arg1"
@@ -1061,7 +1063,7 @@
     },
     {
       "opcode": 72,
-      "name": "native_48",
+      "name": "preload_field",
       "arguments": [
         "arg0"
       ],
@@ -1072,7 +1074,7 @@
     },
     {
       "opcode": 73,
-      "name": "native_49",
+      "name": "set_treasure_model",
       "arguments": [
         "arg0",
         "arg1"
@@ -1135,14 +1137,14 @@
     },
     {
       "opcode": 76,
-      "name": "native_4c",
+      "name": "play_world_cinematic",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5"
+        "cinematic",
+        "destination",
+        "x_or_landmark",
+        "y",
+        "z",
+        "heading_or_direction"
       ],
       "argument_types": [
         "i32",
@@ -1250,7 +1252,7 @@
     },
     {
       "opcode": 83,
-      "name": "native_53",
+      "name": "set_actor_ambient_sound",
       "arguments": [
         "arg0",
         "arg1",
@@ -1267,7 +1269,7 @@
     },
     {
       "opcode": 84,
-      "name": "request_field_transition",
+      "name": "play_movie_blocking",
       "arguments": [
         "field_or_resource_id"
       ],
@@ -1376,7 +1378,7 @@
     },
     {
       "opcode": 92,
-      "name": "native_5c",
+      "name": "create_ring_station",
       "arguments": [
         "arg0",
         "arg1",
@@ -1397,7 +1399,7 @@
     },
     {
       "opcode": 93,
-      "name": "finish_actor_action",
+      "name": "return_field_control",
       "arguments": [
         "action_id"
       ],
@@ -1455,7 +1457,7 @@
     },
     {
       "opcode": 97,
-      "name": "reset_event_state",
+      "name": "enable_mapped_input",
       "arguments": [],
       "authoring_available": true
     },
@@ -1580,7 +1582,7 @@
     },
     {
       "opcode": 107,
-      "name": "native_6b",
+      "name": "add_gald",
       "arguments": [
         "arg0"
       ],
@@ -1593,7 +1595,7 @@
     },
     {
       "opcode": 108,
-      "name": "native_6c",
+      "name": "is_debug_session",
       "arguments": [],
       "argument_types": [],
       "returns_value": true,
@@ -1602,7 +1604,7 @@
     },
     {
       "opcode": 109,
-      "name": "native_6d",
+      "name": "configure_session",
       "arguments": [
         "arg0",
         "arg1"
@@ -1632,7 +1634,7 @@
     },
     {
       "opcode": 111,
-      "name": "native_6f",
+      "name": "sin_degrees",
       "arguments": [
         "arg0"
       ],
@@ -1645,7 +1647,7 @@
     },
     {
       "opcode": 112,
-      "name": "native_70",
+      "name": "cos_degrees",
       "arguments": [
         "arg0"
       ],
@@ -1791,10 +1793,10 @@
     },
     {
       "opcode": 120,
-      "name": "set_global_eab_eac",
+      "name": "configure_sorcerers_ring",
       "arguments": [
-        "value_eab",
-        "value_eac"
+        "mode",
+        "variant"
       ],
       "returns_value": true,
       "authoring_available": true,
@@ -1823,17 +1825,17 @@
     },
     {
       "opcode": 122,
-      "name": "native_7a",
+      "name": "rank_character_affinity",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8"
+        "rank",
+        "include_member_2",
+        "include_member_3",
+        "include_member_4",
+        "include_member_5",
+        "include_member_6",
+        "include_member_7",
+        "include_member_8",
+        "include_member_9"
       ],
       "argument_types": [
         "i32",
@@ -1893,7 +1895,7 @@
     },
     {
       "opcode": 126,
-      "name": "native_7e",
+      "name": "preload_voice_bank",
       "arguments": [
         "arg0",
         "arg1"
@@ -1996,9 +1998,9 @@
     },
     {
       "opcode": 132,
-      "name": "native_84",
+      "name": "is_skit_viewed",
       "arguments": [
-        "arg0"
+        "skit"
       ],
       "argument_types": [
         "i32"
@@ -2057,7 +2059,7 @@
     },
     {
       "opcode": 137,
-      "name": "snapshot_input_state",
+      "name": "snapshot_party",
       "arguments": [
         "operation"
       ],
@@ -2208,7 +2210,7 @@
     },
     {
       "opcode": 148,
-      "name": "stage_command_44",
+      "name": "stage_command44",
       "arguments": [
         "arg0",
         "arg1",
@@ -2233,7 +2235,7 @@
     },
     {
       "opcode": 149,
-      "name": "native_95",
+      "name": "create_triangle_trigger",
       "arguments": [
         "arg0",
         "arg1",
@@ -2369,7 +2371,7 @@
     },
     {
       "opcode": 156,
-      "name": "native_9c",
+      "name": "set_actor_animation_flags",
       "arguments": [
         "arg0",
         "arg1"
@@ -2395,9 +2397,9 @@
     },
     {
       "opcode": 158,
-      "name": "native_9e",
+      "name": "is_actor_animation_finished",
       "arguments": [
-        "arg0"
+        "actor_id"
       ],
       "argument_types": [
         "i32"
@@ -2599,7 +2601,7 @@
     },
     {
       "opcode": 171,
-      "name": "native_ab",
+      "name": "configure_screen_copy",
       "arguments": [
         "arg0",
         "arg1"
@@ -2617,11 +2619,11 @@
       "name": "configure_camera_auxiliary",
       "arguments": [
         "mode",
-        "unused",
-        "x",
-        "y",
-        "value0",
-        "value1"
+        "start_distance",
+        "end_distance",
+        "red",
+        "green",
+        "blue"
       ],
       "authoring_available": true,
       "argument_types": [
@@ -2635,7 +2637,7 @@
     },
     {
       "opcode": 173,
-      "name": "native_ad",
+      "name": "play_camera_track",
       "arguments": [
         "arg0",
         "arg1",
@@ -2665,7 +2667,7 @@
     },
     {
       "opcode": 175,
-      "name": "native_af",
+      "name": "stop_camera_track",
       "arguments": [],
       "argument_types": [],
       "authoring_available": true
@@ -2689,7 +2691,7 @@
     },
     {
       "opcode": 177,
-      "name": "native_b1",
+      "name": "wait_actor_animation_frame",
       "arguments": [
         "arg0",
         "arg1"
@@ -2702,7 +2704,7 @@
     },
     {
       "opcode": 178,
-      "name": "set_actor_mode",
+      "name": "set_actor_face",
       "arguments": [
         "actor_id",
         "mode"
@@ -2715,7 +2717,7 @@
     },
     {
       "opcode": 179,
-      "name": "set_actor_behavior",
+      "name": "set_actor_mouth",
       "arguments": [
         "actor_id",
         "behavior"
@@ -2728,7 +2730,7 @@
     },
     {
       "opcode": 180,
-      "name": "get_actor_resource_index",
+      "name": "find_actor_body_part",
       "arguments": [
         "actor_id",
         "resource_kind"
@@ -2815,7 +2817,7 @@
     },
     {
       "opcode": 185,
-      "name": "native_b9",
+      "name": "create_scene_actor",
       "arguments": [
         "arg0",
         "arg1",
@@ -2840,16 +2842,16 @@
     },
     {
       "opcode": 186,
-      "name": "native_ba",
+      "name": "spawn_collision_actor",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7"
+        "actor_id",
+        "x",
+        "y",
+        "z",
+        "heading",
+        "resource",
+        "behavior",
+        "speed"
       ],
       "argument_types": [
         "i32",
@@ -2865,16 +2867,16 @@
     },
     {
       "opcode": 187,
-      "name": "native_bb",
+      "name": "spawn_scenery_actor",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7"
+        "actor_id",
+        "x",
+        "y",
+        "z",
+        "heading",
+        "resource",
+        "behavior",
+        "speed"
       ],
       "argument_types": [
         "i32",
@@ -2890,7 +2892,7 @@
     },
     {
       "opcode": 188,
-      "name": "find_actor_animation",
+      "name": "find_actor_node",
       "arguments": [
         "actor_id",
         "animation_resource_slot"
@@ -2905,7 +2907,7 @@
     },
     {
       "opcode": 189,
-      "name": "native_bd",
+      "name": "read_coordinate_register",
       "arguments": [
         "arg0"
       ],
@@ -2982,7 +2984,7 @@
     },
     {
       "opcode": 192,
-      "name": "native_c0",
+      "name": "configure_battle_control",
       "arguments": [
         "arg0",
         "arg1"
@@ -3043,7 +3045,7 @@
     },
     {
       "opcode": 195,
-      "name": "native_c3",
+      "name": "configure_actor_bone_translation",
       "arguments": [
         "arg0",
         "arg1",
@@ -3192,7 +3194,7 @@
     },
     {
       "opcode": 202,
-      "name": "native_ca",
+      "name": "raise_party_member_level",
       "arguments": [
         "arg0",
         "arg1"
@@ -3205,18 +3207,18 @@
     },
     {
       "opcode": 203,
-      "name": "native_cb",
+      "name": "transform_actor_node",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5"
+        "operation",
+        "actor_id",
+        "node",
+        "x",
+        "y",
+        "z"
       ],
       "argument_types": [
         "i32",
-        "i32",
+        "actor_id",
         "i32",
         "i32",
         "i32",
@@ -3226,7 +3228,7 @@
     },
     {
       "opcode": 204,
-      "name": "native_cc",
+      "name": "read_actor_attachment",
       "arguments": [
         "arg0",
         "arg1"
@@ -3239,7 +3241,7 @@
     },
     {
       "opcode": 205,
-      "name": "native_cd",
+      "name": "start_battle",
       "arguments": [
         "arg0",
         "arg1",
@@ -3268,11 +3270,13 @@
         "i32",
         "i32"
       ],
+      "returns_value": true,
+      "result_type": "i32",
       "authoring_available": true
     },
     {
       "opcode": 206,
-      "name": "stage_command_54",
+      "name": "stage_command54",
       "arguments": [
         "arg1",
         "arg0",
@@ -3312,7 +3316,7 @@
     },
     {
       "opcode": 208,
-      "name": "native_d0",
+      "name": "create_particle",
       "arguments": [
         "arg0",
         "arg1",
@@ -3494,7 +3498,7 @@
     },
     {
       "opcode": 214,
-      "name": "native_d6",
+      "name": "spawn_interaction_actor",
       "arguments": [
         "arg0",
         "arg1",
@@ -3556,7 +3560,7 @@
     },
     {
       "opcode": 218,
-      "name": "native_da",
+      "name": "set_ring_timer",
       "arguments": [
         "arg0"
       ],
@@ -3567,7 +3571,7 @@
     },
     {
       "opcode": 219,
-      "name": "native_db",
+      "name": "get_ring_timer",
       "arguments": [],
       "argument_types": [],
       "returns_value": true,
@@ -3663,7 +3667,7 @@
     },
     {
       "opcode": 225,
-      "name": "configure_input_binding",
+      "name": "configure_sound",
       "arguments": [
         "binding_index",
         "operation",
@@ -3763,7 +3767,7 @@
     },
     {
       "opcode": 233,
-      "name": "run_resource_callback",
+      "name": "select_audio_bank",
       "arguments": [
         "resource_handle"
       ],
@@ -3774,7 +3778,7 @@
     },
     {
       "opcode": 234,
-      "name": "native_ea",
+      "name": "set_sound_reverb",
       "arguments": [
         "arg0"
       ],
