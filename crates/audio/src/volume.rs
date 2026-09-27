@@ -43,7 +43,7 @@ impl Fade {
 
     pub fn advance_block(&mut self) {
         if self.progress > 0.0 {
-            // Round each arithmetic step at single precision.
+            // Keep the multiply and subtraction separate for single-precision rounding.
             let delta = self.target - self.previous;
             let weighted = self.progress * delta;
             self.value = self.target - weighted;
