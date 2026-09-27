@@ -200,7 +200,6 @@ pub(super) fn read(executable: &[u8]) -> Result<BTreeMap<u16, EmoteTrack>> {
                         let angle = value(0x8035B168)? + i as f32 * value(0x8035B16C)?;
                         emit(
                             [
-                                // Use horizontal displacement and height to place the strokes above the character.
                                 radius * (-angle).to_radians().sin(),
                                 0.,
                                 radius * angle.to_radians().cos() + height + value(0x8035B054)?
