@@ -1024,9 +1024,8 @@ impl NativeHost<'_> {
                     self.world.duplicate_actors.insert(key, a[0]);
                 }
                 // Thoda's rock script can pause the new model immediately.
-                let animation = self
-                    .resources
-                    .model(resource)
+                let model = self.resources.model(resource);
+                let animation = model
                     .and_then(|model| model.clips.get(&slot::IDLE))
                     .map(|clip| {
                         Animation::new(resource, slot::IDLE, clip.duration_ticks, self.world.tick)
@@ -1042,6 +1041,11 @@ impl NativeHost<'_> {
                         casts_shadow: false,
                         visible: !locator,
                         interaction_anchor: locator,
+                        // Hide optional geometry on Mana's remote Lloyd.
+                        appearance: crate::Appearance {
+                            hidden_nodes: model.map(|m| m.hidden_nodes.clone()).unwrap_or_default(),
+                            ..Default::default()
+                        },
                         role: if interaction {
                             crate::ActorRole::Interaction
                         } else {
