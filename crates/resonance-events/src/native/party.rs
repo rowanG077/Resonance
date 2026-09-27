@@ -34,7 +34,6 @@ impl NativeHost<'_> {
         };
         match op {
             NativeCall::SetCharacterCostume => {
-                // Return the previous value. An invalid character ID leaves the party unchanged.
                 let id = if a[0] == crate::CONTROLLED_ACTOR {
                     controlled_actor
                 } else {
@@ -126,6 +125,7 @@ impl NativeHost<'_> {
                     titles.insert(bit as u8);
                 }
             }
+            NativeCall::AddPartyMember if a[0] == 0 => value = Some(1),
             NativeCall::AddPartyMember => {
                 let id = member()? as u8 + 1;
                 value = Some(
@@ -138,7 +138,6 @@ impl NativeHost<'_> {
                 );
             }
             NativeCall::RemovePartyMember => {
-                // Compact the formation after removing a member.
                 let id = a[0] as u8;
                 value = Some(
                     if let Some(index) = party.formation.iter().position(|&p| p == id) {
