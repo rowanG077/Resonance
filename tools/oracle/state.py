@@ -76,7 +76,6 @@ def inspect(path, library=None):
     result["field_presentation"] = {
         "scene_flags": u32(0x35a760), "control_flags": u32(0x35a73c),
     }
-    # Observe the generator without consuming a draw.
     result["random_state"] = u32(0x35a340)
     # Gameplay MT19937 is independent of field animation and particle effects.
     next_word = u32(0x35a7e0)
@@ -131,7 +130,6 @@ def inspect(path, library=None):
         "height": ((scene_texture[2] >> 10) & 1023) + 1,
         "format": scene_texture[5],
     }
-    # Record the choice cursor and its recent positions.
     result["choice_cursor"] = {
         "clock": u32(0x35aa1c),
         "trail_anchor": list(struct.unpack_from(">2h", ram, 0x35a1d0)),
@@ -251,7 +249,6 @@ def inspect(path, library=None):
                 "speaker": bytes(ram[base + 0x13320:base + 0x13338]).split(b"\0")[0].hex(),
                 "body": bytes(ram[base + 0x13338:base + 0x13538]).split(b"\0")[0].hex(),
             })
-    # Distinguish presented startup frames from waits.
     result["startup"] = {
         "logo_phase": u32(0x35a634), "logo_tick": u32(0x35a630),
         "logo_next_phase": u32(0x35a638),
@@ -316,7 +313,6 @@ def inspect(path, library=None):
         "target": [floating(0x2c8ecc + i*4) for i in range(3)],
         "view_matrix": [floating(0x2caf50 + i*4) for i in range(12)],
     }
-    # Record camera settings separately from the current orbit.
     axes = [bool(ram[camera_base + 0x10] & bit) for bit in (4, 2, 1)]
     result["field_camera"]["position_settled"] = bool(ram[0x35a589])
     result["field_camera"]["target_settled"] = bool(ram[0x35a588])
@@ -338,7 +334,6 @@ def inspect(path, library=None):
         "position": result["field_camera"]["position"],
         "target": result["field_camera"]["target"],
     }
-    # Record field actors in drawing order.
     def pointer(address, size):
         offset = address - 0x80000000
         return offset if 0 <= offset <= len(ram) - size else None
@@ -376,7 +371,6 @@ def inspect(path, library=None):
                 "coordinates": list(struct.unpack_from(">13h", ram, at + 24)),
             })
 
-    # Record both reverb configurations.
     result["audio_setup"] = {
         "synth_clock": struct.unpack_from(">Q", ram, 0x35ac70)[0],
         "macro_clock": struct.unpack_from(">Q", ram, 0x35acd0)[0],
@@ -409,7 +403,6 @@ def inspect(path, library=None):
             "loop_count": struct.unpack_from(">H", ram, sequence + 0x153c)[0],
         }
 
-    # Inactive voices retain their parameters. Record whether each voice is playing.
     voice_count = ram[0x35ad7d]
     if voice_count > 128:
         raise ValueError("unexpected DSP voice count")
@@ -529,7 +522,6 @@ def inspect(path, library=None):
         result["audio_setup"]["dsp_voices"] = voices
 
     def model_nodes(actor):
-        # Record model transforms to distinguish pose changes from shading changes.
         model = pointer(u32(actor + 0x100), 0x70)
         if model is None:
             return []
@@ -562,7 +554,6 @@ def inspect(path, library=None):
         return nodes
 
     def secondary_chains(actor):
-        # Record the character's secondary motion.
         chain = pointer(u32(actor + 0x71c), 20)
         chains, seen = [], set()
         while chain is not None:
@@ -783,7 +774,6 @@ def inspect(path, library=None):
                 "callback_address": f"{u32(at + 0x68):08x}",
             })
         result["particles"] = particles
-    # Record the positions and texture of ground shadows.
     result["shadow_texture_words"] = [u32(0x2bff64 + i*4) for i in range(8)]
     words = result["shadow_texture_words"]
     width, height = (words[2] & 1023) + 1, ((words[2] >> 10) & 1023) + 1
