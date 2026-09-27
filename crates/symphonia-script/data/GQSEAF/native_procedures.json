@@ -7,55 +7,39 @@
       "opcode": 1,
       "name": "jump",
       "arguments": [],
-      "argument_types": [],
-      "control_flow": true,
-      "authoring_available": false
+      "control_flow": true
     },
     {
       "opcode": 2,
       "name": "call",
       "arguments": [],
-      "argument_types": [],
-      "control_flow": true,
-      "authoring_available": false
+      "control_flow": true
     },
     {
       "opcode": 3,
       "name": "return",
       "arguments": [],
-      "argument_types": [],
-      "control_flow": true,
-      "authoring_available": false
+      "control_flow": true
     },
     {
       "opcode": 4,
       "name": "branch_false",
       "arguments": [],
-      "argument_types": [],
-      "control_flow": true,
-      "authoring_available": false
+      "control_flow": true
     },
     {
       "opcode": 10,
       "name": "close_dialogue",
       "arguments": [
         "slot"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 11,
       "name": "expand_message",
       "arguments": [
         "message"
-      ],
-      "argument_types": [
-        "message_id"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 12,
@@ -69,18 +53,7 @@
         "y",
         "primary_message",
         "secondary_message"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "actor_id",
-        "i32",
-        "i32",
-        "message_id",
-        "message_id"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 13,
@@ -88,12 +61,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 14,
@@ -104,14 +72,7 @@
         "z",
         "reserved"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": false,
-      "authoring_available": true
+      "returns_value": false
     },
     {
       "opcode": 15,
@@ -120,13 +81,7 @@
         "actor_id",
         "defeat_policy"
       ],
-      "argument_types": [
-        "actor_id",
-        "i32"
-      ],
-      "authoring_available": true,
-      "returns_value": true,
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 16,
@@ -140,18 +95,7 @@
         "resource_id",
         "movement_kind",
         "speed_or_emote_duration"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 17,
@@ -171,35 +115,14 @@
         "arg11",
         "arg12",
         "arg13"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 18,
       "name": "despawn_actor",
       "arguments": [
         "actor_id"
-      ],
-      "argument_types": [
-        "actor_id"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 19,
@@ -207,12 +130,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 20,
@@ -220,12 +138,7 @@
       "arguments": [
         "actor_id",
         "value"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 21,
@@ -233,12 +146,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 22,
@@ -249,15 +157,7 @@
         "y",
         "z",
         "speed_or_duration"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 23,
@@ -265,12 +165,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 24,
@@ -281,15 +176,7 @@
         "arg2",
         "arg3",
         "arg4"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 25,
@@ -299,14 +186,7 @@
         "x",
         "y",
         "z"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 26,
@@ -314,23 +194,14 @@
       "arguments": [
         "actor_id",
         "heading_degrees"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 27,
       "name": "native_1b",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 28,
@@ -339,13 +210,7 @@
         "actor_id",
         "property"
       ],
-      "argument_types": [
-        "actor_id",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 29,
@@ -355,14 +220,7 @@
         "property",
         "value"
       ],
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 30,
@@ -374,16 +232,7 @@
         "arg3",
         "arg4",
         "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 31,
@@ -405,26 +254,7 @@
         "arg13",
         "arg14",
         "arg15"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 32,
@@ -433,13 +263,7 @@
         "item_id",
         "amount"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "item_id",
-        "i32"
-      ],
-      "result_type": "bool"
+      "returns_value": true
     },
     {
       "opcode": 33,
@@ -447,12 +271,7 @@
       "arguments": [
         "item_id"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "item_id"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 34,
@@ -460,23 +279,14 @@
       "arguments": [
         "member_or_mode"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 35,
       "name": "native_23",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 36,
@@ -484,25 +294,15 @@
       "arguments": [
         "input_value"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 37,
-      "name": "native_25",
+      "name": "remove_party_member",
       "arguments": [
-        "arg0"
+        "character_id"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 38,
@@ -511,13 +311,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 39,
@@ -525,12 +319,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 40,
@@ -539,24 +328,14 @@
         "actor_id",
         "operation",
         "value"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 41,
       "name": "learn_title",
       "arguments": [
         "packed_title"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 42,
@@ -565,13 +344,7 @@
         "character",
         "packed_title"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 43,
@@ -580,13 +353,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 44,
@@ -594,12 +361,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 45,
@@ -607,12 +369,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 46,
@@ -620,12 +377,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 47,
@@ -634,13 +386,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 48,
@@ -654,29 +400,14 @@
         "arg5",
         "arg6",
         "arg7"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 49,
       "name": "remove_automatic_event_triggers",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 50,
@@ -690,40 +421,21 @@
         "value_20",
         "value_22",
         "value_24"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 51,
       "name": "remove_touch_triggers",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 52,
       "name": "heal_party",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 53,
@@ -736,30 +448,15 @@
         "arg4",
         "arg5",
         "arg6"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 54,
-      "name": "native_36",
+      "name": "is_treasure_opened",
       "arguments": [
-        "arg0"
+        "treasure_flag"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 55,
@@ -768,13 +465,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 56,
@@ -782,12 +473,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 57,
@@ -795,22 +481,13 @@
       "arguments": [
         "resource_key"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "i32"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 58,
       "name": "release_resource_instance",
       "arguments": [
         "instance"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32"
       ]
     },
     {
@@ -828,21 +505,7 @@
         "value_20",
         "value_22",
         "value_24"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 60,
@@ -862,24 +525,7 @@
         "y3",
         "z3",
         "height"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 61,
@@ -902,38 +548,14 @@
         "y4",
         "z4",
         "height"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 62,
       "name": "remove_confirmed_triggers",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 63,
@@ -941,12 +563,7 @@
       "arguments": [
         "event_handle",
         "command"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 64,
@@ -958,24 +575,13 @@
         "z",
         "yaw"
       ],
-      "argument_types": [
-        "field_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "yields": true,
-      "authoring_available": true
+      "yields": true
     },
     {
       "opcode": 65,
       "name": "get_current_field",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 66,
@@ -987,29 +593,15 @@
         "arg3",
         "arg4",
         "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 67,
-      "name": "native_43",
+      "name": "clear_scenery_animation",
       "arguments": [
-        "arg0",
-        "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "scenery",
+        "channel"
+      ]
     },
     {
       "opcode": 68,
@@ -1018,13 +610,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 69,
@@ -1033,13 +619,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 70,
@@ -1047,30 +627,19 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 71,
       "name": "native_47",
-      "arguments": [],
-      "argument_types": [],
-      "authoring_available": true
+      "arguments": []
     },
     {
       "opcode": 72,
       "name": "preload_field",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 73,
@@ -1078,27 +647,16 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 74,
-      "name": "native_4a",
+      "name": "shake_camera",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "amplitude",
+        "decay_ticks",
+        "hold_ticks"
+      ]
     },
     {
       "opcode": 75,
@@ -1117,23 +675,7 @@
         "alpha",
         "fade_in_ticks",
         "depth_or_caption_hold"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 76,
@@ -1145,16 +687,7 @@
         "y",
         "z",
         "heading_or_direction"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 77,
@@ -1165,14 +698,7 @@
         "value_12",
         "value_14"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": false,
-      "authoring_available": true
+      "returns_value": false
     },
     {
       "opcode": 78,
@@ -1183,14 +709,7 @@
         "preload_hint",
         "destination_hint"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": false,
-      "authoring_available": true
+      "returns_value": false
     },
     {
       "opcode": 79,
@@ -1201,26 +720,14 @@
         "value0",
         "value1",
         "value2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 80,
       "name": "audio_command",
       "arguments": [
         "command"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 81,
@@ -1229,12 +736,6 @@
         "selector",
         "limit",
         "amount"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
       ]
     },
     {
@@ -1243,11 +744,6 @@
       "arguments": [
         "sound_id",
         "raw_velocity"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "sound_id",
-        "i32"
       ]
     },
     {
@@ -1258,25 +754,14 @@
         "arg1",
         "arg2",
         "arg3"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 84,
       "name": "play_movie_blocking",
       "arguments": [
         "field_or_resource_id"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 85,
@@ -1284,23 +769,14 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 86,
       "name": "play_movie",
       "arguments": [
         "media_id"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 87,
@@ -1319,23 +795,7 @@
         "arg10",
         "arg11",
         "arg12"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 88,
@@ -1343,38 +803,23 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 89,
       "name": "wait_media_position",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 90,
-      "name": "native_5a",
+      "name": "set_character_costume",
       "arguments": [
-        "arg0",
-        "arg1"
+        "character",
+        "costume_or_minus_one"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 92,
@@ -1386,27 +831,14 @@
         "arg3",
         "arg4",
         "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 93,
       "name": "return_field_control",
       "arguments": [
         "action_id"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 94,
@@ -1415,13 +847,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 95,
@@ -1435,40 +861,23 @@
         "arg5",
         "arg6",
         "arg7"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 96,
       "name": "disable_mapped_input",
-      "arguments": [],
-      "authoring_available": true,
-      "argument_types": []
+      "arguments": []
     },
     {
       "opcode": 97,
       "name": "enable_mapped_input",
-      "arguments": [],
-      "authoring_available": true
+      "arguments": []
     },
     {
       "opcode": 98,
       "name": "is_mapped_input_disabled",
       "arguments": [],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [],
-      "result_type": "bool"
+      "returns_value": true
     },
     {
       "opcode": 99,
@@ -1476,12 +885,7 @@
       "arguments": [
         "mode",
         "duration"
-      ],
-      "argument_types": [
-        "int",
-        "int"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 100,
@@ -1490,12 +894,7 @@
         "command",
         "value"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "yields": true,
-      "authoring_available": true
+      "yields": true
     },
     {
       "opcode": 101,
@@ -1503,12 +902,7 @@
       "arguments": [
         "divisor"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 102,
@@ -1518,19 +912,10 @@
         "first_line",
         "last_line",
         "timeout",
-        "default_line"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
+        "flags"
       ],
       "returns_value": true,
-      "result_type": "i32",
-      "yields": true,
-      "authoring_available": true
+      "yields": true
     },
     {
       "opcode": 103,
@@ -1538,34 +923,22 @@
       "arguments": [
         "selector"
       ],
-      "argument_types": [
-        "i32"
-      ],
       "returns_value": true,
-      "yields": true,
-      "authoring_available": true
+      "yields": true
     },
     {
       "opcode": 104,
       "name": "set_event_bit",
       "arguments": [
         "bit"
-      ],
-      "argument_types": [
-        "event_bit"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 105,
       "name": "clear_event_bit",
       "arguments": [
         "bit"
-      ],
-      "argument_types": [
-        "event_bit"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 106,
@@ -1573,12 +946,7 @@
       "arguments": [
         "bit"
       ],
-      "argument_types": [
-        "event_bit"
-      ],
-      "returns_value": true,
-      "result_type": "bool",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 107,
@@ -1586,21 +954,13 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 108,
       "name": "is_debug_session",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 109,
@@ -1609,28 +969,16 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 110,
-      "name": "native_6e",
+      "name": "rumble_controller",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "controller_port",
+        "duration_ticks",
+        "brake_on_stop"
+      ]
     },
     {
       "opcode": 111,
@@ -1638,12 +986,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 112,
@@ -1651,12 +994,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 113,
@@ -1667,15 +1005,7 @@
         "arg2",
         "arg3",
         "arg4"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 114,
@@ -1684,82 +1014,46 @@
         "timer_id",
         "value0",
         "value1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 115,
-      "name": "native_73",
+      "name": "create_circle_trigger",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "key",
+        "x",
+        "y",
+        "z",
+        "radius",
+        "height"
+      ]
     },
     {
       "opcode": 116,
-      "name": "native_74",
+      "name": "create_automatic_circle_trigger",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "key",
+        "x",
+        "y",
+        "z",
+        "radius",
+        "height"
+      ]
     },
     {
       "opcode": 117,
-      "name": "native_75",
+      "name": "create_confirmed_circle_trigger",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "key",
+        "interaction",
+        "destination",
+        "entry",
+        "x",
+        "y",
+        "z",
+        "radius",
+        "height"
+      ]
     },
     {
       "opcode": 118,
@@ -1768,13 +1062,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 119,
@@ -1783,13 +1071,7 @@
         "character_id",
         "delta"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 120,
@@ -1798,30 +1080,17 @@
         "mode",
         "variant"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 121,
-      "name": "native_79",
+      "name": "set_player_size",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "small",
+        "unused_1",
+        "unused_2",
+        "unused_3"
+      ]
     },
     {
       "opcode": 122,
@@ -1837,61 +1106,32 @@
         "include_member_8",
         "include_member_9"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 123,
-      "name": "native_7b",
+      "name": "create_sealed_save_point",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "x",
+        "y",
+        "z",
+        "unlock_flag"
+      ]
     },
     {
       "opcode": 124,
-      "name": "native_7c",
+      "name": "scaled_square_root",
       "arguments": [
-        "arg0"
+        "value"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 125,
       "name": "discard_value",
       "arguments": [
         "value"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 126,
@@ -1899,12 +1139,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 127,
@@ -1919,19 +1154,7 @@
         "arg6",
         "arg7",
         "arg8"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 128,
@@ -1940,13 +1163,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 129,
@@ -1956,14 +1173,7 @@
         "arg1",
         "arg2",
         "arg3"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 130,
@@ -1972,12 +1182,6 @@
         "slot",
         "operation",
         "enabled"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "bool"
       ]
     },
     {
@@ -1988,12 +1192,6 @@
         "skippable",
         "repeat_if_seen"
       ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "bool",
-        "bool"
-      ],
       "yields": true
     },
     {
@@ -2002,25 +1200,16 @@
       "arguments": [
         "skit"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 133,
-      "name": "native_85",
+      "name": "atan2_degrees",
       "arguments": [
-        "arg0"
+        "y",
+        "x"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 134,
@@ -2028,44 +1217,27 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 135,
       "name": "native_87",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 136,
       "name": "forget_recipe",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 137,
       "name": "snapshot_party",
       "arguments": [
         "operation"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32"
       ]
     },
     {
@@ -2075,13 +1247,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 139,
@@ -2089,12 +1255,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 140,
@@ -2103,13 +1264,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 141,
@@ -2117,12 +1272,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 142,
@@ -2130,19 +1280,12 @@
       "arguments": [
         "timer_id"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 143,
       "name": "native_8f",
-      "arguments": [],
-      "argument_types": [],
-      "authoring_available": true
+      "arguments": []
     },
     {
       "opcode": 144,
@@ -2150,23 +1293,14 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 145,
       "name": "native_91",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 146,
@@ -2175,13 +1309,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 147,
@@ -2195,18 +1323,7 @@
         "arg4",
         "arg5"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 148,
@@ -2220,18 +1337,7 @@
         "arg5",
         "arg6"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 149,
@@ -2248,21 +1354,7 @@
         "arg8",
         "arg9",
         "arg10"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 150,
@@ -2283,33 +1375,13 @@
         "z3",
         "height"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": false,
-      "authoring_available": true
+      "returns_value": false
     },
     {
       "opcode": 151,
-      "name": "native_97",
+      "name": "get_event_actor",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 152,
@@ -2317,12 +1389,7 @@
       "arguments": [
         "packed_resource"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 153,
@@ -2330,12 +1397,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 154,
@@ -2343,12 +1405,7 @@
       "arguments": [
         "encoded_resource"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "i32"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 155,
@@ -2359,15 +1416,7 @@
         "resource_index",
         "duration_or_frame",
         "flags"
-      ],
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 156,
@@ -2375,12 +1424,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 157,
@@ -2388,12 +1432,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 158,
@@ -2401,12 +1440,7 @@
       "arguments": [
         "actor_id"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 159,
@@ -2416,14 +1450,7 @@
         "property",
         "value"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 160,
@@ -2431,12 +1458,7 @@
       "arguments": [
         "camera"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 161,
@@ -2445,13 +1467,7 @@
         "property",
         "value"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 162,
@@ -2459,12 +1475,7 @@
       "arguments": [
         "property"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 163,
@@ -2475,14 +1486,7 @@
         "y",
         "z"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": false,
-      "authoring_available": true
+      "returns_value": false
     },
     {
       "opcode": 164,
@@ -2492,13 +1496,6 @@
         "value1",
         "value2",
         "value3"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
       ]
     },
     {
@@ -2508,24 +1505,14 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 166,
       "name": "select_actor",
       "arguments": [
         "actor_id"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 167,
@@ -2534,13 +1521,7 @@
         "x",
         "y",
         "z"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 168,
@@ -2554,27 +1535,14 @@
         "parameter5",
         "global_5c",
         "global_60"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
       ]
     },
     {
       "opcode": 169,
       "name": "reset_camera_bounds",
       "arguments": [],
-      "argument_types": [],
       "returns_value": false,
-      "yields": false,
-      "authoring_available": true
+      "yields": false
     },
     {
       "opcode": 170,
@@ -2587,17 +1555,7 @@
         "arg4",
         "arg5",
         "arg6"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 171,
@@ -2606,13 +1564,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 172,
@@ -2624,15 +1576,6 @@
         "red",
         "green",
         "blue"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
       ]
     },
     {
@@ -2642,13 +1585,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 174,
@@ -2657,37 +1594,22 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 175,
       "name": "stop_camera_track",
-      "arguments": [],
-      "argument_types": [],
-      "authoring_available": true
+      "arguments": []
     },
     {
       "opcode": 176,
       "name": "measure_actor_geometry",
       "arguments": [
+        "operation",
         "first_actor_id",
-        "second_actor_id",
-        "operation"
+        "second_actor_id"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 177,
@@ -2695,12 +1617,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 178,
@@ -2708,11 +1625,6 @@
       "arguments": [
         "actor_id",
         "mode"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "actor_id",
-        "i32"
       ]
     },
     {
@@ -2721,12 +1633,7 @@
       "arguments": [
         "actor_id",
         "behavior"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 180,
@@ -2735,17 +1642,11 @@
         "actor_id",
         "resource_kind"
       ],
-      "argument_types": [
-        "actor_id",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 181,
-      "name": "native_b5",
+      "name": "configure_actor_bone_rotation",
       "arguments": [
         "arg0",
         "arg1",
@@ -2753,37 +1654,19 @@
         "arg3",
         "arg4",
         "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 182,
-      "name": "native_b6",
+      "name": "turn_actor_head",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "actor_id",
+        "neck_slot",
+        "head_slot",
+        "x",
+        "y",
+        "z"
+      ]
     },
     {
       "opcode": 183,
@@ -2792,13 +1675,7 @@
         "actor_id",
         "owner_id",
         "member_index"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 184,
@@ -2807,13 +1684,7 @@
         "player",
         "mapping"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 185,
@@ -2827,18 +1698,7 @@
         "arg5",
         "arg6",
         "arg7"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 186,
@@ -2852,18 +1712,7 @@
         "resource",
         "behavior",
         "speed"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 187,
@@ -2877,18 +1726,7 @@
         "resource",
         "behavior",
         "speed"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 188,
@@ -2897,13 +1735,7 @@
         "actor_id",
         "animation_resource_slot"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 189,
@@ -2911,76 +1743,42 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 190,
-      "name": "native_be",
+      "name": "read_actor_offset",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "command",
+        "actor",
+        "heading_offset",
+        "distance",
+        "unused"
+      ]
     },
     {
       "opcode": 191,
-      "name": "native_bf",
+      "name": "create_effect_emitter",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10",
-        "arg11",
-        "arg12",
-        "arg13",
-        "arg14",
-        "arg15",
-        "arg16",
-        "arg17"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "actor",
+        "x",
+        "y",
+        "z",
+        "model",
+        "recipe",
+        "priority",
+        "movement_speed",
+        "parameter0",
+        "parameter1",
+        "parameter2",
+        "parameter3",
+        "parameter4",
+        "parameter5",
+        "parameter6",
+        "parameter7",
+        "parameter8",
+        "parameter9"
+      ]
     },
     {
       "opcode": 192,
@@ -2989,13 +1787,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 193,
@@ -3008,16 +1800,6 @@
         "y",
         "z",
         "scale"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
       ]
     },
     {
@@ -3031,16 +1813,6 @@
         "y",
         "z",
         "scale"
-      ],
-      "authoring_available": true,
-      "argument_types": [
-        "actor_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
       ]
     },
     {
@@ -3054,40 +1826,20 @@
         "arg4",
         "arg5",
         "arg6"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 196,
-      "name": "native_c4",
+      "name": "configure_actor_bone_scale",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "actor_id",
+        "controller_slot",
+        "node_index",
+        "scale_x_percent",
+        "scale_y_percent",
+        "scale_z_percent",
+        "duration"
+      ]
     },
     {
       "opcode": 197,
@@ -3096,64 +1848,34 @@
         "actor_id",
         "animation_id",
         "loop_or_mode"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 198,
-      "name": "native_c6",
+      "name": "create_enemy_source",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10",
-        "arg11",
-        "arg12",
-        "arg13",
-        "arg14",
-        "arg15",
-        "arg16",
-        "arg17",
-        "arg18",
-        "arg19",
-        "arg20"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+        "source_actor",
+        "enemy_actor",
+        "encounter",
+        "arena",
+        "x",
+        "y",
+        "z",
+        "heading",
+        "normal_speed",
+        "alert_speed",
+        "event",
+        "resource",
+        "behavior",
+        "random_turns",
+        "chase_on_sight",
+        "radius",
+        "unused_enemy_parameter",
+        "respawn_delay",
+        "spawn_count",
+        "unused_source_parameter_a",
+        "unused_source_parameter_b"
+      ]
     },
     {
       "opcode": 199,
@@ -3161,23 +1883,14 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 200,
       "name": "learn_recipe",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 201,
@@ -3185,12 +1898,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 202,
@@ -3198,12 +1906,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 203,
@@ -3215,16 +1918,7 @@
         "x",
         "y",
         "z"
-      ],
-      "argument_types": [
-        "i32",
-        "actor_id",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 204,
@@ -3232,12 +1926,7 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 205,
@@ -3256,23 +1945,7 @@
         "arg10",
         "arg11"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 206,
@@ -3286,18 +1959,7 @@
         "arg5",
         "arg6"
       ],
-      "returns_value": true,
-      "authoring_available": true,
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "result_type": "i32"
+      "returns_value": true
     },
     {
       "opcode": 207,
@@ -3306,13 +1968,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 208,
@@ -3332,24 +1988,7 @@
         "arg11",
         "arg12"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 209,
@@ -3359,14 +1998,7 @@
         "property",
         "value"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 210,
@@ -3375,52 +2007,28 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 211,
       "name": "create_effect_object",
       "arguments": [
-        "resource_group",
-        "resource_id",
+        "sprite",
+        "lifetime",
         "x",
         "y",
         "z",
-        "scale_x",
-        "scale_y",
-        "scale_z",
-        "duration",
-        "layer",
-        "rotation_x",
-        "rotation_y",
-        "flags",
+        "direction_x",
+        "direction_y",
+        "direction_z",
+        "speed_percent",
+        "size",
+        "alpha",
+        "fade",
+        "palette",
         "variant"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 212,
@@ -3440,24 +2048,7 @@
         "arg11",
         "arg12"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 213,
@@ -3477,24 +2068,7 @@
         "arg11",
         "arg12"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 214,
@@ -3508,18 +2082,7 @@
         "arg5",
         "arg6",
         "arg7"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 215,
@@ -3531,122 +2094,72 @@
         "z_or_value",
         "speed_or_duration",
         "auxiliary"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 216,
       "name": "native_d8",
-      "arguments": [],
-      "argument_types": [],
-      "authoring_available": true
+      "arguments": []
     },
     {
       "opcode": 217,
-      "name": "native_d9",
+      "name": "get_field_ticks",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 218,
       "name": "set_ring_timer",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 219,
       "name": "get_ring_timer",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 220,
-      "name": "native_dc",
+      "name": "mark_treasure_opened",
       "arguments": [
-        "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+        "treasure_flag"
+      ]
     },
     {
       "opcode": 221,
-      "name": "native_dd",
+      "name": "create_model_particle",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2",
-        "arg3",
-        "arg4",
-        "arg5",
-        "arg6",
-        "arg7",
-        "arg8",
-        "arg9",
-        "arg10"
+        "model",
+        "lifetime",
+        "x",
+        "y",
+        "z",
+        "rotation_x",
+        "rotation_y",
+        "rotation_z",
+        "scale_percent",
+        "alpha",
+        "alpha_delta"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 222,
-      "name": "native_de",
+      "name": "set_model_particle_property",
       "arguments": [
-        "arg0",
-        "arg1",
-        "arg2"
+        "handle",
+        "property",
+        "value"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 223,
-      "name": "native_df",
+      "name": "get_item_stack_limit",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 224,
@@ -3656,14 +2169,7 @@
         "raw_velocity",
         "channel",
         "note"
-      ],
-      "argument_types": [
-        "sound_id",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 225,
@@ -3672,66 +2178,41 @@
         "binding_index",
         "operation",
         "value"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 226,
-      "name": "native_e2",
+      "name": "play_actor_sound",
       "arguments": [
         "arg0",
         "arg1",
         "arg2",
         "arg3"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 227,
       "name": "native_e3",
-      "arguments": [],
-      "argument_types": [],
-      "authoring_available": true
+      "arguments": []
     },
     {
       "opcode": 228,
       "name": "native_e4",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 229,
-      "name": "native_e5",
+      "name": "set_field_countdown",
       "arguments": [
-        "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+        "ticks"
+      ]
     },
     {
       "opcode": 230,
-      "name": "native_e6",
+      "name": "get_field_countdown",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 231,
@@ -3740,13 +2221,7 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 232,
@@ -3756,36 +2231,21 @@
         "arg1",
         "arg2"
       ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 233,
       "name": "select_audio_bank",
       "arguments": [
         "resource_handle"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 234,
       "name": "set_sound_reverb",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 235,
@@ -3794,28 +2254,16 @@
         "arg0",
         "arg1"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 236,
-      "name": "native_ec",
+      "name": "trigger_exists",
       "arguments": [
-        "arg0",
-        "arg1"
+        "kind",
+        "key"
       ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 237,
@@ -3823,12 +2271,7 @@
       "arguments": [
         "arg0"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 238,
@@ -3836,20 +2279,13 @@
       "arguments": [
         "skit_id"
       ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true,
       "yields": true
     },
     {
       "opcode": 240,
       "name": "native_f0",
       "arguments": [],
-      "argument_types": [],
-      "returns_value": true,
-      "result_type": "i32",
-      "authoring_available": true
+      "returns_value": true
     },
     {
       "opcode": 241,
@@ -3857,34 +2293,21 @@
       "arguments": [
         "arg0",
         "arg1"
-      ],
-      "argument_types": [
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 242,
       "name": "native_f2",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 243,
       "name": "native_f3",
       "arguments": [
         "arg0"
-      ],
-      "argument_types": [
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     },
     {
       "opcode": 244,
@@ -3893,13 +2316,7 @@
         "arg0",
         "arg1",
         "arg2"
-      ],
-      "argument_types": [
-        "i32",
-        "i32",
-        "i32"
-      ],
-      "authoring_available": true
+      ]
     }
   ]
 }
