@@ -170,7 +170,6 @@ def main():
                 parser.error(f"conflicting watcher location: {address}")
             actor_locations[address] = name
         args.watch_state = True
-    # Read the music envelope separately so overlapping voices do not hide a fade.
     for group in set(args.watch_volume_group):
         for index, name in enumerate(["value", "target", "previous", "progress", "step"]):
             address = 0x8030817c + group * 0x30 + index * 4
