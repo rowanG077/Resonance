@@ -5389,7 +5389,9 @@ dependencies = [
 name = "symphonia-constants"
 version = "0.7.0"
 dependencies = [
+ "asset-schema-derive",
  "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
