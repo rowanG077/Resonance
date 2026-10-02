@@ -1,6 +1,6 @@
 ids! {
     pub enum ItemId: u16 {
-        NoItem = 0 => "no-item",
+        NoItem = 0,
         AppleGel = 1 => "apple-gel",
         LemonGel = 2 => "lemon-gel",
         OrangeGel = 3 => "orange-gel",
@@ -528,5 +528,201 @@ ids! {
         PinkPearlRing = 525 => "pink-pearl-ring",
         SpirituaSRing = 526 => "spiritua-s-ring",
         VinheimKey = 527 => "vinheim-key",
+    }
+}
+
+ids! {
+    /// Category byte at offset 0x1a of an original item row. The same order
+    /// indexes the menu captions and, starting at Gel, the inventory sprites.
+    #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
+    #[index_base(0)]
+    pub enum ItemCategory: u8 {
+        Unclassified = 0 => "unclassified",
+        Gel = 1 => "gel",
+        Medicine = 2 => "medicine",
+        Bottle = 3 => "bottle",
+        Herb = 4 => "herb",
+        Utility = 5 => "utility",
+        Quartz = 6 => "quartz",
+        Meat = 7 => "meat",
+        Fish = 8 => "fish",
+        Vegetable = 9 => "vegetable",
+        Fruit = 10 => "fruit",
+        Carbs = 11 => "carbs",
+        MiscellaneousFood = 12 => "miscellaneous_food",
+        DualBlades = 13 => "dual_blades",
+        Dagger = 14 => "dagger",
+        Chakram = 15 => "chakram",
+        Bow = 16 => "bow",
+        Kendama = 17 => "kendama",
+        Staff = 18 => "staff",
+        Card = 19 => "card",
+        Sword = 20 => "sword",
+        Axe = 21 => "axe",
+        LegGuard = 22 => "leg_guard",
+        Armor = 23 => "armor",
+        Guard = 24 => "guard",
+        Cloak = 25 => "cloak",
+        Robe = 26 => "robe",
+        Helmet = 27 => "helmet",
+        Hat = 28 => "hat",
+        Ribbon = 29 => "ribbon",
+        Circlet = 30 => "circlet",
+        Shield = 31 => "shield",
+        Gauntlet = 32 => "gauntlet",
+        Bracelet = 33 => "bracelet",
+        Gloves = 34 => "gloves",
+        Charm = 35 => "charm",
+        Ring = 36 => "ring",
+        Symbol = 37 => "symbol",
+        Cape = 38 => "cape",
+        Boots = 39 => "boots",
+        Jewel = 40 => "jewel",
+        Doll = 41 => "doll",
+        Article = 42 => "article",
+        Collectible = 43 => "collectible",
+        BattleItem = 44 => "battle_item",
+        KeyItem = 45 => "key_item",
+        TradeMaterial = 46 => "trade_material",
+        Other = 47 => "other",
+    }
+}
+
+impl TryFrom<String> for ItemCategory {
+    type Error = crate::UnknownName;
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|value| value.resource_name() == Some(name.as_str()))
+            .ok_or(crate::UnknownName("ItemCategory", name))
+    }
+}
+
+impl From<ItemCategory> for String {
+    fn from(value: ItemCategory) -> Self {
+        value
+            .resource_name()
+            .expect("item category wire name")
+            .into()
+    }
+}
+
+ids! {
+    /// Item rule classes. The two accessory slots accept the same class.
+    #[cfg_attr(feature = "serde", serde(try_from = "u8", into = "u8"))]
+    pub enum EquipmentClass: u8 {
+        Weapon = 0, Body = 1, Head = 2, Arm = 3, Accessory = 4,
+    }
+}
+
+impl crate::EquipmentSlot {
+    pub const fn equipment_class(self) -> EquipmentClass {
+        match self {
+            Self::Weapon => EquipmentClass::Weapon,
+            Self::Body => EquipmentClass::Body,
+            Self::Head => EquipmentClass::Head,
+            Self::Arm => EquipmentClass::Arm,
+            Self::Accessory1 | Self::Accessory2 => EquipmentClass::Accessory,
+        }
+    }
+}
+
+ids! {
+    /// Inventory tabs, including the unsorted recent items view.
+    #[index_base(0)]
+    pub enum InventoryTab: u8 {
+        Recent = 0, Items = 1, Weapons = 2, Body = 3, Head = 4,
+        Arm = 5, Accessories = 6, Food = 7, KeyItems = 8,
+    }
+}
+
+impl ItemCategory {
+    pub const fn inventory_tab(self) -> Option<InventoryTab> {
+        use ItemCategory::*;
+        Some(match self {
+            Unclassified => return None,
+            Gel | Medicine | Bottle | Herb | Utility | Quartz | Collectible | BattleItem
+            | TradeMaterial | Other => InventoryTab::Items,
+            Meat | Fish | Vegetable | Fruit | Carbs | MiscellaneousFood => InventoryTab::Food,
+            DualBlades | Dagger | Chakram | Bow | Kendama | Staff | Card | Sword | Axe
+            | LegGuard => InventoryTab::Weapons,
+            Armor | Guard | Cloak | Robe => InventoryTab::Body,
+            Helmet | Hat | Ribbon | Circlet => InventoryTab::Head,
+            Shield | Gauntlet | Bracelet | Gloves => InventoryTab::Arm,
+            Charm | Ring | Symbol | Cape | Boots | Jewel | Doll | Article => {
+                InventoryTab::Accessories
+            }
+            KeyItem => InventoryTab::KeyItems,
+        })
+    }
+
+    pub const fn equipment_kind(self) -> Option<EquipmentClass> {
+        match self.inventory_tab() {
+            Some(InventoryTab::Weapons) => Some(EquipmentClass::Weapon),
+            Some(InventoryTab::Body) => Some(EquipmentClass::Body),
+            Some(InventoryTab::Head) => Some(EquipmentClass::Head),
+            Some(InventoryTab::Arm) => Some(EquipmentClass::Arm),
+            Some(InventoryTab::Accessories) => Some(EquipmentClass::Accessory),
+            _ => None,
+        }
+    }
+}
+
+ids! {
+    /// Primary and active effect bytes in the original item table. Only values
+    /// with a description key have published text. The other selectors are
+    /// named for the equipment carrying them, or left unassigned.
+    pub enum EquipmentEffectId: u8 {
+        None = 0,
+        PoisonImmunity = 1 => "poison-immunity",
+        StunImmunity = 2 => "stun-immunity",
+        ParalysisImmunity = 3 => "paralysis-immunity",
+        WeaknessImmunity = 4 => "weakness-immunity",
+        PetrificationImmunity = 5 => "petrification-immunity",
+        Unassigned6 = 6,
+        CurseImmunity = 7 => "curse-immunity",
+        ReducedItemEffectImmunity = 9 => "reduced-item-effect-immunity",
+        HeavyImmunity = 10 => "heavy-immunity",
+        PhysicalAilmentImmunity = 12 => "physical-ailment-immunity",
+        PhysicalAilmentResistance = 13 => "physical-ailment-resistance",
+        ShorterStun = 14 => "shorter-stun",
+        Venom = 33,
+        GhostShell = 38,
+        HeavyBoots = 39,
+        FasterCasting = 47 => "faster-casting",
+        ThirdTpCost = 48 => "third-tp-cost",
+        HalfTpCost = 49 => "half-tp-cost",
+        SmallHpRegeneration = 50 => "small-hp-regeneration",
+        SmallTpRegeneration = 51 => "small-tp-regeneration",
+        LargeHpRegeneration = 52 => "large-hp-regeneration",
+        LargeTpRegeneration = 53 => "large-tp-regeneration",
+        HpOnDefeat = 60 => "hp-on-defeat",
+        TpOnDefeat = 61 => "tp-on-defeat",
+        IncreasedPhysicalDamage = 64 => "increased-physical-damage",
+        ReducedPhysicalDamage = 65 => "reduced-physical-damage",
+        IncreasedMagicDamage = 68 => "increased-magic-damage",
+        FasterMovement = 73 => "faster-movement",
+        SlowerMovement = 74 => "slower-movement",
+        ExperienceBonus50Percent = 79 => "experience-bonus-50-percent",
+        ExperienceBonus100Percent = 80 => "experience-bonus-100-percent",
+        GaldBonus50Percent = 81 => "gald-bonus-50-percent",
+        GaldBonus100Percent = 82 => "gald-bonus-100-percent",
+        FasterEscape = 83 => "faster-escape",
+        RabbitsFootFirst = 84,
+        RabbitsFootSecond = 85,
+        DarkSeal = 86,
+        DemonsSeal = 87,
+        PlantDamage = 97 => "plant-damage",
+        UndeadDamage = 98 => "undead-damage",
+        BeastDamage = 99 => "beast-damage",
+        MagicalDamage = 100 => "magical-damage",
+        MachineDamage = 101 => "machine-damage",
+        HumanDamage = 102 => "human-damage",
+        BirdDamage = 103 => "bird-damage",
+        InsectDamage = 104 => "insect-damage",
+        AquaticDamage = 105 => "aquatic-damage",
+        ImmaterialDamage = 106 => "immaterial-damage",
+        DragonDamage = 107 => "dragon-damage",
+        AngelDamage = 108 => "angel-damage",
     }
 }
