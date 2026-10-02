@@ -1,4 +1,7 @@
 ids! {
+    /// Track names preserve the original sound test's spellings, including
+    /// "Dike,I'm home" and "Have a sweat dream". Cooked music paths can differ.
+    /// All nine Placeholder entries select byte-identical dummy arrangements.
     pub enum MusicId: u16 {
         Placeholder0 = 0 => "placeholder0",
         TalesOfSymphonia = 1 => "tales-of-symphonia",

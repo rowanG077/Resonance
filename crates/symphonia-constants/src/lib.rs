@@ -44,6 +44,9 @@ macro_rules! ids {
 }
 
 mod arenas;
+mod battle_actions;
+mod battle_audio;
+mod battle_effects;
 mod battle_scenes;
 mod characters;
 mod debug_flags;
@@ -64,6 +67,9 @@ mod titles;
 mod treasure;
 mod world;
 pub use arenas::*;
+pub use battle_actions::*;
+pub use battle_audio::*;
+pub use battle_effects::*;
 pub use battle_scenes::*;
 pub use characters::*;
 pub use debug_flags::*;
