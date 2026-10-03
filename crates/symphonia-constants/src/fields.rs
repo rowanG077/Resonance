@@ -210,6 +210,8 @@ ids! {
         PalmacostaRanch0207 = 207 => "palmacosta-ranch-0207",
         AsgardRanch0208 = 208 => "asgard-ranch-0208",
         AsgardRanch0209 = 209 => "asgard-ranch-0209",
+        /// Asgard Ranch room fac_d02 connects to 0208, 0211 and 0215.
+        /// Its phase record uses Sylvarant Base (world location 15).
         SylvarantBase0210 = 210 => "sylvarant-base-0210",
         AsgardRanch0211 = 211 => "asgard-ranch-0211",
         AsgardRanch0212 = 212 => "asgard-ranch-0212",
@@ -479,6 +481,8 @@ ids! {
         TempleOfLightning0476 = 476 => "temple-of-lightning-0476",
         TempleOfLightning0477 = 477 => "temple-of-lightning-0477",
         TempleOfLightning0478 = 478 => "temple-of-lightning-0478",
+        /// Fields 0479–0484 are Torent Forest. They share Heimdall's world
+        /// location (265) and connect to the village through room 0479.
         Heimdall0479 = 479 => "heimdall-0479",
         Heimdall0480 = 480 => "heimdall-0480",
         Heimdall0481 = 481 => "heimdall-0481",
@@ -500,6 +504,8 @@ ids! {
         LatheonGorge0497 = 497 => "latheon-gorge-0497",
         LatheonGorge0498 = 498 => "latheon-gorge-0498",
         LatheonGorge0499 = 499 => "latheon-gorge-0499",
+        /// Fields 0500–0506 are Welgaia, starting with the prison in 0500.
+        /// Their phase records use the Tower of Salvation (world location 280).
         TowerOfSalvation0500 = 500 => "tower-of-salvation-0500",
         TowerOfSalvation0501 = 501 => "tower-of-salvation-0501",
         TowerOfSalvation0502 = 502 => "tower-of-salvation-0502",
