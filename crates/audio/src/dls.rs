@@ -208,7 +208,6 @@ impl<'a> Envelope<'a> {
         (old >> 16, delta)
     }
 
-    /// Sample volume at the end of the pitch update.
     pub(crate) fn advance_pitch(&mut self) -> u16 {
         for _ in 0..15 {
             if self.is_done() {
