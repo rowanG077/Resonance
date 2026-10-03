@@ -1302,6 +1302,10 @@ impl NativeHost<'_> {
                 actor.visible = !locator;
                 actor.interaction_anchor = locator;
                 actor.properties.insert(17, if locator { 0 } else { 2 });
+                if locator && op == NativeCall::SpawnActor {
+                    // Puzzle targets must opt in to Sorcerer's Ring hits.
+                    actor.properties.insert(48, 1);
+                }
                 if op != NativeCall::SpawnActor {
                     // Scenery carries its own collision
                     // mesh and bypasses character grounding, shadows and culling.
