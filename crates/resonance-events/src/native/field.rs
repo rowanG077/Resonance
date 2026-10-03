@@ -313,7 +313,8 @@ impl NativeHost<'_> {
                     .names
                     .iter()
                     .enumerate()
-                    .filter(|(_, name)| name.starts_with("HID_"))
+                    // Switch which mesh is visible when the seal is opened.
+                    .filter(|(_, name)| name.starts_with(if sealed { "LIVE_" } else { "HID_" }))
                     .map(|(i, _)| i as u16)
                     .collect();
                 let mut animation =
