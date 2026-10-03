@@ -719,7 +719,8 @@ impl FieldSession {
                             }
                         }
                     }
-                    let position = if id == controlled_actor && !scripted_control && !event_paused {
+                    // Scripted arrivals still fall when unsupported unless mapped input is paused.
+                    let position = if id == controlled_actor {
                         walkmesh.resolve_player(previous, actor.position, player_fall, event_paused)
                     } else if actor.enemy.is_some() {
                         walkmesh.resolve_enemy(previous, actor.position)
