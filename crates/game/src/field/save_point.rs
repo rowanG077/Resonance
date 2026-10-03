@@ -53,7 +53,6 @@ impl SavePoints {
 
     pub fn sealed_target(world: &GameWorld) -> Option<usize> {
         let player = world.actors.get(&world.controlled_actor)?.position;
-        // Measure interaction distance in three dimensions.
         world.save_points.iter().position(|p| {
             !p.is_open(&world.event_flags)
                 && player
@@ -142,7 +141,6 @@ impl SavePoints {
             if point.unlock_flag.take().is_some()
                 && let Some(actor) = world.actors.get_mut(&point.actor)
             {
-                // Replace the sealed model before starting its glow.
                 if let Some(hidden_nodes) = hidden_nodes {
                     actor.appearance.hidden_nodes = hidden_nodes;
                 }
@@ -194,6 +192,7 @@ impl SavePoints {
                 world
                     .emit_refraction(RefractionPulse {
                         operation: None,
+                        owner: None,
                         image: resonance_events::effect::RefractionImage::Ripple,
                         palette: NEUTRAL_PALETTE,
                         orientation: resonance_events::effect::SpriteOrientation::World,
