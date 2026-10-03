@@ -8,7 +8,7 @@ pub(crate) mod arguments;
 mod definitions;
 pub(crate) use definitions::scripts;
 mod localization;
-pub(crate) use localization::{cook, emit, treasure};
+pub(crate) use localization::{cook, treasure};
 mod patch;
 
 pub(crate) fn code_digest(code: &[u8]) -> String {
@@ -174,10 +174,13 @@ fn normalize_messages(bytes: &mut [u8], encoding: TextEncoding) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn decodable_line(body: &[u8], encoding: TextEncoding) -> bool {
+pub(super) fn decode_line(
+    body: &[u8],
+    encoding: TextEncoding,
+) -> Result<symphonia_script::message::Message> {
     let mut line = body.to_vec();
-    normalize_body(&mut line, encoding).is_ok()
-        && symphonia_script::message::parse_body(&line, 0, encoding).is_ok()
+    normalize_body(&mut line, encoding)?;
+    Ok(symphonia_script::message::parse_body(&line, 0, encoding)?.0)
 }
 
 fn normalize_body(body: &mut [u8], encoding: TextEncoding) -> Result<()> {

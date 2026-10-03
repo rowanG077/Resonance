@@ -1,5 +1,5 @@
 //! Native strategy tables directly into named orders and formation choices.
-use crate::{characters, output, pe, source::Source, text::Menu};
+use crate::{Language, characters, output, pe, source::Source, text::Menu};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     items::Characters,
@@ -36,6 +36,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     );
     let [a, b, c, _, _, delete, confirm, cancel, mut initial]: [String; 9] =
         menu.strings(0x8b8734, 9)?.try_into().unwrap();
+    // French puts Delete in the Cancel slot and leaves symbols in the other two.
+    let (delete, confirm, cancel) = if source.language == Language::French {
+        (cancel, "Confirmer".into(), "Annuler".into())
+    } else {
+        (delete, confirm, cancel)
+    };
     let labels = menu.strings(0x8b874c, 5)?;
     // The Western port leaves the restore caption blank.
     if initial.is_empty() {
