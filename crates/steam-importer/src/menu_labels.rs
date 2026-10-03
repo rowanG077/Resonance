@@ -70,7 +70,11 @@ pub(crate) fn read(source: &Source) -> Result<BTreeMap<String, String>> {
         for (index, key) in (first..).zip(keys) {
             let key = format!("{prefix}{key}");
             let id = menu.word(table + index * 4)?;
-            let text = menu.bank.menu(id, encoding_rs::WINDOWS_1252)?;
+            let mut text = menu.bank.menu(id, encoding_rs::WINDOWS_1252)?;
+            // The Spanish inventory-full notice has a corrupt final consonant.
+            if source.language == Language::Spanish && key == "world_item_full" {
+                text = text.replace('Ô', "s");
+            }
             if matches!(
                 key.as_str(),
                 "world_item" | "world_item_full" | "world_guidepost"

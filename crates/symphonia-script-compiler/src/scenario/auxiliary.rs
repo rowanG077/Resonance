@@ -192,22 +192,32 @@ fn render(
             cursor = *next;
         }
         append_text(&mut parts, &region[cursor..stop], encoding);
-        let mut column = plan.table.rsplit('\n').next().unwrap().len();
-        for (i, part) in parts.iter().enumerate() {
-            if i != 0 {
-                if column + 3 + part.len() > 128 {
-                    plan.table.push_str("\n        + ");
-                    column = 10;
-                } else {
-                    plan.table.push_str(" + ");
-                    column += 3;
-                }
-            }
-            plan.table.push_str(part);
-            column += part.len();
-        }
+        let column = plan.table.rsplit('\n').next().unwrap().len();
+        write_message_parts(&mut plan.table, column, parts.iter().map(String::as_str));
         plan.table.push_str(";\n");
     }
     plan.table.push_str("}\n");
     Ok(plan)
+}
+
+/// Append the literals and controls of a single message after its slot label.
+/// The decompiler and installers that edit messages use the same line wrapping.
+pub fn write_message_parts<'a>(
+    out: &mut String,
+    mut column: usize,
+    parts: impl IntoIterator<Item = &'a str>,
+) {
+    for (i, part) in parts.into_iter().enumerate() {
+        if i != 0 {
+            if column + 3 + part.len() > 128 {
+                out.push_str("\n        + ");
+                column = 10;
+            } else {
+                out.push_str(" + ");
+                column += 3;
+            }
+        }
+        out.push_str(part);
+        column += part.len();
+    }
 }

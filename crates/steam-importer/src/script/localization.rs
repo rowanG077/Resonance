@@ -1,6 +1,10 @@
 //! Lift one executable per owner. Alternate archives supply only message tables.
 use super::{NativeMessages, TextEncoding, control, scripts};
-use crate::{pe, script_audio, source::Source};
+use crate::{
+    corrections::{messages as dialogue, scenarios},
+    pe, script_audio,
+    source::Source,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::localization::{self, Language};
 use resonance_importer::output;
@@ -59,21 +63,7 @@ pub(crate) fn cook(
     library: &Path,
     owner: &str,
     context: ScriptContext,
-    read: impl Fn(&Source) -> Result<(Vec<u8>, TextEncoding)>,
-) -> Result<(String, script_audio::Script)> {
-    emit(source, owner, context, read, |path, text| {
-        output::write(&library.join(path), text.as_bytes())
-    })
-}
-
-/// Use the same language alignment and control mapping for the Steam files
-/// and any patches assembled from the player's companion dialogue tables.
-pub(crate) fn emit(
-    source: &Source,
-    owner: &str,
-    context: ScriptContext,
     mut read: impl FnMut(&Source) -> Result<(Vec<u8>, TextEncoding)>,
-    mut write: impl FnMut(&str, &str) -> Result<()>,
 ) -> Result<(String, script_audio::Script)> {
     let (native, encoding) = read(&source.localized(Language::English))?;
     let mut analyzed = super::decode(&native, encoding)?;
@@ -99,15 +89,13 @@ pub(crate) fn emit(
         let messages = script.split_off(at + 1);
         script.push_str(localization::MESSAGE_MARKER);
         let logical = format!("{owner}/scenario.messages");
-        for language in Language::ALL {
+        // Keep the five original tables together until cross-language
+        // corrections have read their source lines in both directions.
+        let mut tables = Language::ALL.map(|_| Cow::Borrowed(messages.as_str()));
+        for language in Language::ALL.into_iter().skip(1) {
             let destination = localization::path(language, &logical);
-            if language == Language::English {
-                write(&destination, &messages)?;
-                continue;
-            }
             let (other, encoding) = read(&source.localized(language))?;
             if other == native && recorder.is_empty() {
-                write(&destination, &messages)?;
                 continue;
             }
             let other = quantity_inputs(analyzed.messages(), other)?;
@@ -130,10 +118,23 @@ pub(crate) fn emit(
                     script.insert_str("script scenario;\n".len(), &statement);
                 }
             }
-            write(&destination, &text)?;
+            tables[language as usize] = Cow::Owned(text);
+        }
+        for language in Language::ALL {
+            let text = &tables[language as usize];
+            let corrected = match context {
+                ScriptContext::FieldScene(id) => dialogue::field(u32::from(id), language, &tables)?,
+                ScriptContext::Skit => dialogue::skit(owner, language, text)?,
+                _ => Cow::Borrowed(text.as_ref()),
+            };
+            let destination = localization::path(language, &logical);
+            output::write(&library.join(destination), corrected.as_bytes())?;
         }
     }
-    write(&path, &script)?;
+    if let ScriptContext::FieldScene(id) = context {
+        scenarios::correct(id, &mut script)?;
+    }
+    output::write(&library.join(&path), script.as_bytes())?;
     Ok((path, analyzed))
 }
 

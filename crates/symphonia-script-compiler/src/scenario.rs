@@ -13,7 +13,7 @@ mod operand_profiles;
 mod provenance;
 mod source;
 
-pub use auxiliary::decompile_utf8_messages;
+pub use auxiliary::{decompile_utf8_messages, write_message_parts};
 pub use catalog::Definitions;
 pub(crate) use decode::wrap_calls;
 pub use decode::{

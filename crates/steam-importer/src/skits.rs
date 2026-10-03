@@ -164,7 +164,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u32, Port
             },
         )?;
     }
-    // Skits play effects on demand, but rejected selectors still need silence bindings.
+    // Skits play effects on demand, but out-of-bank selectors still need named bindings.
     crate::audio_effects::bind_unused(source, library, effects)?;
     output::json(&library.join(document::BINDINGS), &bindings)?;
     Ok(portraits)

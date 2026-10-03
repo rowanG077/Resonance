@@ -1,8 +1,8 @@
 //! Native field scripts with localized dialogue and optional collision meshes.
 
 use crate::{
-    audio_fields, field_directory, package::Package, pe, script, script_audio::Script,
-    source::Source,
+    audio_fields, corrections::messages, field_directory, package::Package, pe, script,
+    script_audio::Script, source::Source,
 };
 use anyhow::{Context, Result};
 use resonance_content::field::{
@@ -11,51 +11,11 @@ use resonance_content::field::{
 };
 use resonance_importer::{authoring, field_actors, field_core, field_definition, output};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 use symphonia_script::{NativeCall, scenario};
 use symphonia_script_compiler::scenario::Context as ScriptContext;
-
-pub(crate) fn companion(source: &Source, name: &str) -> Result<Option<Vec<u8>>> {
-    // Archive reads normally fall back to English. Pair only files from
-    // the same archive when looking up a localized message by slot.
-    if source.has_localized(&format!("{name}_")) != source.has_localized(name) {
-        return Ok(None);
-    }
-    source.read(name)
-}
-
-/// Steam's updated .bin_ can leave slots to the matching .bin. Retain the
-/// updated executable and every non-placeholder line, even in a mixed table.
-pub(crate) fn scenario(source: &Source, name: &str) -> Result<(Vec<u8>, script::TextEncoding)> {
-    let (bytes, encoding) = source.scenario(name)?;
-    let current = script::NativeMessages::read(&bytes)?;
-    let missing = |body: &[u8]| body == [0] || body == b"[JP]\0";
-    if current.lines.iter().any(|body| missing(body))
-        && let Some(original) = companion(source, name)?
-    {
-        let old = script::NativeMessages::read(&original)?;
-        if current.lines.len() == old.lines.len() {
-            let filled = current.rewrite(|slot, body| {
-                let alternate = old.lines[slot];
-                Ok(Cow::Borrowed(
-                    if missing(body)
-                        && !missing(alternate)
-                        && script::decodable_line(alternate, encoding)
-                    {
-                        alternate
-                    } else {
-                        body
-                    },
-                ))
-            })?;
-            return Ok((filled, encoding));
-        }
-    }
-    Ok((bytes, encoding))
-}
 
 pub(crate) fn collision_groups(bytes: &[u8], short_indices: bool) -> Result<Vec<CollisionGroup>> {
     field_core::decode_collision_groups(bytes, short_indices, pe::word, pe::half)
@@ -124,14 +84,16 @@ pub(crate) fn cook(
         let native = package
             .reference(6)?
             .context("field has no scenario member")?;
-        let (path, scenario) = script::cook(
+        let mut original_voices = BTreeSet::new();
+        let (path, mut scenario) = script::cook(
             source,
             library,
             key.as_str(),
             ScriptContext::FieldScene(u16::try_from(id)?),
-            |source| scenario(source, native),
+            |source| messages::scenario(source, id, native, &mut original_voices),
         )
         .with_context(|| format!("field {id} scenario {native}"))?;
+        scenario.voices.extend(original_voices);
         let member = |index| -> Result<Vec<CollisionGroup>> {
             package
                 .reference(index)?
