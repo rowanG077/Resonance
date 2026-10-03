@@ -81,7 +81,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Resul
     let mut common = BTreeSet::from(FOOTSTEP_EFFECTS);
     common.extend(ServiceCue::ALL.iter().map(|cue| *cue as u32));
     // Bind every out-of-range selector before expanding dynamic choices, so
-    // fields see the same silence aliases regardless of import order.
+    // fields see the same recordings and silence aliases regardless of import order.
     let sounds = crate::audio_effects::bind_unused(
         source,
         library,
