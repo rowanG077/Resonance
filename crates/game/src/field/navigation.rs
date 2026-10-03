@@ -293,6 +293,13 @@ impl WalkMesh {
         let surface = self.walking_surface(proposed, |z| (z - proposed[2]).abs() <= 32.)?;
         Some(Self::resolve_surface(start, proposed, player, surface))
     }
+    pub(super) fn resolve_enemy(&self, start: [f32; 3], proposed: [f32; 3]) -> Option<[f32; 3]> {
+        // Enemy symbols stop at doorways that the party can cross.
+        let surface = self.surface_within(proposed, |z, attributes| {
+            (z - proposed[2]).abs() <= 32. && CollisionQuery::Enemy.accepts(attributes)
+        })?;
+        Some(Self::resolve_surface(start, proposed, false, surface))
+    }
     pub(super) fn resolve_player(
         &self,
         start: [f32; 3],
