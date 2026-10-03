@@ -5,6 +5,7 @@ use adx::Adx;
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     field_audio::{document, speech},
+    localization::{self, Language},
     music,
     resources::NativeBindings,
     sound,
@@ -220,7 +221,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<(SoundBindings, [S
     Ok((effects, voices))
 }
 
-pub(crate) fn publish_voices(library: &Path, voices: [SoundBindings; 2]) -> Result<()> {
+pub(crate) fn publish_voices(library: &Path, mut voices: [SoundBindings; 2]) -> Result<()> {
+    correct_speech(library, &mut voices)?;
     for (language, mapping) in ["english", "japanese"].into_iter().zip(voices) {
         let bindings = NativeBindings::new(mapping)?;
         let path = format!("audio/speech/{language}/bindings.jsonc");
@@ -230,6 +232,80 @@ pub(crate) fn publish_voices(library: &Path, voices: [SoundBindings; 2]) -> Resu
         }
     }
     Ok(())
+}
+
+fn correct_speech(library: &Path, voices: &mut [SoundBindings; 2]) -> Result<()> {
+    use symphonia_constants::VoiceArchiveReference::*;
+    let [english, japanese] = voices;
+    let ossa = EventScenes021Through030.raw();
+    let thoda = EventScenes031Through040.raw();
+    let triet = EventScenes071Through083.raw();
+    japanese.insert(ossa + 132, ossa_reply(library)?);
+
+    // Sheena's silent Triet Ruins reply and vow have matching takes at Thoda Geyser.
+    for (line, take) in [(636, 192), (637, 200)] {
+        let sound = japanese
+            .get(&(thoda + take))
+            .context("missing Thoda voice")?;
+        japanese.insert(triet + line, sound.clone());
+    }
+
+    // In Luin only the first English introduction is silent. Keep both
+    // catalogue entries so each still selects its own Japanese recording.
+    let first = english
+        .get(&(thoda + 480))
+        .context("missing Luin introduction")?;
+    let second = english
+        .get(&(thoda + 481))
+        .context("missing Luin alternate take")?;
+    let path = localization::path(Language::English, &first.entry_path());
+    output::json(
+        &library.join(path),
+        &serde_json::json!({"/source": format!("{second}/voice.flac")}),
+    )
+}
+
+/// Lloyd, Genis and Raine open three windows on the same update. Only Raine's
+/// final selector reaches the shared voice channel. English already supplies
+/// the group reply there. Keep each Japanese take as a separate editable sound.
+fn ossa_reply(library: &Path) -> Result<sound::Key> {
+    let decode = |id| -> Result<_> {
+        let key = speech_key("japanese", "sce-021-030", id)?;
+        let bytes = output::read(&library.join(format!("{key}/voice.flac")))?;
+        let reader = resonance_audio::flac::Reader::from_bytes(&bytes)?;
+        let clock = reader.format();
+        Ok((
+            clock,
+            reader.decode(clock.frames as usize * usize::from(clock.channels))?,
+        ))
+    };
+    let (clock, raine) = decode(132)?;
+    let mut mix: Vec<_> = raine.into_iter().map(i32::from).collect();
+    for id in [130, 129] {
+        let (other, samples) = decode(id)?;
+        ensure!(
+            other.channels == clock.channels && other.sample_rate == clock.sample_rate,
+            "incompatible Japanese Ossa Trail voice {id}"
+        );
+        mix.resize(mix.len().max(samples.len()), 0);
+        for (sum, sample) in mix.iter_mut().zip(samples) {
+            *sum += i32::from(sample);
+        }
+    }
+    // Apply one gain to the full reply only if the sum would clip.
+    let peak = mix.iter().fold(i32::from(i16::MAX), |p, s| p.max(s.abs()));
+    let gain = f64::from(i16::MAX) / f64::from(peak);
+    let samples: Vec<_> = mix
+        .into_iter()
+        .map(|s| (f64::from(s) * gain).round() as i16)
+        .collect();
+    let key = sound::Key::new("audio/sounds/speech/japanese/sce-021-030/ossa-trail-reply")?;
+    let path = format!("{key}/voice.flac");
+    let flac =
+        resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &samples, None)?;
+    output::write(&library.join(&path), &flac)?;
+    publish_voice(library, &key, speech::Source::Wave(path))?;
+    Ok(key)
 }
 
 /// The native English setting mutes the three skit banks. Preserve their exact

@@ -193,8 +193,22 @@ fn services(image: &pe::Image) -> Result<BTreeMap<u16, u32>> {
     Ok(services)
 }
 
-/// Rejected selectors share silence but retain separate names so a mod can
-/// supply a recording for one selector without changing the others.
+/// A few out-of-bank requests have matching recordings in related events.
+/// Reuse their playback recipes, including any loop and gain settings.
+fn restored_cue(native: u32) -> Option<&'static str> {
+    match native {
+        36 => Some("streams/str-se/stream-0012"), // Colette learns Sephiroth at Martel Temple.
+        37 => Some("streams/str-se/stream-0013"), // New titles in four skits.
+        69 => Some("d07/effect-010"),             // Missing attack layer at Altessa's house.
+        113 => Some("d26/effect-046"),            // The ancestral jewel breaks.
+        222 => Some("d24/effect-000"),            // Mithos becomes Yggdrasill.
+        387 => Some("d11/effect-017"),            // Field 191 entry, alongside Forgotten City.
+        _ => None,
+    }
+}
+
+/// Retain a separate name for each rejected selector so a mod can replace
+/// one cue without changing the others.
 pub(crate) fn bind_unused(
     source: &Source,
     library: &Path,
@@ -227,7 +241,7 @@ pub(crate) fn bind_unused(
             sample_rate: 48_000,
         }),
     )?;
-    let count = missing.len();
+    let mut silent = 0;
     for mapped in missing {
         let native = mapped
             .checked_sub(512)
@@ -245,15 +259,20 @@ pub(crate) fn bind_unused(
             );
         }
         let key = sound::Key::new(format!("audio/sounds/effects/unbound-{native:04}"))?;
-        output::resource(
-            library,
-            &key,
-            &sound::Definition::Effect { file: file.into() },
-        )?;
+        let sound = if let Some(recording) = restored_cue(native) {
+            read_json(
+                library,
+                &format!("audio/sounds/effects/{recording}/sound.jsonc"),
+            )?
+        } else {
+            silent += 1;
+            sound::Definition::Effect { file: file.into() }
+        };
+        output::resource(library, &key, &sound)?;
         mappings.push((mapped, key));
     }
     eprintln!(
-        "  Preserved {count} out-of-bank sound selectors as silent Steam effects (audio/sounds/effects/unbound-*)."
+        "  Preserved {silent} out-of-bank sound selectors as silent Steam effects (audio/sounds/effects/unbound-*)."
     );
     let mappings = NativeBindings::new(mappings)?;
     output::json(&library.join(EFFECTS), &mappings)?;

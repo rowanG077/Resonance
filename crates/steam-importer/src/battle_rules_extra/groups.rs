@@ -251,6 +251,35 @@ fn ordinary(
     ))
 }
 
+/// Adjust the eight exchanges whose speaker, story or tie rules need a correction.
+fn correct_requirements(id: u8, rules: &mut Requirements) -> Result<()> {
+    if id == 4 {
+        // The Mithos fight plays only one of the two farewells required by Steam.
+        rules.seen.clear();
+    }
+    if matches!(id, 4 | 26 | 37 | 40) {
+        // Require only the survivors to be active. One or more companions
+        // must already have fallen for these exchanges to occur.
+        rules.availability = Availability::SurvivorsActive;
+    }
+    if matches!(id, 15 | 39) {
+        // Skip the trio before consuming a roll when Colette cannot speak.
+        rules.draw_before_speech = false;
+    }
+    if id == 27 {
+        // With Colette first, Genis's jealousy can begin at fourth place.
+        let Some(Condition::RankAtLeast { rank, .. }) = rules.conditions.get_mut(1) else {
+            bail!("missing Genis affection rank")
+        };
+        *rank = 3;
+    }
+    if matches!(id, 27 | 41) {
+        // Resolve equal affection scores by character ID.
+        rules.exchange_sort = false;
+    }
+    Ok(())
+}
+
 pub(super) fn cook(image: &pe::Image, library: &Path) -> Result<()> {
     let load = image.slice(0x482229, 7)?;
     ensure!(
@@ -306,8 +335,9 @@ pub(super) fn cook(image: &pe::Image, library: &Path) -> Result<()> {
                     },
                 )
             } else {
-                let (leader, requirements, gate) =
+                let (leader, mut requirements, gate) =
                     ordinary(image, id, branch, end - code.len() as u32)?;
+                correct_requirements(id, &mut requirements)?;
                 (
                     leader,
                     requirements,
