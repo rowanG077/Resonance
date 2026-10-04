@@ -18,6 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     path::Path,
 };
+use symphonia_constants::MonsterId;
 
 mod embedded_outline;
 mod fixed_atlas;
@@ -457,9 +458,44 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     Ok(())
 }
 
+fn restore_ribbon(id: MonsterId, effects: &mut Definition) -> Result<()> {
+    let index = effects
+        .template_names
+        .iter()
+        .position(|key| key == "additive-billboard-ribbon")
+        .context("missing enemy ribbon")?;
+    let Declaration::Particle { template, visual } = &mut effects.templates[index] else {
+        anyhow::bail!("expected a ribbon particle for {id}");
+    };
+    if id == MonsterId::LivingArmor {
+        // Selector 26 misses the stat boost ribbon. Selector 34 covers it in
+        // purple without recoloring the central glow or the ground effect.
+        template.state.palettes[0] = 34;
+        return Ok(());
+    }
+
+    // Commander Knight's Lightning Spear uses Kvar's purple-white fork.
+    // Each panel is 32 pixels tall and the three share a one-pixel border.
+    template.state.uv[3] = 32;
+    let slot = visual.texture.slot().context("missing ribbon texture")?;
+    let atlas = effects
+        .artwork
+        .as_mut()
+        .and_then(|art| art.textures.get_mut(&slot)?.first_mut())
+        .context("missing ribbon artwork")?;
+    let image = atlas.palette_image(visual.texture.palette_set(), template.state.palettes[0])?;
+    atlas.images[image] = resonance_content::font::UiTexture {
+        path: "battle/enemies/kvar-0217/effects/textures/atlas-2-0.ktx2".into(),
+        width: 64,
+        height: 98,
+    };
+    Ok(())
+}
+
 /// Programs, sprite atlases and models use the ordinary enemy-local effect document.
 pub(crate) fn cook_enemies(
     source: &Source,
+    inputs: &Path,
     library: &Path,
     selected: Option<&[u16]>,
 ) -> Result<()> {
@@ -558,6 +594,14 @@ pub(crate) fn cook_enemies(
                 &mut definition,
             )?;
             bind_scene_opacity(&mut definition)?;
+            if let Some(enemy) = monsters::known(id) {
+                match enemy {
+                    MonsterId::LivingArmor | MonsterId::CommanderKnight => {
+                        restore_ribbon(enemy, &mut definition)?;
+                    }
+                    _ => crate::corrections::wings::enemy(inputs, library, enemy, &mut definition)?,
+                }
+            }
             output::json(&library.join(&owner).join("effects.jsonc"), &definition)?;
             Ok((count, images))
         })();
