@@ -1361,7 +1361,8 @@ impl NativeHost<'_> {
                     actor.blend = Some(crate::model_particle::Blend::Additive);
                     actor.scripted_animation = true;
                     if let Some(animation) = &mut actor.animation {
-                        animation.rate = 0.002;
+                        // Start the scripted wings at their normal playback speed. Flight wings keep their slower idle.
+                        animation.blend_ticks = 2;
                     }
                 }
                 // Anonymous actors remain drawable without replacing each other.
