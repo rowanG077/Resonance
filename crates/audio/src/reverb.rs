@@ -1,4 +1,5 @@
 //! Stereo reverb with comb filters, diffusion and a delayed auxiliary return.
+//! Uses fused filter operations and two-block auxiliary latency.
 use anyhow::{Result, ensure};
 
 struct Delay {
@@ -137,7 +138,7 @@ impl StandardReverb {
             damping: 1.0 - (0.05 + 0.8 * damping.max(0.05)),
             wet,
             dry: 0.6 - wet,
-            // The auxiliary return is delayed by two audio blocks.
+            // The auxiliary bus returns two 160-frame blocks later.
             returned: vec![[0; 2]; 320],
             returned_at: 0,
         })
