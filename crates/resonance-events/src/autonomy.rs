@@ -137,16 +137,10 @@ impl Actor {
             return intent;
         };
         if let Some(enemy) = &mut self.enemy {
-            if let Some(stun) = enemy.stun {
-                enemy.stun = std::num::NonZeroU16::new(stun.remaining.get() - 1)
-                    .map(|remaining| crate::effect::Stun { remaining, ..stun });
-                intent.paused = true;
-                return intent;
-            }
             // A timed pause expires. A persistent pause ends when the script resumes the enemy.
-            if enemy.contact_cooldown != 0 && self.motion.is_none() {
-                if enemy.contact_cooldown > 0 {
-                    enemy.contact_cooldown -= 1;
+            if enemy.pause_ticks != 0 && self.motion.is_none() {
+                if enemy.pause_ticks > 0 {
+                    enemy.pause_ticks -= 1;
                 }
                 intent.paused = true;
                 return intent;

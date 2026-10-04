@@ -74,19 +74,11 @@ impl NativeHost<'_> {
                 );
             }
             NativeCall::SetPlayerSize => {
-                // This legacy service is restricted to the four sewer maps.
-                const SEWERS: std::ops::RangeInclusive<u32> = 466..=469;
-                if self
-                    .world
-                    .current_field
-                    .is_some_and(|map| SEWERS.contains(&map))
-                {
-                    self.world.player_size = if a[0] as u8 == 0 {
-                        crate::world::PlayerSize::Normal
-                    } else {
-                        crate::world::PlayerSize::Small
-                    };
-                }
+                self.world.player_size = if a[0] as u8 == 0 {
+                    crate::world::PlayerSize::Normal
+                } else {
+                    crate::world::PlayerSize::Small
+                };
             }
             NativeCall::RumbleController => {
                 self.world.rumble = Some(crate::rumble::Rumble::new(
@@ -239,7 +231,6 @@ impl NativeHost<'_> {
                 }
             }
             NativeCall::ClearSceneryAnimation => {
-                // Other selectors choose the main scenery layer.
                 let id = match a[0] {
                     2 => SECOND_SCENERY,
                     3 => THIRD_SCENERY,
@@ -313,7 +304,6 @@ impl NativeHost<'_> {
                     .names
                     .iter()
                     .enumerate()
-                    // Switch which mesh is visible when the seal is opened.
                     .filter(|(_, name)| name.starts_with(if sealed { "LIVE_" } else { "HID_" }))
                     .map(|(i, _)| i as u16)
                     .collect();
@@ -335,7 +325,6 @@ impl NativeHost<'_> {
             NativeCall::Unknown92 => {
                 match FieldSystemCommand::try_from(a[0])? {
                     FieldSystemCommand::FieldLeader => {
-                        // This selector reads the party's field character.
                         value = Some(i32::from(
                             self.world
                                 .party
@@ -538,7 +527,6 @@ impl NativeHost<'_> {
                         volume: a[1].clamp(0, 127) as u8,
                         duration_ticks: a[2].max(0) as u32,
                     },
-                    // A negative ID with an explicit slot releases the sound playing there.
                     NativeCall::PlaySound if a[0] == -1 && a[3] != 255 => AudioCommand::StopSound(
                         u16::try_from(a[3]).map_err(|_| "invalid sound slot")?,
                     ),
@@ -1009,7 +997,6 @@ impl NativeHost<'_> {
                 );
             }
             NativeCall::ConfigureActorBoneRotation => {
-                // Use the same part adjustment for the paired bones.
                 return self.field(
                     NativeCall::ConfigureActorAttachment,
                     &[a[0], a[1], a[2], a[3], a[4], a[5], 30],
@@ -1122,10 +1109,10 @@ impl NativeHost<'_> {
                 // Arguments are operation, first actor, second actor.
                 require((0..=3).contains(&a[0]), "unknown actor geometry query")?;
                 let actor = |id| {
-                    self.world.actors.get(&if id == crate::CONTROLLED_ACTOR {
-                        self.world.controlled_actor
-                    } else {
-                        id
+                    self.world.actors.get(&match id {
+                        crate::CONTROLLED_ACTOR => self.world.controlled_actor,
+                        crate::ring::SCRIPT_ACTOR => self.world.ring.bomb()?,
+                        _ => id,
                     })
                 };
                 value = Some(match (actor(a[1]), actor(a[2])) {
@@ -1274,7 +1261,6 @@ impl NativeHost<'_> {
                 let resource = if locator {
                     a[5] as u32
                 } else {
-                    // Model zero uses Lloyd's field model.
                     self.resolve(if a[5] == 0 { 1 } else { a[5] }, ResourceKind::Model)?
                 };
                 let mut actor = Actor::new(resource, [a[1] as f32, a[2] as f32, a[3] as f32]);
@@ -1308,7 +1294,6 @@ impl NativeHost<'_> {
                 actor.interaction_anchor = locator;
                 actor.properties.insert(17, if locator { 0 } else { 2 });
                 if locator && op == NativeCall::SpawnActor {
-                    // Puzzle targets must opt in to Sorcerer's Ring hits.
                     actor.properties.insert(48, 1);
                 }
                 if op != NativeCall::SpawnActor {
@@ -1351,7 +1336,6 @@ impl NativeHost<'_> {
                     });
                 }
                 if a[0] == crate::COLETTE_WINGS_ACTOR {
-                    // Use the NPC's identity when choosing its behavior, even if the script changes its model.
                     actor.collidable = false;
                     actor.contact = crate::ActorContact::None;
                     actor.grounded = false;
@@ -1361,11 +1345,9 @@ impl NativeHost<'_> {
                     actor.blend = Some(crate::model_particle::Blend::Additive);
                     actor.scripted_animation = true;
                     if let Some(animation) = &mut actor.animation {
-                        // Start the scripted wings at their normal playback speed. Flight wings keep their slower idle.
                         animation.blend_ticks = 2;
                     }
                 }
-                // Anonymous actors remain drawable without replacing each other.
                 let id = if a[0] == 0 {
                     self.world.unaddressable_actor_key()?
                 } else {
@@ -1852,9 +1834,8 @@ impl NativeHost<'_> {
             sight_distance: 600.,
             alerted: false,
             event_parameters: [a[1] as i16, a[2] as i16],
-            contact_cooldown: 0,
-            pause_effect_mode: 0,
-            stun: None,
+            pause_ticks: 0,
+            reaction: crate::effect::StunEffect::None,
         });
         if let Some(model) = self.resources.model(resource) {
             actor
