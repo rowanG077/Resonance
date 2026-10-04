@@ -1210,28 +1210,1102 @@ ids! {
 
 ids! {
     pub enum StoryStage: u32 {
+        /// After the GRADE Shop, the story resets just before entering Iselia. This leaves other
+        /// flags and globals unchanged.
+        NewGameStart = 0,
+        /// The completion notice appears before the save menu opens. Loading clear data leads to
+        /// the GRADE Shop and new game setup.
+        GameClearData = 1,
+        /// The oracle's light interrupts Raine's Day of Prophecy lesson. She leaves to check the
+        /// chapel and tells the pupils to stay in class.
+        DayOfProphecyClassInterrupted = 1000,
+        /// After the dying pastor warns of the temple attack, either reply sends Lloyd and Genis
+        /// with Colette. They join the party and learn about skits before leaving class.
+        ColetteFirstTempleEscortStarted = 2000,
+        /// Frank says the Desians passed through Iselia on their way to the temple, where Phaidra
+        /// is preparing the ritual. He agrees that Lloyd and Genis may go with Colette.
+        FrankTempleAttackWarningHeard = 2500,
+        /// The two outdoor combat tutorials cover Lloyd's Exsphere, magical and physical enemies,
+        /// and target selection. The party receives the Training Manual later.
+        IseliaFirstCombatTutorialsComplete = 3000,
+        /// The party reaches Martel Temple amid the light and commotion, before confronting Botta.
+        MartelTempleApproachComplete = 101000,
+        /// After Botta retreats, Phaidra hires Kratos to guard Colette during the oracle trial.
+        /// Either reply lets Lloyd and Genis accompany them.
+        KratosHiredForOracleTrial = 103000,
+        /// Kratos criticizes Lloyd's self-taught swordplay. The party learns the basic topics and
+        /// receives the Training Manual before facing the golem.
+        TrainingManualReceived = 104000,
+        /// The first golem battle and the explanation of falling blocks introduce the puzzle. A
+        /// golem need not be present at this stage.
+        MartelTempleGolemPuzzleStarted = 105000,
+        /// Both required blocks must be in place to advance from the start of the puzzle. They stay
+        /// in place on later visits. The other three floor blocks are independent.
+        MartelTempleRequiredFloorBlocksPlaced = 106000,
+        /// Both sealed-door conversations introduce the Church's Sorcerer's Ring. The party
+        /// receives the ring and sees the X Button instructions.
+        SorcerersRingReceived = 107000,
+        /// The two halves of the door slide apart and the barrier disappears. Lloyd wonders if that
+        /// is all the ring does.
+        MartelTempleFirstRingDoorOpened = 108000,
+        /// Remiel names Colette the seventh Chosen, grants her the Cruxis Crystal, reveals the
+        /// Tower of Salvation and directs her south to the Fire Seal.
+        ColetteOracleReceived = 109000,
+        /// As Colette leaves the altar with Kratos, she invites Lloyd and Genis to her house. The
+        /// boys discuss her claim that her father is an angel.
+        ColetteTempleDepartureComplete = 110000,
+        /// Raine scolds the boys for leaving class and sends them home. She has permission to stay
+        /// and study the temple.
+        RaineTempleReprimandComplete = 111000,
+        /// As they leave, Lloyd asks about Raine's laugh. Genis says he is better off not knowing.
+        RaineTempleLaughHeard = 112000,
+        /// At Colette's house, the mayor approves Kratos and Raine as her escorts. Phaidra gives
+        /// the party the Collector's Book and the boys must stay home.
+        IseliaJourneyEscortCouncilComplete = 201000,
+        /// Genis gives Colette birthday cookies and Lloyd promises to finish her necklace by
+        /// tomorrow. Genis asks Lloyd to visit a friend on their way home.
+        ColetteBirthdayNecklacePromised = 202000,
+        /// Lloyd retrieves Noishe. The gatekeeper relays the mayor's warning to avoid the human
+        /// ranch, and the boys deny going there.
+        IseliaRanchWarningHeard = 202500,
+        /// Noishe flees the monsters in Iselia Forest. This also marks the forest as visited.
+        NoisheFledIseliaForest = 301000,
+        /// Genis wants to tell his friend at the ranch about the oracle. Lloyd agrees to go despite
+        /// the treaty.
+        GenisRanchVisitAgreed = 301500,
+        /// The boys arrive at Iselia Human Ranch for the first time, before they meet Marble.
+        FirstIseliaRanchArrivalComplete = 302000,
+        /// After the discussion about Marble's Key Crest, guards take her away for punishment.
+        /// Lloyd suggests finding higher ground.
+        MarbleTakenAwayByDesians = 303000,
+        /// Lloyd spots a way up and the Action Button instructions appear. The rescue begins at
+        /// this stage, with Genis attacking from above and Lloyd acting as a decoy.
+        IseliaRanchClimbTutorialShown = 304000,
+        /// Lloyd's battle with the guards has ended. The escape sequence still has to finish.
+        MarbleRescueGuardBattleComplete = 305000,
+        /// The boys escape from the ranch. Returning to Iselia Forest starts the scene where Genis
+        /// apologizes.
+        MarbleRescueForestAftermathPending = 306000,
+        /// Lloyd reassures Genis about being seen at the ranch, asks him to do his homework and
+        /// sends him back to the village.
+        GenisSentHomeAfterMarbleRescue = 307000,
+        /// The Desians order a review of the gate surveillance to find out how a human could make
+        /// that jump.
+        LloydGateSurveillanceInvestigationOrdered = 307500,
+        /// Back in the forest after the surveillance scene, Lloyd receives Genis's equipment.
+        GenisEquipmentReturnedAfterRanchVisit = 308000,
+        /// Lloyd greets his mother at her grave outside Dirk's house. Control returns before the
+        /// argument with Dirk.
+        AnnaGraveGreetingComplete = 501000,
+        /// Lloyd asks Dirk for a Key Crest for Marble and admits visiting the ranch. Dirk explains
+        /// that Lloyd's Exsphere belonged to his murdered mother.
+        DirkExsphereKeepsakeExplanationHeard = 502000,
+        /// Colette invites Lloyd onto the terrace. Accepting starts the conversation immediately.
+        /// Asking for a moment leaves her waiting on the bench.
+        ColetteBirthdayTerraceTalkPending = 503000,
+        /// On the terrace, Colette talks about her birthday, her angel father and her plans to
+        /// leave at noon. Lloyd decides to finish her present.
+        ColetteBirthdayTerraceTalkComplete = 504000,
+        /// Lloyd finishes the necklace in the morning and decides to speak to Dirk.
+        ColetteBirthdayNecklaceFinished = 505000,
+        /// Dirk gives Lloyd the Key Crest, two Apple Gels, a Life Bottle, 500 Gald and the
+        /// Sylvarant Map. Genis reports that Colette has already left and they head to the village.
+        DirkKeyCrestAndTravelSuppliesReceived = 506000,
+        /// At Iselia's gate, Lloyd learns that Phaidra wants to see him.
+        PhaidraDepartureSummonsHeard = 801000,
+        /// Frank delivers Colette's letter explaining her early departure. A rumble interrupts him
+        /// as he begins to explain the Chosen's journey.
+        ColetteFarewellLetterRead = 802000,
+        /// Lloyd and Genis watch in shock as the camera pans over the Desian raid, just before
+        /// Forcystus appears.
+        IseliaDesianRaidPanComplete = 803000,
+        /// Forcystus and his escort advance through the burning village. The camera returns to the
+        /// boys before exploration resumes.
+        ForcystusIseliaEntranceComplete = 804000,
+        /// The player can explore burning Iselia. Approaching Forcystus leads to the confrontation
+        /// with Marble.
+        BurningIseliaExplorationActive = 901000,
+        /// After the confrontation, the mayor banishes Lloyd and Genis. Phaidra asks them to
+        /// protect Colette and Genis accepts Marble's Exsphere before they depart.
+        IseliaBanishmentDeclared = 902000,
         IseliaExile = 903000,
         FirstCampComplete = 1000000,
         TrietWantedPostersSeen = 1001000,
-        UnknownId1101000 = 1101000,
-        UnknownId1201000 = 1201000,
-        UnknownId1208000 = 1208000,
+        /// Examining Lloyd's wanted poster adds 500 to the story stage and marks the poster as
+        /// examined. Discussing the crater only sets its own flag. Both conversations use the stage
+        /// at the start of the interaction, with this value as the inclusive upper bound for
+        /// dialogue and the exact stage for the ellipsis response.
+        TrietWantedPosterExamined = 1001500,
+        /// At this exact stage the guards recognize Lloyd and the fight leading to his capture
+        /// begins. Triet's exit reminders stop here.
+        TrietWantedCaptureTrigger = 1002000,
+        /// After the fight, Lloyd makes a complacent remark and is seized. Genis begs the guards to
+        /// spare him.
+        LloydCapturedInTriet = 1003000,
+        /// Genis tricks the guards into releasing him and meets Noishe. Lloyd remains in his cell.
+        /// Recapture also returns Lloyd to this stage and closes the cell.
+        SylvarantBaseLloydImprisoned = 1101000,
+        /// Lloyd wakes in the cell, hears the execution threat and finds his equipment missing. He
+        /// decides to hit the guard with the Sorcerer's Ring.
+        SylvarantBaseCellEscapePlanReady = 1102000,
+        /// The injured guard flees before the cell door opens. The door counts as open only after
+        /// its 100-tick animation finishes.
+        SylvarantBaseCellGuardDrivenOff = 1103000,
+        /// Lloyd recovers his gear before fighting the prison guards.
+        SylvarantBaseLloydEquipmentRecovered = 1104000,
+        /// A guard raises the alarm and Lloyd finishes the first battle of the escape.
+        SylvarantBaseFirstEscapeBattleComplete = 1105000,
+        /// While hiding, Lloyd watches the guards use electricity and the floor panels to open the
+        /// door. He has yet to use the passage himself.
+        SylvarantBaseOrbMechanismDemonstrated = 1105100,
+        /// Crossing the enabled passage in either direction, including back toward the cells,
+        /// clears the temporary passage flag.
+        SylvarantBaseFirstOrbPassageTraversed = 1105200,
+        /// Lloyd enters the rotating-door room just before remarking that these doors are locked
+        /// too.
+        SylvarantBaseRotatingDoorRoomEntered = 1105300,
+        /// The first rotation finishes just before Lloyd comments on the spinning center and the
+        /// lit button.
+        SylvarantBaseFirstDoorRotationComplete = 1105400,
+        /// On a later rotation, Lloyd suggests that the angle marked on the floor determines how
+        /// far the center turns. This hint cannot begin during the first rotation.
+        SylvarantBaseRotationAngleHintStarted = 1105500,
+        /// The blocker disappears and the southern exits open at this stage or later.
+        SylvarantBase0274SouthExitThreshold = 1106000,
+        /// A guard spots Lloyd just before the confrontation with Yuan and Botta.
+        SylvarantBaseGuardsSpotLloyd = 1107000,
+        /// Lloyd meets Yuan and reunites with the Chosen's group. After the battle, Botta flees and
+        /// Raine opens an escape route.
+        SylvarantBaseBottaBattleComplete = 1108000,
+        /// Outside the base, the party reunites with Noishe, notices the Exsphere on the recovered
+        /// weapon and agrees to discuss it in Triet.
+        ReturningToTrietAfterBaseEscape = 1109000,
+        /// Leaving Triet at this exact stage restores player control. This is also the upper bound
+        /// for the second skit.
+        TrietExitInputReleaseMarker = 1201000,
+        /// Genis asks to rest and Lloyd suggests talking at the inn.
+        TrietPostEscapeInnRestRequested = 1202000,
+        /// Raine finds a worn Key Crest among her research materials. Lloyd agrees to repair it
+        /// before starting work.
+        RaineKeyCrestRepairAgreed = 1203000,
+        /// Lloyd delivers the repaired Key Crest and Raine accepts the Exsphere.
+        RaineKeyCrestDelivered = 1204000,
+        /// As Lloyd and Raine say good night at the door, Raine expresses her delight at receiving
+        /// the Exsphere.
+        RaineTrietNightFarewellComplete = 1205000,
+        /// Lloyd can follow Kratos outside or leave him alone. Both choices reach this stage, but
+        /// only the latter immediately marks Kratos's departure as seen.
+        TrietKratosNightDepartureChoiceResolved = 1206000,
+        /// Morning arrives whether Lloyd heard Kratos's sword advice or went to sleep.
+        TrietFirstInnMorning = 1207000,
+        /// The party receives the Monster List and agrees to visit the Fire Seal southwest of
+        /// Triet. One version of the departure also shows Raine joining and records that she
+        /// received the Exsphere.
+        TrietFirstSealDepartureReady = 1208000,
         GuardTechniqueTutorialComplete = 1301000,
+        /// Raine identifies the oracle stone and Colette retracts the entrance slab. The party is
+        /// ready to enter after the Archaeological Mania title award.
+        TrietRuinsEntranceOpened = 1302000,
+        /// Each of the three torch approaches can start the conversation. This stage prevents it
+        /// from repeating while Raine suggests lighting a torch.
+        TrietRuinsTorchIntroductionStarted = 1302100,
+        /// This stage can mark an interaction with one of five fire switches before the game
+        /// checks whether that switch is active. The number of lit torches remains independent.
+        TrietRuinsFireSwitchUseMarked = 1302200,
+        /// The party defeats the Fire Seal guardian. Remiel grants Colette her first angel power
+        /// and directs her east to the next seal. The Efreet pact comes later.
+        FireSealReleased = 1303000,
+        /// Colette falls ill after receiving her wings. Kratos recommends rest and Lloyd suggests
+        /// camping.
+        FirstAngelNightCampPending = 1304000,
+        /// Colette takes a walk, Lloyd and Genis talk, and Colette coughs in private. The party
+        /// regroups and heals before returning to the world map. Later camp nights add 100 to
+        /// Colette's separate angel progress.
+        FirstAngelNightCampDepartureReady = 1305000,
+        /// The assassin challenges the Chosen at Ossa and falls through a hidden maintenance
+        /// passage. The party discusses helping her. Their first encounter ends without a fight.
+        OssaAssassinFirstEncounterComplete = 1402000,
+        /// The assassin catches up and threatens to return after the battle. The party resumes its
+        /// search for a ship before the Unison Attack tutorial.
+        OssaAssassinBattleComplete = 1402500,
         UnisonAttackTutorialComplete = 1403000,
+        /// After the Unison Attack tutorial, the party arrives in Izoold seeking a ship.
+        IzooldFirstArrivalMarked = 1501000,
+        /// A traveler explains that passenger ships have stopped running. Aifread gave the traveler
+        /// a ride and has since returned to his hometown.
+        AifreadDepartureRumorHeard = 1502000,
+        /// Genis and Lloyd tell Lyla that Aifread went home. She sees her chance to reach him.
+        LylaToldAifreadReturnedHome = 1503000,
+        /// Accepting Lyla's request gives the party her letter. If they decline, Raine and Kratos
+        /// pressure Max into taking them anyway. Either way, Max agrees to provide passage.
+        MaxSeaPassageSecured = 1504000,
+        /// Max agrees to set sail. Genis is excited about the small boat as the party sets out for
+        /// Palmacosta.
+        IzooldSeaVoyageStarted = 1505000,
+        /// Max drops off the party in Palmacosta and plans to seek a warship escort. Lloyd thanks
+        /// him and the party sets out to find the next seal. A scene at Dirk's house shares this
+        /// value.
+        PalmacostaFirstArrivalComplete = 1601000,
+        /// Colette bumps into the potion carriers and agrees to replace the potion. The Book of
+        /// Regeneration quest advances to 1000. A separate Key Crest repair scene at Dirk's house
+        /// shares this story stage.
+        PalmaPotionReplacementAgreed = 1602000,
+        /// The party hands over the Palma Potion. The carriers plan to sell Dorr's treasure to a
+        /// collector in Hakonesia. The Book of Regeneration quest then advances to 3000.
+        PalmaPotionDelivered = 1604000,
+        /// A traveler warns that Magnius and the Desians are heading to Palmacosta and recommends
+        /// waiting at Hakonesia Peak.
+        MagniusPalmacostaApproachWarningHeard = 1701000,
+        /// The party intervenes in Cacao's execution. Magnius leaves his soldiers behind to fight
+        /// and the party defeats them.
+        PalmacostaCacaoRescueBattleComplete = 1802000,
+        /// Cacao and Chocolat thank the party and discuss their family, Chocolat's work as a
+        /// pilgrimage guide and her faith in Martel. Both versions of the conversation end here.
+        CacaoFamilyPostRescueThanksComplete = 1803000,
+        /// Neil recognizes the real Chosen and invites the party to meet Dorr. Colette accepts and
+        /// Neil offers to wait outside the government building.
+        NeilDorrAudienceInvitationAccepted = 1804000,
+        /// Neil asks the party to follow him into the government building for the audience with
+        /// Dorr.
+        NeilGovernmentBuildingEscortStarted = 1805000,
+        /// Dorr explains the loss of the Book of Regeneration. If the party has already heard this
+        /// explanation, the story can skip here directly after Cacao and Chocolat give thanks.
+        DorrRegenerationBookDiscussionHandled = 1806000,
+        /// From the interrupted Day of Prophecy lesson through this stage, Lloyd warns the party to
+        /// keep away from the ranch. Once the party accepts the rescue request, the entrance scene
+        /// plays instead.
+        PalmacostaRanchApproachWarningUpperBound = 1901000,
+        /// At Hakonesia Peak or the House of Salvation, the party receives Dorr's request to rescue
+        /// Chocolat during the militia attack. Both replies lead to an agreement to help.
+        ChocolatRanchRescueRequestAccepted = 1902000,
+        /// The camera pans over the Desian patrols in the courtyard before returning to the ranch
+        /// entrance.
+        PalmacostaRanchEntrancePanComplete = 2001000,
+        /// Neil reveals Dorr's trap. The party chooses to attack immediately or return to question
+        /// Dorr. Separate quest stages track the chosen route.
+        PalmacostaRanchTrapResponseChosen = 2002000,
+        /// Both routes reach this stage after Neil's farewell in town or his return from the ranch.
+        /// Chocolat is still missing and the party promises to find her.
+        PalmacostaCrisisAftermath = 2100000,
+        /// The guards accept the road pass and open the northern route. The party can reach this
+        /// stage before resolving the crisis in Palmacosta.
+        HakonesiaNorthernRouteActive = 2101000,
+        /// With the last seal ahead, Raine asks the party to split up for the night and Kratos
+        /// announces a morning departure. The individual conversations follow.
+        HimaPreTowerNightStarted = 2201000,
+        /// Choosing to stay with Colette grants an affinity bonus before their private conversation
+        /// begins.
+        HimaColettePrivateTalkChosen = 2202000,
+        /// On the hilltop, Lloyd and Colette discuss her transformation into an angel, his
+        /// unfinished gift and whether she regrets her choice.
+        HimaColettePreTowerTalkComplete = 2203000,
+        /// Inns in Asgard, Luin, Palmacosta and Triet can start angel nights from
+        /// TrietFirstSealDepartureReady up to but excluding this stage. Colette must also be below
+        /// FourthSealNightComplete.
+        AngelNightInnUpperBound = 2204000,
+        /// Lloyd interrupts the attack on Kratos. After the assassin flees, Kratos warns Lloyd to
+        /// stay alive. The party finds the Assassin's Ring and regroups before boarding the
+        /// dragons.
+        HimaMorningAssassinEncounterComplete = 2205000,
+        /// Kratos rides with Colette. Lloyd chooses Genis, Raine or Sheena as his passenger.
+        /// Separate flags record that choice before takeoff.
+        HimaDragonPassengersChosen = 2206000,
+        /// WhyIsColette and KratosAndNoishe remain eligible through this stage, subject to their
+        /// angel progress, party, Hima and affinity requirements.
+        PreTowerCompanionSkitsUpperBound = 2301000,
+        /// Lloyd arrives with his chosen companion. Raine explains that Colette and the others have
+        /// already entered the Tower of Salvation.
+        FirstTowerDragonArrivalComplete = 2302000,
+        /// Isabelle's steamship introduction in Palmacosta requires an earlier stage. It also
+        /// depends on her flag, Colette's angel progress and both Asgard ranch routes.
+        IsabelleSteamshipIntroductionUpperBound = 2303000,
+        /// After the first Tower visit, Kratos's equipment is removed. Colette's angel progress
+        /// then advances to SoulLost before Lloyd wakes at the Renegade base.
+        FirstTowerEscapeBaseReturnPending = 2306000,
+        /// Lloyd wakes and hears about the Renegades, Kratos and Cruxis. An attendant invites him
+        /// to meet the leader.
+        RenegadeBaseAwakeningBriefingComplete = 2401000,
+        /// Yuan explains the Renegades' aims and tries to seize Lloyd, but his Hima wound stops
+        /// him. Sheena helps the party escape. Colette rejoins and the block position is saved.
+        RenegadeLeaderConfrontationEscapeComplete = 2402000,
+        /// The party regroups just before healing and resuming exploration. The second escape
+        /// continues with the block and Sorcerer's Ring puzzles.
+        RenegadeBaseSecondEscapeStarted = 2403000,
+        /// The block reaches (525, 450) and drops to Z -145. The switch moves and the camera
+        /// returns to the party.
+        SylvarantBase0279Block303Lowered = 2403100,
+        /// At (75, 1650), the second block drops to Z -445 and the scenery moves. The ring door
+        /// opens separately.
+        SylvarantBase0280Block303Lowered = 2403200,
+        /// The Sylvarant Electric Orb releases the door after the lead character reacts, before the
+        /// passage opens. The nearby timed charges work independently.
+        SylvarantBase0280RingDoorReleaseMarked = 2403300,
+        /// To save Colette, the party decides to seek Exsphere and Cruxis Crystal research in
+        /// Tethe'alla. Sheena explains how Rheairds can cross the dimensional distortion.
+        TetheAllaRheairdPlanAgreed = 2404000,
+        /// The party finds the Rheairds and Lloyd announces their departure for Tethe'alla. The
+        /// craft become available and the music changes afterward.
+        RheairdsFirstDepartureStarted = 2405000,
+        /// The Tower blocks departure below this threshold. The ranch route in Luin includes the
+        /// threshold itself.
+        TetheAllaPhaseBoundary = 10000000,
+        /// After the emergency landing on Fooji, the party discusses Volt as fuel and the two
+        /// worlds' shared history. They leave the empty Rheairds behind before losing access to
+        /// them.
+        FoojiRheairdLandingDiscussionComplete = 10001000,
+        /// Sheena gives the party a letter asking the King to help Colette before leaving to report
+        /// to Mizuho's chief.
+        SheenasLetterReceivedInMeltokio = 10101000,
+        /// Genis spots a dog. Colette reacts violently and Lloyd recalls how much she loved dogs.
+        /// Zelos watches before his introduction.
+        MeltokioColetteDogEncounterComplete = 10101500,
+        /// Colette startles Zelos with her strength and Raine notices his Exsphere. His identity as
+        /// Tethe'alla's Chosen comes out later.
+        MeltokioFirstZelosEncounterComplete = 10102000,
+        /// The castle guards refuse an audience because the King is ill. Hearing of the prayer
+        /// ritual, the party decides to ask at the church.
+        MeltokioRoyalAudienceDenied = 10103000,
+        /// A priest directs Presea's sacred wood to the royal chambers. Lloyd proposes posing as a
+        /// porter to get inside.
+        SacredWoodCastleEntryPlanChosen = 10104000,
+        /// Presea agrees to let the party carry the wood. Lloyd struggles with its weight and the
+        /// party follows her to the gate.
+        PreseaSacredWoodDeliveryAgreed = 10105000,
+        /// Presea confirms Raine's story and the guards let the party through. Presea joins inside
+        /// the castle.
+        MeltokioCastleEntryAuthorized = 10106000,
+        /// Presea joins the party inside the castle with her initial equipment and EX Gems. Her
+        /// awakening comes much later.
+        PreseaJoinedInMeltokioCastle = 10200000,
+        /// Raine claims the Pope requested help with prayer preparations. The guard leaves to check
+        /// before the party reaches the King.
+        RoyalChamberGuardConsultsPope = 10201000,
+        /// Zelos reveals himself as Tethe'alla's Chosen. Lloyd hands Sheena's letter to the King,
+        /// who sends the party to the Crimson Chamber. The letter stays in inventory.
+        SheenasLetterDeliveredToTetheAllaKing = 10202000,
+        /// After the Pope's failed attack, either of Lloyd's replies secures permission to travel
+        /// under Zelos's supervision. The party will meet him at the cathedral.
+        TetheAllaTravelUnderZelosApproved = 10203000,
+        /// Zelos explains the Academy's permission. The party agrees to travel to Sybak via the
+        /// Grand Tethe'alla Bridge and drop Presea off along the way. Zelos joins afterward.
+        ZelosSybakJourneyAgreed = 10204000,
+        /// Zelos describes the bridge's 3,000 Exspheres and the party explains their human origin.
+        GrandBridgeExsphereDiscussionComplete = 10301000,
+        /// Presea asks to hurry home to Ozette. Genis apologizes and Zelos and Lloyd promise to
+        /// finish quickly.
+        SybakPreseaHomeRequestHeard = 10401000,
+        /// An Academy attendant recognizes Zelos and invites the party inside before Colette's
+        /// diagnosis.
+        SybakAcademyReceptionComplete = 10402000,
+        /// The Academy explains Colette's parasitic Cruxis Crystal and proposes a Key Crest. Only
+        /// one version of the scene awards Ill-Fated Girl.
+        ColetteCruxisCrystalDiagnosisExplained = 10403000,
+        /// Zelos reveals his identity and persuades the junk collector to waive the 10,000 Gald
+        /// price. The exchange leaves inventory and funds unchanged.
+        SybakJunkKeyCrestSecured = 10404000,
+        /// Lloyd thanks Zelos and proposes borrowing an Academy lab to repair the Key Crest.
+        SybakKeyCrestLabPlanAgreed = 10405000,
+        /// The Academy attendant authorizes the party to use the previous room. One version
+        /// proceeds directly to the necklace and arrest scene.
+        SybakKeyCrestLabAuthorized = 10406000,
+        /// Lloyd asks the others to wait at the entrance. The repair begins during the fade, before
+        /// he announces completion.
+        SybakKeyCrestRepairStarted = 10406500,
+        /// The necklace fails to restore Colette immediately. The Papal Knights declare the party
+        /// traitors and order Raine and Genis detained as half-elves.
+        SybakPapalArrestOrdered = 10407000,
+        /// Sheena returns and the party learns of Presea's experiment. Kate offers a secret escape
+        /// route in exchange for a promise to return with the rescued half-elves.
+        KateSybakEscapePassageOffered = 10408000,
+        /// Sheena rejoins after the escape. The party heads to the bridge to rescue Raine and
+        /// Genis. Only one version grants the Tethe'alla Map.
+        SybakRescuePursuitReady = 10409000,
+        /// After the drawbridge jump, Undine's rescue and the battle, the party welcomes Genis and
+        /// Raine back and discusses recovering the Rheairds.
+        GrandBridgeHalfElfRescueComplete = 10502000,
+        /// Colette refuses to give up Lloyd's Key Crest, speaks again and frees the party. Pronyma
+        /// threatens them just before the battle.
+        ColetteRestoredPronymaBattlePending = 10601000,
+        /// After the battle and the departure of Kratos and Yuan, Colette confirms her senses have
+        /// returned. Lloyd welcomes her back and the party decides to seek help in Meltokio.
+        FoojiColetteRecoveryAftermathComplete = 10602000,
+        /// Through this stage, Lloyd says there is nothing to do at the sewer entrance.
+        MeltokioSewerEntranceReminderUpperBound = 10700000,
+        /// A guard refuses passage to the wanted party. Zelos offers to show them a secret
+        /// entrance.
+        MeltokioSecretEntrancePlanOffered = 10701000,
+        /// Zelos explains the sewer entrance. Presea senses enemies and the party decides to
+        /// proceed carefully.
+        MeltokioSewerInfiltrationStarted = 10801000,
+        /// The first switch between Fire and Shrink after entering the sewer enables the tutorial.
+        /// Either mode can be active afterward.
+        Sewer0466FirstRingChangeHandled = 10801008,
+        /// The tutorial begins before Lloyd demonstrates how a shrunken character can walk on
+        /// spider webs.
+        Sewer0466SpiderWebTutorialStarted = 10801024,
+        /// The party begins discussing the locked door. Presea suspects the city lockdown and Lloyd
+        /// suggests looking for a way to open it.
+        Sewer0466LockedDoorDiscussionStarted = 10801040,
+        /// The trash compactor explanation begins. Each block placement adds to this stage value.
+        Sewer0466TrashCompactorExplanationStarted = 10801120,
+        /// Before the lever moves, the three blocks add 1, 2 and 4 to 10801120. Later lever stages
+        /// also satisfy this threshold, even if a block is missing.
+        Sewer0466AllBlocksSumThreshold = 10801127,
+        /// At or above this threshold, the first gate and two blocks return, the lower exit opens
+        /// and the lever disappears. The lever adds 74, so 10801126 reaches the threshold exactly
+        /// and 10801127 exceeds it by one.
+        Sewer0466FirstLeverThreshold = 10801200,
+        /// A normal-sized character can open the upper passage. The exit at Z 775 becomes available
+        /// once the mechanism stops moving.
+        Sewer0466UpperPassageOpened = 10801280,
+        /// The falling block settles at (1145, 1900, -540) and stays fixed on return visits.
+        Sewer0467Block3003Placed = 10801300,
+        /// A normal-sized character can remove the barrier. The mechanism turns and the party waits
+        /// 60 ticks before advancing.
+        Sewer0467Barrier3105Removed = 10801400,
+        /// Entering above Z 700 just after removing the barrier prompts Lloyd to point out a new
+        /// spider web.
+        Sewer0467FirstSpiderWebHintStarted = 10801401,
+        /// The block falls below Z 0 and settles at (245, 2950, -20) before its later relocation.
+        Sewer0467Block3004FirstPlacementComplete = 10801500,
+        /// Relocation begins before the block descends to (-355, 2950, -40) and the barrier moves.
+        Sewer0467Block3004RelocationStarted = 10801600,
+        /// Entering above Z 700 during the relocation phase prompts Lloyd to point out another
+        /// spider web.
+        Sewer0467SecondSpiderWebHintStarted = 10801601,
+        /// Once the block reaches Z 370 or lower, it settles at (-505, 4150, 350). The alternate
+        /// landing has a separate stage.
+        Sewer0467Block3005PlacementAComplete = 10801700,
+        /// The alternate landing is at (-655, 4300, 350). Returning after either landing restores a
+        /// movable block at (-505, 4150, 350).
+        Sewer0467Block3005PlacementBComplete = 10801701,
+        /// The block falls past Z -520 and settles at (245, 3700, -540), enabling the exit
+        /// mechanism.
+        Sewer0467Block3006Placed = 10801800,
+        /// A normal-sized character can operate the mechanism. The passage opens once the camera
+        /// sequence ends.
+        Sewer0467ExitPassageOpened = 10801900,
+        /// The sewer restores the post-exit scenery and blocks from one stage after the passage
+        /// opens through EndingClearDataPending, inclusive.
+        Sewer0467PostExitSetupLowerBound = 10801901,
+        /// Entering through this stage enables the ambush when the party reaches the target area.
+        Sewer0468AmbushWatcherUpperBound = 10802000,
+        /// The ambush starts before the party returns to normal size, fights the prisoners and
+        /// encounters Regal in the hostage scene.
+        MeltokioSewerAmbushStarted = 10803000,
+        /// After reaching Meltokio, Sheena explains Corrine's connection to the Elemental Research
+        /// Laboratory. Lloyd agrees to meet her contacts there.
+        MeltokioElementalLaboratoryVisitPlanned = 10803100,
+        /// Sheena introduces Kuchinawa and asks the laboratory staff for help crossing the bridge.
+        KuchinawaMetAtElementalLaboratory = 10901000,
+        /// The laboratory agrees to prepare an Undine-powered Elemental Cargo in a day. The party
+        /// decides to rest at Zelos's mansion.
+        ModifiedElementalCargoCommissioned = 10902000,
+        /// Sebastian welcomes Zelos and Sir Bud and agrees to keep their return secret. The party's
+        /// formation is saved for the evening.
+        ZelosMansionFirstEveningStarted = 10903000,
+        /// Lloyd proposes returning to the laboratory and notices Colette's stiff shoulder. The
+        /// party regroups before leaving.
+        ZelosMansionFirstMorningComplete = 10904000,
+        /// The staff say Kuchinawa took the Elemental Cargo to the bridge beach. Corrine says
+        /// goodbye and the party receives the Wing Pack.
+        WingPackReceivedAtElementalLaboratory = 10905000,
+        /// Either Sheena's directions to the right staircase or Lloyd unlocking the door can start
+        /// the approach to the Elemental Cargo.
+        GrandBridgeEcPickupApproachActive = 11001000,
+        /// Kuchinawa delivers the Elemental Cargo and gives Sheena his charm. Lloyd tries the Wing
+        /// Pack and the party learns the controls before the craft becomes available.
+        GrandBridgeElementalCargoDepartureStarted = 11002000,
+        /// Kratos overpowers Lloyd and warns Colette to remove her Key Crest. She refuses and the
+        /// party decides to visit Kate again.
+        SybakKratosKeyCrestWarningHeard = 11101000,
+        /// The party returns with the rescued half-elves. Kate explains Presea's experimental Key
+        /// Crest and directs them to Altessa beyond Gaoracchia.
+        KateAltessaReferralReceived = 11102000,
+        /// Lloyd and Colette remark on the dark forest and Zelos comments on Colette's
+        /// cheerfulness.
+        GaoracchiaFirstArrivalDiscussionComplete = 11201000,
+        /// After fighting the Papal Knights, the party hurries toward Altessa before reinforcements
+        /// can arrive.
+        GaoracchiaPapalKnightsBattleComplete = 11203000,
+        /// After the fight with Regal, Corrine warns of approaching soldiers. Sheena chooses Mizuho
+        /// as a refuge and Colette carries Regal there as a captive.
+        GaoracchiaMizuhoRetreatAgreed = 11205000,
+        /// Orochi sends Sheena to the Vice-Chief and asks the party to wait at the Chief's house.
+        /// Regal wakes before the audience.
+        MizuhoFirstArrivalReceptionComplete = 11301000,
+        /// Lloyd and Tiga agree to seek prosperity for both worlds. Tiga offers Mizuho's
+        /// intelligence network and appoints Sheena as its representative. Lloyd receives Gentle
+        /// Idealist afterward.
+        MizuhoAllianceAgreed = 11303000,
+        /// Regal identifies himself and promises loyalty. He joins with his equipment and any
+        /// applicable EX Gems.
+        RegalJoinedInMizuho = 11304000,
+        /// Orochi reports that the pursuers have left. Raine agrees to visit Ozette at Presea's
+        /// request before going to Altessa.
+        MizuhoOzetteDepartureAgreed = 11305000,
+        /// Genis urges Lloyd to follow Presea. In one version she has already left the party.
+        OzetteFollowPreseaStarted = 11501000,
+        /// Presea introduces the party as porters and returns to work despite Genis's request.
+        /// After the wood broker leaves, Regal suggests talking to her.
+        OzettePreseaWoodDeliveryEncounterComplete = 11502000,
+        /// Raine attributes Presea's unawareness of the person in her bed to her Exsphere. The
+        /// party decides to leave her home while consulting Altessa.
+        PreseaHomeWaitAgreed = 11503000,
+        /// Lloyd checks on Colette after she stumbles in Ozette. She insists she is unharmed.
+        OzetteColetteStumbleDiscussionComplete = 11504000,
+        /// The party reaches Altessa's house after Colette stumbles. The meeting with Altessa and
+        /// Tabatha takes place inside.
+        AltessaFirstVisitStarted = 11701000,
+        /// Altessa refuses to help Presea. Tabatha recommends finding inhibitor ore and promises to
+        /// persuade him.
+        TabathaInhibitorOreAdviceReceived = 11702000,
+        /// Regal offers to guide the party to a southern Exsphere mine where inhibitor ore lies
+        /// near the surface.
+        InhibitorOreMineJourneyAgreed = 11704000,
+        /// On the first visit to Toize, the party destroys the malfunctioning guard system and
+        /// discusses searching for inhibitor ore.
+        ToizeMineFirstGuardBattleComplete = 11801000,
+        /// A bomb blast within 400 horizontal units breaks the barrier. The cart switch operates
+        /// independently.
+        ToizeMine0412BombBarrierRemoved = 11803000,
+        /// Regal suggests searching wooden boxes for inhibitor ore. Lloyd and Zelos decide to blow
+        /// them up.
+        ToizeInhibitorOreSearchStarted = 11804000,
+        /// The party receives one Inhibitor Ore before confronting Vharley on the way back.
+        ToizeInhibitorOreReceived = 11805000,
+        /// Regal confronts Vharley over the Pope's broken promise. Vharley escapes and Lloyd and
+        /// Colette support Regal after he admits his murder conviction.
+        ToizeVharleyRegalConfrontationComplete = 11806000,
+        /// The Papal Knights demand Colette alive. The battle ends before her fever and abduction.
+        OzettePapalKnightsBattleComplete = 11901000,
+        /// Colette falls ill and Rodyle takes her despite Presea's intervention. Colette leaves the
+        /// party before side events are suspended.
+        RodyleColetteAbductionAftermath = 11902000,
+        /// Presea asks where her father is. Her awakening began before Lloyd helped her.
         PreseaAwakened = 11903000,
+        /// After the burial, Presea explains Vharley's experiment. Either reply welcomes her and
+        /// Regal on the rescue mission. Kratos points them toward the Rheairds and they choose
+        /// Mizuho.
+        PreseaPostAwakeningRescueJourneyAgreed = 11904000,
+        /// Tiga requires a pact with Volt before revealing the Rheairds' location. He recounts the
+        /// Chief's coma after Sheena's earlier failure, and she refuses the trial.
+        MizuhoVoltTrialAssigned = 12001000,
+        /// Corrine and Lloyd reassure Sheena. She agrees to try again after Lloyd promises to stop
+        /// Volt if necessary.
+        SheenaVoltRetryAgreed = 12002000,
+        /// Tiga sends the party north to the Temple of Lightning, where Orochi will bring the
+        /// Rheairds' location.
+        MizuhoLightningTempleDepartureBriefed = 12003000,
+        /// Lloyd notices the missing oracle stone. Raine explains that temples in a flourishing
+        /// world no longer function as seals.
+        LightningTempleFirstArrivalDiscussionComplete = 12101000,
+        /// After Corrine's sacrifice and Sheena's vow, the party learns that opposing pacts sever
+        /// the mana link. The Volt pact, Corrine's Bell, Sardonyx, lightning techniques and
+        /// Sheena's Summoner title precede this stage.
+        VoltPactAftermathComplete = 12104000,
+        /// Orochi locates the guardian signal beneath an icy fjord southeast of the temple. The
+        /// party agrees to retrieve the Rheairds and rescue Colette.
+        RheairdUnderseaBaseLocationReceived = 12105000,
+        /// Orochi identifies a Mizuho infiltrator and the guard admits the party to the base.
+        TetheAllaBaseInfiltrationAuthorized = 12201000,
+        /// Zelos returns claiming to have checked for traps. Orochi invites the party to hear the
+        /// infiltration plan.
+        TetheAllaBaseZelosReconnaissanceReturnComplete = 12202000,
+        /// Orochi explains the hangar's three pass codes and the base energy charge required for
+        /// interworld flight.
+        TetheAllaBasePassCodeSearchBriefed = 12203000,
+        /// The first Tethe'alla Electric Orb target activates from X greater than -1325 and Z at
+        /// least 150. The animation begins before the 30-tick wait.
+        TetheAllaBase0254OrbTarget43Activated = 12203100,
+        /// The second Electric Orb target begins its animation. A separate flag tracks the third
+        /// target.
+        TetheAllaBase0254OrbTarget44Activated = 12203200,
         RheairdsRecovered = 12204000,
-        UnknownId12400000 = 12400000,
+        /// After the battle, Presea interrupts the magic-circle trap. Colette agrees to live as the
+        /// platform collapses. She rejoins after landing.
+        FlyingDragonColetteRescueEscapeStarted = 12301000,
+        /// The blocked Flying Dragon marker appears from RheairdsRecovered through this value,
+        /// inclusive.
+        FlyingDragonWorldVisibilityUpperBound = 12400000,
+        /// After landing, the party discusses Rodyle's Mana Cannon and decides to seek Gnome.
+        /// Colette rejoins before the return to the world map.
+        ColetteRejoinedAfterFlyingDragonRescue = 12401000,
         OzetteAttack = 12601000,
+        /// The party finds Mithos in ruined Ozette and agrees to escort him while following
+        /// Altessa. Mithos travels as a guest.
+        MithosOzetteSurvivorEscortAgreed = 12701000,
+        /// Altessa explains Rodyle's coercion, the experiment on Presea and his guilt over Ozette.
+        /// Presea agrees to listen to his account of Cruxis despite being unable to forgive him.
+        AltessaOzetteExperimentConfessionHeard = 12801000,
+        /// Colette wakes Lloyd to report Raine's disappearance. The party discusses the note and
+        /// the Rheaird sighting outside.
+        RainesAltessaDepartureDiscovered = 12802000,
+        /// Raine leaves the party for Altamira. Either reply allows Mithos to join the search on
+        /// Genis's Rheaird. Altessa offers Presea a better Key Crest.
+        RaineSearchWithMithosAgreed = 12803000,
+        /// Regal waits outside Altamira. His departure advances the story only during the search
+        /// for Raine at 12803000.
+        RegalAltamiraWaitStarted = 12901000,
+        /// George mistakes Presea for Alicia, reports Alicia's death and gives the party an
+        /// Employee ID to visit her grave on the Sky Terrace.
+        AliciaGraveEmployeeIdReceived = 12902000,
+        /// Lezareno reception accepts George's identification and permits access to the Sky
+        /// Terrace.
+        LezarenoSkyTerraceEntryAuthorized = 12902500,
+        /// Alicia speaks through the Exsphere at her grave and asks Presea to find Master Bryant.
+        /// Lloyd and Genis agree to help.
+        AliciaBryantSearchRequestAccepted = 12903000,
         OtherworldlyGateSearch = 12904000,
+        /// Raine explains where she and Genis were abandoned. After the battle with Kuchinawa,
+        /// Zelos stops Sheena from surrendering and the party flees through the gate.
+        KuchinawaGateEscapeToSylvarantStarted = 13001000,
+        /// From PalmacostaCrisisAftermath through this value, the instructor encourages study.
+        /// Later visits prompt a warning against interrupting class.
+        PalmacostaAcademyCrisisDialogueUpperBound = 13100099,
+        /// Back in Sylvarant, the party discusses Kuchinawa's ties to the Pope and rejects Sheena's
+        /// self-sacrifice. They plan to investigate the Desians and leave Mithos with Neil.
+        SylvarantGateReturnDebriefComplete = 13101000,
         MithosPanpipeReceived = 13201000,
+        /// The meeting with Yuan and Botta begins at Palmacosta Ranch before Yuan explains the
+        /// Great Seed.
+        RenegadeAllianceAudienceStarted = 13301000,
+        /// Yuan explains the Great Seed, Martel and the Renegades. Lloyd agrees to cooperate
+        /// against Rodyle and the Mana Cannon despite temporarily losing dimensional travel. Botta
+        /// awaits confirmation.
+        RenegadeGreatSeedAllianceAgreed = 13302000,
+        /// Only confirming readiness to Botta starts the journey. The Rheairds become unavailable
+        /// afterward.
+        BottaIslandRanchDepartureStarted = 13303000,
+        /// The ranch restores its later scenery and access only above this value, beginning with
+        /// the reactor briefing at 13401000.
+        IslandRanchBriefingPredecessor = 13400999,
+        /// Botta warns the party to keep the mana reactor intact. They decide to seek the top-floor
+        /// control room.
+        IslandRanchManaReactorBriefingComplete = 13401000,
+        /// Rodyle introduces his underwater projection in the control room before the scene cuts to
+        /// the flooding.
+        IslandRanchFloodProjectionStarted = 13401100,
+        /// The flooding scene and the escape share this stage. Returning to the control room starts
+        /// the battle and Botta's sacrifice, and the stage remains active afterward.
+        IslandRanchFloodingSequenceActive = 13401200,
+        /// The flute and a mysterious attack scatter the dragons. The party agrees to board the
+        /// Rheairds at Mithos's invitation before the craft become available.
+        MithosIslandRanchRheairdRescueStarted = 13401300,
+        /// Mithos describes the borrowed Rheaird and the golden bird. After discussing Aska and the
+        /// flute, the party decides to return to Neil in Palmacosta.
+        MithosRheairdRescueDebriefComplete = 13406000,
+        /// Neil welcomes the survivors. Genis discovers the broken flute and Mithos explains its
+        /// origin. Both versions of the Nova conversation lead to reporting Botta's fate to Yuan
+        /// and taking Mithos home.
+        PalmacostaMithosFluteDebriefComplete = 13501000,
+        /// Mithos promises to wait outside the Sylvarant base while the party returns the borrowed
+        /// Rheaird and reports to Yuan.
+        MithosWaitsOutsideSylvarantBase = 13502000,
         RheairdsDimensionalTravelUnlocked = 13503000,
-        UnknownId20201000 = 20201000,
+        /// Mithos greets the returning party and Lloyd agrees to take him to Altessa.
+        MithosAltessaReturnAgreed = 13504000,
+        /// Through this stage, Shadow pact progress of 2000, 3000 or 4000 prompts Lloyd and Sheena
+        /// to discuss the locked laboratory door and a possible expedition.
+        Meltokio0394LockedDoorUpperBound = 13600000,
+        /// The party leaves Mithos with Altessa. After hearing about Alicia, Regal asks to visit
+        /// Altamira.
+        RegalAltamiraVisitRequested = 13601000,
+        /// The Ozette synopsis ends just before this point. The Rheaird and pact entries include
+        /// it, as does the next range. Earlier dialogue and figurines at Dirk's house also depend
+        /// on Asgard, the book and the figurine introduction.
+        LightPactEraBoundary = 20000000,
+        /// The final Tower of Mana approach requires all seven prior pacts, Linkite Tree stage
+        /// 40000, Regal's full name, story progress in the range 13601000..20001000 and arrival
+        /// stage 11000. The Light pact battle follows later.
+        LightPactTowerApproachActive = 20001000,
+        /// Kratos warns against removing the Great Seed's last protection. Yuan holds him off and
+        /// sends Lloyd to form the Light pact. Both the Light and Aska sequences advance before the
+        /// battle.
+        YuanHoldsOffKratosForLightPact = 20002000,
+        /// After the battle, Sheena vows to Luna and Aska. The party receives Topaz and the Light
+        /// techniques. Yuan and Kratos react before the Great Seed movie.
+        LightPactRewardsReceived = 20003000,
+        /// Kratos explains the runaway Great Seed and joins the party to stop Iselia's mana reactor
+        /// while Sheena prepares the Mana Cannon. He receives the Traitor title twice before this
+        /// stage, along with his equipment and EX Gems.
+        KratosJoinedForIseliaManaReactorOperation = 20101000,
+        /// At Altessa's house, Mithos thinks he hears Genis. He and Tabatha react to the quake
+        /// before the scene returns to Iselia Ranch.
+        AltessaMithosTabathaQuakeCutawayComplete = 20201000,
+        /// The Rune Helm chest appears at Iselia Ranch only above this value. A separate flag
+        /// tracks whether the party has opened it.
+        IseliaRanchRuneHelmSpawnBoundary = 20301000,
+        /// Lloyd explains why he keeps Kratos nearby. Kratos offers to fly over the closed gate,
+        /// and the party gets inside before choosing teams.
+        IseliaRanchKratosGateEntryComplete = 20302000,
+        /// Lloyd chooses three companions for the reactor team. The rescue leader asks everyone to
+        /// stay together until they reach Chocolat.
+        IseliaRanchReactorTeamChosen = 20303000,
+        /// Defeating the guards frees Chocolat and the other captives. The survivors report that
+        /// the others escaped, and the two teams are still together.
+        IseliaRanchCaptiveGuardBattleComplete = 20304000,
+        /// The rescue leader leads the captives away. Lloyd tells Chocolat she can credit the
+        /// Chosen with her rescue, then takes his chosen team to the reactor.
+        IseliaRanchRescueTeamDeparted = 20305000,
+        /// Affinity determines who debates Forcystus. After the battle, Lloyd says the team can now
+        /// stop the reactor.
+        IseliaRanchForcystusBattleComplete = 20306000,
+        /// The companions shut down the reactor by operating or breaking the machinery. Forcystus
+        /// attacks again outside.
+        IseliaRanchManaReactorStopped = 20307000,
+        /// The teams reunite, Forcystus attacks and Colette hides her altered body. Kratos urges
+        /// Lloyd to send the message. Colette's angel progress records the disease separately.
+        ColetteCrystalDiseaseRevealedAtIseliaRanch = 20308000,
         ManaCannonFired = 20401000,
+        /// At the Sylvarant base, Yuan reacts silently to the Mana Cannon firing. The scene then
+        /// shifts to Altessa's house.
+        YuanPostManaCannonSilentCutawayComplete = 20501000,
+        /// Mithos stirs in bed with Altessa and Tabatha nearby. Altessa tells him to stay in bed
+        /// before the scene returns to Iselia Ranch.
+        MithosAltessaBedsideCutawayComplete = 20601000,
+        /// After the bedside scene, Yuan says the news may be good for the others but bad for him.
+        /// The scene returns to Iselia Ranch.
+        YuanPostManaCannonReactionComplete = 20602000,
         IseliaRanchRescueComplete = 20701000,
-        UnknownId20801000 = 20801000,
+        /// Iselia can refuse entry from ReturningToTrietAfterBaseEscape through this value. One
+        /// entrance shows Colette's appeal. At the others, the exception requires angel progress
+        /// both below 301 and at least 20000, so the prohibition always applies.
+        IseliaEntryRefusalUpperBound = 20800000,
+        /// Phaidra learns the truth about Cruxis and reports that the Tower of Salvation and giant
+        /// tree disappeared after the quake. The party discusses the blame falling on Colette and
+        /// investigates the village while Kratos stays behind.
+        PhaidraTowerDisappearanceBriefingComplete = 20801000,
+        /// Chocolat and the children challenge the Mayor. The villagers welcome the party and the
+        /// captives, and Chocolat thanks Lloyd for helping Marble.
+        IseliaWelcomesPartyAndCaptives = 20802000,
+        /// Raine sees hope for Iselia and dismisses the idea of lecturing the Mayor.
+        IseliaRaineMayorAftermathComplete = 20803000,
+        /// Colette feels better, Kratos reports Phaidra and Frank's escort request, and Lloyd
+        /// agrees to ask Dirk about Cruxis Crystals.
+        ColetteDirkConsultationAgreed = 20804000,
+        /// Dirk recommends asking a dwarf in Tethe'alla about Cruxis Crystals. He offers the party
+        /// a night's rest, which Kratos declines.
+        DirkCruxisCrystalConsultationComplete = 20901000,
+        /// Lloyd questions Kratos before he leaves, and Sheena returns. Kratos or Sheena may have
+        /// extra dialogue if they have the highest affinity. Other companions' night scenes follow.
+        DirkPostTreeNightStarted = 20902000,
+        /// An extended talk with Colette, Genis, Raine, Zelos, Presea or Regal leads to morning.
+        /// Going straight to bed or taking the alternate affinity scene also leads to morning.
+        DirkPostTreeMorningPending = 20903000,
+        /// Despite doubts about Kratos, the party decides to return to Tethe'alla and seek
+        /// Altessa's help for Colette.
+        AltessaReturnForColetteAgreed = 20904000,
+        /// The party learns how Mithos protected Tabatha during the quake. Altessa diagnoses
+        /// Colette's crystal rejection and recommends Ancient War records. Mithos agrees to visit
+        /// Sybak's archive with the party.
+        AltessaCrystalDiseaseDiagnosisHeard = 21001000,
+        /// Sybak's unicorn record offers a clue, but Raine's healing arts alone cannot cure
+        /// Colette. Both answers about trusting Kratos lead to Meltokio's royal Kharlan War
+        /// records. Mithos offers to return alone.
+        SybakRoyalWarRecordsReferralReceived = 21101000,
+        /// From this point, Regal can earn Eternal Sinner by talking with George in Altamira about
+        /// Vharley, Alicia and revenge. Regal must be present and lack the title. The archive and
+        /// title conditions change during the Rune Crest search.
+        RegalEternalSinnerConversationLowerBound = 21201000,
+        /// In Meltokio's sewers, the party overhears Vharley's poison deal and confronts him about
+        /// the Pope, Rodyle and the Exsphere experiments. Lloyd decides to pursue the Pope. The
+        /// conspiracy flag follows separately.
+        VharleyPopePoisonPlotConfrontationComplete = 21202000,
+        /// The castle guards recognize the sacred-wood intruders but accept Lloyd and Regal's claim
+        /// that they are delivering the Chosen and wanted travelers to the Pope.
+        MeltokioPrisonerRuseEntryAuthorized = 21301000,
+        /// The Pope reveals the antidote's location under threat. Colette finds it without adding
+        /// it to inventory. The party confronts the Pope about Kate and half-elves, then Presea
+        /// offers to face the guards as he escapes.
+        PopeAntidoteConfrontationComplete = 21302000,
+        /// Zelos presents Colette as Spiritua. The guards agree to capture the Pope and his
+        /// soldiers and revoke the party's wanted status. Colette receives Spiritua Reborn before
+        /// the King receives treatment.
+        SpirituaRuseWantedRevocationOrdered = 21303000,
+        /// Raine administers the antidote. The King wakes and grants access to the second-floor war
+        /// archive.
+        TetheAllaRoyalArchiveAccessGranted = 21304000,
+        /// The party finds the Rune Crest recipe and decides to seek materials in Heimdall or
+        /// Altamira. Receiving the King's Letter from Hilda also sets this stage, so the search can
+        /// begin before the party holds the letter.
+        RuneCrestMaterialsSearchActive = 21305000,
+        /// The material search begins below this synopsis boundary. From here on, seeking Zelos's
+        /// Cruxis Crystal with both Zircon and Mana Leaf Herb sets synopsis record 149 to status 1.
+        RuneCrestMaterialsSynopsisBoundary = 21306000,
         SeekingZelosCruxisCrystal = 21400000,
+        /// At the abbey, Seles agrees to return Zelos's Cruxis Crystal. Their awkward farewell
+        /// precedes the actual handover.
+        SelesCruxisCrystalReturnAgreed = 21400500,
         ZelosCruxisCrystalRecovered = 21401000,
-        UnknownId22601000 = 22601000,
+        /// Eighteen steps appear as Zelos approaches Tethe'alla's Tower of Salvation. The party
+        /// discusses entering afterward.
+        TetheAllaTowerStairwayCreated = 21402000,
+        /// The party recalls the regeneration journey. Raine urges Zelos to open the way, and
+        /// Presea notices his unusual behavior before the encounter with Kratos.
+        ZelosCureJourneyTowerEntryPrepared = 21502000,
+        /// Rosa's money delivery, the forced engagement and Joshua's reply are available only below
+        /// this value. Each also depends on its own start point, quest flags, side-event
+        /// restrictions and party members.
+        RosaJoshuaQuestUpperBound = 21503000,
+        /// After either outcome of the tower battle, Kratos warns the party against resistance. The
+        /// music changes to late Tethe'alla before the transfer to Welgaia prison.
+        SecondTowerKratosPrisonTransferPending = 21505000,
+        /// Lloyd, Zelos and Regal discuss why their captors are keeping them alive while preparing
+        /// Colette's treatment. The cell door is still closed.
+        WelgaiaPrisonAwakeningDiscussionComplete = 21601000,
+        /// After Lloyd, Sheena, Colette and Presea fail to open the cell, Regal breaks the barrier
+        /// with his hands and explains his vow. Lloyd calls for an escape.
+        RegalWelgaiaCellDoorBroken = 21601100,
+        /// When the transporter fails, Raine suspects the destination is blocked. Colette offers to
+        /// fly over and investigate, and Raine agrees after Lloyd cautions her.
+        ColetteWelgaiaTransporterScoutingStarted = 21601200,
+        /// Colette flies to the destination and spots a box blocking the transporter.
+        ColetteWelgaiaTransporterBoxLocated = 21601300,
+        /// Colette clears the obstruction and walks back. The party checks the transporter
+        /// afterward.
+        ColetteWelgaiaTransporterObstructionCleared = 21601400,
+        /// Lloyd remarks on Colette's quick return. Raine and Colette agree the transporter works
+        /// again, and Lloyd urges everyone onward.
+        WelgaiaTransporterRestored = 21602000,
+        /// Lloyd spots angels in Welgaia. Since Colette is an angel, Raine suggests posing as her
+        /// prisoners, and Lloyd agrees.
+        WelgaiaColettePrisonerDisguiseAgreed = 21603000,
+        /// The party poses as research assistants and then as Kratos's couriers after his call. The
+        /// attendant gives them one Mana Fragment. The identification dialogue has its own flag.
+        WelgaiaManaFragmentReceived = 21604000,
+        /// Angels discover the party at the emergency exit, and Lloyd urges everyone to flee. The
+        /// pursuers report the escape before the giant transporter hint resets.
+        WelgaiaEmergencyExitEscapeStarted = 21605000,
+        /// SkitId::AFineChosen is available from PopeAntidoteConfrontationComplete through this
+        /// value if Lloyd and Zelos are present and the skit is still unseen.
+        AFineChosenSkitUpperBound = 21701000,
+        /// Lloyd starts floating, and Raine and Genis explain Gnome and gravity. Raine warns that
+        /// contact is the only way to stop. Zelos demonstrates the danger, and Lloyd agrees to be
+        /// careful.
+        TowerWeightlessnessTutorialComplete = 21702000,
+        /// Until this point, the Red Gate console can unlock the gate. The console disappears after
+        /// the gate opens.
+        TowerRedGateUnlockMarked = 21703000,
+        /// The Blue Gate console opens its gate and disappears at this later threshold, separately
+        /// from the Red Gate.
+        TowerBlueGateUnlockMarked = 21704000,
+        /// The party receives one Elevator Key. Using it at the elevator advances the story again.
+        TowerElevatorKeyReceived = 21705000,
+        /// Once the party has the Elevator Key, using it opens the passage without consuming the
+        /// key.
+        TowerElevatorKeyUsed = 21710000,
+        /// Yggdrasill explains his plan and battles the party at the Eternal Sword. Pronyma
+        /// interrupts and he leaves. The party resolves to hurry Colette's treatment.
+        YggdrasillEternalSwordEncounterAftermath = 21802000,
+        /// Raine explains the Rune Crest process. Altessa and Tabatha finish treating Colette and
+        /// expect her to recover when she wakes. After Lloyd goes to bed, Colette's angel progress
+        /// records the cure separately.
+        ColetteRuneCrestTreatmentComplete = 21901000,
+        /// Lloyd cannot move. Yuan asks whether he wants to meet his father, and Lloyd demands to
+        /// know what happened to Dirk. The revelation follows outside.
+        YuanLloydFatherMeetingTransferPending = 21902000,
+        /// The second Sword Dancer encounter in Gaoracchia is available through this value. The
+        /// third in Iselia Forest requires a higher value. Both also depend on earlier victories
+        /// and party members.
+        ThirdSwordDancerEncounterBoundary = 21903000,
+        /// Yuan reveals that Kratos is Lloyd's father. Kratos protects Lloyd, and Colette restores
+        /// his resolve. Mithos reveals himself as Yggdrasill and attacks Altessa and Tabatha.
+        /// Zelos's part in the scene depends on affinity.
+        MithosIdentityAltessaAttackAftermath = 21904000,
+        /// The party must complete the three conversations with Yuan, Altessa and Tabatha in any
+        /// order. Yuan explains Origin's seal and the Eternal Sword restriction. The other
+        /// conversations concern the injured victims.
+        AltessaAttackAftermathConversationsComplete = 21904100,
+        /// Raine stands silently beside the injured Altessa in bed. The discussion about finding a
+        /// doctor follows.
+        AltessaRaineBedsideCutawayComplete = 21904200,
+        /// Raine has given first aid but needs a doctor. Sheena recalls the physician in Flanoir,
+        /// and the party agrees to fetch him.
+        FlanoirDoctorSearchAgreed = 21905000,
+        /// In Flanoir, Lloyd and Sheena notice Zelos has wandered off and decide to see the doctor
+        /// first.
+        ZelosMissingAtFlanoirDoctorVisit = 22001000,
+        /// The doctor agrees to treat Altessa for payment upon success plus travel costs. Affinity
+        /// determines the three escorts, whose individual flags can differ. Lloyd agrees to wait in
+        /// Flanoir.
+        FlanoirDoctorEscortArranged = 22002000,
+        /// Accepting an invitation or falling back to the fourth-ranked companion selects Lloyd's
+        /// companion for the night. Declining leads to the next invitation. FlanoirCompanion
+        /// records the choice before the private conversation.
+        FlanoirNightCompanionSelected = 22003000,
+        /// All eight private conversations end here before the return to the inn. Only Colette
+        /// gives Lloyd the Snow Hare. Kratos's conversation selects his route at the start.
+        FlanoirNightConversationComplete = 22004000,
+        /// The returning escorts report that Altessa is safe. Lloyd proposes attacking Cruxis and
+        /// releasing Origin, and the party agrees to bring Colette.
+        FlanoirCruxisAssaultPlanAgreed = 22005000,
+        /// Lloyd and Zelos finish discussing trust before leaving Flanoir. The wording depends on
+        /// Lloyd's chosen companion.
+        FlanoirCruxisAssaultDepartureReady = 22006000,
+        /// SkitId::Maxwell is available from here through LateJourneySkitsUpperBound if Sheena
+        /// and Presea are present and the skit is unseen. The Maxwell pact is separate.
+        MaxwellSkitLowerBound = 22082000,
+        /// The party reaches the tower after preparing to leave Flanoir for the assault. The
+        /// blocked route and pursuit follow.
+        FinalTowerAssaultArrival = 22101000,
+        /// Lloyd finds the way blocked. Raine warns about their escape route, and Sheena spots more
+        /// pursuers. Yuan offers another way out, and Colette urges Lloyd to follow.
+        YuanTowerEscapeRouteOffered = 22102000,
+        /// Yuan explains that Yggdrasill has discovered his involvement, forcing him to work with
+        /// the party. Lloyd thanks him before continuing into the tower.
+        YuanTowerRescueThanksComplete = 22103000,
+        /// On the Kratos route, the party battles Zelos. Otherwise, Mizuho intervenes. Both
+        /// outcomes immediately lead to the final descent.
+        ZelosBetrayalEncounterAftermath = 22104000,
+        /// Just before the descent, synopsis record 161 takes status 0 on the Kratos route or 2
+        /// otherwise.
+        FinalTowerDescentPending = 22105000,
+        /// The party begins the final descent through the tower. The companion rescues follow
+        /// later.
+        Tower0168FinalDescentStarted = 22201000,
+        /// During the descent, Lloyd warns that the road ahead is one-way. The trap crossing
+        /// follows.
+        Tower0183OneWayWarningHeard = 22212000,
+        /// Lloyd crosses the trap. The animation and dialogue depend on his companion, with
+        /// variations for the Snow Hare, Zelos's crystal and Kratos's pendant.
+        Tower0183TrapCrossingComplete = 22213000,
+        /// The final door opens after the trap crossing. Who approaches Lloyd depends on whether he
+        /// took the Kratos route.
+        Tower0183FinalDoorSequenceComplete = 22214000,
+        /// Lloyd reunites with Zelos or Kratos before Martel's farewell and the battle with Mithos.
+        /// Kratos changes equipment after the reunion. This stage lasts through the aftermath.
+        GreatSeedHallRescueAlliesReunited = 22301000,
+        /// The party may question Zelos about the Eternal Ring. Lloyd decides to go to Heimdall
+        /// despite his doubts about fighting Kratos.
+        HeimdallOriginSealJourneyAgreed = 22302000,
+        /// From NewGameStart through this value, Raine and Genis can separate from or rejoin the
+        /// party in Heimdall. HeimdallHalfElvesWaitingApart determines the welcome-back dialogue.
+        /// The pre-duel rest and later returns have separate scenes.
+        HeimdallEarlySeparationUpperBound = 22401000,
+        /// The Elder temporarily admits Raine and Genis. The party persuades Lloyd to rest before
+        /// facing Kratos.
+        HeimdallPreDuelRestAgreed = 22402000,
+        /// The night begins before the chosen companion walks over. On the Kratos route, the party
+        /// goes straight to the morning transition.
+        HeimdallPreDuelCompanionNightStarted = 22402200,
+        /// The chosen companion invites the sleepless Lloyd outside, and he accepts. Colette stands
+        /// in for Kratos if he was the selected companion.
+        HeimdallStarTalkInvitationAccepted = 22402500,
+        /// The conversation under the stars leads to morning. The Kratos route skips the outdoor
+        /// conversation and goes straight to rest.
+        HeimdallPreDuelMorningPending = 22403000,
+        /// Leaving Heimdall after the night marks this stage on either the Ymir or Torent route.
+        /// Taking the Torent exit again keeps the same stage.
+        HeimdallPreDuelVillageExitMarked = 22404000,
+        /// After the duel, Lloyd forgives Kratos. Kratos releases Origin's seal, and Yuan supplies
+        /// mana to keep him alive. Yuan urges Sheena to make the pact with Origin.
+        KratosDuelOriginSealReleased = 22501000,
+        /// Five elves react to Heimdall's destruction after Kratos releases the seal. The damaged
+        /// village remains in place for the rescues.
+        Heimdall0292DestructionCutawayComplete = 22601000,
+        /// The next scene shows Heimdall collapsing. The three elf rescues have separate
+        /// conditions.
+        Heimdall0291CollapseCutawayComplete = 22602000,
+        /// After all three elf rescues, Yuan, Kratos and Tabatha explain Derris-Kharlan's movement,
+        /// the missing companion and the need for the Ring of the Pact. Lloyd chooses Dirk and
+        /// agrees to let Kratos come along.
+        DirkEternalRingJourneyAgreed = 22605000,
+        /// Kratos supplies the materials, and Dirk forges the Ring of the Pact. The route
+        /// determines Kratos's return and Judgment. The Eternal Ring and any Judgment title come
+        /// afterward.
+        DirkEternalRingForged = 22701000,
+        /// The word game with a repeated reply runs through this value. The Aisha and Izoold
+        /// dialogue and later word chains start here. Both ranges include the boundary, with
+        /// the word game taking priority.
+        SalvationWordGameLateDialogueBoundary = 22701999,
+        /// Outside Dirk's house, Lloyd gathers the available party and urges everyone onward. The
+        /// Eternal Sword comes later.
+        DirkFinalJourneyDepartureReady = 22702000,
+        /// Skits ColetteDressedUp, MySister, ImAPirate and Maxwell are available through this
+        /// value. Each has its own start point, party, costume, viewing and quest requirements.
+        LateJourneySkitsUpperBound = 22704000,
+        /// Lloyd obtains the Eternal Sword and the Eternal Swordsman title. He asks the sword to
+        /// carry the party to Mithos and their captured friend. The late Tethe'alla music returns
+        /// before departure.
+        EternalSwordDerrisKharlanDepartureStarted = 22801000,
+        /// A trap on Derris-Kharlan separates Lloyd from his companions. The sword assures him they
+        /// are still somewhere in the city, and Lloyd resolves to find them.
+        DerrisKharlanCompanionTrapTriggered = 22802000,
+        /// Lloyd and his rescued companion see the abandoned city and discuss Mithos's rejection of
+        /// his people. The dialogue depends on whom Lloyd rescued. He refuses to abandon his
+        /// friends.
+        AbandonedWelgaiaArrivalDiscussionComplete = 22901000,
+        /// In the alternate Welgaia trap scene, Lloyd's companions disappear. He learns they are
+        /// elsewhere in the city and sets out to find them.
+        WelgaiaCompanionTrapTriggered = 22902000,
+        /// From AbandonedWelgaiaArrivalDiscussionComplete through this value, Welgaia offers
+        /// searches for the Chipped Dagger, Spider Figurine and Mirror Shard. Separate item flags
+        /// determine which searches remain.
+        WelgaiaCompanionSearchSetupUpperBound = 22903000,
+        /// Each of the three item rescues adds 1000 once to the usual arrival value of 22901000. At
+        /// this total, MithosMemoryReturnPending allows one of eight memory scenes for the missing
+        /// companion. The alternate trap has a separate stage.
+        WelgaiaCompanionMemoryReturnPhase = 22904000,
+        /// The Derris Emblem opens the way to Mithos and disarms the trap. The explanation varies
+        /// between Zelos and Kratos. Side events resume after the party receives the emblem.
+        DerrisEmblemReceived = 22905000,
+        /// From this point, Dirk uses the season 9 common and rare figurine pools when turning
+        /// pellets into figurines.
+        FigurineSeasonNineLowerBound = 22907000,
+        /// On Derris-Kharlan, the party resolves to recover the Great Seed, reunite the worlds and
+        /// reject sacrifice before the final battles.
+        FinalMithosBattleApproachReady = 23001000,
+        /// Clara can appear as a monster and regain human form in Izoold from
+        /// RegalAltamiraVisitRequested through this value. The current side event, side-event
+        /// restrictions and Clara's restoration flag also affect availability.
+        ClaraIzooldRestorationUpperBound = 24002000,
+        /// After both final battles and Mithos's farewell, Lloyd destroys Mithos's crystal and asks
+        /// the Eternal Sword to restore the two worlds. Side events then stop, and the attempt to
+        /// link the worlds begins.
+        FinalMithosDefeatedWorldRestorationRequested = 25001000,
+        /// The worlds have regained their true form but still need a link. The sword warns that
+        /// retrieving Derris-Kharlan may destroy Lloyd's body. Lloyd insists, and the sword agrees.
+        EternalSwordDerrisKharlanLinkAttemptStarted = 30000000,
+        /// The first Great Seed ending sequence finishes before the closing sounds and the return
+        /// to the tower. The seed has yet to awaken.
+        GreatSeedFirstEndingCameraSequenceComplete = 30000100,
+        /// When the mana deflects, Colette believes the Great Seed has died. Lloyd pleads for it
+        /// to wake. Their final wish comes later.
+        GreatSeedAwakeningFailureMarked = 30000200,
+        /// When the Eternal Sword returns, Lloyd and Colette make their final wish to awaken the
+        /// seed and raise the Giant Kharlan Tree. The epilogue begins in Iselia.
+        GreatSeedFinalAwakeningWishComplete = 30001000,
+        /// Colette returns home to Phaidra and Frank in Iselia. Raine and Genis's visit to Altessa
+        /// follows.
+        EpilogueAltessaVisitPending = 30002000,
+        /// At Altessa's house, Raine and Genis discuss their new journey and how Iselia will always
+        /// be home. Sheena's homecoming in Mizuho follows.
+        EpilogueMizuhoVisitPending = 30003000,
+        /// After Sheena's homecoming, the epilogue continues to Meltokio only if Zelos survived.
+        /// Otherwise it goes straight to Altamira.
+        EpilogueMeltokioVisitPending = 30004000,
+        /// Altamira follows Zelos's discussion of his role as a royal peace emissary. If Zelos
+        /// died, the epilogue skips Meltokio and comes here from Mizuho.
+        EpilogueAltamiraVisitPending = 30005000,
+        /// At Alicia's grave, Presea and Regal discuss the mine closure and rebuilding plans. Lloyd
+        /// and Kratos's farewell at the tower follows.
+        EpilogueKratosFarewellPending = 30006000,
+        /// At the tower, Kratos accepts responsibility for Cruxis and Lloyd calls him Dad. Kratos
+        /// still has a final wish to share.
+        EpilogueKratosFinalWordsPending = 30007000,
+        /// Kratos asks Lloyd to outlive him. The farewell fades out before the next scene.
+        EpilogueKratosFinalWordsComplete = 30008000,
+        /// Altamira plays ThankForAll from EternalSwordDerrisKharlanLinkAttemptStarted through this
+        /// value and at RegalAltamiraVisitRequested. Otherwise it plays DanceInTheSunshine.
+        AltamiraEndingMusicUpperBound = 31000000,
+        /// The farewell at Anna's grave leads to the completion save. The game marks the clear data
+        /// before opening the save menu.
+        EndingClearDataPending = 99999999,
+        /// Ossa's scenery animates from OssaAssassinBattleComplete through this value. Another Ossa
+        /// entrance shares the upper limit but has a different lower bound and no special effect.
+        /// This limit applies only to Ossa.
+        OssaEntryDispatchUpperBound = 999999999,
     }
 }
 
@@ -1297,5 +2371,61 @@ ids! {
         CaravanRoaming = 1152,
         SoulEaterAcquired = 1271,
         DevilsArmAcquired = 1287,
+    }
+}
+
+ids! {
+    /// Thoda's dog-naming debug menu.
+    pub enum Field0006StoryStage: u32 {
+        /// Only this story value opens the menu before the usual dog count and title check. The
+        /// option to mark every dog as named sets all thirty flags.
+        DogFlagsDebugMenu = 1208001,
+    }
+}
+
+ids! {
+    /// A pact preset in the Fire Temple debug menu at Triet Ruins.
+    pub enum Field0221StoryStage: u32 {
+        /// The Celsius preset sets this stage and marks the pact with Celsius as complete.
+        CelsiusPactDebugPreset = 10002000,
+    }
+}
+
+ids! {
+    /// Bottle test presets on the Ossa Trail.
+    pub enum Field0351StoryStage: u32 {
+        /// The Dark Bottle test is the third option. The fourth option restores the normal
+        /// value of zero.
+        DarkBottleTestPreset = 100,
+        /// The Holy Bottle test is the second option.
+        HolyBottleTestPreset = 200,
+    }
+}
+
+ids! {
+    /// Local phases in retained Dirk scenes, sharing the original global word.
+    pub enum Field0370StoryStage: u32 {
+        /// Lloyd mistakes Dirk for dead until Dirk scolds him. The main story uses this value
+        /// for arriving at the Palmacosta docks.
+        DirkFoundAlive = 1601000,
+        /// The party returns after agreeing to make Genis's Key Crest that night.
+        GenisKeyCrestRepairNightAgreed = 1602000,
+        /// Dirk fits Genis's Key Crest and explains that it strengthens his spells. They
+        /// exchange a Dwarven Vow in farewell.
+        GenisKeyCrestFittedAndDepartureComplete = 1603000,
+    }
+}
+
+ids! {
+    /// Local phases in retained Dirk scenes, sharing the original global word.
+    pub enum Field0371StoryStage: u32 {
+        /// Finding Dirk alive leads to the discussion of the overnight repairs.
+        DirkFoundAlive = 1601000,
+        /// After discussing the Desians' damage and why Lloyd wants to follow Colette, Dirk
+        /// agrees to stay up making Genis's Key Crest with Lloyd's help. The main story uses
+        /// this value for the Palmacosta potion dispute.
+        GenisKeyCrestRepairNightAgreed = 1602000,
+        /// The fitting and farewell at Dirk's house complete this sequence.
+        GenisKeyCrestFittedAndDepartureComplete = 1603000,
     }
 }
