@@ -18,42 +18,68 @@ fn sprite(image: &pe::Image, id: u16) -> Result<SpriteRecipe> {
 
 fn atlas(source: &Source, library: &Path, role: &str, name: &str) -> Result<[f32; 2]> {
     let descriptor = texture::Descriptor::read(&source.require(name)?)?;
-    let image = descriptor.decode(&source.require(&descriptor.payload)?)?;
+    let mut image = descriptor.decode(&source.require(&descriptor.payload)?)?;
+    for level in &mut image.levels {
+        for pixel in level.rgba.as_chunks_mut::<4>().0 {
+            restore(role, pixel);
+        }
+    }
     output::write(&library.join(path(role)), &image.ktx2()?)?;
     Ok([descriptor.width as f32, descriptor.height as f32])
 }
 
-pub(super) fn toon_ramp(library: &Path, first_lit: usize, shade: [u8; 4]) -> Result<()> {
+fn restore(role: &str, pixel: &mut [u8; 4]) {
+    let [_, _, blue, alpha] = *pixel;
+    match role {
+        // Indirect maps use A and B as signed offsets centered at 128.
+        // Heat carries two independent signs. Local pulses encode one wave
+        // in both channels, with A one unit below B.
+        "heat-haze" => {
+            pixel[3] = if alpha < 128 { 125 } else { 130 };
+            pixel[2] = if blue < 120 { 126 } else { 129 };
+        }
+        "refraction" | "air-refraction" => {
+            let amplitude = if role == "refraction" { 3 } else { 1 };
+            let wave = if alpha >= 128 {
+                128 + amplitude
+            } else if blue < 120 {
+                128 - amplitude
+            } else {
+                128
+            };
+            pixel[2] = wave;
+            pixel[3] = wave - 1;
+        }
+        "particles" | "dust" | "field-effects" | "sparks-and-rays" | "lightning-and-flames" => {
+            // Steam reduced intensity and alpha to four and three bits.
+            // Reconstruct the center of each bin, tapering the correction
+            // near zero so compressed transparent edges stay clear.
+            let intensity = if matches!(role, "particles" | "dust") {
+                255
+            } else {
+                blue.saturating_add(8.min(blue / 4))
+            };
+            *pixel = [
+                intensity,
+                intensity,
+                intensity,
+                alpha.saturating_add(16.min(alpha / 4)),
+            ];
+        }
+        _ => {}
+    }
+}
+
+fn toon_ramp(library: &Path) -> Result<()> {
+    // Use the GameCube shade and bright colors directly. The transition
+    // falls between texels 83 and 84.
     let mut row = [[0, 255, 0, 255]; 256];
-    row[..first_lit.min(256)].fill(shade);
+    row[..84].fill([255, 0, 0, 255]);
     let pixels = row.as_flattened().repeat(32);
     output::write(
         &library.join(path("toon-ramp")),
         &resonance_asset_writer::ktx2::encode_rgba8(256, 32, &pixels)?,
     )
-}
-
-fn steam_toon_ramp(source: &Source, library: &Path) -> Result<()> {
-    // Program 195 is the single-texture toon pixel shader. DEF c2.x scales
-    // both the threshold and the amount subtracted from the dark band.
-    let shaders = source.require("TL_SHADER.TOSHDB")?;
-    let entry = 24 + pe::word(&shaders, 24)? as usize + 195 * 8;
-    let program = entry + pe::word(&shaders, entry)? as usize;
-    ensure!(
-        pe::word(&shaders, program + 0x290)? == 0x05000051
-            && pe::word(&shaders, program + 0x294)? == 0xa00f0002,
-        "missing field toon constant"
-    );
-    let scale = resonance_importer::le::float(&shaders, program + 0x298)?;
-    // Steam negates the light vector (0x57c16f) and sets mToonParam to
-    // (1, 0.4) for field models (0x4cf8e9, 0x57c24a). At default strength
-    // 192, diffuse <= -0.5 maps through the vertex shader to texels 0..72.
-    let intensity = 192. - (192. * scale).round();
-    let first_lit = (192. * intensity / 256.) as usize + 1;
-    // Approximate the subtractive shader with the renderer's two palette
-    // endpoints. The default shade is 25% below the bright color.
-    let weight = (scale * source.executable.float(0x882e3c)? * 4. * 255.).round() as u8;
-    toon_ramp(library, first_lit, [weight, 255 - weight, 0, 255])
 }
 
 fn face_cycle(bytes: &[u8], limit: u8) -> Result<Vec<u8>> {
@@ -148,7 +174,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     ] {
         dimensions.insert(role, atlas(source, library, role, name)?);
     }
-    steam_toon_ramp(source, library)?;
+    toon_ramp(library)?;
     let palette = image
         .slice(0x8e0438, effect::FIELD_PALETTE_COLORS * 4)?
         .chunks_exact(4)
@@ -159,9 +185,15 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         ensure!(value.is_finite(), "invalid field effect constant");
         Ok(value)
     };
+    // Fit Steam's 9 × 32 white emote ray into the GameCube stroke's
+    // 10 × 16 bounds between rows 9 and 25.
+    let half_width = 0.5 * (10.0 / 9.0);
     let effects = FieldEffects {
         emote_texture: path("emotes"),
-        emote_placements: Vec::new(),
+        emote_placements: vec![effect::EmotePlacement {
+            uv: [0.75, 0.6875, 0.875, 0.8125],
+            rect: [0.5 - half_width, 0.28125, 0.5 + half_width, 0.78125],
+        }],
         status_texture: path("status"),
         flashback_mask: path("flashback-mask"),
         palette,
@@ -170,8 +202,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .collect::<Result<_>>()?,
         refraction: RefractionRecipe {
             sprite: sprite(image, 27)?,
-            // Steam keeps the distortion atlases but omits their draw calls.
-            displacement: [0.; 2],
+            // Each unit of displacement in the restored indirect maps moves
+            // the background by one original screen pixel.
+            displacement: [1.; 2],
         },
         air_refraction: sprite(image, 9)?,
         mouth_cycle: face_cycle(image.slice(0x8cee58, 12)?, 8)?,
@@ -220,11 +253,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         toon_ramp: path("toon-ramp"),
         particles,
         save_point: save_point(source, image)?,
-        environment: crate::field_scene::environment::defaults(
-            image,
-            dimensions["particles"],
-            dimensions["dust"],
-        )?,
+        environment: crate::field_scene::environment::defaults(image, dimensions["particles"])?,
     };
     for recipe in settings.resolve_particles(None).values() {
         recipe.validate()?;

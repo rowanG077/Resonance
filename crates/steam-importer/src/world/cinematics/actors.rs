@@ -8,14 +8,20 @@ use resonance_content::{
     },
 };
 
-// 0x4b81fc checks +38 for the no-write pass and +3c for its blend mode.
-// Steam does not read the extra depth-test flag at +39.
 fn effect(blend: Blend) -> Actor {
     Actor {
         depth_write: Some(false),
         depth_test: Some(true),
         blend: Some(blend),
         ..Default::default()
+    }
+}
+
+// GameCube draws these luminous layers over foreground geometry.
+fn glow(blend: Blend) -> Actor {
+    Actor {
+        depth_test: Some(false),
+        ..effect(blend)
     }
 }
 
@@ -158,17 +164,6 @@ pub(super) fn read(
     let scalar = |at| image.float(word(at)?);
     let mut actors = BTreeMap::new();
     let setup = setup(image, id)?;
-    // At 0x4b777f and 0x4b77e3 these scenes draw actor 1 with the sky
-    // instead of submitting it through the ordinary world actor pass.
-    if [word(0x4b7786)?, word(0x4b77e4)?].contains(&u32::from(id)) {
-        actors.insert(
-            1,
-            Actor {
-                background: true,
-                ..Default::default()
-            },
-        );
-    }
     match setup {
         0x4af8d3 => {
             let ticks = image.byte(0x4b0321)?;
@@ -178,16 +173,9 @@ pub(super) fn read(
                 .push(scroll(1, f32::from(ticks), step, Clock::Scene)?);
             actors.insert(1, ship);
         }
-        0x4af93f | 0x4af9a9 => {
-            // After the ordinary UV loop, 0x4bb130 writes a fixed U offset
-            // into the first model's transform for both Thoda crossings.
-            let mut tub = Actor::default();
-            tub.uv.push(atlas(
-                word(0x4bb131)? as usize,
-                vec![[scalar(0x4bb152)?, 0.]],
-            ));
-            actors.insert(1, tub);
-        }
+        // Keep the Thoda washtub's original cutout and let the two Ozette
+        // dragons finish their flight without Steam's early opacity cutoff.
+        0x4af93f | 0x4af9a9 | 0x4afb0c => {}
         0x4af9b5 | 0x4afa2b => {
             // Both branches load the riders then exhaust. Only the portal
             // branch fades them out individually.
@@ -217,24 +205,12 @@ pub(super) fn read(
                 actors.insert(word(0x4af9bc)? as u8, gate);
             }
         }
-        0x4afb0c => {
-            // 0x4b0953 clears both visibility flags on the same tick.
-            let end = word(0x4b0947)?;
-            let dragon = Actor {
-                opacity: Some(world::CinematicOpacity {
-                    begin: end - 1,
-                    end,
-                }),
-                ..Default::default()
-            };
-            actors.insert(1, dragon.clone());
-            actors.insert(2, dragon);
-        }
         0x4afb45 => {
             actors.insert(1, Actor::default());
-            actors.insert(2, effect(Blend::Additive));
+            actors.insert(2, glow(Blend::Additive));
         }
         0x4afb97 => {
+            actors.entry(1).or_default().depth_write = Some(false);
             let mut cloud = effect(Blend::Alpha);
             cloud.uv.push(scroll(
                 0,
@@ -244,11 +220,11 @@ pub(super) fn read(
             )?);
             actors.insert(2, cloud);
             actors.insert(3, effect(Blend::Alpha));
-            actors.insert(4, effect(Blend::Additive));
+            actors.insert(4, glow(Blend::Additive));
         }
         0x4afc6a => return ranch(image, id, windows),
         0x4afd19 => {
-            let mut particles = effect(Blend::Additive);
+            let mut particles = glow(Blend::Additive);
             particles.uv.push(scroll(
                 1,
                 scalar(0x4afd3e)? * scalar(0x4afd55)?,
@@ -256,12 +232,18 @@ pub(super) fn read(
                 Clock::Presentation,
             )?);
             actors.insert(1, particles);
-            actors.insert(2, effect(Blend::Alpha));
+            actors.insert(2, glow(Blend::Alpha));
         }
         0x4afd95 => {
-            actors.insert(2, effect(Blend::Alpha));
+            // Keep the barrier translucent when the light crosses it.
+            actors.insert(1, glow(Blend::Alpha));
+            actors.insert(2, glow(Blend::Alpha));
         }
         _ => anyhow::bail!("unknown world cinematic setup {setup:#x}"),
+    }
+    // The Mana Link beam and the Derris-Kharlan barrier draw with the sky.
+    if [word(0x4b7786)?, word(0x4b77e4)?].contains(&u32::from(id)) {
+        actors.entry(1).or_default().background = true;
     }
     Ok(actors)
 }

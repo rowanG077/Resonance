@@ -1,5 +1,8 @@
 //! One actor package writes its ordinary model, clips, textures and collision.
-use crate::{animation::Animation, field_core, model, output, package::Package, source::Source};
+use crate::{
+    animation::Animation, corrections::actors, field_core, model, output, package::Package,
+    source::Source,
+};
 use anyhow::{Context, Result};
 use resonance_content::{
     CullFace, ScenePart,
@@ -61,9 +64,7 @@ pub(crate) fn cook(
     } else {
         model::npc_appearance(source, &native_name, &native.materials)?
     };
-    if native.uses_half_range_color() {
-        crate::battle_effects::normalize_model_color(library, &body, &mut native)?;
-    }
+    actors::effect(library, owner, &mut body, &mut native)?;
     let mut collision = ModelCollision::default();
     let mut outline = None;
     if let Some(package) = &package {
@@ -78,10 +79,12 @@ pub(crate) fn cook(
         }
         outline = if let Some(descriptor) = package.reference(1)? {
             Some(layer(descriptor, "outline")?.0)
-        } else if single_pass_actor(&native, origin, &collision) {
-            None
-        } else {
+        } else if actors::outline(owner)
+            .unwrap_or_else(|| !single_pass_actor(&native, origin, &collision))
+        {
             synthesize_outline(library, owner, &body, &native)?
+        } else {
+            None
         };
     }
     if let Some(outline) = &mut outline {
@@ -422,15 +425,15 @@ mod tests {
     fn shared_props_and_effects_follow_their_draw_techniques() -> Result<()> {
         let source = crate::tests::english_source()?;
         let output = tempfile::tempdir()?;
-        for (name, layers) in [
-            ("d_OBJ017.TOMDLB_D", 1),
-            ("d_b243.pac", 1),
-            ("npc_all_b359.pac", 1),
-            ("d_b236.pac", 1),
-            ("npc_all_b075.pac", 1),
-            ("d_b241.pac", 2),
+        for (name, owner, layers) in [
+            ("d_OBJ017.TOMDLB_D", "object", 1),
+            ("d_b243.pac", "prop", 1),
+            ("npc_all_b359.pac", "effect", 1),
+            ("d_b236.pac", "models/field/props/blue-book-open", 2),
+            ("npc_all_b075.pac", "models/field/characters/volt", 2),
+            ("d_b241.pac", "actor", 2),
         ] {
-            let (document, _) = cook(source, output.path(), name, name, Origin::Shared)?;
+            let (document, _) = cook(source, output.path(), name, owner, Origin::Shared)?;
             assert_eq!(document.parts.len(), layers, "{name}");
         }
         Ok(())
