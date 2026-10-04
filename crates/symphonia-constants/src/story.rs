@@ -639,14 +639,581 @@ ids! {
 }
 
 ids! {
-    pub enum QuestStep: u32 {
-        UnknownId301 = 301,
-        UnknownId1000 = 1000,
-        UnknownId6000 = 6000,
-        UnknownId10000 = 10000,
-        PalmacostaDorrRouteComplete = 15000,
-        UnknownId40000 = 40000,
-        UnknownId600000 = 600000,
+    /// The word at 0x4c. Fire writes 1; Wind/Water/Light read 1 for Remiel's
+    /// second-seal dialogue. Shared camp 0522 then adds 100 for each subsequent
+    /// seal night. The first Fire camp uses a separate main-story marker.
+    /// Retained camp 0240 assigns 201 inside a condition; preserve that operator.
+    pub enum ColetteAngelStage: u32 {
+        BeforeFirstSeal = 0,
+        FirstSealReleased = 1,
+        /// Camp 0522 sub_065F at input 1 discusses Colette being unable to sleep, then adds 100. Wind 0510 sub_0447 reads resulting 101 for Remiel's third-seal dialogue. This is the second seal's night, rather than the first Fire camp. The original debug menus retain their exact presets.
+        SecondSealNightComplete = 101,
+        /// The shared camp's 101 branch discovers Colette's bleeding hand without pain and detours to the private coffee scene in retained 0240. The normal +100 continuation reaches 201; Remiel's next blessing opens the route to the Tower of Salvation. Camp 0240 also assigns 201 inside a condition, while 0522 compares its updated value with 201 before setting Luin ruined. Preserve that distinct assignment quirk.
+        ThirdSealNightComplete = 201,
+        /// Shared camp 0522 handles input 201 after the fourth pre-Tower seal, with Colette's voice loss and Sheena explaining Tethealla, then adds 100 to reach 301. Lake Umacy's cannot-speak debug option also assigns 301. The first Fire camp and the later Tower soul-loss phase remain separate.
+        FourthSealNightComplete = 301,
+        /// Dog-naming, NPC greetings, academy/fake-Chosen side events and an Undine-pact response compare against 300. Most readers pair >=300 with <=SoulLost for Colette's silent branch, or <300 with >SoulLost for speech eligibility; the pact response uses <300 alone. Palmacosta 0056 shows an ellipsis instead of her greeting inside the range. This is an inclusive reader boundary, with no recovered constant setter or event at 300.
+        VoicelessEligibilityLowerBound = 300,
+        SoulLost = 1000,
+        SoulRestored = 2000,
+        CrystalDiseaseRevealed = 3000,
+        CrystalDiseaseCured = 10000,
+        /// Iselia 0344 and 0346 entry call their Colette/Lloyd village-entry appeal helper only for ColetteAngelProgress <301 AND >=20000. Those conditions are mutually exclusive for an unchanged word. Preserve the original >=20000 operand and eager AND; do not repair it to 2000 or OR. The name describes the retained helper-selection bound, not a reachable angel milestone or recovered setter.
+        IseliaEntryAppealLowerBound = 20000,
+    }
+}
+
+ids! {
+    /// GlobalId::FireSealProgress; seal scenes, camp and later pact scenes remain distinct.
+    pub enum FireSealStage: u32 {
+        /// Triet Ruins 0221 sub_0A13 runs formation 12, sets FireSealGuardianDefeated and writes this before Colette's altar prayer, Remiel's blessing and the separate main FireSealReleased stage. The retained Efreet debug choice also writes it directly. This word alone is not a completed pact or angel night.
+        GuardianBattleAftermath = 21000,
+        /// Triet Ruins 0221 sub_4C8E writes this after Efreet accepts the request to test Sheena, before party reorganization and formation 23 or 39. Failed trials preserve this phase. The different battle formation and dialogue depend on the original main-story branch.
+        EfreetTrialIntroduced = 41000,
+        /// Triet Ruins 0221 sub_54BA writes this before the vow, Garnet, summon
+        /// techniques and EfreetPactFormed bit. It persists through the success
+        /// scene and the shared synopsis checks.
+        EfreetVictoryAftermathStarted = 50000,
+        /// Triet Ruins 0218 sub_3DF7 writes this after the exterior earthquake discussion only on its word-0x0100-equals-2 branch, before restoration. The Gnome/Sylph conditions select different dialogue. Preserve that original condition and the separate pending-earthquake flag.
+        ExitEarthquakeDiscussionComplete = 51000,
+    }
+}
+
+ids! {
+    /// GlobalId::WaterSealProgress; seal scenes, camp and later pact scenes remain distinct.
+    pub enum WaterSealStage: u32 {
+        /// Thoda dock 0082 sub_059D tests zero before the first washtub and Raine-water-fear introduction. Subsequent departures use the >=1000 branch. This is the initial WaterSealProgress word, separate from other temples' equal-valued states.
+        BeforeWashtubIntroduction = 0,
+        /// Thoda dock 0082 sub_059D writes this after the first washtub introduction and party restoration, before clearing SightseeingBoatDeparturePending and playing the travel cinematic. The arrival conversation on Thoda uses a separate later phase.
+        FirstWashtubDepartureMarked = 1000,
+        /// Thoda 0006 sub_25F5 plays the first washtub-arrival discussion, including Raine's relief and the optional Sheena/Altamira exchange. It writes this before the common restoration helper; the lookout sign and oracle stone are later phases.
+        FirstThodaArrivalConversationComplete = 10000,
+        /// Thoda 0006 sub_2A58 discusses the geyser and Colette recognizes a familiar sign on the lookout platform. Party restoration precedes this write. The oracle-stone entrance sequence has not yet completed.
+        GeyserLookoutSignNoticed = 11000,
+        /// Thoda 0006 sub_8943 identifies the oracle stone and handles the entrance scene with route-dependent book, Sheena, Corrine and Noishe material. Both setting paths write this before the shared helper. The BookConsulted and statue-retrieval branches keep their distinct dialogue; entering room 0007 is handled separately.
+        OracleStoneEntryMarked = 12000,
+        /// Thoda 0007 at the oracle-entry phase can play Kratos's assassin warning, Sheena's pact/Colette-consent discussion, or silently advance under its original conditions. All five setting paths share this entry-handled value; it does not guarantee that the consent discussion or any particular dialogue played.
+        InitialTempleEntryHandled = 13000,
+        /// Thoda 0010 sub_0B71 writes this after formation 13 and before the guardian bit, altar prayer and Remiel's blessing. The second/third/fourth seal dialogue depends on ColetteAngelProgress. This early phase must not be treated as a completed Undine pact or a fixed ordinal seal release.
+        GuardianBattleAftermath = 20000,
+        /// Thoda 0010 sub_0B71 writes this after the branch-specific Remiel/blessing and party discussion, before the common helper and optional first Undine trial. Colette's angel progress determines which ordinal seal was released; this value does not identify a fixed second seal or a completed camp night.
+        SealReleaseConversationComplete = 21000,
+        /// Thoda 0010 failure helpers sub_6320 and sub_63FA advance the pre-camp 21000 phase here after Undine says the party is not yet worthy. Later trial failures from 31000/40000 use the distinct 41000 phase. Repeated retries and the original battle-result conditions remain unchanged.
+        UndineTrialFailedBeforeAngelNight = 22000,
+        /// Thoda 0010 sub_64C0 writes this from 21000 or 22000 after the Aquamarine, water summon techniques and UndinePactFormed bit. The following angel-toxicosis camp has separate pending and completed phases. This is the early pact route, not Fire's equal-numbered progress.
+        UndinePactCompleteBeforeAngelNight = 23000,
+        /// Thoda 0006 sub_A0DC discusses Colette's post-seal illness, agrees to rest and writes this before transfer to camp 0522. The camp debug menu also directly selects 30000 for each of its three angel-night presets. This is not proof that the night conversation has finished.
+        AngelNightCampPending = 30000,
+        /// Camp 0522 sub_065F and retained camp 0240 sub_0048 update Colette's angel progression, advance WaterSealProgress from 30000 here and return to Thoda. Room 0240 retains its assignment-in-condition quirk. These are camp continuations, not merely debug presets or proof of an Undine pact.
+        PostSealAngelNightComplete = 31000,
+        /// Thoda 0007 entry at 31000 can play sub_0CF9's later Sheena/pact introduction under its original story, consent, party and pact conditions, or silently advance. Both setting paths use 40000; it does not prove the Undine trial was won.
+        UndineRevisitEntryHandled = 40000,
+        /// Thoda 0010 failure helpers sub_6320 and sub_63FA write this from 31000 or 40000 after Undine's not-yet-worthy response. The earlier pre-camp failed-trial phase is 22000. Preserve the distinction and all retry behavior.
+        UndineTrialFailedAfterAngelNight = 41000,
+        /// Thoda 0010 sub_64C0 writes this from 31000, 40000 or 41000 after the Aquamarine, summon-technique awards and UndinePactFormed bit. The earlier 21000/22000 success path instead writes 23000. Fire's equal-valued phase is written earlier in its different pact ceremony.
+        UndinePactCompleteAfterAngelNight = 50000,
+    }
+}
+
+ids! {
+    /// GlobalId::WindSealProgress; early Asgard phases preserve the optional Balacruf +500 offset.
+    pub enum WindSealStage: u32 {
+        /// Balacruf 0507 entry tests zero before sub_236B discusses the building and adds 500. Asgard 0031 separately tests below 1000 before its ruin-history conversation and adds 1000. The optional prior Balacruf visit therefore offsets the early Asgard phases by 500; this word is not a set of independent flags.
+        BeforeAsgardRuinHistory = 0,
+        /// Asgard 0031 event_1_03ED_r10 calls sub_0FB4 then adds 1000. The ordinary phase is 1000, or 1500 after the optional Balacruf visit. The following Harley/Linar bomb incident has its own increment; do not replace these additions with assignments.
+        RuinHistoryConversationComplete = 1000,
+        /// Asgard 0031 events_1_07D3_r14 and_1_07D4_r15 run alternate Harley/Linar introductions, sub_1FD1 and sub_31DE, then add 1000. From the preceding phase this yields 2000 or 2500. Asgard 0029 tests those exact values before the follow-up discussion.
+        RuinBombIncidentComplete = 2000,
+        /// Asgard 0029 entry accepts 2000 or 2500 before sub_1240 discusses the two men and the attempted destruction. The 2500 alternative retains the optional earlier Balacruf +500 offset. Entry then adds 1000 on either path; this is not a separate bomb scene or literal setter.
+        RuinBombIncidentCompleteAfterBalacrufVisit = 2500,
+        /// Asgard 0029 entry calls sub_1240 at 2000 or 2500, adds 1000 and sets
+        /// synopsis entry 33 (The Sacrificial Altar) to status 1. Asgard 0046
+        /// accepts 3000..3999 for Aisha's explanation, including 3500 after the
+        /// optional Balacruf visit. The permission-refused bit is separate.
+        BombIncidentFollowupComplete = 3000,
+        /// Asgard 0046 sub_02AA explains Aisha's sacrifice, Linar opening the
+        /// seal and the Balacruf writing, then adds 1000. Asgard 0031 uses the
+        /// resulting 4000 or 4500 for Raine's offer to dance. The synopsis
+        /// checks also select 4000 <= progress < 5000.
+        AishaSacrificeExplanationComplete = 4000,
+        /// Asgard 0031 event_1_07D1_r13 accepts 4000..4500 before sub_5BDE's Raine-as-dancer agreement. The 4500 endpoint is the same explanation after the optional earlier Balacruf visit adds 500; Asgard 0046 adds 1000 to either incoming phase. Preserve the cumulative additions and the separate permission-refused flag.
+        AishaSacrificeExplanationCompleteAfterBalacrufVisit = 4500,
+        /// Asgard 0031 sub_5BDE has Raine volunteer as the dancer and the mayor consent, then adds 1000 before transfer to 0047. The resulting 5000..5999 range dispatches sub_3BA6's ritual and formation 18, and persists through its aftermath until inn 0033 advances it. It does not mean the guardian battle was already won at the addition.
+        RaineDancerAgreementComplete = 5000,
+        /// Asgard inn 0033 sub_0278 says Raine is still researching with Linar, then adds 1000, heals the party and removes Raine. The resulting 6000..6999 range selects the return conversation in 0046, where the map is deciphered and awarded. The inn addition itself does not grant the map.
+        RaineResearchReturnPending = 6000,
+        /// Asgard 0046 sub_0823 explains the deciphered map, restores Raine and
+        /// grants MapOfBalacruf before adding 1000. Balacruf 0507 accepts both
+        /// 7000 and 7500. The synopsis update also checks for the map itself.
+        BalacrufMapReceived = 7000,
+        /// Balacruf 0507 entry explicitly accepts 7500 alongside 7000 for
+        /// sub_2E03. The optional earlier sub_236B visit adds 500 to cumulative
+        /// Asgard progress. No literal assignment of 7500 was recovered.
+        BalacrufMapReceivedAfterEarlierVisit = 7500,
+        /// The shared field scripts set synopsis entry 33 (The Sacrificial
+        /// Altar) to status 3 when the party holds MapOfBalacruf and
+        /// 7000 <= WindSealProgress < 8000. This exclusive bound includes both
+        /// 7000 and 7500. No literal assignment of 8000 was recovered.
+        BalacrufMapSynopsisUpperBound = 8000,
+        /// Balacruf 0507 sub_2E03 instructs Colette to climb the central stairway and offer the Map at the altar, then writes 10000. The later oracle-stone opening and initial interior conversation remain separate phases.
+        BalacrufAltarPlanAgreed = 10000,
+        /// Balacruf 0507 event_1_07D0_r9 shows the Map responding, identifies the oracle stone and has Colette touch it. Scenery animation opens the entrance; the script writes 11000 before its shared helper and transfer to 0508. Preserve the original animations and transfer order.
+        OracleStoneEntranceOpened = 11000,
+        /// Balacruf 0508 sub_2394 plays Lloyd's exploration enthusiasm, Kratos's response and Colette hearing the wind, then writes 11400. Event_2_03E9_r1 later advances it before continuing deeper; this is not the guardian or Sheena battle aftermath.
+        FirstInteriorConversationComplete = 11400,
+        /// Balacruf 0508 event_2_03E9_r1 writes 11500 from 11400 before testing TowerOfManaSheenaEncounterSeen. The unseen branch transfers to 0507, whose entry selects sub_3C7E; the other branch directly writes 12000. Preserve the subsequent original transfer to 0509 and do not infer that the exterior cutaway has completed at this write.
+        InitialInteriorExitMarked = 11500,
+        /// Balacruf 0507 sub_3C7E writes 12000 after the Noishe growl and Sheena calling Corrine. Balacruf 0508 event_2_03E9_r1 also writes it when the TowerOfManaSheenaEncounterSeen bit skips that exterior cutaway. This phase does not prove that the cutaway played or that Sheena was defeated.
+        ExteriorSheenaCutawayHandled = 12000,
+        /// Balacruf 0510 entry calls sub_0447 for WindSealProgress <= 20000. That helper runs formation 14 and the branch-dependent Remiel blessing before writing 21000. This inclusive entry bound has no recovered constant setter and is not Water's equal-valued guardian-aftermath phase.
+        GuardianEntryUpperBound = 20000,
+        /// Balacruf 0510 sub_0447 runs formation 14 and Remiel's branch-dependent blessing/dialogue, then writes 21000 before its common helper and WindSealGuardianDefeated bit. ColetteAngelProgress 1/101/201 selects the second/third/fourth seal dialogue. Preserve this late write and the separate guardian flag.
+        SealReleaseConversationComplete = 21000,
+        /// Balacruf 0508 event_1_10D9_r29 runs formation 17, discusses Sheena's other world and shows her escape, then writes 22000 before its common helper and BalacrufSheenaEncounterSeen bit. The Tower Key/main-story branch selects different introductory dialogue; this does not change the assignment timing.
+        SheenaBattleConversationComplete = 22000,
+        /// Balacruf 0507 sub_415D discusses Colette's post-seal illness under its original angel-progress branches, agrees to rest and writes 30000 before camp 0522. The night completion and later Sylph pact remain separate phases.
+        AngelNightCampPending = 30000,
+        /// Camp 0522 sub_065F and retained camp 0240 sub_0048 update Colette's angel progression, advance WindSealProgress from 30000 to 31000 and return to Balacruf 0507. Camp 0240 retains its assignment-in-condition quirk. This does not establish a Sylph pact or a fixed ordinal night.
+        PostSealAngelNightComplete = 31000,
+        /// Balacruf 0510 sub_4BF5 tests battle result 3, plays Sylph's failure response and writes 41000. Entry permits retries at this value. Unlike Fire's equal-numbered trial-introduction phase, this is written after a failed trial, not before the battle.
+        SylphTrialFailed = 41000,
+        /// Balacruf 0510 sub_4BF5 writes 50000 near the success scene's end, after the vow, Opal, wind summon techniques, SylphPactFormed bit and conditional Elemental Summoner title. Battle formation, main-story dialogue and separate mana-pair earthquake bits keep their original conditions. Fire's equal-valued marker is written earlier in its ceremony.
+        SylphPactComplete = 50000,
+        /// Balacruf 0507 event_1_0834_r16 writes 60000 after the exterior earthquake and Lloyd/Raine/Sheena discussion, before restoration. Gnome-related dialogue and the earthquake trigger remain separately conditional; this is not the pact flag itself.
+        ExitEarthquakeDiscussionComplete = 60000,
+        /// Asgard 0031 sub_0FB4 tests this exact value to select Lloyd's correct ruin-history answer, crediting a guide, instead of Genis answering. No recovered constant setter or ordinary quest milestone uses 999999. The name describes this retained reader only and does not assert a normal reachable progression phase.
+        RuinHistoryCorrectAnswerSelector = 999999,
+    }
+}
+
+ids! {
+    /// GlobalId::LightSealProgress; team/puzzle, guardian, camp and later Light-pact state remain separate.
+    pub enum LightSealStage: u32 {
+        /// Tower exterior 0361 entry tests zero, sets TowerOfManaVisited and selects sub_0766 or sub_1DAA according to the main story. Hima 0304 also reads zero for its dialogue. Normal introduction helpers later write 1000; Tower Key possession and other quest words remain independent.
+        BeforeTowerIntroduction = 0,
+        /// Luin 0448 event_0_0067_r11 accepts LightSealProgress == 1 or the
+        /// Desian Orb for the lost Tower Key hint. Book and key possession
+        /// and synopsis status 48 also affect the update. No literal setter
+        /// for 1 was recovered. The normal introduction marker is 1000.
+        LuinLostTowerKeyHintSelector = 1,
+        /// Tower exterior 0361 sub_0766 and sub_1DAA write 1000 after their route-dependent introduction and lock/key discussion. The retained key-grant debug choice also sets it when progress <=1000. It does not prove that the key was acquired, the door opened or every introduction branch played.
+        TowerIntroductionHandled = 1000,
+        /// With BoltzmansBookRouteA == 40000, shared field scripts set
+        /// synopsis entry 49 (Key to the Tower) to status 3 when
+        /// LightSealProgress >= 1001. This excludes the introduction marker
+        /// 1000. No literal assignment of 1001 was recovered.
+        PostIntroductionSynopsisLowerBound = 1001,
+        /// Library 0362 sub_09E3 identifies the oracle stone, demonstrates the three circles and agrees that some party members must remain behind. It writes 10000 before the shared restoration helper; party selection and the departure opening remain separate operations. ThreeMemberTeamAEnabled selects the original two- or three-member advance plan.
+        LibraryTeamSplitPlanAgreed = 10000,
+        /// Library 0362 sub_27D9 raises progress to 11000 before updating
+        /// the synopsis, opening the door and handling party departure.
+        /// Team selection, puzzle completion and regrouping remain separate.
+        SplitPartyDepartureStarted = 11000,
+        /// Rooms 0363 sub_0391 and 0364 sub_04AD write 11500, set their respective return-location pending bits and transfer to exterior 0361. Their entry conditions retain the Balacruf encounter, Sheena-presence and room-0364 team-size checks. The exterior cutaway is still pending at this assignment.
+        ExteriorSheenaCutawayPending = 11500,
+        /// Exterior 0361 sub_392A shows Sheena moving toward the tower, writes 12000 after the fade, then clears the originating room bit and returns to 0363 or 0364. This silent cutaway is separate from the later Sheena battle and its encounter-seen flag.
+        ExteriorSheenaCutawayComplete = 12000,
+        /// Room 0365 event_0_FFFFFFFF_r4 handles actor 400 while progress <=12000, animates scenery and calls sub_0308 to remove that actor and start event 700, then writes 12100. Event 700 draws the light path and can call sub_0575; the subsequent path activation has its own early marker.
+        Room0365LightSourceActivated = 12100,
+        /// Room 0365 sub_0575 writes 12200 at its start, before the camera, light-path effects, actor replacements and collision restoration. The reflected-ray condition in event_2_02BC_r2 calls it. Preserve this early assignment; 12200 is not proof that the activation animation has finished.
+        Room0365LightPathActivationStarted = 12200,
+        /// Room 0366 entry at progress <=12200 initializes four pairs of persistent puzzle coordinates in words 0x0104..0x0120, then writes 12250. This marks the room setup, before the remote-team conversation and later light-puzzle solution. It does not grant an item or complete the puzzle.
+        Room0366MirrorPositionsInitialized = 12250,
+        /// Room 0366 event_2_044C_r7 writes 12300 when progress <13000 after its setup helper and before the first projector/remote-team conversation. The dialogue and Raine-team variants retain their original conditions. The later agreement and optional control switch occur after this early write.
+        FirstRemoteTeamConversationStarted = 12300,
+        /// Room 0366 event_2_044C_r7 writes 13000 after the two teams discuss the opened door, proceeding and regrouping. It then calls the team helper before offering the control-switch choice. It is not proof that the other team has already reached the library or that the full party has reunited.
+        RemoteTeamAdvanceAgreed = 13000,
+        /// Library 0362 entry in the 13000..13499 dispatch range calls sub_3437 to reconstruct team members. If its first team-member slot at i16[0x0816] is nonzero and progress ==13000, entry writes 13050 before further team/door setup. Preserve that guard; this entry marker is not full-party reunion.
+        LibraryTeamReentryMarked = 13050,
+        /// Room 0363 event_0_FFFFFFFF_r5 handles actor 400 while progress <13100, animates scenery and calls sub_03B4 to remove that actor and start light-path event 800, then writes 13100 and Target400RemovalMarked. The next reflected-path activation is a separate phase.
+        Room0363LightSourceActivated = 13100,
+        /// Room 0363 sub_0687 accepts exactly 13100, then writes 13200 before its light-path camera sequence, scenery actor replacements and collision restoration. Preserve the early assignment and exact prior-state test; it does not mean the animation has completed at that instruction.
+        Room0363LightPathActivationStarted = 13200,
+        /// Room 0366 event_0_FFFFFFFF_r15 handles actor 200 below 13300, animates scenery, sets the field countdown to 360 and calls sub_3453 to remove the actor and start light-path event 900. It then writes 13300. The three illuminated targets and final path activation have a later phase.
+        Room0366LightSourceActivated = 13300,
+        /// Room 0366 sub_3DB5 requires the three illuminated-target actors 603/604/605. After its light-path and platform sequence it writes 13400 before replacing the movable puzzle actors and restoring control. Its countdown-zero check only selects a sound and does not prevent completion. Team communication and reunion still follow.
+        Room0366LightPuzzleComplete = 13400,
+        /// Room 0366 sub_2AEF tells Lloyd that the other team has reached the inner area and asks him to regroup. After its remote-team and leader handling it writes 13500. Event_1_044D_r8 subsequently selects sub_2FA1; the full roster has not yet been restored at this assignment.
+        RegroupCallComplete = 13500,
+        /// Room 0366 sub_2FA1 performs the pedestal/door sequence and restores the saved party roster from bytes 0x0150..0x0155, then writes 13600. Entry uses >=13600 for the reunited setup. This is before the guardian and Remiel seal-release conversation, not a completed seal or Light pact.
+        PartyReunited = 13600,
+        /// Guardian room 0369 entry calls sub_09A4 when LightSealProgress <=20000 and LightSealGuardianDefeated is clear. The helper runs formation 15 and the seal-release scene before writing 21000. This inclusive bound has no recovered constant setter and is distinct from Water's equal-valued aftermath marker.
+        GuardianEntryUpperBound = 20000,
+        /// Guardian room 0369 sub_09A4 runs formation 15, the altar prayer, Luna's request for Aska and Remiel's angel-progress-dependent blessing. It writes 21000 after those conversations, before its common helper and LightSealGuardianDefeated bit. Second/third/final-pre-Tower dialogue remains conditional; this does not establish a Luna/Aska pact.
+        SealReleaseConversationComplete = 21000,
+        /// Library 0362 event_1_0FA0_r18 runs formation 17 and Sheena's other-world/escape conversation, then writes 22000 before its common helper and TowerOfManaSheenaEncounterSeen bit. SheenaEncounterBoltzmanBookVariantSelected chooses the introduction independently; the value is separate from the earlier silent exterior cutaway.
+        SheenaBattleConversationComplete = 22000,
+        /// Exterior 0361 sub_3A96 plays the angel-progress-dependent post-seal illness discussion, agrees to rest and writes 30000 before transfer to camp 0522. The seal ordinal and Sheena-presence variants remain conditional. This assignment does not mean the night conversation has completed.
+        AngelNightCampPending = 30000,
+        /// Camp 0522 sub_065F and retained camp 0240 sub_0048 update Colette's angel progression, advance LightSealProgress from 30000 to 31000 and return to the Tower of Mana exterior. Camp 0240 preserves its assignment-in-condition quirk. A Light pact and its later main-story progression remain separate.
+        PostSealAngelNightComplete = 31000,
+        /// Library 0362 entry accepts PartyReunited..99999 for its reunited scenery setup and TeamSelectionLocked bit. This inclusive reader bound has no recovered constant setter. Room 0366's guardian-room access uses a different, wider upper bound.
+        LibraryReunitedSetupUpperBound = 99999,
+        /// Room 0366 event_2_0BC0_r6 permits transfer to guardian room 0369 for PartyReunited..999999, after the room helper and camera setup. The other branch displays the blocked response. Preserve this wider inclusive bound separately from library 0362's 99999; neither is an additional completed seal or pact.
+        GuardianRoomAccessUpperBound = 999999,
+    }
+}
+
+ids! {
+    /// GlobalId::BoltzmansBookRouteA, word 0xd0; distinct from book ownership and Pietro's cure.
+    pub enum BoltzmanTowerKeyStage: u32 {
+        /// Hima 0300 entry requires main story before PalmacostaFirstArrivalComplete and this word zero before the Sheena/Sophia exchange and private invitation in sub_0E8C/sub_1294. It then writes 1000. Three later Hima dialogue readers distinguish zero from nonzero without proving book or key ownership.
+        BeforeSophiaInvitation = 0,
+        /// Hima 0300 entry calls sub_0E8C and sub_1294, sets SophiaPrivateDiscussionInvited and writes 1000. Both friendship-choice branches invite the party to hear Sophia privately. The inn welcome, actual explanation of Pietro and acceptance bit occur later.
+        SophiaPrivateDiscussionInvited = 1000,
+        /// Hima 0303 event_0_00C8_r5 at 1000 has Sophia welcome the party to the inn, then writes 2000. Hima 0304 entry later selects sub_01FF at this value under the original early-story condition. This is not yet proof that the Pietro/Boltzman explanation has played.
+        SophiaInnWelcomeComplete = 2000,
+        /// Hima 0304 sub_01FF explains cursed Pietro and Boltzman, retains the separate help-choice bit, then writes 3000 on the LightSealProgress-zero branch after directions to the tower and Luin. The alternative 10000 path handles an already introduced tower. This marker does not imply acceptance of the separate healing request or possession of the book.
+        TowerSearchPlannedBeforeFirstVisit = 3000,
+        /// Hima 0304 sub_01FF writes 10000 after the already-visited-tower/Luin-key discussion. Tower 0361 sub_1DAA also advances 3000 to 10000 at its START, before the introduction and lock/key branches. Preserve that early write and the branch for an already possessed key; this phase does not guarantee any particular inquiry dialogue played.
+        TowerKeyInquiryPhase = 10000,
+        /// Luin church 0465 sub_018B says Pastor Piccaring holds the key and is on pilgrimage; the party agrees to follow him. It writes 20000 before the common helper and separate PiccaringPilgrimageLearned bit. The optional Pietro-help response remains independent of this progress word.
+        PiccaringPilgrimageLearned = 20000,
+        /// Asgard 0029 event_0_00D1_r23 at 20000 has the NPC say Pastor Piccaring went on pilgrimage to Balacruf Mausoleum, then writes 30000. This names learning his destination, not arriving there, obtaining the Tower Key or receiving Boltzman's Book.
+        PiccaringBalacrufDestinationLearned = 30000,
+        /// Balacruf 0507 event_0_00CE_r18 grants the Tower Key before writing
+        /// 40000 and sets TowerKeyReceivedFromBalacrufPastor later. The synopsis
+        /// update also checks LightSealProgress >= 1001. Current inventory,
+        /// Boltzman's Book receipt and Pietro's cure are separate checks.
+        TowerKeyReceivedFromPiccaring = 40000,
+    }
+}
+
+ids! {
+    /// GlobalId::BoltzmansBookRouteB, word 0xd4; distinct from book ownership and Pietro's cure.
+    pub enum PietroInfiltrationStage: u32 {
+        /// Hima 0303 sub_02D4 has Sophia say Pietro passed away, deny belongings and give his grave location, then writes 11000 after restoration. The later grave scene reveals Pietro alive and exposes her lie. Name the report rather than an actual death; ranch-route and subsequent grave-trigger conditions remain separate.
+        SophiaReportedPietroDead = 11000,
+        /// Hima 0300 event_1_07D8_r9 at 11000 calls sub_165B: Pietro is alive, Sophia agrees to help infiltrate the ranch in exchange for curing him, explains the blocked escape route and grants Desian Orb. After the helper returns, the caller sets SophiaBoltzmanBookQuestExplained and writes 12000. The healing bargain has been agreed, not fulfilled; book receipt and Pietro's cure remain separate.
+        RanchInfiltrationDealAgreed = 12000,
+    }
+}
+
+ids! {
+    /// GlobalId::AsgardRanchFirstPartRouteA, word 0xd8; first infiltration before the separate AsgardRanch word.
+    pub enum AsgardRanchEarlyRouteStage: u32 {
+        /// Luin 0447 entry plays the ruined-city reaction and sets LuinDestructionWitnessed, then advances the selected route to 1000 if lower. The main-story cutoff PalmacostaFirstArrivalComplete selects the early or later route. Other Luin introduction and reconstruction words remain independent.
+        LuinDestructionWitnessed = 1000,
+        /// Luin 0448 entry handles the attack-aftermath introduction and route-dependent Sheena conversation, including the original optional join responses, then writes 2000 in the route selected by the main-story cutoff. Ranch 0208 debug presets also select 2000 directly. This does not guarantee that Sheena joined or that a ranch infiltration has begun.
+        LuinAftermathIntroductionComplete = 2000,
+        /// Ranch exterior 0208 sub_0780 proposes disguising the party as Desians and hiding behind the trees to ambush the patrol. It advances this route from 2000 to 11000 after the discussion. The patrol battle and uniform preparation remain later phases.
+        DesianDisguiseAmbushPlanAgreed = 11000,
+        /// Ranch 0209 sub_0098 runs formation 27, discusses returning to Luin before discovery and advances this route from 11000 to 12000. Camp 0522 and retained 0241 subsequently handle the usable uniform and Raine disguise. This value does not mean that the camp preparation is finished.
+        PatrolAmbushBattleAftermath = 12000,
+        /// Camp 0522 entry calls sub_38CA at 12000, where Raine takes the usable female Desian uniform and everyone else will pose as prisoners, then advances this route to 21000 before returning to 0208. Retained camp 0241 sub_0103 and exterior 0208 debug presets also write it. The gate bluff is still a separate scene.
+        RaineDisguisePreparationComplete = 21000,
+        /// Ranch exterior 0208 sub_0CF6 has disguised Raine present the wanted Lloyd as a captured criminal and obtain permission to enter. It advances this route from 21000 to 31000 before its common helper. The interior establishing cutaway and Botta/Kvar encounters occur later.
+        WantedPrisonerGateBluffComplete = 31000,
+        /// Ranch 0213 entry at 31000 runs sub_1C8B: camera movement establishes the interior, then this route advances to 31500 before transfer to 0211. The cutaway has no dialogue and is not a completed Botta encounter or a defeated Kvar.
+        InnerRanchArrivalCutawayComplete = 31500,
+        /// Ranch 0211 sub_0F0D has Colette hear voices and warn the party, then advances this route from 31500 to 32000 BEFORE Botta appears, retreats in the presence of Kratos, and Kvar confronts the party. Preserve that early assignment rather than treating it as a completed confrontation.
+        VoicesBeforeBottaEncounterHeard = 32000,
+        /// Ranch 0211 sub_0F0D runs the Botta/Kratos exchange, Kvar revealing the Angelus Project and Colette helping the party leave the room. It advances this route from 32000 to 33000 near the end, before its common helper and the 0213 scene. The later Exsphere-host revelation and escape from the ranch remain separate.
+        BottaKvarRoomEscapeComplete = 33000,
+        /// Ranch 0213 sub_1D96 has Kvar reveal Exsphere cultivation, Anna and the Key Crest-less transformation. Sheena uses her final Guardian to get the party out under both Sheena-presence variants. The route advances from 33000 to 34000 after that scene. This is not a won Kvar boss battle or proof of a newly joined Sheena.
+        ExsphereOriginsAndSheenaEscapeComplete = 34000,
+        /// Ranch exterior 0208 sub_1274 thanks Sheena and agrees to return to Luin, then advances this route from 34000 to 35000. The camp Exsphere discussion and Luin aftermath follow. The later second-infiltration word GlobalId::AsgardRanch remains separate.
+        ReturnToLuinAfterEscapeAgreed = 35000,
+        /// Camp 0522 sub_3BC0 and retained 0241 offer the original Exsphere-response choice. The rejection/private-reflection branch calls sub_40B1 or sub_148D, where Kratos discusses being useful to someone who can end the cycle, then advances this route from 35000 to 40000. The agreement branch can return to Luin at 35000 instead; preserve both aftermath entry phases.
+        KratosPrivateExsphereDiscussionComplete = 40000,
+        /// The early route has no recovered constant setter at 41000. House of Salvation 0084 and Luin 0448 compare below it for NPC dialogue, Hima 0300 tests >=41000, and Luin's Pietro-hint NPC also accepts exact 41000. Normal early-route aftermath advances from 35000 or 40000 directly to 50000. This names the retained reader boundary, not an invented early-route event.
+        PostEscapeNpcDialogueBoundary = 41000,
+        /// Luin 0448 entry accepts 35000 or 40000, handles the Exsphere aftermath and conditionally joins Sheena, restores the party through sub_40F2 and writes the early route to 50000. Ranch 0217 has a retained party debug preset at the same value. Luin exits later decide to return to Hima using a separate bit without changing this word. It is earlier than the later route's equal-valued Hima decision.
+        LuinEscapeAftermathComplete = 50000,
+    }
+}
+
+ids! {
+    /// GlobalId::AsgardRanchFirstPartRouteB, word 0xdc; first infiltration before the separate AsgardRanch word.
+    pub enum AsgardRanchLaterRouteStage: u32 {
+        /// Luin 0447 entry plays the ruined-city reaction and sets LuinDestructionWitnessed, then advances the selected route to 1000 if lower. The main-story cutoff PalmacostaFirstArrivalComplete selects the early or later route. Other Luin introduction and reconstruction words remain independent.
+        LuinDestructionWitnessed = 1000,
+        /// Luin 0448 entry handles the attack-aftermath introduction and route-dependent Sheena conversation, including the original optional join responses, then writes 2000 in the route selected by the main-story cutoff. Ranch 0208 debug presets also select 2000 directly. This does not guarantee that Sheena joined or that a ranch infiltration has begun.
+        LuinAftermathIntroductionComplete = 2000,
+        /// Ranch exterior 0208 sub_0780 proposes disguising the party as Desians and hiding behind the trees to ambush the patrol. It advances this route from 2000 to 11000 after the discussion. The patrol battle and uniform preparation remain later phases.
+        DesianDisguiseAmbushPlanAgreed = 11000,
+        /// Ranch 0209 sub_0098 runs formation 27, discusses returning to Luin before discovery and advances this route from 11000 to 12000. Camp 0522 and retained 0241 subsequently handle the usable uniform and Raine disguise. This value does not mean that the camp preparation is finished.
+        PatrolAmbushBattleAftermath = 12000,
+        /// Camp 0522 entry calls sub_38CA at 12000, where Raine takes the usable female Desian uniform and everyone else will pose as prisoners, then advances this route to 21000 before returning to 0208. Retained camp 0241 sub_0103 and exterior 0208 debug presets also write it. The gate bluff is still a separate scene.
+        RaineDisguisePreparationComplete = 21000,
+        /// Ranch exterior 0208 sub_0CF6 has disguised Raine present the wanted Lloyd as a captured criminal and obtain permission to enter. It advances this route from 21000 to 31000 before its common helper. The interior establishing cutaway and Botta/Kvar encounters occur later.
+        WantedPrisonerGateBluffComplete = 31000,
+        /// Ranch 0213 entry at 31000 runs sub_1C8B: camera movement establishes the interior, then this route advances to 31500 before transfer to 0211. The cutaway has no dialogue and is not a completed Botta encounter or a defeated Kvar.
+        InnerRanchArrivalCutawayComplete = 31500,
+        /// Ranch 0211 sub_0F0D has Colette hear voices and warn the party, then advances this route from 31500 to 32000 BEFORE Botta appears, retreats in the presence of Kratos, and Kvar confronts the party. Preserve that early assignment rather than treating it as a completed confrontation.
+        VoicesBeforeBottaEncounterHeard = 32000,
+        /// Ranch 0211 sub_0F0D runs the Botta/Kratos exchange, Kvar revealing the Angelus Project and Colette helping the party leave the room. It advances this route from 32000 to 33000 near the end, before its common helper and the 0213 scene. The later Exsphere-host revelation and escape from the ranch remain separate.
+        BottaKvarRoomEscapeComplete = 33000,
+        /// Ranch 0213 sub_1D96 has Kvar reveal Exsphere cultivation, Anna and the Key Crest-less transformation. Sheena uses her final Guardian to get the party out under both Sheena-presence variants. The route advances from 33000 to 34000 after that scene. This is not a won Kvar boss battle or proof of a newly joined Sheena.
+        ExsphereOriginsAndSheenaEscapeComplete = 34000,
+        /// Ranch exterior 0208 sub_1274 thanks Sheena and agrees to return to Luin, then advances this route from 34000 to 35000. The camp Exsphere discussion and Luin aftermath follow. The later second-infiltration word GlobalId::AsgardRanch remains separate.
+        ReturnToLuinAfterEscapeAgreed = 35000,
+        /// Camp 0522 sub_3BC0 and retained 0241 offer the original Exsphere-response choice. The rejection/private-reflection branch calls sub_40B1 or sub_148D, where Kratos discusses being useful to someone who can end the cycle, then advances this route from 35000 to 40000. The agreement branch can return to Luin at 35000 instead; preserve both aftermath entry phases.
+        KratosPrivateExsphereDiscussionComplete = 40000,
+        /// Luin 0448 entry accepts 35000 or 40000, handles the Exsphere aftermath
+        /// and conditional Sheena join, restores the party through sub_4161 and
+        /// sets the later route to 41000. Synopsis updates and NPC scripts read
+        /// this phase before the exit's Pietro/Hima decision. The early route
+        /// uses 50000 for its corresponding aftermath.
+        LuinEscapeAftermathComplete = 41000,
+        /// Luin 0447 and 0448 exit events at later-route 41000 discuss heightened ranch security, Sheena identifies Pietro in Hima and the party agrees to go there. They advance this word to 50000 and set PietrosHimaLocationLearned at their original different positions around restoration. Hima's Sophia report and subsequent infiltration bargain use the separate PietroInfiltrationStage word. The early route's 50000 is written before its Hima decision.
+        HimaPietroVisitAgreed = 50000,
+    }
+}
+
+ids! {
+    /// GlobalId::PalmacostaRanchAssaultRoute; original progress is independent of other quest words.
+    pub enum PalmacostaRanchAssaultStage: u32 {
+        /// Palmacosta 0200 sub_0091 writes this after choosing to attack the ranch despite Neil's trap warning. The Neil-assault conversation-pending bit and the main-story trap-response stage remain separate writes.
+        AssaultChosen = 1000,
+        /// Ranch 0198 sub_0A17: Neil asks to accompany the assault, Lloyd agrees and the party discusses preparation and the inability to leave. This precedes opening the entrance doors, and clears the separate pending-conversation bit.
+        NeilAssaultEscortAgreed = 1100,
+        /// Both 0198 door interactions animate opposite scenery-node pairs, despawn actors 250/401 and then write this. Preserve the two original animation-resource slot pairs and the shared phase.
+        RanchEntranceOpened = 1200,
+        /// Ranch 0204 sub_05BF assigns Neil and the arriving army to free the captives while the party rescues Chocolat. The conditional Blue Card flag/item grant precedes this route update. It does not mean every captive has already evacuated.
+        NeilCaptiveRescuePlanAgreed = 2000,
+        /// Ranch 0206 sub_0E07 runs formation 20, has Chocolat thank the party and agree to guide them toward the control room, then advances the assault word here. The 0207 debug menu also directly selects this phase before the next scene.
+        ChocolatRescuedAndGuiding = 3000,
+        /// Ranch 0207 sub_02E1 writes this at its start, before the control-room dialogue and Magnius revealing the surrounding guards. Debug choices in 0201/0207 also write it directly. It is not the later captive-projector observation or a won battle.
+        ControlRoomAmbushStarted = 4000,
+        /// Ranch 0201 sub_1052 explains the distant-image projector and shows Neil and the captives trapped, then advances from ControlRoomAmbushStarted. The following Chocolat abduction and guard battle occur later.
+        CaptiveTrapProjectionSeen = 4100,
+        /// Ranch 0207 sub_0EF4 marks ChocolatTakenByMagnius, runs formation 21 and advances here from CaptiveTrapProjectionSeen before calling the Magnius confrontation. The Pass award in this helper is conditional on the Dorr-route word, not a reward implied by this assault phase.
+        ChocolatAbductionGuardBattleAftermath = 5000,
+        /// Ranch 0207 sub_2A3C advances to this at its start, before Magnius's challenge and formation 22. Preserve this early write rather than interpreting it as proof of a defeated boss.
+        MagniusConfrontationStarted = 6000,
+        /// Ranch 0207 sub_2A3C writes this after formation 22 and Magnius's defeat conversation, before the Chocolat-removal cutaway in 0198. The cutaway has a separate completion value.
+        MagniusBattleAftermath = 6100,
+        /// Ranch 0198 sub_1A09 shows Chocolat escorted away by guards, including the guard strike and Lloyd's offscreen Dammit line. It writes this after the cutaway fade and before returning to 0207. The 0207 debug menu can select the same phase directly.
+        ChocolatRemovalCutawayComplete = 6200,
+        /// Ranch 0207 sub_348F opens the captive route, discusses dangerous Exspheres and Dirk, starts the ten-minute self-destruct escape and plays Rodyle's Magnius cutaway before this write. Neil's later confirmation that the captives reached Palmacosta is a separate phase.
+        SelfDestructEscapeActive = 7000,
+        /// Ranch 0198 sub_1612: Neil says the captives have all been moved to Palmacosta and the party warns him about the explosion, then this is written. The party's own escape aftermath in 0199 still follows.
+        NeilCaptiveEvacuationConfirmed = 8000,
+        /// Ranch 0199 sub_04F1: after the escape, Neil agrees to contact Dirk about Exsphere removal and asks to accompany the party to confront Dorr. This intermediate write is immediately followed by DorrVisitAfterRanchReady; preserve both original assignments.
+        NeilDorrVisitJoinAgreed = 9000,
+        /// Ranch 0199 sub_04F1 writes this immediately after NeilDorrVisitJoinAgreed, before restoration. It marks the post-ranch journey to Dorr, and is the authored terrain's assault-route destroyed-ranch threshold. Dorr's confrontation and farewell have not yet completed.
+        DorrVisitAfterRanchReady = 10000,
+        /// Palmacosta 0066 event 2000 calls sub_019D: Dorr explains Clara, Kilia is exposed, formation 19 runs, Dorr asks for help and the Pass is granted. The helper returns before this write. The optional Clara response and the later Neil farewell remain distinct.
+        DorrKiliaConfrontationComplete = 14000,
+        /// Palmacosta 0065 sub_22A6: Neil discusses reorganizing the government, the party vows to find Chocolat and their farewell concludes before this phase and the main PalmacostaCrisisAftermath stage. This is the assault-first route's final aftermath, separate from Dorr-first ranch progression.
+        CrisisAftermathComplete = 15000,
+    }
+}
+
+ids! {
+    /// GlobalId::PalmacostaRanchDorrRoute; original progress is independent of other quest words.
+    pub enum PalmacostaRanchDorrStage: u32 {
+        /// Palmacosta 0200 sub_0091 writes this after choosing to return to the city and investigate Dorr instead of attacking first. Neil stays to watch the ranch. The separate route-choice bit and main-story stage retain their original order.
+        DorrInvestigationChosen = 1000,
+        /// Ranch 0198 event_0_0064_r13 calls sub_10C1 for 1000..4000: Neil says he will wait for the party's return. The exact 5000 branch instead begins the card-key infiltration discussion. This is the inclusive pre-card-key dialogue bound, with no recovered constant setter at 4000.
+        NeilWaitBeforeCardKeyUpperBound = 4000,
+        /// Palmacosta 0066 event 2000 calls sub_28BB: Dorr's motive is revealed, Kilia's formation 19 runs, Dorr supplies the Card Key and passcode 3341, and the party resolves to rescue Chocolat. This is written after the helper. Helping Clara remains an optional response, not a fact implied by this value.
+        DorrConfrontationCardKeyReceived = 5000,
+        /// Ranch 0198 sub_0E46: Neil infers Dorr's fate, agrees to aid the Governor-General's last wish and Raine proposes using Dorr's key. This follows the dialogue and precedes the restoration helpers; it is not an assault-route stage or an evacuated ranch.
+        NeilCardKeyInfiltrationAgreed = 6000,
+        /// Ranch 0204 sub_05BF assigns Neil and the army to free the captives while the party rescues Chocolat. The conditional Blue Card flag/item grant precedes the Dorr-route update from 6000 to 7000. The captives are not yet confirmed evacuated.
+        NeilCaptiveRescuePlanAgreed = 7000,
+        /// Ranch 0206 sub_0E07 runs formation 20, has Chocolat thank the party and agree to guide them to the control room, then advances the Dorr-route word from 7000 to 8000. The 0207 debug menu also directly selects 8000 before the following scene.
+        ChocolatRescuedAndGuiding = 8000,
+        /// Ranch 0207 sub_02E1 advances the Dorr-route word from 8000 at its start, before the control-room dialogue and Magnius revealing the surrounding guards. The later projector observation has its own 9100 phase; this is not a won battle.
+        ControlRoomAmbushStarted = 9000,
+        /// Ranch 0201 sub_1052 explains the distant-image projector and shows Neil and the captives trapped, then advances the Dorr word from 9000 to 9100. The 0207 debug menu can select this phase directly. The following Chocolat abduction and guard battle occur later.
+        CaptiveTrapProjectionSeen = 9100,
+        /// Ranch 0207 sub_0EF4 marks ChocolatTakenByMagnius, runs formation 21 and advances the Dorr word from 9100 before calling the Magnius confrontation. The original 9100 condition also enables the Pass award in this helper; the corresponding assault phase does not imply that reward.
+        ChocolatAbductionGuardBattleAftermath = 10000,
+        /// Ranch 0207 sub_2A3C advances the Dorr word from 10000 at its start, before Magnius's challenge and formation 22. This is the confrontation start, not proof that the boss was defeated.
+        MagniusConfrontationStarted = 11000,
+        /// Ranch 0207 sub_2A3C advances the Dorr word after formation 22 and Magnius's defeat conversation. The Chocolat-removal cutaway in 0198 follows and has its own completion value.
+        MagniusBattleAftermath = 11100,
+        /// Ranch 0198 sub_1A09 shows Chocolat escorted away by guards, including the guard strike and Lloyd's offscreen Dammit line. It advances the Dorr word from 11100 after the cutaway fade, before returning to 0207. The direct 6200 debug preset belongs to the assault word, not this value.
+        ChocolatRemovalCutawayComplete = 11200,
+        /// Ranch 0207 sub_348F opens the captive route, discusses Exsphere removal and Dirk, starts the ten-minute self-destruct escape and plays Rodyle's Magnius cutaway. It then advances the Dorr word from 11200. Neil's later confirmation of captive evacuation remains separate.
+        SelfDestructEscapeActive = 12000,
+        /// Ranch 0198 sub_1612: Neil says all captives have been moved to Palmacosta and the party warns him about the explosion, then advances the Dorr word from 12000. The party's own escape aftermath in 0199 still follows.
+        NeilCaptiveEvacuationConfirmed = 13000,
+        /// Ranch 0199 sub_04F1: after escaping, Neil hears the Exsphere-removal request for Dirk and promises to receive the party in Palmacosta. This intermediate marker is immediately followed by CrisisAftermathComplete; preserve both writes.
+        RanchEscapeAftermathMarked = 14000,
+        /// Ranch 0199 sub_04F1 writes this immediately after RanchEscapeAftermathMarked, then writes the main PalmacostaCrisisAftermath stage. Dorr was confronted before the ranch on this route. Its timing differs from the assault word's equal-valued village farewell.
+        CrisisAftermathComplete = 15000,
+    }
+}
+
+ids! {
+    /// GlobalId::AsgardRanch; original progress is independent of other quest words.
+    pub enum AsgardRanchStage: u32 {
+        /// Asgard ranch 0208 entry interaction 7003 tests this initial value before marking the transfer into 0211. It is the AsgardRanch word, separate from the two earlier Luin/Pietro route words and the main story.
+        BeforeOrbEntry = 0,
+        /// Asgard 0208 sub_188C discusses Pietro's mechanism and Desian Orb, then writes this before transfer to 0211. The silent entry interaction also advances zero to this same phase before that transfer. It does not prove the later guard battle or team selection completed.
+        OrbEntryMarked = 1000,
+        /// Asgard 0211 sub_3676 runs formation 29 and writes this before displaying the ranch map, explaining the guard/conveyor systems and asking Lloyd to choose teams. It is the briefing start, not completed party assignment.
+        RanchMapBriefingStarted = 2000,
+        /// Asgard 0211 sub_4B04 completes the chosen and remaining members' reactions and the optional refresher explanation, then writes this before restoration. The 0213 debug menu also directly chooses this phase. The team-slot flags and subsequent puzzle state remain separate.
+        TeamsAssigned = 3000,
+        /// Asgard 0212 terminal 3100 at TeamsAssigned asks to shut down the system that turns captives into monsters. Choosing Shutdown writes this before the in-progress/completed announcement. Preserve the original early write and the cancel paths.
+        MonsterProductionShutdownRequested = 3010,
+        /// Asgard 0213 sub_428B writes this only when all six LongRangeFireTarget400..405Cleared flags are set. These puzzle bits remain independent; the stage does not imply the support team has already deactivated both guard switches.
+        ConveyorTargetsCleared = 3020,
+        /// Asgard 0214 trigger 6001 saves team/leader flags, changes the selected group and writes this before transferring to 0211 for the support team. The 0211 debug preset can also write it directly; do not infer the normal team-switch operations from that preset alone.
+        SupportTeamArrivalPending = 3100,
+        /// Asgard 0211 sub_0921 stages the support team's Let's get started / do our part lines, then writes this. Their following guard encounter, captive rescue and switch operations have separate phases.
+        SupportTeamActivated = 3110,
+        /// Retained base 0210 sub_0826 and interaction 300 both advance here after their guard battles, using formations 30 and 1 respectively. Preserve the differing encounters and their shared continuation, rather than claiming all ranch guards were defeated.
+        SupportTeamGuardBattleAftermath = 3200,
+        /// Asgard 0216 sub_0487 runs formation 30, the selected support leader identifies the party and tells captives to follow them, and the group departs before this write. The Dorr-route Chocolat/Iselia inquiry remains conditional. Guard-switch and transporter phases are still separate.
+        CaptiveEvacuationStarted = 4000,
+        /// Asgard 0214 trigger 6001 at CaptiveEvacuationStarted displays Guard system operational / Transmission halted and the leader's blocked-system line. It writes this before transfer to 0215. This does not mean the guard switches have been deactivated.
+        TransporterGuardSystemDenied = 4100,
+        /// Asgard 0215 entry advances the 4100 return here before transferring back to 0214. Its sub_0F0C also restores the attacking party/leader and writes this before the same destination. Preserve both entry paths and their different positions.
+        TransporterReturnPending = 4200,
+        /// Asgard 0214 sub_0CE7: Lloyd says the transporter moved and calls out to Kvar, then writes this. The following travel and Kvar confrontation occur later; this value is not proof that Kvar was defeated.
+        KvarTransporterActivated = 5000,
+        /// Asgard 0208 sub_15C2 chooses Asgard rather than ruined Luin so Colette can rest, then writes this. It is the post-ranch rest departure and the authored blocked-ranch threshold; the inn humanity discussion remains a later phase.
+        AsgardRestDepartureAgreed = 6000,
+        /// Asgard inn 0039 entry at 6000 calls sub_00FD: the party discusses Colette losing human sensations and her resolve to regenerate the world, with an optional Unicorn Horn suggestion. It clears the Sophia invitation bit and writes this before the following helper.
+        ColetteHumanityDiscussionComplete = 11000,
+        /// Ranch 0213 entry accepts ConveyorTargetsCleared..999999 before hiding scenery nodes 21..41, distinct from the earlier 3000/3010 setup. This names that cleared-conveyor scenery reader's inclusive upper limit; it has no recovered constant setter or new ranch event.
+        ClearedConveyorSceneryUpperBound = 999999,
+    }
+}
+
+ids! {
+    /// GlobalId::BookOfRegeneration; each quest word has an independent value domain.
+    pub enum BookOfRegenerationStage: u32 {
+        /// Hakonesia 0124 uses 0..9999 for Koton's pre-pursuit passage-fee dialogue and collection-touch response. The upper limit is one below HakonesiaImposterPursuitAgreed. Zero is the inclusive lower bound of those readers; no book-receipt event or constant setter at zero is asserted.
+        PrePursuitDialogueLowerBound = 0,
+        /// Palmacosta 0054 event 2001 writes this alongside the main PalmaPotionReplacementAgreed stage after Colette agrees to replace the imposters' potion. This quest word later tracks the book; it does not identify book possession.
+        PalmaPotionReplacementAgreed = 1000,
+        /// Palmacosta 0063 sub_22AA writes this after Desians threaten Chocolat and Cacao over gel prices, and the shop is restored. It is the shop encounter during the potion sequence, not a book handover.
+        CacaoShopDesianThreatSeen = 2000,
+        /// Palmacosta 0054 event 2003 writes this after sub_207F's potion delivery, alongside the main PalmaPotionDelivered stage. The Dorr/pastor information flags then determine whether the same event can advance to the Hakonesia pursuit plan.
+        PalmaPotionDelivered = 3000,
+        /// Five setting paths in Palmacosta 0054/0056/0065 identify the false Chosen and plan to pursue them to Hakonesia Peak for the Book of Regeneration. Their prior Dorr, pastor and potion conditions remain distinct. This is the pursuit plan, not Koton's later agreement to show the book.
+        HakonesiaImposterPursuitAgreed = 10000,
+        /// Hakonesia 0124 event_0_00C9_r1 handles exact pursuit phase 10000 separately, then accepts 10001..39999 for sub_06F5: Koton asks for money and the Spiritua Statue. The first ordinary phase in that range is KotonStatueExchangeRequested. This inclusive reminder bound has no recovered setter at 10001.
+        StatueDemandReminderLowerBound = 10001,
+        /// Hakonesia 0124 sub_02F8: Koton says he bought the book from the Chosen and demands the House of Salvation's Spiritua Statue before he will consider showing it. The original restoration helper follows the write.
+        KotonStatueExchangeRequested = 20000,
+        /// Salvation 0095 sub_16D8 and 0099 sub_144E reveal the displayed statue is a fake, locate the real one at Thoda and discuss freezing the geyser with Genis's magic. The 0095 branch can still lack Icicle; this phase does not prove that technique or statue has been obtained.
+        ThodaStatueRecoveryPlanAgreed = 30000,
+        /// Thoda 0006 sub_30CC writes this after Genis's Icicle line and fade, before restoring control and spawning the timed retrieval events 7000/7100/7200. It persists afterward into Koton's exchange branch. This early write is not proof that the statue retrieval has already succeeded.
+        ThodaStatueRetrievalPhase = 40000,
+        /// Hakonesia 0124 event 201 writes this after sub_0719 on the pre-Rheaird-departure branch. Koton accepts the statue in dialogue but explicitly only allows the party to read the book; Colette or Raine reads the seal passages. Preserve the separate late-conversation flag and later Golden Armor conditions; this is not an inventory grant of the book.
+        BookConsulted = 50000,
+        /// Shared field scripts update the Book and Spiritua Statue synopsis
+        /// entries for HakonesiaImposterPursuitAgreed <= BookOfRegeneration
+        /// < 50001. This includes BookConsulted at 50000. No literal assignment
+        /// of 50001 was recovered.
+        ConsultationSynopsisUpperBound = 50001,
+    }
+}
+
+ids! {
+    /// GlobalId::LinkiteTree; each quest word has an independent value domain.
+    pub enum LinkiteTreeStage: u32 {
+        /// Tower of Mana 0361 sub_539B tests zero separately from EarlyHospitalityReceived before its Aska/Nova search discussion. The zero branch says Nova was absent when the party met the family; the 500 branch instead identifies the zoologist and his family. NovaSearchSuggested independently selects the repeat reminder. This is the initial tracked caravan progress, with no claim that the family has never been encountered.
+        BeforeCaravanProgress = 0,
+        /// Nova caravan 0243 entry before the first-seal departure phase calls sub_02A9's early rest invitation and hospitality flag, then writes 500. The full Nova family inquiry starts later at 10000.
+        EarlyHospitalityReceived = 500,
+        /// Nova caravan 0243 entry after Ossa and the three retained 0239 destination branches call the Nova introduction and write this base. Nova explains the glowing bird and directs Lloyd to ask his family. Later first interviews add Sarah 1000, May 3000 and Alduin 6000 to this word.
+        FamilyInquiryStarted = 10000,
+        /// The standard family-inquiry base 10000 plus Sarah's first-interview addition 1000. Sarah explains the bird must live somewhere inaccessible on foot. Both caravan copies recognize this value when suppressing a duplicate Sarah interview; it is a computed combination, not a constant-written milestone.
+        SarahClueCollected = 11000,
+        /// The standard inquiry base plus May's addition 3000. Her first interview grants a Linkite Nut and discusses its sound. Both caravan copies recognize this value when suppressing a duplicate May interview; later clue combinations have their own values.
+        MayNutReceived = 13000,
+        /// Computed as the inquiry base 10000 plus Sarah 1000 and May 3000. Both caravan copies test this combination in the Sarah and May repeat-interview gates. Preserve the additions and independent original item operation, rather than replacing them with a literal assignment.
+        SarahClueAndMayNutCollected = 14000,
+        /// The standard inquiry base plus Alduin's addition 6000. He recounts the Ossa peak, strong wind, the tree-nut melody and the vanished tree. Both caravan copies recognize this value when suppressing a duplicate Alduin interview.
+        AlduinClueCollected = 16000,
+        /// Computed as inquiry base 10000 plus Sarah 1000 and Alduin 6000. Both caravan copies test this in their repeat-interview gates. It does not include May's nut interview and grant.
+        SarahAndAlduinCluesCollected = 17000,
+        /// Computed as inquiry base 10000 plus Alduin 6000 and May 3000. Both caravan copies test this in their repeat-interview gates. It does not include Sarah's inaccessible-location clue.
+        AlduinClueAndMayNutCollected = 19000,
+        /// The standard base 10000 plus Sarah 1000, May 3000 and Alduin 6000. Either caravan copy calls the summary helper when the last first interview reaches this exact sum. The requirements memo and later revival/flute plans are separate writes; preserve the original arithmetic and equality checks.
+        FamilyCluesCollected = 20000,
+        /// Nova 0239 sub_0AA6 and 0243 sub_1433 write this on their no-Wing-Pack branch after Raine summarizes the inaccessible tree, melody, wind and revival problem. NovaAskaRequirementsRecorded is set separately. Obtaining Rheairds later does not by itself rewrite this quest word.
+        InitialAskaRequirementsRecorded = 22000,
+        /// Linkite Tree 0523 sub_20BD identifies the dead tree and has Raine and Lloyd decide to return to Nova to reconfirm the information, then writes this. This is the request for a renewed discussion, not a revived tree or completed flute plan.
+        DeadTreeReconfirmationRequested = 22500,
+        /// Six Nova conversation paths write this after discussing the nut, Exsphere, Unicorn Horn and summon-spirit revival plan, when the flute-idea branch has not advanced to 30000. The party can still lack the tree location, Exsphere shard or Sylph pact; the separate flags and item checks remain authoritative.
+        RevivalPlanRecorded = 25000,
+        /// Nine paths across both Nova copies and the tree scene write this after Lloyd proposes making a flute like Mithos's with Presea's help. They depend on the main PalmacostaMithosFluteDebriefComplete stage, but can still lack the tree or revival resources. This is a plan, not an ocarina grant or Aska pact.
+        FluteConstructionPlanAgreed = 30000,
+        /// Linkite Tree 0523 event 100 writes this after the revival/construction helpers and the Linkite Ocarina item grant. The subsequent helper, field reload and Aska-related handling remain separate. This word also selects the restored-tree world model; it does not establish the Light pact.
+        LinkiteOcarinaReceived = 40000,
+    }
+}
+
+ids! {
+    /// GlobalId::LuinRebuilding, word 0x00f8. Credited gald lives separately in
+    /// GlobalId::LuinDonationProgress (0x00fc); exit handlers apply queued goals.
+    pub enum LuinRebuildingStage: u32 {
+        /// Original Luin and world readers use equality with zero for the undamaged town. The authored world model also selects normal Luin below Ruined. This is the initial reconstruction word, not the main story or donation total.
+        Undamaged = 0,
+        /// Original Luin entries treat 1000..3000 as ruins. Synopsis updates
+        /// use this lower bound. Camp 0522 sub_065F writes it when the updated
+        /// angel progress equals 201. Retained camp 0240 sub_0048 instead assigns
+        /// 201 inside its condition and consequently writes it on that path.
+        /// Pietro's pledge and the donation stages come later.
+        Ruined = 1000,
+        /// Hima 0304 event 201, after PietroHealed, writes this after Pietro vows to use his saved life to rebuild Luin. Luin creates Pietro from this threshold; the first reconstruction-fund conversation advances to ReconstructionFundActive.
+        PietroRebuildingPledgeHeard = 1500,
+        /// Pietro's first Luin fund conversation writes this at its start, before explaining the need for people and money or asking for a donation. Reaching 5000 credited gald only queues an update; leaving town then applies FundingGoal5000Applied.
+        ReconstructionFundActive = 1600,
+        /// All eight retained Luin exit handlers advance from ReconstructionFundActive to this when the local RebuildingUpdateOnExitRequested bit is set. The donation helper queues that update at 5000 cumulative credited gald. The next goal is 17000; these numbers are credited totals, not rebuilding stage IDs or required single payments.
+        FundingGoal5000Applied = 2000,
+        /// Luin exits advance from FundingGoal5000Applied to this after the queued 17000 credited-gald goal. The next goal is 38500. The original snapshot permits one rebuilding-phase transition per exit, with the separate donation counter and request bit unchanged.
+        FundingGoal17000Applied = 3000,
+        /// Luin exits apply the queued 38500 credited-gald goal after FundingGoal17000Applied. Pietro's 10000..99999 dialogue says restoration is beginning little by little, and the entry switches to the early reconstruction layout. The next funding goal is 53500.
+        EarlyReconstructionStarted = 10000,
+        /// Luin exits advance from EarlyReconstructionStarted after the queued 53500 credited-gald goal. This remains within the early reconstruction layout/dialogue range. The next goal is 73500.
+        FundingGoal53500Applied = 11000,
+        /// Luin exits advance from FundingGoal53500Applied after the queued 73500 credited-gald goal. This remains within the early reconstruction range. The next goal is 98500.
+        FundingGoal73500Applied = 12000,
+        /// Luin exits advance from FundingGoal73500Applied after the queued 98500 credited-gald goal. This remains within the early reconstruction range. The next goal is 133500, which enables work throughout the city.
+        FundingGoal98500Applied = 13000,
+        /// Authored scripts/world/rules.sym preserves this existing model boundary between LuinRebuilding and Luin. No direct original field assignment or comparison at 40000 is recovered. This names that authored rendering threshold, not an additional normal rebuilding phase.
+        WorldModelRestoredBoundary = 40000,
+        /// Luin exits apply the queued 133500 credited-gald goal after FundingGoal98500Applied. Pietro's 100000..199999 dialogue says work can begin in all districts. The next 173500 goal is additionally gated by main-story SylvarantGateReturnDebriefComplete.
+        AllDistrictsRebuilding = 100000,
+        /// Luin exits apply the queued 173500 credited-gald goal from AllDistrictsRebuilding. Its donation helper requires main-story SylvarantGateReturnDebriefComplete before queuing that goal. Pietro's dialogue says basic everyday functions are restored; the next goal is 218500.
+        BasicFunctionsRestored = 200000,
+        /// Luin exits apply the queued 218500 credited-gald goal from BasicFunctionsRestored. Pietro's dialogue says city functions are almost completely restored, with a little more to go. The next goal is 268500.
+        CityFunctionsNearlyRestored = 300000,
+        /// Luin exits apply the queued 268500 credited-gald goal from CityFunctionsNearlyRestored. Pietro announces that Luin has been rebuilt and separately explains the expansion plan under LuinExpansionPlanExplained. This phase does not imply that later expansion or statue funding is complete.
+        CityRebuilt = 400000,
+        /// Luin exits apply the queued 343500 credited-gald goal from CityRebuilt. Pietro describes the expansion as proceeding smoothly. The next goal is 443500, leading to the expanded-city statue phase.
+        ExpansionInProgress = 500000,
+        /// Luin exits apply the queued 443500 credited-gald goal from ExpansionInProgress. Subsequent 448500, 453500 and 458500 credited-gald goals build Sheena, Lloyd and Raine statues through separate flags while this word remains unchanged. Pietro's final thanks also requires the Raine statue flag; this value alone does not mean all statues or thanks are complete.
+        ExpandedCityStatuePhase = 600000,
+        /// Seven retained Luin transfer readers accept ExpansionInProgress..699999 and choose the expanded layouts 0455/0456/0457. The interval includes ExpandedCityStatuePhase; its upper endpoint has no recovered constant setter or additional reconstruction milestone. Statue flags and credited gald remain separate.
+        ExpandedLayoutTransferUpperBound = 699999,
+    }
+}
+
+ids! {
+    /// Reviewed bases used with a dynamic offset, separate from individual bits.
+    /// Darkness 0126 iterates 0..5 over flags 623..627 and actors 2301..2305.
+    pub enum StoryFlagBase: u16 {
+        /// World entry explicitly clears offsets 0..50. These are reused by
+        /// unrelated scenes; no single scene meaning applies to the whole bank.
+        WorldResetSceneBank150 = 150,
+        TempleOfDarknessGatheredShadows = 623,
+        /// Long-range map flags starting at 900. The sixteen mapping-service
+        /// copies set offsets 0..10 in their all-Sylvarant loop. Individual
+        /// region/stone identities and the native travel grid remain separate.
+        LongRangeSylvarantBank = 900,
+        /// Long-range map flags starting at 911. The sixteen mapping-service
+        /// copies set only offsets 0..9: that loop leaves flags 921 and 922
+        /// untouched. This base does not mean every Tethe'alla flag was unlocked.
+        LongRangeTetheallaBank = 911,
+        /// Thirty persistent named-dog flags, 1214..1243. Completion helpers
+        /// count offsets 0..29 and award Colette's Dog Lover title only at 30
+        /// when it is not already owned. The retained Thoda debug setter can
+        /// set the whole bank without the individual dog-naming conversations.
+        DogNamingBank = 1214,
+        WorldResetSceneBank1700 = 1700,
+        WorldResetSceneBank1800 = 1800,
     }
 }
 
