@@ -19,11 +19,7 @@ fn sprite_uv(image: &Image, at: u32, [w, h]: [f32; 2]) -> Result<[f32; 4]> {
     ])
 }
 
-pub(crate) fn defaults(
-    image: &Image,
-    particles: [f32; 2],
-    dust: [f32; 2],
-) -> Result<EnvironmentDefaults> {
+pub(crate) fn defaults(image: &Image, particles: [f32; 2]) -> Result<EnvironmentDefaults> {
     let wind = Callback {
         image,
         address: 0x4eab70,
@@ -44,23 +40,34 @@ pub(crate) fn defaults(
     ];
     let byte = |at| image.byte(snow.address + at).map(u16::from);
     let word = |at| pe::word(image.slice(snow.address + at, 4)?, 0);
-    // rand() % span + origin, then (rand() & mask) + minimum for fall speed.
-    let origin = i64::from(word(0x10d)? as i32);
-    let span = i64::from(word(0x105)?);
     let minimum = byte(0x19b)?;
-    // Steam's snow billboards supply only positions and UVs, with no vertex tint.
+    // Restore the GameCube dust crop (255/256), scrolling heat distortion,
+    // warm actor lights on scenery and denser, pale blue snow near the camera.
     Ok(serde_json::from_value(json!({
-        "drifting":{"sprite":{"texture":path("dust"),"uv":sprite_uv(image,0x4e7f5e,dust)?}},
+        "drifting":{"sprite":{"texture":path("dust"),"uv":[0.,0.,0.99609375,0.99609375]}},
+        "heat_haze":{
+            "sprite":{"texture":path("heat-haze"),"uv":[0.,0.,1.,1.]},
+            "alpha":192,
+            "rotation_degrees":95.,
+            "scale":0.8,
+            "scroll_per_tick":-0.000625
+        },
+        "lights":{
+            "target":"scenery",
+            "ambient":[50,60,70],
+            "color":[255,159,159],
+            "attenuation":[1.,0.002,0.]
+        },
         "fire":{"sprite":{"additive":image.byte(0x4e205a)? == 1,"texture":path("particles"),"uv":sprite_uv(image,0x4e1fd0,particles)?}},
         "snow":{
-            "color":[255,255,255,255],
-            "count":word(0x1de)?,
+            "color":[240,240,255,112],
+            "count":4096,
             "fall_speed_per_tick":[minimum,minimum + byte(0x18b)?],
             "fog_color":word(0x1fa)?.to_le_bytes(),
             "fog_range":[snow.number(0x20a)?,snow.number(0x1f0)?],
-            "horizontal_offsets":[origin,origin + span - 1],
+            "horizontal_offsets":[-1023,1024],
             "size":2. * snow.number(0x32a)?,
-            "spawn_height":snow.number(0x169)?,
+            "spawn_height":800.,
             "sprite":{"texture":path("particles"),"uv":snow_uv}
         },
         "wind":{
@@ -162,16 +169,36 @@ fn drifting(callback: &Callback<'_>) -> Result<Value> {
     }))
 }
 
-pub(super) fn environment(image: &Image, update: u32, draw: u32) -> Result<EnvironmentDocument> {
+pub(super) fn environment(
+    image: &Image,
+    field: u32,
+    update: u32,
+    draw: u32,
+) -> Result<EnvironmentDocument> {
     let callback = Callback {
         image,
         address: update,
     };
-    Ok(serde_json::from_value(match update {
+    let mut effects = match update {
         0x4eab70 | 0x4eabf0 => json!({"wind":{}}),
         0x4e9250 => json!({"particles":fire(&callback)?}),
         0x4e7e90 | 0x4e8f20 | 0x4e9040 | 0x4e9a00 => {
             let mut dust = drifting(&callback)?;
+            // Move the ruins' dust forward. In town the dust drifts more
+            // slowly and lasts longer. Both use twice the Steam opacity.
+            match field {
+                218 => {
+                    dust["spawn_position"] = json!([-500., -800., 264.]);
+                    dust["color"] = json!([63, 51, 31, 32]);
+                }
+                485 | 486 => {
+                    dust["color"] = json!([63, 51, 31, 64]);
+                    let (lifetime, drift) = if field == 485 { (241, 0.) } else { (361, 2.) };
+                    dust["lifetime_ticks"] = json!(lifetime);
+                    dust["velocity_per_tick"] = json!([drift, 8., 0.]);
+                }
+                _ => {}
+            }
             let mut environment = json!({});
             if update == 0x4e9a00 {
                 let gate = json!({"setting_nonzero":callback.slot(0x4f)?});
@@ -189,6 +216,23 @@ pub(super) fn environment(image: &Image, update: u32, draw: u32) -> Result<Envir
             environment
         }
         _ if draw == 0x4e9240 => json!({"particles":[{"kind":"snow"}]}),
-        _ => return Ok(EnvironmentDocument::default()),
-    })?)
+        _ => json!({}),
+    };
+    match field {
+        // Heat shimmers continuously in Triet and follows wind at Sylvarant Base.
+        218 | 220 | 485 | 486 => effects["heat_haze"] = json!({}),
+        281 => effects["heat_haze"] = json!({"when":{"setting_nonzero":7}}),
+        // Both moving lights go out when the actor selected by setting 7 disappears.
+        414 | 478 => {
+            let light = |setting: u8, intensity: f32| json!({"actor":{"setting":setting}, "height":200., "intensity":intensity});
+            let lights = if field == 414 {
+                vec![light(7, 3.)]
+            } else {
+                vec![light(6, 1.), light(7, 2.)]
+            };
+            effects["lights"] = json!({"when":{"actor_exists":{"setting":7}}, "lights":lights});
+        }
+        _ => {}
+    }
+    Ok(serde_json::from_value(effects)?)
 }

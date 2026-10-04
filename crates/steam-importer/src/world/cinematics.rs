@@ -4,8 +4,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    AppearanceTextures, ScenePart,
     camera_motion::CameraMotion,
     overworld::{self as world, document},
+    secondary_motion::Parameter,
 };
 use resonance_importer::output::resource;
 use resonance_importer::world_cinematics::{Catalogue, SceneControls, SceneRule};
@@ -198,6 +200,26 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     Ok(())
 }
 
+// Both Thoda crossings use a single combined character and washtub model.
+// Steam keeps the cape joints but omits their spring settings.
+fn thoda_washtub(scene: &mut ScenePart) {
+    scene.appearance = Some(AppearanceTextures {
+        eyes: Some(7),
+        mouth: Some(6),
+        variant: None,
+        costume: None,
+    });
+    for strip in &mut scene.secondary_motion.chains {
+        strip.enabled = true;
+        strip.gravity = Parameter::Uniform(0.333);
+        strip.damping = Parameter::Uniform(0.766);
+        strip.attraction = 0.03;
+    }
+    for clip in &mut scene.clips {
+        clip.pose_chains = vec!["cape-left".into(), "cape-right".into()];
+    }
+}
+
 pub(super) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u16, SceneRule>> {
     let image = source.executable.as_ref();
     ensure!(
@@ -256,6 +278,9 @@ pub(super) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u16, Scen
                 &motions,
             )
             .with_context(|| format!("world cinematic {id} actor {slot}"))?;
+            if name == "lloyd-and-washtub" {
+                thoda_washtub(&mut scene);
+            }
             for (mesh, material) in native
                 .meshes
                 .iter()

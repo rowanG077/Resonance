@@ -58,14 +58,16 @@ pub(super) fn read(
             before_dialogue: true,
             action: hit(word(0x4b04b5)?.try_into()?)?,
         });
+        // GameCube rounds the ducked engine volume up as the first voice starts.
+        let divisor = 1u8
+            .checked_shl(image.byte(0x4b04cb)?.into())
+            .context("invalid volume shift")?;
         events.push(Event {
             tick,
             before_dialogue: true,
             action: Audio::Volume {
                 slot: TRAVEL,
-                volume: full
-                    .checked_shr(image.byte(0x4b04cb)?.into())
-                    .context("invalid volume shift")?,
+                volume: full.div_ceil(divisor),
             },
         });
         events.push(Event {

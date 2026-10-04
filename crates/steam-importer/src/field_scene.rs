@@ -154,7 +154,11 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
             }
             parts.push(part);
         }
+        // These maps share the daytime sky that Steam keeps at Altessa's house.
         let panorama = match package.reference(15)? {
+            _ if matches!(id, 29..=31 | 142 | 353 | 377 | 416 | 418 | 519..=521) => {
+                Some("fields/altessas-house-0138/textures/panorama.ktx2".to_owned())
+            }
             Some(name) => match source.read(name)? {
                 Some(bytes) => {
                     let descriptor = texture::Descriptor::read(&bytes)?;
@@ -198,13 +202,13 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
         if field_scene::caller_textured_model(id, 16) {
             unbound.push(unbound_geometry(source, library, &package, root)?);
         }
-        let scene = Scene {
+        let mut scene = Scene {
             parts,
             panorama,
             camera_tracks,
             unbound_geometry: unbound,
             effects: settings::PATH.into(),
-            environment: environment::environment(&source.executable, update, draw)
+            environment: environment::environment(&source.executable, id, update, draw)
                 .with_context(|| format!("field {id} atmosphere"))?,
             texture_animations: controllers::read(&source.executable, id, update)
                 .with_context(|| format!("field {id} texture animations"))?,
@@ -216,6 +220,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
             particles: None,
             save_point: None,
         };
+        crate::corrections::scenery::apply(source, library, id, &package, &mut scene)?;
         output::json(&library.join(root).join("scene.jsonc"), &scene)?;
     }
     Ok(())
