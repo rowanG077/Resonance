@@ -329,8 +329,8 @@ impl Rig {
                     .chains
                     .iter()
                     .any(|(chain, _)| chain.joints.last().is_some_and(|tip| tip.node == node));
-                // Preserve the world pose when the parent transform cannot be inverted.
                 let pose = if terminal
+                    || helper.has_world_translation(bone.entity)
                     || parent.affine().matrix3.determinant() == 0.
                     || world.affine().matrix3.determinant() == 0.
                 {
@@ -853,7 +853,6 @@ mod tests {
             Transform::from_xyz(4., 5., 120.).with_rotation(Quat::from_rotation_x(0.6)),
         );
         let mut driven = driven_pose(authored, actor_scale, false);
-        // Keep the simulated rotation when converting back to the parent frame.
         assert_eq!(driven.scale, actor_scale);
         driven.translation += Vec3::new(1., -2., 3.);
         driven.rotation *= Quat::from_rotation_y(0.2);

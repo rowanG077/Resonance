@@ -65,6 +65,17 @@ pub(super) fn bones(
             }
             continue;
         }
+        if actor
+            .appearance
+            .bone_adjustments
+            .values()
+            .any(|a| a.translation.is_some())
+            && let Some(rig) = rig
+        {
+            for bone in (0..).map_while(|i| rig.bone_at(i)) {
+                affine.translation_boundary(bone);
+            }
+        }
         for (&slot, adjustment) in &actor.appearance.bone_adjustments {
             let entity = match &adjustment.bone {
                 resonance_events::BoneTarget::Index(index) => {
@@ -93,7 +104,6 @@ pub(super) fn bones(
     }
 }
 
-/// Pose the outline with the primary model. Some costumes use different bone names.
 pub(super) fn outlines(
     art: Res<super::field_view::Art>,
     actors: Query<(&ActorPart, &super::field_animation::Rig)>,
@@ -158,11 +168,7 @@ pub(super) fn adjust_bone(
         );
     }
     if adjustment.translation.is_some() {
-        affine.translate(
-            entity,
-            transform,
-            Vec3::from_array(adjustment.translation(tick)),
-        );
+        affine.translate(entity, Vec3::from_array(adjustment.translation(tick)));
     }
 }
 
