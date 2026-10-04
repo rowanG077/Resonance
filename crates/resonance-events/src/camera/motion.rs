@@ -63,7 +63,8 @@ impl<const N: usize> Tween<N> {
     }
 }
 
-/// Zoom stops within one degree. Position and angle paths still reach their timed endpoints.
+/// Zoom advances by a fixed signed increment and stops within one degree.
+/// Position and angle paths independently reach their requested timed endpoints.
 #[derive(Debug, Clone)]
 pub struct FovTween {
     pub value: f64,
