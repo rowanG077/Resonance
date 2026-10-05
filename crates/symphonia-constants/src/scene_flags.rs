@@ -1,0 +1,829 @@
+//! Meanings of shared flag bits in particular original field resources.
+//! These are aliases for the same session bits, not separate scene storage.
+//! `FieldNNNNFlag` is also the opt-in naming convention for cooked definitions.
+
+/// Enumerate each field's aliases in their original script publication order.
+pub trait SceneFlagVisitor {
+    fn visit<T: crate::KnownId>(&mut self);
+}
+
+// Rooms that implement exactly the same protocol can share a declaration.
+// Each room still has a distinct Rust and script type. The declaration itself
+// drives script publication, so adding a room requires no parallel registry.
+macro_rules! scene_flags {
+    ($visit:ident; $( [ $($(#[$attr:meta])* $name:ident),+ $(,)? ] $members:tt )+) => {
+        $($(ids! { $(#[$attr])* pub enum $name: u16 $members })+)+
+
+        pub fn $visit(visitor: &mut impl SceneFlagVisitor) {
+            $($(visitor.visit::<$name>();)+)+
+        }
+    };
+}
+
+scene_flags! { visit_scene_flags;
+[WorldFlag] {
+    /// The overworld entry for landmark 45 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 45. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Triet Desert and setting that region's separate
+    /// permanent mode flag(s). Entry/exit do not consume this selector, and the original
+    /// independent tests and duplicate registry keys remain. It is not a permanent
+    /// region-unlocked flag.
+    TrietDesertStoneMarkerSelected = 151,
+    /// The overworld entry for landmark 46 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 46. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Ossa Mountains and Izoold and setting that
+    /// region's separate permanent mode flag(s). Entry/exit do not consume this
+    /// selector, and the original independent tests and duplicate registry keys remain.
+    /// It is not a permanent region-unlocked flag.
+    OssaIzooldStoneMarkerSelected = 152,
+    /// The overworld entry for landmark 47 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 47. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Thoda and eastern Palmacosta and setting that
+    /// region's separate permanent mode flag(s). Entry/exit do not consume this
+    /// selector, and the original independent tests and duplicate registry keys remain.
+    /// It is not a permanent region-unlocked flag.
+    ThodaPalmacostaEastStoneMarkerSelected = 153,
+    /// The overworld entry for landmark 48 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 48. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Hakonesia Peak and northeastern Palmacosta and
+    /// setting that region's separate permanent mode flag(s). Entry/exit do not consume
+    /// this selector, and the original independent tests and duplicate registry keys
+    /// remain. It is not a permanent region-unlocked flag.
+    HakonesiaPalmacostaNortheastStoneMarkerSelected = 154,
+    /// The overworld entry for landmark 49 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 49. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Luin and Asgard and setting that region's separate
+    /// permanent mode flag(s). Entry/exit do not consume this selector, and the original
+    /// independent tests and duplicate registry keys remain. It is not a permanent
+    /// region-unlocked flag.
+    LuinAsgardStoneMarkerSelected = 155,
+    /// The overworld entry for landmark 50 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 50. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Katz Island and setting that region's separate
+    /// permanent mode flag(s). Entry/exit do not consume this selector, and the original
+    /// independent tests and duplicate registry keys remain. It is not a permanent
+    /// region-unlocked flag.
+    KatzIslandStoneMarkerSelected = 156,
+    /// The overworld entry for landmark 51 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 51. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Hima and western Luin and setting that region's
+    /// separate permanent mode flag(s). Entry/exit do not consume this selector, and the
+    /// original independent tests and duplicate registry keys remain. It is not a
+    /// permanent region-unlocked flag.
+    HimaLuinWestStoneMarkerSelected = 157,
+    /// The overworld entry for landmark 52 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 52. This value has no Long-range Mode unlock branch in the
+    /// stone interaction; the alias describes its observed return destination only.
+    /// Entry/exit do not consume this selector, and the original independent tests and
+    /// duplicate registry keys remain. It is not a permanent region-unlocked flag.
+    Landmark52ReturnSelected = 158,
+    /// The overworld entry for landmark 62 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 62. This value has no Long-range Mode unlock branch in the
+    /// stone interaction; the alias describes its observed return destination only.
+    /// Entry/exit do not consume this selector, and the original independent tests and
+    /// duplicate registry keys remain. It is not a permanent region-unlocked flag.
+    ExSkillTutorialReturnSelected = 159,
+    /// These exploration callbacks mark their indexed slot immediately before
+    /// transferring to Nova's room 247. No reader of the marks is recovered in
+    /// that room, and both exits always return to landmark 54. The names describe
+    /// observed transfer provenance, not return selection, item receipt or event
+    /// completion. Only the original observed slot writes are declared here.
+    /// World event 306: TetheallaExploration00Item.
+    Exploration00Caravan0247TransferMarked = 160,
+    /// World event 64: SylvarantExploration01Item1.
+    Exploration01Caravan0247TransferMarked = 161,
+    /// World event 308: TetheallaExploration02Item.
+    Exploration02Caravan0247TransferMarked = 162,
+    /// World event 309: TetheallaExploration03Item.
+    Exploration03Caravan0247TransferMarked = 163,
+    /// World event 68: SylvarantExploration05Item2.
+    Exploration05Caravan0247TransferMarked = 165,
+    /// World events 70 and 313: exploration slot 07 in the two worlds.
+    Exploration07Caravan0247TransferMarked = 167,
+    /// World event 74: SylvarantExploration11Item4.
+    Exploration11Caravan0247TransferMarked = 171,
+    /// World event 75: SylvarantExploration12Item5.
+    Exploration12Caravan0247TransferMarked = 172,
+    /// World event 76: SylvarantExploration13Item6.
+    Exploration13Caravan0247TransferMarked = 173,
+    /// World event 78: SylvarantExploration15Item7.
+    Exploration15Caravan0247TransferMarked = 175,
+    /// World event 323: TetheallaExploration17Item.
+    Exploration17Caravan0247TransferMarked = 177,
+    /// World event 81: SylvarantExploration18Item8.
+    Exploration18Caravan0247TransferMarked = 178,
+    /// World event 83: SylvarantExploration20Item9.
+    Exploration20Caravan0247TransferMarked = 180,
+    /// World event 328: TetheallaExploration22Item.
+    Exploration22Caravan0247TransferMarked = 182,
+    /// World events 88 and 331: exploration slot 25 in the two worlds.
+    Exploration25Caravan0247TransferMarked = 185,
+    /// World event 333: TetheallaExploration27Item.
+    Exploration27Caravan0247TransferMarked = 187,
+    /// World event 91: SylvarantExploration28Item11.
+    Exploration28Caravan0247TransferMarked = 188,
+    /// World event 335: TetheallaExploration29Item.
+    Exploration29Caravan0247TransferMarked = 189,
+    /// World events 94 (Sylvarant Sand Worm) and 337 (Tethealla item) share
+    /// slot 31's mark. Both original callbacks transfer to room 247; this is
+    /// neither proof of a won encounter nor an awarded item.
+    Exploration31Caravan0247TransferMarked = 191,
+    /// World event 53 sets this before entering Nova's caravan in room 243.
+    /// Both exits use it to return to landmark 53.
+    NovasCaravan53ReturnSelected = 192,
+    /// World event 54 (the Triet caravan point) writes this before entering
+    /// room 247. That room has no recovered reader and its two exits
+    /// always return to landmark 54. This names the entry callback's write,
+    /// without claiming a consumed return selector or permanent visit.
+    TrietCaravan0247TransferMarked = 193,
+    /// World event 55 selects the Hima stop before entering Nova's caravan
+    /// in room 239. Both exits use it to return to landmark 55.
+    HimaCaravanReturnSelected = 194,
+    /// World event 57 selects the Lake Umacy stop before entering Nova's
+    /// caravan in room 239. Both exits use it to return to landmark 57.
+    LakeUmacyCaravanReturnSelected = 196,
+    /// World event 58 selects the Asgard stop before entering Nova's caravan
+    /// in room 239. Both exits use it to return to landmark 58.
+    AsgardCaravanReturnSelected = 197,
+    /// World region event 3 sets bit 1749 immediately before changing to Triet 485. That
+    /// entry consumes it for the optional early Raine title scene and clears it. This
+    /// overworld alias does not imply a Derris route or title completion.
+    TrietEntranceArrivalPending = 1749,
+}
+
+[Field0006Flag] {
+    /// The first return trigger calls Genis's Want to go back now scene only while this
+    /// is clear; both taking the boat and staying longer set it. Reading sign actor 202
+    /// (Up ahead: Thoda Geyser) also sets it without that question. When set the trigger
+    /// instead creates the regular return record to dock 82. The name describes question
+    /// suppression, not a completed boat trip or proof that the conversation played.
+    ReturnTripQuestionSuppressed = 170,
+}
+
+[Field0007Flag] {
+    /// The passage from Thoda room 7 to room 9 sets this; the corresponding return
+    /// passage clears it. Room 9 entry uses it to play sound 386 on channel 60. Entry
+    /// does not consume the bit, so this describes an enabled passage sound rather than
+    /// a one-shot arrival or camera flag.
+    UpperPassageSoundEnabled = 160,
+}
+
+[Field0008Flag] {
+    /// Room 9's upper jug puzzle sets and reverses shared bit 152. Room 8 entry restores
+    /// a scenery Z offset of 250 while clear; while set it chooses the offset/collision
+    /// arrangement using the separate locked-block mark 154. Keep the jug state distinct
+    /// from a permanent Water Seal milestone and retain the original independent
+    /// restoration logic.
+    UpperWaterJugTipped = 152,
+    /// Room 9 marks this after movable block 6000 reaches its X-only right-socket
+    /// condition. Room 8 entry, after the upper-jug branch, uses clear for Z offset 0
+    /// with collision actors 200/201, or set for Z offset 200. This is the same shared
+    /// block placement mark, not a second jug or a newly completed seal. Preserve its
+    /// original dependency on the preceding 152 test.
+    Block6000LockedAtRightSocket = 154,
+    /// The passage from Thoda room 8 to room 9 sets this; the corresponding return
+    /// passage clears it. Room 9 entry uses it to play sound 386 on channel 80. Entry
+    /// does not consume the bit, so this describes an enabled passage sound rather than
+    /// a one-shot arrival or camera flag.
+    LowerPassageSoundEnabled = 161,
+}
+
+[Field0009Flag] {
+    /// Inspection explicitly says torch lit/unlit. Ring contact with target 102 outside
+    /// Water mode creates flame emitter 300 and records this; Water contact removes the
+    /// flame and clears it. If the upper water jug was tipped, extinguishing either
+    /// torch also reverses that jug and clears 152.
+    Torch102Lit = 150,
+    /// Inspection explicitly says torch lit/unlit. Ring contact with target 103 outside
+    /// Water mode creates flame emitter 301 and records this; Water contact removes the
+    /// flame and clears it. If the upper water jug was tipped, extinguishing either
+    /// torch also reverses that jug and clears 152.
+    Torch103Lit = 151,
+    /// With both torch flags set, Water-mode contact with upper target 100 animates jug
+    /// actor 6002 and sets this. Inspection says the water weight causes it to lean. The
+    /// lower jug requires this bit. Extinguishing either torch reverses actor 6002 and
+    /// clears it; do not treat it as permanent completion.
+    UpperWaterJugTipped = 152,
+    /// Water-mode contact with lower target 101 requires the upper jug tipped, animates
+    /// jug actor 6003 and sets this before raising three scenery nodes by 600.
+    /// Inspection confirms the water-weight leaning state. The distinct Water Seal
+    /// guardian flag also restores an accessible layout independently.
+    LowerWaterJugTipped = 153,
+    /// Monitor 4000 checks only movable actor 6000's X coordinate for 525, then sets
+    /// this, replaces it with fixed collision actor 6001 at (525,-1925,-605) and stops
+    /// monitoring. Entry restores the fixed actor and adjusts the upper-jug mechanism
+    /// layout. Preserve the original X-only condition.
+    Block6000LockedAtRightSocket = 154,
+    /// Lighting the second of the two torches while this bit is clear makes the
+    /// controlled actor react and turn toward upper jug target 100, then sets it. Either
+    /// lighting order shares the same marker. It gates that reaction, not the lower jug
+    /// or Water Seal completion.
+    BothTorchesReactionSeen = 155,
+    /// The passage from Thoda room 7 to room 9 sets this; the corresponding return
+    /// passage clears it. Room 9 entry uses it to play sound 386 on channel 60. Entry
+    /// does not consume the bit, so this describes an enabled passage sound rather than
+    /// a one-shot arrival or camera flag.
+    UpperPassageSoundEnabled = 160,
+    /// The passage from Thoda room 8 to room 9 sets this; the corresponding return
+    /// passage clears it. Room 9 entry uses it to play sound 386 on channel 80. Entry
+    /// does not consume the bit, so this describes an enabled passage sound rather than
+    /// a one-shot arrival or camera flag.
+    LowerPassageSoundEnabled = 161,
+}
+
+[Field0011Flag] {
+    /// Altamira 11's ELB elevator clears this for its upper landing and sets it while
+    /// lowering the scenery node by 270 and moving collision actor 300 down. Entry
+    /// restores the lower offset when set. The outbound handler to room 24 also sets it
+    /// before leaving. This is the selected landing, not an enabled/permanently repaired
+    /// lift; preserve all original motion and attachment calls.
+    ElevatorLowerLandingSelected = 150,
+}
+
+[Field0013Flag] {
+    /// Altamira 13's ELB elevator sets this when raising the platform and clears it when
+    /// lowering; its debug UP/DOWN menu uses the same polarity. Entry restores Z offset
+    /// 15 when set or -299+15 when clear, while the raising sequence targets offset 2.
+    /// Keep that original restore-versus-motion offset difference and the independent
+    /// actor-300/controlled-character positions.
+    ElevatorUpperLandingSelected = 152,
+}
+
+[Field0014Flag] {
+    /// These switches enable each companion's beach actor before outing completion; they
+    /// do not independently prove costume/title ownership.
+    ColetteBeachActorEnabled = 1700,
+    GenisBeachActorEnabled = 1701,
+    RaineBeachActorEnabled = 1702,
+    SheenaBeachActorEnabled = 1703,
+    ZelosBeachActorEnabled = 1704,
+    PreseaBeachActorEnabled = 1705,
+    RegalBeachActorEnabled = 1706,
+    KratosBeachActorEnabled = 1707,
+    /// Each first conversation increments one shared counter; its third distinct
+    /// companion conversation completes the outing. Repeat dialogue still runs.
+    ColetteBeachConversationSeen = 1710,
+    GenisBeachConversationSeen = 1711,
+    RaineBeachConversationSeen = 1712,
+    SheenaBeachConversationSeen = 1713,
+    ZelosBeachConversationSeen = 1714,
+    PreseaBeachConversationSeen = 1715,
+    RegalBeachConversationSeen = 1716,
+    KratosBeachConversationSeen = 1717,
+}
+
+[Field0015Flag] {
+    /// The elemental-railway choice explicitly offers Altamira Entrance. Choosing Yes
+    /// attaches the controlled actor and attendant to railway actor 300, sets this mark
+    /// before its departure animation, and finally changes to room 11 at
+    /// (-1968,3009,-60). There is no recovered literal reader in these Altamira rooms,
+    /// so the name records the departure write rather than asserting a completed trip or
+    /// an elevator setting.
+    RailwayToEntranceDepartureMarked = 151,
+}
+
+[Field0016Flag] {
+    /// Altamira 16 sets this for Colette from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    ColetteBeachParticipantSelected = 1700,
+    /// Altamira 16 sets this for Genis from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    GenisBeachParticipantSelected = 1701,
+    /// Altamira 16 sets this for Raine from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    RaineBeachParticipantSelected = 1702,
+    /// Altamira 16 sets this for Sheena from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    SheenaBeachParticipantSelected = 1703,
+    /// Altamira 16 sets this for Zelos from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    ZelosBeachParticipantSelected = 1704,
+    /// Altamira 16 sets this for Presea from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    PreseaBeachParticipantSelected = 1705,
+    /// Altamira 16 sets this for Regal from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    RegalBeachParticipantSelected = 1706,
+    /// Altamira 16 sets this for Kratos from either preselected companion word
+    /// (0x0828/0x082c) or the direct beach-choice helper. The selected-participant
+    /// reward helper reads it; field 14 uses the same bit to enable that beach actor.
+    /// Kratos' branch has dialogue without a swimwear title, so this is not a
+    /// title-owned flag.
+    KratosBeachParticipantSelected = 1707,
+}
+
+[Field0033Flag] {
+    /// Asgard 33/34 set this before their connecting stair transfer; the destination's
+    /// entry walk clears it after positioning the controlled actor.
+    StairTransferPending = 150,
+}
+
+[Field0034Flag] {
+    StairTransferPending = 150,
+}
+
+[Field0068Flag] {
+    /// Palmacosta 68/71 share the corresponding stair-transfer/entry-walk latch.
+    StairTransferPending = 150,
+}
+
+[Field0071Flag] {
+    StairTransferPending = 150,
+}
+
+[Field0075Flag] {
+    /// The bridge approach from room 75 selects this before entering shared crossing 77.
+    /// Crossing entry independently restores that side's plank/scenery arrangement and
+    /// initializes its progress counter to 4 and the opposite counter to 0. The
+    /// crossing's two outward handlers clear both selectors on their actual field-exit
+    /// branches; their internal repositioning branches retain them. This is a current
+    /// crossing layout, separate from the permanent Bridge0076Entered flag. The room-78
+    /// approach also selects the 0075-side layout while entering at Y 0, so the name
+    /// does not assert arrival exclusively from room 75. Room 75's selected jump to 76
+    /// also clears both bits. Keep its original choice fallthrough and subsequent calls.
+    Bridge0075SideLayoutSelected = 150,
+    /// The bridge approach from room 76 selects this before entering shared crossing 77.
+    /// Crossing entry independently restores that side's plank/scenery arrangement and
+    /// initializes its progress counter to 4 and the opposite counter to 0. The
+    /// crossing's two outward handlers clear both selectors on their actual field-exit
+    /// branches; their internal repositioning branches retain them. This is a current
+    /// crossing layout, separate from the permanent Bridge0076Entered flag. Room 75's
+    /// selected jump to 76 also clears both bits. Keep its original choice fallthrough
+    /// and subsequent calls.
+    Bridge0076SideLayoutSelected = 151,
+    /// After Kate's bridge rescue, sub_659B sets the separate KateRescuedAtBridge story
+    /// flag, then selects the left upstairs room layout before changing to Meltokio 400.
+    /// That shared room tests bit 181 for its scenery/return door and the later
+    /// Kate/Zelos conversation, and clears it on return to Meltokio 399 at
+    /// (-287,396,425). This destination-layout alias is not a permanent rescue-complete
+    /// flag.
+    UpstairsLeftRoomSelected = 181,
+}
+
+[Field0076Flag] {
+    /// The bridge approach from room 76 selects this before entering shared crossing 77.
+    /// Crossing entry independently restores that side's plank/scenery arrangement and
+    /// initializes its progress counter to 4 and the opposite counter to 0. The
+    /// crossing's two outward handlers clear both selectors on their actual field-exit
+    /// branches; their internal repositioning branches retain them. This is a current
+    /// crossing layout, separate from the permanent Bridge0076Entered flag.
+    Bridge0076SideLayoutSelected = 151,
+}
+
+[Field0077Flag] {
+    /// The bridge approach from room 75 selects this before entering shared crossing 77.
+    /// Crossing entry independently restores that side's plank/scenery arrangement and
+    /// initializes its progress counter to 4 and the opposite counter to 0. The
+    /// crossing's two outward handlers clear both selectors on their actual field-exit
+    /// branches; their internal repositioning branches retain them. This is a current
+    /// crossing layout, separate from the permanent Bridge0076Entered flag. The room-78
+    /// approach also selects the 0075-side layout while entering at Y 0, so the name
+    /// does not assert arrival exclusively from room 75.
+    Bridge0075SideLayoutSelected = 150,
+    /// The bridge approach from room 76 selects this before entering shared crossing 77.
+    /// Crossing entry independently restores that side's plank/scenery arrangement and
+    /// initializes its progress counter to 4 and the opposite counter to 0. The
+    /// crossing's two outward handlers clear both selectors on their actual field-exit
+    /// branches; their internal repositioning branches retain them. This is a current
+    /// crossing layout, separate from the permanent Bridge0076Entered flag.
+    Bridge0076SideLayoutSelected = 151,
+}
+
+[Field0078Flag] {
+    /// The bridge approach from room 75 selects this before entering shared crossing 77.
+    /// Crossing entry independently restores that side's plank/scenery arrangement and
+    /// initializes its progress counter to 4 and the opposite counter to 0. The
+    /// crossing's two outward handlers clear both selectors on their actual field-exit
+    /// branches; their internal repositioning branches retain them. This is a current
+    /// crossing layout, separate from the permanent Bridge0076Entered flag. The room-78
+    /// approach also selects the 0075-side layout while entering at Y 0, so the name
+    /// does not assert arrival exclusively from room 75.
+    Bridge0075SideLayoutSelected = 150,
+}
+
+[Field0081Flag] {
+    /// Selector for HouseOfSalvation0081 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0081Selected = 192,
+    /// Selector for ThodaDock0082 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorThodaDock0082Selected = 193,
+    /// Selector for HouseOfSalvation0083 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0083Selected = 194,
+    /// Selector for HouseOfSalvation0084 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0084Selected = 195,
+    /// Selector for HotSpring0089 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHotSpring0089Selected = 196,
+    /// Selector for HouseOfGuidance0091 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0091Selected = 197,
+    /// Selector for SeAbbey0092 in the shared exterior/interior/caravan group; entering
+    /// another exterior clears it.
+    ExteriorSeAbbey0092Selected = 198,
+    /// Selector for HouseOfGuidance0093 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0093Selected = 199,
+}
+
+[Field0082Flag] {
+    /// Dock 97's accepted boat choices set this before entering dock 82; the early paid
+    /// branch separately checks and removes 200 Gald, while recognized-Chosen branches
+    /// are free. Dock 82 entry tests it to run the departure helper, which clears it
+    /// before cinematic 514 to Thoda Geyser room 6. This is a pending departure,
+    /// separate from the fare/recognition flags and from returning from the island.
+    SightseeingBoatDeparturePending = 156,
+    /// Selector for HouseOfSalvation0081 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0081Selected = 192,
+    /// Selector for ThodaDock0082 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorThodaDock0082Selected = 193,
+    /// Selector for HouseOfSalvation0083 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0083Selected = 194,
+    /// Selector for HouseOfSalvation0084 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0084Selected = 195,
+    /// Selector for HotSpring0089 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHotSpring0089Selected = 196,
+    /// Selector for HouseOfGuidance0091 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0091Selected = 197,
+    /// Selector for SeAbbey0092 in the shared exterior/interior/caravan group; entering
+    /// another exterior clears it.
+    ExteriorSeAbbey0092Selected = 198,
+    /// Selector for HouseOfGuidance0093 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0093Selected = 199,
+}
+
+[
+    Field0083Flag,
+    Field0084Flag,
+    Field0089Flag,
+    Field0091Flag,
+    Field0092Flag,
+    Field0093Flag,
+] {
+    /// Selector for HouseOfSalvation0081 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0081Selected = 192,
+    /// Selector for ThodaDock0082 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorThodaDock0082Selected = 193,
+    /// Selector for HouseOfSalvation0083 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0083Selected = 194,
+    /// Selector for HouseOfSalvation0084 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0084Selected = 195,
+    /// Selector for HotSpring0089 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHotSpring0089Selected = 196,
+    /// Selector for HouseOfGuidance0091 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0091Selected = 197,
+    /// Selector for SeAbbey0092 in the shared exterior/interior/caravan group; entering
+    /// another exterior clears it.
+    ExteriorSeAbbey0092Selected = 198,
+    /// Selector for HouseOfGuidance0093 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0093Selected = 199,
+}
+
+[Field0095Flag, Field0096Flag] {
+    /// Selector for HouseOfSalvation0081 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0081Selected = 192,
+    /// Selector for HouseOfSalvation0083 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0083Selected = 194,
+    /// Selector for HouseOfSalvation0084 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfSalvation0084Selected = 195,
+}
+
+[Field0097Flag] {
+    /// Dock 97's accepted boat choices set this before entering dock 82; the early paid
+    /// branch separately checks and removes 200 Gald, while recognized-Chosen branches
+    /// are free. Dock 82 entry tests it to run the departure helper, which clears it
+    /// before cinematic 514 to Thoda Geyser room 6. This is a pending departure,
+    /// separate from the fare/recognition flags and from returning from the island.
+    SightseeingBoatDeparturePending = 156,
+}
+
+[Field0111Flag, Field0112Flag] {
+    /// Guidance 111/112 set bit 150 before their connecting passage transfer.
+    /// Destination entry uses temporary actor 3000 while walking the controlled actor
+    /// in; the helper clears the bit, restores the entrance trigger and returns control.
+    /// Exterior-variant selectors 196/197/199 remain separate.
+    EntranceWalkPending = 150,
+    /// Selector for HotSpring0089 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHotSpring0089Selected = 196,
+    /// Selector for HouseOfGuidance0091 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0091Selected = 197,
+    /// Selector for HouseOfGuidance0093 in the shared exterior/interior/caravan group;
+    /// entering another exterior clears it.
+    ExteriorHouseOfGuidance0093Selected = 199,
+}
+
+[Field0115Flag] {
+    /// Abbey 115/116 transfer helpers set this; entry walks clear it, restore the
+    /// entrance touch trigger, and return control from temporary actor 3000.
+    EntranceWalkPending = 150,
+}
+
+[Field0116Flag] {
+    EntranceWalkPending = 150,
+}
+
+[Field0117Flag] {
+    /// Abbey 117/118 use the same entrance-walk protocol in separate resources.
+    EntranceWalkPending = 150,
+}
+
+[Field0118Flag] {
+    EntranceWalkPending = 150,
+}
+
+[Field0125Flag] {
+    /// Field 125 sets this before entering 126; the destination selects Lloyd as leader
+    /// and clears it. Party snapshot/removal is separate script code.
+    LloydLeaderSelectionPending = 150,
+}
+
+[Field0126Flag] {
+    LloydLeaderSelectionPending = 150,
+    /// Darkness-mode contact with light target 2101 first calls sub_53D5 to restore all
+    /// five lights and clear 151..155, then sets this bit, changes its scenery nodes and
+    /// disables its ring contact. Nearby baby Shadows stop at that light only while the
+    /// bit is clear; extinguishing it clears their matching obstacle reference. Entry
+    /// restores the stored light state. This is a current light selection, not a
+    /// permanent dungeon milestone.
+    Light2101Extinguished = 151,
+    /// Darkness-mode contact with light target 2102 first calls sub_53D5 to restore all
+    /// five lights and clear 151..155, then sets this bit, changes its scenery nodes and
+    /// disables its ring contact. Nearby baby Shadows stop at that light only while the
+    /// bit is clear; extinguishing it clears their matching obstacle reference. Entry
+    /// restores the stored light state. This is a current light selection, not a
+    /// permanent dungeon milestone.
+    Light2102Extinguished = 152,
+    /// Darkness-mode contact with light target 2103 first calls sub_53D5 to restore all
+    /// five lights and clear 151..155, then sets this bit, changes its scenery nodes and
+    /// disables its ring contact. Nearby baby Shadows stop at that light only while the
+    /// bit is clear; extinguishing it clears their matching obstacle reference. Entry
+    /// restores the stored light state. This is a current light selection, not a
+    /// permanent dungeon milestone.
+    Light2103Extinguished = 153,
+    /// Darkness-mode contact with light target 2104 first calls sub_53D5 to restore all
+    /// five lights and clear 151..155, then sets this bit, changes its scenery nodes and
+    /// disables its ring contact. Nearby baby Shadows stop at that light only while the
+    /// bit is clear; extinguishing it clears their matching obstacle reference. Entry
+    /// restores the stored light state. This is a current light selection, not a
+    /// permanent dungeon milestone.
+    Light2104Extinguished = 154,
+    /// Darkness-mode contact with light target 2105 first calls sub_53D5 to restore all
+    /// five lights and clear 151..155, then sets this bit, changes its scenery nodes and
+    /// disables its ring contact. Nearby baby Shadows stop at that light only while the
+    /// bit is clear; extinguishing it clears their matching obstacle reference. Entry
+    /// restores the stored light state. This is a current light selection, not a
+    /// permanent dungeon milestone.
+    Light2105Extinguished = 155,
+    /// Darkness-mode contact with either block 3101 or 3102 resets all four linked pairs
+    /// via sub_5538, records this pair and replaces its actors with movable scenery
+    /// actors, then starts monitor 4000. Entry restores this mode and the stored two-bit
+    /// displacement. The bits 156..159 enable movement; they do not mean a pair reached
+    /// its final position. The introductory push helper sub_4607 also sets 156 before
+    /// demonstrating this first pair.
+    LinkedBlocks3101And3102Movable = 156,
+    /// Darkness-mode contact with either block 3103 or 3104 resets all four linked pairs
+    /// via sub_5538, records this pair and replaces its actors with movable scenery
+    /// actors, then starts monitor 4001. Entry restores this mode and the stored two-bit
+    /// displacement. The bits 156..159 enable movement; they do not mean a pair reached
+    /// its final position.
+    LinkedBlocks3103And3104Movable = 157,
+    /// Darkness-mode contact with either block 3105 or 3106 resets all four linked pairs
+    /// via sub_5538, records this pair and replaces its actors with movable scenery
+    /// actors, then starts monitor 4002. Entry restores this mode and the stored two-bit
+    /// displacement. The bits 156..159 enable movement; they do not mean a pair reached
+    /// its final position.
+    LinkedBlocks3105And3106Movable = 158,
+    /// Darkness-mode contact with either block 3107 or 3108 resets all four linked pairs
+    /// via sub_5538, records this pair and replaces its actors with movable scenery
+    /// actors, then starts monitor 4003. Entry restores this mode and the stored two-bit
+    /// displacement. The bits 156..159 enable movement; they do not mean a pair reached
+    /// its final position. The 3107 branch contains two consecutive writes setting 159;
+    /// both original calls remain.
+    LinkedBlocks3107And3108Movable = 159,
+    /// The restore helper decodes flags 160/161 as displacement 0,150,300,450 for linked
+    /// blocks 3101/3102; this bit contributes 150. Monitor 4000 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. Restoration places 3101 at Y -45 +
+    /// displacement and 3102 at Y -1715 - displacement; their normal recorded positions
+    /// match those four offsets.
+    LinkedBlocks3101And3102OffsetBit150 = 160,
+    /// The restore helper decodes flags 160/161 as displacement 0,150,300,450 for linked
+    /// blocks 3101/3102; this bit contributes 300. Monitor 4000 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. Restoration places 3101 at Y -45 +
+    /// displacement and 3102 at Y -1715 - displacement; their normal recorded positions
+    /// match those four offsets.
+    LinkedBlocks3101And3102OffsetBit300 = 161,
+    /// The restore helper decodes flags 162/163 as displacement 0,150,300,450 for linked
+    /// blocks 3103/3104; this bit contributes 150. Monitor 4001 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. Restoration places 3103 at X -1125 -
+    /// displacement and 3104 at X 2150 - displacement. Only the monitor branch with
+    /// controlled Y -925 writes these position bits.
+    LinkedBlocks3103And3104OffsetBit150 = 162,
+    /// The restore helper decodes flags 162/163 as displacement 0,150,300,450 for linked
+    /// blocks 3103/3104; this bit contributes 300. Monitor 4001 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. Restoration places 3103 at X -1125 -
+    /// displacement and 3104 at X 2150 - displacement. Only the monitor branch with
+    /// controlled Y -925 writes these position bits.
+    LinkedBlocks3103And3104OffsetBit300 = 163,
+    /// The restore helper decodes flags 164/165 as displacement 0,150,300,450 for linked
+    /// blocks 3105/3106; this bit contributes 150. Monitor 4002 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. Preserve the original asymmetric checks:
+    /// the first-side writer tests controlled X -1520 while restored actor 3105 is at X
+    /// -2000, and its last Y test is -1715 versus the restore formula -1245 - 450 =
+    /// -1695. The other-side tests use actor 3106 at X -875.
+    LinkedBlocks3105And3106OffsetBit150 = 164,
+    /// The restore helper decodes flags 164/165 as displacement 0,150,300,450 for linked
+    /// blocks 3105/3106; this bit contributes 300. Monitor 4002 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. Preserve the original asymmetric checks:
+    /// the first-side writer tests controlled X -1520 while restored actor 3105 is at X
+    /// -2000, and its last Y test is -1715 versus the restore formula -1245 - 450 =
+    /// -1695. The other-side tests use actor 3106 at X -875.
+    LinkedBlocks3105And3106OffsetBit300 = 165,
+    /// The restore helper decodes flags 166/167 as displacement 0,150,300,450 for linked
+    /// blocks 3107/3108; this bit contributes 150. Monitor 4003 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. The first-side writer tests controlled X
+    /// -1670 while restored actor 3107 is at X -1610. It records only offsets 0,150,300;
+    /// the restore helper still handles both bits set as 450. Do not add a missing
+    /// fourth writer or normalize the coordinates.
+    LinkedBlocks3107And3108OffsetBit150 = 166,
+    /// The restore helper decodes flags 166/167 as displacement 0,150,300,450 for linked
+    /// blocks 3107/3108; this bit contributes 300. Monitor 4003 records discrete
+    /// positions and updates the coupled actor. The pair's separate movement bit gates
+    /// restoration of this stored displacement. The first-side writer tests controlled X
+    /// -1670 while restored actor 3107 is at X -1610. It records only offsets 0,150,300;
+    /// the restore helper still handles both bits set as 450. Do not add a missing
+    /// fourth writer or normalize the coordinates.
+    LinkedBlocks3107And3108OffsetBit300 = 167,
+    /// Region 5003 removes its own trigger and sets this before the controlled character
+    /// points out the Shadow fragment and suggests moving the red-eyed rock to the
+    /// front. Entry requires it clear before recreating the trigger, along with the
+    /// separate progression and fully-shifted-once conditions. It records the hint
+    /// starting, not the block being moved or a Shadow gathered.
+    RedEyedRockHintStarted = 179,
+}
+
+[Field0128Flag] {
+    /// Entry in Derris 128 sets this route selector; confirming the teleport back to
+    /// Salvation 152 clears it. Bit 1749 selects the 0530 corridor connections: set
+    /// means the north portal leads to Salvation 502 and south to Derris 129; clear
+    /// means north to Derris 130 and south to Salvation 502. These are alternate routes,
+    /// not disabled portals.
+    DerrisKharlan0530RouteVia0129Selected = 1749,
+}
+
+[Field0129Flag] {
+    /// Entry in Derris 129 sets this route selector. Bit 1749 selects the 0530 corridor
+    /// connections: set means the north portal leads to Salvation 502 and south to
+    /// Derris 129; clear means north to Derris 130 and south to Salvation 502. These are
+    /// alternate routes, not disabled portals.
+    DerrisKharlan0530RouteVia0129Selected = 1749,
+}
+
+[Field0130Flag] {
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the EXGemLv4 chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133EXGemLv4LayoutSelected = 159,
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the BlueShield chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133BlueShieldLayoutSelected = 160,
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+    /// The Derris hub/side-corridor protocol records the middle level layout in this
+    /// bit. Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubMiddleLevelLayoutSelected = 162,
+    /// The Derris hub/side-corridor protocol records the upper level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubUpperLevelLayoutSelected = 163,
+    /// The hub's future-door transfer at X 1125 sets this; its past-door transfer at X
+    /// -1125 clears it, alongside marking the transferred block by index at 164..171.
+    /// Room 135 places a marked block at X 1282 when set or -1282 when clear, then
+    /// clears the consumed block mark. The future branch also clears 172 inside that
+    /// loop, so multiple queued blocks retain the original ordering-dependent behavior.
+    /// It is a transfer-side selector, not a stone acquired or block permanently placed.
+    FutureSideBlockTransferSelected = 172,
+    /// Accepting the Sacred Stone return-to-destroyed-seal-room prompt clears this route
+    /// selector, alongside the reused 150..199 bits. Bit 1749 selects the 0530 corridor
+    /// connections: set means the north portal leads to Salvation 502 and south to
+    /// Derris 129; clear means north to Derris 130 and south to Salvation 502. These are
+    /// alternate routes, not disabled portals.
+    DerrisKharlan0530RouteVia0129Selected = 1749,
+}
+
+[Field0131Flag] {
+    /// The corresponding passage from room 131 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 131's middle landing at (-1418,814,1004); the return helper clears this
+    /// bit. The selected corridor variant exposes the distinct ShieldRing treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0131MiddleSelected = 150,
+    /// The corresponding passage from room 131 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 131's upper landing at (-1418,814,2010); the return helper clears this
+    /// bit. The selected corridor variant exposes the distinct DemonSSeal treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0131UpperSelected = 151,
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+    /// The Derris hub/side-corridor protocol records the middle level layout in this
+    /// bit. Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubMiddleLevelLayoutSelected = 162,
+    /// The Derris hub/side-corridor protocol records the upper level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubUpperLevelLayoutSelected = 163,
+}
+}
