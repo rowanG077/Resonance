@@ -1109,4 +1109,534 @@ scene_flags! { visit_scene_flags;
     /// notice and sets this bit before changing fields. Later trips skip the notice.
     PassageTo0210UnlockMessageShown = 189,
 }
+
+[Field0217Flag] {
+    LloydSlotBit1 = 155,
+    ColetteTeamBit = 156,
+    ColetteSlotBit2 = 157,
+    GenisSlotBit2 = 160,
+    RaineTeamBit = 162,
+    RaineSlotBit1 = 164,
+    SheenaTeamBit = 165,
+    SheenaSlotBit2 = 166,
+    SheenaSlotBit1 = 167,
+    /// This bit contributes weight 8 to the field leader restored in room 215.
+    /// Team selection skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit8 = 168,
+    /// This bit contributes weight 1 to the field leader restored in room 215.
+    /// Team selection skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit1 = 171,
+    /// The debug preset for actor 100 sets bit 174, Regal's team bit at 150 + 8 * 3.
+    /// Room 215 skips ID 8 when restoring team assignments.
+    RegalTeamBit = 174,
+    KratosSlotBit2 = 178,
+    KratosSlotBit1 = 179,
+}
+
+[Field0218Flag] {
+    /// Colette's oracle-stone entrance scene sets this alongside the separate slab mark
+    /// 151. Before story 1302000, entry creates collision blocker 200 only while this is
+    /// clear. From story 1302000 the entry instead uses its open-layout override. This
+    /// flag suppresses the entrance blocker; it does not replace the independent
+    /// slab/exit state or the permanent story stage.
+    SealEntranceBlockerSuppressed = 150,
+    /// The oracle-stone scene translates scenery part 84 to Y offset -250, creates
+    /// passage 6001 to room 219 and sets this alongside blocker mark 150. Before story
+    /// 1302000, entry restores offset 0 when clear or -250 plus the passage when set.
+    /// Later stages restore the open layout independently.
+    SealEntranceSlabRetracted = 151,
+}
+
+[Field0220Flag] {
+    /// Crossing boundary 5051 sets this bit and replaces the trigger with boundary 5050
+    /// at a different location. Crossing 5050 clears the bit and restores 5051. Ring
+    /// contact has no further effect on either side.
+    Boundary5051SideMarked = 152,
+}
+
+[Field0226Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// When this is the only bit set among 150..152, Island Ranch 227 restores lower
+    /// elevator actor 300 at Z 7870. The passage is at Z 7970. The ascent after the
+    /// revolt and the return from room 229 both set this bit and clear 150.
+    LowerElevatorUpperLandingSelected = 151,
+}
+
+[Field0227Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// When this is the only bit set among 150..152, Island Ranch 227 restores lower
+    /// elevator actor 300 at Z 7870. The passage is at Z 7970. The ascent after the
+    /// revolt and the return from room 229 both set this bit and clear 150.
+    LowerElevatorUpperLandingSelected = 151,
+    /// This bit prevents restoration of the lower elevator at all three landings in
+    /// Island Ranch 227. Both the debug down-reset and the return from room 228 clear
+    /// it.
+    LowerElevatorRestoreSuppressed = 152,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 10330 minus 100 when this
+    /// bit alone is selected among 153..155. Returns from 229/230 select this lower
+    /// landing; the ascent clears it in favor of 154. Debug upper reset clears all
+    /// three, while its jump preset sets 153.
+    UpperElevatorLowerLandingSelected = 153,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 12830 minus 100 when this
+    /// bit alone is selected among 153..155. Moving from either adjacent landing selects
+    /// it. Room 230 selects it only after all three distinct lock flags are set, before
+    /// returning through the middle passage.
+    UpperElevatorMiddleLandingSelected = 154,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 23360 minus 100 when this
+    /// bit alone is selected among 153..155. The ascent and return from room 232 select
+    /// it; descending clears it in favor of 154. It records a landing, not ranch
+    /// completion.
+    UpperElevatorUpperLandingSelected = 155,
+    /// The first lower-elevator ascent records this immediately before the conversation
+    /// in which Raine proposes a captive revolt to make the Desians move the elevator
+    /// higher. It suppresses repeating that introduction; the actual revolt marker is
+    /// 157.
+    ElevatorRevoltPlanIntroduced = 156,
+    /// After all four switches in room 228 are pressed, the prisoner escape and Desian
+    /// distraction scene sets this as it begins. Room 228 restores the open layout and
+    /// room 227 allows the lower elevator to reach its upper landing.
+    PrisonerRevoltStarted = 157,
+    /// The first change to Sound ring mode sets this before Lloyd, Raine and Genis
+    /// discuss using the ring's resonance as a key to the machinery. The introduction
+    /// and current ring mode are separate.
+    SoundRingIntroductionStarted = 170,
+}
+
+[Field0228Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// When this is the only bit set among 150..152, Island Ranch 227 restores lower
+    /// elevator actor 300 at Z 7870. The passage is at Z 7970. The ascent after the
+    /// revolt and the return from room 229 both set this bit and clear 150.
+    LowerElevatorUpperLandingSelected = 151,
+    /// This bit prevents restoration of the lower elevator at all three landings in
+    /// Island Ranch 227. Both the debug down-reset and the return from room 228 clear
+    /// it.
+    LowerElevatorRestoreSuppressed = 152,
+    /// After all four switches in room 228 are pressed, the prisoner escape and Desian
+    /// distraction scene sets this as it begins. Room 228 restores the open layout and
+    /// room 227 allows the lower elevator to reach its upper landing.
+    PrisonerRevoltStarted = 157,
+    /// Accepting the Push the switch prompt for actor 300 sets bit 160, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch300Pressed = 160,
+    /// Accepting the Push the switch prompt for actor 301 sets bit 161, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch301Pressed = 161,
+    /// Accepting the Push the switch prompt for actor 302 sets bit 162, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch302Pressed = 162,
+    /// Accepting the Push the switch prompt for actor 303 sets bit 163, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch303Pressed = 163,
+}
+
+[Field0229Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// When this is the only bit set among 150..152, Island Ranch 227 restores lower
+    /// elevator actor 300 at Z 7870. The passage is at Z 7970. The ascent after the
+    /// revolt and the return from room 229 both set this bit and clear 150.
+    LowerElevatorUpperLandingSelected = 151,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 10330 minus 100 when this
+    /// bit alone is selected among 153..155. Returns from 229/230 select this lower
+    /// landing; the ascent clears it in favor of 154. Debug upper reset clears all
+    /// three, while its jump preset sets 153.
+    UpperElevatorLowerLandingSelected = 153,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 12830 minus 100 when this
+    /// bit alone is selected among 153..155. Moving from either adjacent landing selects
+    /// it. Room 230 selects it only after all three distinct lock flags are set, before
+    /// returning through the middle passage.
+    UpperElevatorMiddleLandingSelected = 154,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 23360 minus 100 when this
+    /// bit alone is selected among 153..155. The ascent and return from room 232 select
+    /// it; descending clears it in favor of 154. It records a landing, not ranch
+    /// completion.
+    UpperElevatorUpperLandingSelected = 155,
+}
+
+[Field0230Flag, Field0232Flag] {
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 10330 minus 100 when this
+    /// bit alone is selected among 153..155. Returns from 229/230 select this lower
+    /// landing; the ascent clears it in favor of 154. Debug upper reset clears all
+    /// three, while its jump preset sets 153.
+    UpperElevatorLowerLandingSelected = 153,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 12830 minus 100 when this
+    /// bit alone is selected among 153..155. Moving from either adjacent landing selects
+    /// it. Room 230 selects it only after all three distinct lock flags are set, before
+    /// returning through the middle passage.
+    UpperElevatorMiddleLandingSelected = 154,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 23360 minus 100 when this
+    /// bit alone is selected among 153..155. The ascent and return from room 232 select
+    /// it; descending clears it in favor of 154. It records a landing, not ranch
+    /// completion.
+    UpperElevatorUpperLandingSelected = 155,
+}
+
+[Field0236Flag] {
+    /// Earth room 237's blocked-path scene has Lloyd say they cannot get past and Raine
+    /// suggest another way around, then sets this and removes trigger 1501. Entry
+    /// recreates that trigger only while clear and before quest step 22000. Room 236's
+    /// Gnomelette-3 dialogue tests the same mark for its chasm-specific reply. It
+    /// records noticing the detour, not collapsing the path or reaching Gnome.
+    ChasmDetourNoticed = 150,
+}
+
+[Field0237Flag] {
+    /// Earth room 237's blocked-path scene has Lloyd say they cannot get past and Raine
+    /// suggest another way around, then sets this and removes trigger 1501. Entry
+    /// recreates that trigger only while clear and before quest step 22000. Room 236's
+    /// Gnomelette-3 dialogue tests the same mark for its chasm-specific reply. It
+    /// records noticing the detour, not collapsing the path or reaching Gnome.
+    ChasmDetourNoticed = 150,
+    /// Gnomelette 3's synchronized earthquake challenge sets this before checking the
+    /// ring mode. With Earthquake selected, retries require this bit and a quest step
+    /// other than 24000. A successful collapse or declining to continue clears the bit.
+    /// Using the wrong ring mode leaves it set.
+    GnomeletteEarthquakeRetryEnabled = 199,
+}
+
+[Field0238Flag] {
+    /// Landmark 45, Triet Desert.
+    TrietDesertStoneMarkerSelected = 151,
+    /// Landmark 46, Ossa Mountains and Izoold.
+    OssaIzooldStoneMarkerSelected = 152,
+    /// Landmark 47, Thoda and eastern Palmacosta.
+    ThodaPalmacostaEastStoneMarkerSelected = 153,
+    /// Landmark 48, Hakonesia Peak and northeastern Palmacosta.
+    HakonesiaPalmacostaNortheastStoneMarkerSelected = 154,
+    /// Landmark 49, Luin and Asgard.
+    LuinAsgardStoneMarkerSelected = 155,
+    /// Landmark 50, Katz Island.
+    KatzIslandStoneMarkerSelected = 156,
+    /// Landmark 51, Hima and western Luin.
+    HimaLuinWestStoneMarkerSelected = 157,
+    /// Landmark 52 return only. The stone has no unlock branch for this bit.
+    Landmark52ReturnSelected = 158,
+    /// Landmark 62 return only. The stone has no unlock branch for this bit.
+    ExSkillTutorialReturnSelected = 159,
+}
+
+[Field0239Flag] {
+    /// Selects actor placement on entry and the return to Hima caravan landmark 55.
+    HimaCaravanReturnSelected = 194,
+    /// Selects actor placement on entry and the return to Lake Umacy caravan landmark 57.
+    LakeUmacyCaravanReturnSelected = 196,
+    /// Selects actor placement on entry and the return to Asgard caravan landmark 58.
+    AsgardCaravanReturnSelected = 197,
+}
+
+[Field0243Flag] {
+    /// Both exits test this to return to Nova's caravan at landmark 53.
+    NovasCaravan53ReturnSelected = 192,
+    /// World event 60 sets this before entry. Both exits use it to return to
+    /// Palmacosta caravan landmark 60. Hima's inn reminder reuses bit 199.
+    PalmacostaCaravanReturnSelected = 199,
+}
+
+[Field0250Flag] {
+    /// At story 1304000 the camp interaction with Colette plays its first conversation
+    /// about the broken birthday present and her loss of appetite only while this is
+    /// clear, then marks it. Entry clears all four conversation marks at that stage,
+    /// without clearing the shared affinity latch 164. Colette's repeat starts the next
+    /// scene and advances the story; the other companions retain shorter repeat replies.
+    /// This is the current camp conversation state, not a global story-completion flag.
+    ColetteBirthdayGiftConversationSeen = 160,
+    /// At story 1304000 the camp interaction with Genis plays its first conversation
+    /// about the tofu curry and Raine's cooking only while this is clear, then marks it.
+    /// Entry clears all four conversation marks at that stage, without clearing the
+    /// shared affinity latch 164. Colette's repeat starts the next scene and advances
+    /// the story; the other companions retain shorter repeat replies. This is the
+    /// current camp conversation state, not a global story-completion flag.
+    GenisTofuCurryConversationSeen = 161,
+    /// At story 1304000 the camp interaction with Kratos plays its first conversation
+    /// about Exspheres and Lloyd's parents only while this is clear, then marks it.
+    /// Entry clears all four conversation marks at that stage, without clearing the
+    /// shared affinity latch 164. Colette's repeat starts the next scene and advances
+    /// the story; the other companions retain shorter repeat replies. This is the
+    /// current camp conversation state, not a global story-completion flag.
+    KratosExsphereAndParentsConversationSeen = 162,
+    /// At story 1304000 the camp interaction with Raine plays its first conversation
+    /// about Colette's transformation into an angel only while this is clear, then marks
+    /// it. Entry clears all four conversation marks at that stage, without clearing the
+    /// shared affinity latch 164. Colette's repeat starts the next scene and advances
+    /// the story; the other companions retain shorter repeat replies. This is the
+    /// current camp conversation state, not a global story-completion flag.
+    RaineAngelTransformationConversationSeen = 163,
+    /// One shared latch gates the camp's first affinity adjustment: Colette +60; Genis
+    /// choice 1 +60 or choice 2 -60; Kratos choice 1 +60 or choice 2 +120; Raine choice
+    /// 1 +60. Raine choice 2 neither adjusts affinity nor claims the latch. The four
+    /// individual conversation marks are independent, and entry clears those at story
+    /// 1304000 without clearing this latch. Preserve the negative adjustment and the
+    /// branch that leaves eligibility available; this is not an unconditional
+    /// first-conversation bonus.
+    CampConversationAffinityAdjustmentClaimed = 164,
+}
+
+[Field0252Flag, Field0253Flag] {
+    /// The three pass-code guards choose their phrases from the groups already
+    /// acquired, so the password depends on defeat order. Orochi in 252 repeats the
+    /// phrase recorded in bits 170..178. Terminal 220 in room 254 compares these
+    /// with separate selection bits 180..188. Acquiring a phrase leaves the door
+    /// locked.
+    /// The room 261 guard sets this when defeated first.
+    PassCodePowerOfAcquired = 170,
+    /// The room 261 guard sets this when defeated second.
+    PassCodeManaIsAcquired = 171,
+    /// The room 261 guard sets this when defeated third.
+    PassCodeWhisperingOfGiantTreeAcquired = 172,
+    /// The room 264 guard sets this when defeated first.
+    PassCodeLifeOfAcquired = 173,
+    /// The room 264 guard sets this when defeated second.
+    PassCodeSeedIsAcquired = 174,
+    /// The room 264 guard sets this when defeated third.
+    PassCodeRadianceOfLifeAcquired = 175,
+    /// The room 253 guard sets this when defeated first.
+    PassCodeLightOfAcquired = 176,
+    /// The room 253 guard sets this when defeated second.
+    PassCodeStarIsAcquired = 177,
+    /// The room 253 guard sets this when defeated third.
+    PassCodeFoundationOfWorldAcquired = 178,
+}
+
+[
+    /// Known uses of shared session bits in Tethe'alla Base 0254.
+    /// Unidentified bits 152 and 153 occur in the All flags ON/OFF debug choices.
+    /// No gameplay reader has been recovered in this image; they remain numeric.
+    Field0254Flag,
+] {
+    /// Passenger levels Z 2560 and 5860.
+    Lift150UpperLandingSelected = 160,
+    /// Passenger levels Z 460 and 2560. Set selects the lower landing, clear the
+    /// upper. Operation also requires the orb-target-45 flag.
+    Lift151LowerLandingSelected = 161,
+    /// Passenger levels are Z 10 and 460. Entry translates the scenery by 460 and
+    /// raising the lift translates it by 450. Both place collision at Z 360. Operation
+    /// also depends on story stage 12203100.
+    Lift152UpperLandingSelected = 162,
+    /// Passenger levels are Z 10 and 2560. Operation also depends on story stage
+    /// 12203200.
+    Lift153UpperLandingSelected = 163,
+    /// The room 261 guard sets this when defeated first.
+    PassCodePowerOfAcquired = 170,
+    /// The room 261 guard sets this when defeated second.
+    PassCodeManaIsAcquired = 171,
+    /// The room 261 guard sets this when defeated third.
+    PassCodeWhisperingOfGiantTreeAcquired = 172,
+    /// The room 264 guard sets this when defeated first.
+    PassCodeLifeOfAcquired = 173,
+    /// The room 264 guard sets this when defeated second.
+    PassCodeSeedIsAcquired = 174,
+    /// The room 264 guard sets this when defeated third.
+    PassCodeRadianceOfLifeAcquired = 175,
+    /// The room 253 guard sets this when defeated first.
+    PassCodeLightOfAcquired = 176,
+    /// The room 253 guard sets this when defeated second.
+    PassCodeStarIsAcquired = 177,
+    /// The room 253 guard sets this when defeated third.
+    PassCodeFoundationOfWorldAcquired = 178,
+    /// Prompt 1, choice line 3. The terminal checks acquired bit 170.
+    PassCodePowerOfSelected = 180,
+    /// Prompt 1, choice line 4. The terminal checks acquired bit 173.
+    PassCodeLifeOfSelected = 181,
+    /// Prompt 1, choice line 5. The terminal checks acquired bit 176.
+    PassCodeLightOfSelected = 182,
+    /// Prompt 2, choice line 3. The terminal checks acquired bit 171.
+    PassCodeManaIsSelected = 183,
+    /// Prompt 2, choice line 4. The terminal checks acquired bit 174.
+    PassCodeSeedIsSelected = 184,
+    /// Prompt 2, choice line 5. The terminal checks acquired bit 177.
+    PassCodeStarIsSelected = 185,
+    /// Prompt 3, choice line 3. The terminal checks acquired bit 172.
+    PassCodeWhisperingOfGiantTreeSelected = 186,
+    /// Prompt 3, choice line 4. The terminal checks acquired bit 175.
+    PassCodeRadianceOfLifeSelected = 187,
+    /// Prompt 3, choice line 5. The terminal checks acquired bit 178.
+    PassCodeFoundationOfWorldSelected = 188,
+    /// The terminal sets this only on the successful pass-code path, after clearing the
+    /// nine current-selection bits and immediately before removing blocker 230 and
+    /// sliding the two door panels by -100/+100 X. Entry restores the opened panels and
+    /// omits the blocker. It is distinct from merely acquiring all three code phrases.
+    PassCodeDoorUnlockStarted = 189,
+}
+
+[Field0257Flag] {
+    /// The passage from room 257 sets this immediately before entering block room 265.
+    /// Both room-265 exits clear it along with the other entry marker. Room 265 reads it
+    /// to restore block actor 200 at (975,20,0) when set, versus (-975,920,0) when
+    /// clear.
+    BlockRoomEntryFrom0257Marked = 155,
+}
+
+[Field0260Flag] {
+    /// The passage from room 260 sets this just before entering block room 265. Both
+    /// exits from room 265 clear it along with the other entry marker. Any effect
+    /// beyond marking the entrance is unknown.
+    BlockRoomEntryFrom0260Marked = 156,
+}
+
+[Field0261Flag, Field0264Flag] {
+    /// The three pass-code guards choose their phrases from the groups already
+    /// acquired, so the password depends on defeat order. Orochi in 252 repeats the
+    /// phrase recorded in bits 170..178. Terminal 220 in room 254 compares these
+    /// with separate selection bits 180..188. Acquiring a phrase leaves the door
+    /// locked.
+    /// The room 261 guard sets this when defeated first.
+    PassCodePowerOfAcquired = 170,
+    /// The room 261 guard sets this when defeated second.
+    PassCodeManaIsAcquired = 171,
+    /// The room 261 guard sets this when defeated third.
+    PassCodeWhisperingOfGiantTreeAcquired = 172,
+    /// The room 264 guard sets this when defeated first.
+    PassCodeLifeOfAcquired = 173,
+    /// The room 264 guard sets this when defeated second.
+    PassCodeSeedIsAcquired = 174,
+    /// The room 264 guard sets this when defeated third.
+    PassCodeRadianceOfLifeAcquired = 175,
+    /// The room 253 guard sets this when defeated first.
+    PassCodeLightOfAcquired = 176,
+    /// The room 253 guard sets this when defeated second.
+    PassCodeStarIsAcquired = 177,
+    /// The room 253 guard sets this when defeated third.
+    PassCodeFoundationOfWorldAcquired = 178,
+}
+
+[Field0265Flag] {
+    /// The passage from room 257 sets this immediately before entering block room 265.
+    /// Both room-265 exits clear it along with the other entry marker. Room 265 reads it
+    /// to restore block actor 200 at (975,20,0) when set, versus (-975,920,0) when
+    /// clear.
+    BlockRoomEntryFrom0257Marked = 155,
+    /// The passage from room 260 sets this just before entering block room 265. Both
+    /// exits from room 265 clear it along with the other entry marker. Any effect
+    /// beyond marking the entrance is unknown.
+    BlockRoomEntryFrom0260Marked = 156,
+}
+
+[Field0267Flag] {
+    /// Before the electric-orb passage opens, battle result 1 in room 268 sets this and
+    /// returns Lloyd to room 267 at (2252,1082,0). On arrival Lloyd reminds himself to
+    /// avoid fighting alone, then the request clears. Result 3 triggers a separate
+    /// recapture that resets the story and cell door.
+    AvoidFightingAloneReminderPending = 153,
+    /// Room 268's guard puzzle requires both pad counters above 2 with the Electric Orb
+    /// ring. Its solution sets this before the opening animation, disables the guards
+    /// temporarily, removes blocker 200 and creates passage 7010 to room 269. While set
+    /// it also selects ordinary battle handling instead of solo recapture logic and
+    /// enables that passage/camera layout before story 1105200. Entries in 267/269
+    /// consume it only at story 1105100, advancing to 1105200; later layout access
+    /// follows story progression independently.
+    ElectricOrbPassageEnabled = 154,
+    /// Prison room 267 restores cell-door scenery track 0 when this is set; while clear
+    /// it creates interaction 300 and collision blocker 200. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent. Hitting the guard during Lloyd's escape opens this first door too.
+    /// Room 268's result-3 recapture resets the story to 1101000, restores the Fire ring
+    /// and clears only this cell-door mark before returning Lloyd to his cell.
+    Cell300Open = 173,
+    /// Prison room 267 restores cell-door scenery track 1 when this is set; while clear
+    /// it creates interaction 301 and collision blocker 202. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent.
+    Cell301Open = 174,
+    /// Prison room 267 restores cell-door scenery track 2 when this is set; while clear
+    /// it creates interaction 302 and collision blocker 204. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent.
+    Cell302Open = 175,
+}
+
+[Field0268Flag] {
+    /// Before the electric-orb passage opens, battle result 1 in room 268 sets this and
+    /// returns Lloyd to room 267 at (2252,1082,0). On arrival Lloyd reminds himself to
+    /// avoid fighting alone, then the request clears. Result 3 triggers a separate
+    /// recapture that resets the story and cell door.
+    AvoidFightingAloneReminderPending = 153,
+    /// Room 268's guard puzzle requires both pad counters above 2 with the Electric Orb
+    /// ring. Its solution sets this before the opening animation, disables the guards
+    /// temporarily, removes blocker 200 and creates passage 7010 to room 269. While set
+    /// it also selects ordinary battle handling instead of solo recapture logic and
+    /// enables that passage/camera layout before story 1105200. Entries in 267/269
+    /// consume it only at story 1105100, advancing to 1105200; later layout access
+    /// follows story progression independently.
+    ElectricOrbPassageEnabled = 154,
+    /// Changing the ring to SylvarantElectricOrb plays the introduction only while this
+    /// bit is clear. It sets the bit before Lloyd explains that the fire became
+    /// electricity and may stop the machines (messages 195..200). Other rooms use the
+    /// same bit for a 45-degree component of the Cycle Lock rotation.
+    ElectricOrbIntroductionStarted = 160,
+    /// Prison room 267 restores cell-door scenery track 0 when this is set; while clear
+    /// it creates interaction 300 and collision blocker 200. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent. Hitting the guard during Lloyd's escape opens this first door too.
+    /// Room 268's result-3 recapture resets the story to 1101000, restores the Fire ring
+    /// and clears only this cell-door mark before returning Lloyd to his cell.
+    Cell300Open = 173,
+}
+
+[Field0269Flag] {
+    /// Room 268's guard puzzle requires both pad counters above 2 with the Electric Orb
+    /// ring. Its solution sets this before the opening animation, disables the guards
+    /// temporarily, removes blocker 200 and creates passage 7010 to room 269. While set
+    /// it also selects ordinary battle handling instead of solo recapture logic and
+    /// enables that passage/camera layout before story 1105200. Entries in 267/269
+    /// consume it only at story 1105100, advancing to 1105200; later layout access
+    /// follows story progression independently.
+    ElectricOrbPassageEnabled = 154,
+    /// Room 270 encodes the Cycle Lock rotation in bits 160..162. Before entry,
+    /// room 269 sets [0,1,0] (-90 degrees) and room 275 sets [1,1,1] (-315
+    /// degrees). Side rooms 271/272/273 test this orientation, including branches
+    /// with empty bodies. Room 271 creates its 1500-Gald chest for [1,0,0] (-45
+    /// degrees). The room-268 Electric Orb introduction and passage unlocks are
+    /// separate.
+    /// Contributes -45 degrees.
+    CycleLockRotationBit45 = 160,
+    /// Contributes -90 degrees.
+    CycleLockRotationBit90 = 161,
+    /// Contributes -180 degrees.
+    CycleLockRotationBit180 = 162,
+    /// At story 2404000 the exit from room 269 to room 278 sets this. Room 278 entry at
+    /// that same story stage tests it before the Rheaird departure scene: Lloyd
+    /// identifies the craft, Sheena urges haste, and the scene advances to 2405000 and
+    /// sets the separate RheairdsAvailable flag. The mark itself is not cleared there;
+    /// preserve the story-stage guard rather than converting it into a permanently
+    /// acquired-craft flag.
+    RheairdDepartureFrom0269Marked = 190,
+}
+
+[Field0270Flag] {
+    /// Three signed contributions give the Cycle Lock eight rotations from 0 to -315
+    /// degrees in 45-degree steps. Entry attaches scenery at that angle, which also
+    /// determines the exits.
+    /// Contributes -45 degrees.
+    CycleLockRotationBit45 = 160,
+    /// Contributes -90 degrees.
+    CycleLockRotationBit90 = 161,
+    /// Contributes -180 degrees.
+    CycleLockRotationBit180 = 162,
+}
 }
