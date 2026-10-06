@@ -826,4 +826,913 @@ scene_flags! { visit_scene_flags;
     /// traversal/layout mode, not a permanently opened floor or completed portal.
     HubUpperLevelLayoutSelected = 163,
 }
+
+[Field0132Flag] {
+    /// The corresponding passage from room 132 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 132's lower landing at (1344,811,0); the return helper clears this bit.
+    /// The selected corridor variant exposes the distinct EnergyTablets treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0132LowerSelected = 157,
+    /// The corresponding passage from room 132 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 132's middle landing at (1344,811,1004); the return helper clears this
+    /// bit. The selected corridor variant exposes the distinct PrismGuard treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0132MiddleSelected = 158,
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+    /// The Derris hub/side-corridor protocol records the middle level layout in this
+    /// bit. Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubMiddleLevelLayoutSelected = 162,
+    /// The Derris hub/side-corridor protocol records the upper level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubUpperLevelLayoutSelected = 163,
+}
+
+[Field0133Flag] {
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (71,67,1005); the return helper clears this bit. The return
+    /// reselects room 133's BlueShield layout using bit 160. The original variant tests
+    /// are independent and are not replaced by an exclusive selector.
+    CorridorBlueShieldEastSelected = 152,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-2411,74,3505); the return helper clears this bit. The return
+    /// reselects room 133's BlueShield layout using bit 160. The original variant tests
+    /// are independent and are not replaced by an exclusive selector.
+    CorridorBlueShieldWestSelected = 153,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-1172,1323,2005); the return helper clears this bit. The return
+    /// reselects room 133's BlueShield layout using bit 160. The selected corridor
+    /// variant exposes the distinct Elixir treasure identities; opened-save bits remain
+    /// separate. The original variant tests are independent and are not replaced by an
+    /// exclusive selector.
+    CorridorBlueShieldNorthSelected = 154,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-2395,68,504); the return helper clears this bit. The return
+    /// reselects room 133's EXGemLv4 layout using bit 159. The original variant tests
+    /// are independent and are not replaced by an exclusive selector.
+    CorridorEXGemWestSelected = 155,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-1170,1298,2005); the return helper clears this bit. The return
+    /// reselects room 133's EXGemLv4 layout using bit 159. The selected corridor variant
+    /// exposes the distinct SpiritBottle and MortalityCloak treasure identities;
+    /// opened-save bits remain separate. The original variant tests are independent and
+    /// are not replaced by an exclusive selector.
+    CorridorEXGemNorthSelected = 156,
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the EXGemLv4 chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133EXGemLv4LayoutSelected = 159,
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the BlueShield chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133BlueShieldLayoutSelected = 160,
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+    /// The Derris hub/side-corridor protocol records the middle level layout in this
+    /// bit. Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. This selects a current
+    /// traversal/layout mode, not a permanently opened floor or completed portal.
+    HubMiddleLevelLayoutSelected = 162,
+}
+
+[Field0134Flag] {
+    /// The corresponding passage from room 131 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 131's middle landing at (-1418,814,1004); the return helper clears this
+    /// bit. The selected corridor variant exposes the distinct ShieldRing treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0131MiddleSelected = 150,
+    /// The corresponding passage from room 131 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 131's upper landing at (-1418,814,2010); the return helper clears this
+    /// bit. The selected corridor variant exposes the distinct DemonSSeal treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0131UpperSelected = 151,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (71,67,1005); the return helper clears this bit. The return
+    /// reselects room 133's BlueShield layout using bit 160. The original variant tests
+    /// are independent and are not replaced by an exclusive selector.
+    CorridorBlueShieldEastSelected = 152,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-2411,74,3505); the return helper clears this bit. The return
+    /// reselects room 133's BlueShield layout using bit 160. The original variant tests
+    /// are independent and are not replaced by an exclusive selector.
+    CorridorBlueShieldWestSelected = 153,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-1172,1323,2005); the return helper clears this bit. The return
+    /// reselects room 133's BlueShield layout using bit 160. The selected corridor
+    /// variant exposes the distinct Elixir treasure identities; opened-save bits remain
+    /// separate. The original variant tests are independent and are not replaced by an
+    /// exclusive selector.
+    CorridorBlueShieldNorthSelected = 154,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-2395,68,504); the return helper clears this bit. The return
+    /// reselects room 133's EXGemLv4 layout using bit 159. The original variant tests
+    /// are independent and are not replaced by an exclusive selector.
+    CorridorEXGemWestSelected = 155,
+    /// The corresponding passage from room 133 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 133 at (-1170,1298,2005); the return helper clears this bit. The return
+    /// reselects room 133's EXGemLv4 layout using bit 159. The selected corridor variant
+    /// exposes the distinct SpiritBottle and MortalityCloak treasure identities;
+    /// opened-save bits remain separate. The original variant tests are independent and
+    /// are not replaced by an exclusive selector.
+    CorridorEXGemNorthSelected = 156,
+    /// The corresponding passage from room 132 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 132's lower landing at (1344,811,0); the return helper clears this bit.
+    /// The selected corridor variant exposes the distinct EnergyTablets treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0132LowerSelected = 157,
+    /// The corresponding passage from room 132 sets this before entering shared corridor
+    /// 134. That corridor uses it for its scenery/collision variant and selects a return
+    /// to room 132's middle landing at (1344,811,1004); the return helper clears this
+    /// bit. The selected corridor variant exposes the distinct PrismGuard treasure
+    /// identities; opened-save bits remain separate. The original variant tests are
+    /// independent and are not replaced by an exclusive selector.
+    CorridorTo0132MiddleSelected = 158,
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the EXGemLv4 chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133EXGemLv4LayoutSelected = 159,
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the BlueShield chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133BlueShieldLayoutSelected = 160,
+}
+
+[Field0135Flag] {
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the EXGemLv4 chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133EXGemLv4LayoutSelected = 159,
+    /// Room 133 has two independently tested scenery/passage layouts. This bit selects
+    /// the layout containing the BlueShield chest at (-1246,1202,5), with its own
+    /// collision, enemy and exit records. Hub/corridor/room-135 passages set it before
+    /// entering 133; the corresponding outward handlers clear it. The two layouts share
+    /// room 133 but have different corridor return routes; the treasure's own save flag
+    /// remains separate.
+    Room0133BlueShieldLayoutSelected = 160,
+    /// The hub's future-door transfer at X 1125 sets this; its past-door transfer at X
+    /// -1125 clears it, alongside marking the transferred block by index at 164..171.
+    /// Room 135 places a marked block at X 1282 when set or -1282 when clear, then
+    /// clears the consumed block mark. The future branch also clears 172 inside that
+    /// loop, so multiple queued blocks retain the original ordering-dependent behavior.
+    /// It is a transfer-side selector, not a stone acquired or block permanently placed.
+    FutureSideBlockTransferSelected = 172,
+}
+
+[Field0136Flag] {
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+}
+
+[
+    /// Known uses of shared session bits in Altessa's House 0138.
+    /// Unidentified bit 199 is cleared by the retained Ozette Cold departure at
+    /// word PC 0x5E93. Its set-state meaning has not been recovered; it remains numeric.
+    Field0138Flag,
+    /// Known uses of shared session bits in Altessa's House 0139.
+    /// Unidentified bit 198 is cleared by the retained recovery conversation at
+    /// word PC 0x72CB. Its set-state meaning has not been recovered; it remains numeric.
+    Field0139Flag,
+] {
+    /// The Alicia/Bryant discussion at Altessa's house ends at story 13601000 and sets
+    /// this. At that story stage room 138 creates Mithos at (-645,1480,103) while room
+    /// 139 skips his ordinary (-92,23,-3) placement. Those readers explicitly retain
+    /// their story-stage guards; the mark is a temporary placement selector, not
+    /// permanent absence or a completed Mithos quest.
+    MithosRoom0138PlacementSelected = 180,
+}
+
+[Field0143Flag] {
+    /// At Altessa attack-aftermath story stage 21904000, the Yuan conversation (messages
+    /// 177..214) sets this after its dialogue. Its interaction handler uses this to
+    /// avoid repeating that scene; the other aftermath conversations have independent
+    /// marks. Each completion tests all three marks and advances to 21904100 only when
+    /// all are set. Yuan's mark also suppresses his actor on re-entry, while the other
+    /// two retain shorter repeat replies.
+    YuanAttackAftermathConversationSeen = 150,
+    /// At Altessa attack-aftermath story stage 21904000, the Altessa conversation
+    /// (messages 215..224) sets this after its dialogue. Its interaction handler uses
+    /// this to avoid repeating that scene; the other aftermath conversations have
+    /// independent marks. Each completion tests all three marks and advances to 21904100
+    /// only when all are set. Yuan's mark also suppresses his actor on re-entry, while
+    /// the other two retain shorter repeat replies.
+    AltessaAttackAftermathConversationSeen = 151,
+    /// At Altessa attack-aftermath story stage 21904000, the Tabatha conversation
+    /// (messages 225..230) sets this after its dialogue. Its interaction handler uses
+    /// this to avoid repeating that scene; the other aftermath conversations have
+    /// independent marks. Each completion tests all three marks and advances to 21904100
+    /// only when all are set. Yuan's mark also suppresses his actor on re-entry, while
+    /// the other two retain shorter repeat replies.
+    TabathaAttackAftermathConversationSeen = 152,
+}
+
+[Field0152Flag] {
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+}
+
+[Field0155Flag] {
+    /// Field 155 sets this before entering 156; the destination walks the actor from
+    /// (27,-80,-1) to (27,80,-1), clears the bit and restores input.
+    Salvation0156EntranceWalkPending = 150,
+}
+
+[Field0156Flag] {
+    EntranceWalkPending = 150,
+}
+
+[Field0168Flag] {
+    /// Interaction 100 toggles the two door-panel translations between zero and
+    /// +140/-140 Y, removes/recreates passage collision actor 101 and sets/clears this.
+    /// Entry restores the panel layout and blocker. It is a reversible door position,
+    /// not a permanent dungeon milestone.
+    Door101Open = 150,
+    /// Contact on the barrier hit-target group 200..210 calls the removal helper: it
+    /// scales visual actor 102 to zero X over 120 ticks, removes collision actor 103 and
+    /// the hit-target actors, then sets this bit. Entry omits that barrier while set.
+    /// The visual actor need not be despawned for the passage to be clear.
+    Barrier102Cleared = 151,
+}
+
+[Field0169Flag] {
+    /// Contact on the barrier hit-target group 200..221 calls the removal helper: it
+    /// scales visual actor 102 to zero X over 120 ticks, removes collision actor 103 and
+    /// the hit-target actors, then sets this bit. Entry omits that barrier while set.
+    /// The visual actor need not be despawned for the passage to be clear.
+    Barrier102Cleared = 152,
+    /// Contact on the barrier hit-target group 300..310 calls the removal helper: it
+    /// scales visual actor 104 to zero X over 120 ticks, removes collision actor 105 and
+    /// the hit-target actors, then sets this bit. Entry omits that barrier while set.
+    /// The visual actor need not be despawned for the passage to be clear.
+    Barrier104Cleared = 153,
+    /// The shared 400..419 contact helper sub_0E10 records this on hit 1. It returns
+    /// through its common exit after marking a stage, so one contact does not fall
+    /// through all stages. A subsequent hit while the second mark is set clears the
+    /// barrier and records separate bit 156; the original marks remain set.
+    Barrier106And108Hit1Marked = 154,
+    /// The shared 400..419 contact helper sub_0E10 records this on hit 2. It returns
+    /// through its common exit after marking a stage, so one contact does not fall
+    /// through all stages. A subsequent hit while the second mark is set clears the
+    /// barrier and records separate bit 156; the original marks remain set.
+    Barrier106And108Hit2Marked = 155,
+    /// A hit on target group 400..419 while the second-hit marker 155 is set scales
+    /// visual actors 106 and 108 to zero X, removes passage collider 107 and the hit
+    /// targets, then sets this. Entry restores the absent barrier from 156; hit-history
+    /// bits 154/155 remain distinct.
+    Barrier106And108Cleared = 156,
+}
+
+[Field0170Flag] {
+    /// Contact on the barrier hit-target group 200..210 calls the removal helper: it
+    /// scales visual actor 100 to zero X over 120 ticks, removes collision actor 101 and
+    /// the hit-target actors, then sets this bit. Entry omits that barrier while set.
+    /// The visual actor need not be despawned for the passage to be clear.
+    Barrier100Cleared = 160,
+    /// Contact on the barrier hit-target group 300..310 calls the removal helper: it
+    /// scales visual actor 102 to zero X over 120 ticks, removes collision actor 103 and
+    /// the hit-target actors, then sets this bit. Entry omits that barrier while set.
+    /// The visual actor need not be despawned for the passage to be clear.
+    Barrier102Cleared = 161,
+    /// Contact on the barrier hit-target group 400..410 calls the removal helper: it
+    /// scales visual actor 104 to zero X over 120 ticks, removes collision actor 105 and
+    /// the hit-target actors, then sets this bit. Entry omits that barrier while set.
+    /// The visual actor need not be despawned for the passage to be clear.
+    Barrier104Cleared = 162,
+}
+
+[Field0171Flag] {
+    /// Contact with controller target 101 records hit 1, changes the corresponding nodes
+    /// on actor 100 and starts its feedback event. Each stage jumps to the common exit
+    /// before testing the next, so separate contacts advance the sequence. A third
+    /// contact changes the bridge mode via bit 165 rather than overwriting this history.
+    Controller101Hit1Marked = 163,
+    /// Contact with controller target 101 records hit 2, changes the corresponding nodes
+    /// on actor 100 and starts its feedback event. Each stage jumps to the common exit
+    /// before testing the next, so separate contacts advance the sequence. A third
+    /// contact changes the bridge mode via bit 165 rather than overwriting this history.
+    Controller101Hit2Marked = 164,
+    /// The third controller-101 contact lowers scene node 0 by 690 Z, removes controller
+    /// visual actor 100, restores the alternate scenery and creates its collision
+    /// arrangement, then sets this. Entry, tilt helpers and passage-trigger monitors
+    /// branch on this persistent bridge mode; the two tilt-state bits remain
+    /// independent.
+    BridgeLoweredModeEnabled = 165,
+    /// This bit contributes 1 to the bridge tilt selector held in 166/167. Before
+    /// lowered mode, state 0 reads the original working word at 0x081C for its X
+    /// rotation; states 1/2 restore -35/+35 degrees. Keep that working-word read rather
+    /// than substituting a literal zero. In lowered mode, states 0/1/2 restore
+    /// paired-node X rotations +35/0/+35, with different collision and passage triggers.
+    /// Thus the bit is a selector component, not an unconditional positive/negative
+    /// angle. Normal tilt/reset helpers set one bit or clear both; retained helper
+    /// unused_2B05 also writes this state.
+    BridgeTiltStateBit1 = 166,
+    /// This bit contributes 2 to the bridge tilt selector held in 166/167. Before
+    /// lowered mode, state 0 reads the original working word at 0x081C for its X
+    /// rotation; states 1/2 restore -35/+35 degrees. Keep that working-word read rather
+    /// than substituting a literal zero. In lowered mode, states 0/1/2 restore
+    /// paired-node X rotations +35/0/+35, with different collision and passage triggers.
+    /// Thus the bit is a selector component, not an unconditional positive/negative
+    /// angle. Normal tilt/reset helpers set one bit or clear both; retained helper
+    /// unused_2B05 also writes this state.
+    BridgeTiltStateBit2 = 167,
+}
+
+[Field0193Flag, Field0197Flag] {
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Colette (ID 2) this is that
+    /// team selector. Readers in 193/197 use it as an affinity-candidate mask and for
+    /// the corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    ColetteRescueTeamSelected = 156,
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Genis (ID 3) this is that team
+    /// selector. Readers in 193/197 use it as an affinity-candidate mask and for the
+    /// corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    GenisRescueTeamSelected = 159,
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Raine (ID 4) this is that team
+    /// selector. Readers in 193/197 use it as an affinity-candidate mask and for the
+    /// corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    RaineRescueTeamSelected = 162,
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Zelos (ID 6) this is that team
+    /// selector. Readers in 193/197 use it as an affinity-candidate mask and for the
+    /// corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    ZelosRescueTeamSelected = 168,
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Presea (ID 7) this is that team
+    /// selector. Readers in 193/197 use it as an affinity-candidate mask and for the
+    /// corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    PreseaRescueTeamSelected = 171,
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Regal (ID 8) this is that team
+    /// selector. Readers in 193/197 use it as an affinity-candidate mask and for the
+    /// corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    RegalRescueTeamSelected = 174,
+    /// Iselia room 194 encodes each character at 150 + ID*3. Its UI labels array 0x0880
+    /// Reactor Team and 0x0888 Rescue Team (messages 164/166); the encoder clears the
+    /// first bit for reactor and sets it for rescue. For Kratos (ID 9) this is that team
+    /// selector. Readers in 193/197 use it as an affinity-candidate mask and for the
+    /// corresponding party/dialogue staging. The next two bits encode slot 0..3 with
+    /// weights 2/1; the decoder skips Sheena (ID 5). This is a packed selection, not
+    /// affinity, presence or completed rescue.
+    KratosRescueTeamSelected = 177,
+}
+
+[Field0198Flag] {
+    /// Approach trigger 600 sets this immediately before the shared Neil meeting. Helper
+    /// sub_0649 reads it to position Lloyd and companions for that approach, clears it,
+    /// removes all three approach triggers and enters room 200. It selects scene staging
+    /// rather than quest completion.
+    NeilMeetingApproach600Pending = 150,
+    /// Approach trigger 601 sets this immediately before the shared Neil meeting. Helper
+    /// sub_0649 reads it to position Lloyd and companions for that approach, clears it,
+    /// removes all three approach triggers and enters room 200. It selects scene staging
+    /// rather than quest completion.
+    NeilMeetingApproach601Pending = 151,
+    /// Approach trigger 602 sets this immediately before the shared Neil meeting. Helper
+    /// sub_0649 reads it to position Lloyd and companions for that approach, clears it,
+    /// removes all three approach triggers and enters room 200. It selects scene staging
+    /// rather than quest completion.
+    NeilMeetingApproach602Pending = 152,
+    /// Room 200's assault choice sets bit 153. Entry in 198 consumes it for Neil asking
+    /// to join, advances the assault route to 1100 and clears the bit. The Dorr route
+    /// has a separate marker/global counter.
+    NeilAssaultJoinConversationPending = 153,
+}
+
+[Field0200Flag] {
+    /// The attack-the-ranch choice sets the assault-route global to 1000 and bit 153;
+    /// room 198 consumes this for Neil's request to accompany the party. It is a pending
+    /// follow-up, not a won battle or completed assault.
+    NeilAssaultJoinConversationPending = 153,
+    /// The return-to-Palmacosta choice sets the Dorr-route global to 1000 and this bit
+    /// after the party agrees to question Dorr and leave Neil watching the ranch. No
+    /// literal reader in room 200 establishes a later completion meaning.
+    DorrReturnChoiceMarked = 154,
+}
+
+[Field0201Flag] {
+    /// The Radar ring-station handler tests this latch and calls the introduction only
+    /// while clear. The helper sets it before Lloyd notices the changed surroundings and
+    /// Raine explains seeing otherwise invisible things. It marks the introduction being
+    /// started, not current radar activation or a persistent visited state.
+    RadarIntroductionStarted = 176,
+}
+
+[Field0202Flag] {
+    /// The corresponding path control in 202 creates scene actor 1010 and removes its
+    /// blocking collision actors when enabled, then sets bit 172; its reversal removes
+    /// the scene actor, reinstalls collision and clears the bit. Entry restores this
+    /// layout. The all-paths-off layout uses actor 1013 separately.
+    Path1010Enabled = 172,
+    /// The corresponding path control in 202 creates scene actor 1011 and removes its
+    /// blocking collision actors when enabled, then sets bit 173; its reversal removes
+    /// the scene actor, reinstalls collision and clears the bit. Entry restores this
+    /// layout. The all-paths-off layout uses actor 1013 separately.
+    Path1011Enabled = 173,
+    /// The corresponding path control in 202 creates scene actor 1012 and removes its
+    /// blocking collision actors when enabled, then sets bit 174; its reversal removes
+    /// the scene actor, reinstalls collision and clears the bit. Entry restores this
+    /// layout. The all-paths-off layout uses actor 1013 separately.
+    Path1012Enabled = 174,
+    /// When movable block 1000 reaches (-900,150,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1004 and records bit 177; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1000UpperSocketLocked = 177,
+    /// When movable block 1000 reaches (-1050,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1004 and records bit 178; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1000LeftSocketLocked = 178,
+    /// When movable block 1000 reaches (-750,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1004 and records bit 179; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1000RightSocketLocked = 179,
+    /// When movable block 1000 reaches (-900,-150,0), monitor 5100 replaces it with
+    /// fixed collision-enabled actor 1004 and records bit 180; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1000LowerSocketLocked = 180,
+    /// When movable block 1001 reaches (-900,150,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1005 and records bit 181; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1001UpperSocketLocked = 181,
+    /// When movable block 1001 reaches (-1050,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1005 and records bit 182; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1001LeftSocketLocked = 182,
+    /// When movable block 1001 reaches (-750,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1005 and records bit 183; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1001RightSocketLocked = 183,
+    /// When movable block 1001 reaches (-900,-150,0), monitor 5100 replaces it with
+    /// fixed collision-enabled actor 1005 and records bit 184; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1001LowerSocketLocked = 184,
+    /// When movable block 1002 reaches (-900,150,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1006 and records bit 185; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1002UpperSocketLocked = 185,
+    /// When movable block 1002 reaches (-1050,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1006 and records bit 186; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1002LeftSocketLocked = 186,
+    /// When movable block 1002 reaches (-750,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1006 and records bit 187; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1002RightSocketLocked = 187,
+    /// When movable block 1002 reaches (-900,-150,0), monitor 5100 replaces it with
+    /// fixed collision-enabled actor 1006 and records bit 188; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1002LowerSocketLocked = 188,
+    /// When movable block 1003 reaches (-900,150,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1007 and records bit 189; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1003UpperSocketLocked = 189,
+    /// When movable block 1003 reaches (-1050,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1007 and records bit 190; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1003LeftSocketLocked = 190,
+    /// When movable block 1003 reaches (-750,0,0), monitor 5100 replaces it with fixed
+    /// collision-enabled actor 1007 and records bit 191; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1003RightSocketLocked = 191,
+    /// When movable block 1003 reaches (-900,-150,0), monitor 5100 replaces it with
+    /// fixed collision-enabled actor 1007 and records bit 192; entry restores that
+    /// block/socket combination. Upper/lower and left/right name the local coordinate
+    /// cross, not world directions. The original independent tests and per-block bits
+    /// are retained rather than normalized into one exclusive selector.
+    Block1003LowerSocketLocked = 192,
+}
+
+[Field0203Flag] {
+    /// The radar setup recreates hidden pickup actor 2000 only while this session mark
+    /// is clear. Its reward event checks the separate permanent treasure flag
+    /// PalmacostaRanch0203AppleGel and the AppleGel stack limit, then sets this mark,
+    /// grants one item, removes the target and marks the treasure opened. A full stack
+    /// or already-opened treasure does not set this mark. Keep the radar target
+    /// suppression separate from inventory and the permanent treasure state.
+    AppleGelRadarPickupSuppressed = 164,
+    /// The radar setup recreates hidden pickup actor 2001 only while this session mark
+    /// is clear. Its reward event checks the separate permanent treasure flag
+    /// PalmacostaRanch0203OrangeGelChest235 and the OrangeGel stack limit, then sets
+    /// this mark, grants one item, removes the target and marks the treasure opened. A
+    /// full stack or already-opened treasure does not set this mark. Keep the radar
+    /// target suppression separate from inventory and the permanent treasure state.
+    OrangeGel235RadarPickupSuppressed = 165,
+    /// The radar setup recreates hidden pickup actor 2002 only while this session mark
+    /// is clear. Its reward event checks the separate permanent treasure flag
+    /// PalmacostaRanch0203LifeBottle and the LifeBottle stack limit, then sets this
+    /// mark, grants one item, removes the target and marks the treasure opened. A full
+    /// stack or already-opened treasure does not set this mark. Keep the radar target
+    /// suppression separate from inventory and the permanent treasure state.
+    LifeBottleRadarPickupSuppressed = 166,
+    /// The radar setup recreates hidden pickup actor 2003 only while this session mark
+    /// is clear. Its reward event checks the separate permanent treasure flag
+    /// PalmacostaRanch0203OrangeGelChest237 and the OrangeGel stack limit, then sets
+    /// this mark, grants one item, removes the target and marks the treasure opened. A
+    /// full stack or already-opened treasure does not set this mark. Keep the radar
+    /// target suppression separate from inventory and the permanent treasure state.
+    OrangeGel237RadarPickupSuppressed = 167,
+}
+
+[Field0205Flag] {
+    /// The passage interaction sets this after all three Purple/Red/Blue card
+    /// prerequisites are met. Entry and subsequent interactions use it to restore/bypass
+    /// the opened passage; missing-card prompts leave it unset. The individual
+    /// card-acquired flags remain separate.
+    CardLockedPassageOpened = 157,
+    /// Retained unused_13C3 creates dummy target actor 2000 and event 5010 only while
+    /// this bit is clear. Its interaction removes the actor without a normal item grant.
+    /// No literal setter here establishes that a treasure was collected or that this
+    /// unused helper runs in normal play.
+    Target2000Suppressed = 163,
+}
+
+[Field0206Flag] {
+    /// The radar helper creates target actor 2000 only while this bit is clear and its
+    /// local selector matches. That target's interaction starts formation 20 in arena
+    /// 79. No literal setter records a defeated ambush here, so the alias describes
+    /// suppression rather than battle completion.
+    AmbushTarget2000Suppressed = 168,
+    /// Room 206 records this only on the successful LifeBottle pickup, alongside its
+    /// distinct permanent treasure flag. The radar helper reads it to suppress target
+    /// actor 2001; full inventory leaves it clear. It is not an inventory-ownership
+    /// check.
+    LifeBottleRadarTargetSuppressed = 169,
+    /// Room 206 records this only on the successful AppleGel pickup, alongside its
+    /// distinct permanent treasure flag. The radar helper reads it to suppress target
+    /// actor 2002; full inventory leaves it clear. It is not an inventory-ownership
+    /// check.
+    AppleGelRadarTargetSuppressed = 170,
+    /// The radar helper creates target actor 2003 only while this bit is clear and its
+    /// local selector matches. That target's interaction starts formation 20 in arena
+    /// 79. No literal setter records a defeated ambush here, so the alias describes
+    /// suppression rather than battle completion.
+    AmbushTarget2003Suppressed = 171,
+    /// Room 206 records this only on the successful OrangeGel pickup, alongside its
+    /// distinct permanent treasure flag. The radar helper reads it to suppress target
+    /// actor 2004; full inventory leaves it clear. It is not an inventory-ownership
+    /// check.
+    OrangeGelRadarTargetSuppressed = 193,
+    /// The radar helper creates target actor 2005 only while this bit is clear and its
+    /// local selector matches. That target's interaction starts formation 20 in arena
+    /// 79. No literal setter records a defeated ambush here, so the alias describes
+    /// suppression rather than battle completion.
+    AmbushTarget2005Suppressed = 194,
+    /// Room 206 records this only on the successful MelangeGel pickup, alongside its
+    /// distinct permanent treasure flag. The radar helper reads it to suppress target
+    /// actor 2006; full inventory leaves it clear. It is not an inventory-ownership
+    /// check.
+    MelangeGelRadarTargetSuppressed = 195,
+    /// The radar helper creates target actor 2007 only while this bit is clear and its
+    /// local selector matches. That target's interaction starts formation 20 in arena
+    /// 79. No literal setter records a defeated ambush here, so the alias describes
+    /// suppression rather than battle completion.
+    AmbushTarget2007Suppressed = 196,
+}
+
+[Field0208Flag] {
+    /// Entry in 215 at Asgard progress 3200 marks this. Room 208 uses it with progress
+    /// <=3200 to switch from its initial four scenery blocks to the alternate
+    /// three-block layout plus movable block 213; later progress also selects the
+    /// alternate layout independently. This is a layout selector, not a permanent visit
+    /// flag.
+    EntranceAlternateBlockLayoutSelected = 185,
+}
+
+[Field0210Flag] {
+    /// Once the unlock message has played in room 215, room 210 omits blocker
+    /// 201 and allows ordinary passage back to 215. The approach triggers
+    /// also depend on this bit. None of these readers clear it.
+    PassageTo0210UnlockMessageShown = 189,
+}
+
+[Field0211Flag] {
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    LloydTeamBit = 153,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    LloydSlotBit2 = 154,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    LloydSlotBit1 = 155,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    ColetteTeamBit = 156,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    ColetteSlotBit2 = 157,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    GenisSlotBit2 = 160,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    RaineTeamBit = 162,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    RaineSlotBit1 = 164,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    SheenaTeamBit = 165,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    SheenaSlotBit2 = 166,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    SheenaSlotBit1 = 167,
+    /// This bit contributes weight 8 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit8 = 168,
+    /// This bit contributes weight 1 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit1 = 171,
+    /// The actor_100 debug preset sets 174, the team bit for Regal at
+    /// 150 + 8 * 3. Room 215 skips ID 8 when decoding team assignments.
+    RegalTeamBit = 174,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    KratosSlotBit2 = 178,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    KratosSlotBit1 = 179,
+}
+
+[Field0213Flag] {
+    /// Entry offsets scenery door panels 42/43 by +100/-100 when this bit is set. The
+    /// three outward passage handlers restore both offsets to zero and clear it. No
+    /// literal setter here establishes a separate quest milestone.
+    DoorPanels42And43Open = 182,
+    /// The ring changer calls the introduction while this bit is clear. The helper sets
+    /// it before Lloyd explains that the increased fire can reach farther; it is
+    /// separate from the current ring mode and the six target flags.
+    LongRangeFireIntroductionStarted = 186,
+    /// Long-range fire hitting target 400 hides the corresponding scenery node, disables
+    /// ring contact, removes emitter 9100, and sets bit 190. Entry restores the cleared
+    /// state. When all six target bits are set, the shared helper removes the remaining
+    /// blockers and advances Asgard progress to 3020.
+    LongRangeFireTarget400Cleared = 190,
+    /// Long-range fire hitting target 401 hides the corresponding scenery node, disables
+    /// ring contact, removes emitter 9101, and sets bit 191. Entry restores the cleared
+    /// state. When all six target bits are set, the shared helper removes the remaining
+    /// blockers and advances Asgard progress to 3020.
+    LongRangeFireTarget401Cleared = 191,
+    /// Long-range fire hitting target 402 hides the corresponding scenery node, disables
+    /// ring contact, removes emitter 9102, and sets bit 192. Entry restores the cleared
+    /// state. When all six target bits are set, the shared helper removes the remaining
+    /// blockers and advances Asgard progress to 3020.
+    LongRangeFireTarget402Cleared = 192,
+    /// Long-range fire hitting target 403 hides the corresponding scenery node, disables
+    /// ring contact, removes emitter 9103, and sets bit 193. Entry restores the cleared
+    /// state. When all six target bits are set, the shared helper removes the remaining
+    /// blockers and advances Asgard progress to 3020.
+    LongRangeFireTarget403Cleared = 193,
+    /// Long-range fire hitting target 404 hides the corresponding scenery node, disables
+    /// ring contact, removes emitter 9104, and sets bit 194. Entry restores the cleared
+    /// state. When all six target bits are set, the shared helper removes the remaining
+    /// blockers and advances Asgard progress to 3020.
+    LongRangeFireTarget404Cleared = 194,
+    /// Long-range fire hitting target 405 hides the corresponding scenery node, disables
+    /// ring contact, removes emitter 9105, and sets bit 195. Entry restores the cleared
+    /// state. When all six target bits are set, the shared helper removes the remaining
+    /// blockers and advances Asgard progress to 3020.
+    LongRangeFireTarget405Cleared = 195,
+}
+
+[Field0214Flag] {
+    /// Asgard room 215 restores the saved field leader from 168..171 with weights
+    /// 8/4/2/1. Room 214 saves the selected leader into those shared bits; this bit
+    /// contributes 8. Its original low-bit branch sets 172 rather than 171, or clears
+    /// 170 rather than 171. Retain that mismatch and the decoder's unchanged use of 171.
+    /// The lone write to 172 is named separately for its misdirected save operation;
+    /// it is not the decoder's low bit and these names do not repair the save.
+    RestoredFieldLeaderBit8 = 168,
+    /// Asgard room 215 restores the saved field leader from 168..171 with weights
+    /// 8/4/2/1. Room 214 saves the selected leader into those shared bits; this bit
+    /// contributes 4. Its original low-bit branch sets 172 rather than 171, or clears
+    /// 170 rather than 171. Retain that mismatch and the decoder's unchanged use of 171.
+    /// The lone write to 172 is named separately for its misdirected save operation;
+    /// it is not the decoder's low bit and these names do not repair the save.
+    RestoredFieldLeaderBit4 = 169,
+    /// Asgard room 215 restores the saved field leader from 168..171 with weights
+    /// 8/4/2/1. Room 214 saves the selected leader into those shared bits; this bit
+    /// contributes 2. Its original low-bit branch sets 172 rather than 171, or clears
+    /// 170 rather than 171. Retain that mismatch and the decoder's unchanged use of 171.
+    /// The lone write to 172 is named separately for its misdirected save operation;
+    /// it is not the decoder's low bit and these names do not repair the save.
+    RestoredFieldLeaderBit2 = 170,
+    /// Room 214 event_2_1771_r3 tests the captured leader ID modulo 2, then sets
+    /// 172 on the true path. The false path clears 170 instead, and room 215
+    /// restores weight 1 from 171. This alias describes only the observed
+    /// misdirected write, not a working low-bit encoding or a corrected address.
+    /// No reader or matching clear of 172 is recovered in this team protocol.
+    LeaderLowBitSaveMiswrite = 172,
+}
+
+[Field0215Flag] {
+    /// This bit contributes weight 8 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit8 = 168,
+    /// This bit contributes weight 4 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit4 = 169,
+    /// This bit contributes weight 2 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit2 = 170,
+    /// This bit contributes weight 1 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit1 = 171,
+    /// The left sliding-section helper toggles this bit and its scenery layout. Set
+    /// places collision/section actor 3000 at X -607; clear places it at X -1247. Entry
+    /// restores the matching position. Inward describes local movement toward the middle
+    /// without inferring a world-map direction or treating either position as
+    /// completion.
+    LeftSlidingSectionInward = 183,
+    /// The right sliding-section helper toggles this bit and its scenery layout. Set
+    /// places collision/section actor 3001 at X 2840; clear places it at X 3480. Entry
+    /// restores the matching position. Inward describes local movement toward the middle
+    /// without inferring a world-map direction or treating either position as
+    /// completion.
+    RightSlidingSectionInward = 184,
+    /// Entry in 215 at Asgard progress 3200 marks this. Room 208 uses it with progress
+    /// <=3200 to switch from its initial four scenery blocks to the alternate
+    /// three-block layout plus movable block 213; later progress also selects the
+    /// alternate layout independently. This is a layout selector, not a permanent visit
+    /// flag.
+    EntranceAlternateBlockLayoutSelected = 185,
+    /// The support-team helper for switch record 4000 marks this and checks the other
+    /// switch. Dialogue identifies the remaining opposite-side switch; entry restores
+    /// its scenery/trigger state. Once both are marked at the applicable stage, the
+    /// helpers rejoin the teams and restore the encoded leader.
+    LeftSupportSwitchActivated = 187,
+    /// The support-team helper for switch record 4003 marks this and checks the other
+    /// switch. Dialogue identifies the remaining opposite-side switch; entry restores
+    /// its scenery/trigger state. Once both are marked at the applicable stage, the
+    /// helpers rejoin the teams and restore the encoded leader.
+    RightSupportSwitchActivated = 188,
+    /// On the first passage from room 215 to 210, event 6006 displays
+    /// “Lock disengaged.” and sets this bit before changing field.
+    /// Subsequent traversals skip the message.
+    PassageTo0210UnlockMessageShown = 189,
+}
 }
