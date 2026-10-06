@@ -1639,4 +1639,462 @@ scene_flags! { visit_scene_flags;
     /// Contributes -180 degrees.
     CycleLockRotationBit180 = 162,
 }
+
+[Field0271Flag, Field0272Flag, Field0273Flag, Field0275Flag] {
+    /// Room 270 encodes the Cycle Lock rotation in bits 160..162. Before entry,
+    /// room 269 sets [0,1,0] (-90 degrees) and room 275 sets [1,1,1] (-315
+    /// degrees). Side rooms 271/272/273 test this orientation, including branches
+    /// with empty bodies. Room 271 creates its 1500-Gald chest for [1,0,0] (-45
+    /// degrees). The room-268 Electric Orb introduction and passage unlocks are
+    /// separate.
+    /// Contributes -45 degrees.
+    CycleLockRotationBit45 = 160,
+    /// Contributes -90 degrees.
+    CycleLockRotationBit90 = 161,
+    /// Contributes -180 degrees.
+    CycleLockRotationBit180 = 162,
+}
+
+[Field0276Flag] {
+    Block300TransferPositionRecorded = 164,
+    Block300TransferLowerRow = 165,
+    Block300TransferRightColumn = 166,
+}
+
+[Field0278Flag] {
+    /// At story 2404000 the exit from room 269 to room 278 sets this. Room 278 entry at
+    /// that same story stage tests it before the Rheaird departure scene: Lloyd
+    /// identifies the craft, Sheena urges haste, and the scene advances to 2405000 and
+    /// sets the separate RheairdsAvailable flag. The mark itself is not cleared there;
+    /// preserve the story-stage guard rather than converting it into a permanently
+    /// acquired-craft flag.
+    RheairdDepartureFrom0269Marked = 190,
+}
+
+[Field0279Flag] {
+    /// Powered switch 200 in room 280 sets this to lower the transfer platform node from
+    /// Z offset 400 to -600, moving any transferred blocks and their collision actors
+    /// down by 1000. Reversing clears it. Entry restores that height; room 279 omits its
+    /// platform collision and transferred blocks while lowered. The ring timer remains
+    /// a separate prerequisite.
+    BlockTransferPlatformLowered = 163,
+    Block300TransferPositionRecorded = 164,
+    Block300TransferLowerRow = 165,
+    Block300TransferRightColumn = 166,
+    Block301TransferPositionRecorded = 167,
+    Block301TransferLowerRow = 168,
+    Block301TransferRightColumn = 169,
+}
+
+[Field0280Flag] {
+    /// Powered switch 200 in room 280 sets this to lower the transfer platform node from
+    /// Z offset 400 to -600, moving any transferred blocks and their collision actors
+    /// down by 1000. Reversing clears it. Entry restores that height; room 279 omits its
+    /// platform collision and transferred blocks while lowered. The ring timer remains
+    /// a separate prerequisite.
+    BlockTransferPlatformLowered = 163,
+    Block300TransferPositionRecorded = 164,
+    Block300TransferLowerRow = 165,
+    Block300TransferRightColumn = 166,
+    Block301TransferPositionRecorded = 167,
+    Block301TransferLowerRow = 168,
+    Block301TransferRightColumn = 169,
+    /// Powered switch 201 requires a positive field countdown before offering its
+    /// toggle. Set lowers its scenery node by 250 and removes passage blocker actor 315;
+    /// clear restores zero translation and blocker 315 at (210,1325,0). Entry restores
+    /// that state. This is separate from the block-transfer platform and its ring-timer
+    /// prerequisite.
+    Barrier315Lowered = 181,
+}
+
+[Field0282Flag, Field0284Flag] {
+    /// The passage from Heimdall room 282 and both rest and departure routes from room
+    /// 284 set this just before entering room 285 at (326,-217,0). The routes use
+    /// different headings. No additional effect is known.
+    Room0285ArrivalMarked = 150,
+}
+
+[Field0300Flag] {
+    /// Before the Tower, the first qualifying conversation in Hima with Colette, Genis,
+    /// Raine, Sheena or Kratos awards +60 affinity and sets this shared bit. Later
+    /// conversations can still play. Agreeing to talk with Colette also advances the
+    /// story to 2202000.
+    PreTowerConversationAffinityBonusClaimed = 150,
+    /// The overworld Hima entry and the Luin escort-arrival branch mark this.
+    /// Inn-approach event 3000 uses it with SophiaBoltzmanBookQuestExplained and not
+    /// PietroHealed to select the Pietro/book/horn reminders, then clears it at the end
+    /// of the event regardless of which branch ran. Accepting the return escort to Luin
+    /// also clears it before leaving. This is a current reminder switch, not healing
+    /// Pietro or completing the book quest; the equal-valued caravan selector remains a
+    /// separate world use.
+    PietroInnReminderEnabled = 199,
+}
+
+[Field0309Flag] {
+    /// One shared +60 affinity opportunity across the Colette, Genis and Kratos
+    /// conversations after the oracle. Dialogue repeats; only the bonus is gated.
+    OracleConversationAffinityBonusClaimed = 150,
+}
+
+[
+    /// Known uses of shared session bits in Flanoir 0317.
+    /// The debug refresh clears bit 171. Its purpose remains unknown.
+    Field0317Flag,
+] {
+    /// Invitation attempted for affinity rank 2.
+    NightInvitationRank2Dispatched = 172,
+    /// Invitation attempted for affinity rank 3.
+    NightInvitationRank3Dispatched = 173,
+    /// Invitation attempted for affinity rank 4.
+    NightInvitationRank4Dispatched = 174,
+    ColetteNightInvitationDeclined = 181,
+    GenisNightInvitationDeclined = 182,
+    RaineNightInvitationDeclined = 183,
+    SheenaNightInvitationDeclined = 184,
+    ZelosNightInvitationDeclined = 185,
+    PreseaNightInvitationDeclined = 186,
+    RegalNightInvitationDeclined = 187,
+    KratosNightInvitationDeclined = 188,
+}
+
+[Field0322Flag] {
+    PreseaDoctorEscortMarked = 161,
+    ZelosDoctorEscortMarked = 162,
+    RaineDoctorEscortMarked = 163,
+    RegalDoctorEscortMarked = 164,
+    SheenaDoctorEscortMarked = 165,
+    /// Ranks 7,6,4 mark Genis. Rank 5 removes him without setting this bit.
+    GenisDoctorEscortMarked = 166,
+    ColetteDoctorEscortMarked = 167,
+}
+
+[Field0323Flag] {
+    /// Ice-ring contact with droplet actor 500 (suiteki) sets this before the droplet
+    /// disappears and ice block 502 (koori_block) forms at Z 1050. Event 4501 checks
+    /// for landing at 744/745/750. Re-entry with this bit set restores the block
+    /// directly at Z 900, even if formation had only just begun.
+    IceBlock502FormationStarted = 158,
+}
+
+[Field0324Flag] {
+    /// Statue angles of 270, 0 or 360, 90 and 270 degrees shift the door by -200 X,
+    /// remove blocker 5012, disable all four statue interactions and set this bit.
+    /// Entry restores both the open door and solved angles. The clue conversation uses
+    /// a separate flag.
+    StatuePuzzleDoorOpened = 150,
+    /// Ice-mode ring contact with target 5010 sets this before removing its blocker and
+    /// forming ice actor 5002 at Z -150. The corresponding oscillating target task stops
+    /// while it is set. All four normal room exits clear both temporary block bits;
+    /// these are separate from the permanently frozen lake flag.
+    IceBlock5002FormationStarted = 154,
+    /// Ice-mode ring contact with target 5011 sets this before removing its blocker and
+    /// forming ice actor 5001 at Z 600. The corresponding oscillating target task stops
+    /// while it is set. All four normal room exits clear both temporary block bits;
+    /// these are separate from the permanently frozen lake flag.
+    IceBlock5001FormationStarted = 155,
+    /// The first interaction with actor 204 sets this after the party discusses the
+    /// door clue. Later interactions still show the clue. Bit 150 marks the door
+    /// opening when the party solves the statue puzzle.
+    DoorRiddleConversationSeen = 165,
+}
+
+[Field0326Flag] {
+    /// The village entrance sequence from Mizuho 326 attaches and hides the controlled
+    /// actor, sets this and changes to room 327 at (458,-64,2). Room 327 entry uses it
+    /// to start scenery track 0 with duration 250; after returning field control it
+    /// waits 5 ticks and clears the request. Preserve that early clear rather than
+    /// interpreting it as animation completion or a permanent door-open flag.
+    VillageEntranceArrivalAnimationPending = 150,
+    /// At local stage 20001, the seven companion conversations share one +60 affinity
+    /// opportunity using this single bit. Dialogue repeats; it is not one bonus per
+    /// character. Accepting Orochi's duel-departure prompt clears the latch before
+    /// changing to 0329.
+    KuchinawaDuelConversationAffinityBonusClaimed = 1700,
+}
+
+[Field0327Flag] {
+    /// The village entrance sequence from Mizuho 326 attaches and hides the controlled
+    /// actor, sets this and changes to room 327 at (458,-64,2). Room 327 entry uses it
+    /// to start scenery track 0 with duration 250; after returning field control it
+    /// waits 5 ticks and clears the request. Preserve that early clear rather than
+    /// interpreting it as animation completion or a permanent door-open flag.
+    VillageEntranceArrivalAnimationPending = 150,
+}
+
+[Field0361Flag] {
+    /// Sheena's encounter in room 363 sets Light Seal progress to 11500, marks this
+    /// approach and redirects to room 361. Room 361 clears the mark while staging the
+    /// meeting and advances progress to 12000. The encounter requires Sheena to be
+    /// absent and no earlier Balacruf encounter. Battle completion and recruitment are
+    /// separate.
+    SheenaEncounterFrom0363Pending = 182,
+    /// Sheena's encounter in room 364 sets Light Seal progress to 11500, marks this
+    /// approach and redirects to room 361. Room 361 clears the mark while staging the
+    /// meeting and advances progress to 12000. The encounter requires Sheena to be
+    /// absent and no earlier Balacruf encounter. Battle completion and recruitment are
+    /// separate.
+    SheenaEncounterFrom0364Pending = 183,
+    /// The first room-362 entry sets this before sampling Sheena's party presence into
+    /// bit 185. Room 361 tests it before restoring the saved party during the applicable
+    /// Light Seal stages. Setup can begin before every team slot and leader
+    /// has been assigned.
+    SplitPartySetupMarked = 184,
+    /// Only the first room-362 setup samples whether Sheena is present and sets this.
+    /// Set allows team A's third member and the selectable three-plus-three layout;
+    /// clear uses the initial two-person Lloyd/Colette exploration team with three
+    /// companions on the circles. The value is a setup snapshot, not a live Sheena
+    /// party-membership check. Room 361 uses it when restoring the six-member saved
+    /// party.
+    ThreeMemberTeamAEnabled = 185,
+    /// The room-362 companion interactions allow team selection when Light Seal progress
+    /// is below 11000 or this bit is clear. Confirming a choice sets it; entry also sets
+    /// it in fixed story/staging modes. With the applicable progress and set bit, entry
+    /// restores the existing split rather than reopening selection. Room 361 clears it
+    /// on entry. The early-stage override remains explicit.
+    TeamSelectionLocked = 186,
+    /// Switching teams restores the chosen team's saved leader and sets this bit for
+    /// team B or clears it for team A. The bit controls entry layouts and passages.
+    /// Entering room 361 or canceling communication in room 366 also clears it, so it
+    /// can differ from the current party.
+    TeamBSelected = 187,
+    /// The normal descent from room 362 sets this before returning to 361. Room 361
+    /// requires it clear for the conditional Aska/Linkite/Nova reminder chain. The other
+    /// quest prerequisites and stages remain independent; this marker suppresses that
+    /// entrance reminder rather than proving Aska was found or a pact formed.
+    AskaEntranceReminderSuppressed = 195,
+}
+
+[Field0362Flag] {
+    LloydTeamBit = 153,
+    LloydSlotBit2 = 154,
+    LloydSlotBit1 = 155,
+    ColetteTeamBit = 156,
+    ColetteSlotBit2 = 157,
+    ColetteSlotBit1 = 158,
+    GenisTeamBit = 159,
+    GenisSlotBit2 = 160,
+    GenisSlotBit1 = 161,
+    RaineTeamBit = 162,
+    RaineSlotBit2 = 163,
+    RaineSlotBit1 = 164,
+    /// Weight 8 in team A's saved leader.
+    TeamALeaderBit8 = 168,
+    /// Weight 4 in team A's saved leader.
+    TeamALeaderBit4 = 169,
+    /// Weight 2 in team A's saved leader.
+    TeamALeaderBit2 = 170,
+    /// Weight 1 in team A's saved leader.
+    TeamALeaderBit1 = 171,
+    /// Weight 8 in team B's saved leader.
+    TeamBLeaderBit8 = 172,
+    /// Weight 4 in team B's saved leader.
+    TeamBLeaderBit4 = 173,
+    /// Weight 2 in team B's saved leader.
+    TeamBLeaderBit2 = 174,
+    /// Weight 1 in team B's saved leader.
+    TeamBLeaderBit1 = 175,
+    KratosTeamBit = 177,
+    KratosSlotBit2 = 178,
+    KratosSlotBit1 = 179,
+    /// The first room-362 entry sets this before sampling Sheena's party presence into
+    /// bit 185. Room 361 tests it before restoring the saved party during the applicable
+    /// Light Seal stages. Setup can begin before every team slot and leader
+    /// has been assigned.
+    SplitPartySetupMarked = 184,
+    /// Only the first room-362 setup samples whether Sheena is present and sets this.
+    /// Set allows team A's third member and the selectable three-plus-three layout;
+    /// clear uses the initial two-person Lloyd/Colette exploration team with three
+    /// companions on the circles. The value is a setup snapshot, not a live Sheena
+    /// party-membership check. Room 361 uses it when restoring the six-member saved
+    /// party.
+    ThreeMemberTeamAEnabled = 185,
+    /// The room-362 companion interactions allow team selection when Light Seal progress
+    /// is below 11000 or this bit is clear. Confirming a choice sets it; entry also sets
+    /// it in fixed story/staging modes. With the applicable progress and set bit, entry
+    /// restores the existing split rather than reopening selection. Room 361 clears it
+    /// on entry. The early-stage override remains explicit.
+    TeamSelectionLocked = 186,
+    /// Switching teams restores the chosen team's saved leader and sets this bit for
+    /// team B or clears it for team A. The bit controls entry layouts and passages.
+    /// Entering room 361 or canceling communication in room 366 also clears it, so it
+    /// can differ from the current party.
+    TeamBSelected = 187,
+    /// Both the normal room-362 passage and its split-party departure scene set this
+    /// before entering 364 at (-59,700,-2). Room 364 suppresses the immediate
+    /// transition, walks the controlled actor to (-59,108,-2) and clears the marker. It
+    /// records arrival staging, not an opened shortcut.
+    Room0364EntranceWalkPending = 190,
+    /// The normal descent from room 362 sets this before returning to 361. Room 361
+    /// requires it clear for the conditional Aska/Linkite/Nova reminder chain. The other
+    /// quest prerequisites and stages remain independent; this marker suppresses that
+    /// entrance reminder rather than proving Aska was found or a pact formed.
+    AskaEntranceReminderSuppressed = 195,
+}
+
+[Field0363Flag] {
+    /// Below Light Seal progress 13100, contact with target 400 shrinks its scenery
+    /// node to zero, plays the removal effect, advances progress to 13100 and sets this
+    /// bit. Completing the Light Seal is a separate milestone.
+    Target400RemovalMarked = 180,
+    /// Sheena's encounter in room 363 sets Light Seal progress to 11500, marks this
+    /// approach and redirects to room 361. Room 361 clears the mark while staging the
+    /// meeting and advances progress to 12000. The encounter requires Sheena to be
+    /// absent and no earlier Balacruf encounter. Battle completion and recruitment are
+    /// separate.
+    SheenaEncounterFrom0363Pending = 182,
+    /// Switching teams restores the chosen team's saved leader and sets this bit for
+    /// team B or clears it for team A. The bit controls entry layouts and passages.
+    /// Entering room 361 or canceling communication in room 366 also clears it, so it
+    /// can differ from the current party.
+    TeamBSelected = 187,
+}
+
+[Field0364Flag] {
+    /// Sheena's encounter in room 364 sets Light Seal progress to 11500, marks this
+    /// approach and redirects to room 361. Room 361 clears the mark while staging the
+    /// meeting and advances progress to 12000. The encounter requires Sheena to be
+    /// absent and no earlier Balacruf encounter. Battle completion and recruitment are
+    /// separate.
+    SheenaEncounterFrom0364Pending = 183,
+    /// Only the first room-362 setup samples whether Sheena is present and sets this.
+    /// Set allows team A's third member and the selectable three-plus-three layout;
+    /// clear uses the initial two-person Lloyd/Colette exploration team with three
+    /// companions on the circles. The value is a setup snapshot, not a live Sheena
+    /// party-membership check. Room 361 uses it when restoring the six-member saved
+    /// party.
+    ThreeMemberTeamAEnabled = 185,
+    /// Switching teams restores the chosen team's saved leader and sets this bit for
+    /// team B or clears it for team A. The bit controls entry layouts and passages.
+    /// Entering room 361 or canceling communication in room 366 also clears it, so it
+    /// can differ from the current party.
+    TeamBSelected = 187,
+    /// Both the normal room-362 passage and its split-party departure scene set this
+    /// before entering 364 at (-59,700,-2). Room 364 suppresses the immediate
+    /// transition, walks the controlled actor to (-59,108,-2) and clears the marker. It
+    /// records arrival staging, not an opened shortcut.
+    Room0364EntranceWalkPending = 190,
+}
+
+[Field0366Flag] {
+    /// At bit 150 + character ID * 3, clear selects team A and set selects
+    /// team B. Room 366 explicitly tests Raine's ID-4 bit to stage her in the first
+    /// remote-team communication scene. This is team membership, separately from either
+    /// saved leader and from Raine's affinity.
+    RaineTeamBit = 162,
+    /// Weight 8 in team A's saved leader.
+    TeamALeaderBit8 = 168,
+    /// Weight 4 in team A's saved leader.
+    TeamALeaderBit4 = 169,
+    /// Weight 2 in team A's saved leader.
+    TeamALeaderBit2 = 170,
+    /// Weight 1 in team A's saved leader.
+    TeamALeaderBit1 = 171,
+    /// Weight 8 in team B's saved leader.
+    TeamBLeaderBit8 = 172,
+    /// Weight 4 in team B's saved leader.
+    TeamBLeaderBit4 = 173,
+    /// Weight 2 in team B's saved leader.
+    TeamBLeaderBit2 = 174,
+    /// Weight 1 in team B's saved leader.
+    TeamBLeaderBit1 = 175,
+    /// Only the first room-362 setup samples whether Sheena is present and sets this.
+    /// Set allows team A's third member and the selectable three-plus-three layout;
+    /// clear uses the initial two-person Lloyd/Colette exploration team with three
+    /// companions on the circles. The value is a setup snapshot, not a live Sheena
+    /// party-membership check. Room 361 uses it when restoring the six-member saved
+    /// party.
+    ThreeMemberTeamAEnabled = 185,
+    /// Switching teams restores the chosen team's saved leader and sets this bit for
+    /// team B or clears it for team A. The bit controls entry layouts and passages.
+    /// Entering room 361 or canceling communication in room 366 also clears it, so it
+    /// can differ from the current party.
+    TeamBSelected = 187,
+    /// This marks an arrival at the lower landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    LowerLandingArrivalPending = 197,
+    /// This marks an arrival at the upper landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    UpperLandingArrivalPending = 199,
+}
+
+[Field0367Flag] {
+    /// This marks an arrival at the middle landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    MiddleLandingArrivalPending = 198,
+    /// This marks an arrival at the upper landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    UpperLandingArrivalPending = 199,
+}
+
+[Field0368Flag] {
+    /// This marks an arrival at the lower landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    LowerLandingArrivalPending = 197,
+    /// This marks an arrival at the middle landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    MiddleLandingArrivalPending = 198,
+    /// This marks an arrival at the upper landing of room 368. Room 366 leads to the
+    /// lower landing near Z 0 and room 367 to the middle landing at Z 2989. Both lead
+    /// to the upper landing at Z 5965 and 5985 respectively. Room 368 checks each mark
+    /// independently, selects its scenery and clears the mark.
+    UpperLandingArrivalPending = 199,
+}
+
+[Field0380Flag] {
+    /// Solo beginner and intermediate results in Meltokio 392 set this before returning
+    /// to town. Room 380 checks coliseum, Zelos and story requirements for the Tokunaga
+    /// and Seles follow-ups, then clears the bit even if no scene plays. Permanent
+    /// class-clear flags are separate.
+    ColiseumSoloResultEntryCheckPending = 1700,
+}
+
+[Field0390Flag, Field0391Flag] {
+    /// Solo registration clears bits 161..168 and records the companion with the
+    /// highest affinity among those present (IDs 2..9), independently of bonuses and
+    /// the entrant. The encouragement scene pairs Lloyd with that companion and a
+    /// matching non-Lloyd entrant with Lloyd. Cancellation and the end of the scene
+    /// clear the bits. The scene may be unreachable in normal play.
+    /// Affinity pick Colette (ID 2).
+    ColetteColiseumAffinityPick = 161,
+    /// Affinity pick Genis (ID 3).
+    GenisColiseumAffinityPick = 162,
+    /// Affinity pick Raine (ID 4).
+    RaineColiseumAffinityPick = 163,
+    /// Affinity pick Sheena (ID 5).
+    SheenaColiseumAffinityPick = 164,
+    /// Affinity pick Zelos (ID 6).
+    ZelosColiseumAffinityPick = 165,
+    /// Affinity pick Presea (ID 7).
+    PreseaColiseumAffinityPick = 166,
+    /// Affinity pick Regal (ID 8).
+    RegalColiseumAffinityPick = 167,
+    /// Affinity pick Kratos (ID 9).
+    KratosColiseumAffinityPick = 168,
+    /// Bits 170..177 record the debut entrant only. Room 390 selects the entrant,
+    /// snapshots the party, removes the others and sets the bit, with the Zelos
+    /// exception below. It sets coliseum progress to 3000 and transfers to 391. At
+    /// 5000, room 391 restores that entrant and shows the need to save Kate before
+    /// returning to 390. Regal precedes Presea in this group.
+    LloydColiseumDebutEntrantSelected = 170,
+    ColetteColiseumDebutEntrantSelected = 171,
+    GenisColiseumDebutEntrantSelected = 172,
+    RaineColiseumDebutEntrantSelected = 173,
+    SheenaColiseumDebutEntrantSelected = 174,
+    /// Zelos sets this bit before the party snapshot.
+    ZelosColiseumDebutEntrantSelected = 175,
+    RegalColiseumDebutEntrantSelected = 176,
+    PreseaColiseumDebutEntrantSelected = 177,
+}
 }
