@@ -1735,4 +1735,866 @@ scene_flags! { visit_scene_flags;
     /// Subsequent traversals skip the message.
     PassageTo0210UnlockMessageShown = 189,
 }
+
+[Field0217Flag] {
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    LloydSlotBit1 = 155,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    ColetteTeamBit = 156,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    ColetteSlotBit2 = 157,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    GenisSlotBit2 = 160,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    RaineTeamBit = 162,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    RaineSlotBit1 = 164,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    SheenaTeamBit = 165,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    SheenaSlotBit2 = 166,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    SheenaSlotBit1 = 167,
+    /// This bit contributes weight 8 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit8 = 168,
+    /// This bit contributes weight 1 to the field leader restored in room 215.
+    /// The decoder skips IDs 6, 7 and 8. Only the triplets for IDs 6 and 7
+    /// overlap the saved leader in bits 168–171.
+    RestoredFieldLeaderBit1 = 171,
+    /// The actor_100 debug preset sets 174, the team bit for Regal at
+    /// 150 + 8 * 3. Room 215 skips ID 8 when decoding team assignments.
+    RegalTeamBit = 174,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    KratosSlotBit2 = 178,
+    /// The Asgard team protocol uses base 150 + character ID*3: first bit selects team A
+    /// (clear) or B (set), followed by slot bits with weights 2 and 1 for slots 1..3.
+    /// Initializers/debug presets write this bit; the decoder in 215 populates the
+    /// matching team arrays. It skips IDs 6,7,8, so the retained Regal team-bit debug
+    /// write does not assign Regal in normal play.
+    KratosSlotBit1 = 179,
+}
+
+[Field0218Flag] {
+    /// Colette's oracle-stone entrance scene sets this alongside the separate slab mark
+    /// 151. Before story 1302000, entry creates collision blocker 200 only while this is
+    /// clear. From story 1302000 the entry instead uses its open-layout override. This
+    /// flag suppresses the entrance blocker; it does not replace the independent
+    /// slab/exit state or the permanent story stage.
+    SealEntranceBlockerSuppressed = 150,
+    /// The oracle-stone scene translates scenery part 84 to Y offset -250, creates
+    /// passage 6001 to room 219 and sets this alongside blocker mark 150. Before story
+    /// 1302000 entry restores offset 0 while clear or -250 plus the passage while set;
+    /// later story stages independently restore the open layout. Preserve the two
+    /// separate bits and their original horizontal translation.
+    SealEntranceSlabRetracted = 151,
+}
+
+[Field0220Flag] {
+    /// Retained region event 5051 sets this, removes its own trigger and installs
+    /// boundary 5050; crossing 5050 clears it and reinstalls 5051. The two original
+    /// boundaries use their distinct coordinates. The retained ring-contact handler
+    /// initializes word 0x08B0 and tests this but has no further game action on either
+    /// path. This names the observed boundary latch only, without inventing a live
+    /// puzzle effect.
+    Boundary5051SideMarked = 152,
+}
+
+[Field0226Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 7870 when this bit alone
+    /// is selected among 150..152; the passage level is Z 7970. The ascent after the
+    /// revolt and return from room 229 set it and clear 150. The original differing
+    /// platform/passage heights remain unchanged.
+    LowerElevatorUpperLandingSelected = 151,
+}
+
+[Field0227Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 7870 when this bit alone
+    /// is selected among 150..152; the passage level is Z 7970. The ascent after the
+    /// revolt and return from room 229 set it and clear 150. The original differing
+    /// platform/passage heights remain unchanged.
+    LowerElevatorUpperLandingSelected = 151,
+    /// All three lower-elevator restoration branches in Island Ranch 227 require this
+    /// bit clear. No recovered normal setter establishes a fourth landing; the debug
+    /// down-reset and return from room 228 clear it. The alias names only suppression of
+    /// actor/layout restoration, not a puzzle completion or reserved floor.
+    LowerElevatorRestoreSuppressed = 152,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 10330 minus 100 when this
+    /// bit alone is selected among 153..155. Returns from 229/230 select this lower
+    /// landing; the ascent clears it in favor of 154. Debug upper reset clears all
+    /// three, while its jump preset sets 153.
+    UpperElevatorLowerLandingSelected = 153,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 12830 minus 100 when this
+    /// bit alone is selected among 153..155. Moving from either adjacent landing selects
+    /// it. Room 230 selects it only after all three distinct lock flags are set, before
+    /// returning through the middle passage.
+    UpperElevatorMiddleLandingSelected = 154,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 23360 minus 100 when this
+    /// bit alone is selected among 153..155. The ascent and return from room 232 select
+    /// it; descending clears it in favor of 154. It records a landing, not ranch
+    /// completion.
+    UpperElevatorUpperLandingSelected = 155,
+    /// The first lower-elevator ascent records this immediately before the conversation
+    /// in which Raine proposes a captive revolt to make the Desians move the elevator
+    /// higher. It suppresses repeating that introduction; the actual revolt marker is
+    /// 157.
+    ElevatorRevoltPlanIntroduced = 156,
+    /// After all four room-228 switches are pressed, helper sub_0678 sets this at the
+    /// start of the prisoner escape/Desian distraction scene. Room 228 restores the
+    /// opened scene layout; room 227 allows the lower elevator ascent to its upper
+    /// landing. The bit is set before the cinematic finishes.
+    PrisonerRevoltStarted = 157,
+    /// The first change to Sound ring mode calls sub_116F, which sets this before Lloyd,
+    /// Raine and Genis discuss the machinery resonating with the ring as a key. It gates
+    /// the introduction, separately from the actual ring mode.
+    SoundRingIntroductionStarted = 170,
+}
+
+[Field0228Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 7870 when this bit alone
+    /// is selected among 150..152; the passage level is Z 7970. The ascent after the
+    /// revolt and return from room 229 set it and clear 150. The original differing
+    /// platform/passage heights remain unchanged.
+    LowerElevatorUpperLandingSelected = 151,
+    /// All three lower-elevator restoration branches in Island Ranch 227 require this
+    /// bit clear. No recovered normal setter establishes a fourth landing; the debug
+    /// down-reset and return from room 228 clear it. The alias names only suppression of
+    /// actor/layout restoration, not a puzzle completion or reserved floor.
+    LowerElevatorRestoreSuppressed = 152,
+    /// After all four room-228 switches are pressed, helper sub_0678 sets this at the
+    /// start of the prisoner escape/Desian distraction scene. Room 228 restores the
+    /// opened scene layout; room 227 allows the lower elevator ascent to its upper
+    /// landing. The bit is set before the cinematic finishes.
+    PrisonerRevoltStarted = 157,
+    /// Accepting the Push the switch prompt for actor 300 sets bit 160, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch300Pressed = 160,
+    /// Accepting the Push the switch prompt for actor 301 sets bit 161, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch301Pressed = 161,
+    /// Accepting the Push the switch prompt for actor 302 sets bit 162, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch302Pressed = 162,
+    /// Accepting the Push the switch prompt for actor 303 sets bit 163, changes that
+    /// actor's node visibility and reduces its radius from 100 to 30. Entry restores it.
+    /// Each interaction checks all four switch bits and starts the prisoner revolt only
+    /// after all are set; declining leaves the bit clear.
+    Switch303Pressed = 163,
+}
+
+[Field0229Flag] {
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 3530 when this bit alone
+    /// is selected among 150..152. Its first ascent sets it; returning from 228 sets it
+    /// and clears 151/152. The zero selection restores the bottom landing. This is
+    /// platform position, not a floor-unlocked milestone.
+    LowerElevatorMiddleLandingSelected = 150,
+    /// Island Ranch 227 restores lower elevator actor 300 at Z 7870 when this bit alone
+    /// is selected among 150..152; the passage level is Z 7970. The ascent after the
+    /// revolt and return from room 229 set it and clear 150. The original differing
+    /// platform/passage heights remain unchanged.
+    LowerElevatorUpperLandingSelected = 151,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 10330 minus 100 when this
+    /// bit alone is selected among 153..155. Returns from 229/230 select this lower
+    /// landing; the ascent clears it in favor of 154. Debug upper reset clears all
+    /// three, while its jump preset sets 153.
+    UpperElevatorLowerLandingSelected = 153,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 12830 minus 100 when this
+    /// bit alone is selected among 153..155. Moving from either adjacent landing selects
+    /// it. Room 230 selects it only after all three distinct lock flags are set, before
+    /// returning through the middle passage.
+    UpperElevatorMiddleLandingSelected = 154,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 23360 minus 100 when this
+    /// bit alone is selected among 153..155. The ascent and return from room 232 select
+    /// it; descending clears it in favor of 154. It records a landing, not ranch
+    /// completion.
+    UpperElevatorUpperLandingSelected = 155,
+}
+
+[Field0230Flag, Field0232Flag] {
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 10330 minus 100 when this
+    /// bit alone is selected among 153..155. Returns from 229/230 select this lower
+    /// landing; the ascent clears it in favor of 154. Debug upper reset clears all
+    /// three, while its jump preset sets 153.
+    UpperElevatorLowerLandingSelected = 153,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 12830 minus 100 when this
+    /// bit alone is selected among 153..155. Moving from either adjacent landing selects
+    /// it. Room 230 selects it only after all three distinct lock flags are set, before
+    /// returning through the middle passage.
+    UpperElevatorMiddleLandingSelected = 154,
+    /// Island Ranch 227 restores upper elevator actor 301 at Z 23360 minus 100 when this
+    /// bit alone is selected among 153..155. The ascent and return from room 232 select
+    /// it; descending clears it in favor of 154. It records a landing, not ranch
+    /// completion.
+    UpperElevatorUpperLandingSelected = 155,
+}
+
+[Field0236Flag] {
+    /// Earth room 237's blocked-path scene has Lloyd say they cannot get past and Raine
+    /// suggest another way around, then sets this and removes trigger 1501. Entry
+    /// recreates that trigger only while clear and before quest step 22000. Room 236's
+    /// Gnomelette-3 dialogue tests the same mark for its chasm-specific reply. It
+    /// records noticing the detour, not collapsing the path or reaching Gnome.
+    ChasmDetourNoticed = 150,
+}
+
+[Field0237Flag] {
+    /// Earth room 237's blocked-path scene has Lloyd say they cannot get past and Raine
+    /// suggest another way around, then sets this and removes trigger 1501. Entry
+    /// recreates that trigger only while clear and before quest step 22000. Room 236's
+    /// Gnomelette-3 dialogue tests the same mark for its chasm-specific reply. It
+    /// records noticing the detour, not collapsing the path or reaching Gnome.
+    ChasmDetourNoticed = 150,
+    /// Gnomelette 3's synchronized-earthquake helper sets this before checking the ring
+    /// mode. With Earthquake selected, its retry loop requires the quest step not 24000
+    /// and this bit set. The successful collapse aftermath and declining Want to keep
+    /// going clear it. The wrong-ring branch returns without clearing it, so this is
+    /// permission for the challenge loop rather than proof that a timed attempt is
+    /// currently running or completed.
+    GnomeletteEarthquakeRetryEnabled = 199,
+}
+
+[Field0238Flag] {
+    /// The overworld entry for landmark 45 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 45. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Triet Desert and setting that region's separate
+    /// permanent mode flag(s). Entry/exit do not consume this selector, and the original
+    /// independent tests and duplicate registry keys remain. It is not a permanent
+    /// region-unlocked flag.
+    TrietDesertStoneMarkerSelected = 151,
+    /// The overworld entry for landmark 46 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 46. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Ossa Mountains and Izoold and setting that
+    /// region's separate permanent mode flag(s). Entry/exit do not consume this
+    /// selector, and the original independent tests and duplicate registry keys remain.
+    /// It is not a permanent region-unlocked flag.
+    OssaIzooldStoneMarkerSelected = 152,
+    /// The overworld entry for landmark 47 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 47. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Thoda and eastern Palmacosta and setting that
+    /// region's separate permanent mode flag(s). Entry/exit do not consume this
+    /// selector, and the original independent tests and duplicate registry keys remain.
+    /// It is not a permanent region-unlocked flag.
+    ThodaPalmacostaEastStoneMarkerSelected = 153,
+    /// The overworld entry for landmark 48 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 48. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Hakonesia Peak and northeastern Palmacosta and
+    /// setting that region's separate permanent mode flag(s). Entry/exit do not consume
+    /// this selector, and the original independent tests and duplicate registry keys
+    /// remain. It is not a permanent region-unlocked flag.
+    HakonesiaPalmacostaNortheastStoneMarkerSelected = 154,
+    /// The overworld entry for landmark 49 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 49. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Luin and Asgard and setting that region's separate
+    /// permanent mode flag(s). Entry/exit do not consume this selector, and the original
+    /// independent tests and duplicate registry keys remain. It is not a permanent
+    /// region-unlocked flag.
+    LuinAsgardStoneMarkerSelected = 155,
+    /// The overworld entry for landmark 50 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 50. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Katz Island and setting that region's separate
+    /// permanent mode flag(s). Entry/exit do not consume this selector, and the original
+    /// independent tests and duplicate registry keys remain. It is not a permanent
+    /// region-unlocked flag.
+    KatzIslandStoneMarkerSelected = 156,
+    /// The overworld entry for landmark 51 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 51. The stone interaction also tests this selection before
+    /// announcing Long-range Mode for Hima and western Luin and setting that region's
+    /// separate permanent mode flag(s). Entry/exit do not consume this selector, and the
+    /// original independent tests and duplicate registry keys remain. It is not a
+    /// permanent region-unlocked flag.
+    HimaLuinWestStoneMarkerSelected = 157,
+    /// The overworld entry for landmark 52 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 52. This value has no Long-range Mode unlock branch in the
+    /// stone interaction; the alias describes its observed return destination only.
+    /// Entry/exit do not consume this selector, and the original independent tests and
+    /// duplicate registry keys remain. It is not a permanent region-unlocked flag.
+    Landmark52ReturnSelected = 158,
+    /// The overworld entry for landmark 62 sets this before changing to shared field
+    /// 238. Both retained exit events with key 1000 independently test it and return to
+    /// overworld landmark 62. This value has no Long-range Mode unlock branch in the
+    /// stone interaction; the alias describes its observed return destination only.
+    /// Entry/exit do not consume this selector, and the original independent tests and
+    /// duplicate registry keys remain. It is not a permanent region-unlocked flag.
+    ExSkillTutorialReturnSelected = 159,
+}
+
+[Field0239Flag] {
+    /// Selects actor placement on entry and the return to Hima caravan landmark 55.
+    HimaCaravanReturnSelected = 194,
+    /// Selects actor placement on entry and the return to Lake Umacy caravan landmark 57.
+    LakeUmacyCaravanReturnSelected = 196,
+    /// Selects actor placement on entry and the return to Asgard caravan landmark 58.
+    AsgardCaravanReturnSelected = 197,
+}
+
+[Field0243Flag] {
+    /// Both exits test this to return to Nova's caravan at landmark 53.
+    NovasCaravan53ReturnSelected = 192,
+    /// World event 60 sets this before entry. Both exits use it to return to
+    /// Palmacosta caravan landmark 60. Hima's inn reminder reuses bit 199.
+    PalmacostaCaravanReturnSelected = 199,
+}
+
+[Field0250Flag] {
+    /// At story 1304000 the camp interaction with Colette plays its first conversation
+    /// about the broken birthday present and her loss of appetite only while this is
+    /// clear, then marks it. Entry clears all four conversation marks at that stage,
+    /// without clearing the shared affinity latch 164. Colette's repeat starts the next
+    /// scene and advances the story; the other companions retain shorter repeat replies.
+    /// This is the current camp conversation state, not a global story-completion flag.
+    ColetteBirthdayGiftConversationSeen = 160,
+    /// At story 1304000 the camp interaction with Genis plays its first conversation
+    /// about the tofu curry and Raine's cooking only while this is clear, then marks it.
+    /// Entry clears all four conversation marks at that stage, without clearing the
+    /// shared affinity latch 164. Colette's repeat starts the next scene and advances
+    /// the story; the other companions retain shorter repeat replies. This is the
+    /// current camp conversation state, not a global story-completion flag.
+    GenisTofuCurryConversationSeen = 161,
+    /// At story 1304000 the camp interaction with Kratos plays its first conversation
+    /// about Exspheres and Lloyd's parents only while this is clear, then marks it.
+    /// Entry clears all four conversation marks at that stage, without clearing the
+    /// shared affinity latch 164. Colette's repeat starts the next scene and advances
+    /// the story; the other companions retain shorter repeat replies. This is the
+    /// current camp conversation state, not a global story-completion flag.
+    KratosExsphereAndParentsConversationSeen = 162,
+    /// At story 1304000 the camp interaction with Raine plays its first conversation
+    /// about Colette's transformation into an angel only while this is clear, then marks
+    /// it. Entry clears all four conversation marks at that stage, without clearing the
+    /// shared affinity latch 164. Colette's repeat starts the next scene and advances
+    /// the story; the other companions retain shorter repeat replies. This is the
+    /// current camp conversation state, not a global story-completion flag.
+    RaineAngelTransformationConversationSeen = 163,
+    /// One shared latch gates the camp's first affinity adjustment: Colette +60; Genis
+    /// choice 1 +60 or choice 2 -60; Kratos choice 1 +60 or choice 2 +120; Raine choice
+    /// 1 +60. Raine choice 2 neither adjusts affinity nor claims the latch. The four
+    /// individual conversation marks are independent, and entry clears those at story
+    /// 1304000 without clearing this latch. Preserve the negative adjustment and the
+    /// branch that leaves eligibility available; this is not an unconditional
+    /// first-conversation bonus.
+    CampConversationAffinityAdjustmentClaimed = 164,
+}
+
+[Field0252Flag, Field0253Flag] {
+    /// After defeating the pass-code guard in room 261, this bit records THE POWER OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodePowerOfAcquired = 170,
+    /// After defeating the pass-code guard in room 261, this bit records MANA IS when
+    /// that guard is defeated 2nd. The three guards choose their supplied phrase from
+    /// the previously acquired groups; the password depends on defeat order. Orochi in
+    /// 252 repeats the exact phrase from this bit, and terminal 254 compares it with the
+    /// separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeManaIsAcquired = 171,
+    /// After defeating the pass-code guard in room 261, this bit records THE WHISPERING
+    /// OF THE GIANT TREE when that guard is defeated 3rd. The three guards choose
+    /// their supplied phrase from the previously acquired groups; the password depends
+    /// on defeat order. Orochi in 252 repeats the exact phrase from this bit, and
+    /// terminal 254 compares it with the separate current-selection bits 180..188. A
+    /// phrase acquired is not a phrase selected or a door unlocked.
+    PassCodeWhisperingOfGiantTreeAcquired = 172,
+    /// After defeating the pass-code guard in room 264, this bit records THE LIFE OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeLifeOfAcquired = 173,
+    /// After defeating the pass-code guard in room 264, this bit records THE SEED IS
+    /// when that guard is defeated 2nd. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeSeedIsAcquired = 174,
+    /// After defeating the pass-code guard in room 264, this bit records THE RADIANCE OF
+    /// LIFE when that guard is defeated 3rd. The three guards choose their supplied
+    /// phrase from the previously acquired groups; the password depends on defeat order.
+    /// Orochi in 252 repeats the exact phrase from this bit, and terminal 254 compares
+    /// it with the separate current-selection bits 180..188. A phrase acquired is not a
+    /// phrase selected or a door unlocked.
+    PassCodeRadianceOfLifeAcquired = 175,
+    /// After defeating the pass-code guard in room 253, this bit records THE LIGHT OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeLightOfAcquired = 176,
+    /// After defeating the pass-code guard in room 253, this bit records THE STAR IS
+    /// when that guard is defeated 2nd. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeStarIsAcquired = 177,
+    /// After defeating the pass-code guard in room 253, this bit records THE FOUNDATION
+    /// OF THE WORLD when that guard is defeated 3rd. The three guards choose their
+    /// supplied phrase from the previously acquired groups; the password depends on
+    /// defeat order. Orochi in 252 repeats the exact phrase from this bit, and terminal
+    /// 254 compares it with the separate current-selection bits 180..188. A phrase
+    /// acquired is not a phrase selected or a door unlocked.
+    PassCodeFoundationOfWorldAcquired = 178,
+}
+
+[
+    /// Known uses of shared session bits in Tethe'alla Base 0254.
+    /// Unidentified bits 152 and 153 occur in the All flags ON/OFF debug choices.
+    /// No gameplay reader has been recovered in this image; they remain numeric.
+    Field0254Flag,
+] {
+    /// The room-254 lift helper records the upper landing selection for lift actor 150
+    /// before moving it. Its two passenger levels are Z 2560 and 5860; the collision
+    /// actor is placed 100 below the selected level. Entry restores that position and
+    /// the corresponding scenery translation. Set selects the upper landing and clear
+    /// selects the lower landing.
+    Lift150UpperLandingSelected = 160,
+    /// The room-254 lift helper records the lower landing selection for lift actor 151
+    /// before moving it. Its two passenger levels are Z 460 and 2560; the collision
+    /// actor is placed 100 below the selected level. Entry restores that position and
+    /// the corresponding scenery translation. This lift has inverted polarity: set
+    /// selects the lower landing and clear selects the upper landing. Its operation also
+    /// requires the distinct orb-target-45 flag.
+    Lift151LowerLandingSelected = 161,
+    /// The room-254 lift helper records the upper landing selection for lift actor 152
+    /// before moving it. Its two passenger levels are Z 10 and 460; the collision actor
+    /// is placed 100 below the selected level. Entry restores that position and the
+    /// corresponding scenery translation. Set selects the upper landing and clear
+    /// selects the lower landing. Preserve the original mismatch: entry translates the
+    /// scenery node by 460, while the raising helper translates it by 450; both place
+    /// the lift collision at Z 360. Its helper also checks story stage 12203100 before
+    /// allowing operation.
+    Lift152UpperLandingSelected = 162,
+    /// The room-254 lift helper records the upper landing selection for lift actor 153
+    /// before moving it. Its two passenger levels are Z 10 and 2560; the collision actor
+    /// is placed 100 below the selected level. Entry restores that position and the
+    /// corresponding scenery translation. Set selects the upper landing and clear
+    /// selects the lower landing. Its helper also checks story stage 12203200 before
+    /// allowing operation.
+    Lift153UpperLandingSelected = 163,
+    /// After defeating the pass-code guard in room 261, this bit records THE POWER OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodePowerOfAcquired = 170,
+    /// After defeating the pass-code guard in room 261, this bit records MANA IS when
+    /// that guard is defeated 2nd. The three guards choose their supplied phrase from
+    /// the previously acquired groups; the password depends on defeat order. Orochi in
+    /// 252 repeats the exact phrase from this bit, and terminal 254 compares it with the
+    /// separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeManaIsAcquired = 171,
+    /// After defeating the pass-code guard in room 261, this bit records THE WHISPERING
+    /// OF THE GIANT TREE when that guard is defeated 3rd. The three guards choose
+    /// their supplied phrase from the previously acquired groups; the password depends
+    /// on defeat order. Orochi in 252 repeats the exact phrase from this bit, and
+    /// terminal 254 compares it with the separate current-selection bits 180..188. A
+    /// phrase acquired is not a phrase selected or a door unlocked.
+    PassCodeWhisperingOfGiantTreeAcquired = 172,
+    /// After defeating the pass-code guard in room 264, this bit records THE LIFE OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeLifeOfAcquired = 173,
+    /// After defeating the pass-code guard in room 264, this bit records THE SEED IS
+    /// when that guard is defeated 2nd. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeSeedIsAcquired = 174,
+    /// After defeating the pass-code guard in room 264, this bit records THE RADIANCE OF
+    /// LIFE when that guard is defeated 3rd. The three guards choose their supplied
+    /// phrase from the previously acquired groups; the password depends on defeat order.
+    /// Orochi in 252 repeats the exact phrase from this bit, and terminal 254 compares
+    /// it with the separate current-selection bits 180..188. A phrase acquired is not a
+    /// phrase selected or a door unlocked.
+    PassCodeRadianceOfLifeAcquired = 175,
+    /// After defeating the pass-code guard in room 253, this bit records THE LIGHT OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeLightOfAcquired = 176,
+    /// After defeating the pass-code guard in room 253, this bit records THE STAR IS
+    /// when that guard is defeated 2nd. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeStarIsAcquired = 177,
+    /// After defeating the pass-code guard in room 253, this bit records THE FOUNDATION
+    /// OF THE WORLD when that guard is defeated 3rd. The three guards choose their
+    /// supplied phrase from the previously acquired groups; the password depends on
+    /// defeat order. Orochi in 252 repeats the exact phrase from this bit, and terminal
+    /// 254 compares it with the separate current-selection bits 180..188. A phrase
+    /// acquired is not a phrase selected or a door unlocked.
+    PassCodeFoundationOfWorldAcquired = 178,
+    /// Terminal 220 records this for the 1st pass-code prompt when the player chooses
+    /// THE POWER OF. Validation compares the selection with acquired phrase bit 170, not
+    /// a fixed room/order answer. Success, incorrect-code and cancellation paths clear
+    /// all selection bits 180..188. The original independent flag tests and control flow
+    /// remain intact.
+    PassCodePowerOfSelected = 180,
+    /// Terminal 220 records this for the 1st pass-code prompt when the player chooses
+    /// THE LIFE OF. Validation compares the selection with acquired phrase bit 173, not
+    /// a fixed room/order answer. Success, incorrect-code and cancellation paths clear
+    /// all selection bits 180..188. The original independent flag tests and control flow
+    /// remain intact.
+    PassCodeLifeOfSelected = 181,
+    /// Terminal 220 records this for the 1st pass-code prompt when the player chooses
+    /// THE LIGHT OF. Validation compares the selection with acquired phrase bit 176, not
+    /// a fixed room/order answer. Success, incorrect-code and cancellation paths clear
+    /// all selection bits 180..188. The original independent flag tests and control flow
+    /// remain intact.
+    PassCodeLightOfSelected = 182,
+    /// Terminal 220 records this for the 2nd pass-code prompt when the player chooses
+    /// MANA IS. Validation compares the selection with acquired phrase bit 171, not a
+    /// fixed room/order answer. Success, incorrect-code and cancellation paths clear all
+    /// selection bits 180..188. The original independent flag tests and control flow
+    /// remain intact.
+    PassCodeManaIsSelected = 183,
+    /// Terminal 220 records this for the 2nd pass-code prompt when the player chooses
+    /// THE SEED IS. Validation compares the selection with acquired phrase bit 174, not
+    /// a fixed room/order answer. Success, incorrect-code and cancellation paths clear
+    /// all selection bits 180..188. The original independent flag tests and control flow
+    /// remain intact.
+    PassCodeSeedIsSelected = 184,
+    /// Terminal 220 records this for the 2nd pass-code prompt when the player chooses
+    /// THE STAR IS. Validation compares the selection with acquired phrase bit 177, not
+    /// a fixed room/order answer. Success, incorrect-code and cancellation paths clear
+    /// all selection bits 180..188. The original independent flag tests and control flow
+    /// remain intact.
+    PassCodeStarIsSelected = 185,
+    /// Terminal 220 records this for the 3rd pass-code prompt when the player chooses
+    /// THE WHISPERING OF THE GIANT TREE. Validation compares the selection with acquired
+    /// phrase bit 172, not a fixed room/order answer. Success, incorrect-code and
+    /// cancellation paths clear all selection bits 180..188. The original independent
+    /// flag tests and control flow remain intact.
+    PassCodeWhisperingOfGiantTreeSelected = 186,
+    /// Terminal 220 records this for the 3rd pass-code prompt when the player chooses
+    /// THE RADIANCE OF LIFE. Validation compares the selection with acquired phrase bit
+    /// 175, not a fixed room/order answer. Success, incorrect-code and cancellation
+    /// paths clear all selection bits 180..188. The original independent flag tests and
+    /// control flow remain intact.
+    PassCodeRadianceOfLifeSelected = 187,
+    /// Terminal 220 records this for the 3rd pass-code prompt when the player chooses
+    /// THE FOUNDATION OF THE WORLD. Validation compares the selection with acquired
+    /// phrase bit 178, not a fixed room/order answer. Success, incorrect-code and
+    /// cancellation paths clear all selection bits 180..188. The original independent
+    /// flag tests and control flow remain intact.
+    PassCodeFoundationOfWorldSelected = 188,
+    /// The terminal sets this only on the successful pass-code path, after clearing the
+    /// nine current-selection bits and immediately before removing blocker 230 and
+    /// sliding the two door panels by -100/+100 X. Entry restores the opened panels and
+    /// omits the blocker. It is distinct from merely acquiring all three code phrases.
+    PassCodeDoorUnlockStarted = 189,
+}
+
+[Field0257Flag] {
+    /// The passage from room 257 sets this immediately before entering block room 265.
+    /// Both room-265 exits clear it along with the other entry marker. Room 265 reads it
+    /// to restore block actor 200 at (975,20,0) when set, versus (-975,920,0) when
+    /// clear.
+    BlockRoomEntryFrom0257Marked = 155,
+}
+
+[Field0260Flag] {
+    /// The passage from room 260 sets this immediately before entering block room 265.
+    /// Both room-265 exits clear it along with the other entry marker. No recovered
+    /// reader uses bit 156 to select a second layout; the alias records only its
+    /// explicit entry provenance, not an unproven camera or puzzle effect.
+    BlockRoomEntryFrom0260Marked = 156,
+}
+
+[Field0261Flag, Field0264Flag] {
+    /// After defeating the pass-code guard in room 261, this bit records THE POWER OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodePowerOfAcquired = 170,
+    /// After defeating the pass-code guard in room 261, this bit records MANA IS when
+    /// that guard is defeated 2nd. The three guards choose their supplied phrase from
+    /// the previously acquired groups; the password depends on defeat order. Orochi in
+    /// 252 repeats the exact phrase from this bit, and terminal 254 compares it with the
+    /// separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeManaIsAcquired = 171,
+    /// After defeating the pass-code guard in room 261, this bit records THE WHISPERING
+    /// OF THE GIANT TREE when that guard is defeated 3rd. The three guards choose
+    /// their supplied phrase from the previously acquired groups; the password depends
+    /// on defeat order. Orochi in 252 repeats the exact phrase from this bit, and
+    /// terminal 254 compares it with the separate current-selection bits 180..188. A
+    /// phrase acquired is not a phrase selected or a door unlocked.
+    PassCodeWhisperingOfGiantTreeAcquired = 172,
+    /// After defeating the pass-code guard in room 264, this bit records THE LIFE OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeLifeOfAcquired = 173,
+    /// After defeating the pass-code guard in room 264, this bit records THE SEED IS
+    /// when that guard is defeated 2nd. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeSeedIsAcquired = 174,
+    /// After defeating the pass-code guard in room 264, this bit records THE RADIANCE OF
+    /// LIFE when that guard is defeated 3rd. The three guards choose their supplied
+    /// phrase from the previously acquired groups; the password depends on defeat order.
+    /// Orochi in 252 repeats the exact phrase from this bit, and terminal 254 compares
+    /// it with the separate current-selection bits 180..188. A phrase acquired is not a
+    /// phrase selected or a door unlocked.
+    PassCodeRadianceOfLifeAcquired = 175,
+    /// After defeating the pass-code guard in room 253, this bit records THE LIGHT OF
+    /// when that guard is defeated 1st. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeLightOfAcquired = 176,
+    /// After defeating the pass-code guard in room 253, this bit records THE STAR IS
+    /// when that guard is defeated 2nd. The three guards choose their supplied phrase
+    /// from the previously acquired groups; the password depends on defeat order. Orochi
+    /// in 252 repeats the exact phrase from this bit, and terminal 254 compares it with
+    /// the separate current-selection bits 180..188. A phrase acquired is not a phrase
+    /// selected or a door unlocked.
+    PassCodeStarIsAcquired = 177,
+    /// After defeating the pass-code guard in room 253, this bit records THE FOUNDATION
+    /// OF THE WORLD when that guard is defeated 3rd. The three guards choose their
+    /// supplied phrase from the previously acquired groups; the password depends on
+    /// defeat order. Orochi in 252 repeats the exact phrase from this bit, and terminal
+    /// 254 compares it with the separate current-selection bits 180..188. A phrase
+    /// acquired is not a phrase selected or a door unlocked.
+    PassCodeFoundationOfWorldAcquired = 178,
+}
+
+[Field0265Flag] {
+    /// The passage from room 257 sets this immediately before entering block room 265.
+    /// Both room-265 exits clear it along with the other entry marker. Room 265 reads it
+    /// to restore block actor 200 at (975,20,0) when set, versus (-975,920,0) when
+    /// clear.
+    BlockRoomEntryFrom0257Marked = 155,
+    /// The passage from room 260 sets this immediately before entering block room 265.
+    /// Both room-265 exits clear it along with the other entry marker. No recovered
+    /// reader uses bit 156 to select a second layout; the alias records only its
+    /// explicit entry provenance, not an unproven camera or puzzle effect.
+    BlockRoomEntryFrom0260Marked = 156,
+}
+
+[Field0267Flag] {
+    /// Before the electric-orb passage is enabled, room 268's battle handler on result 1
+    /// sets this and returns Lloyd to room 267 at (2252,1082,0). Room 267 entry calls
+    /// the dialogue I'd better avoid fighting alone, then clears the request. This is a
+    /// pending reminder, separate from the result-3 recapture that resets the story and
+    /// cell door.
+    AvoidFightingAloneReminderPending = 153,
+    /// Room 268's guard puzzle requires both pad counters above 2 with the Electric Orb
+    /// ring. Its solution sets this before the opening animation, disables the guards
+    /// temporarily, removes blocker 200 and creates passage 7010 to room 269. While set
+    /// it also selects ordinary battle handling instead of solo recapture logic and
+    /// enables that passage/camera layout before story 1105200. Entries in 267/269
+    /// consume it only at story 1105100, advancing to 1105200; later layout access
+    /// follows story progression independently.
+    ElectricOrbPassageEnabled = 154,
+    /// Prison room 267 restores cell-door scenery track 0 when this is set; while clear
+    /// it creates interaction 300 and collision blocker 200. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent. Hitting the guard during Lloyd's escape opens this first door too.
+    /// Room 268's result-3 recapture resets the story to 1101000, restores the Fire ring
+    /// and clears only this cell-door mark before returning Lloyd to his cell.
+    Cell300Open = 173,
+    /// Prison room 267 restores cell-door scenery track 1 when this is set; while clear
+    /// it creates interaction 301 and collision blocker 202. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent.
+    Cell301Open = 174,
+    /// Prison room 267 restores cell-door scenery track 2 when this is set; while clear
+    /// it creates interaction 302 and collision blocker 204. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent.
+    Cell302Open = 175,
+}
+
+[Field0268Flag] {
+    /// Before the electric-orb passage is enabled, room 268's battle handler on result 1
+    /// sets this and returns Lloyd to room 267 at (2252,1082,0). Room 267 entry calls
+    /// the dialogue I'd better avoid fighting alone, then clears the request. This is a
+    /// pending reminder, separate from the result-3 recapture that resets the story and
+    /// cell door.
+    AvoidFightingAloneReminderPending = 153,
+    /// Room 268's guard puzzle requires both pad counters above 2 with the Electric Orb
+    /// ring. Its solution sets this before the opening animation, disables the guards
+    /// temporarily, removes blocker 200 and creates passage 7010 to room 269. While set
+    /// it also selects ordinary battle handling instead of solo recapture logic and
+    /// enables that passage/camera layout before story 1105200. Entries in 267/269
+    /// consume it only at story 1105100, advancing to 1105200; later layout access
+    /// follows story progression independently.
+    ElectricOrbPassageEnabled = 154,
+    /// Changing the ring to SylvarantElectricOrb calls the introduction only while this
+    /// is clear; the helper sets it before Lloyd explains that the fire changed into
+    /// electricity and may stop the machines (messages 195..200). The same shared bit is
+    /// subsequently used as Cycle Lock rotation component 45 in other rooms; this
+    /// field-local alias describes the introduction switch and must not leak to those
+    /// rotation reads.
+    ElectricOrbIntroductionStarted = 160,
+    /// Prison room 267 restores cell-door scenery track 0 when this is set; while clear
+    /// it creates interaction 300 and collision blocker 200. That interaction opens the
+    /// cell, sets this mark and removes the interaction/blocker. The three doors remain
+    /// independent. Hitting the guard during Lloyd's escape opens this first door too.
+    /// Room 268's result-3 recapture resets the story to 1101000, restores the Fire ring
+    /// and clears only this cell-door mark before returning Lloyd to his cell.
+    Cell300Open = 173,
+}
+
+[Field0269Flag] {
+    /// Room 268's guard puzzle requires both pad counters above 2 with the Electric Orb
+    /// ring. Its solution sets this before the opening animation, disables the guards
+    /// temporarily, removes blocker 200 and creates passage 7010 to room 269. While set
+    /// it also selects ordinary battle handling instead of solo recapture logic and
+    /// enables that passage/camera layout before story 1105200. Entries in 267/269
+    /// consume it only at story 1105100, advancing to 1105200; later layout access
+    /// follows story progression independently.
+    ElectricOrbPassageEnabled = 154,
+    /// The room-270 Cycle Lock encoder/decoder stores a packed rotation using bit
+    /// contributions -45/-90/-180 degrees; this bit contributes -45. Room 269
+    /// initializes [160,161,162] to [0,1,0] (-90 degrees) before entry; room 275
+    /// initializes [1,1,1] (-315 degrees). Side rooms 271/272/273 test the same stored
+    /// orientation, including retained empty branches; room 271 creates its 1500-Gald
+    /// chest for [160,161,162] = [1,0,0] (-45 degrees). Keep all original tests, even
+    /// those with empty bodies. This is not a separate unlocked passage or the room-268
+    /// Electric Orb introduction.
+    CycleLockRotationBit45 = 160,
+    /// The room-270 Cycle Lock encoder/decoder stores a packed rotation using bit
+    /// contributions -45/-90/-180 degrees; this bit contributes -90. Room 269
+    /// initializes [160,161,162] to [0,1,0] (-90 degrees) before entry; room 275
+    /// initializes [1,1,1] (-315 degrees). Side rooms 271/272/273 test the same stored
+    /// orientation, including retained empty branches; room 271 creates its 1500-Gald
+    /// chest for [160,161,162] = [1,0,0] (-45 degrees). Keep all original tests, even
+    /// those with empty bodies. This is not a separate unlocked passage or the room-268
+    /// Electric Orb introduction.
+    CycleLockRotationBit90 = 161,
+    /// The room-270 Cycle Lock encoder/decoder stores a packed rotation using bit
+    /// contributions -45/-90/-180 degrees; this bit contributes -180. Room 269
+    /// initializes [160,161,162] to [0,1,0] (-90 degrees) before entry; room 275
+    /// initializes [1,1,1] (-315 degrees). Side rooms 271/272/273 test the same stored
+    /// orientation, including retained empty branches; room 271 creates its 1500-Gald
+    /// chest for [160,161,162] = [1,0,0] (-45 degrees). Keep all original tests, even
+    /// those with empty bodies. This is not a separate unlocked passage or the room-268
+    /// Electric Orb introduction.
+    CycleLockRotationBit180 = 162,
+    /// At story 2404000 the exit from room 269 to room 278 sets this. Room 278 entry at
+    /// that same story stage tests it before the Rheaird departure scene: Lloyd
+    /// identifies the craft, Sheena urges haste, and the scene advances to 2405000 and
+    /// sets the separate RheairdsAvailable flag. The mark itself is not cleared there;
+    /// preserve the story-stage guard rather than converting it into a permanently
+    /// acquired-craft flag.
+    RheairdDepartureFrom0269Marked = 190,
+}
+
+[Field0270Flag] {
+    /// The Cycle Lock encoder sub_2191 and decoder sub_226F store the room rotation in
+    /// three bits with contributions -45, -90 and -180 degrees. This bit contributes -45
+    /// degrees; all eight combinations map to 0 through -315 in 45-degree steps. Entry
+    /// attaches the scenery at that decoded angle, and exits depend on the same angle.
+    /// This is a packed rotation component, not an absolute-angle flag or permanent
+    /// unlocked door.
+    CycleLockRotationBit45 = 160,
+    /// The Cycle Lock encoder sub_2191 and decoder sub_226F store the room rotation in
+    /// three bits with contributions -45, -90 and -180 degrees. This bit contributes -90
+    /// degrees; all eight combinations map to 0 through -315 in 45-degree steps. Entry
+    /// attaches the scenery at that decoded angle, and exits depend on the same angle.
+    /// This is a packed rotation component, not an absolute-angle flag or permanent
+    /// unlocked door.
+    CycleLockRotationBit90 = 161,
+    /// The Cycle Lock encoder sub_2191 and decoder sub_226F store the room rotation in
+    /// three bits with contributions -45, -90 and -180 degrees. This bit contributes
+    /// -180 degrees; all eight combinations map to 0 through -315 in 45-degree steps.
+    /// Entry attaches the scenery at that decoded angle, and exits depend on the same
+    /// angle. This is a packed rotation component, not an absolute-angle flag or
+    /// permanent unlocked door.
+    CycleLockRotationBit180 = 162,
+}
 }
