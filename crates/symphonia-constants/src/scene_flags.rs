@@ -2097,4 +2097,568 @@ scene_flags! { visit_scene_flags;
     RegalColiseumDebutEntrantSelected = 176,
     PreseaColiseumDebutEntrantSelected = 177,
 }
+
+[Field0392Flag] {
+    /// Solo beginner and intermediate results in Meltokio 392 set this before returning
+    /// to town. Room 380 checks coliseum, Zelos and story requirements for the Tokunaga
+    /// and Seles follow-ups, then clears the bit even if no scene plays. Permanent
+    /// class-clear flags are separate.
+    ColiseumSoloResultEntryCheckPending = 1700,
+}
+
+[Field0399Flag] {
+    /// The right upstairs door in Meltokio 399 sets this before entering room 400.
+    /// Entry selects the scenery and exit. Leaving clears the mark and returns to 399
+    /// at (292,396,425). Right and left follow local X. Each door's flag is checked
+    /// independently.
+    UpstairsRightRoomSelected = 180,
+    /// The left upstairs door in Meltokio 399 sets this before entering room 400. Entry
+    /// selects the scenery and exit. Leaving clears the mark and returns to 399 at
+    /// (-287,396,425). Right and left follow local X. Each door's flag is checked
+    /// independently. The Kate/Zelos prejudice conversation also requires this mark
+    /// along with its quest and party conditions. That scene and an unused return path
+    /// both clear it before returning. The permanent conversation mark is separate.
+    UpstairsLeftRoomSelected = 181,
+    ColetteBanquetTerraceCompanionSelected = 1700,
+    GenisBanquetTerraceCompanionSelected = 1701,
+    RaineBanquetTerraceCompanionSelected = 1702,
+    SheenaBanquetTerraceCompanionSelected = 1703,
+    ZelosBanquetTerraceCompanionSelected = 1704,
+    PreseaBanquetTerraceCompanionSelected = 1705,
+    RegalBanquetTerraceCompanionSelected = 1706,
+    /// Awards FairLady.
+    ColetteBanquetTitleConversationSeen = 1707,
+    /// Awards EasterSunday.
+    GenisBanquetTitleConversationSeen = 1708,
+    /// Awards GlamorousBeauty.
+    RaineBanquetTitleConversationSeen = 1709,
+    /// Awards YouLookGreat.
+    SheenaBanquetTitleConversationSeen = 1710,
+    /// Awards Narcissist.
+    ZelosBanquetTitleConversationSeen = 1711,
+    /// Awards LittleMadam.
+    PreseaBanquetTitleConversationSeen = 1712,
+    /// Awards Dandy.
+    RegalBanquetTitleConversationSeen = 1713,
+}
+
+[Field0400Flag] {
+    /// The right upstairs door in Meltokio 399 sets this before entering room 400.
+    /// Entry selects the scenery and exit. Leaving clears the mark and returns to 399
+    /// at (292,396,425). Right and left follow local X. Each door's flag is checked
+    /// independently.
+    UpstairsRightRoomSelected = 180,
+    /// The left upstairs door in Meltokio 399 sets this before entering room 400. Entry
+    /// selects the scenery and exit. Leaving clears the mark and returns to 399 at
+    /// (-287,396,425). Right and left follow local X. Each door's flag is checked
+    /// independently. The Kate/Zelos prejudice conversation also requires this mark
+    /// along with its quest and party conditions. That scene and an unused return path
+    /// both clear it before returning. The permanent conversation mark is separate.
+    UpstairsLeftRoomSelected = 181,
+}
+
+[Field0401Flag, Field0402Flag] {
+    /// Meltokio 401/402 choose a banquet terrace companion explicitly or by highest
+    /// affinity. Bits 1700..1706 select the terrace scene. Room 402 omits that
+    /// companion from ordinary hall actors. The eighth selection branch also awards
+    /// Kratos affinity.
+    ColetteBanquetTerraceCompanionSelected = 1700,
+    GenisBanquetTerraceCompanionSelected = 1701,
+    RaineBanquetTerraceCompanionSelected = 1702,
+    SheenaBanquetTerraceCompanionSelected = 1703,
+    ZelosBanquetTerraceCompanionSelected = 1704,
+    PreseaBanquetTerraceCompanionSelected = 1705,
+    RegalBanquetTerraceCompanionSelected = 1706,
+    /// The first outfit conversation awards a title and sets its bit (1707..1713)
+    /// for repeat dialogue. The aftermath in 399 clears both groups independently
+    /// of permanent title ownership.
+    /// Awards FairLady.
+    ColetteBanquetTitleConversationSeen = 1707,
+    /// Awards EasterSunday.
+    GenisBanquetTitleConversationSeen = 1708,
+    /// Awards GlamorousBeauty.
+    RaineBanquetTitleConversationSeen = 1709,
+    /// Awards YouLookGreat.
+    SheenaBanquetTitleConversationSeen = 1710,
+    /// Awards Narcissist.
+    ZelosBanquetTitleConversationSeen = 1711,
+    /// Awards LittleMadam.
+    PreseaBanquetTitleConversationSeen = 1712,
+    /// Awards Dandy.
+    RegalBanquetTitleConversationSeen = 1713,
+}
+
+[Field0411Flag] {
+    /// Room 411's event-test choice also sets this bit and sets KateRescueRoute to
+    /// 5000, leaving the other entrant bits unchanged.
+    LloydColiseumDebutEntrantSelected = 170,
+    ColetteColiseumDebutEntrantSelected = 171,
+    GenisColiseumDebutEntrantSelected = 172,
+    RaineColiseumDebutEntrantSelected = 173,
+    SheenaColiseumDebutEntrantSelected = 174,
+    ZelosColiseumDebutEntrantSelected = 175,
+    RegalColiseumDebutEntrantSelected = 176,
+    PreseaColiseumDebutEntrantSelected = 177,
+}
+
+[Field0412Flag] {
+    /// Ring-contact actor 200 toggles this cable-switch state and separately sets the
+    /// permanent ToizeMineCartSwitchDiscovered flag. Entry restores the switch pose.
+    /// When set, lift actor 101 takes the extra curved branch to (3004,3450,-150) and
+    /// back before continuing its normal loop; when clear that detour is skipped.
+    /// Dialogue 31/35/40 describes the split lift cable, old tunnel and lever. This is
+    /// the current route setting, not discovery or a permanently opened route.
+    Lift101BranchDetourEnabled = 150,
+    /// Interaction with control actor 202 toggles this, light node moa_d00_light00 and
+    /// rotating actor 203. Entry and the toggle both restore the same lift-101 duration
+    /// table: clear uses 325/60/60/162/162/60/60/275/275/325, set uses
+    /// 108/20/20/54/54/20/20/91/91/108. Preserve these exact rounded durations rather
+    /// than deriving them by division. The route bit 150 is independent.
+    Lift101FastModeEnabled = 151,
+}
+
+[Field0413Flag] {
+    /// Room 413 entry sets scenery node moa_d01_light00 visible exactly when this bit is
+    /// set and pauses control actor 105 while clear. Its interaction toggles the same
+    /// node, actor animation and bit. This is that tunnel light/control state; the
+    /// boulder trap, bombed obstacles and treasure milestones use separate flags.
+    TunnelLight00Enabled = 152,
+    /// Room 413 entry sets scenery node moa_d01_light01 visible exactly when this bit is
+    /// set and pauses control actor 106 while clear. Its interaction toggles the same
+    /// node, actor animation and bit. This is that tunnel light/control state; the
+    /// boulder trap, bombed obstacles and treasure milestones use separate flags.
+    TunnelLight01Enabled = 153,
+}
+
+[Field0425Flag] {
+    /// The two story-11806000 approach triggers select the same Papal Knight
+    /// confrontation. Record 5999 at Z 626/627 sets this for the lower staging with
+    /// Lloyd at Z 628; record 5998 at Z 807 clears it for the upper staging with Lloyd
+    /// at Z 807. This bit controls the camera and party placement. Battle victory and
+    /// Presea's awakening are separate.
+    PapalKnightSceneLowerApproachSelected = 170,
+}
+
+[Field0434Flag] {
+    /// Record 301 denies knowing the child. On first inquiry it sets
+    /// the side event counter to 130001 even if the counter was higher.
+    LostChildDenialAtRecord301Heard = 1701,
+    /// Record 302 objects to the child approaching the merchandise.
+    /// Only the first inquiry increments the side event counter.
+    LostChildProductsComplaintHeard = 1702,
+    /// Record 203 asks the party to leave. Only the first inquiry
+    /// increments the side event counter.
+    LostChildDismissalAtRecord203Heard = 1703,
+    /// Record 20 remarks on the child's appearance. Only the first
+    /// inquiry increments the side event counter.
+    LostChildDirtyChildRemarkHeard = 1704,
+    /// Record 21 asks whether the child has ever bathed. Only the first
+    /// inquiry increments the side event counter.
+    LostChildBathComplaintHeard = 1705,
+    /// Record 22 questions the child's permission to enter. Only the first
+    /// inquiry increments the side event counter.
+    LostChildEntryPermissionQuestionHeard = 1706,
+    /// Record 23 complains about the smell. Only the first inquiry
+    /// increments the side event counter.
+    LostChildOdorComplaintHeard = 1707,
+    /// Record 24 denies knowing the child's mother. Only the first
+    /// inquiry increments the side event counter.
+    LostChildMotherInquiryHeard = 1708,
+    /// Record 25 warns the child against entering the Academy. Only
+    /// the first inquiry increments the side event counter.
+    LostChildAcademyEntryWarningHeard = 1709,
+}
+
+[Field0436Flag] {
+    /// Records 58 and 59 share this response demanding the party take
+    /// the child away. Only the first inquiry increments the side event counter.
+    LostChildTakeHimAwayRemarkHeard = 1710,
+    /// Record 20 suggests asking someone poor. Only the first inquiry
+    /// increments the side event counter.
+    LostChildAskSomeonePoorRemarkHeard = 1711,
+    /// Record 21 increments the side event counter for its Meltokio-slums remark while
+    /// bit 1712 is clear. It then sets 1713, leaving 1712 clear so the remark can count
+    /// again.
+    LostChildSlumsRemarkCountSuppressed = 1712,
+    /// Record 21 sets 1713 after testing 1712. This suppresses the
+    /// increment for the library-entry refusal in room 445.
+    LibraryInquiryCountSuppressionMarked = 1713,
+}
+
+[Field0437Flag] {
+    /// Sybak uses shared hall resource 438 for different layouts. This mode selects the
+    /// lower entrance to room 437 at (-476,-347,2), room-439 door variants, and the
+    /// passage to the hall selected by 163. Hall entry restores its own scenery, NPC
+    /// group and passage records without consuming the selector. The relevant outer exit
+    /// clears it; transitions between the 161/163 halls set one and clear the other. The
+    /// 6003 transition is blocked at early story stages 10406000/10406500, so retain
+    /// those guards and all independent mode tests.
+    HallTo0437LowerSelected = 161,
+    /// Sybak uses shared hall resource 438 for different layouts. This mode selects the
+    /// upper entrance to room 437 at (-482,367,525) and room-440 door variants. Hall
+    /// entry restores its own scenery, NPC group and passage records without consuming
+    /// the selector. The relevant outer exit clears it; transitions between the 161/163
+    /// halls set one and clear the other. The 6003 transition is blocked at early story
+    /// stages 10406000/10406500, so retain those guards and all independent mode tests.
+    HallTo0437UpperSelected = 162,
+    /// Door event 6011 in hall 438 sets this before entering room 439. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (85,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate. The initial scholar-guided Key Crest
+    /// visit from room 437 selects this variant together with hall bit 161. Room 439
+    /// also checks it before playing its story scene.
+    Room0439CenterDoorSelected = 172,
+}
+
+[Field0438Flag] {
+    /// Selects the lower entrance to room 437 at (-476,-347,2), room-439 door
+    /// variants, and the passage to the hall selected by 163.
+    HallTo0437LowerSelected = 161,
+    /// Selects the upper entrance to room 437 at (-482,367,525) and room-440 door
+    /// variants.
+    HallTo0437UpperSelected = 162,
+    /// Selects room 442 at (1065,9,400), room-441 door variants, and the passage to
+    /// the hall selected by 161.
+    HallTo0442Selected = 163,
+    /// Event 6010 enters 439 and returns to (956,65,2). This variant also contains
+    /// the Zircon storage pickup, gated by its separate story/unlock and inventory
+    /// checks.
+    Room0439RightDoorSelected = 171,
+    /// Event 6011 enters 439 and returns to (85,65,2). The initial scholar-guided
+    /// Key Crest visit from room 437 directly selects this variant together with
+    /// hall bit 161; room 439 also tests it before its story-stage scene dispatch.
+    Room0439CenterDoorSelected = 172,
+    /// Event 6012 enters 439 and returns to (-736,65,2).
+    Room0439LeftDoorSelected = 173,
+    /// Event 6013 enters 440 and returns to (956,65,2).
+    Room0440RightDoorSelected = 174,
+    /// Event 6014 enters 440 and returns to (85,65,2).
+    Room0440CenterDoorSelected = 175,
+    /// Event 6015 enters 440 and returns to (-736,65,2).
+    Room0440LeftDoorSelected = 176,
+    /// Event 6016 enters 441 and returns to (956,65,2).
+    Room0441RightDoorSelected = 177,
+    /// Event 6017 enters 441 and returns to (85,65,2).
+    Room0441CenterDoorSelected = 178,
+    /// Event 6018 enters 441 and returns to (-736,65,2).
+    Room0441LeftDoorSelected = 179,
+}
+
+[Field0439Flag] {
+    /// Door event 6010 in hall 438 sets this before entering room 439. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (956,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate. This variant includes the Zircon storage
+    /// pickup with its own story, unlock and inventory requirements.
+    Room0439RightDoorSelected = 171,
+    /// Door event 6011 in hall 438 sets this before entering room 439. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (85,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate. The initial scholar-guided Key Crest
+    /// visit from room 437 selects this variant together with hall bit 161. Room 439
+    /// also checks it before playing its story scene.
+    Room0439CenterDoorSelected = 172,
+    /// Door event 6012 in hall 438 sets this before entering room 439. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (-736,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0439LeftDoorSelected = 173,
+}
+
+[Field0440Flag] {
+    /// Door event 6013 in hall 438 sets this before entering room 440. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (956,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0440RightDoorSelected = 174,
+    /// Door event 6014 in hall 438 sets this before entering room 440. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (85,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0440CenterDoorSelected = 175,
+    /// Door event 6015 in hall 438 sets this before entering room 440. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (-736,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0440LeftDoorSelected = 176,
+}
+
+[Field0441Flag] {
+    /// Door event 6016 in hall 438 sets this before entering room 441. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (956,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0441RightDoorSelected = 177,
+    /// Door event 6017 in hall 438 sets this before entering room 441. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (85,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0441CenterDoorSelected = 178,
+    /// Door event 6018 in hall 438 sets this before entering room 441. Each door
+    /// independently selects scenery, collision and NPCs. Leaving clears the selector
+    /// and returns to hall 438 at (-736,65,2). Right, center and left follow the hall's
+    /// local X. Hall layout bits are separate.
+    Room0441LeftDoorSelected = 179,
+}
+
+[Field0442Flag] {
+    /// Sybak uses shared hall resource 438 for different layouts. This mode selects room
+    /// 442 at (1065,9,400), room-441 door variants, and the passage to the hall selected
+    /// by 161. Hall entry restores its own scenery, NPC group and passage records
+    /// without consuming the selector. The relevant outer exit clears it; transitions
+    /// between the 161/163 halls set one and clear the other. The 6003 transition is
+    /// blocked at early story stages 10406000/10406500, so retain those guards and all
+    /// independent mode tests.
+    HallTo0442Selected = 163,
+}
+
+[Field0445Flag] {
+    /// The library-entry refusal increments the side event counter while 1713 is clear,
+    /// then sets it. Room 436's record-21 remark also writes 1713 while testing 1712, so
+    /// this bit does not prove the library conversation has already occurred.
+    LostChildLibraryInquiryCountSuppressed = 1713,
+}
+
+[
+    Field0447Flag,
+    Field0448Flag,
+    Field0449Flag,
+    Field0450Flag,
+    Field0452Flag,
+] {
+    /// Reaching a donation target in Luin rooms 447/449/452/455 sets this
+    /// alongside LuinDonationGoalReached. Town exit event 1000 checks
+    /// this request and advances the current LuinRebuilding stage once through
+    /// 1600,2000,3000,10000,11000,12000,13000,100000,200000,300000,400000,500000,600000.
+    /// The exit uses the current stage and leaves 199 set. At stage 600000 this
+    /// exit does nothing. Only exits 455 and 456 can add a statue.
+    RebuildingUpdateOnExitRequested = 199,
+}
+
+[Field0453Flag] {
+    /// Reaching a donation target in Luin rooms 447/449/452/455 sets this
+    /// alongside LuinDonationGoalReached. Town exit event 1000 checks
+    /// this request and advances the current LuinRebuilding stage once through
+    /// 1600,2000,3000,10000,11000,12000,13000,100000,200000,300000,400000,500000,600000.
+    /// The exit uses the current stage and leaves 199 set. At stage 600000 this
+    /// exit does nothing. Only exits 455 and 456 can add a statue.
+    RebuildingUpdateOnExitRequested = 199,
+    /// The Aifread actor-67 interaction sets this before dispatching any of its
+    /// lease/errand/refusal branches. Entry in both Luin variants requires it clear to
+    /// spawn Aifread alongside the other quest, inventory and Gald prerequisites. It
+    /// suppresses reentry spawning until reset, without proving a successful errand.
+    AifreadReentrySpawnSuppressed = 1701,
+}
+
+[Field0455Flag] {
+    /// Reaching a donation target in Luin rooms 447/449/452/455 sets this
+    /// alongside LuinDonationGoalReached. Town exit event 1000 checks
+    /// this request and advances the current LuinRebuilding stage once through
+    /// 1600,2000,3000,10000,11000,12000,13000,100000,200000,300000,400000,500000,600000.
+    /// The exit uses the current stage and leaves 199 set. At stage 600000 it
+    /// marks just the first missing statue in Sheena/Lloyd/Raine order.
+    RebuildingUpdateOnExitRequested = 199,
+}
+
+[Field0456Flag] {
+    /// Reaching a donation target in Luin rooms 447/449/452/455 sets this
+    /// alongside LuinDonationGoalReached. Town exit event 1000 checks
+    /// this request and advances the current LuinRebuilding stage once through
+    /// 1600,2000,3000,10000,11000,12000,13000,100000,200000,300000,400000,500000,600000.
+    /// The exit uses the current stage and leaves 199 set. At stage 600000 it
+    /// marks just the first missing statue in Sheena/Lloyd/Raine order.
+    RebuildingUpdateOnExitRequested = 199,
+    /// The Aifread actor-67 interaction sets this before dispatching any of its
+    /// lease/errand/refusal branches. Entry in both Luin variants requires it clear to
+    /// spawn Aifread alongside the other quest, inventory and Gald prerequisites. It
+    /// suppresses reentry spawning until reset, without proving a successful errand.
+    AifreadReentrySpawnSuppressed = 1701,
+}
+
+[Field0466Flag] {
+    /// The 466 low exit sets this before entering 467 at Z 0; its upper exit clears it
+    /// before entering at Z 775. Room 468 also sets it before entering 467 at Z 345.
+    /// Room 467 hides scenery nodes 40/41 when selected. Preserve the explicit latch
+    /// rather than recomputing it from a modded position.
+    Sewer0467LowerEntryLayoutSelected = 150,
+    /// Using the Shrink ring in the Meltokio sewers sets bit 151, resets the transition
+    /// counter and selects radius 14 and session mode 12. Exits and areas that restore
+    /// normal size clear it and restore the usual radius and session state. Movement
+    /// and passages use this bit independently of the ring setting and animation
+    /// progress.
+    PlayerShrinkEnabled = 151,
+    /// Riding actor 3001 while shrunken in room 467 sets this before entering 466. Room
+    /// 466 clears the request while attaching the player to actor 3705 for the rest of
+    /// the ride. The arrival depends on which of two scene states is active.
+    RideArrivalFrom0467Pending = 152,
+    /// Sewer 466 sets bit 153 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the EXGemLv2 treasure passage (separate treasure flag
+    /// 89), its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 466. This is a passage variant, not an opened-treasure flag.
+    EXGemLv2PassageSelected = 153,
+    /// Sewer 466 sets bit 154 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the GreatAx treasure passage (separate treasure flag 93),
+    /// its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 466. This is a passage variant, not an opened-treasure flag.
+    GreatAxPassageSelected = 154,
+}
+
+[Field0467Flag] {
+    /// The 466 low exit sets this before entering 467 at Z 0; its upper exit clears it
+    /// before entering at Z 775. Room 468 also sets it before entering 467 at Z 345.
+    /// Room 467 hides scenery nodes 40/41 when selected. Preserve the explicit latch
+    /// rather than recomputing it from a modded position.
+    Sewer0467LowerEntryLayoutSelected = 150,
+    /// Using the Shrink ring in the Meltokio sewers sets bit 151, resets the transition
+    /// counter and selects radius 14 and session mode 12. Exits and areas that restore
+    /// normal size clear it and restore the usual radius and session state. Movement
+    /// and passages use this bit independently of the ring setting and animation
+    /// progress.
+    PlayerShrinkEnabled = 151,
+    /// The shrunken-player ride on actor 3001 sets this before changing to 466. The
+    /// destination consumes it for the continued ride and clears it; no material or
+    /// object identity for the moving prop is inferred from its numeric resource slot.
+    Sewer0466RideArrivalPending = 152,
+    /// Sewer 467 sets bit 155 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the EXGemLv1 treasure passage (separate treasure flag
+    /// 87), its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 467. This is a passage variant, not an opened-treasure flag.
+    EXGemLv1PassageSelected = 155,
+}
+
+[Field0468Flag] {
+    /// The 466 low exit sets this before entering 467 at Z 0; its upper exit clears it
+    /// before entering at Z 775. Room 468 also sets it before entering 467 at Z 345.
+    /// Room 467 hides scenery nodes 40/41 when selected. Preserve the explicit latch
+    /// rather than recomputing it from a modded position.
+    Sewer0467LowerEntryLayoutSelected = 150,
+    /// Using the Shrink ring in the Meltokio sewers sets bit 151, resets the transition
+    /// counter and selects radius 14 and session mode 12. Exits and areas that restore
+    /// normal size clear it and restore the usual radius and session state. Movement
+    /// and passages use this bit independently of the ring setting and animation
+    /// progress.
+    PlayerShrinkEnabled = 151,
+    /// Sewer 468 sets bit 156 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the Thunderbolt treasure passage (separate treasure flag
+    /// 91), its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 468. This is a passage variant, not an opened-treasure flag.
+    ThunderboltPassageSelected = 156,
+    /// Sewer 468 sets bit 157 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the CardOfLightning treasure passage (separate treasure
+    /// flag 92), its treasure actor and its return trigger. Leaving clears the selector
+    /// and returns to room 468. This is a passage variant, not an opened-treasure flag.
+    CardOfLightningPassageSelected = 157,
+}
+
+[Field0469Flag] {
+    /// Using the Shrink ring in the Meltokio sewers sets bit 151, resets the transition
+    /// counter and selects radius 14 and session mode 12. Exits and areas that restore
+    /// normal size clear it and restore the usual radius and session state. Movement
+    /// and passages use this bit independently of the ring setting and animation
+    /// progress.
+    PlayerShrinkEnabled = 151,
+    /// Sewer 466 sets bit 153 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the EXGemLv2 treasure passage (separate treasure flag
+    /// 89), its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 466. This is a passage variant, not an opened-treasure flag.
+    EXGemLv2PassageSelected = 153,
+    /// Sewer 466 sets bit 154 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the GreatAx treasure passage (separate treasure flag 93),
+    /// its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 466. This is a passage variant, not an opened-treasure flag.
+    GreatAxPassageSelected = 154,
+    /// Sewer 467 sets bit 155 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the EXGemLv1 treasure passage (separate treasure flag
+    /// 87), its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 467. This is a passage variant, not an opened-treasure flag.
+    EXGemLv1PassageSelected = 155,
+    /// Sewer 468 sets bit 156 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the Thunderbolt treasure passage (separate treasure flag
+    /// 91), its treasure actor and its return trigger. Leaving clears the selector and
+    /// returns to room 468. This is a passage variant, not an opened-treasure flag.
+    ThunderboltPassageSelected = 156,
+    /// Sewer 468 sets bit 157 on the shrunken-player passage transfer to shared room
+    /// 469. That entry selects the CardOfLightning treasure passage (separate treasure
+    /// flag 92), its treasure actor and its return trigger. Leaving clears the selector
+    /// and returns to room 468. This is a passage variant, not an opened-treasure flag.
+    CardOfLightningPassageSelected = 157,
+}
+
+[Field0475Flag] {
+    BlueElectricitySelected = 150,
+    YellowElectricitySelected = 151,
+    RedElectricitySelected = 152,
+    /// Blue electricity.
+    Block301Destroyed = 157,
+    /// Blue electricity.
+    Block302Destroyed = 158,
+    /// Blue electricity. Whether this affects actor 304 on re-entry is unknown.
+    Block304Destroyed = 160,
+    /// Yellow electricity.
+    Block311Destroyed = 162,
+    /// Yellow electricity.
+    Block312Destroyed = 163,
+    /// Red electricity.
+    Block321Destroyed = 167,
+    /// Red electricity.
+    Block322Destroyed = 168,
+    /// The debug command for completing the required NPC conversation sets this bit
+    /// and the raised flag for rod 4112. Its effect in normal play is unknown.
+    DebugNecessaryNpcTalkMarked = 170,
+    /// On returning from any of the four dark-path falls, this bit skips the descending
+    /// camera motion, rumble and release of actor 4301's temporary animation. What
+    /// enables it is unknown.
+    DarkPathFallCinematicSuppressed = 194,
+    /// Passage near X 700, Y -3750.
+    DarkPathLowerRightPassageSelected = 196,
+    /// Passage near X -700, Y -3750.
+    DarkPathLowerLeftPassageSelected = 197,
+    /// Passage near X -700, Y 2160.
+    DarkPathUpperLeftPassageSelected = 198,
+    /// Passage near X 700, Y 2160.
+    DarkPathUpperRightPassageSelected = 199,
+}
+
+[Field0476Flag] {
+    BlueElectricitySelected = 150,
+    YellowElectricitySelected = 151,
+    RedElectricitySelected = 152,
+    /// Installs collision actor 123.
+    Rod103Raised = 172,
+    /// Installs collision actor 124.
+    Rod104Raised = 173,
+    /// Installs collision actor 125.
+    Rod105Raised = 174,
+    /// Water electrified by raised rod 101 runs the controlled character's
+    /// electric-shock response and records this bit. Attempting that dangerous rod later
+    /// also reads it before the warning/response branches. The party's explanation uses
+    /// a separate permanent flag.
+    ElectrifiedWaterShockReactionSeen = 176,
+    /// Blue electricity.
+    Block301Destroyed = 177,
+    /// Blue electricity.
+    Block303Destroyed = 179,
+    /// Blue electricity.
+    Block304Destroyed = 180,
+    /// Blue electricity.
+    Block305Destroyed = 181,
+    /// Blue electricity.
+    Block306Destroyed = 182,
+    /// Red electricity.
+    Block321Destroyed = 184,
+    /// Red electricity.
+    Block322Destroyed = 185,
+    /// After the water shock, inspecting rod 101 can prompt Genis and Raine to explain
+    /// that raising the rod electrifies the water. Their conversation sets this bit so
+    /// later attempts can use a shorter warning.
+    Rod101WaterWarningHeard = 187,
+    /// Passage near X 700, Y -3750.
+    DarkPathLowerRightPassageSelected = 196,
+    /// Passage near X -700, Y -3750.
+    DarkPathLowerLeftPassageSelected = 197,
+    /// Passage near X -700, Y 2160.
+    DarkPathUpperLeftPassageSelected = 198,
+    /// Passage near X 700, Y 2160.
+    DarkPathUpperRightPassageSelected = 199,
+}
 }
