@@ -4467,4 +4467,862 @@ scene_flags! { visit_scene_flags;
     /// returns retain one for the return layout/cinematic in 475.
     DarkPathUpperRightPassageSelected = 199,
 }
+
+[Field0477Flag] {
+    /// The shared Lightning ring changers in 475/476 set bit 151 for Yellow electricity
+    /// and clear it for the other settings. Room 477 tests it during Lightning-ring
+    /// target handling; this is a current color selector, not a permanent ring-upgrade
+    /// flag.
+    YellowElectricitySelected = 151,
+    /// With machinery-power flag clear, Lloyd, Genis and Raine discuss the huge inactive
+    /// machine and a possible remote control apparatus, then set this bit. Later
+    /// unpowered interactions show only the short not-on response; the powered-machine
+    /// introduction is separate.
+    UnpoweredMachineDiscussionSeen = 189,
+    /// The machine result branch with local result 1 runs the first
+    /// look-around/head-turn/exclamation sequence around the result-1 prop animation and
+    /// sets this bit. Repeats still perform the result behavior and dialogue but omit
+    /// those first reaction gestures. This does not mark the machinery puzzle solved.
+    MachineResultReactionIntroduced = 191,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 196 chooses the LowerRight passage variant in shared room 478, with
+    /// local helper positions around X 700, Y -3750. Lower/upper and left/right refer to
+    /// local coordinate groups, not world compass or camera orientation. A passage can
+    /// be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathLowerRightPassageSelected = 196,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 197 chooses the LowerLeft passage variant in shared room 478, with
+    /// local helper positions around X -700, Y -3750. Lower/upper and left/right refer
+    /// to local coordinate groups, not world compass or camera orientation. A passage
+    /// can be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathLowerLeftPassageSelected = 197,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 198 chooses the UpperLeft passage variant in shared room 478, with
+    /// local helper positions around X -700, Y 2160. Lower/upper and left/right refer to
+    /// local coordinate groups, not world compass or camera orientation. A passage can
+    /// be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathUpperLeftPassageSelected = 198,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 199 chooses the UpperRight passage variant in shared room 478, with
+    /// local helper positions around X 700, Y 2160. Lower/upper and left/right refer to
+    /// local coordinate groups, not world compass or camera orientation. A passage can
+    /// be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathUpperRightPassageSelected = 199,
+}
+
+[Field0478Flag] {
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 196 chooses the LowerRight passage variant in shared room 478, with
+    /// local helper positions around X 700, Y -3750. Lower/upper and left/right refer to
+    /// local coordinate groups, not world compass or camera orientation. A passage can
+    /// be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathLowerRightPassageSelected = 196,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 197 chooses the LowerLeft passage variant in shared room 478, with
+    /// local helper positions around X -700, Y -3750. Lower/upper and left/right refer
+    /// to local coordinate groups, not world compass or camera orientation. A passage
+    /// can be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathLowerLeftPassageSelected = 197,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 198 chooses the UpperLeft passage variant in shared room 478, with
+    /// local helper positions around X -700, Y 2160. Lower/upper and left/right refer to
+    /// local coordinate groups, not world compass or camera orientation. A passage can
+    /// be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathUpperLeftPassageSelected = 198,
+    /// The dark-path transfers select exactly one of bits 196..199 and clear the other
+    /// three. Bit 199 chooses the UpperRight passage variant in shared room 478, with
+    /// local helper positions around X 700, Y 2160. Lower/upper and left/right refer to
+    /// local coordinate groups, not world compass or camera orientation. A passage can
+    /// be entered from either end; ordinary exits clear all selectors, while fall
+    /// returns retain one for the return layout/cinematic in 475.
+    DarkPathUpperRightPassageSelected = 199,
+}
+
+[Field0479Flag] {
+    /// The forest entry omits the bush-baby actor 201 and its introduction trigger after
+    /// this latch is set. Trigger 6100 sets it at the start of the movement/emote
+    /// sequence and removes the trigger. The model resource is shared with the later
+    /// forest chase; this does not mark successful tracking or a permanent quest
+    /// completion.
+    BushBabyIntroductionTriggered = 199,
+}
+
+[Field0481Flag] {
+    /// The retained unused_046F helper in forest 482 sets this when clearing its
+    /// route-190 state. Entry in 481 clears the bit and displays Lost sight of the bush
+    /// baby. The alias records the pending notice without claiming the unused helper is
+    /// reached in normal play.
+    BushBabyLostNoticePending = 197,
+}
+
+[
+    /// Known uses of shared session bits in Heimdall 0482.
+    /// Unidentified bits 191, 192 and 193 are tested and cleared by retained helper
+    /// unused_046F. Those branches have no other effects and do not establish the
+    /// bits' set-state meanings; they remain numeric.
+    Field0482Flag,
+] {
+    /// Retained unused_046F consumes this mark before setting the separate pending
+    /// notice at 197. Room 481 consumes 197 and displays Lost sight of the bush baby.
+    /// This names that reader's eligibility role, not an unrecovered producer state
+    /// or proof that the retained helper is reached in normal play. The outer 196
+    /// guard can suppress the whole helper independently.
+    BushBabyLostNoticeEnabled = 190,
+    /// With both suppression bits 195/196 clear, unused_046F tests this mark,
+    /// clears it, removes touch triggers 6100 and despawns actor 201. A later test
+    /// can also clear it without removing the actor. This names the cleanup gate;
+    /// no setter, actor identity or completed-chase state is inferred.
+    RetainedActor201CleanupEnabled = 194,
+    /// A set mark skips only the actor-201/trigger-6100 removal block. With 196
+    /// clear, the later notice and state cleanup still run and consume 195.
+    /// This is a reader role in unused_046F, not a recovered producer milestone.
+    RetainedActor201CleanupSuppressed = 195,
+    /// A set mark bypasses the entire retained unused_046F helper, preserving its
+    /// state and suppressing both actor cleanup and the lost-notice handoff.
+    /// No original setter or normal-play reachability is established.
+    RetainedCleanupSuppressed = 196,
+    /// The retained unused_046F helper in forest 482 sets this when clearing its
+    /// route-190 state. Entry in 481 clears the bit and displays Lost sight of the bush
+    /// baby. The alias records the pending notice without claiming the unused helper is
+    /// reached in normal play.
+    BushBabyLostNoticePending = 197,
+}
+
+[Field0485Flag] {
+    /// World region event 3 sets this before entering Triet 485. Triet entry checks it
+    /// among the early Raine Sisterly Love prerequisites, then always clears it before
+    /// returning control. It does not mean that the title event completed. Later Derris
+    /// routes reuse this same session bit.
+    WorldEntranceArrivalPending = 1749,
+}
+
+[Field0495Flag] {
+    /// Latheon 497 sets this before returning to 495; the hidden-cave discussion in 495
+    /// also sets it before reloading that room. Entry 495 uses auxiliary camera end
+    /// distance 7500 instead of 5000 and transition value 3450 instead of 2300, then
+    /// clears the bit. No additional waterfall/puzzle-completion state is implied.
+    WideEntryCameraPending = 168,
+}
+
+[Field0497Flag] {
+    /// Latheon 497 sets this before returning to 495; the hidden-cave discussion in 495
+    /// also sets it before reloading that room. Entry 495 uses auxiliary camera end
+    /// distance 7500 instead of 5000 and transition value 3450 instead of 2300, then
+    /// clears the bit. No additional waterfall/puzzle-completion state is implied.
+    Latheon0495WideEntryCameraPending = 168,
+}
+
+[
+    /// Known uses of shared session bits in Tower of Salvation 0502.
+    /// Unidentified bit 155 is cleared by both Derris-Kharlan exit handlers at
+    /// word PCs 0xF47 and 0xF79. No set-state meaning has been recovered here.
+    /// Equal bits in other fields have separate meanings; this operand remains numeric.
+    Field0502Flag,
+] {
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+    /// Region 522 in room 502 stages Genis pointing out a giant transporter, Raine
+    /// identifying it and Lloyd wondering whether it returns to the ground, then sets
+    /// this and removes the trigger. Entry requires the bit clear before restoring the
+    /// hint trigger. Room 503 helper sub_5927 clears it at story stage 21605000 before
+    /// changing to room 153; it is a repeatable hint marker, not a permanent discovery
+    /// flag.
+    GiantTransporterHintShown = 180,
+    /// The 502 event entering the north end of 0530 sets this; the event entering its
+    /// south end clears it. Bit 1749 selects the 0530 corridor connections: set means
+    /// the north portal leads to Salvation 502 and south to Derris 129; clear means
+    /// north to Derris 130 and south to Salvation 502. These are alternate routes, not
+    /// disabled portals.
+    DerrisKharlan0530RouteVia0129Selected = 1749,
+}
+
+[Field0503Flag] {
+    /// Region 522 in room 502 stages Genis pointing out a giant transporter, Raine
+    /// identifying it and Lloyd wondering whether it returns to the ground, then sets
+    /// this and removes the trigger. Entry requires the bit clear before restoring the
+    /// hint trigger. Room 503 helper sub_5927 clears it at story stage 21605000 before
+    /// changing to room 153; it is a repeatable hint marker, not a permanent discovery
+    /// flag.
+    GiantTransporterHintShown = 180,
+}
+
+[Field0505Flag] {
+    /// Room 505's Choose a floor menu maps this bit to 1F. A successful selection clears
+    /// the other four floor bits, sets this and swaps the floor-specific angel
+    /// population; selecting the already marked floor is rejected. The five floor tests
+    /// remain independent in the original code. Entry at (-6,-273) also sets floor 1
+    /// without clearing other floor bits, and the normal exit clears 150. Floor 1
+    /// removes exit blocker 410. Room 506 combines this with its left-side entrance
+    /// marker to show the Apocalypse book.
+    ElevatorFloor1Selected = 150,
+    /// Room 505's Choose a floor menu maps this bit to 2F. A successful selection clears
+    /// the other four floor bits, sets this and swaps the floor-specific angel
+    /// population; selecting the already marked floor is rejected. The five floor tests
+    /// remain independent in the original code. Floors 2..5 restore exit blocker 410.
+    /// Entry and menu changes retain their original differing story-stage limits for the
+    /// angel population.
+    ElevatorFloor2Selected = 151,
+    /// Room 505's Choose a floor menu maps this bit to 3F. A successful selection clears
+    /// the other four floor bits, sets this and swaps the floor-specific angel
+    /// population; selecting the already marked floor is rejected. The five floor tests
+    /// remain independent in the original code. Floors 2..5 restore exit blocker 410.
+    /// Entry and menu changes retain their original differing story-stage limits for the
+    /// angel population.
+    ElevatorFloor3Selected = 152,
+    /// Room 505's Choose a floor menu maps this bit to 4F. A successful selection clears
+    /// the other four floor bits, sets this and swaps the floor-specific angel
+    /// population; selecting the already marked floor is rejected. The five floor tests
+    /// remain independent in the original code. Floors 2..5 restore exit blocker 410.
+    /// Entry and menu changes retain their original differing story-stage limits for the
+    /// angel population.
+    ElevatorFloor4Selected = 153,
+    /// Room 505's Choose a floor menu maps this bit to 5F. A successful selection clears
+    /// the other four floor bits, sets this and swaps the floor-specific angel
+    /// population; selecting the already marked floor is rejected. The five floor tests
+    /// remain independent in the original code. Floors 2..5 restore exit blocker 410.
+    /// Entry and menu changes retain their original differing story-stage limits for the
+    /// angel population.
+    ElevatorFloor5Selected = 154,
+    /// Room 505's left passage 401 sets this before entering shared side room 506; its
+    /// right passage 402 clears it. Room 506 returns to X -676 when set or +676 when
+    /// clear. Floor 1 plus the left entrance enables the Apocalypse book. This is an
+    /// entrance selector, separately from which elevator floor is selected and from the
+    /// acquired Devil's Arm flag.
+    SideRoomLeftEntranceSelected = 155,
+}
+
+[Field0506Flag] {
+    /// Room 505's Choose a floor menu maps this bit to 1F. A successful selection clears
+    /// the other four floor bits, sets this and swaps the floor-specific angel
+    /// population; selecting the already marked floor is rejected. The five floor tests
+    /// remain independent in the original code. Entry at (-6,-273) also sets floor 1
+    /// without clearing other floor bits, and the normal exit clears 150. Floor 1
+    /// removes exit blocker 410. Room 506 combines this with its left-side entrance
+    /// marker to show the Apocalypse book.
+    ElevatorFloor1Selected = 150,
+    /// Room 505's left passage 401 sets this before entering shared side room 506; its
+    /// right passage 402 clears it. Room 506 returns to X -676 when set or +676 when
+    /// clear. Floor 1 plus the left entrance enables the Apocalypse book. This is an
+    /// entrance selector, separately from which elevator floor is selected and from the
+    /// acquired Devil's Arm flag.
+    SideRoomLeftEntranceSelected = 155,
+}
+
+[Field0508Flag] {
+    /// Fire-mode contact lights torch 3000, creates flame emitter 5700 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. Set means the recorded lit state
+    /// and clear means extinguished. The lighting helper records the bit only when
+    /// obstruction actor 5000 is absent; temporary flame effects do not prove the stored
+    /// bit was set.
+    Torch3000Lit = 150,
+    /// Fire-mode contact lights torch 3001, creates flame emitter 5701 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. Set means the recorded lit state
+    /// and clear means extinguished. The lighting helper records the bit only when
+    /// obstruction actor 5001 is absent; temporary flame effects do not prove the stored
+    /// bit was set.
+    Torch3001Lit = 151,
+    /// Fire-mode contact lights torch 3002, creates flame emitter 5702 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. Set means the recorded lit state
+    /// and clear means extinguished.
+    Torch3002Lit = 152,
+    /// Fire-mode contact lights torch 3003, creates flame emitter 5703 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. Set means the recorded lit state
+    /// and clear means extinguished.
+    Torch3003Lit = 153,
+    /// Fire-mode contact lights torch 3004, creates flame emitter 5704 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. Set means the recorded lit state
+    /// and clear means extinguished. The lighting helper records the bit only when
+    /// obstruction actor 5001 is absent; temporary flame effects do not prove the stored
+    /// bit was set.
+    Torch3004Lit = 154,
+    /// Fire-mode contact lights torch 3005, creates flame emitter 5705 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. The original polarity is
+    /// inverted: clear means lit and set means extinguished. Preserve those operations
+    /// rather than normalizing them.
+    Torch3005Extinguished = 155,
+    /// Fire-mode contact lights torch 3008, creates flame emitter 5708 and switches its
+    /// scenery nodes; Wind contact extinguishes it. Entry restores this state and the
+    /// matching inscription can be read only while lit. The original polarity is
+    /// inverted: clear means lit and set means extinguished. Preserve those operations
+    /// rather than normalizing them.
+    Torch3008Extinguished = 158,
+}
+
+[Field0509Flag] {
+    /// The five-windmill order 1,4,2,3,5 with the permanent seal-door flag clear spawns
+    /// event 2001 and sets this request. Other checks clear it. Event 2000 tests it
+    /// before opening the passage to field 510 and setting the distinct permanent
+    /// door-open flag. The original branch skips the clear after a valid sequence;
+    /// retain that control flow.
+    SealRoomDoorOpeningRequested = 165,
+}
+
+[Field0513Flag] {
+    /// The corresponding passage from room 513 marks this before entering shared room
+    /// 518. Room 518 tests it in its return event, clears it and returns to room 513 at
+    /// (2825, 3906, -110). Upper/lower distinguish local-Y passages. Preserve the
+    /// independent tests, original call order and default self-transfer branches; this
+    /// selector is consumed on return, not on entry.
+    ReturnTo0513UpperPassageSelected = 150,
+    /// The corresponding passage from room 513 marks this before entering shared room
+    /// 518. Room 518 tests it in its return event, clears it and returns to room 513 at
+    /// (1371, -5195, -114). Upper/lower distinguish local-Y passages. Preserve the
+    /// independent tests, original call order and default self-transfer branches; this
+    /// selector is consumed on return, not on entry.
+    ReturnTo0513LowerPassageSelected = 151,
+    /// The upper local-Y passage from Gaoracchia room 513 sets this before entering
+    /// shared room 514 at (101, 3682, -35). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers. This branch creates actor 711 but also scales
+    /// actor 710 without creating it; retain the original calls.
+    EntryFrom0513UpperPassagePending = 160,
+    /// The middle local-Y passage from Gaoracchia room 513 sets this before entering
+    /// shared room 514 at (63, 47, 30). Room 514 independently tests and clears it after
+    /// creating the matching blocker/collision layout. Upper/middle/lower describe the
+    /// three passage coordinates on that side, not world-map directions. The consumed
+    /// request leaves its spawned layout in place; it is separate from the permanent
+    /// light-cleared barriers.
+    EntryFrom0513MiddlePassagePending = 161,
+    /// The lower local-Y passage from Gaoracchia room 513 sets this before entering
+    /// shared room 514 at (71, -2809, 0). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0513LowerPassagePending = 162,
+}
+
+[Field0514Flag] {
+    /// The upper local-Y passage from Gaoracchia room 513 sets this before entering
+    /// shared room 514 at (101, 3682, -35). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers. This branch creates actor 711 but also scales
+    /// actor 710 without creating it; retain the original calls.
+    EntryFrom0513UpperPassagePending = 160,
+    /// The middle local-Y passage from Gaoracchia room 513 sets this before entering
+    /// shared room 514 at (63, 47, 30). Room 514 independently tests and clears it after
+    /// creating the matching blocker/collision layout. Upper/middle/lower describe the
+    /// three passage coordinates on that side, not world-map directions. The consumed
+    /// request leaves its spawned layout in place; it is separate from the permanent
+    /// light-cleared barriers.
+    EntryFrom0513MiddlePassagePending = 161,
+    /// The lower local-Y passage from Gaoracchia room 513 sets this before entering
+    /// shared room 514 at (71, -2809, 0). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0513LowerPassagePending = 162,
+    /// The upper local-Y passage from Gaoracchia room 515 sets this before entering
+    /// shared room 514 at (3870, 2369, 181). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0515UpperPassagePending = 163,
+    /// The middle local-Y passage from Gaoracchia room 515 sets this before entering
+    /// shared room 514 at (3900, -857, 122). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0515MiddlePassagePending = 164,
+    /// The lower local-Y passage from Gaoracchia room 515 sets this before entering
+    /// shared room 514 at (3900, -3860, 73). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0515LowerPassagePending = 165,
+}
+
+[Field0515Flag] {
+    /// The corresponding passage from room 515 marks this before entering shared room
+    /// 518. Room 518 tests it in its return event, clears it and returns to room 515 at
+    /// (3341, 3092, 72). Upper/lower distinguish local-Y passages. Preserve the
+    /// independent tests, original call order and default self-transfer branches; this
+    /// selector is consumed on return, not on entry.
+    ReturnTo0515UpperPassageSelected = 152,
+    /// The upper local-Y passage from Gaoracchia room 515 sets this before entering
+    /// shared room 514 at (3870, 2369, 181). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0515UpperPassagePending = 163,
+    /// The middle local-Y passage from Gaoracchia room 515 sets this before entering
+    /// shared room 514 at (3900, -857, 122). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0515MiddlePassagePending = 164,
+    /// The lower local-Y passage from Gaoracchia room 515 sets this before entering
+    /// shared room 514 at (3900, -3860, 73). Room 514 independently tests and clears it
+    /// after creating the matching blocker/collision layout. Upper/middle/lower describe
+    /// the three passage coordinates on that side, not world-map directions. The
+    /// consumed request leaves its spawned layout in place; it is separate from the
+    /// permanent light-cleared barriers.
+    EntryFrom0515LowerPassagePending = 165,
+}
+
+[Field0518Flag] {
+    /// The corresponding passage from room 513 marks this before entering shared room
+    /// 518. Room 518 tests it in its return event, clears it and returns to room 513 at
+    /// (2825, 3906, -110). Upper/lower distinguish local-Y passages. Preserve the
+    /// independent tests, original call order and default self-transfer branches; this
+    /// selector is consumed on return, not on entry.
+    ReturnTo0513UpperPassageSelected = 150,
+    /// The corresponding passage from room 513 marks this before entering shared room
+    /// 518. Room 518 tests it in its return event, clears it and returns to room 513 at
+    /// (1371, -5195, -114). Upper/lower distinguish local-Y passages. Preserve the
+    /// independent tests, original call order and default self-transfer branches; this
+    /// selector is consumed on return, not on entry.
+    ReturnTo0513LowerPassageSelected = 151,
+    /// The corresponding passage from room 515 marks this before entering shared room
+    /// 518. Room 518 tests it in its return event, clears it and returns to room 515 at
+    /// (3341, 3092, 72). Upper/lower distinguish local-Y passages. Preserve the
+    /// independent tests, original call order and default self-transfer branches; this
+    /// selector is consumed on return, not on entry.
+    ReturnTo0515UpperPassageSelected = 152,
+}
+
+[Field0519Flag] {
+    /// Room 519 tests this before creating enemy actor 8200. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8200RespawnSuppressed = 150,
+    /// Room 519 tests this before creating enemy actor 8201. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8201RespawnSuppressed = 151,
+    /// Room 519 tests this before creating enemy actor 8202. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8202RespawnSuppressed = 152,
+    /// Room 519 tests this before creating enemy actor 8203. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8203RespawnSuppressed = 153,
+    /// Ymir room 521 sets this side mark before calling an animal from local X 2689 and
+    /// moving it to X 1636 against the boulder. Either first hit leaves cracks; both
+    /// independent marks shatter blocker 3500 and permit the little fish to pass.
+    /// Inspection messages 201/203/205 distinguish blocking/shattered/cracked, and
+    /// entries in 519/521 restore the corresponding water-path scenery. The side names
+    /// refer to local X, not a world-map compass direction; quest step at least 2000
+    /// separately bypasses the obstruction.
+    BoulderHitFromPositiveXMarked = 173,
+    /// Ymir room 521 sets this side mark before calling an animal from local X -1191 and
+    /// moving it to X 985 against the boulder. Either first hit leaves cracks; both
+    /// independent marks shatter blocker 3500 and permit the little fish to pass.
+    /// Inspection messages 201/203/205 distinguish blocking/shattered/cracked, and
+    /// entries in 519/521 restore the corresponding water-path scenery. The side names
+    /// refer to local X, not a world-map compass direction; quest step at least 2000
+    /// separately bypasses the obstruction.
+    BoulderHitFromNegativeXMarked = 174,
+    /// The carrier actor 3002 departure helpers set this before crossing between Ymir
+    /// rooms 519 and 520. Both destination entries consume it and select their arrival
+    /// controller/camera state; the two directions use different state numbers. This is
+    /// a shared transfer request, separate from the flags that skip a departure
+    /// animation. The original independent entry tests are retained.
+    CarrierTransferBetween0519And0520Pending = 175,
+    /// The carrier actor 3002 departure helpers set this before crossing between Ymir
+    /// rooms 519 and 521. Both destination entries consume it and select their arrival
+    /// controller/camera state; the two directions use different state numbers. This is
+    /// a shared transfer request, separate from the flags that skip a departure
+    /// animation. The original independent entry tests are retained.
+    CarrierTransferBetween0519And0521Pending = 177,
+    /// The ordinary passage helpers between rooms 519 and 521 set this before
+    /// change_field. Both entries clear it and choose their passage arrival controller
+    /// state (519 state 8; 521 state 6). This request is separate from the carrier
+    /// transfer between the same rooms and does not assert a completed animal ride.
+    PassageTransferBetween0519And0521Pending = 178,
+    /// Room 521 exit 2000 sets this at quest step 1900 before returning to 519 at
+    /// (-2078,1544,316). Room 519 entry at that step consumes it to start event 4800.
+    /// The same bit also gates the carrier departure animation from 519 to 520: when set
+    /// that animation is skipped, while the transfer bit and change_field still execute.
+    /// Keep that cross-use and the conditional clear; this is not an independent
+    /// carrier-completion flag.
+    FruitRouteArrivalFrom0521Marked = 180,
+    /// The carrier departure helper in room 519 tests this before its actor-3002
+    /// approach, attachment, motion and fade sequence. When set, that departure
+    /// animation is skipped, but the helper still sets the separate transfer request and
+    /// changes to room 521. No recovered literal setter establishes that this is a
+    /// previously completed ride, so the name describes the observed suppression switch
+    /// only.
+    CarrierDepartureTo0521Suppressed = 184,
+    /// The blue-flower setup helpers in 519/521 hide flower actor 3201 while this switch
+    /// is set. Room 521 entry clears it before sub_508B moves camera actor 90020 along
+    /// the path, grows flower 3201 back from scale zero and returns to 519 at
+    /// (-451,-227,0). There is no recovered literal setter; this names the pending
+    /// tour/restoration branch, not planting or possession of Blue Seed.
+    BlueFlowerCameraTourPending = 188,
+}
+
+[Field0520Flag] {
+    /// Room 520 tests this before creating enemy actor 8200. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8200RespawnSuppressed = 154,
+    /// Room 520 tests this before creating enemy actor 8201. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8201RespawnSuppressed = 155,
+    /// Room 520 tests this before creating enemy actor 8202. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8202RespawnSuppressed = 156,
+    /// Room 520 tests this before creating enemy actor 8203. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite. This enemy also requires Ymir quest step at least 1100 before
+    /// spawning.
+    Enemy8203RespawnSuppressed = 157,
+    /// Room 521 event 2011 sets this immediately before entering room 520 at
+    /// (-2571,748,0). Room 520 clears it in each of four ordinary exits and in regions
+    /// 1030/1031/1032. There is no recovered literal reader, so this name records the
+    /// marked route without asserting an active camera or collision effect.
+    WestPassageArrivalFrom0521Marked = 170,
+    /// At Ymir quest step 1600 the animal-call sequence knocks actor 3601 from
+    /// (2259,626,762) down to Z -70, sets this mark and advances the step to 1700. Its
+    /// dialogue identifies the unreachable Ymir Fruit and suggests help from the little
+    /// fish. No recovered literal reader makes this mark an inventory or permanently
+    /// obtained-fruit flag; StoryFlag::YmirFruitObtained remains separate.
+    FruitKnockdownMarked = 171,
+    /// Room 520 at quest step 1700 drops EncounterWorm actor 3900, waits for its event,
+    /// moves the dangerous fish actor 3003 to (345,311,-50), starts event 4600, sets
+    /// this mark and advances to 1710. Room 521 explicitly clears the same shared mark
+    /// when its White Seed chest sequence advances to 1400. There is no recovered
+    /// literal reader, so it records that lure sequence rather than guaranteeing the
+    /// fish remains distracted or the fruit has arrived.
+    WormLureMarked = 172,
+    /// The carrier actor 3002 departure helpers set this before crossing between Ymir
+    /// rooms 519 and 520. Both destination entries consume it and select their arrival
+    /// controller/camera state; the two directions use different state numbers. This is
+    /// a shared transfer request, separate from the flags that skip a departure
+    /// animation. The original independent entry tests are retained.
+    CarrierTransferBetween0519And0520Pending = 175,
+    /// The carrier actor 3002 departure helpers set this before crossing between Ymir
+    /// rooms 520 and 521. Both destination entries consume it and select their arrival
+    /// controller/camera state; the two directions use different state numbers. This is
+    /// a shared transfer request, separate from the flags that skip a departure
+    /// animation. The original independent entry tests are retained.
+    CarrierTransferBetween0520And0521Pending = 176,
+    /// Room 520 exits 2021/2023 set this before entering 521 only at Ymir steps 1725 or
+    /// 1800. Room 521 at 1725 tests it to run the fish-interception failure sequence,
+    /// which resets the quest step to 1600; that branch does not clear the bit. At 1800
+    /// entry instead unconditionally clears it and starts event 4103. Preserve this
+    /// step-dependent protocol rather than treating the mark as successful fruit
+    /// delivery or an always-consumed arrival request.
+    FruitRouteArrivalFrom0520Marked = 179,
+    /// The carrier departure helper in room 520 tests this before its actor-3002
+    /// approach, attachment, motion and fade sequence. When set, that departure
+    /// animation is skipped, but the helper still sets the separate transfer request and
+    /// changes to room 519. No recovered literal setter establishes that this is a
+    /// previously completed ride, so the name describes the observed suppression switch
+    /// only.
+    CarrierDepartureTo0519Suppressed = 181,
+    /// The carrier departure helper in room 520 tests this before its actor-3002
+    /// approach, attachment, motion and fade sequence. When set, that departure
+    /// animation is skipped, but the helper still sets the separate transfer request and
+    /// changes to room 521. No recovered literal setter establishes that this is a
+    /// previously completed ride, so the name describes the observed suppression switch
+    /// only.
+    CarrierDepartureTo0521Suppressed = 182,
+}
+
+[Field0521Flag] {
+    /// Room 521 tests this before creating enemy actor 8200. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8200RespawnSuppressed = 158,
+    /// Room 521 tests this before creating enemy actor 8201. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8201RespawnSuppressed = 159,
+    /// Room 521 tests this before creating enemy actor 8202. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8202RespawnSuppressed = 160,
+    /// Room 521 tests this before creating enemy actor 8203. Its battle event saves the
+    /// contacted actor ID, calls start_enemy_battle, then sets the corresponding actor
+    /// mark outside the result-2 despawn condition. The mark suppresses the next entry
+    /// spawn; it does not prove victory, and naming it must not add a battle-result
+    /// prerequisite.
+    Enemy8203RespawnSuppressed = 161,
+    /// Room 521 event 2011 sets this immediately before entering room 520 at
+    /// (-2571,748,0). Room 520 clears it in each of four ordinary exits and in regions
+    /// 1030/1031/1032. There is no recovered literal reader, so this name records the
+    /// marked route without asserting an active camera or collision effect.
+    WestPassageArrivalFrom0521Marked = 170,
+    /// Room 520 at quest step 1700 drops EncounterWorm actor 3900, waits for its event,
+    /// moves the dangerous fish actor 3003 to (345,311,-50), starts event 4600, sets
+    /// this mark and advances to 1710. Room 521 explicitly clears the same shared mark
+    /// when its White Seed chest sequence advances to 1400. There is no recovered
+    /// literal reader, so it records that lure sequence rather than guaranteeing the
+    /// fish remains distracted or the fruit has arrived.
+    WormLureMarked = 172,
+    /// Ymir room 521 sets this side mark before calling an animal from local X 2689 and
+    /// moving it to X 1636 against the boulder. Either first hit leaves cracks; both
+    /// independent marks shatter blocker 3500 and permit the little fish to pass.
+    /// Inspection messages 201/203/205 distinguish blocking/shattered/cracked, and
+    /// entries in 519/521 restore the corresponding water-path scenery. The side names
+    /// refer to local X, not a world-map compass direction; quest step at least 2000
+    /// separately bypasses the obstruction.
+    BoulderHitFromPositiveXMarked = 173,
+    /// Ymir room 521 sets this side mark before calling an animal from local X -1191 and
+    /// moving it to X 985 against the boulder. Either first hit leaves cracks; both
+    /// independent marks shatter blocker 3500 and permit the little fish to pass.
+    /// Inspection messages 201/203/205 distinguish blocking/shattered/cracked, and
+    /// entries in 519/521 restore the corresponding water-path scenery. The side names
+    /// refer to local X, not a world-map compass direction; quest step at least 2000
+    /// separately bypasses the obstruction.
+    BoulderHitFromNegativeXMarked = 174,
+    /// The carrier actor 3002 departure helpers set this before crossing between Ymir
+    /// rooms 520 and 521. Both destination entries consume it and select their arrival
+    /// controller/camera state; the two directions use different state numbers. This is
+    /// a shared transfer request, separate from the flags that skip a departure
+    /// animation. The original independent entry tests are retained.
+    CarrierTransferBetween0520And0521Pending = 176,
+    /// The carrier actor 3002 departure helpers set this before crossing between Ymir
+    /// rooms 519 and 521. Both destination entries consume it and select their arrival
+    /// controller/camera state; the two directions use different state numbers. This is
+    /// a shared transfer request, separate from the flags that skip a departure
+    /// animation. The original independent entry tests are retained.
+    CarrierTransferBetween0519And0521Pending = 177,
+    /// The ordinary passage helpers between rooms 519 and 521 set this before
+    /// change_field. Both entries clear it and choose their passage arrival controller
+    /// state (519 state 8; 521 state 6). This request is separate from the carrier
+    /// transfer between the same rooms and does not assert a completed animal ride.
+    PassageTransferBetween0519And0521Pending = 178,
+    /// Room 520 exits 2021/2023 set this before entering 521 only at Ymir steps 1725 or
+    /// 1800. Room 521 at 1725 tests it to run the fish-interception failure sequence,
+    /// which resets the quest step to 1600; that branch does not clear the bit. At 1800
+    /// entry instead unconditionally clears it and starts event 4103. Preserve this
+    /// step-dependent protocol rather than treating the mark as successful fruit
+    /// delivery or an always-consumed arrival request.
+    FruitRouteArrivalFrom0520Marked = 179,
+    /// Room 521 exit 2000 sets this at quest step 1900 before returning to 519 at
+    /// (-2078,1544,316). Room 519 entry at that step consumes it to start event 4800.
+    /// The same bit also gates the carrier departure animation from 519 to 520: when set
+    /// that animation is skipped, while the transfer bit and change_field still execute.
+    /// Keep that cross-use and the conditional clear; this is not an independent
+    /// carrier-completion flag.
+    FruitRouteArrivalFrom0521Marked = 180,
+    /// The carrier departure helper in room 521 tests this before its actor-3002
+    /// approach, attachment, motion and fade sequence. When set, that departure
+    /// animation is skipped, but the helper still sets the separate transfer request and
+    /// changes to room 520. No recovered literal setter establishes that this is a
+    /// previously completed ride, so the name describes the observed suppression switch
+    /// only.
+    CarrierDepartureTo0520Suppressed = 183,
+    /// The carrier departure helper in room 521 tests this before its actor-3002
+    /// approach, attachment, motion and fade sequence. When set, that departure
+    /// animation is skipped, but the helper still sets the separate transfer request and
+    /// changes to room 519. No recovered literal setter establishes that this is a
+    /// previously completed ride, so the name describes the observed suppression switch
+    /// only.
+    CarrierDepartureTo0519Suppressed = 185,
+    /// The room-521 passage helper at quest step at least 1500 tests this and sets it if
+    /// clear immediately before returning to 519 at (0,-436,0). That branch has no other
+    /// side effect, and no other literal reader establishes a reward, new route or
+    /// completed puzzle; it records this particular passage use separately from pending
+    /// transfer bit 178.
+    PassageFrom0521To0519Marked = 187,
+    /// The blue-flower setup helpers in 519/521 hide flower actor 3201 while this switch
+    /// is set. Room 521 entry clears it before sub_508B moves camera actor 90020 along
+    /// the path, grows flower 3201 back from scale zero and returns to 519 at
+    /// (-451,-227,0). There is no recovered literal setter; this names the pending
+    /// tour/restoration branch, not planting or possession of Blue Seed.
+    BlueFlowerCameraTourPending = 188,
+}
+
+[Field0522Flag] {
+    /// Camp room 0522 entry calls sub_065F when a Wind, Light or Water seal-progress
+    /// word is 30000. The helper disables input, stops music, heals the party, selects
+    /// Lloyd and sets this before the first-seal insomnia, second-night loss-of-pain, or
+    /// Sheena two-world explanation branch selected by ColetteAngelProgress. The later
+    /// stage increments and return transfers remain separate. No literal reader is
+    /// recovered; the name records the common sequence-start write, not completion of an
+    /// angel night.
+    AngelNightCampSequenceStarted = 195,
+    /// After the Igaguri astral-body scene, seven companion interactions share one +60
+    /// first-conversation affinity bonus. Any one sets bit 1700; the third distinct
+    /// conversation clears bits 1700..1707 and returns to Mizuho 326. Repeat dialogue
+    /// remains available.
+    IgaguriAftermathFirstConversationAffinityBonusClaimed = 1700,
+    /// Colette's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    ColetteIgaguriAftermathConversationCounted = 1701,
+    /// Genis's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    GenisIgaguriAftermathConversationCounted = 1702,
+    /// Raine's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    RaineIgaguriAftermathConversationCounted = 1703,
+    /// Zelos's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    ZelosIgaguriAftermathConversationCounted = 1704,
+    /// Presea's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    PreseaIgaguriAftermathConversationCounted = 1705,
+    /// Regal's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    RegalIgaguriAftermathConversationCounted = 1706,
+    /// Kratos's Igaguri/astral-body aftermath conversation increments shared counter
+    /// 0x0884 once while this latch is clear. The third distinct conversation clears all
+    /// these latches and returns to Mizuho 326; the separate 1700 latch allows only one
+    /// affinity bonus.
+    KratosIgaguriAftermathConversationCounted = 1707,
+}
+
+[Field0530Flag] {
+    /// The Derris hub/side-corridor protocol records the lower level layout in this bit.
+    /// Side rooms 131/132 use landings at Z 0/1004/2010, while hub 130 uses
+    /// corresponding lower/middle/upper scenery and camera bounds. Their return handlers
+    /// usually clear the other two bits; several hub and portal entries set only this
+    /// bit, so all original independent tests remain. The lower layout also enables hub
+    /// event 3000 and is selected by the Sacred Stone portal from Salvation 152, the
+    /// applicable Salvation 502/0530 route and the return from room 136.
+    HubLowerLevelLayoutSelected = 161,
+    /// Entry chooses both end portals from this selector. Bit 1749 selects the 0530
+    /// corridor connections: set means the north portal leads to Salvation 502 and south
+    /// to Derris 129; clear means north to Derris 130 and south to Salvation 502. These
+    /// are alternate routes, not disabled portals.
+    RouteVia0129Selected = 1749,
+}
+}
+
+scene_flags! { visit_scene_flag_bases;
+[
+    /// Dynamic block-transfer marks shared by hub 0130 and receiving room 0135.
+    Field0130FlagBase,
+] {
+    /// Add block index 0..7 (hub actor 1000+index, receiver actor 3000+index).
+    /// The hub sets a mark at either inscription door; room 0135 spawns the
+    /// marked block and clears that mark. Bit 172 separately chooses the
+    /// transfer side, including its original clear inside the future-side loop.
+    /// These marks are requests, separate from permanent block placement flags.
+    BlockTransferPending = 164,
+}
+
+[
+    /// Dynamic block-transfer marks shared by hub 0130 and receiving room 0135.
+    Field0135FlagBase,
+] {
+    /// Add block index 0..7. Entry consumes the hub's marks into actors
+    /// 3000+index at X -1282 or 1282, then clears each consumed mark.
+    /// Transfer-side bit 172 is independent and is cleared inside the
+    /// future-side branch, preserving the original ordering for queued blocks.
+    BlockTransferPending = 164,
+}
+
+[
+    /// Field-local bank for the original party-split protocol.
+    Field0193FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0194FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0195FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0197FlagBase,
+] {
+    /// Iselia Ranch assignment bank. At 150 + character ID*3, clear/set of the first bit
+    /// selects Reactor/Rescue Team. The next two bits encode slot 0..3 with weights 2/1.
+    /// The original decoder skips Sheena (ID 5). These are packed selections, not
+    /// affinity or rescue completion.
+    PartyAssignmentBank = 150,
+}
+
+[
+    /// Field-local bank for the original party-split protocol.
+    Field0210FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0211FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0214FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0215FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0216FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0217FlagBase,
+] {
+    /// At 150 + character ID * 3, clear selects team A and set selects team B.
+    /// The next two bits encode slots 1–3 with weights 2 and 1. Asgard Ranch
+    /// decoders skip IDs 6, 7 and 8. Only IDs 6 and 7 overlap the saved
+    /// leader in bits 168–171. Room 214 miswrites the low bit to 172.
+    PartyAssignmentBank = 150,
+}
+
+[
+    /// Field-local bank for the original party-split protocol.
+    Field0361FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0362FlagBase,
+    /// Field-local bank for the original party-split protocol.
+    Field0366FlagBase,
+] {
+    /// Tower of Mana assignment bank. At 150 + character ID*3, clear/set of the first bit
+    /// selects team A/B; the next two bits encode slots 1..3 with weights 2/1. Decoders
+    /// skip IDs 6,7,8 whose triplets overlap two saved-leader words. Room0361 resets
+    /// offsets0..29; the bank alias does not assign a character meaning to every bit.
+    PartyAssignmentBank = 150,
+}
 }
