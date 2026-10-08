@@ -13,3 +13,7 @@ pub mod semantics;
 pub use program::{Op, Program, ProgramError, Width};
 
 pub const GQSEAF_VM_CONSTANTS: &str = include_str!("../data/GQSEAF/vm_constants.json");
+
+pub mod value;
+
+pub mod managed;
