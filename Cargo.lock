@@ -5425,6 +5425,7 @@ dependencies = [
 name = "symphonia-script"
 version = "0.7.0"
 dependencies = [
+ "asset-schema-derive",
  "encoding_rs",
  "serde",
  "serde_json",
