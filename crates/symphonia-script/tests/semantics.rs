@@ -29,6 +29,9 @@ fn native_registry_is_data_driven_and_validated() {
     )
     .unwrap();
     assert_eq!(registry.get(10).unwrap().name, "play_sound");
+    assert!(NativeRegistry::from_json(
+        r#"{"schema_version":2,"game":"test","procedures":[{"opcode":10,"name":"play_sound","arguments":["sound_id"],"argument_types":["i32","i32"]}]}"#
+    ).is_err());
     assert!(
         NativeRegistry::from_json(
             r#"{"schema_version":2,"game":"test","procedures":[{"opcode":10,"name":"not valid"}]}"#
@@ -51,9 +54,12 @@ fn native_registry_is_data_driven_and_validated() {
     assert_eq!(retail.get(0xC6).unwrap().arguments.len(), 21);
     let change_field = retail.get(0x40).unwrap();
     assert_eq!(change_field.arguments.len(), 5);
-    assert_eq!(retail.get(0xD7).unwrap().name, "motion_command");
+    assert_eq!(retail.get(0xD7).unwrap().name, "camera_path_command");
     assert_eq!(retail.get(0xD7).unwrap().arguments[0], "operation");
-    assert_eq!(retail.get_by_name("motion_command").unwrap().opcode, 0xD7);
+    assert_eq!(
+        retail.get_by_name("camera_path_command").unwrap().opcode,
+        0xD7
+    );
     assert_eq!(retail.get(0xE1).unwrap().name, "configure_sound");
 }
 
