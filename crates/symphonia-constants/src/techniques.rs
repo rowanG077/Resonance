@@ -262,5 +262,12 @@ ids! {
         IceHammer = 257 => "ice-hammer",
         SuperSwallowDance = 258 => "super-swallow-dance",
         RisingPhoenix = 259 => "rising-phoenix",
+        // Steam adds two techniques at IDs 260 and 261.
+        BlazingTempest = 262 => "blazing-tempest",
+        DecisiveSlice = 263 => "decisive-slice",
+        PunishingGale = 264 => "punishing-gale",
+        DecimatingStorm = 265 => "decimating-storm",
+        BlazingStrike = 266 => "blazing-strike",
+        StormDance = 267 => "storm-dance",
     }
 }

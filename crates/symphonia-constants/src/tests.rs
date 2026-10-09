@@ -18,7 +18,7 @@ fn promoted_catalogues_preserve_reviewed_ids_and_publication_names() {
         }
         (names.len(), hash)
     }
-    assert_eq!(fingerprint::<TechniqueId>(), (259, 0x6accbc571459b903));
+    assert_eq!(fingerprint::<TechniqueId>(), (265, 0xb40186c127237c86));
     assert_eq!(fingerprint::<RecipeId>(), (24, 0xbac1a8f0298f4b0b));
     assert_eq!(fingerprint::<ExSkillId>(), (136, 0x6d9bb3c1eba7899c));
     assert_eq!(fingerprint::<TitleId>(), (159, 0x3e63c96d693209c2));

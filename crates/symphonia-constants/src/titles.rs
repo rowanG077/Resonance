@@ -166,8 +166,13 @@ ids! {
 }
 
 impl TitleId {
-    /// Index in the owner's title bindings. The high byte identifies the owner.
+    /// Original local selector. The high byte identifies the owner.
     pub const fn local_id(self) -> u8 {
         self.raw() as u8
+    }
+
+    /// Retain the owner's native numbering when an extra title precedes this one.
+    pub fn local_selector(self, insertion: Option<u8>) -> u8 {
+        self.local_id() + u8::from(insertion.is_some_and(|slot| self.local_id() >= slot))
     }
 }
