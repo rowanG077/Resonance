@@ -64,7 +64,6 @@ impl FieldAudioCooker {
     }
 
     pub(crate) fn world(&mut self, script: &[u8]) -> Result<()> {
-        // World music selection and vehicle loops.
         let mut resources = self.catalogue.with_native(
             script,
             &[2, 3, 4, 5],
@@ -72,7 +71,6 @@ impl FieldAudioCooker {
                 24, 25, 26, 133, 160, 177, 182, 183, 193, 217, 282, 437, 438, 443, 445,
             ],
         )?;
-        // These lines use the embedded voice table.
         let source = crate::field_resources::resolve_path(
             &self.workspace.extracted.join("files"),
             "FIELD/e04.d",
