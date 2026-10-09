@@ -18,8 +18,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let calls: BTreeSet<_> = analysis
         .instructions
         .values()
-        .filter(|i| i.mnemonic == "proc")
-        .map(|i| i.operands[0] as u8)
+        .filter(|i| i.encoding.mnemonic == "proc")
+        .map(|i| i.operand as u8)
         .collect();
     for id in calls {
         eprintln!("{id:#04x}: {:?}", registry.get(id));
