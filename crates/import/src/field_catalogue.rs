@@ -1,4 +1,4 @@
-//! Original field resource, placement and render callback table.
+//! Field resources, placement, and framebuffer settings.
 use crate::dol;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -55,27 +55,13 @@ pub(crate) struct Phase {
     pub resource: Option<String>,
     /// 0, 0x100 and 0x200 do not register a visited world-map location.
     pub location: u16,
-    /// Authored coordinates before the temporary horizontal offset.
     pub default_position: [i16; 3],
     pub framebuffer_passes: FramebufferPasses,
-    /// Available choices for the Item Finder. An empty list disables it.
     pub item_finder_choices: Vec<usize>,
-    /// Field setup and presentation identifiers.
-    pub render_before_objects: Option<NativeCallback>,
-    pub render_after_objects: Option<NativeCallback>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
-pub(crate) struct NativeCallback(u32);
-
-impl NativeCallback {
-    pub const TITLE_SCENE: Self = Self(0x8002f440);
 }
 
 #[derive(Clone, Serialize)]
 pub(crate) struct FramebufferPasses {
-    /// Enable the less-than-or-equal depth pass for the copied frame.
     pub less_equal: bool,
     /// Enable the greater-than-or-equal depth pass. Both passes leave depth intact.
     pub greater_equal: bool,
@@ -133,14 +119,6 @@ pub(crate) fn read(executable: &[u8]) -> Result<Phases> {
                 13 => &[0, 3, 2],
                 other => anyhow::bail!("unknown phase {id} Item Finder selector {other}"),
             };
-            let callback = |address| -> Result<Option<NativeCallback>> {
-                if address == 0 {
-                    return Ok(None);
-                }
-                ensure!(address % 4 == 0, "unaligned phase {id} native callback");
-                dol::slice(executable, address, 4)?;
-                Ok(Some(NativeCallback(address)))
-            };
             Ok(Phase {
                 id,
                 resource: (word(0) != 0)
@@ -153,8 +131,6 @@ pub(crate) fn read(executable: &[u8]) -> Result<Phases> {
                     greater_equal: row[4] & 1 == 0,
                 },
                 item_finder_choices: item_finder_choices.to_vec(),
-                render_before_objects: callback(word(16))?,
-                render_after_objects: callback(word(20))?,
             })
         })
         .collect::<Result<_>>()?;
