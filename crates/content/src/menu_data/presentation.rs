@@ -1,5 +1,6 @@
 //! Optional menu presentation sections, separate from numeric gameplay records.
 use super::*;
+use crate::strategy::Caption as StrategyCaption;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NamedText {
@@ -10,10 +11,10 @@ pub struct NamedText {
 #[serde(deny_unknown_fields)]
 pub struct ItemText {
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub details: String,
+    #[serde(default, skip_serializing_if = "MenuText::is_empty")]
+    pub description: MenuText,
+    #[serde(default, skip_serializing_if = "MenuText::is_empty")]
+    pub details: MenuText,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemCaptions {
@@ -27,7 +28,7 @@ pub struct ItemCaptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyText {
     #[serde(default)]
-    pub groups: [Vec<Option<ItemText>>; 3],
+    pub groups: [Vec<Option<StrategyCaption>>; 3],
     pub presets: Option<[String; 3]>,
     pub keyboard: Option<String>,
     pub keys: Option<[String; 9]>,
@@ -229,8 +230,13 @@ impl MenuPresentation {
         monsters: Result<crate::monster::MonsterBook>,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<Self> {
+        let labels = crate::menu::decode_labels(source.labels.clone(), diagnostics, "menu label")?;
         Ok(Self {
-            labels: crate::menu::decode_labels(source.labels.clone(), diagnostics, "menu label")?,
+            labels: crate::menu::prepare_labels(
+                labels,
+                &crate::menu::engine().presentation,
+                diagnostics,
+            )?,
             items: ItemCaptions::decode(source.items.clone(), diagnostics)?,
             status: StatusText::decode(source.status.clone(), diagnostics)?,
             world_map: diagnostics.attempt(
@@ -269,7 +275,9 @@ impl MenuPresentation {
         let mut texts: Vec<&str> = self.labels.values().map(String::as_str).collect();
         if let Some(data) = &self.items {
             for row in data.items.values().flatten() {
-                texts.extend([row.name.as_str(), &row.description, &row.details]);
+                texts.push(&row.name);
+                texts.extend(row.description.texts());
+                texts.extend(row.details.texts());
             }
             texts.extend(
                 data.item_categories
@@ -297,7 +305,8 @@ impl MenuPresentation {
         );
         if let Some(data) = &self.strategy {
             for row in data.groups.iter().flatten().flatten() {
-                texts.extend([row.name.as_str(), &row.description, &row.details]);
+                texts.push(&row.name);
+                texts.extend(row.description.iter().map(String::as_str));
             }
             texts.extend(
                 data.presets
@@ -682,8 +691,8 @@ impl MenuData {
                         .iter()
                         .zip(STRATEGY_COUNTS)
                         .all(|(group, count)| group.len() == count)
-                        && text.keyboard()?.len() == 90
-                        && text.keyboard()?.is_ascii(),
+                        && text.keyboard()?.chars().count() == 90
+                        && !text.keyboard()?.chars().any(char::is_control),
                     "invalid Strategy captions"
                 );
                 text.keys()?;
@@ -803,7 +812,7 @@ impl MenuData {
             .context("Strategy captions are unavailable")?;
         Ok(text)
     }
-    pub fn strategy_option(&self, group: usize, option: usize) -> Result<&ItemText> {
+    pub fn strategy_option(&self, group: usize, option: usize) -> Result<&StrategyCaption> {
         self.strategy_text()?
             .groups
             .get(group)
@@ -917,6 +926,9 @@ mod tests {
             )
         };
         let mut expected_healthy = healthy.clone();
+        for (key, text) in &crate::menu::engine().presentation {
+            expected_healthy["labels"][key] = text.clone().into();
+        }
         expected_healthy["monsters"]["records"] = serde_json::json!({});
         for key in [
             "titles",

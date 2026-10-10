@@ -2,8 +2,61 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+pub mod casino;
 pub mod document;
 pub mod sprites;
+
+/// Captions for engine features without a corresponding native string.
+/// The two maps belong to ui/menu.jsonc and game/menu/presentation.jsonc.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineLabels {
+    pub ui: BTreeMap<String, String>,
+    pub presentation: BTreeMap<String, String>,
+}
+
+pub fn engine() -> &'static EngineLabels {
+    static LABELS: std::sync::LazyLock<EngineLabels> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("menu/english.json")).expect("invalid engine menu labels")
+    });
+    &LABELS
+}
+
+/// Keep older libraries and complete mod replacements usable. Native captions
+/// and explicit mod labels always take precedence.
+pub fn fill_missing(labels: &mut BTreeMap<String, String>, defaults: &BTreeMap<String, String>) {
+    for (key, text) in defaults {
+        if !labels.contains_key(key) {
+            labels.insert(key.clone(), text.clone());
+        }
+    }
+}
+
+/// A malformed prompt should not hide the rest of the menu. In tolerant
+/// mode report the bad translation and use the original prompt for that key.
+pub(crate) fn prepare_labels(
+    mut labels: BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    diagnostics: &crate::diagnostics::Diagnostics,
+) -> Result<BTreeMap<String, String>> {
+    for (key, template) in defaults {
+        let Some(text) = labels.get(key) else {
+            continue;
+        };
+        for token in ["%s", "{arte}", "{name}"] {
+            if template.contains(token) && text.matches(token).count() != 1 {
+                diagnostics.attempt::<()>(
+                    &format!("menu label {key}"),
+                    Err(anyhow::anyhow!("expected one {token} placeholder")),
+                )?;
+                labels.remove(key);
+                break;
+            }
+        }
+    }
+    fill_missing(&mut labels, defaults);
+    Ok(labels)
+}
 
 /// Optional label catalogues retain healthy entries and diagnose rejected text.
 pub(crate) fn decode_labels(
@@ -140,10 +193,16 @@ pub enum Sprite {
     Numbers,
     Leader,
     WorldHud,
+    Blackjack,
+    Slots,
+    CasinoPortraits,
+    CasinoLabels,
 }
 #[derive(Debug, Clone, Default)]
 pub struct MenuSprites {
     pub rects: BTreeMap<Sprite, Vec<[u32; 4]>>,
+    /// Natural menu size when item category icons use denser atlas cells.
+    pub item_category_size: Option<[u32; 2]>,
     pub number_colors: Vec<[[u8; 4]; 2]>,
     pub bar_colors: Vec<[[u8; 4]; 4]>,
     pub names: Vec<String>,
@@ -281,7 +340,10 @@ impl MenuArt {
                 };
                 texture
             }
-            _ => Self::ATLAS_TEXTURE,
+            _ => casino::SHEETS
+                .iter()
+                .position(|(_, role)| *role == group)
+                .map_or(Self::ATLAS_TEXTURE, |index| casino::FIRST_TEXTURE + index),
         };
         let [x, y, width, height] = rect;
         let atlas = self.texture(texture)?;

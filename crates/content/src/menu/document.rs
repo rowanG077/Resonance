@@ -176,6 +176,10 @@ impl MenuArt {
         let sprites = source.sprites.prepare(&palette, diagnostics)?;
         let mut textures = BTreeMap::new();
         for (name, image) in source.images {
+            if let Some(index) = casino::SHEETS.iter().position(|(role, _)| *role == name) {
+                textures.insert(casino::FIRST_TEXTURE + index, image.into());
+                continue;
+            }
             if let Some(index) = diagnostics.attempt(
                 &format!("menu image {name}"),
                 IMAGES
@@ -264,7 +268,7 @@ impl MenuArt {
             palette,
             textures,
             windows,
-            labels: source.labels,
+            labels: prepare_labels(source.labels, &engine().ui, diagnostics)?,
             sprites,
         })
     }

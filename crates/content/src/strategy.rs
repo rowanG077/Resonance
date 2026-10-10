@@ -249,7 +249,7 @@ impl Document {
     }
 
     pub fn captions(&self, diagnostics: &Diagnostics) -> Result<runtime::StrategyText> {
-        let mut groups: [Vec<Option<runtime::ItemText>>; 3] = std::array::from_fn(|_| Vec::new());
+        let mut groups = std::array::from_fn(|_| Vec::new());
         let mut labels = Vec::new();
         for group in Group::ALL {
             let choices = self.groups.get(&group).context("missing strategy group")?;
@@ -261,11 +261,7 @@ impl Document {
                         (1..=2).contains(&caption.description.len()),
                         "strategy description needs one or two lines"
                     );
-                    Ok(runtime::ItemText {
-                        name: caption.name,
-                        description: caption.description[0].clone(),
-                        details: caption.description.get(1).cloned().unwrap_or_default(),
-                    })
+                    Ok(caption)
                 })();
                 groups[group.index()].push(diagnostics.attempt("Strategy option", caption)?);
             }
@@ -278,8 +274,9 @@ impl Document {
                 let rows: [String; 9] =
                     serde_json::from_value(self.keyboard.get("rows").cloned().unwrap_or_default())?;
                 ensure!(
-                    rows.iter().all(|row| row.len() == 10 && row.is_ascii()),
-                    "strategy keyboard needs nine rows of ten ASCII cells"
+                    rows.iter()
+                        .all(|row| row.chars().count() == 10 && !row.chars().any(char::is_control)),
+                    "strategy keyboard needs nine rows of ten character cells"
                 );
                 Ok(rows.concat())
             })(),

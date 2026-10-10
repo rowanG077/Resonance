@@ -94,7 +94,7 @@ fn named_items_bind_independent_rules_and_shared_captions() -> Result<()> {
             .as_ref()
             .unwrap()
             .description,
-        ""
+        menu_data::MenuText::default()
     );
     let mut blade = row(&f, "blade")?;
     blade.category = Category::try_from("unclassified".to_owned())?;
