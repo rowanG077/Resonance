@@ -1,5 +1,5 @@
-use crate::scenario::{self, Control};
-use std::collections::BTreeMap;
+use crate::scenario;
+use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,9 @@ impl Width {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
+    Managed(crate::managed::Instruction),
     Push(i32),
+    Asset(u32),
     Load(u16, Width),
     Argument,
     Calculate(u8),
@@ -37,7 +39,7 @@ pub enum Op {
     LoadLocalIndexed { base: u16, len: u16 },
     StoreLocalIndexed { base: u16, len: u16 },
     Pop,
-    ArgumentValue,
+    ArgumentValues(u16),
     BranchFalseStack(u32),
     CallFunction(u16),
     SpawnFunction(u16),
@@ -49,11 +51,11 @@ pub enum Op {
 }
 
 /// Immutable, validated code shared by all instances of an event resource.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Program {
     entry: u32,
     events: BTreeMap<(u32, u32), u32>,
-    code: BTreeMap<u32, (Op, u32)>,
+    code: Arc<BTreeMap<u32, scenario::Instruction>>,
     auxiliary: Vec<u8>,
     authored: Option<crate::authored::Module>,
 }
@@ -66,24 +68,23 @@ pub enum ProgramError {
     Invalid(String),
 }
 
-impl Program {
+impl scenario::Analysis {
+    /// Admit the same executable instructions as the VM without materializing a Program.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProgramError> {
-        Self::decode_with_analysis(bytes).map(|(program, _)| program)
-    }
-
-    pub(crate) fn decode_with_analysis(
-        bytes: &[u8],
-    ) -> Result<(Self, scenario::Analysis), ProgramError> {
         // Header/code PCs are 16-bit word offsets; bound analysis allocations.
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(ProgramError::Invalid("resource exceeds 4 MiB".into()));
         }
         let analysis = scenario::analyze(bytes)?;
+        analysis.check_instructions()?;
+        Ok(analysis)
+    }
+
+    pub(crate) fn check_instructions(&self) -> Result<(), ProgramError> {
         let invalid = |message: String| ProgramError::Invalid(message);
-        if analysis.has_errors() {
+        if self.has_errors() {
             return Err(invalid(
-                analysis
-                    .diagnostics
+                self.diagnostics
                     .iter()
                     .filter(|d| d.severity == scenario::Severity::Error)
                     .map(|d| d.message.as_str())
@@ -91,81 +92,69 @@ impl Program {
                     .join("; "),
             ));
         }
-        let header = analysis.header;
+        let header = self.header;
         // The registry is an overlay, not a prefix defining code boundaries.
         // Some valid resources use code_base=0 and execute words in that view.
         if header.auxiliary_words != 0
             && (header.auxiliary_offset() < header.code_base()
-                || header.auxiliary_offset() > bytes.len())
+                || header.auxiliary_offset() > self.data.len())
         {
             return Err(invalid("invalid auxiliary offset".into()));
         }
-        let mut code = BTreeMap::new();
-        for (&pc, i) in &analysis.instructions {
-            if i.raw {
-                return Err(invalid(format!("undecoded instruction at PC {pc:#x}")));
-            }
-            let operand = || i.operands[0];
-            let op = match i.mnemonic {
-                "push.s8" | "push.s16" | "push.u16" | "push.s32" => Op::Push(operand() as i32),
-                "load.s8" => Op::Load(operand() as u16, Width::S8),
-                "load.s16" => Op::Load(operand() as u16, Width::S16),
-                "load.s32" => Op::Load(operand() as u16, Width::S32),
-                "arg" => Op::Argument,
-                "calc" if crate::semantics::calculator(operand() as u8).is_some() => {
-                    Op::Calculate(operand() as u8)
-                }
-                "jump" => Op::Jump(operand() as u32),
-                "call" => Op::Call(operand() as u32),
-                "ret" => Op::Return,
-                "branch_false" => Op::BranchFalse(operand() as u32),
-                "proc" => Op::Native(operand() as u8),
-                "end" => Op::End,
-                _ => return Err(invalid(format!("unsupported instruction at PC {pc:#x}"))),
-            };
-            let targets: Vec<u32> = match i.control {
-                Control::Jump => vec![operand() as u32],
-                Control::Call | Control::Branch => vec![operand() as u32, i.end_pc()],
-                Control::Fallthrough => vec![i.end_pc()],
-                Control::Return | Control::Stop => vec![],
-            };
-            if targets
-                .iter()
-                .any(|t| !analysis.instructions.contains_key(t))
+        for (&pc, instruction) in self.instructions.iter() {
+            instruction.operation()?;
+            if instruction
+                .successors()
+                .any(|target| !self.instructions.contains_key(&target))
             {
                 return Err(invalid(format!(
                     "instruction at PC {pc:#x} targets operand data"
                 )));
             }
-            code.insert(pc, (op, i.end_pc()));
         }
-        let mut events = BTreeMap::new();
-        for record in analysis.records.iter().filter(|r| r.active()) {
-            if !code.contains_key(&record.pc) {
+        for record in self.records.iter().filter(|r| r.active()) {
+            if !self.instructions.contains_key(&record.pc) {
                 return Err(invalid("invalid event entry".into()));
             }
+        }
+        if !self
+            .instructions
+            .contains_key(&u32::from(header.default_pc))
+        {
+            return Err(invalid("invalid default entry".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Program {
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProgramError> {
+        Self::decode_with_analysis(bytes).map(|(program, _)| program)
+    }
+
+    /// Decode a runtime program and retain the same instruction analysis for source tools.
+    pub fn decode_with_analysis(bytes: &[u8]) -> Result<(Self, scenario::Analysis), ProgramError> {
+        let analysis = scenario::Analysis::decode(bytes)?;
+        let header = analysis.header;
+        let mut events = BTreeMap::new();
+        for record in analysis.records.iter().filter(|r| r.active()) {
             // Lookup scans the resource table in order. Retail skits contain
             // duplicate keys; the first entry remains the reachable one.
             events.entry((record.kind, record.key)).or_insert(record.pc);
         }
         let entry = u32::from(header.default_pc);
-        if !code.contains_key(&entry) {
-            return Err(invalid("invalid default entry".into()));
-        }
-        Ok((
-            Self {
-                entry,
-                events,
-                code,
-                auxiliary: if header.auxiliary_words == 0 {
-                    vec![]
-                } else {
-                    bytes[header.auxiliary_offset()..].to_vec()
-                },
-                authored: None,
+        let program = Self {
+            entry,
+            events,
+            code: Arc::clone(&analysis.instructions),
+            auxiliary: if header.auxiliary_words == 0 {
+                vec![]
+            } else {
+                bytes[header.auxiliary_offset()..].to_vec()
             },
-            analysis,
-        ))
+            authored: None,
+        };
+        Ok((program, analysis))
     }
 
     /// PCs in authored modules are instruction indices, independent of legacy bytes.
@@ -177,6 +166,24 @@ impl Program {
             ));
         }
         let entry = module.functions.first().map_or(0, |first| first.entry);
+        if let Some(managed) = &module.managed {
+            managed.graph.check().map_err(ProgramError::Invalid)?;
+            if !managed.graph.contains(managed.result) {
+                return Err(invalid("managed result references a missing type"));
+            }
+        }
+        if module.assets.iter().enumerate().any(|(index, asset)| {
+            asset.index as usize != index
+                || asset.kind.is_empty()
+                || asset.path.is_empty()
+                || asset.path.starts_with('/')
+                || asset
+                    .path
+                    .split('/')
+                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
+        }) {
+            return Err(invalid("invalid authored asset bank"));
+        }
         if module.strings.len() > i32::MAX as usize
             || module
                 .strings
@@ -197,18 +204,32 @@ impl Program {
             {
                 return Err(invalid("invalid or duplicate persistent state declaration"));
             }
+            if let crate::authored::ValueLayout::Scalar(crate::authored::Type::Asset(kind)) =
+                state.layout
+            {
+                if !module
+                    .assets
+                    .get(state.initial as usize)
+                    .is_some_and(|asset| asset.kind == kind)
+                {
+                    return Err(invalid(
+                        "persistent asset default is absent from the program bank",
+                    ));
+                }
+            }
         }
         let valid_pc = |pc: u32| (pc as usize) < module.code.len();
+        let graph = module.managed.as_ref().map(|m| m.graph.as_ref());
         let mut entries = std::collections::BTreeSet::new();
         let mut names = std::collections::BTreeSet::new();
         for function in &module.functions {
-            function
+            let slots = function
                 .parameter_layout
-                .validate()
+                .validated_slots(graph)
                 .map_err(ProgramError::Invalid)?;
             if !valid_pc(function.entry)
                 || function.parameters > function.locals
-                || function.parameter_layout.slots() != Some(usize::from(function.parameters))
+                || slots != Some(usize::from(function.parameters))
                 || usize::from(function.locals) > crate::authored::LOCAL_SLOT_LIMIT
                 || usize::from(function.results) > crate::authored::VALUE_SLOT_LIMIT
                 || function.parameters > 64
@@ -239,6 +260,44 @@ impl Program {
         }
         for (pc, op) in module.code.iter().enumerate() {
             match *op {
+                Op::Asset(index) if (index as usize) >= module.assets.len() => {
+                    return Err(invalid("authored asset references a missing declaration"));
+                }
+                Op::Managed(op) => {
+                    use crate::managed::Instruction::*;
+                    let managed = module
+                        .managed
+                        .as_ref()
+                        .ok_or_else(|| invalid("managed instruction lacks its type graph"))?;
+                    let valid = match op {
+                        Literal(index) => (index as usize) < managed.literals.len(),
+                        Record(index) => (index as usize) < managed.records.len(),
+                        ReadPath { local, path } | WritePath { local, path } => {
+                            usize::from(local) < crate::authored::LOCAL_SLOT_LIMIT
+                                && managed.paths.get(path as usize).is_some_and(|path| {
+                                    use crate::managed::{PathStep, Selector};
+                                    path.iter().all(|step| match step {
+                                        PathStep::Project(ty) => managed.graph.contains(*ty),
+                                        PathStep::Member(Selector::Index(slot)) => {
+                                            usize::from(*slot) < crate::authored::LOCAL_SLOT_LIMIT
+                                        }
+                                        PathStep::Member(Selector::Field(_)) => true,
+                                    })
+                                })
+                        }
+                        NumericUnary { ty, .. }
+                        | NumericBinary { ty, .. }
+                        | Project(ty)
+                        | Construct(ty)
+                        | Check(ty)
+                        | Keys(ty)
+                        | VariantTag(ty) => managed.graph.contains(ty),
+                        _ => true,
+                    };
+                    if !valid {
+                        return Err(invalid("managed instruction references missing metadata"));
+                    }
+                }
                 Op::Jump(target) | Op::BranchFalseStack(target) if !valid_pc(target) => {
                     return Err(invalid("authored jump targets missing instruction"));
                 }
@@ -282,7 +341,7 @@ impl Program {
         Ok(Self {
             entry,
             events: BTreeMap::new(),
-            code: BTreeMap::new(),
+            code: Arc::default(),
             auxiliary: Vec::new(),
             authored: Some(module),
         })
@@ -297,21 +356,24 @@ impl Program {
     pub fn event(&self, kind: u32, key: u32) -> Option<u32> {
         self.events.get(&(kind, key)).copied()
     }
+    #[inline]
     pub fn instruction(&self, pc: u32) -> Option<(Op, u32)> {
         if let Some(module) = &self.authored {
             return module.code.get(pc as usize).copied().map(|op| (op, pc + 1));
         }
-        self.code.get(&pc).copied()
+        let i = self.code.get(&pc)?;
+        Some((i.executable(), i.end_pc()))
     }
     /// Specialize a native call with a known result consumer, preserving all PCs.
     pub fn specialize_native(&mut self, from: u8, to: u8, suffix: &[Op]) {
         let sites: Vec<_> = self
             .code
             .iter()
-            .filter_map(|(&pc, &(op, mut next))| {
-                if op != Op::Native(from) {
+            .filter_map(|(&pc, i)| {
+                if i.executable() != Op::Native(from) {
                     return None;
                 }
+                let mut next = i.end_pc();
                 for expected in suffix {
                     let (actual, after) = self.instruction(next)?;
                     if actual != *expected {
@@ -323,7 +385,7 @@ impl Program {
             })
             .collect();
         for pc in sites {
-            self.code.get_mut(&pc).unwrap().0 = Op::Native(to);
+            Arc::make_mut(&mut self.code).get_mut(&pc).unwrap().operand = i32::from(to);
         }
     }
     /// Decode identifiers from the resource's auxiliary table into host text.

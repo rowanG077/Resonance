@@ -1,6 +1,6 @@
 //! Engine-independent types for readable scripts and their compiled programs.
-//! Values occupy 32-bit slots; floats use IEEE bits and messages hold immutable
-//! module indices plus bounded substitution values.
+//! Word values retain their native 32-bit layout. Managed metadata and stable
+//! resource keys share the same locals/call frames without numeric handles.
 use crate::Op;
 use std::collections::BTreeMap;
 
@@ -67,13 +67,26 @@ pub enum Type {
 impl Type {
     /// Messages hold an immutable resource ID and bounded, by-value substitutions.
     pub const fn slots(self) -> usize {
-        match self {
+        self.count_slots::<true>().unwrap()
+    }
+
+    /// Native replies may carry any fixed-layout values except display messages.
+    pub const fn native_result_slots(self) -> Option<usize> {
+        self.count_slots::<false>()
+    }
+
+    const fn count_slots<const MESSAGE_ALLOWED: bool>(self) -> Option<usize> {
+        Some(match self {
+            Self::Message if !MESSAGE_ALLOWED => return None,
             Self::Message => 1 + MAX_MESSAGE_ARGUMENTS,
             Self::Record { fields, .. } => {
                 let mut total = 0usize;
                 let mut index = 0;
                 while index < fields.len() {
-                    total = total.saturating_add(fields[index].ty.slots());
+                    let Some(width) = fields[index].ty.count_slots::<MESSAGE_ALLOWED>() else {
+                        return None;
+                    };
+                    total = total.saturating_add(width);
                     index += 1;
                 }
                 total
@@ -82,12 +95,10 @@ impl Type {
                 let mut largest = 0;
                 let mut index = 0;
                 while index < variants.len() {
-                    let mut width = 0usize;
-                    let mut field = 0;
-                    while field < variants[index].payload.len() {
-                        width = width.saturating_add(variants[index].payload[field].slots());
-                        field += 1;
-                    }
+                    let Some(width) = tuple_slots::<MESSAGE_ALLOWED>(variants[index].payload)
+                    else {
+                        return None;
+                    };
                     if width > largest {
                         largest = width;
                     }
@@ -95,9 +106,14 @@ impl Type {
                 }
                 largest.saturating_add(1)
             }
-            Self::Array { element, len } => element.slots().saturating_mul(len as usize),
+            Self::Array { element, len } => {
+                let Some(width) = element.count_slots::<MESSAGE_ALLOWED>() else {
+                    return None;
+                };
+                width.saturating_mul(len as usize)
+            }
             _ => 1,
-        }
+        })
     }
     pub const fn name(self) -> Option<&'static str> {
         match self {
@@ -117,34 +133,72 @@ impl Type {
         )
     }
     pub const fn contains_message(self) -> bool {
+        self.native_result_slots().is_none()
+    }
+}
+
+/// Native argument lists and enum payloads both use consecutive slots.
+const fn tuple_slots<const MESSAGE_ALLOWED: bool>(fields: &[Type]) -> Option<usize> {
+    let mut total = 0usize;
+    let mut index = 0;
+    while index < fields.len() {
+        let Some(width) = fields[index].count_slots::<MESSAGE_ALLOWED>() else {
+            return None;
+        };
+        total = total.saturating_add(width);
+        index += 1;
+    }
+    Some(total)
+}
+
+/// Stable resource identity; native selectors and runtime catalogue handles are not saved.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, crate::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssetReference {
+    pub family: String,
+    pub key: String,
+}
+
+/// A source asset declaration. Its index is local to this immutable program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetDeclaration {
+    pub index: u32,
+    pub kind: String,
+    pub path: String,
+}
+
+/// Saved authored values and native resource operands share the same key payload.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, crate::AssetSchema)]
+#[serde(untagged)]
+pub enum ScriptValue {
+    Scalar(i32),
+    Asset(AssetReference),
+}
+impl Default for ScriptValue {
+    fn default() -> Self {
+        Self::Scalar(0)
+    }
+}
+impl From<i32> for ScriptValue {
+    fn from(value: i32) -> Self {
+        Self::Scalar(value)
+    }
+}
+impl ScriptValue {
+    pub fn as_scalar(&self) -> Result<i32, String> {
         match self {
-            Self::Message => true,
-            Self::Array { element, .. } => element.contains_message(),
-            Self::Enum { variants, .. } => {
-                let mut index = 0;
-                while index < variants.len() {
-                    let mut field = 0;
-                    while field < variants[index].payload.len() {
-                        if variants[index].payload[field].contains_message() {
-                            return true;
-                        }
-                        field += 1;
-                    }
-                    index += 1;
-                }
-                false
-            }
-            Self::Record { fields, .. } => {
-                let mut index = 0;
-                while index < fields.len() {
-                    if fields[index].ty.contains_message() {
-                        return true;
-                    }
-                    index += 1;
-                }
-                false
-            }
-            _ => false,
+            Self::Scalar(value) => Ok(*value),
+            Self::Asset(asset) => Err(format!(
+                "{} {} requires a resource-aware operand",
+                asset.family, asset.key
+            )),
+        }
+    }
+    pub fn asset_ref(&self) -> Option<&AssetReference> {
+        if let Self::Asset(asset) = self {
+            Some(asset)
+        } else {
+            None
         }
     }
 }
@@ -160,17 +214,14 @@ pub struct NativeDeclaration {
 }
 impl NativeDeclaration {
     pub const fn argument_slots(self) -> usize {
-        let mut index = 0;
-        let mut total = 0usize;
-        while index < self.parameters.len() {
-            total = total.saturating_add(self.parameters[index].slots());
-            index += 1;
-        }
-        total
+        tuple_slots::<true>(self.parameters).unwrap()
     }
 }
 
-pub fn validate_natives(natives: &[NativeDeclaration]) -> Result<(), String> {
+/// Validate native call signatures and resolve their shared, possibly nested named types.
+pub fn validate_natives(
+    natives: &[NativeDeclaration],
+) -> Result<BTreeMap<&'static str, Type>, String> {
     let mut by_id = BTreeMap::new();
     let mut names = std::collections::BTreeSet::new();
     let mut types = BTreeMap::new();
@@ -200,7 +251,7 @@ pub fn validate_natives(natives: &[NativeDeclaration]) -> Result<(), String> {
             return Err(format!("duplicate native declaration '{}'", native.name));
         }
     }
-    for ty in types.into_values() {
+    for &ty in types.values() {
         if let Type::Collection {
             name,
             element,
@@ -232,7 +283,7 @@ pub fn validate_natives(natives: &[NativeDeclaration]) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(types)
 }
 
 fn identifier(name: &str) -> bool {
@@ -293,7 +344,7 @@ fn validate_type(
         _ => {}
     }
     path.pop();
-    if ty.slots() == 0 || ty.slots() > VALUE_SLOT_LIMIT {
+    if !(1..=VALUE_SLOT_LIMIT).contains(&ty.slots()) {
         return Err(format!(
             "native value layout must occupy 1..={VALUE_SLOT_LIMIT} slots"
         ));
@@ -335,6 +386,7 @@ pub struct SourceLocation {
 
 #[derive(Debug, Clone)]
 pub enum ValueLayout {
+    Managed(crate::schema::TypeId),
     Scalar(Type),
     Sequence(Vec<Self>),
     Array {
@@ -345,46 +397,69 @@ pub enum ValueLayout {
     Variants(BTreeMap<i32, Self>),
 }
 impl ValueLayout {
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        fn visit(
-            layout: &ValueLayout,
-            depth: usize,
-            types: &mut BTreeMap<&'static str, Type>,
-        ) -> Result<(), String> {
+    pub(crate) fn validated_slots(
+        &self,
+        graph: Option<&crate::schema::Graph>,
+    ) -> Result<Option<usize>, String> {
+        let mut types = BTreeMap::new();
+        let mut valid_ids = true;
+        let width = self.measure::<true, _>(0, &mut |layout, depth| -> Result<(), String> {
             if depth >= CALL_FRAME_LIMIT {
                 return Err("excessively nested parameter layout".into());
             }
             match layout {
-                ValueLayout::Scalar(ty) => validate_type(*ty, &mut Vec::new(), types),
-                ValueLayout::Sequence(fields) => fields
-                    .iter()
-                    .try_for_each(|field| visit(field, depth + 1, types)),
-                ValueLayout::Variants(variants) => variants
-                    .values()
-                    .try_for_each(|variant| visit(variant, depth + 1, types)),
-                ValueLayout::Array { element, .. } => visit(element, depth + 1, types),
+                Self::Scalar(ty) => validate_type(*ty, &mut Vec::new(), &mut types)?,
+                Self::Managed(id) => {
+                    valid_ids &= graph.is_some_and(|g| g.contains(*id));
+                }
+                _ => {}
             }
-        }
-        visit(self, 0, &mut BTreeMap::new())
+            Ok(())
+        })?;
+        Ok(width.filter(|_| valid_ids))
     }
 
     pub fn slots(&self) -> Option<usize> {
-        match self {
+        let Ok(width) =
+            self.measure::<false, _>(0, &mut |_, _| Ok::<_, std::convert::Infallible>(()));
+        width
+    }
+
+    // Admission must still diagnose malformed later fields after a width has overflowed.
+    fn measure<const CHECK_ALL: bool, E>(
+        &self,
+        depth: usize,
+        visit: &mut impl FnMut(&Self, usize) -> Result<(), E>,
+    ) -> Result<Option<usize>, E> {
+        visit(self, depth)?;
+        let mut child = |layout: &Self| layout.measure::<CHECK_ALL, E>(depth + 1, visit);
+        Ok(match self {
+            Self::Managed(_) => Some(1),
             Self::Scalar(ty) => Some(ty.slots()),
-            Self::Sequence(fields) => fields
-                .iter()
-                .try_fold(0usize, |sum, field| sum.checked_add(field.slots()?)),
-            Self::Array { element, len } => element.slots()?.checked_mul(usize::from(*len)),
-            Self::Variants(variants) => {
-                if variants.is_empty() {
-                    return None;
+            Self::Sequence(fields) => {
+                let mut total = Some(0_usize);
+                for field in fields {
+                    total = total.zip(child(field)?).and_then(|(a, b)| a.checked_add(b));
+                    if !CHECK_ALL && total.is_none() {
+                        break;
+                    }
                 }
-                variants
-                    .values()
-                    .try_fold(0, |largest, variant| Some(largest.max(variant.slots()?)))?
-                    .checked_add(1)
+                total
             }
-        }
+            Self::Array { element, len } => {
+                child(element)?.and_then(|width| width.checked_mul(usize::from(*len)))
+            }
+            Self::Variants(variants) => {
+                let mut largest = (!variants.is_empty()).then_some(0_usize);
+                for variant in variants.values() {
+                    largest = largest.zip(child(variant)?).map(|(a, b)| a.max(b));
+                    if !CHECK_ALL && largest.is_none() {
+                        break;
+                    }
+                }
+                largest.and_then(|width| width.checked_add(1))
+            }
+        })
     }
 }
 
@@ -402,6 +477,7 @@ impl State {
             ValueLayout::Scalar(Type::F32) => f32::from_bits(value as u32).is_finite(),
             ValueLayout::Scalar(Type::Bool) => matches!(value, 0 | 1),
             ValueLayout::Scalar(Type::Ticks) => value >= 0,
+            ValueLayout::Scalar(Type::Asset(_)) => value >= 0,
             ValueLayout::Variants(variants) => {
                 variants
                     .values()
@@ -411,10 +487,18 @@ impl State {
             _ => false,
         }
     }
+    pub fn accepts_value(&self, value: &ScriptValue) -> bool {
+        match value {
+            ScriptValue::Scalar(value) => {
+                !matches!(self.layout, ValueLayout::Scalar(Type::Asset(_))) && self.accepts(*value)
+            }
+            ScriptValue::Asset(_) => matches!(self.layout, ValueLayout::Scalar(Type::Asset(_))),
+        }
+    }
 }
 
 /// Saved values are independent of program instances, native byte offsets and actors.
-pub type ScriptState = BTreeMap<String, i32>;
+pub type ScriptState = BTreeMap<String, ScriptValue>;
 
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -431,6 +515,8 @@ pub struct Function {
 
 #[derive(Debug, Clone, Default)]
 pub struct Module {
+    pub managed: Option<crate::managed::Module>,
+    pub assets: Vec<AssetDeclaration>,
     pub code: Vec<Op>,
     pub functions: Vec<Function>,
     pub natives: Vec<NativeDeclaration>,
