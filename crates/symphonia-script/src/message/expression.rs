@@ -1,5 +1,5 @@
 //! Editable message values. Native expression bytes are translated only on import.
-use crate::{Op, Program, Width, semantics};
+use crate::{Op, Width, semantics};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error, ser::SerializeMap};
 use serde_json::Value;
 
@@ -31,21 +31,12 @@ impl Expression {
     /// Translate a complete native expression, rejecting unsupported control flow
     /// instead of embedding another bytecode program in the editable document.
     pub fn from_native(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > 4096 || !bytes.len().is_multiple_of(2) {
-            return Err("invalid message expression length".into());
-        }
-        let mut source = vec![0, 4, 0, 0, 0, 0, 0, 0];
-        source.extend_from_slice(bytes);
-        let program = Program::decode(&source).map_err(|error| error.to_string())?;
+        let analysis = crate::scenario::analyze_message(bytes)?;
         let mut stack = Vec::new();
         let mut arguments = Vec::new();
         let mut result = None;
-        let mut pc = program.entry();
-        loop {
-            let (op, next) = program
-                .instruction(pc)
-                .ok_or("missing expression instruction")?;
-            match op {
+        for instruction in analysis.instructions.values() {
+            match instruction.operation().map_err(|error| error.to_string())? {
                 Op::Push(value) => stack.push(Self::Constant(value)),
                 Op::Load(offset, width) => stack.push(Self::State { offset, width }),
                 Op::Calculate(0) => {
@@ -72,10 +63,7 @@ impl Expression {
                 }
                 Op::Argument => arguments.push(result.take().ok_or("missing message argument")?),
                 Op::Native(opcode) => {
-                    static REGISTRY: std::sync::OnceLock<semantics::NativeRegistry> =
-                        std::sync::OnceLock::new();
-                    let call = REGISTRY
-                        .get_or_init(semantics::NativeRegistry::gqseaf)
+                    let call = semantics::NativeRegistry::gqseaf()
                         .get(opcode)
                         .ok_or("unknown message call")?;
                     if call.arguments.len() != arguments.len() {
@@ -91,8 +79,73 @@ impl Expression {
                 }
                 _ => return Err("unsupported message expression instruction".into()),
             }
-            pc = next;
         }
+        Err("missing expression instruction".into())
+    }
+}
+
+#[derive(Serialize, Deserialize, crate::AssetSchema)]
+#[serde(deny_unknown_fields)]
+struct Call<Function, Arguments> {
+    function: Function,
+    arguments: Arguments,
+}
+const CALL: &str = "call";
+const STATES: [(&str, Width); 3] = [
+    ("state_i8", Width::S8),
+    ("state_i16", Width::S16),
+    ("state_i32", Width::S32),
+];
+
+impl crate::schema::AssetSchema for Expression {
+    fn register(graph: &mut crate::schema::Graph) -> crate::schema::TypeId {
+        use crate::schema::{Shape, Tag, Variant};
+        graph.declare::<Self>(|graph| {
+            let this = graph.reserve(std::any::type_name::<Self>());
+            let integer = graph.register::<i32>();
+            let offset = graph.register::<u16>();
+            let mut variants = STATES
+                .iter()
+                .map(|(name, _)| Variant::named(name, offset))
+                .collect::<Vec<_>>();
+            let call = graph.register::<Call<String, Vec<Expression>>>();
+            variants.push(Variant::named(CALL, call));
+            for opcode in 1..=u8::MAX {
+                if let (Some(name), Some(spec)) = (
+                    semantics::calculator_name(opcode),
+                    semantics::calculator(opcode),
+                ) {
+                    let arguments = graph.reserve(format!(
+                        "{}::arguments::{}",
+                        std::any::type_name::<Self>(),
+                        spec.inputs
+                    ));
+                    graph.define(
+                        arguments,
+                        Shape::List {
+                            element: this,
+                            len: Some(usize::from(spec.inputs)),
+                        },
+                    );
+                    variants.push(Variant::named(name, arguments));
+                }
+            }
+            let operation = graph.reserve(format!("{}::Operation", std::any::type_name::<Self>()));
+            graph.define(
+                operation,
+                Shape::Enum {
+                    tag: Tag::External,
+                    variants,
+                },
+            );
+            Shape::Enum {
+                tag: Tag::Untagged,
+                variants: vec![
+                    Variant::named("Constant", integer),
+                    Variant::named("Operation", operation),
+                ],
+            }
+        })
     }
 }
 
@@ -105,11 +158,11 @@ impl Serialize for Expression {
         match self {
             Self::Constant(_) => unreachable!(),
             Self::State { offset, width } => map.serialize_entry(
-                match width {
-                    Width::S8 => "state_i8",
-                    Width::S16 => "state_i16",
-                    Width::S32 => "state_i32",
-                },
+                STATES
+                    .iter()
+                    .find(|(_, candidate)| candidate == width)
+                    .unwrap()
+                    .0,
                 offset,
             )?,
             Self::Calculate {
@@ -124,13 +177,8 @@ impl Serialize for Expression {
                 function,
                 arguments,
             } => {
-                #[derive(Serialize)]
-                struct Call<'a> {
-                    function: &'a str,
-                    arguments: &'a [Expression],
-                }
                 map.serialize_entry(
-                    "call",
+                    CALL,
                     &Call {
                         function,
                         arguments,
@@ -157,26 +205,19 @@ impl<'de> Deserialize<'de> for Expression {
             return Err(D::Error::custom("a message expression has one operation"));
         }
         let (name, value) = map.into_iter().next().unwrap();
-        let width = match name.as_str() {
-            "state_i8" => Some(Width::S8),
-            "state_i16" => Some(Width::S16),
-            "state_i32" => Some(Width::S32),
-            _ => None,
-        };
+        let width = STATES
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, width)| *width);
         if let Some(width) = width {
             return Ok(Self::State {
                 offset: serde_json::from_value(value).map_err(D::Error::custom)?,
                 width,
             });
         }
-        if name == "call" {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Call {
-                function: String,
-                arguments: Vec<Expression>,
-            }
-            let call: Call = serde_json::from_value(value).map_err(D::Error::custom)?;
+        if name == CALL {
+            let call: Call<String, Vec<Expression>> =
+                serde_json::from_value(value).map_err(D::Error::custom)?;
             if call.function.is_empty() || call.arguments.len() > 64 {
                 return Err(D::Error::custom("invalid message call"));
             }
