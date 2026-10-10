@@ -109,6 +109,10 @@ ids! {
         /// Fastest completed orienteering time in field ticks. A zero record accepts the first
         /// finish.
         PalmacostaOrienteeringBestTimeTicks = 93,
+        /// Altamira's cashier, prize counter and both games share the same chip balance.
+        CasinoChips = 94,
+        /// Machines 1, 2 and 3 take stakes of 1, 10 and 100 chips respectively.
+        CasinoMachine = 95,
         /// The battle camera starts at (0, 1000, 4000) before pitch and heading are applied.
         BattleCameraEyeX = 178,
         BattleCameraEyeY = 179,
