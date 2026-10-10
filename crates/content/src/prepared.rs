@@ -1,7 +1,7 @@
 //! Immutable bytes captured from current named content. Media streams retain their own handles.
 use crate::{
     diagnostics::Diagnostics,
-    library::{Override, OverrideChain},
+    library::{Override, OverrideChain, script_input},
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, sync::Arc};
@@ -12,6 +12,9 @@ pub(crate) type Bytes = BTreeMap<String, Arc<[u8]>>;
 #[derive(Clone, Default)]
 pub(crate) struct Captured {
     pub(crate) bytes: Arc<Bytes>,
+    /// Only streams explicitly requested for later playback. Ordinary decoder
+    /// inputs keep their own handles and expire when their snapshots close.
+    pub(crate) pinned: BTreeMap<String, crate::library::StreamReader>,
     pub(crate) common: Option<Arc<Bytes>>,
     pub(crate) disk_bytes: u64,
     pub(crate) overrides: Overrides,
@@ -72,7 +75,7 @@ impl Captured {
         self.bytes.get(path).or_else(|| {
             self.common
                 .as_ref()
-                .filter(|_| !path.ends_with(".sym"))?
+                .filter(|_| !script_input(path))?
                 .get(path)
         })
     }
@@ -168,6 +171,13 @@ impl Files {
         self.library.as_ref()
     }
 
+    /// Keep a byte reader for cached graphics without retaining the metadata
+    /// catalogues that selected the files.
+    pub fn without_library(mut self) -> Self {
+        self.library = None;
+        self
+    }
+
     pub(crate) fn startup_bytes(&self) -> Result<Arc<Bytes>> {
         ensure!(
             self.captured.common.is_none(),
@@ -221,12 +231,13 @@ impl Files {
                 .is_some_and(|(a, b)| a.same_namespace(b)),
             "prepared inputs belong to different content namespaces"
         );
+        self.captured.pinned.extend(other.captured.pinned.clone());
+        let selected =
+            |path: &str| other.contains_key(path) || other.captured.pinned.contains_key(path);
+        self.captured.overrides.retain(|path| !selected(path));
         self.captured
             .overrides
-            .retain(|path| !other.contains_key(path));
-        self.captured
-            .overrides
-            .include(&other.captured.overrides, |path| other.contains_key(path));
+            .include(&other.captured.overrides, selected);
         for (path, bytes) in other.iter() {
             if self
                 .captured
@@ -264,6 +275,13 @@ impl Files {
             .cloned()
             .with_context(|| format!("unprepared cooked resource {path}"))
     }
+    pub fn stream(&self, path: &str) -> Result<crate::library::StreamReader> {
+        self.captured
+            .pinned
+            .get(path)
+            .cloned()
+            .with_context(|| format!("unprepared media stream {path}"))
+    }
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[u8]>)> {
         let mut own = self.captured.bytes.iter().peekable();
         let mut common = self
@@ -271,7 +289,7 @@ impl Files {
             .common
             .iter()
             .flat_map(|bytes| bytes.iter())
-            .filter(|(path, _)| !path.ends_with(".sym"))
+            .filter(|(path, _)| !script_input(path))
             .peekable();
         std::iter::from_fn(move || match (own.peek(), common.peek()) {
             (Some((a, _)), Some((b, _))) if a <= b => {
@@ -362,7 +380,7 @@ impl Files {
         // preparations keep startup bytes shared and immutable.
         let bytes = Arc::make_mut(&mut self.captured.bytes);
         if let Some(common) = self.captured.common.take() {
-            for (path, value) in common.iter().filter(|(path, _)| !path.ends_with(".sym")) {
+            for (path, value) in common.iter().filter(|(path, _)| !script_input(path)) {
                 bytes.entry(path.clone()).or_insert_with(|| value.clone());
             }
         }
@@ -372,6 +390,7 @@ impl Files {
         self.library = None;
         self.edited_metadata.clear();
         self.captured.bytes = Default::default();
+        self.captured.pinned.clear();
         self.captured.common = None;
     }
 }

@@ -447,3 +447,146 @@ fn an_overlay_retires_dropped_entries_and_clears_optional_settings() -> Result<(
     assert!(library.native_key::<items::Entry>(2).is_err());
     Ok(())
 }
+
+#[test]
+fn mod_language_patches_inherited_messages_and_named_resources() -> Result<()> {
+    let f = Fixture::new();
+    item(
+        &f,
+        "base",
+        "apple-gel",
+        100,
+        json!({"name":"Apple Gel","description":"Fruit"}),
+    );
+    item(
+        &f,
+        "dutch",
+        "berry",
+        5,
+        json!({"name":"Berry","description":"Fresh"}),
+    );
+    // The mod supplies a translated icon for an item that omits its default icon.
+    f.publish(
+        "dutch",
+        "localization/nl/items/berry/item.jsonc",
+        json!({"/icon":{"image":"ui/berry.ktx2","rect":[0,0,16,16],"size":[16,16]}}),
+    );
+    patch(&f, "base", "ui/sign.bin", "English");
+    patch(
+        &f,
+        "base",
+        "scripts/shop.sym",
+        "script field;\n// localized messages\n",
+    );
+    patch(
+        &f,
+        "base",
+        "localization/english/scripts/shop.messages",
+        "message sold = \"Sold!\";\n",
+    );
+    patch(
+        &f,
+        "dutch",
+        "localization/nl/language.jsonc",
+        r#"{"label":"Nederlands"}"#,
+    );
+    patch(&f, "dutch", "localization/nl/ui/sign.bin", "Winkel");
+    let original = r#"{"/text/name":"Appel","/text/description":"Vrucht"}"#;
+    let corrected = r#"{"/text/name":"Appelgel","/text/description":"Vrucht"}"#;
+    patch(
+        &f,
+        "dutch",
+        "localization/nl/items/apple-gel/item.jsonc",
+        &format!("{original}\n"),
+    );
+    patch(
+        &f,
+        "dutch",
+        "localization/nl/scripts/shop.messages.patch",
+        "--- a/shop.messages\n+++ b/shop.messages\n@@ -1 +1 @@\n-message sold = \"Sold!\";\n+message sold = \"Verkocht!\";\n",
+    );
+    patch(
+        &f,
+        "swap",
+        "overlay.sym",
+        r#"script assets; use assets::Library;
+        pub fn patch(original: Library) -> Library {
+            let mut library = original;
+            library.items["items/berry"].text = original.items["items/apple-gel"].text;
+            library.items["items/apple-gel"].text = original.items["items/berry"].text;
+            return library;
+        }"#,
+    );
+    patch(
+        &f,
+        "edit",
+        "localization/english/scripts/shop.messages",
+        "message sold = \"Sold out!\";\n",
+    );
+    let diff = "localization/nl/items/apple-gel/item.jsonc.patch";
+    let edit = |layer: &str, before: &str, after: &str| {
+        let text =
+            format!("--- a/item.jsonc\n+++ b/item.jsonc\n@@ -1 +1 @@\n-{before}\n+{after}\n");
+        patch(&f, layer, diff, &text);
+    };
+    edit("edit", original, corrected);
+    let root = f.0.path();
+    let mods = [root.join("dutch"), root.join("edit"), root.join("swap")];
+    let path = "items/apple-gel/item.jsonc";
+    for (id, caption, sign, gel, copy) in [
+        ("nl", "Verkocht!", "Winkel", "Berry", "Appelgel"),
+        ("english", "Sold out!", "English", "Berry", "Apple Gel"),
+    ] {
+        let library = Library::open_paths_with_languages(&root.join("base"), &mods, id, "english")?;
+        assert_eq!(library.languages()[1].label, "Nederlands");
+        let mut snapshot = library.snapshot();
+        let script = snapshot.read("scripts/shop.sym", 1024)?;
+        assert!(std::str::from_utf8(&script)?.contains(caption));
+        assert_eq!(&*snapshot.read("ui/sign.bin", 128)?, sign.as_bytes());
+        let berry: Value = snapshot.json("items/berry/item.jsonc", 4096)?;
+        assert_eq!(berry["text"]["name"], copy);
+        assert_eq!(
+            berry["icon"]["image"].as_str(),
+            (id == "nl").then_some("ui/berry.ktx2")
+        );
+        let item: Value = snapshot.json(path, 4096)?;
+        assert_eq!(item["text"]["name"], gel);
+        assert_eq!(item["text"]["description"], "Fresh");
+        assert_eq!(item["price"], 100);
+    }
+
+    // A replacement discards the old translation. The next localized diff
+    // targets the replacement itself, or its translation when one is present.
+    let replacement = r#"{"category":"gel","price":80,"text":{"name":"Pear"}}"#;
+    patch(&f, "replace", path, &format!("{replacement}\n"));
+    edit("pear", replacement, &replacement.replace("Pear", "Peer"));
+    let check = |mods: &[&str], name: &str| -> Result<()> {
+        let paths = mods.iter().map(|name| root.join(name)).collect::<Vec<_>>();
+        let library =
+            Library::open_paths_with_languages(&root.join("base"), &paths, "nl", "english")?;
+        let item: Value = library.snapshot().json(path, 4096)?;
+        assert_eq!(item["text"], json!({"name":name}));
+        assert_eq!(item["price"], 80);
+        assert_eq!(
+            library
+                .provenance(path, r#"$["text"]["name"]"#)
+                .unwrap()
+                .path,
+            diff
+        );
+        Ok(())
+    };
+    check(&["dutch", "replace", "pear"], "Peer")?;
+    let translated = r#"{"/text/name":"Peer"}"#;
+    patch(
+        &f,
+        "replace",
+        "localization/nl/items/apple-gel/item.jsonc",
+        &format!("{translated}\n"),
+    );
+    edit("rename", translated, r#"{"/text/name":"Stoofpeer"}"#);
+    check(&["dutch", "replace", "rename"], "Stoofpeer")?;
+    edit("remove", translated, "{}");
+    check(&["dutch", "replace", "remove"], "Pear")?;
+    Ok(())
+}

@@ -49,6 +49,7 @@ pub mod input;
 pub mod input_prompts;
 pub mod items;
 pub mod library;
+pub mod localization;
 pub mod menu;
 pub mod menu_data;
 pub mod model_behavior;

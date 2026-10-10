@@ -558,6 +558,104 @@ fn optional_roots_and_layer_selection_remain_pinned_until_restart() -> Result<()
 }
 
 #[test]
+fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Result<()> {
+    let fixture = Fixture::new();
+    let script = "fields/village/scenario.sym";
+    let common = "script scenario;\nauxiliary:\n// localized messages\n";
+    fixture.write(&format!("base/{script}"), common.trim_end().as_bytes());
+    fixture.write("base/ui/sign.bin", b"base");
+    fixture.write("base/localization/english/ui/sign.bin", b"Shop");
+    let messages = |text: &str| format!("messages32 {{\n    line_0000 = u\"{text}\\0\";\n}}\n");
+    let english = "localization/english/fields/village/scenario.messages";
+    fixture.write(&format!("base/{english}"), messages("Hello").as_bytes());
+    let french = "localization/french/fields/village/scenario.messages";
+    fixture.write(&format!("base/{french}"), messages("Bonjour").as_bytes());
+    fixture.write(&format!("mod/{french}"), messages("Salut").as_bytes());
+    fixture.write(&format!("mod/{script}.patch"), b"--- a/scenario.sym\n+++ b/scenario.sym\n@@ -5 +5 @@\n-    line_0000 = u\"Salut\\0\";\n+    line_0000 = u\"Coucou\\0\";\n");
+    let base = fixture.0.path().join("base");
+    let mods = [fixture.0.path().join("mod")];
+    let fallback = Library::open_with_languages(&base, &[], "german", "english")?;
+    assert_eq!(fallback.language(), "english");
+    assert_eq!(&*fallback.snapshot().read("ui/sign.bin", 64)?, b"Shop");
+    assert_eq!(
+        fallback.languages(),
+        &[Language::English.into(), Language::French.into()]
+    );
+    let expected = format!("{common}{}", messages("Hello"));
+    let mut snapshot = fallback.snapshot();
+    assert!(snapshot.read(script, expected.len() - 1).is_err());
+    assert_eq!(
+        &*snapshot.read(script, expected.len())?,
+        expected.as_bytes()
+    );
+    let selected = Library::open_paths_with_languages(&base, &mods, "french", "english")?;
+    let capture = selected.snapshot().concurrent();
+    assert_eq!(
+        &*capture.view().read(script, 128)?,
+        format!("{common}{}", messages("Coucou")).as_bytes()
+    );
+    let mut snapshot = capture.finish()?;
+    assert!(!snapshot.contains_key(french));
+    assert_eq!(
+        snapshot
+            .overrides()
+            .iter()
+            .map(|edit| edit.path.as_str())
+            .collect::<Vec<_>>(),
+        [french, script]
+    );
+    fixture.write(
+        "other/localization/german/language.jsonc",
+        br#"{"label":"Deutsch"}"#,
+    );
+    fixture.write(&format!("other/{english}"), messages("Hi").as_bytes());
+    let fallback = Library::open_paths_with_languages(
+        &base,
+        &[fixture.0.path().join("other")],
+        "german",
+        "english",
+    )?
+    .snapshot()
+    .concurrent();
+    // A direct stream and another worker's fallback join share one table.
+    let mut table = String::new();
+    fallback
+        .view()
+        .open_stream(english)?
+        .read_to_string(&mut table)?;
+    fixture.write(&format!("other/{english}"), messages("Changed").as_bytes());
+    let mut fallback = fallback.view();
+    assert!(
+        fallback
+            .read(script, common.len() + table.len() - 1)
+            .is_err()
+    );
+    assert_eq!(
+        &*fallback.read(script, 128)?,
+        format!("{common}{table}").as_bytes()
+    );
+    assert_eq!(fallback.overrides()[0].path, english);
+    assert!(!fallback.contains_key(english));
+    fixture.write(
+        &format!("mod/{french}"),
+        format!("{}task unexpected() {{ end; }}\n", messages("Salut")).as_bytes(),
+    );
+    // The completed capture still owns the validated table before the script
+    // patch. A new preparation must reopen it even when inheriting other files.
+    assert_eq!(&*snapshot.read(french, 128)?, messages("Salut").as_bytes());
+    let seed = Arc::new(crate::prepared::Files::from_snapshot(
+        snapshot,
+        || false,
+        Default::default(),
+    )?);
+    let mut next = selected.snapshot_with(&seed)?;
+    next.reuse(seed)?;
+    assert!(next.read(french, 128).is_err());
+    assert!(next.read(script, 128).is_err());
+    Ok(())
+}
+
+#[test]
 fn namespace_discovery_includes_mod_modules_and_pins_each_preparation() -> Result<()> {
     let fixture = Fixture::new();
     fixture.write("base/.git/odd#name", b"repository state");
@@ -979,33 +1077,33 @@ fn malformed_override_does_not_fall_back_and_no_legacy_layout_is_guessed() -> Re
 #[test]
 fn streams_use_mod_selection_and_metadata_cannot_be_overridden() -> Result<()> {
     let fixture = Fixture::new();
-    fixture.write("base/movies/opening/video.mkv", b"original");
-    fixture.write("replacement/movies/opening/video.mkv", b"replacement");
+    fixture.write("base/movies/opening/video.m1v", b"original");
+    fixture.write("replacement/movies/opening/video.m1v", b"replacement");
     for (base, replacement) in fixture.layered_sources("replacement")? {
         let origin = replacement.origin();
         let library = Library::from_sources(base, &[("replacement".into(), replacement)])?;
         let mut snapshot = library.snapshot();
         let mut bytes = Vec::new();
-        let mut stream = snapshot.open_stream("movies/opening/video.mkv")?;
+        let mut stream = snapshot.open_stream("movies/opening/video.m1v")?;
         let mut prefix = [0; 2];
         stream.read_exact(&mut prefix)?;
         assert_eq!(&prefix, b"re");
         snapshot
-            .open_stream("movies/opening/video.mkv")?
+            .open_stream("movies/opening/video.m1v")?
             .read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"replacement");
         bytes.clear();
         stream.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"placement");
-        assert!(snapshot.read("movies/opening/video.mkv", 2).is_err());
+        assert!(snapshot.read("movies/opening/video.m1v", 2).is_err());
         assert_eq!(
-            &*snapshot.read("movies/opening/video.mkv", 64)?,
+            &*snapshot.read("movies/opening/video.m1v", 64)?,
             b"replacement"
         );
-        assert!(snapshot.read("movies/opening/video.mkv", 2).is_err());
+        assert!(snapshot.read("movies/opening/video.m1v", 2).is_err());
         assert_eq!(
             library
-                .provenance("movies/opening/video.mkv", "$")
+                .provenance("movies/opening/video.m1v", "$")
                 .unwrap()
                 .origin,
             origin
@@ -1093,7 +1191,8 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
     fixture.write("base/data.txt", b"base");
     for (name, value) in [
         ("999999-last", b"last".as_slice()),
-        ("000000-artwork", b"artwork"),
+        ("000000-first", b"fixes"),
+        ("000001-gamecube-augmentation", b"artwork"),
         ("000020-b", b"b"),
         ("000020-a", b"a"),
     ] {
@@ -1108,7 +1207,13 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
         mods.iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect::<Vec<_>>(),
-        ["000000-artwork", "000020-a", "000020-b", "999999-last"]
+        [
+            "000000-first",
+            "000001-gamecube-augmentation",
+            "000020-a",
+            "000020-b",
+            "999999-last"
+        ]
     );
     let library = Library::open_paths(&fixture.0.path().join("base"), &mods)?;
     assert_eq!(&*library.snapshot().read("data.txt", 64)?, b"last");
