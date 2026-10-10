@@ -10,12 +10,36 @@
     clippy::too_many_lines
 )]
 
+use crate::{Op, Width};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub mod calls;
+
+/// The first sixteen VM words are temporaries. Story globals start after them
+/// and end at the field-local memory boundary.
+pub const STORY_GLOBALS: std::ops::Range<u16> = 0x40..0x400;
+pub const STORY_GLOBAL_COUNT: u16 = (STORY_GLOBALS.end - STORY_GLOBALS.start) / 4;
+
+/// Byte address of a known persistent script global in VM memory.
+pub const fn known_global_address(id: symphonia_constants::GlobalId) -> u16 {
+    assert!(id.raw() < STORY_GLOBAL_COUNT);
+    STORY_GLOBALS.start + id.raw() * 4
+}
+
+pub fn global_address(index: i64) -> Option<u16> {
+    let index = u16::try_from(index).ok()?;
+    (index < STORY_GLOBAL_COUNT).then(|| STORY_GLOBALS.start + index * 4)
+}
+
+pub fn global_index(address: i32) -> Option<i32> {
+    let address = u16::try_from(address).ok()?;
+    (STORY_GLOBALS.contains(&address) && address.is_multiple_of(4))
+        .then(|| i32::from((address - STORY_GLOBALS.start) / 4))
+}
 
 const UNUSED_PROCEDURES: &[u8] = &[0x05, 0x06, 0x07, 0x08, 0x09, 0x5b, 0xef];
 
@@ -120,21 +144,76 @@ pub enum Control {
     Stop,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One decoded wordcode instruction. The encoding preserves literal widths
+/// and distinguishes opaque retained words from executable operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Instruction {
     pub pc: u32,
     pub offset: usize,
-    pub size_words: u32,
-    pub mnemonic: &'static str,
-    pub operands: Vec<i64>,
-    pub raw: bool,
-    pub control: Control,
+    pub encoding: &'static Encoding,
+    /// Zero for instructions whose encoding has no operand.
+    pub operand: i32,
 }
 
 impl Instruction {
-    #[must_use]
     pub const fn end_pc(&self) -> u32 {
-        self.pc + self.size_words
+        self.pc + (self.encoding.size() / 2) as u32
+    }
+
+    pub const fn end_offset(&self) -> usize {
+        self.offset + self.encoding.size()
+    }
+
+    pub fn target(&self) -> Option<u32> {
+        matches!(
+            self.encoding.control,
+            Control::Jump | Control::Call | Control::Branch
+        )
+        .then_some(self.operand as u32)
+    }
+
+    pub(crate) fn successors(&self) -> impl Iterator<Item = u32> + Clone {
+        let next = matches!(
+            self.encoding.control,
+            Control::Fallthrough | Control::Call | Control::Branch
+        )
+        .then(|| self.end_pc());
+        self.target().into_iter().chain(next)
+    }
+
+    pub fn operation(&self) -> Result<Op, crate::ProgramError> {
+        if self.encoding.is_raw() {
+            return Err(crate::ProgramError::Invalid(format!(
+                "undecoded instruction at PC {:#x}",
+                self.pc
+            )));
+        }
+        if self.encoding.opcode == Opcode::Calculate && !known_calculator(self.operand as u8) {
+            return Err(crate::ProgramError::Invalid(format!(
+                "unsupported instruction at PC {:#x}",
+                self.pc
+            )));
+        }
+        Ok(self.executable())
+    }
+
+    /// Program admission has already rejected opaque words and unknown calculators.
+    #[inline]
+    pub(crate) fn executable(&self) -> Op {
+        let n = self.operand;
+        match self.encoding.opcode {
+            Opcode::Push => Op::Push(n),
+            Opcode::Load(width) => Op::Load(n as u16, width),
+            Opcode::Argument => Op::Argument,
+            Opcode::Calculate => Op::Calculate(n as u8),
+            Opcode::Native => Op::Native(n as u8),
+            Opcode::Jump => Op::Jump(n as u32),
+            Opcode::Call => Op::Call(n as u32),
+            Opcode::Return => Op::Return,
+            Opcode::BranchFalse => Op::BranchFalse(n as u32),
+            Opcode::End => Op::End,
+            Opcode::Raw(_) => unreachable!("opaque word in executable program"),
+        }
     }
 }
 
@@ -148,10 +227,10 @@ pub struct BasicBlock {
 
 #[derive(Debug, Clone)]
 pub struct Analysis {
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
     pub header: Header,
     pub records: Vec<RegistryRecord>,
-    pub instructions: BTreeMap<u32, Instruction>,
+    pub instructions: Arc<BTreeMap<u32, Instruction>>,
     pub roots: BTreeSet<u32>,
     pub labels: BTreeSet<u32>,
     pub diagnostics: Vec<Diagnostic>,
@@ -168,6 +247,81 @@ impl Analysis {
         }
     }
 
+    /// Byte offsets may address data before code or the second byte of a word.
+    pub fn at_offset(&self, offset: usize) -> Option<&Instruction> {
+        let relative = offset.checked_sub(self.header.code_base())?;
+        if !relative.is_multiple_of(2) {
+            return None;
+        }
+        self.instructions.get(&u32::try_from(relative / 2).ok()?)
+    }
+
+    /// Test a byte range, including ranges beginning inside an instruction.
+    pub fn overlaps_code(&self, range: std::ops::Range<usize>) -> bool {
+        let Some(end) = range.end.checked_sub(self.header.code_base() + 1) else {
+            return false;
+        };
+        let last = u32::try_from(end / 2).unwrap_or(u32::MAX);
+        !range.is_empty()
+            && self
+                .instructions
+                .range(..=last)
+                .next_back()
+                .is_some_and(|(_, i)| i.end_offset() > range.start)
+    }
+
+    /// Recover canonical disabled wordcode between live blocks for source tools.
+    /// This edits the analysis view only, leaving a shared runtime program intact.
+    pub fn recover_retained(&mut self) -> BTreeSet<u32> {
+        let base = self.header.code_base();
+        let end = self.code_end();
+        let mut offset = base.max(8 + self.records.len() * 12);
+        let code = Arc::make_mut(&mut self.instructions);
+        let mut retained = BTreeSet::new();
+        while offset + 2 <= end {
+            let pc = ((offset - base) / 2) as u32;
+            if let Some((_, i)) = code
+                .range(..=pc)
+                .next_back()
+                .filter(|(_, i)| pc < i.end_pc())
+            {
+                offset = i.end_offset();
+                continue;
+            }
+            let (i, diagnostics) = decode_instruction(&self.data, self.header, pc, end);
+            if diagnostics.is_empty() && code.range(pc..i.end_pc()).next().is_none() {
+                offset = i.end_offset();
+                code.insert(pc, i);
+                retained.insert(pc);
+            } else {
+                offset += 2;
+            }
+        }
+        let invalid: Vec<_> = retained
+            .iter()
+            .copied()
+            .filter(|pc| {
+                code[pc]
+                    .target()
+                    .is_some_and(|target| !code.contains_key(&target))
+            })
+            .collect();
+        for pc in invalid {
+            code.remove(&pc);
+            retained.remove(&pc);
+        }
+        retained
+    }
+
+    /// Native messages in this resource's auxiliary table.
+    pub fn messages(&self) -> Result<Vec<crate::message::Message>, crate::message::MessageError> {
+        let region = self
+            .data
+            .get(self.header.auxiliary_offset()..)
+            .ok_or(crate::message::MessageError::Table)?;
+        crate::message::parse(region)
+    }
+
     #[must_use]
     pub fn has_errors(&self) -> bool {
         self.diagnostics
@@ -177,51 +331,62 @@ impl Analysis {
 
     #[must_use]
     pub fn basic_blocks(&self) -> Vec<BasicBlock> {
-        let mut leaders: BTreeSet<u32> = self
+        self.basic_blocks_with_starts([])
+    }
+
+    /// Additional block starts let source analysis retain disabled code as
+    /// separate regions without adding any executable task or event.
+    pub fn basic_blocks_with_starts(
+        &self,
+        starts: impl IntoIterator<Item = u32>,
+    ) -> Vec<BasicBlock> {
+        let mut leaders: BTreeSet<_> = self
             .roots
-            .intersection(&self.instructions.keys().copied().collect())
+            .iter()
             .copied()
+            .chain(starts)
+            .filter(|pc| self.instructions.contains_key(pc))
             .collect();
         for instruction in self.instructions.values() {
-            if instruction.control != Control::Fallthrough {
+            if instruction.encoding.control != Control::Fallthrough {
                 leaders.extend(
-                    successors(instruction)
-                        .into_iter()
+                    instruction
+                        .successors()
                         .filter(|pc| self.instructions.contains_key(pc)),
                 );
             }
         }
 
-        let mut blocks = Vec::new();
-        for &leader in &leaders {
-            let mut pcs = Vec::new();
-            let mut pc = leader;
-            let mut block_successors = Vec::new();
-            while let Some(instruction) = self.instructions.get(&pc) {
-                pcs.push(pc);
-                block_successors = successors(instruction);
-                if instruction.control != Control::Fallthrough {
+        let mut blocks = Vec::with_capacity(leaders.len());
+        let mut leaders = leaders.into_iter().peekable();
+        while let Some(start_pc) = leaders.next() {
+            let mut instruction_pcs = Vec::new();
+            let mut end_pc = start_pc;
+            for (&pc, instruction) in self.instructions.range(start_pc..) {
+                if end_pc != pc || leaders.peek() == Some(&pc) {
                     break;
                 }
-                let next_pc = instruction.end_pc();
-                if leaders.contains(&next_pc) && next_pc != leader {
-                    block_successors = vec![next_pc];
+                instruction_pcs.push(pc);
+                end_pc = instruction.end_pc();
+                if instruction.encoding.control != Control::Fallthrough {
                     break;
                 }
-                if !self.instructions.contains_key(&next_pc) {
-                    block_successors.clear();
-                    break;
-                }
-                pc = next_pc;
             }
-            if let Some(terminal) = pcs.last().and_then(|pc| self.instructions.get(pc)) {
-                blocks.push(BasicBlock {
-                    start_pc: leader,
-                    end_pc: terminal.end_pc(),
-                    instruction_pcs: pcs,
-                    successors: block_successors,
-                });
-            }
+            let terminal =
+                &self.instructions[instruction_pcs.last().expect("validated block start")];
+            let successors = if terminal.encoding.control != Control::Fallthrough
+                || self.instructions.contains_key(&end_pc)
+            {
+                terminal.successors().collect()
+            } else {
+                Vec::new()
+            };
+            blocks.push(BasicBlock {
+                start_pc,
+                end_pc,
+                instruction_pcs,
+                successors,
+            });
         }
         blocks
     }
@@ -318,43 +483,175 @@ fn parse_records(data: &[u8], header: Header) -> (Vec<RegistryRecord>, Vec<Diagn
     (records, diagnostics)
 }
 
-fn signed(value: u32, bits: u32) -> i64 {
-    let sign = 1_u32 << (bits - 1);
-    if value & sign == 0 {
-        i64::from(value)
-    } else {
-        i64::from(value) - (1_i64 << bits)
-    }
-}
-
 fn known_procedure(opcode: u8) -> bool {
     (1..=0xf4).contains(&opcode) && !UNUSED_PROCEDURES.contains(&opcode)
 }
 
 fn known_calculator(opcode: u8) -> bool {
-    (0x00..=0x08).contains(&opcode)
-        || (0x0f..=0x1a).contains(&opcode)
-        || (0x20..=0x27).contains(&opcode)
-        || (0x31..=0x3a).contains(&opcode)
+    crate::semantics::calculator(opcode).is_some()
 }
 
-fn instruction(
-    pc: u32,
-    offset: usize,
-    size_words: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    None,
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    Raw8,
+    Raw16,
+}
+impl Operand {
+    fn domain(self) -> Option<(u32, bool)> {
+        let bits = match self {
+            Self::None => return None,
+            Self::I8 | Self::U8 | Self::Raw8 => 8,
+            Self::I16 | Self::U16 | Self::Raw16 => 16,
+            Self::I32 => 32,
+        };
+        Some((bits, matches!(self, Self::I8 | Self::I16 | Self::I32)))
+    }
+    const fn size(self) -> usize {
+        match self {
+            Self::Raw8 => 1,
+            Self::I16 | Self::U16 => 4,
+            Self::I32 => 6,
+            _ => 2,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Encoding {
+    pub mnemonic: &'static str,
+    word: u16,
+    mask: u16,
+    operand: Operand,
+    opcode: Opcode,
+    pub control: Control,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opcode {
+    Push,
+    Load(Width),
+    Argument,
+    Calculate,
+    Native,
+    Jump,
+    Call,
+    Return,
+    BranchFalse,
+    End,
+    Raw(Control),
+}
+
+const fn encoding(
     mnemonic: &'static str,
-    operands: Vec<i64>,
-    raw: bool,
-    control: Control,
-) -> Instruction {
-    Instruction {
-        pc,
-        offset,
-        size_words,
+    word: u16,
+    mask: u16,
+    operand: Operand,
+    opcode: Opcode,
+) -> Encoding {
+    let control = match opcode {
+        Opcode::Jump => Control::Jump,
+        Opcode::Call => Control::Call,
+        Opcode::Return => Control::Return,
+        Opcode::BranchFalse => Control::Branch,
+        Opcode::End => Control::Stop,
+        Opcode::Raw(control) => control,
+        _ => Control::Fallthrough,
+    };
+    Encoding {
         mnemonic,
-        operands,
-        raw,
+        word,
+        mask,
+        operand,
+        opcode,
         control,
+    }
+}
+const RAW_WORD: Encoding = encoding(
+    ".word",
+    0,
+    0,
+    Operand::Raw16,
+    Opcode::Raw(Control::Fallthrough),
+);
+const MISSING_WORD: Encoding = encoding(".word", 0, 0, Operand::Raw16, Opcode::Raw(Control::Stop));
+static ENCODINGS: &[Encoding] = {
+    use Opcode::*;
+    use Operand::*;
+    &[
+        encoding("push.s8", 0x0000, 0xff00, I8, Push),
+        encoding("push.s16", 0x0100, 0xffff, I16, Push),
+        encoding("push.s32", 0x0200, 0xffff, I32, Push),
+        encoding("push.u16", 0x0300, 0xffff, U16, Push),
+        encoding("load.s8", 0x1000, 0xffff, U16, Load(Width::S8)),
+        encoding("load.s16", 0x1100, 0xffff, U16, Load(Width::S16)),
+        encoding("load.s32", 0x1200, 0xffff, U16, Load(Width::S32)),
+        encoding("jump", 0x2001, 0xffff, U16, Jump),
+        encoding("call", 0x2002, 0xffff, U16, Call),
+        encoding("ret", 0x2003, 0xffff, None, Return),
+        encoding("branch_false", 0x2004, 0xffff, U16, BranchFalse),
+        encoding("end", 0x20ff, 0xffff, None, End),
+        // Fixed control instructions above take priority over the native-call family.
+        encoding("proc", 0x2000, 0xff00, U8, Native),
+        encoding("calc", 0x3000, 0xff00, U8, Calculate),
+        encoding("arg", 0x4000, 0xffff, None, Argument),
+        RAW_WORD,
+        encoding(".byte", 0, 0, Raw8, Raw(Control::Fallthrough)),
+    ]
+};
+impl Encoding {
+    pub fn is_raw(&self) -> bool {
+        matches!(self.opcode, Opcode::Raw(_))
+    }
+
+    pub fn named(mnemonic: &str) -> Option<&'static Self> {
+        ENCODINGS
+            .iter()
+            .find(|encoding| encoding.mnemonic == mnemonic)
+    }
+    /// Size before relocation, including raw byte directives.
+    pub const fn size(&self) -> usize {
+        self.operand.size()
+    }
+    /// Emit the canonical wire encoding after checking its operand width/sign.
+    pub fn write(&self, number: i64, line: usize, output: &mut Vec<u8>) -> Result<(), Error> {
+        let value = if let Some((bits, signed_value)) = self.operand.domain() {
+            let limit = 1_i64 << (bits - u32::from(signed_value));
+            let minimum = if signed_value { -limit } else { 0 };
+            if !(minimum..limit).contains(&number) {
+                return Err(source_error(
+                    line,
+                    format!(
+                        "value {number} does not fit {}{bits} bits",
+                        if signed_value { "signed " } else { "" }
+                    ),
+                ));
+            }
+            (i128::from(number) & ((1_i128 << bits) - 1)) as u64
+        } else {
+            0
+        };
+        match self.operand {
+            Operand::Raw8 => output.push(value as u8),
+            Operand::Raw16 => output.extend_from_slice(&(value as u16).to_be_bytes()),
+            Operand::None => output.extend_from_slice(&self.word.to_be_bytes()),
+            Operand::I8 | Operand::U8 => {
+                output.extend_from_slice(&(self.word | value as u16).to_be_bytes());
+            }
+            Operand::I16 | Operand::U16 | Operand::I32 => {
+                output.extend_from_slice(&self.word.to_be_bytes());
+                output.extend_from_slice(&(value as u16).to_be_bytes());
+                if matches!(self.operand, Operand::I32) {
+                    // Native 32-bit immediates store their low word first.
+                    output.extend_from_slice(&((value >> 16) as u16).to_be_bytes());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -365,9 +662,15 @@ fn decode_instruction(
     code_end: usize,
 ) -> (Instruction, Vec<Diagnostic>) {
     let offset = header.code_base().saturating_add(pc as usize * 2);
+    let raw_word = |word: u16, encoding| Instruction {
+        pc,
+        offset,
+        encoding,
+        operand: i32::from(word),
+    };
     let Some(word) = be_u16(data, offset).filter(|_| offset + 2 <= code_end) else {
         return (
-            instruction(pc, offset, 1, ".word", vec![0], true, Control::Stop),
+            raw_word(0, &MISSING_WORD),
             vec![Diagnostic::error(
                 "truncated-word",
                 format!("PC 0x{pc:X} has no complete word"),
@@ -375,275 +678,116 @@ fn decode_instruction(
             )],
         );
     };
-    let group = word & 0xf000;
-    let mode = word & 0x0f00;
-    let opcode = (word & 0xff) as u8;
-    let raw_word = || {
-        instruction(
-            pc,
-            offset,
-            1,
-            ".word",
-            vec![i64::from(word)],
-            true,
-            Control::Fallthrough,
-        )
-    };
-    let raw = |code, message: String| {
-        (
-            raw_word(),
-            vec![Diagnostic::warning(code, message, Some(offset))],
-        )
-    };
-    let following = |count: usize| -> Result<Vec<u16>, Vec<Diagnostic>> {
-        let mut values = Vec::new();
-        for index in 0..count {
-            let operand_offset = offset + 2 + index * 2;
-            if operand_offset + 2 > code_end {
-                return Err(vec![Diagnostic::error(
-                    "truncated-operand",
-                    format!("instruction at PC 0x{pc:X} lacks operand word {index}"),
-                    Some(offset),
-                )]);
-            }
-            values.push(be_u16(data, operand_offset).expect("bounded by code view"));
-        }
-        Ok(values)
-    };
-
-    if word == 0x20ff {
+    let Some(encoding) = ENCODINGS
+        .iter()
+        .find(|encoding| encoding.mask != 0 && word & encoding.mask == encoding.word)
+    else {
+        let (code, message) = match word & 0xf000 {
+            0x0000 if word & 0xff != 0 => (
+                "noncanonical-literal",
+                format!("literal word 0x{word:04X} has nonzero low byte"),
+            ),
+            0x0000 => (
+                "unknown-literal-mode",
+                format!("literal word 0x{word:04X} uses unknown mode"),
+            ),
+            0x1000 => (
+                "noncanonical-load",
+                format!("load word 0x{word:04X} is noncanonical"),
+            ),
+            0x2000 => (
+                "noncanonical-procedure",
+                format!("procedure word 0x{word:04X} has mode bits"),
+            ),
+            0x3000 => (
+                "noncanonical-calculator",
+                format!("calculator word 0x{word:04X} has mode bits"),
+            ),
+            0x4000 => (
+                "noncanonical-argument",
+                format!("argument word 0x{word:04X} has ignored bits"),
+            ),
+            _ => (
+                "unknown-group",
+                format!("word 0x{word:04X} uses unknown instruction group"),
+            ),
+        };
         return (
-            instruction(pc, offset, 1, "end", vec![], false, Control::Stop),
-            vec![],
+            raw_word(word, &RAW_WORD),
+            vec![Diagnostic::warning(code, message, Some(offset))],
+        );
+    };
+    if offset + encoding.size() > code_end {
+        let index = (code_end - offset - 2) / 2;
+        return (
+            raw_word(word, &RAW_WORD),
+            vec![Diagnostic::error(
+                "truncated-operand",
+                format!("instruction at PC 0x{pc:X} lacks operand word {index}"),
+                Some(offset),
+            )],
         );
     }
-    match group {
-        0x0000 => {
-            if mode == 0 {
-                return (
-                    instruction(
-                        pc,
-                        offset,
-                        1,
-                        "push.s8",
-                        vec![signed(u32::from(opcode), 8)],
-                        false,
-                        Control::Fallthrough,
-                    ),
-                    vec![],
-                );
-            }
-            if opcode != 0 {
-                return raw(
-                    "noncanonical-literal",
-                    format!("literal word 0x{word:04X} has nonzero low byte"),
-                );
-            }
-            let count = match mode {
-                0x0100 | 0x0300 => 1,
-                0x0200 => 2,
-                _ => {
-                    return raw(
-                        "unknown-literal-mode",
-                        format!("literal word 0x{word:04X} uses unknown mode"),
-                    );
-                }
-            };
-            let values = match following(count) {
-                Ok(values) => values,
-                Err(errors) => return (raw_word(), errors),
-            };
-            let (mnemonic, value) = match mode {
-                0x0100 => ("push.s16", signed(u32::from(values[0]), 16)),
-                0x0200 => (
-                    "push.s32",
-                    signed(u32::from(values[0]) | (u32::from(values[1]) << 16), 32),
-                ),
-                _ => ("push.u16", i64::from(values[0])),
-            };
-            (
-                instruction(
-                    pc,
-                    offset,
-                    count as u32 + 1,
-                    mnemonic,
-                    vec![value],
-                    false,
-                    Control::Fallthrough,
-                ),
-                vec![],
-            )
-        }
-        0x1000 => {
-            if opcode != 0 || !matches!(mode, 0 | 0x0100 | 0x0200) {
-                return raw(
-                    "noncanonical-load",
-                    format!("load word 0x{word:04X} is noncanonical"),
-                );
-            }
-            match following(1) {
-                Ok(values) => {
-                    let mnemonic = match mode {
-                        0 => "load.s8",
-                        0x0100 => "load.s16",
-                        _ => "load.s32",
-                    };
-                    (
-                        instruction(
-                            pc,
-                            offset,
-                            2,
-                            mnemonic,
-                            vec![i64::from(values[0])],
-                            false,
-                            Control::Fallthrough,
-                        ),
-                        vec![],
-                    )
-                }
-                Err(errors) => (raw_word(), errors),
-            }
-        }
-        0x2000 => {
-            if mode != 0 {
-                return raw(
-                    "noncanonical-procedure",
-                    format!("procedure word 0x{word:04X} has mode bits"),
-                );
-            }
-            if matches!(opcode, 1 | 2 | 4) {
-                return match following(1) {
-                    Ok(values) => {
-                        let (mnemonic, control) = match opcode {
-                            1 => ("jump", Control::Jump),
-                            2 => ("call", Control::Call),
-                            _ => ("branch_false", Control::Branch),
-                        };
-                        (
-                            instruction(
-                                pc,
-                                offset,
-                                2,
-                                mnemonic,
-                                vec![i64::from(values[0])],
-                                false,
-                                control,
-                            ),
-                            vec![],
-                        )
-                    }
-                    Err(errors) => (raw_word(), errors),
-                };
-            }
-            if opcode == 3 {
-                return (
-                    instruction(pc, offset, 1, "ret", vec![], false, Control::Return),
-                    vec![],
-                );
-            }
-            let mut diagnostics = Vec::new();
-            if !known_procedure(opcode) {
-                diagnostics.push(Diagnostic::warning(
-                    "unknown-procedure",
-                    format!("procedure 0x{opcode:02X} is absent from the GQSEAF registry"),
-                    Some(offset),
-                ));
-            }
-            (
-                instruction(
-                    pc,
-                    offset,
-                    1,
-                    "proc",
-                    vec![i64::from(opcode)],
-                    false,
-                    Control::Fallthrough,
-                ),
-                diagnostics,
-            )
-        }
-        0x3000 => {
-            if mode != 0 {
-                return raw(
-                    "noncanonical-calculator",
-                    format!("calculator word 0x{word:04X} has mode bits"),
-                );
-            }
-            let mut diagnostics = Vec::new();
-            if !known_calculator(opcode) {
-                diagnostics.push(Diagnostic::warning(
-                    "unknown-calculator",
-                    format!("calculator opcode 0x{opcode:02X} is not supported"),
-                    Some(offset),
-                ));
-            }
-            (
-                instruction(
-                    pc,
-                    offset,
-                    1,
-                    "calc",
-                    vec![i64::from(opcode)],
-                    false,
-                    Control::Fallthrough,
-                ),
-                diagnostics,
-            )
-        }
-        0x4000 => {
-            if word == 0x4000 {
-                (
-                    instruction(pc, offset, 1, "arg", vec![], false, Control::Fallthrough),
-                    vec![],
-                )
-            } else {
-                raw(
-                    "noncanonical-argument",
-                    format!("argument word 0x{word:04X} has ignored bits"),
-                )
-            }
-        }
-        _ => raw(
-            "unknown-group",
-            format!("word 0x{word:04X} uses unknown instruction group"),
-        ),
-    }
+    // The wire stores the low half of a 32-bit immediate first.
+    let following = |at| be_u16(data, offset + at).expect("bounded by code view");
+    let operand = match encoding.operand {
+        Operand::None => 0,
+        Operand::I8 => i32::from(word as i8),
+        Operand::U8 => i32::from(word as u8),
+        Operand::I16 => i32::from(following(2) as i16),
+        Operand::U16 => i32::from(following(2)),
+        Operand::I32 => i32::from(following(2)) | (i32::from(following(4)) << 16),
+        Operand::Raw8 | Operand::Raw16 => unreachable!(),
+    };
+    let opcode = (word & 0xff) as u8;
+    let warning = match encoding.mnemonic {
+        "proc" if !known_procedure(opcode) => Some((
+            "unknown-procedure",
+            format!("procedure 0x{opcode:02X} is absent from the GQSEAF registry"),
+        )),
+        "calc" if !known_calculator(opcode) => Some((
+            "unknown-calculator",
+            format!("calculator opcode 0x{opcode:02X} is not supported"),
+        )),
+        _ => None,
+    };
+    (
+        Instruction {
+            pc,
+            offset,
+            encoding,
+            operand,
+        },
+        warning
+            .into_iter()
+            .map(|(code, message)| Diagnostic::warning(code, message, Some(offset)))
+            .collect(),
+    )
 }
 
-fn successors(instruction: &Instruction) -> Vec<u32> {
-    match instruction.control {
-        Control::Stop | Control::Return => vec![],
-        Control::Jump => vec![instruction.operands[0] as u32],
-        Control::Call | Control::Branch => {
-            vec![instruction.operands[0] as u32, instruction.end_pc()]
-        }
-        Control::Fallthrough => vec![instruction.end_pc()],
-    }
+/// Inspect a single wordcode location, including code unreachable from the
+/// resource's current event registry. This does not add an executable entry.
+pub fn decode_at(data: &[u8], pc: u32) -> Result<(Instruction, Vec<Diagnostic>), Error> {
+    let header = parse_header(data)?;
+    let auxiliary = header.auxiliary_offset();
+    let end = if header.code_base() < auxiliary && auxiliary <= data.len() {
+        auxiliary
+    } else {
+        data.len()
+    };
+    Ok(decode_instruction(data, header, pc, end))
 }
 
 fn stack_requirement(instruction: &Instruction) -> (i32, Option<i32>) {
-    if instruction.mnemonic.starts_with("push.") || instruction.mnemonic.starts_with("load.") {
-        return (0, Some(1));
-    }
-    if instruction.mnemonic == "branch_false" {
-        return (1, Some(0));
-    }
-    if instruction.mnemonic == "calc" {
-        let opcode = instruction.operands[0] as u8;
-        return if opcode == 0 {
-            (1, Some(-1))
-        } else if opcode <= 8 {
-            (1, Some(0))
-        } else if known_calculator(opcode) {
-            (2, Some(-1))
-        } else {
-            (0, None)
-        };
-    }
-    if instruction.mnemonic == "proc" || instruction.raw {
-        (0, None)
-    } else {
-        (0, Some(0))
+    match instruction.encoding.opcode {
+        Opcode::Push | Opcode::Load(_) => (0, Some(1)),
+        Opcode::BranchFalse => (1, Some(0)),
+        Opcode::Calculate => crate::semantics::calculator(instruction.operand as u8)
+            .map_or((0, None), |spec| {
+                (i32::from(spec.inputs), Some(i32::from(spec.stack_delta)))
+            }),
+        Opcode::Native | Opcode::Raw(_) => (0, None),
+        _ => (0, Some(0)),
     }
 }
 
@@ -686,8 +830,8 @@ fn analyze_stack(analysis: &mut Analysis) {
             _ => None,
         };
         work.extend(
-            successors(current)
-                .into_iter()
+            current
+                .successors()
                 .map(|successor| (successor, next_depth)),
         );
     }
@@ -696,6 +840,31 @@ fn analyze_stack(analysis: &mut Analysis) {
 pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
     let header = parse_header(data)?;
     let (records, diagnostics) = parse_records(data, header);
+    Ok(analyze_code(data, header, records, diagnostics))
+}
+
+/// Native message controls contain headerless wordcode with a single entry at PC zero.
+pub fn analyze_message(data: &[u8]) -> Result<Analysis, String> {
+    if data.len() > 4096 || !data.len().is_multiple_of(2) {
+        return Err("invalid message expression length".into());
+    }
+    let header = Header {
+        code_base_words: 0,
+        default_pc: 0,
+        auxiliary_words: 0,
+        registry_count: 0,
+    };
+    let analysis = analyze_code(data, header, Vec::new(), Vec::new());
+    analysis.check_instructions().map_err(|e| e.to_string())?;
+    Ok(analysis)
+}
+
+fn analyze_code(
+    data: &[u8],
+    header: Header,
+    records: Vec<RegistryRecord>,
+    diagnostics: Vec<Diagnostic>,
+) -> Analysis {
     let mut roots = BTreeSet::from([u32::from(header.default_pc)]);
     roots.extend(
         records
@@ -704,10 +873,10 @@ pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
             .map(|record| record.pc),
     );
     let mut analysis = Analysis {
-        data: data.to_vec(),
+        data: data.into(),
         header,
         records,
-        instructions: BTreeMap::new(),
+        instructions: Arc::default(),
         labels: roots.clone(),
         roots,
         diagnostics,
@@ -722,7 +891,7 @@ pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
             ),
             Some(0),
         ));
-        return Ok(analysis);
+        return analysis;
     }
     if header.auxiliary_offset() > data.len() {
         analysis.diagnostics.push(Diagnostic::warning(
@@ -750,18 +919,22 @@ pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
             ));
         }
     }
-    let mut occupied: HashMap<u32, u32> = HashMap::new();
     let mut work: Vec<u32> = analysis
         .roots
         .iter()
         .copied()
         .filter(|pc| pc_valid(*pc))
         .collect();
+    let instructions = Arc::get_mut(&mut analysis.instructions).expect("new instruction map");
     while let Some(pc) = work.pop() {
-        if analysis.instructions.contains_key(&pc) {
+        if instructions.contains_key(&pc) {
             continue;
         }
-        if let Some(owner) = occupied.get(&pc) {
+        if let Some((owner, _)) = instructions
+            .range(..pc)
+            .next_back()
+            .filter(|(_, i)| i.end_pc() > pc)
+        {
             analysis.diagnostics.push(Diagnostic::warning(
                 "overlapping-entry",
                 format!("PC 0x{pc:X} enters operand data owned by PC 0x{owner:X}"),
@@ -770,10 +943,7 @@ pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
             continue;
         }
         let (decoded, decoded_diagnostics) = decode_instruction(data, header, pc, code_end);
-        if let Some(conflict) =
-            (pc..decoded.end_pc()).find(|word_pc| occupied.contains_key(word_pc))
-        {
-            let owner = occupied[&conflict];
+        if let Some((owner, _)) = instructions.range(pc..decoded.end_pc()).next() {
             analysis.diagnostics.push(Diagnostic::warning(
                 "overlapping-instruction",
                 format!("instruction at PC 0x{pc:X} overlaps instruction at PC 0x{owner:X}"),
@@ -781,15 +951,12 @@ pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
             ));
             continue;
         }
-        for word_pc in pc..decoded.end_pc() {
-            occupied.insert(word_pc, pc);
-        }
-        let next = successors(&decoded);
+        let next = decoded.successors();
         if matches!(
-            decoded.control,
+            decoded.encoding.control,
             Control::Jump | Control::Call | Control::Branch
         ) {
-            analysis.labels.extend(next.iter().copied());
+            analysis.labels.extend(next.clone());
         }
         for successor in next {
             if pc_valid(successor) {
@@ -803,10 +970,10 @@ pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
             }
         }
         analysis.diagnostics.extend(decoded_diagnostics);
-        analysis.instructions.insert(pc, decoded);
+        instructions.insert(pc, decoded);
     }
     analyze_stack(&mut analysis);
-    Ok(analysis)
+    analysis
 }
 
 fn format_number(value: i64, bits: u32, signed_value: bool) -> String {
@@ -821,50 +988,23 @@ fn format_number(value: i64, bits: u32, signed_value: bool) -> String {
     )
 }
 
-fn format_instruction(instruction: &Instruction, labels: &BTreeSet<u32>) -> String {
-    match instruction.mnemonic {
-        "jump" | "call" | "branch_false" => {
-            let target = instruction.operands[0] as u32;
-            let operand = if labels.contains(&target) {
-                format!("L_{target:04X}")
-            } else {
-                format_number(i64::from(target), 16, false)
-            };
-            format!("{} {operand}", instruction.mnemonic)
-        }
-        "ret" | "arg" | "end" => instruction.mnemonic.to_owned(),
-        ".word" => format!(
-            ".word {}",
-            format_number(instruction.operands[0], 16, false)
-        ),
-        "push.s8" => format!(
-            "push.s8 {}",
-            format_number(instruction.operands[0], 8, true)
-        ),
-        "push.s16" => format!(
-            "push.s16 {}",
-            format_number(instruction.operands[0], 16, true)
-        ),
-        "push.s32" => format!(
-            "push.s32 {}",
-            format_number(instruction.operands[0], 32, true)
-        ),
-        "push.u16" => format!(
-            "push.u16 {}",
-            format_number(instruction.operands[0], 16, false)
-        ),
-        "load.s8" | "load.s16" | "load.s32" => format!(
-            "{} {}",
-            instruction.mnemonic,
-            format_number(instruction.operands[0], 16, false)
-        ),
-        "proc" | "calc" => format!(
-            "{} {}",
-            instruction.mnemonic,
-            format_number(instruction.operands[0], 8, false)
-        ),
-        other => unreachable!("unhandled mnemonic {other}"),
-    }
+fn format_instruction(instruction: &Instruction, analysis: &Analysis) -> String {
+    let encoding = instruction.encoding;
+    let Some((bits, signed)) = encoding.operand.domain() else {
+        return encoding.mnemonic.to_owned();
+    };
+    let value = i64::from(instruction.operand);
+    let operand = if matches!(
+        encoding.control,
+        Control::Jump | Control::Call | Control::Branch
+    ) && analysis.labels.contains(&(value as u32))
+        && analysis.instructions.contains_key(&(value as u32))
+    {
+        format!("L_{:04X}", value as u32)
+    } else {
+        format_number(value, bits, signed)
+    };
+    format!("{} {operand}", encoding.mnemonic)
 }
 
 pub fn disassemble(data: &[u8]) -> Result<(String, Analysis), Error> {
@@ -896,39 +1036,20 @@ pub fn disassemble(data: &[u8]) -> Result<(String, Analysis), Error> {
         .unwrap();
     }
     output.push('\n');
-    let by_offset: HashMap<usize, &Instruction> = analysis
-        .instructions
-        .values()
-        .map(|item| (item.offset, item))
-        .collect();
-    let emittable_labels: BTreeSet<u32> = analysis
-        .labels
-        .intersection(&analysis.instructions.keys().copied().collect())
-        .copied()
-        .collect();
-    let mut labels_by_offset: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for &pc in &emittable_labels {
-        let offset = header.code_base() + pc as usize * 2;
-        if offset <= data.len() {
-            labels_by_offset.entry(offset).or_default().push(pc);
-        }
-    }
     let mut offset = 0;
     while offset < data.len() {
-        if let Some(labels) = labels_by_offset.get(&offset) {
-            for pc in labels {
-                writeln!(output, "L_{pc:04X}:").unwrap();
+        if let Some(item) = analysis.at_offset(offset) {
+            if analysis.labels.contains(&item.pc) {
+                writeln!(output, "L_{:04X}:", item.pc).unwrap();
             }
-        }
-        if let Some(item) = by_offset.get(&offset) {
-            let rendered = format_instruction(item, &emittable_labels);
-            let raw_words = (0..item.size_words as usize)
+            let rendered = format_instruction(item, &analysis);
+            let raw_words = (0..item.encoding.size() / 2)
                 .filter_map(|index| be_u16(data, offset + index * 2))
                 .map(|word| format!("{word:04X}"))
                 .collect::<Vec<_>>()
                 .join(" ");
             writeln!(output, "    {rendered:<28} ; +0x{offset:06X}  {raw_words}").unwrap();
-            offset += item.size_words as usize * 2;
+            offset += item.encoding.size();
         } else if let Some(word) = be_u16(data, offset) {
             writeln!(
                 output,
@@ -947,13 +1068,6 @@ pub fn disassemble(data: &[u8]) -> Result<(String, Analysis), Error> {
         }
     }
     Ok((output, analysis))
-}
-
-#[derive(Debug)]
-struct SourceItem {
-    line: usize,
-    mnemonic: String,
-    operands: Vec<String>,
 }
 
 fn source_error(line: usize, message: impl Into<String>) -> Error {
@@ -998,219 +1112,104 @@ fn valid_label(name: &str) -> bool {
         && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }
 
-fn source_size(mnemonic: &str, line: usize) -> Result<usize, Error> {
-    match mnemonic {
-        "push.s16" | "push.u16" | "load.s8" | "load.s16" | "load.s32" | "jump" | "call"
-        | "branch_false" => Ok(4),
-        "push.s32" => Ok(6),
-        "push.s8" | "proc" | "calc" | "ret" | "arg" | "end" | ".word" => Ok(2),
-        ".byte" => Ok(1),
-        _ => Err(source_error(
-            line,
-            format!("unknown mnemonic or directive {mnemonic:?}"),
-        )),
-    }
-}
-
-fn checked_value(
-    token: &str,
-    item: &SourceItem,
-    bits: u32,
-    signed_value: bool,
-    labels: &HashMap<String, usize>,
-    code_base: usize,
-) -> Result<u64, Error> {
-    let number = if let Some(&byte_offset) = labels.get(token) {
-        let Some(delta) = byte_offset.checked_sub(code_base) else {
-            return Err(source_error(
-                item.line,
-                format!("label {token:?} is outside the wordcode view"),
-            ));
-        };
-        if delta % 2 != 0 {
-            return Err(source_error(
-                item.line,
-                format!("label {token:?} is outside the wordcode view"),
-            ));
-        }
-        (delta / 2) as i64
-    } else {
-        parse_int(token, item.line)?
-    };
-    let minimum = if signed_value {
-        -(1_i64 << (bits - 1))
-    } else {
-        0
-    };
-    let maximum = if signed_value {
-        (1_i64 << (bits - 1)) - 1
-    } else {
-        (1_i64 << bits) - 1
-    };
-    if !(minimum..=maximum).contains(&number) {
-        return Err(source_error(
-            item.line,
-            format!(
-                "value {number} does not fit {}{bits} bits",
-                if signed_value { "signed " } else { "" }
-            ),
-        ));
-    }
-    Ok((i128::from(number) & ((1_i128 << bits) - 1)) as u64)
-}
-
-fn operand(item: &SourceItem, expected: usize) -> Result<Option<&str>, Error> {
-    if item.operands.len() != expected {
-        let description = if expected == 0 {
-            "no operand"
-        } else {
-            "one operand"
-        };
-        return Err(source_error(
-            item.line,
-            format!("{} takes {description}", item.mnemonic),
-        ));
-    }
-    Ok(item.operands.first().map(String::as_str))
-}
-
 pub fn assemble(source: &str) -> Result<Vec<u8>, Error> {
     let mut labels = HashMap::new();
-    let mut items = Vec::new();
-    let mut offset = 0;
-    let mut code_base_words = None;
-    for (line_index, original) in source.lines().enumerate() {
-        let line_number = line_index + 1;
-        let line = original.split(';').next().unwrap_or("").trim();
-        if line.is_empty() {
+    let mut fixups = Vec::new();
+    let mut bytes = Vec::new();
+    let mut code_base = None;
+    for (index, original) in source.lines().enumerate() {
+        let line = index + 1;
+        let text = original.split(';').next().unwrap_or("").trim();
+        if text.is_empty() {
             continue;
         }
-        if let Some(name) = line.strip_suffix(':').map(str::trim) {
+        if let Some(name) = text.strip_suffix(':').map(str::trim) {
             if !valid_label(name) {
-                return Err(source_error(line_number, format!("invalid label {name:?}")));
+                return Err(source_error(line, format!("invalid label {name:?}")));
             }
-            if labels.insert(name.to_owned(), offset).is_some() {
-                return Err(source_error(
-                    line_number,
-                    format!("duplicate label {name:?}"),
-                ));
+            if labels.insert(name, bytes.len()).is_some() {
+                return Err(source_error(line, format!("duplicate label {name:?}")));
             }
             continue;
         }
-        let parts: Vec<&str> = line
-            .split(|character: char| character.is_ascii_whitespace() || character == ',')
-            .filter(|part| !part.is_empty())
-            .collect();
-        let mnemonic = parts[0].to_ascii_lowercase();
-        let operands = parts[1..]
-            .iter()
-            .map(|part| (*part).to_owned())
-            .collect::<Vec<_>>();
+        let mut parts = text
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|part| !part.is_empty());
+        let mnemonic = parts
+            .next()
+            .ok_or_else(|| source_error(line, "expected instruction"))?
+            .to_ascii_lowercase();
+        let argument = parts.next();
         if mnemonic == ".scenario" {
-            if !operands.is_empty() {
-                return Err(source_error(line_number, ".scenario takes no operand"));
+            if argument.is_some() {
+                return Err(source_error(line, ".scenario takes no operand"));
             }
             continue;
         }
         if mnemonic == ".code_base" {
-            if operands.len() != 1 {
-                return Err(source_error(line_number, ".code_base takes one operand"));
+            let token = argument
+                .filter(|_| parts.next().is_none())
+                .ok_or_else(|| source_error(line, ".code_base takes one operand"))?;
+            if code_base.is_some() {
+                return Err(source_error(line, "duplicate .code_base"));
             }
-            if code_base_words.is_some() {
-                return Err(source_error(line_number, "duplicate .code_base"));
-            }
-            let value = parse_int(&operands[0], line_number)?;
-            if !(0..=0xffff).contains(&value) {
-                return Err(source_error(line_number, "code base is out of range"));
-            }
-            code_base_words = Some(value as u16);
+            code_base = Some(
+                u16::try_from(parse_int(token, line)?)
+                    .map_err(|_| source_error(line, "code base is out of range"))?,
+            );
             continue;
         }
-        let size = source_size(&mnemonic, line_number)?;
-        items.push(SourceItem {
-            line: line_number,
-            mnemonic,
-            operands,
-        });
-        offset += size;
-    }
-    let code_base_words = code_base_words.ok_or(Error::MissingCodeBase)?;
-    let code_base = usize::from(code_base_words) * 2;
-    let mut output = Vec::new();
-    for item in &items {
-        let value = |bits, signed_value| -> Result<u64, Error> {
-            checked_value(
-                operand(item, 1)?.expect("one operand"),
-                item,
-                bits,
-                signed_value,
-                &labels,
-                code_base,
-            )
-        };
-        match item.mnemonic.as_str() {
-            ".byte" => output.push(value(8, false)? as u8),
-            ".word" => output.extend_from_slice(&(value(16, false)? as u16).to_be_bytes()),
-            "push.s8" => output.extend_from_slice(&(value(8, true)? as u16).to_be_bytes()),
-            "push.s16" => {
-                output.extend_from_slice(&0x0100_u16.to_be_bytes());
-                output.extend_from_slice(&(value(16, true)? as u16).to_be_bytes());
-            }
-            "push.s32" => {
-                let encoded = value(32, true)? as u32;
-                output.extend_from_slice(&0x0200_u16.to_be_bytes());
-                output.extend_from_slice(&(encoded as u16).to_be_bytes());
-                output.extend_from_slice(&((encoded >> 16) as u16).to_be_bytes());
-            }
-            "push.u16" => {
-                output.extend_from_slice(&0x0300_u16.to_be_bytes());
-                output.extend_from_slice(&(value(16, false)? as u16).to_be_bytes());
-            }
-            "load.s8" | "load.s16" | "load.s32" => {
-                let mode = match item.mnemonic.as_str() {
-                    "load.s8" => 0,
-                    "load.s16" => 0x0100,
-                    _ => 0x0200,
-                };
-                output.extend_from_slice(&(0x1000_u16 | mode).to_be_bytes());
-                output.extend_from_slice(&(value(16, false)? as u16).to_be_bytes());
-            }
-            "proc" | "calc" => {
-                let base = if item.mnemonic == "proc" {
-                    0x2000
-                } else {
-                    0x3000
-                };
-                output.extend_from_slice(&(base | value(8, false)? as u16).to_be_bytes());
-            }
-            "jump" | "call" | "branch_false" => {
-                let opcode = match item.mnemonic.as_str() {
-                    "jump" => 1,
-                    "call" => 2,
-                    _ => 4,
-                };
-                output.extend_from_slice(&(0x2000_u16 | opcode).to_be_bytes());
-                output.extend_from_slice(&(value(16, false)? as u16).to_be_bytes());
-            }
-            "ret" => {
-                operand(item, 0)?;
-                output.extend_from_slice(&0x2003_u16.to_be_bytes());
-            }
-            "arg" => {
-                operand(item, 0)?;
-                output.extend_from_slice(&0x4000_u16.to_be_bytes());
-            }
-            "end" => {
-                operand(item, 0)?;
-                output.extend_from_slice(&0x20ff_u16.to_be_bytes());
-            }
-            _ => unreachable!(),
+        let encoding = Encoding::named(&mnemonic).ok_or_else(|| {
+            source_error(line, format!("unknown mnemonic or directive {mnemonic:?}"))
+        })?;
+        let needs_operand = encoding.operand.domain().is_some();
+        if needs_operand != argument.is_some() || parts.next().is_some() {
+            let expected = if needs_operand {
+                "one operand"
+            } else {
+                "no operand"
+            };
+            return Err(source_error(line, format!("{mnemonic} takes {expected}")));
+        }
+        if let Some(label) = argument.filter(|name| valid_label(name)) {
+            fixups.push((bytes.len(), encoding, label, line));
+            bytes.resize(bytes.len() + encoding.size(), 0);
+        } else {
+            let value = argument
+                .map(|s| parse_int(s, line))
+                .transpose()?
+                .unwrap_or(0);
+            encoding.write(value, line, &mut bytes)?;
         }
     }
-    if let Some(actual) = be_u16(&output, 0).filter(|actual| *actual != code_base_words) {
+    let code_base = code_base.ok_or(Error::MissingCodeBase)?;
+    // Only label operands need relocation. Preserve the original encoding's
+    // width, including labels used as literal operands or raw data words.
+    let mut encoded = Vec::new();
+    for (at, encoding, name, line) in fixups {
+        let target = labels.get(name).ok_or_else(|| {
+            source_error(line, format!("invalid integer {name:?} (undefined label)"))
+        })?;
+        let delta = target
+            .checked_sub(usize::from(code_base) * 2)
+            .filter(|n| n.is_multiple_of(2))
+            .ok_or_else(|| {
+                source_error(line, format!("label {name:?} is outside the wordcode view"))
+            })?;
+        encoded.clear();
+        encoding.write((delta / 2) as i64, line, &mut encoded)?;
+        bytes[at..at + encoded.len()].copy_from_slice(&encoded);
+    }
+    check_code_base(&bytes, code_base)?;
+    Ok(bytes)
+}
+
+/// Check the serialized header after instruction emission and before relocations.
+pub fn check_code_base(output: &[u8], code_base_words: u16) -> Result<(), Error> {
+    if let Some(actual) = be_u16(output, 0).filter(|actual| *actual != code_base_words) {
         return Err(Error::CodeBaseMismatch { actual });
     }
-    Ok(output)
+    Ok(())
 }
 
 pub fn read_slice(data: &[u8], offset: usize, size: Option<usize>) -> Result<&[u8], Error> {
