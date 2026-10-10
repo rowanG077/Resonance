@@ -2,44 +2,125 @@
 use super::{Expression, Message, Token};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error, ser::SerializeMap};
 use serde_json::Value;
-use symphonia_constants::CharacterId;
+use symphonia_constants::{ActorSelector, CharacterId, MessageControl, VoiceControl};
 
-fn control(opcode: u8) -> Option<&'static str> {
-    Some(match opcode {
-        1 => "actor_name",
-        2 => "delay",
-        3 => "color",
-        4 => "item_name",
-        5 => "number",
-        6 => "evaluate",
-        7 => "unidentified_control_7",
-        8 => "number_input",
-        9 => "voice",
-        17 => "title_name",
-        18 => "technique_name",
-        _ => return None,
-    })
+#[derive(Deserialize, crate::AssetSchema)]
+#[serde(untagged)]
+enum Document {
+    Text(String),
+    Parts(Vec<Token>),
 }
-
-const COLORS: [&str; 8] = [
-    "white", "blue", "red", "purple", "green", "cyan", "yellow", "flashing",
-];
-
-fn label(opcode: u8, value: i32) -> Option<&'static str> {
-    match opcode {
-        1 if value == 999_999 => Some("controlled"),
-        1 => u8::try_from(value)
-            .ok()
-            .and_then(|id| CharacterId::try_from(id).ok())
-            .and_then(CharacterId::resource_name),
-        3 => usize::try_from(value)
-            .ok()
-            .and_then(|i| COLORS.get(i))
-            .copied(),
-        9 if value == -1 => Some("stop"),
-        _ => None,
+impl crate::schema::AssetSchema for Message {
+    fn register(graph: &mut crate::schema::Graph) -> crate::schema::TypeId {
+        graph.declare::<Self>(|graph| crate::schema::Shape::Alias(graph.register::<Document>()))
     }
 }
+
+const CONTROLS: &[(u8, &str)] = &[
+    (MessageControl::CharacterName.raw(), "actor_name"),
+    (MessageControl::Delay.raw(), "delay"),
+    (MessageControl::Color.raw(), "color"),
+    (MessageControl::ItemName.raw(), "item_name"),
+    (MessageControl::Number.raw(), "number"),
+    (MessageControl::Evaluate.raw(), "evaluate"),
+    (MessageControl::Control7.raw(), "unidentified_control_7"),
+    (MessageControl::NumberInput.raw(), "number_input"),
+    (MessageControl::Voice.raw(), "voice"),
+    (MessageControl::TitleName.raw(), "title_name"),
+    (MessageControl::TechniqueName.raw(), "technique_name"),
+];
+
+fn labels(opcode: u8) -> &'static [(i32, &'static str)] {
+    static ACTORS: std::sync::LazyLock<Vec<(i32, &str)>> = std::sync::LazyLock::new(|| {
+        std::iter::once((ActorSelector::Controlled.raw(), "controlled"))
+            .chain(
+                CharacterId::ALL
+                    .iter()
+                    .filter_map(|id| Some((i32::from(id.raw()), id.resource_name()?))),
+            )
+            .collect()
+    });
+    const VOICE_LABELS: &[(i32, &str)] = &[(VoiceControl::Stop.raw(), "stop")];
+    match MessageControl::try_from(opcode) {
+        Ok(MessageControl::CharacterName) => &ACTORS,
+        Ok(MessageControl::Color) => &[
+            (0, "white"),
+            (1, "blue"),
+            (2, "red"),
+            (3, "purple"),
+            (4, "green"),
+            (5, "cyan"),
+            (6, "yellow"),
+            (7, "flashing"),
+        ],
+        Ok(MessageControl::Voice) => VOICE_LABELS,
+        _ => &[],
+    }
+}
+
+impl crate::schema::AssetSchema for Token {
+    fn register(graph: &mut crate::schema::Graph) -> crate::schema::TypeId {
+        use crate::schema::{Shape, Tag, Variant};
+        graph.declare::<Self>(|graph| {
+            let expression = graph.register::<Expression>();
+            let text = graph.register::<String>();
+            let unit = graph.register::<()>();
+            let mut variants = Vec::new();
+            for &(opcode, name) in CONTROLS {
+                let labels = labels(opcode);
+                let ty = if labels.is_empty() {
+                    expression
+                } else {
+                    let label =
+                        graph.reserve(format!("{}::{name}::Label", std::any::type_name::<Self>()));
+                    graph.define(
+                        label,
+                        Shape::Enum {
+                            tag: Tag::External,
+                            variants: labels
+                                .iter()
+                                .map(|&(_, name)| Variant::named(name, unit))
+                                .collect(),
+                        },
+                    );
+                    let operand = graph.reserve(format!(
+                        "{}::{name}::Operand",
+                        std::any::type_name::<Self>()
+                    ));
+                    graph.define(
+                        operand,
+                        Shape::Enum {
+                            tag: Tag::Untagged,
+                            variants: vec![
+                                Variant::named("Label", label),
+                                Variant::named("Expression", expression),
+                            ],
+                        },
+                    );
+                    operand
+                };
+                variants.push(Variant::named(name, ty));
+            }
+            variants.push(Variant::named(RAW, graph.register::<u8>()));
+            let control = graph.reserve(format!("{}::Control", std::any::type_name::<Self>()));
+            graph.define(
+                control,
+                Shape::Enum {
+                    tag: Tag::External,
+                    variants,
+                },
+            );
+            Shape::Enum {
+                tag: Tag::Untagged,
+                variants: vec![
+                    Variant::named("Text", text),
+                    Variant::named("Control", control),
+                ],
+            }
+        })
+    }
+}
+const RAW: &str = "unresolved_byte";
 
 impl Serialize for Token {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -49,13 +130,15 @@ impl Serialize for Token {
         let mut map = serializer.serialize_map(Some(1))?;
         match self {
             Self::Text { .. } => unreachable!(),
-            Self::Raw { value } => map.serialize_entry("unresolved_byte", value)?,
+            Self::Raw { value } => map.serialize_entry(RAW, value)?,
             Self::Control { opcode, expression } => {
-                let name = control(*opcode)
+                let (_, name) = CONTROLS
+                    .iter()
+                    .find(|(code, _)| code == opcode)
                     .ok_or_else(|| serde::ser::Error::custom("unknown message control"))?;
-                if let Some(label) = expression
+                if let Some((_, label)) = expression
                     .constant()
-                    .and_then(|value| label(*opcode, value))
+                    .and_then(|value| labels(*opcode).iter().find(|(code, _)| *code == value))
                 {
                     map.serialize_entry(name, label)?;
                 } else {
@@ -80,30 +163,22 @@ impl<'de> Deserialize<'de> for Token {
             return Err(D::Error::custom("a message control has one name"));
         }
         let (name, value) = map.into_iter().next().unwrap();
-        if name == "unresolved_byte" {
+        if name == RAW {
             return Ok(Self::Raw {
                 value: serde_json::from_value(value).map_err(D::Error::custom)?,
             });
         }
-        let opcode = [1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 18]
-            .into_iter()
-            .find(|op| control(*op) == Some(&name))
+        let &(opcode, _) = CONTROLS
+            .iter()
+            .find(|(_, control)| *control == name)
             .ok_or_else(|| D::Error::custom(format!("unknown message control {name}")))?;
         let expression = if let Value::String(name) = value {
-            let value = match opcode {
-                1 if name == "controlled" => Some(999_999),
-                1 => CharacterId::ALL
-                    .iter()
-                    .find(|id| id.resource_name() == Some(name.as_str()))
-                    .map(|id| i32::from(id.raw())),
-                3 => COLORS
-                    .iter()
-                    .position(|color| *color == name)
-                    .map(|i| i as i32),
-                9 if name == "stop" => Some(-1),
-                _ => None,
-            }
-            .ok_or_else(|| D::Error::custom(format!("unknown {name} value for message control")))?;
+            let &(value, _) = labels(opcode)
+                .iter()
+                .find(|(_, label)| *label == name)
+                .ok_or_else(|| {
+                    D::Error::custom(format!("unknown {name} value for message control"))
+                })?;
             Expression::Constant(value)
         } else {
             serde_json::from_value(value).map_err(D::Error::custom)?
@@ -136,12 +211,6 @@ impl Serialize for Message {
 
 impl<'de> Deserialize<'de> for Message {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Document {
-            Text(String),
-            Parts(Vec<Token>),
-        }
         Ok(Self {
             tokens: match Document::deserialize(deserializer)? {
                 Document::Text(text) if text.is_empty() => vec![],
@@ -163,6 +232,11 @@ mod tests {
             "Hello.", "", [{"actor_name":"lloyd"}, ", wait!", {"color":"red"},
                 {"voice":1179693}, {"number":{"add":[{"state_i32":2064},1]}}, {"voice":"stop"}]
         ]);
+        let mut graph = crate::schema::Graph::default();
+        let schema = graph.register::<Vec<Message>>();
+        let single = graph.register::<Message>();
+        graph.export("assets::Messages", schema).unwrap();
+        assert_eq!(graph.normalize(schema, document.clone()).unwrap(), document);
         let messages: Vec<Message> = serde_json::from_value(document.clone()).unwrap();
         assert_eq!(serde_json::to_value(&messages).unwrap(), document);
         assert!(messages[1].tokens.is_empty());
@@ -188,6 +262,7 @@ mod tests {
             json!([{"number":{"add":[1]}}]),
             json!([{"number":{"mystery":[1,2]}}]),
         ] {
+            assert!(graph.normalize(single, invalid.clone()).is_err());
             assert!(serde_json::from_value::<Message>(invalid).is_err());
         }
         let minimum = Message {
