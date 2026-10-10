@@ -46,3 +46,29 @@ impl Source {
         }
     }
 }
+
+/// Language catalogues preserve alternate recordings. Only the selected
+/// bindings in `bindings/voices.jsonc` participate in native dispatch.
+pub(crate) fn register(registry: &mut crate::resources::Registry) -> Result<()> {
+    use crate::{resources::NativeBindings, sound};
+    registry
+        .documents::<NativeBindings<sound::Definition>>(
+            "voice_languages",
+            &["audio/speech"],
+            Some("bindings.jsonc"),
+            "assets::VoiceLanguage",
+        )?
+        .validate_links(|bindings, path, library| {
+            for (id, key) in bindings.iter() {
+                sound::require_role_at(
+                    library,
+                    path,
+                    &format!("$[\"{id}\"]"),
+                    key,
+                    sound::Role::RecordedVoice,
+                )?;
+            }
+            Ok(())
+        });
+    Ok(())
+}

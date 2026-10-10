@@ -1,5 +1,6 @@
 //! Named, editable content and ordered mod overrides. Each preparation takes a
 //! snapshot; readers reuse captured bytes instead of reopening mutable inputs.
+use crate::localization::{self, Language, TextLanguage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de};
 use std::{
@@ -8,7 +9,7 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 mod opened;
@@ -20,6 +21,8 @@ mod capture;
 pub use capture::Capture;
 mod json;
 mod metadata;
+mod selection;
+mod translations;
 pub(crate) use json::decode as decode_value;
 
 /// The same strict JSONC codec is used by importers and selected runtime input.
@@ -27,7 +30,7 @@ pub fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(decode_value(bytes)?)?)
 }
 
-pub const VERSION: u32 = 144;
+pub const VERSION: u32 = 152;
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
 pub const DESCRIPTOR: &str = "content.jsonc";
@@ -185,6 +188,7 @@ pub struct Mod {
 
 #[derive(Debug, Clone)]
 struct Layer {
+    translations: selection::Selection,
     name: String,
     source: Source,
 }
@@ -193,10 +197,11 @@ impl Layer {
         Contribution {
             layer: self.name.clone(),
             origin: self.source.origin(),
-            path: path.into(),
+            path: self.translations.physical_path(path).into(),
         }
     }
     fn open(&self, path: &str) -> Result<Option<Opened>> {
+        let path = self.translations.physical_path(path);
         self.source
             .open(path)
             .with_context(|| format!("{} ({}): {path}", self.name, self.source.origin()))
@@ -263,19 +268,175 @@ struct IndexedFile {
     resolved: Option<Box<metadata::Document>>,
 }
 
+/// Record paths as well as layers. A translation can inherit the English
+/// source and its patches before later layers replace or edit either table.
+#[derive(Debug, Clone)]
+struct TextEdits {
+    source: String,
+    patches: Vec<(usize, String)>,
+}
+
+impl TextEdits {
+    fn new(source: &str) -> Self {
+        Self {
+            source: source.into(),
+            patches: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Index {
     descriptor: Descriptor,
+    language: String,
+    languages: Vec<TextLanguage>,
+    audio_language: String,
+    audio_languages: Vec<TextLanguage>,
     layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
     directories: BTreeSet<String>,
-    script_patches: BTreeMap<String, Vec<usize>>,
+    script_patches: BTreeMap<String, TextEdits>,
     metadata: metadata::Metadata,
 }
 
 impl Index {
     fn document(&self, path: &str) -> Option<&metadata::Document> {
         self.files.get(path)?.resolved.as_deref()
+    }
+
+    fn select(&mut self, path: &str, ordinal: usize, layers: &[Layer]) {
+        let selected = self.files.entry(path.to_owned()).or_default();
+        // Composition records replacement documents and patches in their actual layer order.
+        if path != DESCRIPTOR && path.ends_with(".jsonc") {
+            return;
+        }
+        if let Some(previous) = selected.layer {
+            // A full script replaces the patched source, including its last edit.
+            let previous = self
+                .script_patches
+                .remove(path)
+                .and_then(|mut edits| edits.patches.pop().map(|(ordinal, _)| ordinal))
+                .unwrap_or(previous);
+            Arc::make_mut(selected.overrides.get_or_insert_with(Default::default)).push(Override {
+                path: path.to_owned(),
+                previous: layers[previous].name.clone(),
+                replacement: layers[ordinal].name.clone(),
+            });
+        }
+        selected.layer = Some(ordinal);
+    }
+
+    /// Both script joins and a language's first table patch can inherit English.
+    fn message_table(&self, path: &str) -> Result<&str> {
+        if let Some((selected, _)) = self.files.get_key_value(path) {
+            return Ok(selected);
+        }
+        let (_, logical) = path
+            .strip_prefix("localization/")
+            .and_then(|relative| relative.split_once('/'))
+            .context("expected localization/<language>/<path>")?;
+        let english = localization::path(Language::English, logical);
+        self.files
+            .get_key_value(&english)
+            .map(|(selected, _)| selected.as_str())
+            .with_context(|| format!("missing message table {english}"))
+    }
+
+    fn patch(&mut self, target: &str, ordinal: usize, layers: &[Layer]) -> Result<()> {
+        let layer = &layers[ordinal];
+        ensure!(
+            target != "overlay.sym" && !target.ends_with(".patch.sym"),
+            "cannot diff an already executed metadata patch: {target}.patch"
+        );
+        if target.ends_with(".messages") && !self.files.contains_key(target) {
+            let english = self
+                .message_table(target)
+                .with_context(|| format!("{}: {target}.patch needs a message table", layer.name))?;
+            // Keep only the selection. Reopen the files lazily for each preparation.
+            let inherited = self
+                .script_patches
+                .get(english)
+                .cloned()
+                .unwrap_or_else(|| TextEdits::new(english));
+            let base = &self.files[english];
+            let (source, overrides) = (base.layer, base.overrides.clone());
+            let file = self.files.entry(target.into()).or_default();
+            file.layer = source;
+            file.overrides = overrides;
+            self.script_patches.insert(target.into(), inherited);
+        }
+        let file = self
+            .files
+            .get_mut(target)
+            .with_context(|| format!("{}: {target}.patch needs an inherited script", layer.name))?;
+        let base = file.layer.context("script has no base layer")?;
+        let edits = self
+            .script_patches
+            .entry(target.into())
+            .or_insert_with(|| TextEdits::new(target));
+        ensure!(
+            base != ordinal || edits.source != target,
+            "{} supplies both {target} and {target}.patch",
+            layer.name
+        );
+        let previous = edits.patches.last().map_or(base, |(ordinal, _)| *ordinal);
+        Arc::make_mut(file.overrides.get_or_insert_with(Default::default)).push(Override {
+            path: target.into(),
+            previous: layers[previous].name.clone(),
+            replacement: layer.name.clone(),
+        });
+        edits.patches.push((ordinal, target.into()));
+        Ok(())
+    }
+
+    /// Make this layer visible before executing its metadata patches.
+    fn select_layer(
+        &mut self,
+        ordinal: usize,
+        layers: &[Layer],
+        entries: Vec<(String, selection::Kind)>,
+        spelling: &mut BTreeMap<String, String>,
+    ) -> Result<Vec<String>> {
+        use selection::Kind;
+        let mut paths = Vec::new();
+        for (path, kind) in entries {
+            self.declare_path(spelling, &path, matches!(kind, Kind::Directory))?;
+            match kind {
+                Kind::ScriptPatch => paths.push(path),
+                Kind::Resource => {
+                    self.select(&path, ordinal, layers);
+                    if path.ends_with(".sym") || path.ends_with(".jsonc") {
+                        paths.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        paths.sort();
+        // A mod can supply an English edit and translate that edit in the same layer.
+        let mut targets: Vec<_> = paths
+            .iter()
+            .filter_map(|path| path.strip_suffix(".patch"))
+            .collect();
+        targets.sort_by_key(|path| !path.starts_with("localization/english/"));
+        for target in targets {
+            self.declare_path(spelling, target, false)?;
+            self.patch(target, ordinal, layers)?;
+        }
+        // A language-only mod can supply an alternate image or recording
+        // for a logical resource defined in a lower layer.
+        let layer = &layers[ordinal];
+        for path in layer.translations.media() {
+            let inherited = self
+                .files
+                .get(path)
+                .and_then(|f| f.layer)
+                .with_context(|| format!("{}: missing media owner {path}", layer.name))?;
+            if inherited != ordinal {
+                self.select(path, ordinal, layers);
+            }
+        }
+        Ok(paths)
     }
 
     /// Physical entries and documents introduced by overlays occupy the same namespace.
@@ -322,90 +483,47 @@ pub struct Library {
 }
 
 impl Library {
-    fn build(descriptor: Descriptor, layers: Vec<Layer>) -> Result<Self> {
+    fn build(
+        descriptor: Descriptor,
+        mut layers: Vec<Layer>,
+        language: &str,
+        audio: &str,
+    ) -> Result<Self> {
         let (registry, root) = crate::resources::registry()?;
+        use selection::Kind;
+        let mut choices = selection::Choices::default();
+        let inventories = layers
+            .iter()
+            .map(|layer| choices.scan(layer))
+            .collect::<Result<Vec<_>>>()?;
+        let (language, audio_language) = choices.select(language, audio)?;
         let mut index = Index {
             descriptor,
+            language,
+            languages: Vec::new(),
+            audio_language,
+            audio_languages: Vec::new(),
             layers: Vec::new(),
             files: BTreeMap::new(),
             directories: BTreeSet::new(),
             script_patches: BTreeMap::new(),
             metadata: metadata::Metadata::new(registry),
         };
-        let mut spelling = BTreeMap::new();
-        let mut layer_paths = Vec::new();
-        for (ordinal, layer) in layers.iter().enumerate() {
-            let mut paths = Vec::new();
-            layer
-                .source
-                .visit_entries(|path, directory| {
-                    validate_path(path)?;
-                    if path.split('/').any(|name| name.starts_with('.')) {
-                        return Ok(());
-                    }
-                    index.declare_path(&mut spelling, path, directory)?;
-                    if directory {
-                        return Ok(());
-                    }
-                    ensure!(!path.ends_with(".json"), "metadata must use .jsonc: {path}");
-                    if path.ends_with(".sym.patch") {
-                        paths.push(path.to_owned());
-                        return Ok(());
-                    }
-                    if path.ends_with(".sym") || path.ends_with(".jsonc") {
-                        paths.push(path.to_owned());
-                    }
-                    let selected = index.files.entry(path.to_owned()).or_default();
-                    // Composition records replacement documents and patches in their actual layer order.
-                    if path != DESCRIPTOR && path.ends_with(".jsonc") {
-                        return Ok(());
-                    }
-                    if let Some(previous) = selected.layer {
-                        // A full script replaces the patched source, including its last edit.
-                        let previous = index
-                            .script_patches
-                            .remove(path)
-                            .and_then(|mut edits| edits.pop())
-                            .unwrap_or(previous);
-                        Arc::make_mut(selected.overrides.get_or_insert_with(Default::default))
-                            .push(Override {
-                                path: path.to_owned(),
-                                previous: layers[previous].name.clone(),
-                                replacement: layer.name.clone(),
-                            });
-                    }
-                    selected.layer = Some(ordinal);
-                    Ok(())
-                })
-                .with_context(|| format!("index {} ({})", layer.name, layer.source.origin()))?;
-            paths.sort();
-            for patch in paths.iter().filter(|p| p.ends_with(".sym.patch")) {
-                let target = patch.strip_suffix(".patch").unwrap();
-                ensure!(
-                    target != "overlay.sym" && !target.ends_with(".patch.sym"),
-                    "cannot diff an already executed metadata patch: {patch}"
-                );
-                let file = index.files.get_mut(target).with_context(|| {
-                    format!("{}: {patch} needs an inherited script", layer.name)
-                })?;
-                let base = file.layer.context("script has no base layer")?;
-                ensure!(
-                    base != ordinal,
-                    "{} supplies both {target} and {patch}",
-                    layer.name
-                );
-                let edits = index.script_patches.entry(target.into()).or_default();
-                let previous = edits.last().copied().unwrap_or(base);
-                Arc::make_mut(file.overrides.get_or_insert_with(Default::default)).push(Override {
-                    path: target.into(),
-                    previous: layers[previous].name.clone(),
-                    replacement: layer.name.clone(),
-                });
-                edits.push(ordinal);
+        for (layer, entries) in layers.iter_mut().zip(&inventories) {
+            let translations = &mut layer.translations;
+            for (path, kind) in entries {
+                match kind {
+                    Kind::Text => translations.insert(&index.language, path)?,
+                    Kind::Audio => translations.insert(&index.audio_language, path)?,
+                    _ => {}
+                }
             }
-            layer_paths.push(paths);
         }
-        let checks = metadata::compose(&mut index, &layers, &layer_paths, spelling, root)?;
+        let checks = metadata::compose(&mut index, &layers, inventories, root)?;
+        let options = index
+            .typed(crate::options::PATH)
+            .and_then(|v| v.downcast_ref());
+        (index.languages, index.audio_languages) = choices.finish(options)?;
         index.layers = layers;
         let library = Self {
             index: Arc::new(index),
@@ -413,6 +531,48 @@ impl Library {
         library.validate_links(checks)?;
         Ok(library)
     }
+    pub fn language(&self) -> &str {
+        &self.index.language
+    }
+
+    pub fn languages(&self) -> &[TextLanguage] {
+        &self.index.languages
+    }
+
+    pub fn audio_language(&self) -> &str {
+        &self.index.audio_language
+    }
+
+    pub fn audio_languages(&self) -> &[TextLanguage] {
+        &self.index.audio_languages
+    }
+
+    /// The alternate media use the same logical names across languages.
+    pub fn localized_media(&self) -> impl Iterator<Item = &str> {
+        self.index
+            .layers
+            .iter()
+            .enumerate()
+            .flat_map(move |(ordinal, layer)| {
+                layer.translations.media().filter(move |path| {
+                    self.index
+                        .files
+                        .get(*path)
+                        .is_some_and(|file| file.layer == Some(ordinal))
+                })
+            })
+    }
+
+    /// Include outgoing overrides to restore their ordinary files. Compare
+    /// resolved sources so masked translations never invalidate a live image.
+    pub fn changed_localized_media(&self, previous: &Self) -> BTreeSet<String> {
+        self.localized_media()
+            .chain(previous.localized_media())
+            .filter(|path| self.provenance(path, "$") != previous.provenance(path, "$"))
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn descriptor(&self) -> &Descriptor {
         &self.index.descriptor
     }
@@ -520,7 +680,8 @@ impl Library {
         }
         let selected = self.index.files.get(path)?;
         if let Some(edits) = self.index.script_patches.get(path) {
-            return Some(self.index.layers[*edits.last()?].contribution(&format!("{path}.patch")));
+            let (layer, target) = edits.patches.last()?;
+            return Some(self.index.layers[*layer].contribution(&format!("{target}.patch")));
         }
         let layer = &self.index.layers[selected.layer?];
         (selected.resolved.is_none() || property.starts_with('$')).then(|| layer.contribution(path))
@@ -579,6 +740,16 @@ impl Library {
     /// Command-line layer order is explicit; the last directory has priority.
     /// Mods need no registration manifest or globally unique folder basename.
     pub fn open_paths(root: &Path, mods: &[PathBuf]) -> Result<Self> {
+        let english = Language::English.name();
+        Self::open_paths_with_languages(root, mods, english, english)
+    }
+
+    pub fn open_paths_with_languages(
+        root: &Path,
+        mods: &[PathBuf],
+        text: &str,
+        audio: &str,
+    ) -> Result<Self> {
         let mods: Vec<_> = mods
             .iter()
             .enumerate()
@@ -587,10 +758,15 @@ impl Library {
                 root: root.clone(),
             })
             .collect();
-        Self::open(root, &mods)
+        Self::open_with_languages(root, &mods, text, audio)
     }
 
     pub fn open(root: &Path, mods: &[Mod]) -> Result<Self> {
+        let english = Language::English.name();
+        Self::open_with_languages(root, mods, english, english)
+    }
+
+    pub fn open_with_languages(root: &Path, mods: &[Mod], text: &str, audio: &str) -> Result<Self> {
         let mods = mods
             .iter()
             .map(|modification| {
@@ -600,12 +776,23 @@ impl Library {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::from_sources(Source::directory(root)?, &mods)
+        Self::from_sources_with_languages(Source::directory(root)?, &mods, text, audio)
     }
 
     /// All storage types share one ordered namespace, admission and capture path.
     pub fn from_sources(base: Source, mods: &[(String, Source)]) -> Result<Self> {
+        let english = Language::English.name();
+        Self::from_sources_with_languages(base, mods, english, english)
+    }
+
+    pub fn from_sources_with_languages(
+        base: Source,
+        mods: &[(String, Source)],
+        text: &str,
+        audio: &str,
+    ) -> Result<Self> {
         let base = Layer {
+            translations: Default::default(),
             name: "base".into(),
             source: base,
         };
@@ -635,11 +822,12 @@ impl Library {
                 "mod {name} cannot override content.jsonc"
             );
             layers.push(Layer {
+                translations: Default::default(),
                 name: name.clone(),
                 source: source.clone(),
             });
         }
-        Self::build(descriptor, layers)
+        Self::build(descriptor, layers, text, audio)
     }
 
     /// Replacements in the final namespace, including files a scene hasn't read yet.
@@ -678,9 +866,14 @@ impl Library {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_with_tables(Default::default())
+    }
+
+    fn snapshot_with_tables(&self, message_tables: MessageTables) -> Snapshot {
         Snapshot {
             library: self.clone(),
             captured: Default::default(),
+            message_tables,
             streams: BTreeMap::new(),
             reused: None,
             source: None,
@@ -703,7 +896,7 @@ impl Library {
         snapshot
             .captured
             .overrides
-            .include(&common.captured.overrides, |path| !path.ends_with(".sym"));
+            .include(&common.captured.overrides, |path| !script_input(path));
         Ok(snapshot)
     }
 }
@@ -717,7 +910,7 @@ pub struct Override {
     pub replacement: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contribution {
     pub layer: String,
     pub origin: SourceOrigin,
@@ -729,17 +922,28 @@ impl fmt::Display for Contribution {
     }
 }
 
+/// Scripts and their translated declarations must refresh together.
+pub(crate) fn script_input(path: &str) -> bool {
+    path.ends_with(".sym") || path.ends_with(".messages")
+}
+
+// Script joins and direct reads share the patched table. Only direct reads
+// put a language-specific path into the scene's captured files.
+type MessageTable = Arc<Mutex<Option<Arc<[u8]>>>>;
+type MessageTables = Arc<Mutex<BTreeMap<String, MessageTable>>>;
+
 /// Captures each input on its first read. Parsing and compilation all
 /// use these same bytes. Startup-resolved metadata stays fixed; a new preparation
 /// can capture edits to ordinary media without recomposing the namespace.
 pub struct Snapshot {
     pub(crate) library: Library,
     pub(crate) captured: crate::prepared::Captured,
+    message_tables: MessageTables,
     streams: BTreeMap<String, StreamReader>,
     // A temporary read source, discarded when producing Files; never an inherited scene owner.
     reused: Option<Arc<crate::prepared::Files>>,
-    source: Option<Arc<std::sync::Mutex<Snapshot>>>,
-    read_locks: BTreeMap<String, Arc<std::sync::Mutex<()>>>,
+    source: Option<Arc<Mutex<Snapshot>>>,
+    read_locks: BTreeMap<String, Arc<Mutex<()>>>,
     missing: BTreeSet<String>,
 }
 
@@ -854,7 +1058,7 @@ impl Snapshot {
     /// Reopen executable sources on each preparation. All readers within this
     /// preparation still observe the same bytes via the shared snapshot.
     fn selected_bytes(&self, path: &str) -> Option<Arc<[u8]>> {
-        if path.ends_with(".sym") {
+        if script_input(path) {
             return None;
         }
         if let Some(files) = &self.reused
@@ -867,6 +1071,7 @@ impl Snapshot {
 
     fn record_overrides(&mut self, path: &str) {
         let chain = if let Some(seed) = &self.reused
+            && !script_input(path)
             && seed.contains_key(path)
         {
             seed.captured.overrides.get(path)
@@ -980,6 +1185,16 @@ impl Snapshot {
         Ok(self.capture_resource(&key)?.file)
     }
 
+    /// Pin media needed after preparation, without putting it in the byte cache.
+    pub(crate) fn pin_stream(&mut self, path: &str) -> Result<()> {
+        if self.source.is_some() {
+            return self.with_shared_reader(path, |reader| reader.pin_stream(path));
+        }
+        let stream = self.open_stream(path)?;
+        self.captured.pinned.insert(path.into(), stream);
+        Ok(())
+    }
+
     /// Keep this handle alive for streamed playback. Do not reopen through the
     /// base root, which would lose mod selection and replacement-file identity.
     pub fn open_stream(&mut self, path: &str) -> Result<StreamReader> {
@@ -1023,35 +1238,100 @@ impl Snapshot {
         Ok(self.streams[path].clone())
     }
 
-    fn open_optional(&self, path: &str, limit: usize) -> Result<Option<Opened>> {
+    fn open_optional(&mut self, path: &str, limit: usize) -> Result<Option<Opened>> {
         ensure!(
             !self.library.index.directories.contains(path),
             "content resource is not a file: {path}"
         );
-        let Some(selected) = self.library.index.files.get(path) else {
+        let index = &self.library.index;
+        if !index.files.contains_key(path) {
             return Ok(None);
-        };
-        let layer = &self.library.index.layers[selected
-            .layer
-            .context("selected file has no source layer")?];
-        let file = layer
-            .open(path)?
-            .with_context(|| format!("selected content resource disappeared: {path}"))?;
-        if let Some(edits) = self.library.index.script_patches.get(path) {
-            let mut bytes = file.read(limit)?;
-            for ordinal in edits {
-                bytes =
-                    apply_script_patch(&self.library.index.layers[*ordinal], path, &bytes, limit)?;
+        }
+        let (file, table) =
+            index.open_selected(&index.layers, &self.message_tables, path, limit)?;
+        // Preparation views merge overrides by captured path. Keep the table's
+        // edits on the script so a language change rereads just the script.
+        if let Some(table) = table {
+            let mut chain = table.clone();
+            if let Some(script) = &index.files[path].overrides {
+                Arc::make_mut(&mut chain).extend(script.iter().cloned());
             }
-            return Ok(Some(Opened::Bytes(bytes)));
+            self.captured.overrides.record(path, Some(&chain));
         }
         Ok(Some(file))
     }
 }
 
+impl Index {
+    /// Asset patches and scene snapshots read the same selected source. Join
+    /// the selected, patched message table before applying script diffs.
+    fn open_selected(
+        &self,
+        layers: &[Layer],
+        tables: &MessageTables,
+        path: &str,
+        limit: usize,
+    ) -> Result<(Opened, Option<&OverrideChain>)> {
+        // Release the map before waiting for a single table or doing I/O.
+        // Only a script can request another file here, never a table.
+        let table = path.ends_with(".messages").then(|| {
+            tables
+                .lock()
+                .unwrap()
+                .entry(path.into())
+                .or_default()
+                .clone()
+        });
+        let slot = table.as_ref().map(|table| table.lock().unwrap());
+        if let Some(Some(bytes)) = slot.as_deref() {
+            return Ok((Opened::Bytes(bytes.clone()), None));
+        }
+        let layer = &layers[self.files[path]
+            .layer
+            .context("selected file has no source layer")?];
+        let edits = self.script_patches.get(path);
+        let source = edits.map_or(path, |edits| edits.source.as_str());
+        let file = layer
+            .open(source)?
+            .with_context(|| format!("selected content resource disappeared: {source}"))?;
+        if script_input(path) {
+            let mut bytes = file.read(limit)?;
+            let mut table_overrides = None;
+            if let Some(stem) = path.strip_suffix(".sym")
+                && let Some(separator) = symphonia_script_compiler::message_separator(&bytes)
+            {
+                let messages =
+                    self.message_table(&format!("localization/{}/{stem}.messages", self.language))?;
+                let remaining = limit
+                    .checked_sub(bytes.len() + separator.len())
+                    .with_context(|| format!("content resource exceeds {limit} bytes: {path}"))?;
+                let (table, _) = self.open_selected(layers, tables, messages, remaining)?;
+                let table = table.read(remaining)?;
+                bytes = [bytes.as_ref(), separator.as_bytes(), table.as_ref()]
+                    .concat()
+                    .into();
+                table_overrides = self.files[messages].overrides.as_ref();
+            }
+            if let Some(edits) = edits {
+                for (ordinal, target) in &edits.patches {
+                    bytes = apply_text_patch(&layers[*ordinal], target, &bytes, limit)?;
+                }
+            }
+            // Validate after the last table patch, whether a script is joining
+            // the table or a mod author is checking it directly.
+            if let Some(mut slot) = slot {
+                symphonia_script_compiler::validate_messages(path, std::str::from_utf8(&bytes)?)?;
+                *slot = Some(bytes.clone());
+            }
+            return Ok((Opened::Bytes(bytes), table_overrides));
+        }
+        Ok((file, None))
+    }
+}
+
 // Read through the regular layer boundary, including size and link checks.
 // Diff headers are descriptive only. They never select a path to open or write.
-fn apply_script_patch(layer: &Layer, path: &str, base: &[u8], limit: usize) -> Result<Arc<[u8]>> {
+fn apply_text_patch(layer: &Layer, path: &str, base: &[u8], limit: usize) -> Result<Arc<[u8]>> {
     let patch = format!("{path}.patch");
     let apply = || -> Result<_> {
         let bytes = layer
