@@ -15,6 +15,10 @@ pub(crate) struct Voice {
 }
 impl GameWorld {
     pub(crate) fn actor_sound(&mut self, actor: i32, sound: AmbientSound) {
+        // An empty sound request leaves the previous cue playing.
+        if sound.id == -1 {
+            return;
+        }
         if let Some(voice) = self
             .actors
             .get(&actor)
