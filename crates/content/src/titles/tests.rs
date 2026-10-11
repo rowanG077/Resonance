@@ -70,12 +70,33 @@ fn shared_titles_use_stat_points_without_changing_character_ids() -> Result<()> 
 }
 
 #[test]
+fn title_costumes_resolve_modded_outfits_by_key() -> Result<()> {
+    let f = fixture()?;
+    let costume = crate::costumes::Key::new("costumes/character-1/mod-outfit")?;
+    let mut entry = row(&f, 1)?;
+    entry.costume = Some(costume.clone());
+    f.publish(
+        "base",
+        &costume.entry_path(),
+        json!({"character":character(1)}),
+    );
+    f.publish(
+        "base",
+        crate::costumes::Entry::BINDINGS,
+        json!({character(1).as_str(): {"255": costume}}),
+    );
+    publish(&f, 1, &entry)?;
+    assert_eq!(prepared(&f)?.rules[&title(1)].costume, Some(costume));
+    Ok(())
+}
+
+#[test]
 fn named_awards_preserve_order_recipients_slots_and_item_alternatives() -> Result<()> {
     let f = fixture()?;
     let rules: menu_data::TitleAwardRules = serde_json::from_value(json!({
         "levels":[{"character":character(9),"title":title(9),"minimum":40},{"character":character(1),"title":title(1),"minimum":20}],
         "combos":[{"character":character(2),"title":title(2),"minimum":30}],
-        "equipment":[{"character":character(6),"title":title(6),"requirements":[{"slots":["accessory1","accessory2"],"items":["items/wooden-blade"]}]}]
+        "equipment":[{"character":character(6),"title":title(6),"check_leader":true,"requirements":[{"slots":["accessory1","accessory2"],"items":["items/wooden-blade"]}]}]
     }))?;
     for (id, order, condition) in [
         (9, 0, Condition::Level { minimum: 40 }),
@@ -85,6 +106,7 @@ fn named_awards_preserve_order_recipients_slots_and_item_alternatives() -> Resul
             6,
             0,
             Condition::Equipment {
+                check_leader: true,
                 requirements: rules.equipment[0].requirements.clone(),
             },
         ),
@@ -114,7 +136,7 @@ fn named_awards_preserve_order_recipients_slots_and_item_alternatives() -> Resul
         "typed admission must keep award records closed"
     );
     let mut invalid = entry;
-    let Condition::Equipment { requirements } =
+    let Condition::Equipment { requirements, .. } =
         &mut invalid.awards.get_mut("award").unwrap().condition
     else {
         unreachable!()
