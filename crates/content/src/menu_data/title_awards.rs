@@ -4,9 +4,23 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TitleAwardRules {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub priorities: std::collections::BTreeMap<crate::titles::Key, i32>,
     pub levels: Vec<LevelTitleAward>,
     pub combos: Vec<ComboTitleAward>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub battle: Vec<BattleTitleAward>,
     pub equipment: Vec<EquipmentTitleAward>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct BattleTitleAward {
+    pub character: crate::characters::Key,
+    pub title: crate::titles::Key,
+    pub order: i32,
+    pub manual: bool,
+    pub at_entry: bool,
+    pub formation: Option<crate::battle_rules::FormationKey>,
+    pub check: crate::titles::BattleCheck,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct LevelTitleAward {
@@ -24,6 +38,10 @@ pub struct ComboTitleAward {
 pub struct EquipmentTitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
+    #[serde(default)]
+    pub order: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_leader: bool,
     pub requirements: Vec<EquipmentRequirement>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -51,6 +69,8 @@ fn equipment_requires_each_group_and_accepts_slot_and_item_alternatives() {
     let rule = EquipmentTitleAward {
         character: crate::characters::Key::new("characters/sheena").unwrap(),
         title: crate::titles::Key::new("titles/sheena/test").unwrap(),
+        order: 0,
+        check_leader: false,
         requirements: vec![
             EquipmentRequirement {
                 slots: vec![Slot::Accessory1, Slot::Accessory2],
