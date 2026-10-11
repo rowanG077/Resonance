@@ -55,6 +55,88 @@ fn composed_arithmetic_updates_the_actual_stack_slot() {
 }
 
 #[test]
+fn native_query_keys_survive_exact_width_assignment_arguments_copy_and_alias_tests() {
+    use symphonia_script::authored::AssetReference;
+    struct Keys {
+        observed: bool,
+    }
+    fn key() -> NativeValue {
+        NativeValue::Asset(AssetReference {
+            family: "items".into(),
+            key: "items/mod/blade".into(),
+        })
+    }
+    impl Host for Keys {
+        const NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+            .register_values(0x66, 1, true, |_, _, _| Ok(NativeResult::Resource(key())))
+            .register_values(0xcc, 2, false, |host, args, _| {
+                assert_eq!(args, &[key(), NativeValue::Scalar(4)]);
+                host.observed = true;
+                Ok(NativeResult::Continue(None))
+            });
+        fn native_asset_resolver(&self) -> Option<&dyn NativeAssetResolver> {
+            Some(self)
+        }
+    }
+    impl NativeAssetResolver for Keys {
+        fn matches_native(&self, asset: &AssetReference, number: i32) -> Result<bool, String> {
+            assert_eq!(&key(), &NativeValue::Asset(asset.clone()));
+            Ok(matches!(number, 1 | 2))
+        }
+        fn project_native(&self, _: &AssetReference) -> Result<i32, String> {
+            Err("aliases have no unique numeric projection".into())
+        }
+    }
+    let mut memory = Memory::default();
+    let mut host = Keys { observed: false };
+    for (width, load, offset) in [
+        (Width::S8, 0x1000, 0x141),
+        (Width::S16, 0x1100, 0x144),
+        (Width::S32, 0x1200, 0x148),
+    ] {
+        vm(&[
+            load, offset, 3, 0x3000, 0x4000, 0x2066, 0x3010, 0x3000, 0x4000, 4, 0x3000, 0x4000,
+            0x20cc, 0x20ff,
+        ])
+        .run(&mut host, &mut memory, 50)
+        .unwrap();
+        assert_eq!(memory.read_value(offset, width).unwrap(), key());
+        let mut alias = vm(&[load, offset, 2, 0x3020, 0x3000, 0x20ff]);
+        alias.run(&mut host, &mut memory, 20).unwrap();
+        assert_eq!(alias.expression(), Some(1));
+        for (number, expected) in [(1, 1), (3, 0)] {
+            let mut comparison = vm(&[load, offset, number, 0x3020, 0x3000, 0x20ff]);
+            comparison.run(&mut host, &mut memory, 20).unwrap();
+            assert_eq!(comparison.expression(), Some(expected));
+        }
+        let mut logical_not = vm(&[load, offset, 0x3008, 0x3000, 0x20ff]);
+        logical_not.run(&mut host, &mut memory, 20).unwrap();
+        assert_eq!(logical_not.expression(), Some(0));
+        let mut arithmetic = vm(&[load, offset, 1, 0x3011, 0x3000, 0x20ff]);
+        assert_eq!(
+            arithmetic
+                .run(&mut host, &mut memory, 20)
+                .unwrap_err()
+                .fault,
+            Fault::ResourceValue("aliases have no unique numeric projection".into())
+        );
+        assert_eq!(memory.read_value(offset, width).unwrap(), key());
+    }
+    assert!(host.observed);
+    let mut copied = Memory::default();
+    copied.copy_from(&memory, 0x140..0x150).unwrap();
+    assert_eq!(copied.asset_cells(0x140..0x150).unwrap().count(), 3);
+    copied.copy_from(&Memory::default(), 0x149..0x149).unwrap();
+    assert!(copied.copy_from(&Memory::default(), 0x140..0x149).is_err());
+    assert_eq!(copied.read_value(0x141, Width::S8).unwrap(), key());
+    assert_eq!(copied.read_value(0x148, Width::S32).unwrap(), key());
+    assert!(copied.write(0x149, Width::S8, 1).is_err());
+    copied.write(0x140, Width::S32, 9).unwrap();
+    assert_eq!(copied.read(0x140, Width::S32).unwrap(), 9);
+    assert_eq!(copied.asset_cells(0x140..0x150).unwrap().count(), 2);
+}
+
+#[test]
 fn imported_division_and_remainder_keep_nontrapping_results_and_store_rules() {
     for (dividend, divisor, quotient, remainder) in [
         (7_i32, 0_i32, 0, 7),
@@ -300,4 +382,33 @@ fn registered_handlers_borrow_state_and_enforce_their_own_abi() {
 #[should_panic(expected = "duplicate native binding")]
 fn duplicate_registration_cannot_replace_an_existing_handler() {
     TestHost::NATIVES.register(0x66, 0, false, |_, _, _| Ok(NativeResult::Continue(None)));
+}
+
+#[test]
+fn legacy_native_branches_can_leave_the_stack_unchanged_before_a_terminal_expression() {
+    struct NoResult;
+    impl Host for NoResult {
+        const NATIVES: NativeBindings<Self> =
+            NativeBindings::new()
+                .register(0x66, 0, true, |_, _, _| Ok(NativeResult::LegacyNoResult));
+    }
+    let mut memory = Memory::default();
+    memory.write(0x20, Width::S32, 77).unwrap();
+    let mut runner = vm(&[0x2066, 0x3000, 0x20ff]);
+    assert_eq!(
+        runner.run(&mut NoResult, &mut memory, 20).unwrap().event,
+        RunEvent::Halted
+    );
+    assert_eq!(runner.expression(), Some(-1));
+    assert_eq!(runner.value_depth(), 0);
+    assert_eq!(memory.read(0x20, Width::S32).unwrap(), 77);
+    let mut runner = vm(&[0x2066, 0x20ff]);
+    runner.run(&mut NoResult, &mut memory, 20).unwrap();
+    assert_eq!(runner.expression(), None);
+    assert_eq!(runner.value_depth(), 0);
+    let mut runner = vm(&[9, 0x2066, 0x3000, 0x20ff]);
+    runner.run(&mut NoResult, &mut memory, 20).unwrap();
+    assert_eq!(runner.expression(), Some(9));
+    assert_eq!(runner.value_depth(), 0);
+    assert_eq!(memory.read(0x20, Width::S32).unwrap(), 77);
 }
