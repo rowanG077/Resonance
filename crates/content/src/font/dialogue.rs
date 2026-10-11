@@ -25,6 +25,11 @@ struct Selection {
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
     font: String,
+    #[serde(default, skip_serializing_if = "default_layout")]
+    layout: DialogueLayout,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[asset_schema(as = "BTreeMap<String, u16>")]
+    glyph_widths: BTreeMap<char, u16>,
     symbols: UiTexture,
     shading: UiTexture,
     patterns: [UiTexture; 5],
@@ -35,6 +40,10 @@ pub(super) struct Definition {
     selection: Selection,
 }
 
+fn default_layout(layout: &DialogueLayout) -> bool {
+    *layout == DialogueLayout::default()
+}
+
 impl Serialize for DialogueArt {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -43,6 +52,8 @@ impl Serialize for DialogueArt {
         self.validate().map_err(serde::ser::Error::custom)?;
         Definition {
             font: self.font.clone(),
+            layout: self.layout,
+            glyph_widths: self.glyph_widths.clone(),
             symbols: self.textures[0].clone(),
             shading: self.textures[1].clone(),
             patterns: std::array::from_fn(|i| self.textures[i + 2].clone()),
@@ -69,6 +80,8 @@ impl<'de> Deserialize<'de> for DialogueArt {
         let definition = Definition::deserialize(deserializer)?;
         let art = Self {
             font: definition.font,
+            layout: definition.layout,
+            glyph_widths: definition.glyph_widths,
             textures: [definition.symbols, definition.shading]
                 .into_iter()
                 .chain(definition.patterns)
@@ -94,6 +107,12 @@ impl<'de> Deserialize<'de> for DialogueArt {
 
 impl DialogueArt {
     pub const PATH: &str = "ui/dialogue.jsonc";
+
+    /// Script and battle snapshots may run headless without any UI assets.
+    /// When present, use the same dialogue font the scene renderer selects.
+    pub fn active_font(library: &crate::library::Library) -> Option<&BitmapFont> {
+        Self::select(library, |_| Ok(())).ok().map(|(_, font)| font)
+    }
 
     /// Select the same admitted metadata for CPU preparation and scene owners.
     pub fn select<B>(
