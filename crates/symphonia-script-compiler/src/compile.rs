@@ -1,3 +1,5 @@
+mod metadata;
+mod pattern;
 use crate::{
     AssetReference, Compilation, Diagnostic, Location, ScriptKind, SourceResolver,
     syntax::{
@@ -11,11 +13,13 @@ use symphonia_script::{
         self, BinaryOp as B, Conversion, MAX_MESSAGE_ARGUMENTS, MessageParameter, MessagePart,
         MessageTemplate, NativeDeclaration, Type as Scalar, UnaryOp as U, ValueLayout,
     },
+    managed::Instruction as ManagedOp,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ty {
     Unit,
+    Managed(symphonia_script::schema::TypeId),
     Scalar(Scalar),
     Array(Box<Ty>, u16),
     Record(String),
@@ -36,6 +40,51 @@ const INT: Ty = Ty::Scalar(Scalar::I32);
 const BOOL: Ty = Ty::Scalar(Scalar::Bool);
 const FLOAT: Ty = Ty::Scalar(Scalar::F32);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operand {
+    Integer,
+    Float,
+    Bool,
+    String,
+    Ticks,
+    Other,
+}
+
+impl Operand {
+    fn binary(self, operator: &str) -> Option<B> {
+        Some(match (self, operator) {
+            (Self::Float, "+") => B::AddF32,
+            (Self::Float, "-") => B::SubF32,
+            (Self::Float, "*") => B::MulF32,
+            (Self::Float, "/") => B::DivF32,
+            (Self::Float, "%") => B::RemF32,
+            (Self::Float, "==") => B::EqF32,
+            (Self::Float, "!=") => B::NeF32,
+            (Self::Float, "<") => B::LtF32,
+            (Self::Float, "<=") => B::LeF32,
+            (Self::Float, ">") => B::GtF32,
+            (Self::Float, ">=") => B::GeF32,
+            (Self::Integer, "&") => B::BitAnd,
+            (Self::Integer, "|") => B::BitOr,
+            (Self::Integer, "^") => B::BitXor,
+            (Self::Integer, "<<") => B::Shl,
+            (Self::Integer, ">>") => B::Shr,
+            (_, "+") => B::AddI32,
+            (_, "-") => B::SubI32,
+            (_, "*") => B::MulI32,
+            (_, "/") => B::DivI32,
+            (_, "%") => B::RemI32,
+            (_, "==") => B::Eq,
+            (_, "!=") => B::Ne,
+            (_, "<") => B::LtI32,
+            (_, "<=") => B::LeI32,
+            (_, ">") => B::GtI32,
+            (_, ">=") => B::GeI32,
+            _ => return None,
+        })
+    }
+}
+
 fn native_ty(ty: Scalar) -> Ty {
     match ty {
         Scalar::Record { name, .. } => Ty::Record(name.into()),
@@ -51,14 +100,9 @@ struct Variant {
     tag: i32,
     payload: Vec<Ty>,
 }
-#[derive(Clone)]
-struct Record {
-    fields: Vec<(String, Ty)>,
-}
-#[derive(Clone)]
-struct Function {
-    module: String,
-    ast: syntax::Function,
+struct Function<'source> {
+    module: &'source str,
+    ast: &'source syntax::Function,
     parameters: Vec<Ty>,
     result: Ty,
     index: u16,
@@ -66,7 +110,14 @@ struct Function {
 #[derive(Clone)]
 struct Constant {
     ty: Ty,
-    words: Vec<i32>,
+    words: Vec<ConstantWord>,
+}
+
+/// Asset indices must reach the VM as resource references, including inside arrays.
+#[derive(Clone, Copy)]
+enum ConstantWord {
+    Bits(i32),
+    Asset(u32),
 }
 #[derive(Clone)]
 struct Message {
@@ -75,17 +126,18 @@ struct Message {
     public: bool,
 }
 
-struct Compiler {
-    modules: BTreeMap<String, syntax::Module>,
+struct Compiler<'source> {
+    managed: Option<std::cell::RefCell<symphonia_script::managed::Module>>,
+    modules: &'source BTreeMap<String, syntax::Module>,
     natives: Vec<NativeDeclaration>,
-    native_types: BTreeMap<String, Scalar>,
-    records: BTreeMap<String, Record>,
+    native_types: BTreeMap<&'static str, Scalar>,
+    source_types: BTreeMap<String, (Ty, bool)>,
+    records: BTreeMap<String, Vec<(String, Ty)>>,
     enums: BTreeMap<String, Vec<Variant>>,
     constants: BTreeMap<String, Constant>,
     states: BTreeMap<String, (u16, Ty)>,
     state_declarations: Vec<authored::State>,
     resolving_constants: BTreeSet<String>,
-    functions: BTreeMap<String, Function>,
     code: Vec<Op>,
     texts: Vec<String>,
     strings: Vec<String>,
@@ -100,39 +152,70 @@ pub(super) fn compile(
     root: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
+    entry: Option<(&str, syntax::Module)>,
+) -> Result<Compilation, Diagnostic> {
+    compile_profile(root, sources, natives, entry, None)
+}
+pub(super) fn compile_assets(
+    root: &str,
+    sources: &impl SourceResolver,
+    graph: &symphonia_script::schema::Graph,
+    ty: symphonia_script::schema::TypeId,
+) -> Result<Compilation, Diagnostic> {
+    compile_profile(root, sources, &[], None, Some((graph, ty)))
+}
+fn compile_profile(
+    root: &str,
+    sources: &impl SourceResolver,
+    natives: &[NativeDeclaration],
+    entry: Option<(&str, syntax::Module)>,
+    managed: Option<(
+        &symphonia_script::schema::Graph,
+        symphonia_script::schema::TypeId,
+    )>,
 ) -> Result<Compilation, Diagnostic> {
     let at = Location {
         file: root.into(),
         line: 1,
         column: 1,
     };
-    authored::validate_natives(natives).map_err(|message| at.error(message))?;
-    let mut modules = BTreeMap::new();
-    let mut inputs = BTreeMap::new();
-    load(
-        root,
-        sources,
-        natives,
-        &mut modules,
-        &mut inputs,
-        &mut BTreeSet::new(),
-        &at,
-    )?;
+    let native_types = authored::validate_natives(natives).map_err(|message| at.error(message))?;
+    let (source, module) = match entry {
+        Some(entry) => entry,
+        None => {
+            let source = sources
+                .source(root)
+                .ok_or_else(|| at.error(format!("module '{root}' was not found")))?;
+            (source, syntax::parse(root, source)?)
+        }
+    };
+    let mut graph = ModuleGraph::default();
+    graph.load(root, source, module, sources, &|import| {
+        metadata::external(managed.map(|(graph, _)| graph), import)
+            || native_import(natives, &native_types, import)
+    })?;
+    let ModuleGraph {
+        modules, inputs, ..
+    } = graph;
     let kind = modules[root].kind;
     if kind != ScriptKind::Library && modules[root].functions.is_empty() {
         return Err(at.error("field and model scripts must declare an entry function or task"));
     }
+    let managed = managed
+        .map(|(graph, ty)| metadata::profile(graph, ty, &at))
+        .transpose()?;
     let mut compiler = Compiler {
-        modules,
+        managed,
+        modules: &modules,
         natives: natives.to_vec(),
-        native_types: BTreeMap::new(),
+        native_types,
+        source_types: BTreeMap::new(),
         records: BTreeMap::new(),
         enums: BTreeMap::new(),
         constants: BTreeMap::new(),
         states: BTreeMap::new(),
         state_declarations: Vec::new(),
         resolving_constants: BTreeSet::new(),
-        functions: BTreeMap::new(),
         code: Vec::new(),
         texts: Vec::new(),
         strings: Vec::new(),
@@ -142,13 +225,11 @@ pub(super) fn compile(
         locations: BTreeMap::new(),
         calls: BTreeMap::new(),
     };
-    for native in natives {
-        for ty in native.parameters.iter().copied().chain(native.result) {
-            compiler.native_type(ty);
-        }
-    }
-    compiler.declarations(root)?;
-    let mut ordered: Vec<_> = compiler.functions.values().cloned().collect();
+    compiler.register_native_aggregates();
+    compiler.declare_source_types()?;
+    let mut signatures = compiler.declarations(root)?;
+    compiler.metadata_entry(root, &mut signatures, &at)?;
+    let mut ordered: Vec<_> = signatures.values().collect();
     ordered.sort_by_key(|f| f.index);
     let mut functions = Vec::new();
     for function in ordered {
@@ -168,11 +249,13 @@ pub(super) fn compile(
         );
         let mut body = Body {
             compiler: &mut compiler,
-            function: &function,
+            function,
+            signatures: &signatures,
             scopes: vec![Scope::default()],
             next_local: 0,
             loops: Vec::new(),
             in_cleanup: false,
+            source_module: function.module,
         };
         for ((name, _), ty) in function.ast.parameters.iter().zip(&function.parameters) {
             body.local(name, ty.clone(), false, &function.ast.at)?;
@@ -197,7 +280,7 @@ pub(super) fn compile(
         });
     }
     for function in &functions {
-        let index = compiler.functions[&function.name].index;
+        let index = signatures[&function.name].index;
         if reaches(index, index, &compiler.calls, &mut BTreeSet::new()) {
             return Err(at.error(format!(
                 "recursive function cycle contains '{}'",
@@ -206,6 +289,8 @@ pub(super) fn compile(
         }
     }
     let program = Program::from_authored(authored::Module {
+        managed: compiler.managed.map(std::cell::RefCell::into_inner),
+        assets: compiler.assets.clone(),
         code: compiler.code,
         functions,
         natives: compiler.natives,
@@ -221,50 +306,58 @@ pub(super) fn compile(
         program,
         assets: compiler.assets,
         sources: inputs,
+        scenario_bytes: None,
     })
 }
 
-fn load(
-    name: &str,
-    sources: &impl SourceResolver,
-    natives: &[NativeDeclaration],
-    modules: &mut BTreeMap<String, syntax::Module>,
-    inputs: &mut BTreeMap<String, String>,
-    visiting: &mut BTreeSet<String>,
-    at: &Location,
-) -> Result<(), Diagnostic> {
-    if modules.contains_key(name) {
-        return Ok(());
-    }
-    if !visiting.insert(name.into()) {
-        return Err(at.error(format!("import cycle through '{name}'")));
-    }
-    let source = sources
-        .source(name)
-        .ok_or_else(|| at.error(format!("module '{name}' was not found")))?;
-    let module = syntax::parse(name, source)?;
-    for (import, location) in &module.imports {
-        let source_module = if sources.source(import).is_some() {
-            Some(import.as_str())
-        } else {
-            import
-                .rsplit_once("::")
-                .map(|(parent, _)| parent)
-                .filter(|parent| sources.source(parent).is_some())
-        };
-        if let Some(imported) = source_module {
-            load(
-                imported, sources, natives, modules, inputs, visiting, location,
-            )?;
-            check_import(module.kind, modules[imported].kind, imported, location)?;
-        } else if !native_import(natives, import) {
-            return Err(location.error(format!("import '{import}' was not found")));
+#[derive(Default)]
+struct ModuleGraph {
+    modules: BTreeMap<String, syntax::Module>,
+    inputs: BTreeMap<String, String>,
+    visiting: BTreeSet<String>,
+}
+
+impl ModuleGraph {
+    fn load(
+        &mut self,
+        name: &str,
+        source: &str,
+        module: syntax::Module,
+        sources: &impl SourceResolver,
+        external: &impl Fn(&str) -> bool,
+    ) -> Result<(), Diagnostic> {
+        self.visiting.insert(name.into());
+        for (import, at) in &module.imports {
+            let selected = sources
+                .source(import)
+                .map(|text| (import.as_str(), text))
+                .or_else(|| {
+                    let (parent, _) = import.rsplit_once("::")?;
+                    sources.source(parent).map(|text| (parent, text))
+                });
+            if let Some((imported, text)) = selected {
+                if self.visiting.contains(imported) {
+                    return Err(at.error(format!("import cycle through '{imported}'")));
+                }
+                if !self.modules.contains_key(imported) {
+                    self.load(
+                        imported,
+                        text,
+                        syntax::parse(imported, text)?,
+                        sources,
+                        external,
+                    )?;
+                }
+                check_import(module.kind, self.modules[imported].kind, imported, at)?;
+            } else if !external(import) {
+                return Err(at.error(format!("import '{import}' was not found")));
+            }
         }
+        self.visiting.remove(name);
+        self.inputs.insert(name.into(), source.into());
+        self.modules.insert(name.into(), module);
+        Ok(())
     }
-    visiting.remove(name);
-    inputs.insert(name.into(), source.into());
-    modules.insert(name.into(), module);
-    Ok(())
 }
 
 fn check_import(
@@ -282,78 +375,47 @@ fn check_import(
     }
 }
 
-fn native_import(natives: &[NativeDeclaration], import: &str) -> bool {
+fn native_import(
+    natives: &[NativeDeclaration],
+    types: &BTreeMap<&str, Scalar>,
+    import: &str,
+) -> bool {
     let prefix = format!("{import}::");
-    fn contains(ty: Scalar, import: &str, prefix: &str) -> bool {
-        ty.name()
-            .is_some_and(|name| name == import || name.starts_with(prefix))
-            || match ty {
-                Scalar::Record { fields, .. } => fields
-                    .iter()
-                    .any(|field| contains(field.ty, import, prefix)),
-                Scalar::Enum { variants, .. } => variants
-                    .iter()
-                    .any(|v| v.payload.iter().any(|ty| contains(*ty, import, prefix))),
-                Scalar::Array { element, .. } | Scalar::Collection { element, .. } => {
-                    contains(*element, import, prefix)
-                }
-                _ => false,
-            }
-    }
-    natives.iter().any(|native| {
-        native.name == import
-            || native.name.starts_with(&prefix)
-            || native
-                .parameters
-                .iter()
-                .copied()
-                .chain(native.result)
-                .any(|ty| contains(ty, import, &prefix))
-    })
+    natives
+        .iter()
+        .map(|native| native.name)
+        .chain(types.keys().copied())
+        .any(|name| name == import || name.starts_with(&prefix))
 }
 
-impl Compiler {
-    fn native_type(&mut self, ty: Scalar) {
-        if let Some(name) = ty.name() {
-            self.native_types.insert(name.into(), ty);
-        }
-        match ty {
-            Scalar::Enum { name, variants } => {
-                for variant in variants {
-                    for ty in variant.payload {
-                        self.native_type(*ty);
-                    }
+impl<'source> Compiler<'source> {
+    fn register_native_aggregates(&mut self) {
+        for &ty in self.native_types.values() {
+            match ty {
+                Scalar::Enum { name, variants } => {
+                    self.enums.insert(
+                        name.into(),
+                        variants
+                            .iter()
+                            .map(|v| Variant {
+                                name: v.name.into(),
+                                tag: v.tag,
+                                payload: v.payload.iter().copied().map(native_ty).collect(),
+                            })
+                            .collect(),
+                    );
                 }
-                self.enums.insert(
-                    name.into(),
-                    variants
-                        .iter()
-                        .map(|v| Variant {
-                            name: v.name.into(),
-                            tag: v.tag,
-                            payload: v.payload.iter().copied().map(native_ty).collect(),
-                        })
-                        .collect(),
-                );
-            }
-            Scalar::Record { name, fields } => {
-                for field in fields {
-                    self.native_type(field.ty);
-                }
-                self.records.insert(
-                    name.into(),
-                    Record {
-                        fields: fields
+                Scalar::Record { name, fields } => {
+                    self.records.insert(
+                        name.into(),
+                        fields
                             .iter()
                             .map(|field| (field.name.into(), native_ty(field.ty)))
                             .collect(),
-                    },
-                );
+                    );
+                }
+                _ => {}
             }
-            Scalar::Array { element, .. } | Scalar::Collection { element, .. } => {
-                self.native_type(*element)
-            }
-            _ => {}
         }
     }
     fn candidates(&self, module: &str, name: &str) -> Vec<String> {
@@ -392,75 +454,193 @@ impl Compiler {
             Err(at.error(format!("'{qualified}' is private")))
         }
     }
-    fn ty(&self, module: &str, source: &TypeRef, at: &Location) -> Result<Ty, Diagnostic> {
-        Ok(match source {
-            TypeRef::Array(element, length) => {
-                let element = self.ty(module, element, at)?;
-                value_type(&element, at)?;
-                Ty::Array(Box::new(element), *length)
+    fn declare_source_types(&mut self) -> Result<(), Diagnostic> {
+        let mut graph = self
+            .managed
+            .as_mut()
+            .map(|m| std::sync::Arc::make_mut(&mut m.get_mut().graph));
+        for (module, source) in self.modules {
+            let records = source.records.iter().map(|r| (&r.name, r.public, true));
+            let enums = source.enums.iter().map(|e| (&e.name, e.public, false));
+            for (short, public, record) in records.chain(enums) {
+                let name = format!("{module}::{short}");
+                let ty = if let Some(graph) = &mut graph {
+                    let id = graph.reserve(format!("source:{name}"));
+                    graph.alias(name.clone(), id).map_err(|error| {
+                        Location {
+                            file: module.clone(),
+                            line: 1,
+                            column: 1,
+                        }
+                        .error(error)
+                    })?;
+                    Ty::Managed(id)
+                } else if record {
+                    Ty::Record(name.clone())
+                } else {
+                    Ty::Enum(name.clone())
+                };
+                self.source_types.insert(name, (ty, public));
             }
-            TypeRef::Optional(element) => {
-                let element = self.ty(module, element, at)?;
-                value_type(&element, at)?;
-                Ty::Option(Box::new(element))
+        }
+        Ok(())
+    }
+
+    fn qualified_type(
+        &self,
+        module: &str,
+        name: &str,
+        at: &Location,
+    ) -> Result<Option<Ty>, Diagnostic> {
+        if let Some((ty, public)) = self.source_types.get(name) {
+            self.visible(module, name, *public, at)?;
+            return Ok(Some(ty.clone()));
+        }
+        if self.managed.is_some() {
+            let graph = self.metadata_graph();
+            let Some(&id) = graph.exports().get(name) else {
+                return Ok(None);
+            };
+            if matches!(
+                graph.get(id).shape,
+                symphonia_script::schema::Shape::Variant { .. }
+            ) && let Some((owner, _)) = name.rsplit_once("::")
+                && let Some((_, public)) = self.source_types.get(owner)
+            {
+                self.visible(module, owner, *public, at)?;
+            }
+            Ok(Some(Ty::Managed(id)))
+        } else {
+            Ok(self.native_types.get(name).copied().map(native_ty))
+        }
+    }
+
+    fn named_type(
+        &self,
+        module: &str,
+        name: &str,
+        at: &Location,
+    ) -> Result<Option<Ty>, Diagnostic> {
+        for qualified in self.candidates(module, name) {
+            if let Some(ty) = self.qualified_type(module, &qualified, at)? {
+                return Ok(Some(ty));
+            }
+        }
+        Ok(None)
+    }
+
+    fn value_ty(&self, module: &str, source: &TypeRef, at: &Location) -> Result<Ty, Diagnostic> {
+        let ty = self.ty(module, source, at)?;
+        value_type(&ty, at)?;
+        Ok(ty)
+    }
+
+    fn ty(&self, module: &str, source: &TypeRef, at: &Location) -> Result<Ty, Diagnostic> {
+        use symphonia_script::schema::Shape;
+        let metadata =
+            |shape| Ty::Managed(self.metadata_shape(format!("source:{module}::{source:?}"), shape));
+        Ok(match source {
+            TypeRef::Named(name) => {
+                if self.managed.is_none() {
+                    match name.as_str() {
+                        "i32" => return Ok(INT),
+                        "f32" => return Ok(FLOAT),
+                        "bool" => return Ok(BOOL),
+                        "Ticks" | "ticks" => return Ok(Ty::Scalar(Scalar::Ticks)),
+                        "Message" => return Ok(Ty::Scalar(Scalar::Message)),
+                        "string" => return Ok(Ty::Scalar(Scalar::String)),
+                        _ => (),
+                    }
+                }
+                self.named_type(module, name, at)?.ok_or_else(|| {
+                    if self.managed.is_some() {
+                        at.error(format!("unknown asset type {name:?}"))
+                    } else {
+                        at.error(format!("unknown type '{name}'"))
+                    }
+                })?
+            }
+            TypeRef::List(_) | TypeRef::Map(_) if self.managed.is_none() => {
+                return Err(at.error("variable collections require script assets"));
+            }
+            TypeRef::Array(inner, _)
+            | TypeRef::Optional(inner)
+            | TypeRef::List(inner)
+            | TypeRef::Map(inner) => {
+                let inner = self.value_ty(module, inner, at)?;
+                match (source, inner) {
+                    (TypeRef::Optional(_), Ty::Managed(id)) => metadata(Shape::Option(id)),
+                    (TypeRef::Array(_, len), Ty::Managed(element)) => metadata(Shape::List {
+                        element,
+                        len: Some(usize::from(*len)),
+                    }),
+                    (TypeRef::List(_), Ty::Managed(element)) => {
+                        metadata(Shape::List { element, len: None })
+                    }
+                    (TypeRef::Map(_), Ty::Managed(value)) => metadata(Shape::Map {
+                        key: self.metadata_named("string"),
+                        value,
+                    }),
+                    (TypeRef::Array(_, len), inner) => Ty::Array(Box::new(inner), *len),
+                    (TypeRef::Optional(_), inner) => Ty::Option(Box::new(inner)),
+                    _ => unreachable!(),
+                }
             }
             TypeRef::Task(result) => {
+                if self.managed.is_some() {
+                    return Err(at.error("asset transformations cannot schedule tasks"));
+                }
                 let result = result
                     .as_ref()
-                    .map(|result| self.ty(module, result, at))
+                    .map(|result| self.value_ty(module, result, at))
                     .transpose()?
                     .unwrap_or(Ty::Unit);
-                value_type(&result, at)?;
                 Ty::Task(Box::new(result))
             }
-            TypeRef::Named(name) => match name.as_str() {
-                "i32" => INT,
-                "f32" => FLOAT,
-                "bool" => BOOL,
-                "Ticks" | "ticks" => Ty::Scalar(Scalar::Ticks),
-                "Message" => Ty::Scalar(Scalar::Message),
-                "string" => Ty::Scalar(Scalar::String),
-                _ => {
-                    let found = self
-                        .candidates(module, name)
-                        .into_iter()
-                        .find_map(|qualified| {
-                            if let Some(ty) = self.native_types.get(&qualified) {
-                                return Some(Ok(native_ty(*ty)));
-                            }
-                            for (owner, module_ast) in &self.modules {
-                                if let Some(record) = module_ast
-                                    .records
-                                    .iter()
-                                    .find(|v| format!("{owner}::{}", v.name) == qualified)
-                                {
-                                    return Some(
-                                        self.visible(module, &qualified, record.public, at)
-                                            .map(|()| Ty::Record(qualified)),
-                                    );
-                                }
-                                if let Some(enumeration) = module_ast
-                                    .enums
-                                    .iter()
-                                    .find(|v| format!("{owner}::{}", v.name) == qualified)
-                                {
-                                    return Some(
-                                        self.visible(module, &qualified, enumeration.public, at)
-                                            .map(|()| Ty::Enum(qualified)),
-                                    );
-                                }
-                            }
-                            None
-                        });
-                    found.ok_or_else(|| at.error(format!("unknown type '{name}'")))??
-                }
-            },
         })
+    }
+    fn operand(&self, ty: &Ty) -> Operand {
+        use symphonia_script::schema::Shape;
+        match ty {
+            Ty::Managed(id) => {
+                let graph = self.metadata_graph();
+                match graph.get(graph.resolve_alias(*id)).shape {
+                    Shape::Integer { .. } => Operand::Integer,
+                    Shape::Float(_) => Operand::Float,
+                    Shape::Bool => Operand::Bool,
+                    Shape::String => Operand::String,
+                    _ => Operand::Other,
+                }
+            }
+            &INT => Operand::Integer,
+            &FLOAT => Operand::Float,
+            &BOOL => Operand::Bool,
+            Ty::Scalar(Scalar::String) => Operand::String,
+            Ty::Scalar(Scalar::Ticks) => Operand::Ticks,
+            _ => Operand::Other,
+        }
+    }
+
+    fn field_slot(
+        &self,
+        record: &str,
+        field: &str,
+        at: &Location,
+    ) -> Result<(u16, Ty), Diagnostic> {
+        let mut offset = 0;
+        for (name, ty) in &self.records[record] {
+            if name == field {
+                return Ok((offset, ty.clone()));
+            }
+            offset += self.width(ty, at)?;
+        }
+        Err(at.error(format!("unknown field '{field}'")))
     }
     fn width(&self, ty: &Ty, at: &Location) -> Result<u16, Diagnostic> {
         fn width(compiler: &Compiler, ty: &Ty, visiting: &mut BTreeSet<String>) -> Option<u16> {
             match ty {
                 Ty::Unit => Some(0),
+                Ty::Managed(_) => Some(1),
                 Ty::Scalar(ty) => Some(ty.slots() as u16),
                 Ty::Task(_) => Some(1),
                 Ty::Array(item, length) => width(compiler, item, visiting)?.checked_mul(*length),
@@ -472,7 +652,6 @@ impl Compiler {
                     let result = compiler
                         .records
                         .get(name)?
-                        .fields
                         .iter()
                         .try_fold(0u16, |sum, (_, ty)| {
                             sum.checked_add(width(compiler, ty, visiting)?)
@@ -502,6 +681,7 @@ impl Compiler {
     fn layout(&self, ty: &Ty) -> ValueLayout {
         match ty {
             Ty::Unit => ValueLayout::Sequence(Vec::new()),
+            Ty::Managed(id) => ValueLayout::Managed(*id),
             Ty::Scalar(ty) => ValueLayout::Scalar(*ty),
             Ty::Array(element, len) => ValueLayout::Array {
                 element: Box::new(self.layout(element)),
@@ -509,7 +689,6 @@ impl Compiler {
             },
             Ty::Record(name) => ValueLayout::Sequence(
                 self.records[name]
-                    .fields
                     .iter()
                     .map(|(_, ty)| self.layout(ty))
                     .collect(),
@@ -534,21 +713,19 @@ impl Compiler {
             Ty::Task(_) => unreachable!("task handles cannot cross function parameters"),
         }
     }
-    fn declarations(&mut self, root: &str) -> Result<(), Diagnostic> {
-        let modules = self.modules.clone();
-        for (module, ast) in &modules {
+    fn declarations(
+        &mut self,
+        root: &str,
+    ) -> Result<BTreeMap<String, Function<'source>>, Diagnostic> {
+        let mut signatures = BTreeMap::new();
+        let modules = self.modules;
+        for (module, ast) in modules {
             let mut names = BTreeSet::new();
-            for (name, at) in ast
-                .records
-                .iter()
-                .map(|v| (&v.name, &v.at))
-                .chain(ast.enums.iter().map(|v| (&v.name, &v.at)))
-                .chain(ast.bindings.iter().map(|v| (&v.name, &v.value.at)))
-                .chain(ast.functions.iter().map(|v| (&v.name, &v.at)))
-                .chain(ast.messages.iter().map(|v| (&v.name, &v.at)))
-            {
+            for (name, _, at) in ast.declarations() {
                 if !names.insert(name)
-                    || self.native_types.contains_key(&format!("{module}::{name}"))
+                    || self
+                        .native_types
+                        .contains_key(format!("{module}::{name}").as_str())
                 {
                     return Err(at.error(format!("duplicate declaration '{name}'")));
                 }
@@ -556,54 +733,29 @@ impl Compiler {
             let mut aliases = BTreeSet::new();
             for (import, at) in &ast.imports {
                 let alias = import.rsplit("::").next().unwrap();
-                if names.contains(&alias.to_owned()) || !aliases.insert(alias) {
+                if names.contains(alias) || !aliases.insert(alias) {
                     return Err(at.error(format!("duplicate imported name '{alias}'")));
                 }
-                if !modules.contains_key(import) && !native_import(&self.natives, import) {
-                    let public = import.rsplit_once("::").and_then(|(parent, name)| {
-                        modules.get(parent).and_then(|module| {
-                            module
-                                .functions
-                                .iter()
-                                .find(|v| v.name == name)
-                                .map(|v| v.public)
-                                .or_else(|| {
-                                    module
-                                        .records
-                                        .iter()
-                                        .find(|v| v.name == name)
-                                        .map(|v| v.public)
-                                })
-                                .or_else(|| {
-                                    module
-                                        .enums
-                                        .iter()
-                                        .find(|v| v.name == name)
-                                        .map(|v| v.public)
-                                })
-                                .or_else(|| {
-                                    module
-                                        .bindings
-                                        .iter()
-                                        .find(|v| v.name == name)
-                                        .map(|v| v.public)
-                                })
-                                .or_else(|| {
-                                    module
-                                        .messages
-                                        .iter()
-                                        .find(|v| v.name == name)
-                                        .map(|v| v.public)
-                                })
-                        })
-                    });
-                    match public {
-                        Some(true) => {}
-                        Some(false) => {
-                            return Err(at.error(format!("import '{import}' is private")));
+                if modules.contains_key(import) {
+                    continue;
+                }
+                let public = import.rsplit_once("::").and_then(|(parent, name)| {
+                    modules
+                        .get(parent)?
+                        .declarations()
+                        .find_map(|(candidate, public, _)| (candidate == name).then_some(public))
+                });
+                match public {
+                    Some(false) => return Err(at.error(format!("import '{import}' is private"))),
+                    Some(true) => (),
+                    None if self.metadata_external(import)
+                        || native_import(&self.natives, &self.native_types, import) =>
+                    {
+                        if self.managed.is_some() {
+                            self.qualified_type(module, import, at)?;
                         }
-                        None => return Err(at.error(format!("import '{import}' was not found"))),
                     }
+                    None => return Err(at.error(format!("import '{import}' was not found"))),
                 }
             }
             for record in &ast.records {
@@ -612,12 +764,9 @@ impl Compiler {
                     if fields.iter().any(|(field, _)| field == name) {
                         return Err(record.at.error(format!("duplicate field '{name}'")));
                     }
-                    let ty = self.ty(module, ty, &record.at)?;
-                    value_type(&ty, &record.at)?;
-                    fields.push((name.clone(), ty));
+                    fields.push((name.clone(), self.value_ty(module, ty, &record.at)?));
                 }
-                self.records
-                    .insert(format!("{module}::{}", record.name), Record { fields });
+                self.define_record(format!("{module}::{}", record.name), fields);
             }
             for enumeration in &ast.enums {
                 let variants: BTreeSet<_> = enumeration
@@ -636,7 +785,7 @@ impl Compiler {
                 for (name, parameters, explicit) in &enumeration.variants {
                     let tag = if let Some(literal) = explicit {
                         let (ty, value) = number_value(literal, &enumeration.at)?;
-                        same(&INT, &ty, &enumeration.at)?;
+                        self.same(&INT, &ty, &enumeration.at)?;
                         value
                     } else {
                         next.ok_or_else(|| enumeration.at.error("enum discriminant overflows i32"))?
@@ -647,11 +796,7 @@ impl Compiler {
                     next = tag.checked_add(1);
                     let payload = parameters
                         .iter()
-                        .map(|ty| {
-                            let ty = self.ty(module, ty, &enumeration.at)?;
-                            value_type(&ty, &enumeration.at)?;
-                            Ok(ty)
-                        })
+                        .map(|ty| self.value_ty(module, ty, &enumeration.at))
                         .collect::<Result<_, Diagnostic>>()?;
                     variants.push(Variant {
                         name: name.clone(),
@@ -659,11 +804,10 @@ impl Compiler {
                         payload,
                     });
                 }
-                self.enums
-                    .insert(format!("{module}::{}", enumeration.name), variants);
+                self.define_enum(format!("{module}::{}", enumeration.name), variants);
             }
         }
-        for (module, ast) in &modules {
+        for (module, ast) in modules {
             for message in &ast.messages {
                 if message.parameters.len() > MAX_MESSAGE_ARGUMENTS {
                     return Err(message.at.error(format!(
@@ -706,46 +850,51 @@ impl Compiler {
                     },
                 );
             }
-            for record in &ast.records {
-                self.width(
-                    &Ty::Record(format!("{module}::{}", record.name)),
-                    &record.at,
-                )?;
-            }
-            for enumeration in &ast.enums {
-                self.width(
-                    &Ty::Enum(format!("{module}::{}", enumeration.name)),
-                    &enumeration.at,
-                )?;
+            let records = ast.records.iter().map(|r| (&r.name, &r.at, r.fields.len()));
+            let enums = ast.enums.iter().map(|e| {
+                let payload = e
+                    .variants
+                    .iter()
+                    .map(|(_, fields, _)| fields.len())
+                    .max()
+                    .unwrap_or(0);
+                (&e.name, &e.at, 1 + payload)
+            });
+            for (name, at, slots) in records.chain(enums) {
+                let (ty, _) = &self.source_types[&format!("{module}::{name}")];
+                if matches!(ty, Ty::Managed(_)) {
+                    u16::try_from(slots)
+                        .map_err(|_| at.error("recursive or oversized value layout"))?;
+                } else {
+                    self.width(ty, at)?;
+                }
             }
         }
         let mut order: Vec<_> = modules.iter().collect();
         order.sort_by_key(|(name, _)| (*name != root, *name));
         for (module, ast) in order {
             for function in &ast.functions {
-                let index = u16::try_from(self.functions.len())
+                if self.managed.is_some() && function.task {
+                    return Err(function.at.error("asset transformations are synchronous"));
+                }
+                let index = u16::try_from(signatures.len())
                     .map_err(|_| function.at.error("too many functions"))?;
                 let parameters = function
                     .parameters
                     .iter()
-                    .map(|(_, ty)| {
-                        let ty = self.ty(module, ty, &function.at)?;
-                        value_type(&ty, &function.at)?;
-                        Ok(ty)
-                    })
+                    .map(|(_, ty)| self.value_ty(module, ty, &function.at))
                     .collect::<Result<_, Diagnostic>>()?;
                 let result = function
                     .result
                     .as_ref()
-                    .map(|ty| self.ty(module, ty, &function.at))
+                    .map(|ty| self.value_ty(module, ty, &function.at))
                     .transpose()?
                     .unwrap_or(Ty::Unit);
-                value_type(&result, &function.at)?;
-                self.functions.insert(
+                signatures.insert(
                     format!("{module}::{}", function.name),
                     Function {
-                        module: module.clone(),
-                        ast: function.clone(),
+                        module,
+                        ast: function,
                         parameters,
                         result,
                         index,
@@ -753,8 +902,17 @@ impl Compiler {
                 );
             }
         }
-        for (module, ast) in &modules {
+        for (module, ast) in modules {
             for binding in &ast.bindings {
+                if self.managed.is_some() {
+                    if binding.kind != BindingKind::Constant {
+                        return Err(binding
+                            .value
+                            .at
+                            .error("asset transformations admit pure constants only"));
+                    }
+                    continue;
+                }
                 if binding.kind == BindingKind::State {
                     let at = &binding.value.at;
                     let ty = self.ty(module, binding.ty.as_ref().unwrap(), at)?;
@@ -763,15 +921,14 @@ impl Compiler {
                     let declaration = authored::State {
                         name: name.clone(),
                         layout: self.layout(&ty),
-                        initial: *value
-                            .words
-                            .first()
-                            .ok_or_else(|| at.error("state needs a scalar default"))?,
+                        initial: match value.words.first() {
+                            Some(ConstantWord::Bits(word)) => *word,
+                            Some(ConstantWord::Asset(index)) => *index as i32,
+                            None => return Err(at.error("state needs a scalar default")),
+                        },
                     };
                     if value.words.len() != 1 || !declaration.accepts(declaration.initial) {
-                        return Err(
-                            at.error("state requires i32, f32, bool, Ticks or a fieldless enum")
-                        );
+                        return Err(at.error("state requires a scalar, asset or fieldless enum"));
                     }
                     let index = u16::try_from(self.state_declarations.len())
                         .map_err(|_| at.error("too many state declarations"))?;
@@ -782,7 +939,7 @@ impl Compiler {
                 }
             }
         }
-        Ok(())
+        Ok(signatures)
     }
     fn text(&mut self, value: &str) -> i32 {
         if let Some(index) = self.texts.iter().enumerate().position(|(index, text)| {
@@ -803,6 +960,12 @@ impl Compiler {
             index as i32
         }
     }
+    fn binding(&self, qualified: &str) -> Option<(&'source str, &'source syntax::Binding)> {
+        let (owner, short) = qualified.rsplit_once("::")?;
+        let (module, ast) = self.modules.get_key_value(owner)?;
+        let binding = ast.bindings.iter().find(|binding| binding.name == short)?;
+        Some((module, binding))
+    }
     fn constant(&mut self, name: &str, at: &Location) -> Result<Constant, Diagnostic> {
         if let Some(value) = self.constants.get(name) {
             return Ok(value.clone());
@@ -810,13 +973,7 @@ impl Compiler {
         if !self.resolving_constants.insert(name.into()) {
             return Err(at.error(format!("constant cycle through '{name}'")));
         }
-        let (module, short) = name.rsplit_once("::").unwrap();
-        let binding = self.modules[module]
-            .bindings
-            .iter()
-            .find(|binding| binding.name == short)
-            .unwrap()
-            .clone();
+        let (module, binding) = self.binding(name).unwrap();
         let declared = binding
             .ty
             .as_ref()
@@ -850,7 +1007,7 @@ impl Compiler {
                 });
             Constant {
                 ty: Ty::Scalar(Scalar::Asset(kind)),
-                words: vec![index as i32],
+                words: vec![ConstantWord::Asset(index as u32)],
             }
         } else {
             self.constant_expr(module, &binding.value, declared.as_ref())?
@@ -868,15 +1025,18 @@ impl Compiler {
         let (ty, words) = match &expr.kind {
             E::Number(number) => {
                 let (ty, value) = number_value(number, &expr.at)?;
-                (ty, vec![value])
+                (ty, vec![ConstantWord::Bits(value)])
             }
-            E::Bool(value) => (BOOL, vec![i32::from(*value)]),
+            E::Bool(value) => (BOOL, vec![ConstantWord::Bits(i32::from(*value))]),
             E::Text(value) if expected == Some(&Ty::Scalar(Scalar::Message)) => {
-                let mut words = vec![0; Scalar::Message.slots()];
-                words[0] = self.text(value);
+                let mut words = vec![ConstantWord::Bits(0); Scalar::Message.slots()];
+                words[0] = ConstantWord::Bits(self.text(value));
                 (Ty::Scalar(Scalar::Message), words)
             }
-            E::Text(value) => (Ty::Scalar(Scalar::String), vec![self.string(value)]),
+            E::Text(value) => (
+                Ty::Scalar(Scalar::String),
+                vec![ConstantWord::Bits(self.string(value))],
+            ),
             E::Name(name) => {
                 let value = self.named_constant(module, name, &expr.at)?;
                 (value.ty, value.words)
@@ -884,7 +1044,7 @@ impl Compiler {
             E::Unary(op, value) if op == "-" => {
                 if let E::Number(number) = &value.kind {
                     let (ty, value) = number_value(&format!("-{number}"), &expr.at)?;
-                    (ty, vec![value])
+                    (ty, vec![ConstantWord::Bits(value)])
                 } else {
                     return Err(expr
                         .at
@@ -920,7 +1080,7 @@ impl Compiler {
             }
         };
         if let Some(expected) = expected {
-            same(expected, &ty, &expr.at)?;
+            self.same(expected, &ty, &expr.at)?;
         }
         Ok(Constant { ty, words })
     }
@@ -932,12 +1092,7 @@ impl Compiler {
     ) -> Result<Option<(u16, Ty)>, Diagnostic> {
         for qualified in self.candidates(module, name) {
             if let Some(state) = self.states.get(&qualified) {
-                let (owner, short) = qualified.rsplit_once("::").unwrap();
-                let binding = self.modules[owner]
-                    .bindings
-                    .iter()
-                    .find(|b| b.name == short)
-                    .unwrap();
+                let (_, binding) = self.binding(&qualified).unwrap();
                 self.visible(module, &qualified, binding.public, at)?;
                 return Ok(Some(state.clone()));
             }
@@ -952,11 +1107,7 @@ impl Compiler {
     ) -> Result<Constant, Diagnostic> {
         for qualified in self.candidates(module, name) {
             if let Some((owner, short)) = qualified.rsplit_once("::") {
-                if let Some(binding) = self
-                    .modules
-                    .get(owner)
-                    .and_then(|ast| ast.bindings.iter().find(|binding| binding.name == short))
-                {
+                if let Some((_, binding)) = self.binding(&qualified) {
                     self.visible(module, &qualified, binding.public, at)?;
                     if binding.kind == BindingKind::State {
                         return Err(at.error("state is not a compile-time constant"));
@@ -970,8 +1121,8 @@ impl Compiler {
                         return Err(at.error("enum variant requires payload arguments"));
                     }
                     let ty = self.ty(module, &TypeRef::Named(owner.into()), at)?;
-                    let mut words = vec![0; self.width(&ty, at)? as usize];
-                    words[0] = variant.tag;
+                    let mut words = vec![ConstantWord::Bits(0); self.width(&ty, at)? as usize];
+                    words[0] = ConstantWord::Bits(variant.tag);
                     return Ok(Constant { ty, words });
                 }
             }
@@ -992,29 +1143,43 @@ struct Loop {
     scope_depth: usize,
 }
 #[derive(Clone)]
-struct Deferred {
-    body: Vec<Statement>,
+struct Deferred<'source> {
+    body: &'source [Statement],
     bindings: Vec<BTreeMap<String, Local>>,
 }
 #[derive(Default)]
-struct Scope {
+struct Scope<'source> {
     locals: BTreeMap<String, Local>,
-    defers: Vec<Deferred>,
+    defers: Vec<Deferred<'source>>,
 }
 enum Iteration {
+    Managed {
+        base: u16,
+        item: symphonia_script::schema::TypeId,
+    },
     Range,
-    Array { base: u16, length: u16, item: Ty },
-    Host { handle: u16, item: Scalar, get: u8 },
+    Array {
+        base: u16,
+        length: u16,
+        item: Ty,
+    },
+    Host {
+        handle: u16,
+        item: Scalar,
+        get: u8,
+    },
 }
-struct Body<'a> {
-    compiler: &'a mut Compiler,
-    function: &'a Function,
-    scopes: Vec<Scope>,
+struct Body<'a, 'source> {
+    compiler: &'a mut Compiler<'source>,
+    function: &'a Function<'source>,
+    signatures: &'a BTreeMap<String, Function<'source>>,
+    scopes: Vec<Scope<'source>>,
     next_local: u16,
     loops: Vec<Loop>,
     in_cleanup: bool,
+    source_module: &'source str,
 }
-impl Body<'_> {
+impl<'source> Body<'_, 'source> {
     fn emit(&mut self, op: Op, at: &Location) -> usize {
         let index = self.compiler.code.len();
         self.compiler.code.push(op);
@@ -1085,7 +1250,7 @@ impl Body<'_> {
         }
         Ok(())
     }
-    fn block(&mut self, statements: &[Statement]) -> Result<(), Diagnostic> {
+    fn block(&mut self, statements: &'source [Statement]) -> Result<(), Diagnostic> {
         self.scopes.push(Scope::default());
         for statement in statements {
             self.statement(statement)?;
@@ -1112,7 +1277,7 @@ impl Body<'_> {
             let scopes = std::mem::replace(&mut self.scopes, bindings);
             let loops = std::mem::take(&mut self.loops);
             let in_cleanup = std::mem::replace(&mut self.in_cleanup, true);
-            let result = self.block(&deferred.body);
+            let result = self.block(deferred.body);
             self.scopes = scopes;
             self.loops = loops;
             self.in_cleanup = in_cleanup;
@@ -1120,7 +1285,37 @@ impl Body<'_> {
         }
         Ok(())
     }
-    fn statement(&mut self, statement: &Statement) -> Result<(), Diagnostic> {
+    fn assign_slot(
+        &mut self,
+        ty: &Ty,
+        operator: &str,
+        value: &Expr,
+        load: Op,
+        store: Op,
+        at: &Location,
+    ) -> Result<(), Diagnostic> {
+        if operator != "=" {
+            self.emit(load, at);
+        }
+        self.assignment_value(ty, operator, value, at)?;
+        self.emit(store, at);
+        Ok(())
+    }
+
+    fn assignment_value(
+        &mut self,
+        ty: &Ty,
+        operator: &str,
+        value: &Expr,
+        at: &Location,
+    ) -> Result<(), Diagnostic> {
+        self.expr(value, Some(ty))?;
+        if operator != "=" {
+            self.binary(operator.strip_suffix('=').unwrap(), ty, at)?;
+        }
+        Ok(())
+    }
+    fn statement(&mut self, statement: &'source Statement) -> Result<(), Diagnostic> {
         let at = &statement.at;
         match &statement.kind {
             S::Block(body) => self.block(body)?,
@@ -1130,10 +1325,11 @@ impl Body<'_> {
                     .iter()
                     .map(|scope| scope.locals.clone())
                     .collect();
-                self.scopes.last_mut().unwrap().defers.push(Deferred {
-                    body: body.clone(),
-                    bindings,
-                });
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .defers
+                    .push(Deferred { body, bindings });
             }
             S::Let {
                 name,
@@ -1143,7 +1339,7 @@ impl Body<'_> {
             } => {
                 let hint = ty
                     .as_ref()
-                    .map(|ty| self.compiler.ty(&self.function.module, ty, at))
+                    .map(|ty| self.compiler.ty(self.source_module, ty, at))
                     .transpose()?;
                 let ty = self.expr(value, hint.as_ref())?;
                 if ty == Ty::Unit {
@@ -1153,20 +1349,21 @@ impl Body<'_> {
                 self.store(local.base, &local.ty, at)?;
             }
             S::Assign(target, op, value) => {
+                if self.compiler.managed.is_some() {
+                    return self.metadata_assign(target, op, value, at);
+                }
                 if let E::Name(name) = &target.kind
                     && self.find_local(name).is_none()
-                    && let Some((index, ty)) =
-                        self.compiler.state(&self.function.module, name, at)?
+                    && let Some((index, ty)) = self.compiler.state(self.source_module, name, at)?
                 {
-                    if op != "=" {
-                        self.emit(Op::LoadState(index), at);
-                    }
-                    self.expr(value, Some(&ty))?;
-                    if op != "=" {
-                        self.binary(&op[..1], &ty, at)?;
-                    }
-                    self.emit(Op::StoreState(index), at);
-                    return Ok(());
+                    return self.assign_slot(
+                        &ty,
+                        op,
+                        value,
+                        Op::LoadState(index),
+                        Op::StoreState(index),
+                        at,
+                    );
                 }
                 let (local, index) = self.place(target)?;
                 if !local.mutable {
@@ -1185,10 +1382,8 @@ impl Body<'_> {
                     }
                     self.read_place(&local, temporary_index, at)?;
                 }
-                let ty = self.expr(value, Some(&local.ty))?;
-                if op != "=" {
-                    self.binary(&op[..1], &ty, at)?;
-                }
+                let ty = local.ty;
+                self.assignment_value(&ty, op, value, at)?;
                 if let Some((index_slot, length)) = temporary_index {
                     let temp = self.reserve(&ty, at)?;
                     self.store(temp, &ty, at)?;
@@ -1204,7 +1399,7 @@ impl Body<'_> {
                         );
                     }
                 } else {
-                    self.store(local.base, &local.ty, at)?;
+                    self.store(local.base, &ty, at)?;
                 }
             }
             S::Expression(expr) => {
@@ -1223,12 +1418,12 @@ impl Body<'_> {
                 } else {
                     Ty::Unit
                 };
-                same(&expected, &ty, at)?;
+                self.compiler.same(&expected, &ty, at)?;
                 self.unwind(0)?;
                 self.emit(Op::ReturnValues(self.compiler.width(&ty, at)?), at);
             }
             S::If(test, yes, no) => {
-                self.expr(test, Some(&BOOL))?;
+                self.expr(test, Some(&self.compiler.boolean()))?;
                 let branch = self.emit(Op::BranchFalseStack(0), at);
                 self.block(yes)?;
                 let jump = self.emit(Op::Jump(0), at);
@@ -1238,7 +1433,7 @@ impl Body<'_> {
             }
             S::While(test, body) => {
                 let start = self.pc();
-                self.expr(test, Some(&BOOL))?;
+                self.expr(test, Some(&self.compiler.boolean()))?;
                 let exit = self.emit(Op::BranchFalseStack(0), at);
                 self.loops.push(Loop {
                     continues: Vec::new(),
@@ -1276,145 +1471,6 @@ impl Body<'_> {
         }
         Ok(())
     }
-    fn match_value(
-        &mut self,
-        value: &Expr,
-        arms: &[(Pattern, Vec<Statement>)],
-        at: &Location,
-    ) -> Result<(), Diagnostic> {
-        let ty = self.expr(value, None)?;
-        let temporary = self.reserve(&ty, at)?;
-        self.store(temporary, &ty, at)?;
-        let variants = match &ty {
-            Ty::Enum(name) => Some(self.compiler.enums[name].clone()),
-            Ty::Option(inner) => Some(vec![
-                Variant {
-                    name: "None".into(),
-                    tag: 0,
-                    payload: vec![],
-                },
-                Variant {
-                    name: "Some".into(),
-                    tag: 1,
-                    payload: vec![inner.as_ref().clone()],
-                },
-            ]),
-            &BOOL => Some(vec![
-                Variant {
-                    name: "false".into(),
-                    tag: 0,
-                    payload: vec![],
-                },
-                Variant {
-                    name: "true".into(),
-                    tag: 1,
-                    payload: vec![],
-                },
-            ]),
-            &INT => None,
-            _ => return Err(at.error("match expects an enum, optional value, bool or i32")),
-        };
-        let mut covered = BTreeSet::new();
-        let mut wildcard = false;
-        let mut endings = Vec::new();
-        for (pattern, body) in arms {
-            if wildcard {
-                return Err(at.error("match arm after wildcard is unreachable"));
-            }
-            self.scopes.push(Scope::default());
-            let (tag, bindings) = match pattern {
-                Pattern::Wildcard => {
-                    wildcard = true;
-                    (None, Vec::new())
-                }
-                Pattern::Bool(value) if ty == BOOL => (Some(i32::from(*value)), Vec::new()),
-                Pattern::Integer(value) if ty == INT => {
-                    let (literal_ty, value) = number_value(value, at)?;
-                    same(&INT, &literal_ty, at)?;
-                    (Some(value), Vec::new())
-                }
-                Pattern::Variant(name, bindings) => {
-                    let variant_name = name.rsplit("::").next().unwrap();
-                    if matches!(ty, Ty::Option(_))
-                        && name
-                            .rsplit_once("::")
-                            .is_some_and(|(prefix, _)| prefix != "Option")
-                    {
-                        return Err(at.error("optional pattern must use Some or None"));
-                    }
-                    if matches!(&ty, Ty::Enum(_)) {
-                        let Some((prefix, _)) = name.rsplit_once("::") else {
-                            return Err(at.error("enum pattern must include its enum type"));
-                        };
-                        same(
-                            &ty,
-                            &self.compiler.ty(
-                                &self.function.module,
-                                &TypeRef::Named(prefix.into()),
-                                at,
-                            )?,
-                            at,
-                        )?;
-                    }
-                    let variants = variants
-                        .as_ref()
-                        .ok_or_else(|| at.error("variant pattern requires an enum"))?;
-                    let variant = variants
-                        .iter()
-                        .find(|variant| variant.name == variant_name)
-                        .ok_or_else(|| at.error(format!("unknown variant '{name}'")))?;
-                    let payload = &variant.payload;
-                    if payload.len() != bindings.len() {
-                        return Err(at.error("variant pattern has the wrong number of bindings"));
-                    }
-                    let bindings: Vec<(String, Ty)> = bindings
-                        .iter()
-                        .cloned()
-                        .zip(payload.iter().cloned())
-                        .collect();
-                    (Some(variant.tag), bindings)
-                }
-                _ => return Err(at.error("pattern does not match the value type")),
-            };
-            let branch = if let Some(tag) = tag {
-                if !covered.insert(tag) {
-                    return Err(at.error("duplicate match arm"));
-                }
-                self.emit(Op::LoadLocal(temporary), at);
-                self.emit(Op::Push(tag), at);
-                self.emit(Op::Binary(B::Eq), at);
-                Some(self.emit(Op::BranchFalseStack(0), at))
-            } else {
-                None
-            };
-            let mut offset = 1;
-            for (name, payload) in bindings {
-                if name != "_" {
-                    let local = self.local(&name, payload.clone(), false, at)?;
-                    self.load(temporary + offset, &payload, at)?;
-                    self.store(local.base, &payload, at)?;
-                }
-                offset += self.compiler.width(&payload, at)?;
-            }
-            self.block(body)?;
-            endings.push(self.emit(Op::Jump(0), at));
-            if let Some(branch) = branch {
-                self.patch(branch, self.pc());
-            }
-            self.scopes.pop();
-        }
-        if !wildcard
-            && variants
-                .as_ref()
-                .is_none_or(|variants| covered.len() != variants.len())
-        {
-            return Err(at.error("match is not exhaustive"));
-        }
-        for jump in endings {
-            self.patch(jump, self.pc());
-        }
-        Ok(())
-    }
     fn finish_loop(&mut self, continue_pc: u32) {
         let cycle = self.loops.pop().unwrap();
         for jump in cycle.continues {
@@ -1429,24 +1485,53 @@ impl Body<'_> {
         name: &str,
         start: &Expr,
         end: Option<&Expr>,
-        body: &[Statement],
+        body: &'source [Statement],
         at: &Location,
     ) -> Result<(), Diagnostic> {
         self.scopes.push(Scope::default());
-        let index = self.reserve(&INT, at)?;
+        let integer = self.compiler.integer();
+        let index = self.reserve(&integer, at)?;
         let iteration =
             if let Some(end) = end {
-                self.expr(start, Some(&INT))?;
+                self.expr(start, Some(&integer))?;
                 self.emit(Op::StoreLocal(index), at);
-                self.expr(end, Some(&INT))?;
+                self.expr(end, Some(&integer))?;
                 Iteration::Range
             } else {
                 let ty = self.expr(start, None)?;
                 let base = self.reserve(&ty, at)?;
                 self.store(base, &ty, at)?;
-                self.emit(Op::Push(0), at);
+                self.integer_literal(0, at)?;
                 self.emit(Op::StoreLocal(index), at);
                 match ty {
+                    Ty::Managed(id) => {
+                        let element = match self.compiler.metadata_get(id) {
+                            symphonia_script::schema::Shape::List { element, .. } => element,
+                            symphonia_script::schema::Shape::Map { value, .. } => {
+                                self.emit(Op::LoadLocal(base), at);
+                                self.metadata_emit(
+                                    symphonia_script::managed::Instruction::Builtin(
+                                        symphonia_script::managed::Builtin::Values,
+                                    ),
+                                    at,
+                                );
+                                self.emit(Op::StoreLocal(base), at);
+                                value
+                            }
+                            _ => return Err(at.error("for requires a list, map or integer range")),
+                        };
+                        self.emit(Op::LoadLocal(base), at);
+                        self.metadata_emit(
+                            symphonia_script::managed::Instruction::Builtin(
+                                symphonia_script::managed::Builtin::Len,
+                            ),
+                            at,
+                        );
+                        Iteration::Managed {
+                            base,
+                            item: element,
+                        }
+                    }
                     Ty::Array(item, length) => {
                         self.emit(Op::Push(i32::from(length)), at);
                         Iteration::Array {
@@ -1462,7 +1547,7 @@ impl Body<'_> {
                         ..
                     }) => {
                         self.emit(Op::LoadLocal(base), at);
-                        self.emit(Op::ArgumentValue, at);
+                        self.emit(Op::ArgumentValues(1), at);
                         self.emit(Op::Native(count), at);
                         Iteration::Host {
                             handle: base,
@@ -1475,10 +1560,11 @@ impl Body<'_> {
                     )),
                 }
             };
-        let limit = self.reserve(&INT, at)?;
+        let limit = self.reserve(&integer, at)?;
         self.emit(Op::StoreLocal(limit), at);
         let item_ty = match &iteration {
-            Iteration::Range => INT,
+            Iteration::Range => integer.clone(),
+            Iteration::Managed { item, .. } => Ty::Managed(*item),
             Iteration::Array { item, .. } => item.clone(),
             Iteration::Host { item, .. } => Ty::Scalar(*item),
         };
@@ -1486,9 +1572,14 @@ impl Body<'_> {
         let begin = self.pc();
         self.emit(Op::LoadLocal(index), at);
         self.emit(Op::LoadLocal(limit), at);
-        self.emit(Op::Binary(B::LtI32), at);
+        self.binary("<", &integer, at)?;
         let exit = self.emit(Op::BranchFalseStack(0), at);
         match iteration {
+            Iteration::Managed { base, .. } => {
+                self.emit(Op::LoadLocal(base), at);
+                self.emit(Op::LoadLocal(index), at);
+                self.metadata_emit(symphonia_script::managed::Instruction::Index, at);
+            }
             Iteration::Array { base, length, item } => {
                 let stride = self.compiler.width(&item, at)?;
                 for offset in 0..stride {
@@ -1506,9 +1597,9 @@ impl Body<'_> {
             }
             Iteration::Host { handle, get, .. } => {
                 self.emit(Op::LoadLocal(handle), at);
-                self.emit(Op::ArgumentValue, at);
+                self.emit(Op::ArgumentValues(1), at);
                 self.emit(Op::LoadLocal(index), at);
-                self.emit(Op::ArgumentValue, at);
+                self.emit(Op::ArgumentValues(1), at);
                 self.emit(Op::Native(get), at);
             }
             Iteration::Range => {
@@ -1524,8 +1615,8 @@ impl Body<'_> {
         self.block(body)?;
         let advance = self.pc();
         self.emit(Op::LoadLocal(index), at);
-        self.emit(Op::Push(1), at);
-        self.emit(Op::Binary(B::AddI32), at);
+        self.integer_literal(1, at)?;
+        self.binary("+", &integer, at)?;
         self.emit(Op::StoreLocal(index), at);
         self.emit(Op::Jump(begin), at);
         self.finish_loop(advance);
@@ -1543,17 +1634,10 @@ impl Body<'_> {
                 let Ty::Record(name) = &local.ty else {
                     return Err(expr.at.error("field access requires a record"));
                 };
-                let record = self.compiler.records[name].clone();
-                let mut offset = 0;
-                for (name, ty) in record.fields {
-                    if name == *field {
-                        local.base += offset;
-                        local.ty = ty;
-                        return Ok((local, index));
-                    }
-                    offset += self.compiler.width(&ty, &expr.at)?;
-                }
-                Err(expr.at.error(format!("unknown field '{field}'")))
+                let (offset, ty) = self.compiler.field_slot(name, field, &expr.at)?;
+                local.base += offset;
+                local.ty = ty;
+                Ok((local, index))
             }
             E::Index(value, index) => {
                 let (mut local, prior) = self.place(value)?;
@@ -1614,14 +1698,29 @@ impl Body<'_> {
     fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Result<Ty, Diagnostic> {
         let at = &expr.at;
         let ty = match &expr.kind {
-            E::Number(number) => {
-                let (ty, value) = number_value(number, at)?;
-                self.emit(Op::Push(value), at);
-                ty
+            E::Number(number) => self.number_literal(number, expected, at)?,
+            E::Bool(value) => self.boolean_literal(*value, at)?,
+            E::Text(value) if self.compiler.managed.is_some() => {
+                let ty = match expected {
+                    Some(Ty::Managed(id)) => *id,
+                    _ => self.compiler.metadata_named("string"),
+                };
+                self.metadata_literal(value.clone().into(), ty, at)?
             }
-            E::Bool(value) => {
-                self.emit(Op::Push(i32::from(*value)), at);
-                BOOL
+            E::Name(name)
+                if self.compiler.managed.is_some()
+                    && (name == "None" || name == "Option::None") =>
+            {
+                let Some(Ty::Managed(ty)) = expected else {
+                    return Err(at.error("None requires an Option context"));
+                };
+                self.metadata_literal(serde_json::Value::Null, *ty, at)?
+            }
+            E::Field(_, _) | E::Index(_, _) if self.compiler.managed.is_some() => {
+                self.metadata_read(expr)?
+            }
+            E::Record(name, fields) if self.compiler.managed.is_some() => {
+                self.metadata_record_literal(name, fields, at)?
             }
             E::Text(value) if expected == Some(&Ty::Scalar(Scalar::Message)) => {
                 let index = self.compiler.text(value);
@@ -1649,17 +1748,21 @@ impl Body<'_> {
                 if let Some(local) = self.find_local(name) {
                     self.load(local.base, &local.ty, at)?;
                     local.ty
+                } else if self.compiler.managed.is_some() {
+                    self.metadata_constant(name, expected, at)?
                 } else if let Some((index, ty)) =
-                    self.compiler.state(&self.function.module, name, at)?
+                    self.compiler.state(self.source_module, name, at)?
                 {
                     self.emit(Op::LoadState(index), at);
                     ty
                 } else {
-                    let value = self
-                        .compiler
-                        .named_constant(&self.function.module, name, at)?;
+                    let value = self.compiler.named_constant(self.source_module, name, at)?;
                     for word in value.words {
-                        self.emit(Op::Push(word), at);
+                        let op = match word {
+                            ConstantWord::Bits(word) => Op::Push(word),
+                            ConstantWord::Asset(index) => Op::Asset(index),
+                        };
+                        self.emit(op, at);
                     }
                     value.ty
                 }
@@ -1676,40 +1779,30 @@ impl Body<'_> {
                 self.read_place(&local, index, at)?;
                 local.ty
             }
-            E::Unary(op, value) => {
+            E::Unary(op, value)
                 if op == "-"
-                    && let E::Number(number) = &value.kind
-                {
-                    let (ty, value) = number_value(&format!("-{number}"), at)?;
-                    self.emit(Op::Push(value), at);
-                    if let Some(expected) = expected {
-                        same(expected, &ty, at)?;
-                    }
-                    return Ok(ty);
-                }
+                    && let E::Number(number) = &value.kind =>
+            {
+                self.number_literal(&format!("-{number}"), expected, at)?
+            }
+            E::Unary(op, value) => {
                 let ty = self.expr(value, None)?;
-                let operation = match (op.as_str(), &ty) {
-                    ("-", &INT) => U::NegI32,
-                    ("-", &FLOAT) => U::NegF32,
-                    ("!", &BOOL) => U::Not,
-                    ("!", &INT) => U::BitNot,
-                    _ => return Err(at.error("invalid unary operation for this type")),
-                };
-                self.emit(Op::Unary(operation), at);
+                self.unary(op, &ty, at)?;
                 ty
             }
             E::Binary(op, left, right) if op == "&&" || op == "||" => {
-                self.expr(left, Some(&BOOL))?;
+                let boolean = self.compiler.boolean();
+                self.expr(left, Some(&boolean))?;
                 if op == "||" {
-                    self.emit(Op::Unary(U::Not), at);
+                    self.unary("!", &boolean, at)?;
                 }
                 let branch = self.emit(Op::BranchFalseStack(0), at);
-                self.expr(right, Some(&BOOL))?;
+                self.expr(right, Some(&boolean))?;
                 let done = self.emit(Op::Jump(0), at);
                 self.patch(branch, self.pc());
-                self.emit(Op::Push(i32::from(op == "||")), at);
+                self.boolean_literal(op == "||", at)?;
                 self.patch(done, self.pc());
-                BOOL
+                boolean
             }
             E::Binary(op, left, right) => {
                 let ty = self.expr(left, None)?;
@@ -1735,36 +1828,15 @@ impl Body<'_> {
                 }
             }
             E::Spawn(name, arguments) => self.spawn(name, arguments, at)?,
-            E::Array(items) => {
-                let hint = match expected {
-                    Some(Ty::Array(item, _)) => Some(item.as_ref()),
-                    _ => None,
-                };
-                let mut item_ty = hint.cloned();
-                for item in items {
-                    let ty = self.expr(item, item_ty.as_ref())?;
-                    if ty == Ty::Unit {
-                        return Err(item.at.error("array element cannot be unit"));
-                    }
-                    value_type(&ty, &item.at)?;
-                    item_ty = Some(ty);
-                }
-                Ty::Array(
-                    Box::new(
-                        item_ty.ok_or_else(|| at.error("empty array needs an explicit type"))?,
-                    ),
-                    array_length(items.len(), at)?,
-                )
-            }
+            E::Array(items) => self.array_literal(items, expected, at)?,
             E::Record(name, fields) => {
-                let ty =
-                    self.compiler
-                        .ty(&self.function.module, &TypeRef::Named(name.clone()), at)?;
+                let ty = self
+                    .compiler
+                    .ty(self.source_module, &TypeRef::Named(name.clone()), at)?;
                 let Ty::Record(record_name) = &ty else {
                     return Err(at.error("record literal requires a record type"));
                 };
-                let record = self.compiler.records[record_name].clone();
-                if fields.len() != record.fields.len() {
+                if fields.len() != self.compiler.records[record_name].len() {
                     return Err(at.error("record literal must provide every field exactly once"));
                 }
                 let mut seen = BTreeSet::new();
@@ -1774,73 +1846,155 @@ impl Body<'_> {
                     if !seen.insert(name) {
                         return Err(at.error(format!("duplicate field '{name}'")));
                     }
-                    let mut offset = 0;
-                    let mut found = false;
-                    for (field, field_ty) in &record.fields {
-                        if name == field {
-                            self.expr(value, Some(field_ty))?;
-                            self.store(temporary + offset, field_ty, at)?;
-                            found = true;
-                            break;
-                        }
-                        offset += self.compiler.width(field_ty, at)?;
-                    }
-                    if !found {
-                        return Err(at.error(format!("unknown field '{name}'")));
-                    }
+                    let (offset, field_ty) = self.compiler.field_slot(record_name, name, at)?;
+                    self.expr(value, Some(&field_ty))?;
+                    self.store(temporary + offset, &field_ty, at)?;
                 }
                 self.load(temporary, &ty, at)?;
                 ty
             }
         };
         if let Some(expected) = expected {
-            same(expected, &ty, at)?;
+            self.compiler.same(expected, &ty, at)?;
+            if let (Ty::Managed(target), Ty::Managed(source)) = (expected, &ty)
+                && target != source
+            {
+                self.metadata_emit(ManagedOp::Check(*target), at);
+                return Ok(expected.clone());
+            }
         }
         Ok(ty)
     }
-    fn binary(&mut self, op: &str, ty: &Ty, at: &Location) -> Result<Ty, Diagnostic> {
-        let float = ty == &FLOAT;
-        let numeric = matches!(ty, &INT | &FLOAT | Ty::Scalar(Scalar::Ticks));
-        let comparison = matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=");
-        let equality = matches!(op, "==" | "!=");
-        if (!numeric && !equality) || self.compiler.width(ty, at)? != 1 {
-            return Err(at.error("operator is not defined for this type"));
-        }
-        let operation = match (op, float) {
-            ("+", false) => B::AddI32,
-            ("-", false) => B::SubI32,
-            ("*", false) => B::MulI32,
-            ("/", false) => B::DivI32,
-            ("%", false) => B::RemI32,
-            ("+", true) => B::AddF32,
-            ("-", true) => B::SubF32,
-            ("*", true) => B::MulF32,
-            ("/", true) => B::DivF32,
-            ("%", true) => B::RemF32,
-            ("==", false) => B::Eq,
-            ("!=", false) => B::Ne,
-            ("==", true) => B::EqF32,
-            ("!=", true) => B::NeF32,
-            ("<", false) => B::LtI32,
-            ("<=", false) => B::LeI32,
-            (">", false) => B::GtI32,
-            (">=", false) => B::GeI32,
-            ("<", true) => B::LtF32,
-            ("<=", true) => B::LeF32,
-            (">", true) => B::GtF32,
-            (">=", true) => B::GeF32,
-            ("&", false) if ty == &INT => B::BitAnd,
-            ("|", false) if ty == &INT => B::BitOr,
-            ("^", false) if ty == &INT => B::BitXor,
-            ("<<", false) if ty == &INT => B::Shl,
-            (">>", false) if ty == &INT => B::Shr,
-            _ => return Err(at.error("invalid operation for this type")),
+
+    fn array_literal(
+        &mut self,
+        values: &[Expr],
+        expected: Option<&Ty>,
+        at: &Location,
+    ) -> Result<Ty, Diagnostic> {
+        use symphonia_script::schema::Shape;
+        let managed = self.compiler.managed.is_some();
+        let hint = match expected {
+            Some(ty) if managed => self
+                .compiler
+                .metadata_graph()
+                .array_hint(Self::metadata_id(ty, at)?, values.len()),
+            _ => None,
         };
-        self.emit(Op::Binary(operation), at);
-        if !comparison && ty == &Ty::Scalar(Scalar::Ticks) {
+        let shape = hint.map(|id| self.compiler.metadata_get(id));
+        let mut element = match (expected, &shape) {
+            (Some(Ty::Array(item, _)), _) => Some((**item).clone()),
+            (_, Some(Shape::List { element, .. })) => Some(Ty::Managed(*element)),
+            _ => None,
+        };
+        for (index, value) in values.iter().enumerate() {
+            let tuple_item = match &shape {
+                Some(Shape::Tuple(types)) => Some(Ty::Managed(types[index])),
+                _ => None,
+            };
+            let ty = self.expr(value, tuple_item.as_ref().or(element.as_ref()))?;
+            if !managed {
+                if ty == Ty::Unit {
+                    return Err(value.at.error("array element cannot be unit"));
+                }
+                value_type(&ty, &value.at)?;
+            }
+            element.get_or_insert(ty);
+        }
+        if !managed {
+            let element = element.ok_or_else(|| at.error("empty array needs an explicit type"))?;
+            return Ok(Ty::Array(
+                Box::new(element),
+                array_length(values.len(), at)?,
+            ));
+        }
+        let id = match hint {
+            Some(id) => id,
+            None => {
+                let element =
+                    element.ok_or_else(|| at.error("empty list requires a type context"))?;
+                self.compiler
+                    .metadata_list(Self::metadata_id(&element, at)?)
+            }
+        };
+        self.metadata_emit(ManagedOp::List(array_length(values.len(), at)?), at);
+        Ok(Ty::Managed(id))
+    }
+
+    fn number_literal(
+        &mut self,
+        text: &str,
+        expected: Option<&Ty>,
+        at: &Location,
+    ) -> Result<Ty, Diagnostic> {
+        if self.compiler.managed.is_some() {
+            return self.metadata_number(text, expected, at);
+        }
+        let (ty, word) = number_value(text, at)?;
+        self.emit(Op::Push(word), at);
+        Ok(ty)
+    }
+
+    fn boolean_literal(&mut self, value: bool, at: &Location) -> Result<Ty, Diagnostic> {
+        let ty = self.compiler.boolean();
+        match ty {
+            Ty::Managed(id) => self.metadata_literal(value.into(), id, at),
+            _ => {
+                self.emit(Op::Push(i32::from(value)), at);
+                Ok(ty)
+            }
+        }
+    }
+
+    fn unary(&mut self, operator: &str, ty: &Ty, at: &Location) -> Result<(), Diagnostic> {
+        let op = match (operator, self.compiler.operand(ty)) {
+            ("-", Operand::Float) => U::NegF32,
+            ("-", Operand::Integer) => U::NegI32,
+            ("!", Operand::Bool) => U::Not,
+            ("!" | "~", Operand::Integer) => U::BitNot,
+            _ if matches!(ty, Ty::Managed(_)) => return Err(at.error("invalid unary operand")),
+            _ => return Err(at.error("invalid unary operation for this type")),
+        };
+        self.emit(
+            match ty {
+                Ty::Managed(id) => Op::Managed(ManagedOp::NumericUnary { op, ty: *id }),
+                _ => Op::Unary(op),
+            },
+            at,
+        );
+        Ok(())
+    }
+
+    fn binary(&mut self, operator: &str, ty: &Ty, at: &Location) -> Result<Ty, Diagnostic> {
+        let operand = self.compiler.operand(ty);
+        let equality = matches!(operator, "==" | "!=");
+        let comparison = equality || matches!(operator, "<" | "<=" | ">" | ">=");
+        let operation = operand.binary(operator);
+        let instruction = match ty {
+            Ty::Managed(id) => {
+                if operand == Operand::Other && !equality {
+                    return Err(at.error("operator requires scalar operands"));
+                }
+                let op = operation.ok_or_else(|| at.error("unknown operator"))?;
+                Op::Managed(ManagedOp::NumericBinary { op, ty: *id })
+            }
+            _ => {
+                let numeric = matches!(operand, Operand::Integer | Operand::Float | Operand::Ticks);
+                if (!numeric && !equality) || self.compiler.width(ty, at)? != 1 {
+                    return Err(at.error("operator is not defined for this type"));
+                }
+                Op::Binary(operation.ok_or_else(|| at.error("invalid operation for this type"))?)
+            }
+        };
+        self.emit(instruction, at);
+        if !comparison && operand == Operand::Ticks {
             self.emit(Op::Convert(Conversion::I32ToTicks), at);
         }
-        Ok(if comparison { BOOL } else { ty.clone() })
+        Ok(if comparison {
+            self.compiler.boolean()
+        } else {
+            ty.clone()
+        })
     }
     fn call(
         &mut self,
@@ -1850,6 +2004,14 @@ impl Body<'_> {
         expected: Option<&Ty>,
         at: &Location,
     ) -> Result<Ty, Diagnostic> {
+        if self.compiler.managed.is_some() {
+            if awaited {
+                return Err(at.error("asset transformations cannot suspend"));
+            }
+            if let Some(ty) = self.metadata_call(name, arguments, expected, at)? {
+                return Ok(ty);
+            }
+        }
         if name == "Some" {
             if awaited || arguments.len() != 1 {
                 return Err(at.error("Some expects one synchronous value"));
@@ -1898,10 +2060,10 @@ impl Body<'_> {
             }
             return Ok(to);
         }
-        for qualified in self.compiler.candidates(&self.function.module, name) {
+        for qualified in self.compiler.candidates(self.source_module, name) {
             if let Some(message) = self.compiler.messages.get(&qualified).cloned() {
                 self.compiler
-                    .visible(&self.function.module, &qualified, message.public, at)?;
+                    .visible(self.source_module, &qualified, message.public, at)?;
                 if awaited {
                     return Err(at.error("message construction cannot be awaited"));
                 }
@@ -1932,11 +2094,9 @@ impl Body<'_> {
                 if parameters.len() != arguments.len() {
                     return Err(at.error("enum variant has the wrong number of arguments"));
                 }
-                let ty = self.compiler.ty(
-                    &self.function.module,
-                    &TypeRef::Named(enum_name.into()),
-                    at,
-                )?;
+                let ty =
+                    self.compiler
+                        .ty(self.source_module, &TypeRef::Named(enum_name.into()), at)?;
                 self.emit(Op::Push(tag), at);
                 let mut used = 1;
                 for (value, parameter) in arguments.iter().zip(&parameters) {
@@ -1968,17 +2128,13 @@ impl Body<'_> {
                 self.emit(Op::Native(native.opcode), at);
                 return Ok(native.result.map(native_ty).unwrap_or(Ty::Unit));
             }
-            if let Some(function) = self.compiler.functions.get(&qualified).cloned() {
-                self.compiler.visible(
-                    &self.function.module,
-                    &qualified,
-                    function.ast.public,
-                    at,
-                )?;
+            if let Some(function) = self.signatures.get(&qualified) {
+                self.compiler
+                    .visible(self.source_module, &qualified, function.ast.public, at)?;
                 self.check_await(awaited, function.ast.task, at)?;
-                self.arguments(&function, arguments, at)?;
+                self.arguments(function, arguments, at)?;
                 self.emit(Op::CallFunction(function.index), at);
-                return Ok(function.result);
+                return Ok(function.result.clone());
             }
         }
         Err(at.error(format!("unknown function '{name}'")))
@@ -2009,15 +2165,8 @@ impl Body<'_> {
     fn argument(&mut self, argument: &Expr, parameter: &Ty) -> Result<(), Diagnostic> {
         self.expr(argument, Some(parameter))?;
         let width = self.compiler.width(parameter, &argument.at)?;
-        if width == 1 {
-            self.emit(Op::ArgumentValue, &argument.at);
-        } else {
-            let temporary = self.reserve(parameter, &argument.at)?;
-            self.store(temporary, parameter, &argument.at)?;
-            for offset in 0..width {
-                self.emit(Op::LoadLocal(temporary + offset), &argument.at);
-                self.emit(Op::ArgumentValue, &argument.at);
-            }
+        if width != 0 {
+            self.emit(Op::ArgumentValues(width), &argument.at);
         }
         Ok(())
     }
@@ -2028,20 +2177,16 @@ impl Body<'_> {
         if !self.function.ast.task {
             return Err(at.error("spawn is only valid inside a task"));
         }
-        for qualified in self.compiler.candidates(&self.function.module, name) {
-            if let Some(function) = self.compiler.functions.get(&qualified).cloned() {
-                self.compiler.visible(
-                    &self.function.module,
-                    &qualified,
-                    function.ast.public,
-                    at,
-                )?;
+        for qualified in self.compiler.candidates(self.source_module, name) {
+            if let Some(function) = self.signatures.get(&qualified) {
+                self.compiler
+                    .visible(self.source_module, &qualified, function.ast.public, at)?;
                 if !function.ast.task {
                     return Err(at.error("spawn requires a task, not a synchronous function"));
                 }
-                self.arguments(&function, arguments, at)?;
+                self.arguments(function, arguments, at)?;
                 self.emit(Op::SpawnFunction(function.index), at);
-                return Ok(Ty::Task(Box::new(function.result)));
+                return Ok(Ty::Task(Box::new(function.result.clone())));
             }
         }
         Err(at.error(format!("unknown authored task '{name}'")))
@@ -2132,6 +2277,18 @@ fn same(expected: &Ty, actual: &Ty, at: &Location) -> Result<(), Diagnostic> {
 fn array_length(length: usize, at: &Location) -> Result<u16, Diagnostic> {
     u16::try_from(length).map_err(|_| at.error("array length exceeds u16"))
 }
+fn parse_integer(text: &str) -> Option<i128> {
+    let (negative, digits) = text
+        .strip_prefix('-')
+        .map_or((false, text), |digits| (true, digits));
+    let magnitude = if let Some(hex) = digits.strip_prefix("0x") {
+        i128::from_str_radix(hex, 16).ok()?
+    } else {
+        digits.parse::<i128>().ok()?
+    };
+    Some(if negative { -magnitude } else { magnitude })
+}
+
 fn number_value(source: &str, at: &Location) -> Result<(Ty, i32), Diagnostic> {
     let text = source.replace('_', "");
     if let Some(ticks) = text.strip_suffix("ticks") {
@@ -2152,16 +2309,9 @@ fn number_value(source: &str, at: &Location) -> Result<(Ty, i32), Diagnostic> {
         }
         return Ok((FLOAT, value.to_bits() as i32));
     }
-    let value = if let Some(hex) = text.strip_prefix("0x") {
-        i64::from_str_radix(hex, 16)
-    } else if let Some(hex) = text.strip_prefix("-0x") {
-        i64::from_str_radix(hex, 16).map(|value| -value)
-    } else {
-        text.parse::<i64>()
-    }
-    .ok()
-    .and_then(|value| i32::try_from(value).ok())
-    .ok_or_else(|| at.error("integer literal is outside i32"))?;
+    let value = parse_integer(&text)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| at.error("integer literal is outside i32"))?;
     Ok((INT, value))
 }
 fn returns(statements: &[Statement]) -> bool {
