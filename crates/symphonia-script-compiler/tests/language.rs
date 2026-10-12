@@ -1,7 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::authored::{MessagePart, NativeDeclaration, TextReferenceKind, Type};
 use symphonia_script_compiler::{Compilation, ScriptKind, compile, format, script_kind};
-use symphonia_script_vm::{Fault, Host, Memory, NativeBindings, NativeResult, RunEvent, Vm};
+use symphonia_script_vm::{
+    Fault, Host, Memory, NativeBindings, NativeResult, NativeValue, RunEvent, Vm,
+};
 
 const WAIT: NativeDeclaration = NativeDeclaration {
     name: "game::wait",
@@ -39,10 +41,10 @@ struct TestHost {
     state: symphonia_script::authored::ScriptState,
 }
 impl Host for TestHost {
-    fn load_state(&self, name: &str) -> Result<Option<i32>, String> {
-        Ok(self.state.get(name).copied())
+    fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
+        Ok(self.state.get(name).cloned())
     }
-    fn store_state(&mut self, name: &str, value: i32) -> Result<(), String> {
+    fn store_state(&mut self, name: &str, value: NativeValue) -> Result<(), String> {
         self.state.insert(name.into(), value);
         Ok(())
     }
@@ -248,7 +250,11 @@ fn records_arrays_enums_and_options_have_value_semantics() {
         script field;
         struct Point { x: i32, y: i32 }
         enum Result { Value(Point), Missing }
+        const EMPTY_ROWS: [[i32; 0]; 2] = [[], []];
         pub fn main() -> i32 {
+            let mut rows = 0;
+            for row in EMPTY_ROWS { rows += 1; }
+            if rows != 2 { return -1; }
             let mut points = [Point { x: 2, y: 3 }, Point { x: 4, y: 5 }];
             let original = points;
             points[1].x = 12;
@@ -1124,7 +1130,7 @@ fn typed_state_is_shared_by_declaring_module_across_programs_and_validated_on_re
         assert_eq!(vm.result(), Some(vec![expected]));
     }
     let program = Arc::new(compile("world", &sources, &[]).unwrap().program);
-    host.state.insert("counter::stop".into(), 999);
+    host.state.insert("counter::stop".into(), 999.into());
     let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
     assert_eq!(
         vm.run(&mut host, &mut Memory::default(), 1000)

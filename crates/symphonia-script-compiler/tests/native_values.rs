@@ -223,7 +223,7 @@ fn flattened_native_inputs_are_checked_before_dispatch() {
     words[2] = 2; // bad Boolean in the first array element
     module.code = words
         .into_iter()
-        .flat_map(|word| [Op::Push(word), Op::ArgumentValue])
+        .flat_map(|word| [Op::Push(word), Op::ArgumentValues(1)])
         .collect();
     module
         .code
