@@ -1,0 +1,128 @@
+{
+  "options": {
+    "flexible_battle_party": {
+      "name": "Flexible Battle Party",
+      "description": "Allow required characters to stay in reserve\nfor boss battles. Your active lineup is kept."
+    },
+    "combined_battles": {
+      "name": "Combined Battles",
+      "description": "Enemies within 500 units join.\nEach extra group adds 50% to EXP,\nGald, Grade and item drop chances."
+    },
+    "learn_elemental_artes": {
+      "name": "Learn Elemental Artes",
+      "description": "Learn elemental variants after\n50 uses outside Unison.\nTurning this off makes everyone\nforget their elemental artes."
+    },
+    "learn_both_arte_paths": {
+      "name": "Both T/S Arte Paths",
+      "description": "Learn both T and S arte paths.\nLevel and use requirements remain.\nTurning this off forgets artes\nopposite each character's T/S type."
+    },
+    "display_mode": {
+      "name": "Display Mode",
+      "description": "Choose Windowed, Borderless or Fullscreen.\nChanges apply immediately.\nConfirm within 15 seconds to keep them."
+    },
+    "resolution": {
+      "name": "Resolution",
+      "description": "Confirm opens the list and selects a size.\nConfirm the preview within 15 seconds.\nNative matches your monitor's resolution."
+    },
+    "vsync": {
+      "name": "VSync",
+      "description": "Synchronize frames with the display.\nHelps prevent screen tearing."
+    },
+    "experimental_high_fps": {
+      "name": "Enable experimental high FPS",
+      "description": "Smooths movement above 60 FPS.\nMay cause small visual glitches."
+    },
+    "graphics_backend": {
+      "name": "Graphics Backend",
+      "description": "Restart the game to apply backend changes."
+    },
+    "anti_aliasing": {
+      "name": "Anti-Aliasing",
+      "description": "Confirm opens the list and selects a mode.\nSmooth edges without temporal blur.\nMSAA and SMAA S2x depend on GPU support."
+    },
+    "controls": {
+      "name": "Keymap",
+      "description": "Assign keys, buttons, D-pad and stick directions.\nSet up arte combos in the Artes list."
+    }
+  },
+  "confirmations": {
+    "forget_elemental_artes": "Turn off elemental arte learning?\nAll party members will forget\ntheir learned elemental variants.\nAre you sure?",
+    "forget_arte_paths": "Turn off learning both T/S paths?\nAll party members will forget\nartes opposite their T/S type.\nAre you sure?",
+    "forget_artes": "Turn off both arte learning options?\nAll party members will forget\nelemental variants and artes\nopposite their current T/S type.\nAre you sure?",
+    "display": "Keep these display settings?"
+  },
+  "labels": {
+    "text_language": "Text Language",
+    "text_language_help": "Choose the language for text and images.\nChanges apply when you close this menu.",
+    "audio_language": "Audio Language",
+    "audio_language_help": "Choose the language for voices.\nChanges apply when you close this menu.",
+    "display_native": "Native",
+    "display_unsupported": "This resolution is not supported by the GPU.",
+    "display_timeout": "Reverting in %d seconds.",
+    "display_keep": "Keep",
+    "display_revert": "Revert",
+    "backend_unavailable": "unavailable",
+    "backend_current": "Running %s",
+    "backend_unknown": "Unknown",
+    "backend_override": "WGPU_BACKEND overrides this setting.",
+    "backend_saved": "Changes save when you leave Customize.",
+    "keymap_capture": "Release Confirm. Hold one key, button or direction, then release.",
+    "keymap_record": "Record",
+    "keymap_clear": "Clear",
+    "keymap_defaults": "Defaults",
+    "keymap_back": "Back",
+    "keymap_select": "Select an action to change its binding.",
+    "keymap_assigned": "Binding assigned.",
+    "keymap_reset": "Default keymap restored.",
+    "keymap_single": "Choose one key, button or stick direction.",
+    "keymap_unsupported": "This input is not supported. Choose another key or controller input.",
+    "keymap_exchange": "This input is needed for navigation. Assign an unused input first, then swap.",
+    "keymap_required": "This action is needed for navigation. Assign another input instead.",
+    "display_windowed": "Windowed",
+    "display_borderless": "Borderless",
+    "display_fullscreen": "Fullscreen",
+    "backend_automatic": "Automatic",
+    "backend_dx12": "DirectX 12",
+    "backend_vulkan": "Vulkan",
+    "backend_metal": "Metal",
+    "aa_off": "Off",
+    "aa_smaa_low": "SMAA Low",
+    "aa_smaa_medium": "SMAA Medium",
+    "aa_smaa_high": "SMAA High",
+    "aa_smaa_ultra": "SMAA Ultra",
+    "aa_msaa2": "2x MSAA",
+    "aa_msaa4": "4x MSAA",
+    "aa_msaa8": "8x MSAA",
+    "aa_smaa_s2x": "SMAA S2x",
+    "action_confirm": "Confirm / Attack",
+    "action_cancel": "Cancel",
+    "action_alternate": "Ring / Guard",
+    "action_menu": "Menu",
+    "action_previous": "Previous / Delay Spell",
+    "action_next": "Next / Target",
+    "action_skit": "Skit / Unison",
+    "action_start": "Pause / Details",
+    "action_move_left": "Move Left",
+    "action_move_right": "Move Right",
+    "action_move_down": "Move Down",
+    "action_move_up": "Move Up",
+    "action_order_left": "Navigate / Order Left",
+    "action_order_right": "Navigate / Order Right",
+    "action_order_cancel": "Navigate Down / Cancel Orders",
+    "action_order_up": "Navigate / Order Up",
+    "action_camera_left": "Camera / Preview Left",
+    "action_camera_right": "Camera / Preview Right",
+    "action_camera_down": "Camera / Page Down",
+    "action_camera_up": "Camera / Page Up",
+    "action_walk": "Walk",
+    "action_perspective": "Change Perspective",
+    "action_fullscreen": "Toggle Fullscreen",
+    "action_performance_overlay": "Performance Overlay",
+    "action_performance_snapshot": "Save Performance Snapshot",
+    "action_speed_toggle": "Toggle Double Speed",
+    "action_pause": "Pause / Resume Game",
+    "action_skip_event": "Skip Event"
+  },
+  "delay_spell": "Delay Spell",
+  "audio_output": "Audio Output"
+}

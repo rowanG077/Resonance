@@ -1,8 +1,9 @@
 use super::*;
 use resonance_content::menu_data::{
-    ANTI_ALIASING_OPTION, COMBINED_BATTLES_OPTION, CUSTOMIZE_OPTIONS, DISPLAY_MODE_OPTION,
+    ANTI_ALIASING_OPTION, AUDIO_LANGUAGE_OPTION, COMBINED_BATTLES_OPTION, DISPLAY_MODE_OPTION,
     EXPERIMENTAL_HIGH_FPS_OPTION, FLEXIBLE_BATTLE_PARTY_OPTION, GRAPHICS_BACKEND_OPTION,
-    LEARN_BOTH_ARTE_PATHS_OPTION, LEARN_ELEMENTAL_ARTES_OPTION, RESOLUTION_OPTION, VSYNC_OPTION,
+    LEARN_BOTH_ARTE_PATHS_OPTION, LEARN_ELEMENTAL_ARTES_OPTION, RESOLUTION_OPTION,
+    TEXT_LANGUAGE_OPTION, VSYNC_OPTION,
 };
 use resonance_content::options;
 use resonance_game::menu::customize::{Customize, Focus, VISIBLE_OPTIONS};
@@ -25,15 +26,6 @@ pub(super) fn sample_color_center(from: &Customize, to: &Customize, alpha: f32) 
     } else {
         center
     }
-}
-
-fn resolution_label(size: [u32; 2], native: Option<[u32; 2]>) -> String {
-    let suffix = if native == Some(size) {
-        " (Native)"
-    } else {
-        ""
-    };
-    format!("{} x {}{suffix}", size[0], size[1])
 }
 
 impl Drawing<'_> {
@@ -84,13 +76,13 @@ impl Drawing<'_> {
         Ok([330., 74. + (selected - first) as f32 * 26.])
     }
 
-    fn keymap(&mut self, menu: &Menu) -> Result<[f32; 2]> {
+    fn keymap(&mut self, state: &Customize, data: &options::Document) -> Result<[f32; 2]> {
         use resonance_content::input::{Keymap, StandardAction as A};
         use resonance_game::menu::customize::VISIBLE_KEYMAP_ACTIONS;
-        let state = &menu.customize;
+        let label = |key: &str| menu_label(&data.labels, key);
         self.opacity = 255;
         self.offset = [0.; 2];
-        self.heading("Keymap")?;
+        self.heading(data.option_name(6))?;
         self.framed([16., 60., 604., 278.], true)?;
         let first = state.keymap_first();
         for (offset, action) in A::ALL
@@ -103,7 +95,13 @@ impl Drawing<'_> {
             if action as usize == state.button {
                 self.highlight([24., y, 588., 26.], 255);
             }
-            self.fitted_text(action.label(), [40., y + 3.], [14., 20.], 280., GOLD)?;
+            self.fitted_text(
+                label(action.label_key())?,
+                [40., y + 3.],
+                [14., 20.],
+                280.,
+                GOLD,
+            )?;
             self.binding_icons(
                 state.draft.keymap.get(action).iter(),
                 "/",
@@ -121,7 +119,7 @@ impl Drawing<'_> {
         self.framed([16., 344., 604., 84.], true)?;
         if let Some(capture) = &state.capture {
             self.fitted_text(
-                "Release the opener. Hold one input, then release.",
+                label("keymap_capture")?,
                 [28., 352.],
                 [16., 20.],
                 580.,
@@ -130,18 +128,18 @@ impl Drawing<'_> {
             self.binding_icons(capture.inputs(), "+", [28., 386.], 28., 600.)?;
         } else {
             let navigation = Keymap::default();
-            for (action, label, x, right) in [
-                (A::Confirm, "Record", 28., 160.),
-                (A::Alternate, "Clear", 176., 302.),
-                (A::Menu, "Defaults", 320., 464.),
-                (A::Cancel, "Back", 484., 608.),
+            for (action, key, x, right) in [
+                (A::Confirm, "keymap_record", 28., 160.),
+                (A::Alternate, "keymap_clear", 176., 302.),
+                (A::Menu, "keymap_defaults", 320., 464.),
+                (A::Cancel, "keymap_back", 484., 608.),
             ] {
-                self.input_hint(&navigation, action, label, [x, 352.], right)?;
+                self.input_hint(&navigation, action, label(key)?, [x, 352.], right)?;
             }
             let message = state
                 .binding_message
                 .as_deref()
-                .unwrap_or("Select an action to change its binding.");
+                .unwrap_or(label("keymap_select")?);
             for (line, text) in self
                 .wrap_notice(message, 14., 576.)?
                 .iter()
@@ -155,11 +153,21 @@ impl Drawing<'_> {
     }
     pub(super) fn customize(&mut self, menu: &Menu) -> Result<[f32; 2]> {
         let state = &menu.customize;
+        let data = &menu.customize_data()?.document;
         if state.focus == Focus::Controls {
-            return self.keymap(menu);
+            return self.keymap(state, data);
         }
         let settings = &state.draft;
-        let data = &menu.customize_data()?.document;
+        let count = state.option_count();
+        let label = |key: &str| menu_label(&data.labels, key);
+        let resolution_label = |size: [u32; 2]| -> Result<String> {
+            let [w, h] = size;
+            Ok(if state.native_resolution() == Some(size) {
+                format!("{w} x {h} ({})", label("display_native")?)
+            } else {
+                format!("{w} x {h}")
+            })
+        };
         let fade = u32::from(state.transition.page_fade);
         let opacity = 255 - state.transition.page_fade;
         let left = -((fade * 612 / 256) as f32);
@@ -172,20 +180,21 @@ impl Drawing<'_> {
         self.frame([396., 16., 224., 32.])?;
         for (index, key) in ["cancel", "default"].into_iter().enumerate() {
             let x = 408. + index as f32 * 100.;
-            if state.row == CUSTOMIZE_OPTIONS && state.defaults == (index == 1) {
+            if state.row == count && state.defaults == (index == 1) {
                 self.highlight([x, 20., if index == 0 { 80. } else { 100. }, 24.], 255);
             }
-            self.text(menu_label(&data.labels, key)?, [x, 20.], 20., WHITE)?;
+            self.fitted_text(label(key)?, [x, 20.], [20., 24.], 98., WHITE)?;
         }
         self.offset = [left, 0.];
         self.framed([16., 60., 604., 238.], true)?;
-        if state.row != CUSTOMIZE_OPTIONS {
+        if state.row != count {
             let y = 62. + (state.row - state.first) as f32 * 26.;
             self.highlight(
                 [
                     32.,
                     y,
-                    self.text_width(data.option_name(state.row), 20.)?.min(276.),
+                    self.text_width(data.option_name(state.option_id(state.row)), 20.)?
+                        .min(276.),
                     24.,
                 ],
                 255,
@@ -196,8 +205,9 @@ impl Drawing<'_> {
             .primary
             .rows(state.first, state.scroll, VISIBLE_OPTIONS, 1, 26);
         let starts = self.vertex_counts();
-        for (index, row) in (rows.first..CUSTOMIZE_OPTIONS).take(rows.count).enumerate() {
+        for (index, row) in (rows.first..count).take(rows.count).enumerate() {
             let y = 62. + index as f32 * 26. - rows.offset;
+            let row = state.option_id(row);
             self.fitted_text(data.option_name(row), [32., y], [20., 24.], 276., GOLD)?;
             let mut x = 320.;
             match row {
@@ -250,33 +260,48 @@ impl Drawing<'_> {
                     self.opacity = opacity;
                 }
                 GRAPHICS_BACKEND_OPTION => {
-                    let suffix = if state.backend_choices().contains(&settings.graphics_backend) {
-                        ""
+                    let backend = label(settings.graphics_backend.label_key())?;
+                    let unavailable;
+                    let text = if state.backend_choices().contains(&settings.graphics_backend) {
+                        backend
                     } else {
-                        " (unavailable)"
+                        unavailable = format!("{backend} ({})", label("backend_unavailable")?);
+                        &unavailable
                     };
+                    self.fitted_text(text, [x, y], [20., 24.], 292., WHITE)?;
+                }
+                ANTI_ALIASING_OPTION => {
                     self.fitted_text(
-                        &format!("{}{suffix}", settings.graphics_backend.label()),
+                        label(settings.anti_aliasing.label_key())?,
                         [x, y],
                         [20., 24.],
                         292.,
                         WHITE,
                     )?;
                 }
-                ANTI_ALIASING_OPTION => {
-                    self.text(settings.anti_aliasing.label(), [x, y], 20., WHITE)?;
-                }
                 DISPLAY_MODE_OPTION => {
-                    self.text(
-                        &format!("< {} >", state.display_mode().label()),
-                        [x, y],
-                        20.,
-                        WHITE,
-                    )?;
+                    let mode = label(state.display_mode().label_key())?;
+                    self.fitted_text(&format!("< {mode} >"), [x, y], [20., 24.], 292., WHITE)?;
+                }
+                TEXT_LANGUAGE_OPTION | AUDIO_LANGUAGE_OPTION => {
+                    let (mut label, id) = if row == TEXT_LANGUAGE_OPTION {
+                        (state.text_language_label(), &settings.text_language)
+                    } else {
+                        (state.audio_language_label(), &settings.audio_language)
+                    };
+                    // A font can map unsupported characters to its replacement
+                    // glyph until the selected language's own font is loaded.
+                    if !label.chars().all(|ch| self.font.covers(ch)) {
+                        bevy::log::warn_once!(
+                            "Cannot draw language name {label:?}. Showing the language ID."
+                        );
+                        label = id;
+                    }
+                    self.fitted_text(&format!("< {label} >"), [x, y], [20., 24.], 292., WHITE)?;
                 }
                 RESOLUTION_OPTION => {
                     self.fitted_text(
-                        &resolution_label(settings.resolution, state.native_resolution()),
+                        &resolution_label(settings.resolution)?,
                         [x, y],
                         [20., 24.],
                         292.,
@@ -322,7 +347,7 @@ impl Drawing<'_> {
         if state.first > 0 {
             self.scroll_arrow(SCROLL_UP, [296., 52.])?;
         }
-        if state.first + VISIBLE_OPTIONS < CUSTOMIZE_OPTIONS {
+        if state.first + VISIBLE_OPTIONS < count {
             self.scroll_arrow(SCROLL_DOWN, [296., 282.])?;
         }
 
@@ -513,48 +538,33 @@ impl Drawing<'_> {
                     }
                 }
                 6 => {
-                    self.text("Keymap", [32., 316.], 24., GOLD)?;
-                    self.text(
-                        "Assign keyboard keys, buttons, D-pad and stick directions.",
+                    self.fitted_text(data.option_name(6), [32., 316.], [24.; 2], 576., GOLD)?;
+                    self.fitted_text(
+                        data.option_description(6),
                         [32., 350.],
-                        18.,
-                        WHITE,
-                    )?;
-                    self.text(
-                        "Arte combos are assigned separately in the Artes list.",
-                        [32., 384.],
-                        18.,
+                        [18., 24.],
+                        576.,
                         WHITE,
                     )?;
                 }
                 GRAPHICS_BACKEND_OPTION => {
-                    let active = state
-                        .active_backend
-                        .map_or("Unknown", |backend| backend.label());
-                    self.text(
-                        &format!("Currently running: {active}"),
-                        [32., 316.],
-                        18.,
-                        WHITE,
-                    )?;
-                    self.text(
-                        "Restart the game to apply backend changes.",
-                        [32., 344.],
-                        18.,
-                        WHITE,
-                    )?;
-                    self.text(
-                        if state.backend_override {
-                            "WGPU_BACKEND overrides this setting."
-                        } else {
-                            "Changes save when you leave Customize."
-                        },
-                        [32., 372.],
-                        18.,
-                        WHITE,
-                    )?;
+                    let active = match state.active_backend {
+                        Some(backend) => label(backend.label_key())?,
+                        None => label("backend_unknown")?,
+                    };
+                    let status = label("backend_current")?.replace("%s", active);
+                    let help = label(if state.backend_override {
+                        "backend_override"
+                    } else {
+                        "backend_saved"
+                    })?;
+                    let text = format!(
+                        "{status}\n{}\n{help}",
+                        data.option_description(GRAPHICS_BACKEND_OPTION)
+                    );
+                    self.fitted_text(&text, [32., 316.], [18., 24.], 576., WHITE)?;
                 }
-                CUSTOMIZE_OPTIONS => self.text(
+                row if row == count => self.fitted_text(
                     menu_label(
                         &data.labels,
                         if state.defaults {
@@ -564,10 +574,17 @@ impl Drawing<'_> {
                         },
                     )?,
                     [32., 316.],
-                    20.,
+                    [20., 24.],
+                    576.,
                     WHITE,
                 )?,
-                _ => self.text(data.option_description(state.row), [32., 316.], 20., WHITE)?,
+                _ => self.fitted_text(
+                    data.option_description(state.option_id(state.row)),
+                    [32., 316.],
+                    [20., 24.],
+                    576.,
+                    WHITE,
+                )?,
             }
         }
         if matches!(state.focus, Focus::Colors | Focus::Volume | Focus::Controls) {
@@ -584,7 +601,10 @@ impl Drawing<'_> {
             let applied = choices
                 .iter()
                 .position(|value| *value == settings.graphics_backend);
-            let labels: Vec<_> = choices.iter().map(|mode| mode.label().to_owned()).collect();
+            let labels: Vec<_> = choices
+                .iter()
+                .map(|mode| label(mode.label_key()).map(str::to_owned))
+                .collect::<Result<_>>()?;
             cursor = self.customize_choices(&labels, selected, applied)?;
         }
         if let Focus::AntiAliasing { choice } = state.focus {
@@ -596,7 +616,10 @@ impl Drawing<'_> {
             let applied = choices
                 .iter()
                 .position(|value| *value == settings.anti_aliasing);
-            let labels: Vec<_> = choices.iter().map(|mode| mode.label().to_owned()).collect();
+            let labels: Vec<_> = choices
+                .iter()
+                .map(|mode| label(mode.label_key()).map(str::to_owned))
+                .collect::<Result<_>>()?;
             cursor = self.customize_choices(&labels, selected, applied)?;
         }
         if let Focus::Resolution { choice } = state.focus {
@@ -610,8 +633,9 @@ impl Drawing<'_> {
                 .position(|value| *value == settings.resolution);
             let labels: Vec<_> = choices
                 .iter()
-                .map(|size| resolution_label(*size, state.native_resolution()))
-                .collect();
+                .copied()
+                .map(resolution_label)
+                .collect::<Result<_>>()?;
             cursor = self.customize_choices(&labels, selected, applied)?;
         }
         if let Focus::DisplayConfirmation {
@@ -620,11 +644,20 @@ impl Drawing<'_> {
             ..
         } = state.focus
         {
-            cursor = self.popup_layout(
-                &format!("Keep these display settings?\n{}: {} x {}\nReverting in {remaining_secs} seconds.",
-                    state.display_mode().label(), settings.resolution[0], settings.resolution[1]),
-                Some(keep), 255, None, Some(["Keep", "Revert"]),
-            )?.context("display confirmation has no choices")?;
+            let question = data.confirmation("display")?;
+            let mode = label(state.display_mode().label_key())?;
+            let [w, h] = settings.resolution;
+            let timeout = label("display_timeout")?.replace("%d", &remaining_secs.to_string());
+            let text = format!("{question}\n{mode}  {w} x {h}\n{timeout}");
+            cursor = self
+                .popup_layout(
+                    &self.wrap_notice(&text, 24., 600.)?.join("\n"),
+                    Some(keep),
+                    255,
+                    None,
+                    Some([label("display_keep")?, label("display_revert")?]),
+                )?
+                .context("display confirmation has no choices")?;
         }
         if let Focus::ForgetArtes { yes } = state.focus {
             cursor = self
@@ -648,13 +681,10 @@ impl Drawing<'_> {
 #[ignore = "requires current menu artwork/options; CPU drawing only"]
 fn named_options_render_every_editor_and_modded_confirmation() -> Result<()> {
     use super::test_support::Fixture;
+    use resonance_content::localization::{Language, TextLanguage};
     use resonance_content::options::{self, Document};
     let fixture = Fixture::load()?;
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-    let mut doc: Document =
-        resonance_content::library::Library::open_paths(std::path::Path::new(&root), &[])?
-            .snapshot()
-            .json(options::PATH, resonance_content::preparation::JSON_LIMIT)?;
+    let mut doc: Document = fixture.files.json(options::PATH)?;
     doc.options.get_mut("combined_battles").unwrap().name = "Nearby Battles".into();
     doc.confirmations
         .insert("forget_artes".into(), "Forget both kinds?".into());
@@ -682,7 +712,26 @@ fn named_options_render_every_editor_and_modded_confirmation() -> Result<()> {
         "revealing a preview glyph held the sliding heading"
     );
     menu.customize.transition = Default::default();
-    for row in 0..CUSTOMIZE_OPTIONS {
+    // A mod label may require a font that is only available after switching.
+    menu.customize.set_languages(
+        &[
+            Language::English.into(),
+            TextLanguage {
+                id: "custom".into(),
+                label: "🙂".into(),
+            },
+        ],
+        &[
+            Language::English.into(),
+            TextLanguage {
+                id: "japanese".into(),
+                label: "Japanese".into(),
+            },
+        ],
+    );
+    menu.customize.draft.text_language = "custom".into();
+    menu.customize.draft.audio_language = "japanese".into();
+    for row in 0..menu.customize.option_count() {
         menu.customize.row = row;
         menu.customize.first = row.saturating_sub(8);
         fixture.drawing(0).customize(&menu)?;
