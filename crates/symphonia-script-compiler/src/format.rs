@@ -1,19 +1,23 @@
 use crate::{
     Diagnostic,
-    syntax::{Kind, lex, parse},
+    syntax::{Cursor, Kind, lex},
 };
 
 /// Normalize indentation and spacing while preserving every comment and text
 /// literal. The formatter first parses, so invalid input is never rewritten.
 pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
-    parse(file, source)?;
+    let tokens = lex(file, source)?;
+    let mut input = Cursor::new(&tokens);
+    let scenario = input.authored_entry()?.is_none();
+    if scenario {
+        crate::scenario::validate_syntax(input)?;
+    }
     let mut output = String::new();
     let mut indent = 0usize;
     let mut parentheses = 0usize;
     let mut brackets = 0usize;
     let mut previous = String::new();
     let mut line_start = true;
-    let tokens = lex(file, source)?;
     for (index, token) in tokens.iter().enumerate() {
         let text = match &token.kind {
             Kind::End => break,
@@ -40,7 +44,7 @@ pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
         let tight_before = matches!(text.as_str(), ";" | "," | ")" | "]" | "::" | "." | ":")
             || text == "(" && !matches!(previous.as_str(), "if" | "while" | "match")
             || text == "[" && !matches!(previous.as_str(), "=" | ":" | "return");
-        let tight_after = matches!(previous.as_str(), "(" | "[" | "::" | "." | "!" | "");
+        let tight_after = matches!(previous.as_str(), "(" | "[" | "::" | "." | "!" | "~" | "");
         if !tight_before && !tight_after && !output.ends_with([' ', '\n']) {
             output.push(' ');
         }
@@ -70,6 +74,10 @@ pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
                 output.push('\n');
                 line_start = true;
             }
+            ":" if scenario && parentheses == 0 && brackets == 0 => {
+                output.push('\n');
+                line_start = true;
+            }
             _ => {}
         }
         previous = text;
@@ -78,10 +86,14 @@ pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
         output.pop();
     }
     output.push('\n');
-    Ok(output)
+    Ok(if scenario {
+        crate::scenario::wrap_calls(&output)
+    } else {
+        output
+    })
 }
 
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     let mut text = String::from("\"");
     for character in value.chars() {
         match character {

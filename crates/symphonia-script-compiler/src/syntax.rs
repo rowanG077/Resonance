@@ -103,14 +103,14 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
             }
             (Kind::Number(rest[..length].into()), length)
         } else if let Some(symbol) = [
-            "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "..", "+=", "-=",
-            "*=", "/=",
+            "<<=", ">>=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "..",
+            "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--",
         ]
         .into_iter()
         .find(|v| rest.starts_with(v))
         {
             (Kind::Symbol(symbol.into()), symbol.len())
-        } else if "{}[](),;:.=+-*/%!<>|&^".contains(ch) {
+        } else if "{}[](),;:.=+-*/%!<>|&^~".contains(ch) {
             (Kind::Symbol(ch.to_string()), 1)
         } else {
             return Err(at.error("expected ASCII identifier or punctuation"));
@@ -140,6 +140,8 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TypeRef {
     Named(String),
+    List(Box<TypeRef>),
+    Map(Box<TypeRef>),
     Array(Box<TypeRef>, u16),
     Optional(Box<TypeRef>),
     Task(Option<Box<TypeRef>>),
@@ -200,6 +202,7 @@ pub(crate) enum Pattern {
     Wildcard,
     Bool(bool),
     Integer(String),
+    Text(String),
     Variant(String, Vec<String>),
 }
 #[derive(Clone, Debug)]
@@ -259,73 +262,109 @@ pub(crate) struct Module {
     pub messages: Vec<Message>,
 }
 
-pub(crate) fn parse(file: &str, source: &str) -> Result<Module, Diagnostic> {
-    parser(file, source)?.module()
+impl Module {
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = (&str, bool, &Location)> {
+        self.records
+            .iter()
+            .map(|v| (v.name.as_str(), v.public, &v.at))
+            .chain(
+                self.enums
+                    .iter()
+                    .map(|v| (v.name.as_str(), v.public, &v.at)),
+            )
+            .chain(
+                self.bindings
+                    .iter()
+                    .map(|v| (v.name.as_str(), v.public, &v.value.at)),
+            )
+            .chain(
+                self.functions
+                    .iter()
+                    .map(|v| (v.name.as_str(), v.public, &v.at)),
+            )
+            .chain(
+                self.messages
+                    .iter()
+                    .map(|v| (v.name.as_str(), v.public, &v.at)),
+            )
+    }
 }
 
-fn parser(file: &str, source: &str) -> Result<Parser, Diagnostic> {
-    let tokens = lex(file, source)?
-        .into_iter()
-        .filter(|t| !matches!(t.kind, Kind::Comment(_)))
-        .collect();
-    Ok(Parser { tokens, index: 0 })
+pub(crate) fn parse(file: &str, source: &str) -> Result<Module, Diagnostic> {
+    let tokens = lex(file, source)?;
+    let mut input = Cursor::new(&tokens);
+    let kind = input.header()?;
+    input.module(kind)
 }
-struct Parser {
-    tokens: Vec<Token>,
-    index: usize,
+
+/// Both grammars consume significant tokens from the original lexer output.
+/// Formatting still has access to comments and unsplit shift operators.
+pub(crate) struct Cursor<'a> {
+    remaining: &'a [Token],
+    closing_angle: Option<Token>,
 }
-impl Parser {
-    fn header(&mut self) -> Result<ScriptKind, Diagnostic> {
-        if !self.take("script") {
-            return Err(self
-                .token()
-                .at
-                .error("expected 'script field;', 'script model;' or 'script library;'; script declaration must precede imports and definitions"));
-        }
-        let kind = match self.name()?.as_str() {
-            "field" => ScriptKind::Field,
-            "model" => ScriptKind::Model,
-            "library" => ScriptKind::Library,
-            _ => {
-                return Err(self.tokens[self.index - 1]
-                    .at
-                    .error("unknown script kind; expected field, model or library"));
-            }
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(tokens: &'a [Token]) -> Self {
+        let mut input = Self {
+            remaining: tokens,
+            closing_angle: None,
         };
-        self.expect(";")?;
-        Ok(kind)
+        input.skip_comments();
+        input
     }
-    fn token(&self) -> &Token {
-        &self.tokens[self.index]
+    fn skip_comments(&mut self) {
+        while matches!(
+            self.remaining.first().map(|t| &t.kind),
+            Some(Kind::Comment(_))
+        ) {
+            self.remaining = &self.remaining[1..];
+        }
     }
-    fn take(&mut self, value: &str) -> bool {
+    pub(crate) fn token(&self) -> &Token {
+        self.closing_angle.as_ref().unwrap_or(&self.remaining[0])
+    }
+    pub(crate) fn at(&self) -> &Location {
+        &self.token().at
+    }
+    pub(crate) fn ahead_is(&self, distance: usize, value: &str) -> bool {
+        std::iter::once(self.token())
+            .chain(
+                self.remaining[1..]
+                    .iter()
+                    .filter(|t| !matches!(t.kind, Kind::Comment(_))),
+            )
+            .nth(distance)
+            .is_some_and(|t| t.is(value))
+    }
+    pub(crate) fn advance(&mut self) {
+        self.closing_angle = None;
+        self.remaining = &self.remaining[1..];
+        self.skip_comments();
+    }
+    pub(crate) fn take(&mut self, value: &str) -> bool {
         if self.token().is(value) {
-            self.index += 1;
+            self.advance();
             true
         } else {
             false
         }
     }
-    fn expect(&mut self, value: &str) -> Result<(), Diagnostic> {
-        if value == ">" && self.token().is(">>") {
-            self.tokens[self.index].kind = Kind::Symbol(">".into());
-            return Ok(());
-        }
+    pub(crate) fn expect(&mut self, value: &str) -> Result<(), Diagnostic> {
         if self.take(value) {
             Ok(())
         } else {
-            Err(self.token().at.error(format!("expected '{value}'")))
+            Err(self.at().error(format!("expected '{value}'")))
         }
     }
-    fn name(&mut self) -> Result<String, Diagnostic> {
-        if let Kind::Word(value) = self.token().kind.clone() {
-            self.index += 1;
-            Ok(value)
-        } else {
-            Err(self.token().at.error("expected identifier"))
-        }
+    pub(crate) fn name(&mut self) -> Result<String, Diagnostic> {
+        let Kind::Word(name) = &self.token().kind else {
+            return Err(self.at().error("expected identifier"));
+        };
+        let name = name.clone();
+        self.advance();
+        Ok(name)
     }
-    fn path(&mut self) -> Result<String, Diagnostic> {
+    pub(crate) fn path(&mut self) -> Result<String, Diagnostic> {
         let mut result = self.name()?;
         while self.take("::") {
             result.push_str("::");
@@ -333,29 +372,82 @@ impl Parser {
         }
         Ok(result)
     }
+    fn type_end(&mut self) -> Result<(), Diagnostic> {
+        if self.token().is(">>") {
+            self.closing_angle = Some(Token {
+                kind: Kind::Symbol(">".into()),
+                at: self.at().clone(),
+            });
+            Ok(())
+        } else {
+            self.expect(">")
+        }
+    }
+    fn header(&mut self) -> Result<ScriptKind, Diagnostic> {
+        if !self.take("script") {
+            return Err(self.at().error("expected 'script field;', 'script model;', 'script library;' or 'script scenario;'; script declaration must precede imports and definitions"));
+        }
+        let token = self.token();
+        let Kind::Word(name) = &token.kind else {
+            return Err(token.at.error("expected identifier"));
+        };
+        let kind = match name.as_str() {
+            "assets" => ScriptKind::Assets,
+            "field" => ScriptKind::Field,
+            "model" => ScriptKind::Model,
+            "library" => ScriptKind::Library,
+            "scenario" => ScriptKind::Scenario,
+            _ => {
+                return Err(token
+                    .at
+                    .error("unknown script kind; expected field, model, library or scenario"));
+            }
+        };
+        self.advance();
+        self.expect(";")?;
+        Ok(kind)
+    }
+    /// A scenario continues from the common header using its own bytecode grammar.
+    pub(crate) fn authored_entry(&mut self) -> Result<Option<Module>, Diagnostic> {
+        let kind = self.header()?;
+        if kind == ScriptKind::Scenario {
+            Ok(None)
+        } else {
+            self.module(kind).map(Some)
+        }
+    }
     fn ty(&mut self) -> Result<TypeRef, Diagnostic> {
         if self.take("[") {
             let item = self.ty()?;
             self.expect(";")?;
             let Kind::Number(length) = self.token().kind.clone() else {
-                return Err(self.token().at.error("expected fixed array length"));
+                return Err(self.at().error("expected fixed array length"));
             };
             let length = length
                 .parse::<u16>()
-                .map_err(|_| self.token().at.error("array length must fit u16"))?;
-            self.index += 1;
+                .map_err(|_| self.at().error("array length must fit u16"))?;
+            self.advance();
             self.expect("]")?;
             return Ok(TypeRef::Array(Box::new(item), length));
         }
         let name = self.path()?;
+        if matches!(name.as_str(), "List" | "Map") && self.take("<") {
+            let element = self.ty()?;
+            self.type_end()?;
+            return Ok(if name == "List" {
+                TypeRef::List(Box::new(element))
+            } else {
+                TypeRef::Map(Box::new(element))
+            });
+        }
         if name == "Option" && self.take("<") {
             let inner = self.ty()?;
-            self.expect(">")?;
+            self.type_end()?;
             Ok(TypeRef::Optional(Box::new(inner)))
         } else if name == "Task" {
             let result = if self.take("<") {
                 let result = self.ty()?;
-                self.expect(">")?;
+                self.type_end()?;
                 Some(Box::new(result))
             } else {
                 None
@@ -365,9 +457,9 @@ impl Parser {
             Ok(TypeRef::Named(name))
         }
     }
-    fn module(mut self) -> Result<Module, Diagnostic> {
+    fn module(&mut self, kind: ScriptKind) -> Result<Module, Diagnostic> {
         let mut module = Module {
-            kind: self.header()?,
+            kind,
             imports: Vec::new(),
             bindings: Vec::new(),
             functions: Vec::new(),
@@ -376,7 +468,7 @@ impl Parser {
             messages: Vec::new(),
         };
         while !matches!(self.token().kind, Kind::End) {
-            let at = self.token().at.clone();
+            let at = self.at().clone();
             if self.token().is("script") {
                 return Err(
                     at.error("script kind may only be declared once, at the top of the file")
@@ -414,12 +506,9 @@ impl Parser {
                     }
                     self.expect("=")?;
                     let Kind::Text(text) = self.token().kind.clone() else {
-                        return Err(self
-                            .token()
-                            .at
-                            .error("message template requires a text literal"));
+                        return Err(self.at().error("message template requires a text literal"));
                     };
-                    self.index += 1;
+                    self.advance();
                     self.expect(";")?;
                     module.messages.push(Message {
                         name,
@@ -494,9 +583,9 @@ impl Parser {
                     let tag = if self.take("=") {
                         let negative = self.take("-");
                         let Kind::Number(value) = self.token().kind.clone() else {
-                            return Err(self.token().at.error("expected integer discriminant"));
+                            return Err(self.at().error("expected integer discriminant"));
                         };
-                        self.index += 1;
+                        self.advance();
                         Some(if negative { format!("-{value}") } else { value })
                     } else {
                         None
@@ -558,7 +647,7 @@ impl Parser {
         Ok(statements)
     }
     fn statement(&mut self) -> Result<Statement, Diagnostic> {
-        let at = self.token().at.clone();
+        let at = self.at().clone();
         let kind = if self.take("defer") {
             StatementKind::Defer(self.block()?)
         } else if self.token().is("{") {
@@ -632,12 +721,15 @@ impl Parser {
                     Pattern::Bool(false)
                 } else if self.take("-") {
                     let Kind::Number(number) = self.token().kind.clone() else {
-                        return Err(self.token().at.error("expected integer pattern"));
+                        return Err(self.at().error("expected integer pattern"));
                     };
-                    self.index += 1;
+                    self.advance();
                     Pattern::Integer(format!("-{number}"))
+                } else if let Kind::Text(text) = self.token().kind.clone() {
+                    self.advance();
+                    Pattern::Text(text)
                 } else if let Kind::Number(number) = self.token().kind.clone() {
-                    self.index += 1;
+                    self.advance();
                     Pattern::Integer(number)
                 } else {
                     let name = self.path()?;
@@ -673,7 +765,7 @@ impl Parser {
                 .into_iter()
                 .find(|op| self.token().is(op))
             {
-                self.index += 1;
+                self.advance();
                 let value = self.expr(0)?;
                 self.expect(";")?;
                 StatementKind::Assign(expr, op.into(), value)
@@ -685,12 +777,12 @@ impl Parser {
         Ok(Statement { kind, at })
     }
     fn expr(&mut self, minimum: u8) -> Result<Expr, Diagnostic> {
-        let at = self.token().at.clone();
-        let mut left = if self.token().is("-") || self.token().is("!") {
+        let at = self.at().clone();
+        let mut left = if self.token().is("-") || self.token().is("!") || self.token().is("~") {
             let Kind::Symbol(op) = self.token().kind.clone() else {
                 unreachable!()
             };
-            self.index += 1;
+            self.advance();
             Expr {
                 kind: Expression::Unary(op, Box::new(self.expr(12)?)),
                 at,
@@ -728,14 +820,14 @@ impl Parser {
             let token = self.token().clone();
             match token.kind {
                 Kind::Number(value) => {
-                    self.index += 1;
+                    self.advance();
                     Expr {
                         kind: Expression::Number(value),
                         at,
                     }
                 }
                 Kind::Text(value) => {
-                    self.index += 1;
+                    self.advance();
                     Expr {
                         kind: Expression::Text(value),
                         at,
@@ -747,10 +839,8 @@ impl Parser {
                         Expression::Bool(name == "true")
                     } else if self.token().is("(") {
                         Expression::Call(name, self.arguments()?)
-                    } else if self.token().is("{")
-                        && self.tokens.get(self.index + 2).is_some_and(|t| t.is(":"))
-                    {
-                        self.index += 1;
+                    } else if self.token().is("{") && self.ahead_is(2, ":") {
+                        self.advance();
                         let mut fields = Vec::new();
                         while !self.take("}") {
                             let field = self.name()?;
@@ -794,7 +884,7 @@ impl Parser {
                 break;
             }
             let op = op.to_owned();
-            self.index += 1;
+            self.advance();
             let right = self.expr(precedence + 1)?;
             left = Expr {
                 at: left.at.clone(),
