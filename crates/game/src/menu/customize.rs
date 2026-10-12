@@ -1,10 +1,11 @@
 use super::*;
+use resonance_content::localization::TextLanguage;
 use resonance_content::menu_data::{
-    ANTI_ALIASING_OPTION, AntiAliasing, COMBINED_BATTLES_OPTION, CUSTOMIZE_OPTIONS,
-    CustomizeSettings, DISPLAY_MODE_OPTION, DISPLAY_RESOLUTIONS, DisplayMode,
+    ANTI_ALIASING_OPTION, AUDIO_LANGUAGE_OPTION, AntiAliasing, COMBINED_BATTLES_OPTION,
+    CUSTOMIZE_OPTIONS, CustomizeSettings, DISPLAY_MODE_OPTION, DISPLAY_RESOLUTIONS, DisplayMode,
     EXPERIMENTAL_HIGH_FPS_OPTION, FLEXIBLE_BATTLE_PARTY_OPTION, GRAPHICS_BACKEND_OPTION,
     GraphicsBackend, LEARN_BOTH_ARTE_PATHS_OPTION, LEARN_ELEMENTAL_ARTES_OPTION, RESOLUTION_OPTION,
-    VSYNC_OPTION,
+    TEXT_LANGUAGE_OPTION, VSYNC_OPTION,
 };
 use resonance_content::options;
 use symphonia_constants::ServiceCue;
@@ -53,6 +54,10 @@ pub struct Customize {
     #[serde(flatten)]
     pub transition: super::Transition,
     pub draft: CustomizeSettings,
+    #[serde(skip)]
+    text_languages: LanguageChoices,
+    #[serde(skip)]
+    audio_languages: LanguageChoices,
     /// Session-only host shortcut, shown and cycled without changing saved settings.
     #[serde(skip)]
     pub display_mode_override: Option<DisplayMode>,
@@ -92,7 +97,64 @@ pub struct Customize {
     #[serde(skip)]
     pub preview_opacity: u8,
 }
+#[derive(Clone, Debug, Default)]
+struct LanguageChoices(Arc<[TextLanguage]>);
+impl LanguageChoices {
+    fn visible(&self) -> bool {
+        self.0.len() > 1
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        self.0.iter().position(|language| language.id == id)
+    }
+
+    fn label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.index(id).map_or(id, |index| &self.0[index].label)
+    }
+
+    fn cycle(&self, id: &mut String, left: bool) {
+        let index = cycle(self.index(id).unwrap_or(0), left, self.0.len());
+        id.clone_from(&self.0[index].id);
+    }
+
+    // Keep preferences for other libraries when a selector is hidden or
+    // the configured default is unavailable in this one.
+    fn check_default(&self, id: &mut String, original: &str) {
+        if !self.visible() || self.index(id).is_none() {
+            original.clone_into(id);
+        }
+    }
+}
 impl Customize {
+    pub fn set_languages(&mut self, text: &[TextLanguage], audio: &[TextLanguage]) {
+        self.text_languages = LanguageChoices(text.into());
+        self.audio_languages = LanguageChoices(audio.into());
+    }
+
+    pub fn text_language_label(&self) -> &str {
+        self.text_languages.label(&self.draft.text_language)
+    }
+
+    pub fn audio_language_label(&self) -> &str {
+        self.audio_languages.label(&self.draft.audio_language)
+    }
+
+    /// The Cancel/Default actions follow the last available option.
+    pub fn option_count(&self) -> usize {
+        CUSTOMIZE_OPTIONS
+            + usize::from(self.text_languages.visible())
+            + usize::from(self.audio_languages.visible())
+    }
+
+    /// Audio occupies the first optional row when text has no selector.
+    pub fn option_id(&self, row: usize) -> usize {
+        if row == CUSTOMIZE_OPTIONS && !self.text_languages.visible() {
+            AUDIO_LANGUAGE_OPTION
+        } else {
+            row
+        }
+    }
+
     pub fn display_mode(&self) -> DisplayMode {
         self.display_mode_override
             .unwrap_or(self.draft.display_mode)
@@ -220,36 +282,29 @@ impl Customize {
     }
 
     /// Returns true while physical input belongs to the recorder.
-    pub fn capture_input(
+    pub(super) fn capture_input(
         &mut self,
         held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
+        labels: &std::collections::BTreeMap<String, String>,
     ) -> bool {
         let Some(capture) = &mut self.capture else {
             return false;
         };
         if let Some(chord) = capture.sample(held) {
-            let error = if chord.0.len() != 1 {
-                Some("Choose one key, button or stick direction for a standard action.".to_string())
+            let action = resonance_content::input::StandardAction::ALL[self.button];
+            let result = if chord.0.len() != 1 {
+                Err("keymap_single")
+            } else if chord.validate_shape().is_err() {
+                Err("keymap_unsupported")
             } else {
-                chord
-                    .validate_shape()
-                    .and_then(|()| {
-                        self.draft.keymap.can_assign(
-                            resonance_content::input::StandardAction::ALL[self.button],
-                            &chord.0[0],
-                        )
-                    })
-                    .err()
+                self.draft.keymap.can_assign(action, &chord.0[0])
             };
-            if let Some(error) = error {
-                self.binding_message = Some(error.clone());
-                self.binding_error = Some(error);
+            if let Err(key) = result {
+                self.binding_message = labels.get(key).cloned();
+                self.binding_error.clone_from(&self.binding_message);
             } else {
-                self.draft.keymap.assign(
-                    resonance_content::input::StandardAction::ALL[self.button],
-                    chord.0[0].clone(),
-                );
-                self.binding_message = Some("Binding assigned.".into());
+                self.draft.keymap.assign(action, chord.0[0].clone());
+                self.binding_message = labels.get("keymap_assigned").cloned();
             }
             self.capture = None;
         }
@@ -287,7 +342,7 @@ impl Customize {
 
     pub fn options_cursor(&self) -> [f32; 2] {
         let fade = u32::from(self.transition.page_fade);
-        if self.row == CUSTOMIZE_OPTIONS {
+        if self.row == self.option_count() {
             [
                 408. + f32::from(self.defaults) * 100. + (fade * 236 / 256) as f32,
                 28.,
@@ -331,6 +386,10 @@ impl Menu {
     }
     pub(super) fn open_customize(&mut self) {
         self.customize = Customize::opening(self.party().settings.preferences.clone());
+        if let Some(library) = self.resources.as_ref().and_then(|r| r.files.library()) {
+            self.customize
+                .set_languages(library.languages(), library.audio_languages());
+        }
         self.entering = Some(Page::Customize);
     }
     pub(super) fn step_customize_preview(&mut self) {
@@ -416,16 +475,13 @@ impl Menu {
         let vertical = up || down;
         match state.focus {
             Focus::Options => {
+                let count = state.option_count();
                 if vertical {
                     let old = state.row;
-                    state.row = cycle(state.row, up, CUSTOMIZE_OPTIONS + 1);
-                    if old == CUSTOMIZE_OPTIONS {
-                        state.first = if up {
-                            CUSTOMIZE_OPTIONS - VISIBLE_OPTIONS
-                        } else {
-                            0
-                        };
-                    } else if state.row < CUSTOMIZE_OPTIONS {
+                    state.row = cycle(state.row, up, count + 1);
+                    if old == count {
+                        state.first = if up { count - VISIBLE_OPTIONS } else { 0 };
+                    } else if state.row < count {
                         let first = state.first;
                         state.first = state
                             .first
@@ -436,17 +492,13 @@ impl Menu {
                     return Some(ServiceCue::Navigate);
                 }
                 if page_up || page_down {
-                    let first = if page_up {
-                        0
-                    } else {
-                        CUSTOMIZE_OPTIONS - VISIBLE_OPTIONS
-                    };
+                    let first = if page_up { 0 } else { count - VISIBLE_OPTIONS };
                     if first == state.first {
                         return None;
                     }
                     state.first = first;
                     if page_up {
-                        if state.row > VISIBLE_OPTIONS && state.row != CUSTOMIZE_OPTIONS {
+                        if state.row > VISIBLE_OPTIONS && state.row != count {
                             state.row = VISIBLE_OPTIONS - 1;
                         }
                     } else if state.row < first {
@@ -454,7 +506,7 @@ impl Menu {
                     }
                     return Some(ServiceCue::Page);
                 }
-                if state.row == CUSTOMIZE_OPTIONS {
+                if state.row == count {
                     if horizontal {
                         state.defaults = !state.defaults;
                         return Some(ServiceCue::Navigate);
@@ -469,6 +521,14 @@ impl Menu {
                         };
                         state.normalize_anti_aliasing();
                         if state.defaults {
+                            state.text_languages.check_default(
+                                &mut state.draft.text_language,
+                                &state.original.text_language,
+                            );
+                            state.audio_languages.check_default(
+                                &mut state.draft.audio_language,
+                                &state.original.audio_language,
+                            );
                             state.draft.graphics_backend =
                                 state.backend_choice(state.draft.graphics_backend);
                         }
@@ -513,8 +573,9 @@ impl Menu {
                         state.draft.display_mode = state.display_mode();
                         state.display_mode_override = None;
                     }
+                    let option = state.option_id(state.row);
                     let draft = &mut state.draft;
-                    match state.row {
+                    match option {
                         0 => {
                             let old = draft.message_speed;
                             draft.message_speed = step(old, left, 9);
@@ -539,6 +600,12 @@ impl Menu {
                         12 => draft.rumble = left,
                         VSYNC_OPTION => draft.vsync = left,
                         EXPERIMENTAL_HIGH_FPS_OPTION => draft.experimental_high_fps = left,
+                        TEXT_LANGUAGE_OPTION => {
+                            state.text_languages.cycle(&mut draft.text_language, left)
+                        }
+                        AUDIO_LANGUAGE_OPTION => {
+                            state.audio_languages.cycle(&mut draft.audio_language, left)
+                        }
                         DISPLAY_MODE_OPTION => {
                             let current = DisplayMode::ALL
                                 .iter()
@@ -706,8 +773,10 @@ impl Menu {
                 }
                 if input == Some(Alternate) {
                     let result = state.draft.keymap.clear(StandardAction::ALL[state.button]);
-                    state.binding_message = result.as_ref().err().cloned();
-                    self.notice = result.as_ref().err().cloned();
+                    state.binding_message = result
+                        .err()
+                        .and_then(|key| data.document.labels.get(key).cloned());
+                    self.notice.clone_from(&state.binding_message);
                     return Some(if result.is_ok() {
                         ServiceCue::Navigate
                     } else {
@@ -716,7 +785,7 @@ impl Menu {
                 }
                 if input == Some(Menu) {
                     state.draft.keymap = Default::default();
-                    state.binding_message = Some("Default keymap restored.".into());
+                    state.binding_message = data.document.labels.get("keymap_reset").cloned();
                     return Some(ServiceCue::Confirm);
                 }
             }
