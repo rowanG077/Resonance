@@ -226,7 +226,7 @@ fn edited_amounts_recover_through_normal_save_admission() -> anyhow::Result<()> 
     );
     assert_eq!(
         (party.battles.total, party.battles.hunting_streak),
-        (9999, 5)
+        (9999, u8::MAX)
     );
     assert_eq!(
         party.battles.deaths,
@@ -405,7 +405,25 @@ fn valid_saves_are_unchanged_and_structural_errors_still_fail() -> anyhow::Resul
     let data = super::super::tests::data();
     let original = saved(&data);
     let party = load(original.clone(), &data)?;
-    assert_eq!(serde_json::to_value(party)?, original["party"]);
+    assert_eq!(serde_json::to_value(&party)?, original["party"]);
+    let mut localized = original.clone();
+    let preset = resonance_content::menu_data::StrategyPreset {
+        name: "Défense renforcée".into(),
+        members: party
+            .members
+            .iter()
+            .map(|m| (m.character.clone(), m.strategy))
+            .collect(),
+    };
+    localized["party"]["strategy_presets"] = json!(vec![preset; 3]);
+    localized["party"]["strategy_presets"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("name");
+    assert_eq!(
+        serde_json::to_value(load(localized.clone(), &data)?)?,
+        localized["party"]
+    );
     let mut empty = original.clone();
     empty["party"]["formation"] = json!([]);
     empty["party"]["field_leader"] = json!(null);

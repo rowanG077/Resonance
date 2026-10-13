@@ -203,7 +203,7 @@ fn borrowed_strategy_page_covers_all_nine_character_masks_and_names() {
 
 #[test]
 fn confirmed_personal_and_named_preset_edits_keep_separate_persistent_authority() {
-    let (_, data, mut party) = fixture();
+    let (_, mut data, mut party) = menu_fixture::fixture();
     party.members[0].strategy = [0; 3];
     let mut state = Strategy {
         focus: Focus::Options,
@@ -262,20 +262,26 @@ fn confirmed_personal_and_named_preset_edits_keep_separate_persistent_authority(
             .unwrap()
             .changed
     );
-    assert_eq!(party.strategy_presets.as_ref().unwrap()[1].name, edited);
-    let saved: Party = serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
-    assert_eq!(saved.members[0].strategy, party.members[0].strategy);
+    // Older saves stored strings even for names matching the authored defaults.
+    let legacy = party.preset_name(&data, 0, None).unwrap().into_owned();
+    party.preset_mut(&data.strategy, 0).name = Some(legacy.clone());
+    let mut saved: Party = serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
     assert_eq!(saved.strategy_presets, party.strategy_presets);
-    let other = party.strategy_presets.as_ref().unwrap()[0].clone();
-    state
-        .step(Some(MenuAction::Menu), &mut party, &data)
-        .unwrap();
+    data.presentation.strategy.as_mut().unwrap().presets =
+        Some(["Attaque", "Défense", "Soutien"].map(String::from));
+    let presets = state.page(&saved, &data).presets().unwrap();
     assert_eq!(
-        party.strategy_presets.as_ref().unwrap()[1],
-        data.strategy_presets().unwrap()[1]
+        presets.map(|p| p.name),
+        [legacy.as_str(), &edited, "Soutien"]
     );
-    assert_eq!(party.strategy_presets.as_ref().unwrap()[0], other);
-    assert_eq!(party.members[0].strategy[0], 1);
+    state
+        .step(Some(MenuAction::Menu), &mut saved, &data)
+        .unwrap();
+    let mut expected = data.strategy_presets().unwrap();
+    expected[0].name = legacy;
+    assert_eq!(state.page(&saved, &data).presets().unwrap(), expected);
+    assert!(saved.strategy_presets.unwrap()[1].name.is_none());
+    assert_eq!(saved.members[0].strategy[0], 1);
 }
 
 #[test]
@@ -424,7 +430,9 @@ fn equipment_pages_through_reserves_and_accepts_edits_during_transitions() {
 
 #[test]
 fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
-    let (_, data, mut party) = fixture();
+    let (_, mut data, mut party) = menu_fixture::fixture();
+    let captions = data.presentation.strategy.as_mut().unwrap();
+    captions.presets.as_mut().unwrap()[0] = "Economie".into();
     let mut state = Strategy {
         focus: Focus::Presets,
         preset_opacity: 255,
@@ -447,7 +455,7 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
         );
         assert_eq!(state.rename.mode, mode);
     }
-    let original = state.rename.value.clone();
+    assert_eq!(state.rename.value, "Economie");
     state
         .step(Some(MenuAction::NextPosition), &mut party, &data)
         .unwrap();
@@ -456,6 +464,22 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
         .step(Some(MenuAction::PreviousPosition), &mut party, &data)
         .unwrap();
     assert_eq!(state.rename.position, 0);
+    state.rename.position = 6;
+    state.rename.column = 10;
+    state.rename.row = 3;
+    for action in [
+        MenuAction::NextPosition,
+        MenuAction::NextTab,
+        MenuAction::Confirm,
+    ] {
+        assert_eq!(
+            state.step(Some(action), &mut party, &data).unwrap().cue,
+            None
+        );
+        assert_eq!(state.rename.position, 6);
+        assert_eq!(state.rename.value, "Economie");
+    }
+    state.rename.position = 0;
     assert_eq!(
         state
             .step(Some(MenuAction::Details), &mut party, &data)
@@ -473,7 +497,7 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
     );
     state.step(Some(MenuAction::Up), &mut party, &data).unwrap();
     state.step(Some(MenuAction::Up), &mut party, &data).unwrap();
-    for _ in 0..7 {
+    for _ in 0..8 {
         state
             .step(Some(MenuAction::Confirm), &mut party, &data)
             .unwrap();
@@ -499,7 +523,7 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
     state
         .step(Some(MenuAction::Confirm), &mut party, &data)
         .unwrap();
-    assert_eq!(state.rename.value, original);
+    assert_eq!(state.rename.value, "Economie");
     state
         .step(Some(MenuAction::Cancel), &mut party, &data)
         .unwrap();
@@ -507,6 +531,16 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
         .step(Some(MenuAction::Confirm), &mut party, &data)
         .unwrap();
     assert_eq!(state.focus, Focus::Presets);
+    assert!(party.strategy_presets.is_none());
+    state
+        .step(Some(MenuAction::Alternate), &mut party, &data)
+        .unwrap();
+    state.rename.column = 10;
+    state.rename.row = 6;
+    let confirmed = state
+        .step(Some(MenuAction::Confirm), &mut party, &data)
+        .unwrap();
+    assert!(!confirmed.changed);
     assert!(party.strategy_presets.is_none());
 }
 
