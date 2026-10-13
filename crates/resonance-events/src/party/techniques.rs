@@ -347,7 +347,7 @@ impl Party {
                 member.ailments = Default::default();
                 true
             }
-            TechniqueUse::Revive => member.revive(30),
+            TechniqueUse::Revive { hp } => member.revive(hp.into()),
             _ => false,
         };
         let changed = if action.targets_all() {
@@ -374,6 +374,16 @@ impl Party {
 }
 
 impl Party {
+    fn arte_binding_labels(&self, member: usize) -> &BTreeMap<String, String> {
+        self.members
+            .get(member)
+            .and_then(|member| member.rules.as_ref())
+            .map_or_else(
+                || &resonance_content::menu::engine().presentation,
+                |data| &data.presentation.labels,
+            )
+    }
+
     pub fn arte_binding_owner(
         &self,
         chord: &resonance_content::input::InputChord,
@@ -409,7 +419,7 @@ impl Party {
         previous: TechniqueShortcut,
     ) -> Result<bool, String> {
         if self.arte_binding_owner(&chord) != Some(previous.clone()) {
-            return Err("The combo changed. Record it again.".into());
+            return Err(self.arte_binding_labels(member)["tech_combo_retry"].clone());
         }
         self.write_arte_binding(member, technique, chord, Some(previous))
     }
@@ -421,11 +431,15 @@ impl Party {
         replace: Option<TechniqueShortcut>,
     ) -> Result<bool, String> {
         let keymap = &self.settings.preferences.keymap;
-        chord.validate(keymap)?;
+        let labels = self.arte_binding_labels(member);
+        chord.validate_with_labels(keymap, labels)?;
         chord = chord.normalized(keymap);
-        let target = self.members.get(member).ok_or("Unknown character.")?;
+        let target = self
+            .members
+            .get(member)
+            .ok_or_else(|| labels["tech_combo_retry"].clone())?;
         if !target.active_arte(&technique) {
-            return Err("Learn this arte before assigning a combo.".into());
+            return Err(labels["tech_combo_learn"].clone());
         }
         let destination = TechniqueShortcut {
             character: target.character.clone(),
@@ -435,7 +449,7 @@ impl Party {
             && owner != destination
             && Some(owner.clone()) != replace
         {
-            return Err("This combo is assigned to another arte.".into());
+            return Err(labels["tech_combo_taken"].clone());
         }
         if target
             .arte_bindings

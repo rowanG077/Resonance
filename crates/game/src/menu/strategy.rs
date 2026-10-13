@@ -1,9 +1,11 @@
 pub use super::Input;
 use super::{MenuAction, Transition, TransitionStatus, fade_description};
 use anyhow::{Result, ensure};
-use resonance_content::menu_data::{MenuData, StrategyPreset};
+use resonance_content::menu_data::{MenuData, STRATEGY_NAME_CHARACTERS, StrategyPreset};
 use resonance_events::party::Party;
 use symphonia_constants::ServiceCue;
+
+pub const PRESET_EDIT_CELLS: usize = 7;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -70,6 +72,38 @@ pub struct NameEditor {
     pub row: usize,
 }
 
+impl NameEditor {
+    fn next_position(&mut self) -> bool {
+        if self.position >= PRESET_EDIT_CELLS - 1 || self.position >= self.value.chars().count() {
+            return false;
+        }
+        self.position += 1;
+        true
+    }
+
+    fn replace_cell(&mut self, text: &str) -> bool {
+        let mut chars = self.value.char_indices();
+        let start = chars
+            .nth(self.position)
+            .map_or(self.value.len(), |(i, _)| i);
+        let end = chars.offset();
+        if &self.value[start..end] == text {
+            return false;
+        }
+        self.value.replace_range(start..end, text);
+        // Keep longer localized defaults intact until the first actual change.
+        if let Some((end, _)) = self.value.char_indices().nth(PRESET_EDIT_CELLS) {
+            self.value.truncate(end);
+        }
+        true
+    }
+
+    fn replace(&mut self, character: char) {
+        self.replace_cell(character.encode_utf8(&mut [0; 4]));
+        self.next_position();
+    }
+}
+
 /// Outcome of a Strategy page update.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Visit {
@@ -103,18 +137,19 @@ impl<'a> Page<'a> {
         Some([self.state.group, option])
     }
     pub fn presets(self) -> Result<[StrategyPreset; 3]> {
-        match &self.party.strategy_presets {
-            Some(presets) => Ok(presets.clone()),
-            None => self.data.strategy_presets(),
-        }
+        let preset = |index| -> Result<_> {
+            Ok(StrategyPreset {
+                name: self.party.preset_name(self.data, index, None)?.into_owned(),
+                members: self.party.preset_orders(&self.data.strategy, index).clone(),
+            })
+        };
+        Ok([preset(0)?, preset(1)?, preset(2)?])
     }
     pub fn choices(self, member: usize) -> [u8; 3] {
         let member = &self.party.members[member];
         if self.state.focus.preset() {
-            self.party.strategy_presets.as_ref().map_or_else(
-                || self.data.strategy.presets[self.state.preset][&member.character],
-                |presets| presets[self.state.preset].members[&member.character],
-            )
+            self.party
+                .preset_orders(&self.data.strategy, self.state.preset)[&member.character]
         } else {
             member.strategy
         }
@@ -170,10 +205,10 @@ impl Strategy {
             self.rename.mode < 3
                 && self.rename.column <= 10
                 && self.rename.row < 9
-                && self.rename.value.is_ascii()
-                && self.rename.value.len() <= 7
-                && self.rename.position <= self.rename.value.len()
-                && self.rename.position <= 6,
+                && self.rename.value.chars().all(|ch| !ch.is_control())
+                && self.rename.value.chars().count() <= STRATEGY_NAME_CHARACTERS
+                && self.rename.position <= self.rename.value.chars().count()
+                && self.rename.position < PRESET_EDIT_CELLS,
             "invalid Strategy name editor"
         );
         if self.description_fade == 0 {
@@ -260,19 +295,20 @@ impl Strategy {
             }
             if action == Some(MenuAction::Alternate) {
                 self.rename = NameEditor {
-                    value: self.page(party, data).presets()?[self.preset].name.clone(),
+                    value: party.preset_name(data, self.preset, None)?.into_owned(),
                     ..Default::default()
                 };
                 self.focus = Rename;
                 return Ok(Some(ServiceCue::Navigate));
             }
             if action == Some(MenuAction::Menu) {
-                let defaults = data.strategy_presets()?;
-                let target = &mut party
-                    .strategy_presets
-                    .get_or_insert_with(|| defaults.clone())[self.preset];
-                *changed = *target != defaults[self.preset];
-                *target = defaults[self.preset].clone();
+                if let Some(presets) = &mut party.strategy_presets {
+                    let target = &mut presets[self.preset];
+                    let defaults = &data.strategy.presets[self.preset];
+                    *changed = target.name.is_some() || target.members != *defaults;
+                    target.name = None;
+                    target.members.clone_from(defaults);
+                }
                 return Ok(Some(ServiceCue::Confirm));
             }
             if action == Some(MenuAction::Left) || action == Some(MenuAction::Right) {
@@ -323,9 +359,6 @@ impl Strategy {
                     .ok_or_else(|| anyhow::anyhow!("invalid Strategy option"))?
                     as u8;
                 let member = page.member_index();
-                if focus.preset() && party.strategy_presets.is_none() {
-                    party.strategy_presets = Some(data.strategy_presets()?);
-                }
                 *changed = party
                     .set_strategy(
                         &data.strategy,
@@ -388,7 +421,6 @@ impl Strategy {
         data: &MenuData,
         changed: &mut bool,
     ) -> Result<Option<ServiceCue>> {
-        let original = self.page(party, data).presets()?[self.preset].name.clone();
         let edit = &mut self.rename;
         let action = input;
         if action == Some(MenuAction::Cancel) {
@@ -398,42 +430,30 @@ impl Strategy {
         }
         if action == Some(MenuAction::Confirm) {
             if edit.column < 10 {
-                let c = *data
+                let c = data
                     .strategy_text()?
                     .keyboard()?
-                    .as_bytes()
-                    .get(edit.row * 10 + edit.column)
-                    .filter(|c| c.is_ascii_graphic() || **c == b' ')
-                    .ok_or_else(|| anyhow::anyhow!("invalid Strategy keyboard character"))?
-                    as char;
-                if edit.position < edit.value.len() {
-                    edit.value.remove(edit.position);
-                }
-                edit.value.insert(edit.position, c);
-                edit.position = (edit.position + 1).min(6);
+                    .chars()
+                    .nth(edit.row * 10 + edit.column)
+                    .filter(|c| !c.is_control())
+                    .ok_or_else(|| anyhow::anyhow!("invalid Strategy keyboard character"))?;
+                edit.replace(c);
                 return Ok(Some(ServiceCue::Confirm));
             }
             return Ok(match edit.row {
-                3 if edit.position < edit.value.len() && edit.position < 6 => {
-                    edit.position += 1;
-                    Some(ServiceCue::Navigate)
-                }
+                3 => edit.next_position().then_some(ServiceCue::Navigate),
                 4 if edit.position > 0 => {
                     edit.position -= 1;
                     Some(ServiceCue::Navigate)
                 }
-                5 if edit.position < edit.value.len() => {
-                    edit.value.remove(edit.position);
-                    Some(ServiceCue::Navigate)
-                }
+                5 => edit.replace_cell("").then_some(ServiceCue::Navigate),
                 6 if edit.value.is_empty() => Some(ServiceCue::Error),
                 6 => {
-                    if party.strategy_presets.is_none() {
-                        party.strategy_presets = Some(data.strategy_presets()?);
+                    *changed = party.preset_name(data, self.preset, None)? != edit.value;
+                    if *changed {
+                        party.preset_mut(&data.strategy, self.preset).name =
+                            Some(edit.value.clone());
                     }
-                    let target = &mut party.strategy_presets.as_mut().unwrap()[self.preset];
-                    *changed = target.name != edit.value;
-                    target.name = edit.value.clone();
                     self.focus = Focus::Presets;
                     Some(ServiceCue::Confirm)
                 }
@@ -442,8 +462,10 @@ impl Strategy {
                     Some(ServiceCue::Cancel)
                 }
                 8 => {
-                    edit.value = original;
-                    edit.position = edit.position.min(edit.value.len().saturating_sub(1));
+                    edit.value = party.preset_name(data, self.preset, None)?.into_owned();
+                    edit.position = edit
+                        .position
+                        .min(edit.value.chars().count().saturating_sub(1));
                     Some(ServiceCue::Confirm)
                 }
                 _ => None,
@@ -461,12 +483,7 @@ impl Strategy {
             }
             Some(MenuAction::Down) => edit.row = (edit.row + 1) % 9,
             Some(MenuAction::NextPosition | MenuAction::NextTab) => {
-                return Ok(if edit.position < edit.value.len() && edit.position < 6 {
-                    edit.position += 1;
-                    Some(ServiceCue::Page)
-                } else {
-                    None
-                });
+                return Ok(edit.next_position().then_some(ServiceCue::Page));
             }
             Some(MenuAction::PreviousPosition | MenuAction::PreviousTab) => {
                 return Ok(if edit.position > 0 {
@@ -529,5 +546,41 @@ impl super::Menu {
                 Some(ServiceCue::Error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_preset_editor_uses_character_cells() {
+        let mut edit = NameEditor {
+            value: "Défense".into(),
+            position: 2,
+            ..Default::default()
+        };
+        edit.replace('A');
+        assert_eq!(edit.value, "DéAense");
+        assert_eq!(edit.position, 3);
+        assert!(edit.replace_cell(""));
+        assert_eq!(edit.value, "DéAnse");
+        edit.position = edit.value.chars().count();
+        assert!(!edit.replace_cell(""));
+        edit.replace('é');
+        assert_eq!(edit.value, "DéAnseé");
+        assert_eq!(edit.position, 6);
+        edit.replace('Z');
+        assert_eq!(edit.value, "DéAnseZ");
+
+        edit.value = "Economie".into();
+        edit.position = 0;
+        edit.replace('E');
+        assert_eq!(edit.value, "Economie");
+        edit.replace('é');
+        assert_eq!(edit.value, "Eéonomi");
+        edit.value = "Economie".into();
+        assert!(edit.replace_cell(""));
+        assert_eq!(edit.value, "Ecnomie");
     }
 }

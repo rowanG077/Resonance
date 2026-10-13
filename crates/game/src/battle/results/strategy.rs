@@ -4,20 +4,14 @@ use crate::menu::strategy::{Input, Page, Strategy, Visit};
 use resonance_battle::StrategyRefresh;
 
 impl Candidate {
-    pub fn order_name(&self, order: QuickOrder) -> Result<&str> {
-        let Some(index) = order.preset_index() else {
-            return Ok("Cancel orders");
-        };
-        if let Some(presets) = &self.party.strategy_presets {
-            Ok(&presets[index].name)
-        } else {
-            Ok(&self
-                .menus
-                .strategy_text()?
-                .presets
-                .as_ref()
-                .context("Strategy presets were not prepared")?[index])
-        }
+    pub fn preset_name(&self, order: QuickOrder) -> Result<Option<std::borrow::Cow<'_, str>>> {
+        order
+            .preset_index()
+            .map(|index| {
+                self.party
+                    .preset_name(&self.menus, index, self.dialogue_font())
+            })
+            .transpose()
     }
 
     pub(in crate::battle) fn active_order(&self) -> QuickOrder {
@@ -59,14 +53,9 @@ impl Candidate {
         battle: &mut Battle,
         order: QuickOrder,
     ) -> Result<()> {
-        let preset = order.preset_index().map(|index| {
-            self.party
-                .strategy_presets
-                .as_ref()
-                .map_or(&self.menus.strategy.presets[index], |presets| {
-                    &presets[index].members
-                })
-        });
+        let preset = order
+            .preset_index()
+            .map(|index| self.party.preset_orders(&self.menus.strategy, index));
         let rows: Vec<_> = self
             .setup
             .actors
