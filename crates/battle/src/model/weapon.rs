@@ -812,98 +812,51 @@ impl Weapon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::animation::{Bone, Transform};
+    use crate::model::tests::{linear_track, playback, translated, weapon_layer};
+    use resonance_content::animation::Transform;
 
     fn owner() -> ModelFrame {
         ModelFrame {
-            actor: ActorId(2),
-            depth_write: true,
-            visible: true,
             tint: [128; 4],
-            material: ModelMaterial::Normal,
-
-            texture_layers: [0; 4],
-            texture_tick: 0,
-            light: None,
-            shadow: None,
-            resource: ResourceId(7),
-            clip: 0,
             frame: 9.,
-            blend_weight: 1.,
-            root_translation: [0.; 3],
-            world: Transform {
-                translation: [100., 200., 300.],
-                ..Default::default()
-            }
-            .matrix(),
-            sole_points: None,
-            sole_lift: 0.,
-            grounded_host: None,
-            particle_world: Transform {
-                translation: [100., 200., 300.],
-                ..Default::default()
-            }
-            .matrix(),
-            bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![
-                    Transform {
-                        translation: [10., 20., 30.],
-                        ..Default::default()
-                    }
-                    .matrix(),
-                ],
-            )),
+            ..ModelFrame::fixture(
+                ActorId(2),
+                ResourceId(7),
+                [100., 200., 300.],
+                [10., 20., 30.],
+            )
         }
     }
 
     fn definition() -> WeaponDefinition {
-        WeaponDefinition {
-            slot: Some(crate::WeaponSlot(0)),
-            attachment: Some(0),
-            effect_interval: None,
-            initially_visible: true,
-            layers: vec![WeaponLayerDefinition {
-                resource: ResourceId(70),
-                skeleton: Skeleton {
-                    bones: vec![Bone {
-                        name: "weapon".into(),
-                        parent: None,
-                        parent_transform: None,
-                        shadow_bounds: true,
-                        bind: Transform {
-                            translation: [1., 2., 3.],
-                            ..Default::default()
-                        },
-                    }],
-                },
-                motions: [(60, 6.), (90, 20.)]
-                    .into_iter()
-                    .map(|(clip, duration_frames)| {
-                        (
-                            clip,
-                            Motion {
-                                duration_frames,
-                                tracks: vec![],
-                            }
-                            .into(),
-                        )
-                    })
-                    .collect(),
-                playback: WeaponPlayback::Owner {
-                    offset: 60,
-                    fallback: 60,
-                    initial: Playback {
-                        clip: 60,
-                        frame: 0.,
-                        rate: 1.,
-                        repeat: true,
-                    },
-                },
-                secondary_motion: vec![],
-                texture_animation: None,
-            }],
-            links: vec![],
+        let mut model = crate::tests::model_definition(70, [(60, 6.), (90, 20.)]);
+        model.skeleton.bones[0].name = "weapon".into();
+        model.skeleton.bones[0].bind.translation = [1., 2., 3.];
+        let playback = WeaponPlayback::Owner {
+            offset: 60,
+            fallback: 60,
+            initial: Playback {
+                rate: 1.,
+                ..model.initial
+            },
+        };
+        let mut layer = weapon_layer(&model, 0, playback);
+        layer.resource = model.resource;
+        WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![]).unwrap()
+    }
+
+    fn textured(animations: [WeaponTextureAnimation; 3]) -> Result<Arc<WeaponDefinition>> {
+        let mut weapon = definition();
+        let base = weapon.layers.remove(0);
+        for (index, animation) in animations.into_iter().enumerate() {
+            weapon.layers.push(WeaponLayerDefinition {
+                resource: ResourceId(base.resource.0 + index as u32),
+                texture_animation: Some(animation),
+                ..base.clone()
+            });
         }
+        weapon.validate()?;
+        Ok(Arc::new(weapon))
     }
 
     #[test]
@@ -912,16 +865,7 @@ mod tests {
         Arc::make_mut(layer.motions.get_mut(&90).unwrap()).duration_frames = 0.;
         let definition = WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![])?;
         let mut weapon = Weapon::new(Arc::new(definition), &owner())?;
-        weapon.play(
-            Playback {
-                clip: 30,
-                frame: 2.,
-                rate: 1.,
-                repeat: true,
-            },
-            10.,
-            0,
-        )?;
+        weapon.play(playback(30, 2., 1., true), 10., 0)?;
         weapon.step(&owner(), true)?;
         assert_eq!(weapon.frames().next().unwrap().clip, Some(60));
         Ok(())
@@ -1009,29 +953,16 @@ mod tests {
     #[test]
     fn texture_scroll_keeps_signed_remainders_and_holds_without_restarting_on_body_motion()
     -> Result<()> {
-        let mut definition = definition();
-        definition.layers[0].texture_animation = Some(WeaponTextureAnimation::Scroll {
-            texture: 1,
-            initial: [0, 5],
-            step: [0, -7],
-        });
-        let mut independent = definition.layers[0].clone();
-        independent.resource = ResourceId(71);
-        independent.texture_animation = Some(WeaponTextureAnimation::Scroll {
-            texture: 0,
-            initial: [0, 995],
-            step: [0, 11],
-        });
-        definition.layers.push(independent);
-        let mut horizontal = definition.layers[0].clone();
-        horizontal.resource = ResourceId(72);
-        horizontal.texture_animation = Some(WeaponTextureAnimation::Scroll {
-            texture: 0,
-            initial: [995, 0],
-            step: [700, 0],
-        });
-        definition.layers.push(horizontal);
-        let definition = Arc::new(definition);
+        let scroll = |texture, initial, step| WeaponTextureAnimation::Scroll {
+            texture,
+            initial,
+            step,
+        };
+        let definition = textured([
+            scroll(1, [0, 5], [0, -7]),
+            scroll(0, [0, 995], [0, 11]),
+            scroll(0, [995, 0], [700, 0]),
+        ])?;
         let owner = owner();
         let mut weapon = Weapon::new(definition.clone(), &owner)?;
         for _ in 0..11 {
@@ -1053,28 +984,14 @@ mod tests {
         );
         let held = offsets(&weapon);
         weapon.step(&owner, false)?;
-        weapon.play(
-            Playback {
-                clip: 30,
-                frame: 0.,
-                rate: 1.,
-                repeat: false,
-            },
-            20.,
-            0,
-        )?;
+        weapon.play(playback(30, 0., 1., false), 20., 0)?;
         weapon.step(&owner, false)?;
         assert_eq!(offsets(&weapon), held);
         let rebound = Weapon::rebind(
             definition,
             &owner,
             Some(&weapon),
-            Playback {
-                clip: 0,
-                frame: 0.,
-                rate: 1.,
-                repeat: true,
-            },
+            playback(0, 0., 1., true),
             6.,
         )?;
         assert_eq!(offsets(&rebound), held);
@@ -1083,31 +1000,24 @@ mod tests {
 
     #[test]
     fn texture_atlases_keep_row_durations_sequences_and_phase_across_holds() -> Result<()> {
-        let mut definition = definition();
-        let primary = definition.layers[0].clone();
-        definition.layers = [
-            (4, 9, vec![0, 1, 2, 3, 2, 1]),
-            (8, 5, vec![0, 0, 0, 0, 4, 5, 6, 7, 7, 7, 6, 5, 0, 0, 0, 0]),
-            (32, 3, (0..32).collect()),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(texture, (rows, ticks_per_frame, order))| {
-            let mut layer = primary.clone();
-            layer.resource.0 += texture as u32;
-            layer.texture_animation = Some(WeaponTextureAnimation::Atlas {
-                texture,
-                rows,
-                ticks_per_frame,
-                order,
-            });
-            layer
-        })
-        .collect();
-        definition.validate()?;
-        let definition = Arc::new(definition);
+        let atlas = |texture, rows, ticks_per_frame, order| WeaponTextureAnimation::Atlas {
+            texture,
+            rows,
+            ticks_per_frame,
+            order,
+        };
+        let definition = textured([
+            atlas(0, 4, 9, vec![0, 1, 2, 3, 2, 1]),
+            atlas(
+                1,
+                8,
+                5,
+                vec![0, 0, 0, 0, 4, 5, 6, 7, 7, 7, 6, 5, 0, 0, 0, 0],
+            ),
+            atlas(2, 32, 3, (0..32).collect()),
+        ])?;
         let owner = owner();
-        let mut weapon = Weapon::new(definition.clone(), &owner)?;
+        let mut weapon = Weapon::new(definition, &owner)?;
         // Boundary rows from the retained material traces, aligned to local age.
         let samples = [
             (0, [0, 0, 0]),
@@ -1152,47 +1062,20 @@ mod tests {
 
     #[test]
     fn local_weapon_layers_loop_independently_and_hold_with_the_owner() -> Result<()> {
-        use resonance_content::animation::{Channel, Interpolation, Track};
         let mut definition = definition();
         let primary = &mut definition.layers[0];
-        primary.playback = WeaponPlayback::Local(Playback {
-            clip: 0,
-            frame: 0.,
-            rate: 1.,
-            repeat: true,
-        });
+        primary.playback = WeaponPlayback::Local(playback(0, 0., 1., true));
         primary.motions = [(
             0,
-            Motion {
+            Arc::new(Motion {
                 duration_frames: 4.,
-                tracks: vec![Track {
-                    bone: 0,
-                    nodes: vec![std::sync::Arc::new(
-                        resonance_content::animation::NodeTrack {
-                            visibility: None,
-                            bind: resonance_content::animation::Transform::default(),
-                            translation: Some(Channel {
-                                times: vec![0., 4. / 30.],
-                                interpolation: Interpolation::Linear,
-                                values: vec![[1., 2., 3.], [9., 2., 3.]],
-                            }),
-                            rotation: None,
-                            scale: None,
-                        },
-                    )],
-                }],
-            }
-            .into(),
+                tracks: vec![linear_track(0, 4., [[1., 2., 3.], [9., 2., 3.]])],
+            }),
         )]
         .into();
         let mut decoration = primary.clone();
         decoration.resource.0 += 1;
-        decoration.playback = WeaponPlayback::Local(Playback {
-            clip: 0,
-            frame: 0.,
-            rate: 0.5,
-            repeat: true,
-        });
+        decoration.playback = WeaponPlayback::Local(playback(0, 0., 0.5, true));
         definition.layers.push(decoration);
         let owner = owner();
         let mut weapon = Weapon::new(Arc::new(definition), &owner)?;
@@ -1201,16 +1084,7 @@ mod tests {
         let moving: Vec<_> = weapon.frames().cloned().collect();
         assert!(moving.iter().zip(&initial).all(|(a, b)| a.bones != b.bones));
         assert_ne!(moving[0].bones, moving[1].bones);
-        weapon.play(
-            Playback {
-                clip: 30,
-                frame: 7.,
-                rate: 0.,
-                repeat: false,
-            },
-            10.,
-            0,
-        )?;
+        weapon.play(playback(30, 7., 0., false), 10., 0)?;
         weapon.step(&owner, false)?;
         assert_eq!(weapon.frames().cloned().collect::<Vec<_>>(), moving);
         let mut looped = [false; 2];
@@ -1224,11 +1098,7 @@ mod tests {
             }
         }
         assert_eq!(looped, [true; 2]);
-        let detached = Transform {
-            translation: [-20., 5., 40.],
-            ..Default::default()
-        }
-        .matrix();
+        let detached = translated([-20., 5., 40.]);
         weapon.detach(Some(detached));
         weapon.step(&owner, false)?;
         assert!(weapon.frames().all(|frame| frame.world == detached));
@@ -1261,13 +1131,7 @@ mod tests {
         let mut owner = owner();
         let mut weapon = Weapon::new(Arc::new(rigid), &owner)?;
         owner.bones = Arc::new(resonance_content::animation::pose::Palette::independent(
-            vec![
-                Transform {
-                    translation: [-10., 0., 0.],
-                    ..Default::default()
-                }
-                .matrix(),
-            ],
+            vec![translated([-10., 0., 0.])],
         ));
         weapon.step(&owner, false)?;
         assert_eq!(weapon.layers[0].shown.clip, None);
@@ -1278,20 +1142,10 @@ mod tests {
         let mut layers = definition().layers;
         layers[0].playback = WeaponPlayback::Body {
             offset: 60,
-            initial: Playback {
-                clip: 60,
-                frame: 1.5,
-                rate: 0.5,
-                repeat: true,
-            },
+            initial: playback(60, 1.5, 0.5, true),
         };
         let mut component = Weapon::new(Arc::new(WeaponDefinition::body(None, layers)?), &owner)?;
-        let action = Playback {
-            clip: 30,
-            frame: 3.25,
-            rate: 0.5,
-            repeat: false,
-        };
+        let action = playback(30, 3.25, 0.5, false);
         component.play(action, 10., 0)?;
         component.step(&owner, false)?;
         assert_eq!(component.layers[0].shown.clip, Some(90));
@@ -1316,11 +1170,7 @@ mod tests {
         let mut weapon = Weapon::new(Arc::new(definition()), &owner)?;
         let carried = weapon.layers[0].shown.clone();
         assert_eq!(carried.attachment, Some(WeaponAttachment::Bone(0)));
-        let flight = Transform {
-            translation: [-40., 5.1, 80.],
-            ..Default::default()
-        }
-        .matrix();
+        let flight = translated([-40., 5.1, 80.]);
         weapon.detach(Some(flight));
         assert_eq!(weapon.layers[0].shown, carried);
 
@@ -1347,35 +1197,16 @@ mod tests {
 
     #[test]
     fn rebinding_keeps_unchanged_animation_and_initializes_changed_definitions() -> Result<()> {
-        use resonance_content::animation::{Channel, Interpolation, Track};
-
         let owner = owner();
-        let curve = |values| Channel {
-            times: vec![0., 20. / 30.],
-            interpolation: Interpolation::Linear,
-            values,
-        };
         let mut definition = definition();
-        Arc::make_mut(definition.layers[0].motions.get_mut(&90).unwrap()).tracks = vec![Track {
-            bone: 0,
-            nodes: vec![std::sync::Arc::new(
-                resonance_content::animation::NodeTrack {
-                    visibility: None,
-                    bind: resonance_content::animation::Transform::default(),
-                    translation: Some(curve(vec![[1., 2., 3.], [21., 2., 3.]])),
-                    rotation: None,
-                    scale: Some(curve(vec![[2., 3., 4.]; 2])),
-                },
-            )],
-        }];
+        let mut track = linear_track(0, 20., [[1., 2., 3.], [21., 2., 3.]]);
+        let node = Arc::make_mut(&mut track.nodes[0]);
+        node.scale = node.translation.clone();
+        node.scale.as_mut().unwrap().values = vec![[2., 3., 4.]; 2];
+        Arc::make_mut(definition.layers[0].motions.get_mut(&90).unwrap()).tracks = vec![track];
         let definition = Arc::new(definition);
         let mut previous = Weapon::new(Arc::clone(&definition), &owner)?;
-        let body = Playback {
-            clip: 30,
-            frame: 2.,
-            rate: 0.25,
-            repeat: true,
-        };
+        let body = playback(30, 2., 0.25, true);
         previous.play(body, 10., 0)?;
         previous.detach(Some(Transform::default().matrix()));
         previous.visible = false;
@@ -1407,16 +1238,9 @@ mod tests {
 
         let mut changed = (*definition).clone();
         let layer = &mut changed.layers[0];
-        layer.playback = WeaponPlayback::Local(Playback {
-            clip: 90,
-            frame: 1.,
-            rate: 0.5,
-            repeat: true,
-        });
+        layer.playback = WeaponPlayback::Local(playback(90, 1., 0.5, true));
         let track = &mut Arc::make_mut(layer.motions.get_mut(&90).unwrap()).tracks[0];
-        std::sync::Arc::make_mut(&mut track.nodes[0]).translation =
-            Some(curve(vec![[31., 2., 3.], [71., 2., 3.]]));
-        std::sync::Arc::make_mut(&mut track.nodes[0]).scale = None;
+        *track = linear_track(0, 20., [[31., 2., 3.], [71., 2., 3.]]);
         changed.validate()?;
         let mut rebound = Weapon::rebind(Arc::new(changed), &owner, Some(&previous), body, 10.)?;
         for (frame, x) in [(1., 33.), (1.5, 34.)] {
@@ -1424,14 +1248,7 @@ mod tests {
             assert_eq!((shown.clip, shown.frame), (Some(90), frame));
             assert_eq!(shown.world, previous.layers[0].shown.world);
             assert!(!shown.visible);
-            assert_eq!(
-                shown.bones[0],
-                Transform {
-                    translation: [x, 2., 3.],
-                    ..Default::default()
-                }
-                .matrix()
-            );
+            assert_eq!(shown.bones[0], translated([x, 2., 3.]));
             rebound.step(&owner, true)?;
         }
         Ok(())

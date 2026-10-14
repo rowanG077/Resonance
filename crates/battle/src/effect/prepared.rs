@@ -95,58 +95,46 @@ impl EffectLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::battle_effect::EffectOperation;
-    use resonance_content::{
-        animation::{Motion, Skeleton},
-        battle_effect::{ModelBinding, ScheduledEvent},
-    };
+    use crate::effect::tests::model_binding;
 
     fn model(clip: Option<u16>) -> Result<crate::PreparedEffectModel> {
-        crate::PreparedEffectModel::new(Arc::new(crate::EffectModelDefinition {
-            resource: ResourceId(1),
-            skeleton: Skeleton::single("root"),
-            motions: clip
-                .map(|clip| {
-                    (
-                        clip,
-                        Arc::new(Motion {
-                            duration_frames: 8.,
-                            tracks: vec![],
-                        }),
-                    )
-                })
-                .into_iter()
-                .collect(),
-            secondary_motion: vec![],
-        }))
+        match clip {
+            Some(clip) => crate::PreparedEffectModel::from_test_body(
+                crate::tests::model_definition(1, [(clip, 8.)]),
+            ),
+            None => crate::tests::effect_model(1),
+        }
     }
+
+    impl EffectLibrary {
+        fn bind_first(
+            &self,
+            resource: u32,
+            model: Option<crate::PreparedEffectModel>,
+            diagnostics: &Diagnostics,
+        ) -> Result<EffectBank> {
+            let models = model.into_iter().map(|m| (0, m)).collect();
+            self.bind(
+                ResourceId(resource),
+                &[0],
+                models,
+                &mut |_| unreachable!(),
+                diagnostics,
+            )
+        }
+    }
+
     fn definition(model: bool, child: bool) -> EffectDefinition {
         let mut particle = crate::tests::particle_definition(0);
         if model {
-            particle.model = Some(ModelBinding {
-                slot: 0,
-                animation: Some(7),
-                repeat: true,
-                reverse_at: None,
-                program_animation: false,
-                attachment: None,
-            });
+            particle.model = Some(model_binding(0, Some(7)));
         }
         if child {
             particle.data.ground_restitution = Some(0.5);
             particle.data.bounce_effect = Some(2);
         }
         EffectDefinition {
-            events: vec![ScheduledEvent {
-                at: 0,
-                operation: EffectOperation::Spawn {
-                    particle: 0,
-                    blend: None,
-                    palette: None,
-                    birth: Default::default(),
-                },
-            }]
-            .into(),
+            events: vec![crate::tests::particle_spawn(0, 0, Default::default())].into(),
             particles: [(0, Arc::new(particle))].into(),
         }
     }
@@ -155,35 +143,15 @@ mod tests {
         let original = model(Some(7))?;
         let mut library = EffectLibrary::new([(0, original.clone()), (1, model(None)?)].into());
         library.insert(0, definition(true, false))?;
-        let bank = library.bind(
-            ResourceId(99),
-            &[0],
-            [(0, original.with_resource(ResourceId(22)))].into(),
-            &mut |_| unreachable!(),
-            &Diagnostics::new(true),
-        )?;
+        let d = Diagnostics::new(true);
+        let rebound = original.with_resource(ResourceId(22));
+        let bank = library.bind_first(99, Some(rebound), &d)?;
         assert_eq!(bank.resource(), ResourceId(99));
         assert_eq!(library.validation_reuses(), 1);
-        for models in [BTreeMap::new(), [(0, model(None)?)].into()] {
-            assert!(
-                library
-                    .bind(
-                        ResourceId(99),
-                        &[0],
-                        models,
-                        &mut |_| unreachable!(),
-                        &Diagnostics::new(true)
-                    )
-                    .is_err()
-            );
+        for invalid in [None, Some(model(None)?)] {
+            assert!(library.bind_first(99, invalid, &d).is_err());
         }
-        let other = library.bind(
-            ResourceId(100),
-            &[0],
-            [(0, model(Some(7))?)].into(),
-            &mut |_| unreachable!(),
-            &Diagnostics::new(true),
-        )?;
+        let other = library.bind_first(100, Some(model(Some(7))?), &d)?;
         assert!(Arc::ptr_eq(
             bank.member(0).unwrap(),
             other.member(0).unwrap()
@@ -197,23 +165,11 @@ mod tests {
         library.insert(0, definition(false, true))?;
         assert!(
             library
-                .bind(
-                    ResourceId(99),
-                    &[0],
-                    BTreeMap::new(),
-                    &mut |_| unreachable!(),
-                    &Diagnostics::new(true)
-                )
+                .bind_first(99, None, &Diagnostics::new(true))
                 .is_err()
         );
         let diagnostics = Diagnostics::default();
-        let bank = library.bind(
-            ResourceId(99),
-            &[0],
-            BTreeMap::new(),
-            &mut |_| unreachable!(),
-            &diagnostics,
-        )?;
+        let bank = library.bind_first(99, None, &diagnostics)?;
         assert!(bank.member(0).is_none());
         assert_eq!(diagnostics.entries().len(), 1);
         Ok(())

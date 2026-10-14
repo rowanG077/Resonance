@@ -529,22 +529,12 @@ impl Contact {
                     && inputs.observes_damage(_draw)
                 {
                     let observed = (|| -> Result<_> {
-                        let contact = match self.source {
-                            ContactSource::Melee { .. } => crate::random_inputs::Contact::Attached,
-                            ContactSource::Projectile(projectile) => {
-                                crate::random_inputs::Contact::Projectile(projectile.0)
-                            }
-                            ContactSource::Weapon { .. } => {
-                                anyhow::bail!("damage input requested by a detached weapon contact")
-                            }
-                        };
-                        let key = crate::random_inputs::Key {
-                            clock: battle.ledger.elapsed_ticks,
-                            owner: self.owner,
-                            target: actor,
-                            action: source_action.0,
-                            contact,
-                        };
+                        let key = self.draw_key(
+                            battle.ledger.elapsed_ticks,
+                            actor,
+                            source_action,
+                            "damage",
+                        )?;
                         match _draw {
                             damage::Draw::CriticalChance => {
                                 inputs.critical(key, crate::random_inputs::CriticalRole::Chance)
@@ -791,54 +781,9 @@ impl Contact {
             battle.add_unison_gauge(16, cues);
         }
         battle.pause_overlimit_contact(actor, self.rule.overlimit_pause);
-        let captured = battle.is_captured(actor);
-        let target = &mut battle.actors[actor_index];
-        if petrifying || captured {
-            // Petrification preserves the pose; captured victims retain their held pose.
-        } else if target.conditions.sleeping() {
-            battle.enter_sleep(actor, cues);
-        } else if !result.reaction_suppressed && crate::knockdown::threshold_reached(target) {
-            if target.reaction.profile.can_knock_down {
-                target.reaction.stagger.received = 0;
-                battle.enter_knockdown(actor, cues);
-            }
-        } else {
-            let stunned = crate::stun::roll(
-                &battle.actors[self.owner.index()],
-                &battle.actors[actor_index],
-                self.rule.reaction.stun_chance,
-                result,
-                |_chance| {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if let Some(inputs) = &mut battle.random_inputs
-                        && inputs.owns_action(source_action)
-                    {
-                        let contact = match self.source {
-                            ContactSource::Melee { .. } => crate::random_inputs::Contact::Attached,
-                            ContactSource::Projectile(projectile) => {
-                                crate::random_inputs::Contact::Projectile(projectile.0)
-                            }
-                            ContactSource::Weapon { .. } => {
-                                anyhow::bail!("stun input requested by a detached weapon contact");
-                            }
-                        };
-                        return inputs.stun(
-                            crate::random_inputs::Key {
-                                clock: battle.ledger.elapsed_ticks,
-                                owner: self.owner,
-                                target: actor,
-                                action: source_action.0,
-                                contact,
-                            },
-                            _chance,
-                        );
-                    }
-                    Ok(battle.random.next_u16())
-                },
-            )?;
-            if stunned {
-                battle.enter_stun(actor, cues);
-            }
+        // A petrified actor retains its pose.
+        if !petrifying {
+            self.apply_status(battle, actor, result, source_action, cues)?;
         }
         let effect = feedback
             .filter(|feedback| feedback.on_guard || result.is_unblocked_damage())
@@ -929,15 +874,28 @@ impl Contact {
             battle.contact_overlimit(actor, result.is_unblocked_damage());
         }
 
+        self.record_contact(battle, actor, source_action, effective_hit, result);
+        Ok(())
+    }
+
+    fn record_contact(
+        &self,
+        battle: &mut crate::Battle,
+        actor: ActorId,
+        source_action: ActionId,
+        effective_hit: bool,
+        result: crate::HitResult,
+    ) {
+        let hp = battle.actors[actor.index()].hp;
         // A capture that cannot acquire an already held victim cancels its
         // effective result; ordinary hits do not require a capture link.
         let capture_failed = self.rule.reaction.capture
-            && battle.actors[actor_index].hp > 0
+            && hp > 0
             && battle.is_captured(actor)
             && battle.held_victim(self.owner).is_none();
         // Only an effective hit can supply a steal victim or release an effective-hit
         // wait. Guarded, absorbed and protected contacts latch ordinary chaining.
-        if (battle.actors[actor_index].hp == 0 || effective_hit)
+        if (hp == 0 || effective_hit)
             && let Some((action, sequence)) = battle.runtime[self.owner.index()].action_mut()
             && *action == source_action
         {
@@ -973,6 +931,83 @@ impl Contact {
                 .get_mut(&(owner, slot))
                 .unwrap()
                 .hit(actor),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn draw_key(
+        &self,
+        clock: u32,
+        actor: ActorId,
+        source_action: ActionId,
+        draw: &str,
+    ) -> Result<crate::random_inputs::Key> {
+        let contact = match self.source {
+            ContactSource::Melee { .. } => crate::random_inputs::Contact::Attached,
+            ContactSource::Projectile(projectile) => {
+                crate::random_inputs::Contact::Projectile(projectile.0)
+            }
+            ContactSource::Weapon { .. } => {
+                anyhow::bail!("{draw} input requested by a detached weapon contact")
+            }
+        };
+        Ok(crate::random_inputs::Key {
+            clock,
+            owner: self.owner,
+            target: actor,
+            action: source_action.0,
+            contact,
+        })
+    }
+
+    fn apply_status(
+        &self,
+        battle: &mut crate::Battle,
+        actor: ActorId,
+        result: crate::HitResult,
+        _source_action: ActionId,
+        cues: &mut Vec<Cue>,
+    ) -> Result<()> {
+        let actor_index = actor.index();
+        let captured = battle.is_captured(actor);
+        let target = &mut battle.actors[actor_index];
+        if captured {
+            return Ok(());
+        }
+        if target.conditions.sleeping() {
+            battle.enter_sleep(actor, cues);
+        } else if !result.reaction_suppressed && crate::knockdown::threshold_reached(target) {
+            if target.reaction.profile.can_knock_down {
+                target.reaction.stagger.received = 0;
+                battle.enter_knockdown(actor, cues);
+            }
+        } else {
+            let stunned = crate::stun::roll(
+                &battle.actors[self.owner.index()],
+                &battle.actors[actor_index],
+                self.rule.reaction.stun_chance,
+                result,
+                |_chance| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(inputs) = &mut battle.random_inputs
+                        && inputs.owns_action(_source_action)
+                    {
+                        return inputs.stun(
+                            self.draw_key(
+                                battle.ledger.elapsed_ticks,
+                                actor,
+                                _source_action,
+                                "stun",
+                            )?,
+                            _chance,
+                        );
+                    }
+                    Ok(battle.random.next_u16())
+                },
+            )?;
+            if stunned {
+                battle.enter_stun(actor, cues);
+            }
         }
         Ok(())
     }

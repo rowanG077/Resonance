@@ -4,7 +4,7 @@ use super::*;
 fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()> {
     use crate::ArteFamily::{Advanced, Basic};
     use crate::action_selection::BufferedAction;
-    let owner = ActorId(2);
+
     let mut prepared = prepared_combo_arte(false)?;
     let equipment = &mut prepared.actors[2].equipment;
     equipment.base_element = Some(crate::Element::Ice);
@@ -40,21 +40,21 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
     // spell before the retry makes the attack eligible.
     battle.runtime[2].combo.history.basic = true;
     for (seed, samples) in [(1, 0), (6, 1), (0, 2)] {
-        battle.set_technique_enabled(owner, spell, samples == 2)?;
-        battle.random = crate::Random::new(seed);
+        battle.set_technique_enabled(AI, spell, samples == 2)?;
+        battle.random = Random::new(seed);
         let mut expected = battle.random;
         for _ in 0..samples {
             expected.next_u16();
         }
-        assert_eq!(battle.advance_ai_combo(owner, None)?, samples > 0);
+        assert_eq!(battle.advance_ai_combo(AI, None)?, samples > 0);
         assert_eq!(battle.random, expected);
         if samples > 0 {
             assert_eq!(
                 battle.runtime[2].combo.buffered,
                 Some(BufferedAction::Technique(base.action))
             );
-            assert!(battle.chain_technique_available(owner, base.action, None));
-            let (action, alternate) = battle.elemental_action(owner, base.action);
+            assert!(battle.chain_technique_available(AI, base.action, None));
+            let (action, alternate) = battle.elemental_action(AI, base.action);
             assert_eq!(action, base.action);
             assert!(alternate.is_some());
             expected.next_u16();
@@ -66,11 +66,11 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
         battle.actors[2].equipment.luck = luck;
         let mut random = battle.random;
         assert_eq!(
-            battle.chain_descriptor_available(owner, base.action, None),
+            battle.chain_descriptor_available(AI, base.action, None),
             allowed
         );
         assert_eq!(battle.random, random);
-        let (action, alternate) = battle.elemental_action(owner, base.action);
+        let (action, alternate) = battle.elemental_action(AI, base.action);
         assert_eq!(action == base.action, allowed);
         assert_eq!(alternate.is_some(), allowed);
         random.next_u16();
@@ -135,15 +135,12 @@ fn combo_probability_gate_preserves_short_circuit_draw_order() -> Result<()> {
         prepared.actors[2].equipment.stats.level = level;
         prepared.actors[2].equipment.max_tp = 100;
         prepared.actors[2].tp = tp;
-        let definition = prepared.resources.actor_setup[2]
-            .companion
-            .as_mut()
-            .unwrap();
+        let definition = prepared.resources.companion_mut(2);
         definition.tactics.throws = throwing.then(crate::tests::companion_throws);
         definition.limits[5].tp_reserve_percent = 30;
         let mut battle = prepared.finish()?;
         battle.runtime[2].combo.normal_links = links;
-        let mut random = crate::Random::new(seed);
+        let mut random = Random::new(seed);
         let mut expected = random;
         for &(modulus, residue) in residues {
             assert_eq!(expected.next_u16() % modulus, residue, "seed {seed}");
@@ -154,13 +151,13 @@ fn combo_probability_gate_preserves_short_circuit_draw_order() -> Result<()> {
             .unwrap()
             .resolve([1, 6, 2])?;
         assert_eq!(
-            selector(&battle, ActorId(2), &mut random, Some(strategy)).offensive_combo_admitted(
-                Some(crate::control::NormalState::Attack(if throwing {
+            battle
+                .selector(&mut random, Some(strategy))
+                .offensive_combo_admitted(Some(crate::control::NormalState::Attack(if throwing {
                     NormalAttack::Thrust
                 } else {
                     NormalAttack::Neutral
-                }))
-            ),
+                }))),
             admitted,
             "seed {seed}, level {level}, links {links}, TP {tp}, throwing {throwing}"
         );

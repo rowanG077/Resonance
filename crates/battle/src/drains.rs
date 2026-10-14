@@ -53,7 +53,10 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PreparedBattle, Side, tests::actor};
+    use crate::{
+        Side,
+        tests::{actor, prepare_actors},
+    };
 
     #[test]
     fn seal_bonuses_are_flat_match_the_drained_vital_and_require_a_hit() -> Result<()> {
@@ -66,17 +69,12 @@ mod tests {
             (RecoveryKind::Tp, 3, true, false, 3),
         ] {
             let mut owner = actor(Side::Party);
-            owner.hp = 1;
-            owner.tp = 0;
+            owner.set_test_vitals((1, 100), (0, 100));
             owner.position = [20., 0., 30.];
             owner.body.center_offset = [0., 15., 0.];
-            owner.equipment.max_hp = 100;
-            owner.equipment.max_tp = 100;
             owner.equipment.recovery.life_drain = hp_bonus;
             owner.equipment.recovery.spirit_drain = tp_bonus;
-            let mut battle =
-                PreparedBattle::new(vec![(owner, Default::default())], Default::default(), 1)?
-                    .finish()?;
+            let mut battle = prepare_actors(vec![owner], 1).finish()?;
             let mut cues = vec![];
             let bonus = if kind == RecoveryKind::Hp { 50 } else { 5 };
             battle.drain_contact(ActorId(0), 0, kind, percent, bonus, &mut cues)?;
@@ -91,13 +89,7 @@ mod tests {
             assert_eq!(
                 cues,
                 [
-                    Cue::Recovered {
-                        actor: owner,
-                        kind,
-                        nominal: expected,
-                        applied: expected,
-                        floating: true
-                    },
+                    Cue::recovered(owner, kind, (expected, expected), true),
                     Cue::ConditionLabel {
                         actor: owner,
                         position: [20., 30., 30.],

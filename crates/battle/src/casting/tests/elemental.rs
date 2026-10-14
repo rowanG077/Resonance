@@ -1,7 +1,5 @@
 use super::*;
-use crate::{ArteFamily, Element, TechniqueTarget};
-
-const CASTER: ActorId = ActorId(0);
+use crate::{ArteFamily, Element};
 const BASE: TechniqueId = TechniqueId(0);
 const VARIANT: TechniqueId = TechniqueId(1);
 
@@ -9,7 +7,7 @@ fn pair(mode: Control, uses: u16, learn: bool) -> Result<PreparedBattle> {
     let mut prepared = delay::controlled_prepared(mode, 1, 7);
     prepared.actors[0].equipment.base_element = Some(Element::Fire);
     let setup = &mut prepared.resources.actor_setup[0];
-    let mut table = crate::tests::learning_catalogue(3, &[0, 1, 2]);
+    let mut table = tests::learning_catalogue(3, &[0, 1, 2]);
     table.elemental_learning = learn;
     table.rules[2].capabilities.spell = true;
     table.link_elemental(0, 1, Element::Fire);
@@ -34,10 +32,22 @@ fn pair(mode: Control, uses: u16, learn: bool) -> Result<PreparedBattle> {
         .with_elemental_variants([(BASE, Element::Fire, VARIANT, 200)])
 }
 
+#[track_caller]
+fn assert_counts(battle: &Battle, uses: u16, variants: u16) {
+    assert_eq!(battle.technique_uses(CASTER, BASE), Some(uses));
+    assert_eq!(battle.technique_uses(CASTER, VARIANT), Some(variants));
+}
+
+fn queue_attack(battle: &mut Battle) -> Result<()> {
+    assert!(battle.queue_technique_target(CASTER, CAST, TARGET)?);
+    assert!(battle.request_queued_technique(CASTER, &mut vec![])?);
+    Ok(())
+}
+
 #[test]
 fn cast_checks_the_selected_spells_combo_family_in_either_form() -> Result<()> {
     for battle_form in [false, true] {
-        let mut prepared = pair(Control::Manual, 199, true)?;
+        let mut prepared = pair(Manual, 199, true)?;
         prepared.resources.actor_setup[0].battle_form = battle_form;
         let mut battle = prepared.finish()?;
         battle.runtime[0].combo.history.basic = true;
@@ -55,37 +65,31 @@ fn queued_cast_counts_both_uses_only_at_commit_and_learns_the_resolved_spell() -
         (199, false, ALTERNATE),
         (199, true, ALTERNATE),
     ] {
-        let mut battle = pair(Control::Auto, uses, learn)?.finish()?;
-        assert!(battle.queue_technique_target(CASTER, CAST, ActorId(1))?);
+        let mut battle = pair(Auto, uses, learn)?.finish()?;
+        assert!(battle.queue_technique_target(CASTER, CAST, TARGET)?);
         assert!(!battle.technique_queue_admitted(CASTER, ALTERNATE));
-        let frame = battle.step(request())?;
+        let frame = battle.play(BEGIN)?;
         assert_eq!(
             battle.casting_remaining(CASTER),
             Some(if expected == CAST { 1 } else { 3 })
         );
         assert_eq!(battle.pending_technique(CASTER), Some(CAST));
-        assert_eq!(battle.technique_uses(CASTER, BASE), Some(uses));
-        assert_eq!(battle.technique_uses(CASTER, VARIANT), Some(49));
+        assert_counts(&battle, uses, 49);
         assert_eq!(battle.actors[0].tp, 7);
         // The chant, announcement and release keep the admitted spell after expiry.
         battle.actors[0].equipment.base_element = None;
         assert_cast_release(&mut battle, frame, expected)?;
         assert_eq!(battle.pending_technique(CASTER), None);
-        assert_eq!(battle.technique_uses(CASTER, BASE), Some(uses + 1));
-        assert_eq!(
-            battle.technique_uses(CASTER, VARIANT),
-            Some(49 + u16::from(expected == ALTERNATE))
-        );
+        assert_counts(&battle, uses + 1, 49 + u16::from(expected == ALTERNATE));
         let acquired = learn && expected == ALTERNATE;
         assert_eq!(battle.technique_is_current(CASTER, VARIANT), Some(acquired));
         assert_eq!(battle.actors[0].tp, if acquired { 7 } else { 0 });
         if acquired {
             battle.actors[0].tp = 12;
-            let frame = battle.step(action_input(CASTER, ALTERNATE, ActorId(1)))?;
+            let frame = battle.step(action_input(CASTER, ALTERNATE, TARGET))?;
             assert_cast_release(&mut battle, frame, ALTERNATE)?;
             assert_eq!(battle.actors[0].tp, 0);
-            assert_eq!(battle.technique_uses(CASTER, BASE), Some(200));
-            assert_eq!(battle.technique_uses(CASTER, VARIANT), Some(51));
+            assert_counts(&battle, 200, 51);
         }
     }
     Ok(())
@@ -93,43 +97,38 @@ fn queued_cast_counts_both_uses_only_at_commit_and_learns_the_resolved_spell() -
 
 #[test]
 fn interruption_leaves_both_counts_untouched_and_storage_commits_once() -> Result<()> {
-    let mut prepared = pair(Control::Manual, 199, false)?;
+    let mut prepared = pair(Manual, 199, false)?;
     prepared.resources.actor_setup[0].spell_charge = Some(crate::SpellChargeDefinition {
         automatic: false,
         enabled: true,
     });
     let mut battle = prepared.finish()?;
-    let id = battle.step(request())?.actions[0].0;
+    let id = battle.play(BEGIN)?.actions[0].0;
     let mut interrupted = battle.clone();
-    interrupted.step(BattleInput {
-        interrupt: vec![id],
-        ..Default::default()
-    })?;
+    interrupted.step_interrupt(id)?;
     assert_eq!(interrupted.actors[0].tp, 7);
-    assert_eq!(interrupted.technique_uses(CASTER, BASE), Some(199));
-    assert_eq!(interrupted.technique_uses(CASTER, VARIANT), Some(49));
+    assert_counts(&interrupted, 199, 49);
 
-    crate::tests::step_idle(&mut battle, 3)?;
-    let mut input = crate::ControlInput::neutral(CASTER);
+    step_idle(&mut battle, 3)?;
+    let mut input = ControlInput::neutral(CASTER);
     input.attack.pressed = true;
     battle.step(input.into())?;
     assert_eq!(battle.actors[0].stored_spell, Some(ALTERNATE));
     assert_eq!(battle.actors[0].tp, 0);
-    assert_eq!(battle.technique_uses(CASTER, BASE), Some(200));
-    assert_eq!(battle.technique_uses(CASTER, VARIANT), Some(50));
+    assert_counts(&battle, 200, 50);
     Ok(())
 }
 
 #[test]
 fn repeat_discount_uses_the_resolved_spell_and_base_price_even_after_expiry() -> Result<()> {
-    let mut battle = pair(Control::Manual, 199, false)?.finish()?;
+    let mut battle = pair(Manual, 199, false)?.finish()?;
     battle.actors[0].equipment.casting.reducer = true;
     battle.actors[0].tp = 5;
     battle.actors[0].casting_state.previous_spell = Some(CAST);
     assert!(!battle.technique_queue_admitted(CASTER, CAST));
     battle.actors[0].casting_state.previous_spell = Some(ALTERNATE);
     assert_eq!(battle.technique_tp_cost(CASTER, CAST), Some(5));
-    let frame = battle.step(request())?;
+    let frame = battle.play(BEGIN)?;
     battle.actors[0].equipment.base_element = None;
     assert_cast_release(&mut battle, frame, ALTERNATE)?;
     assert_eq!(battle.actors[0].tp, 0);
@@ -138,8 +137,8 @@ fn repeat_discount_uses_the_resolved_spell_and_base_price_even_after_expiry() ->
 
 #[test]
 fn overlimit_finisher_replaces_the_command_before_the_elemental_change() -> Result<()> {
-    let mut prepared = pair(Control::Auto, 199, true)?;
-    let output = prepared.resources.actions.insert(crate::tests::cast(1, 5));
+    let mut prepared = pair(Auto, 199, true)?;
+    let output = prepared.resources.actions.insert(tests::cast(1, 5));
     let setup = &mut prepared.resources.actor_setup[0];
     let mut finisher = setup.techniques[0];
     finisher.capabilities.family = Some(ArteFamily::Finisher);
@@ -152,32 +151,28 @@ fn overlimit_finisher_replaces_the_command_before_the_elemental_change() -> Resu
         required_uses: vec![(BASE, 199)],
         trigger: CastReplacementTrigger::SpendOverlimit,
     });
-    prepared.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    prepared.actors[0].overlimit = OverLimit::active(1000)?;
     let mut battle = prepared.finish()?;
-    assert!(battle.queue_technique_target(CASTER, CAST, ActorId(1))?);
-    let frame = battle.step(request())?;
+    assert!(battle.queue_technique_target(CASTER, CAST, TARGET)?);
+    let frame = battle.play(BEGIN)?;
     assert_cast_release(&mut battle, frame, output)?;
     assert_eq!(battle.pending_technique(CASTER), None);
     assert!(!battle.actors[0].overlimit.is_active());
     assert_eq!(battle.actors[0].tp, 2);
-    assert_eq!(battle.technique_uses(CASTER, BASE), Some(199));
-    assert_eq!(battle.technique_uses(CASTER, VARIANT), Some(49));
+    assert_counts(&battle, 199, 49);
     assert_eq!(battle.technique_uses(CASTER, finisher.catalogue), Some(1));
     Ok(())
 }
 
 #[test]
 fn elemental_cure_can_target_a_petrified_ally_before_it_is_learned() -> Result<()> {
-    let mut prepared = pair(Control::Auto, 199, false)?;
+    let mut prepared = pair(Auto, 199, false)?;
     for row in &mut prepared.resources.actor_setup[0].techniques {
         row.capabilities.target = TechniqueTarget::Ally;
         row.capabilities.offensive = false;
         row.capabilities.healing = true;
     }
-    for (key, benefit) in [
-        (CAST, crate::tests::heal(20)),
-        (ALTERNATE, RecoveryBenefit::Cleanse),
-    ] {
+    for (key, benefit) in [(CAST, heal(20)), (ALTERNATE, RecoveryBenefit::Cleanse)] {
         let cast = cast_mut(Arc::make_mut(
             &mut prepared.resources.actions.entries[key.0],
         ));
@@ -193,7 +188,7 @@ fn elemental_cure_can_target_a_petrified_ally_before_it_is_learned() -> Result<(
     battle.actors[0].equipment.base_element = Some(Element::Fire);
     assert!(battle.queue_technique_target(CASTER, CAST, ally)?);
     assert!(battle.request_queued_technique(CASTER, &mut Vec::new())?);
-    crate::tests::step_idle(&mut battle, 9)?;
+    step_idle(&mut battle, 9)?;
     assert!(battle.actor(ally)?.available());
     assert_eq!(battle.actors[0].tp, 0);
     assert_eq!(battle.pending_technique(CASTER), None);
@@ -208,7 +203,7 @@ fn queued_spell_keeps_the_selected_spells_dagger_reach_during_approach() -> Resu
         (199, true, false, false),
         (199, false, true, true),
     ] {
-        let mut prepared = pair(Control::Auto, uses, false)?;
+        let mut prepared = pair(Auto, uses, false)?;
         prepared.actors[0].equipment.dagger_reach = true;
         prepared.actors[1].position = [0., 0., 100.];
         let spells = &mut prepared.resources.actor_setup[0].techniques;
@@ -217,12 +212,11 @@ fn queued_spell_keeps_the_selected_spells_dagger_reach_during_approach() -> Resu
             row.capabilities.uses_weapon_reach = weapon;
         }
         let mut battle = prepared.finish()?;
-        assert!(battle.queue_technique_target(CASTER, CAST, ActorId(1))?);
-        assert!(battle.request_queued_technique(CASTER, &mut vec![])?);
+        queue_attack(&mut battle)?;
         assert_eq!(battle.approach_moving(0), moving);
-        battle.step(Default::default())?;
+        battle.idle()?;
         assert_eq!(battle.approach_moving(0), moving);
-        battle.step(Default::default())?;
+        battle.idle()?;
         assert_eq!(battle.casting_remaining(CASTER).is_some(), !moving);
     }
     Ok(())
@@ -231,18 +225,17 @@ fn queued_spell_keeps_the_selected_spells_dagger_reach_during_approach() -> Resu
 #[test]
 fn queued_spell_rechecks_reach_when_the_enchantment_expires() -> Result<()> {
     for form in [false, true] {
-        let mut prepared = pair(Control::Auto, 199, false)?;
+        let mut prepared = pair(Auto, 199, false)?;
         let setup = &mut prepared.resources.actor_setup[0];
         setup.battle_form = form;
         setup.techniques[0].player_range = [0., 50.];
         setup.techniques[1].player_range = [0., 800.];
         prepared.actors[1].position = [0., 0., 400.];
         let mut battle = prepared.finish()?;
-        assert!(battle.queue_technique_target(CASTER, CAST, ActorId(1))?);
-        assert!(battle.request_queued_technique(CASTER, &mut vec![])?);
+        queue_attack(&mut battle)?;
         assert!(battle.approach_within_range(0));
         battle.actors[0].equipment.base_element = None;
-        battle.step(Default::default())?;
+        battle.idle()?;
         assert!(battle.approach_moving(0));
         assert_eq!(battle.casting_remaining(CASTER), None);
         assert_eq!(battle.pending_technique(CASTER), Some(CAST));

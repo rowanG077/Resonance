@@ -91,15 +91,11 @@ impl FixtureParticle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effect::tests::dimensions;
 
     #[test]
     fn observed_motion_preserves_bounce_scale_spin_and_lifetime() -> Result<()> {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../content/tests/fixtures/projectile-model-follow.json"
-        ))?;
-        let mut template: ParticleTemplate = serde_json::from_value(
-            fixture["files"]["effects/throw/actors.json"][0]["template"].clone(),
-        )?;
+        let mut template = crate::particle::model_follow_tests::declarations()[0].particle()?;
         template.lifetime = Some(3);
         template.follow_origin = false;
         template.follow_orientation = false;
@@ -120,10 +116,7 @@ mod tests {
         assert_eq!(observed.state().offset, [3., 0., 3.]);
         assert_eq!(observed.state().velocity, [2., 3.25, 0.]);
         assert_eq!(observed.state().angles, [11., 22., 33.]);
-        let ParticleGeometry::Size { value, .. } = observed.state().geometry else {
-            unreachable!()
-        };
-        assert_eq!(value, [0.98; 3]);
+        assert_eq!(dimensions(observed.state()), [0.98; 3]);
         observed.advance()?;
         assert_eq!(observed.state().offset, [5., 3.25, 3.]);
         assert!(observed.advance().is_err());

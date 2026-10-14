@@ -2,27 +2,25 @@ use super::*;
 
 #[test]
 fn launch_waits_for_hold_then_rises_falls_and_lands() {
-    let mut battle = recovery_battle(Control::Manual);
+    let mut battle = recovery_battle(Manual);
 
     hit_recoil(&mut battle, 2, true);
     battle.actors[0].hit_stop = 2;
     let position = battle.actors[0].position;
     for _ in 0..battle.actors[0].hit_stop {
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
         assert_eq!(battle.actors[0].position, position);
     }
-    battle.step(BattleInput::default()).unwrap();
+    battle.idle().unwrap();
     assert!(battle.actors[0].position[1] > position[1]);
     let mut fell = false;
-    for _ in 0..50 {
-        battle.step(BattleInput::default()).unwrap();
-        fell |= battle.actors[0].movement.vertical < 0.;
-        if battle.activity(ActorId(0)) == Activity::KnockedDown {
-            break;
-        }
-    }
+    battle
+        .idle_until(50, |battle, _| {
+            fell |= battle.actors[0].movement.vertical < 0.;
+            battle.activity(PLAYER) == Activity::KnockedDown
+        })
+        .unwrap();
     assert!(fell);
-    assert_eq!(battle.activity(ActorId(0)), Activity::KnockedDown);
     assert_eq!(
         battle.actors[0].reaction.recoil.kind,
         RecoilKind::LandingLaunch
@@ -33,7 +31,7 @@ fn launch_waits_for_hold_then_rises_falls_and_lands() {
 fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
     let mut impact_update = None;
     for replay_guard in [false, true] {
-        let mut battle = recovery_battle(Control::Manual);
+        let mut battle = recovery_battle(Manual);
         battle.actors[0].reaction.stagger.duration = 2;
         let mut model = crate::tests::model_definition(11, (0..=6).map(|clip| (clip, 3.)));
         model.idle_motions[0] = Some(0);
@@ -59,30 +57,26 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
         let mut impacts = 0;
         for update in 0..150 {
             let request_guard = replay_guard && impact_update == Some(update);
-            let mut frame = battle
-                .step(if request_guard {
-                    guard(true)
-                } else {
-                    BattleInput::default()
-                })
-                .unwrap();
+            let mut frame = if request_guard {
+                battle.step(guard(true))
+            } else {
+                battle.idle()
+            }
+            .unwrap();
             battle
                 .advance_models(&mut frame, crate::BattleClock::Running, true)
                 .unwrap();
             let models = battle.models.as_ref().unwrap();
-            let pose = models.main_motion_observation(ActorId(0)).unwrap();
+            let pose = models.main_motion_observation(PLAYER).unwrap();
             down_finished |= pose.clip == 2 && pose.finished;
-            if frame
-                .cues
-                .contains(&Cue::KnockdownImpact { actor: ActorId(0) })
-            {
+            if frame.cues.contains(&Cue::KnockdownImpact { actor: PLAYER }) {
                 impacts += 1;
                 assert_eq!(
                     (pose.clip, pose.frame),
                     (2, 0.),
                     "impact follows the down transition, before playback advances"
                 );
-                assert!(!models.motion_blending(ActorId(0)));
+                assert!(!models.motion_blending(PLAYER));
                 if replay_guard {
                     assert!(request_guard);
                 } else {
@@ -90,10 +84,7 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
                 }
             }
             assert!(
-                !frame
-                    .cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::Breakfall { .. })),
+                !frame.has_cue(|cue| matches!(cue, Cue::Breakfall { .. })),
                 "impact closes the breakfall window before Guard is consumed"
             );
             let kind = battle.actors[0].reaction.recoil.kind;
@@ -101,12 +92,12 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
                 assert_eq!(battle.actors[0].hp, hp - impact);
                 assert_eq!(battle.runtime[0].recovery.last_hit_damage, impact);
             }
-            if battle.activity(ActorId(0)) == Activity::GettingUp {
+            if battle.activity(PLAYER) == Activity::GettingUp {
                 getup = true;
                 assert!(down_finished, "get-up waits for the down pose to finish");
                 assert_eq!(kind, RecoilKind::SettledLaunch);
             }
-            if impacts > 0 && battle.activity(ActorId(0)) == Activity::Idle {
+            if impacts > 0 && battle.activity(PLAYER) == Activity::Idle {
                 break;
             }
         }
@@ -123,7 +114,7 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
         let assert_settled = |battle: &Battle| {
             let actor = &battle.actors[0];
             let recovery = &battle.runtime[0].recovery;
-            assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+            assert_eq!(battle.activity(PLAYER), Activity::Idle);
             assert_eq!(actor.reaction.recoil.kind, RecoilKind::SettledLaunch);
             assert_eq!(actor.hp, hp - impact);
             assert_eq!(
@@ -133,7 +124,7 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
         };
         assert_settled(&battle);
         for expected in (0..remaining).rev() {
-            battle.step(BattleInput::default()).unwrap();
+            battle.idle().unwrap();
             assert_eq!(battle.actors[0].reaction.protection.remaining, expected);
             assert_settled(&battle);
         }
@@ -145,44 +136,38 @@ fn launch_impact_preserves_landed_bit_for_contact_getup_and_is_once_only() {
 
 #[test]
 fn automatic_down_recovery_uses_actor_state_without_a_pose() {
-    let mut battle = recovery_battle(Control::Auto);
+    let mut battle = recovery_battle(Auto);
 
-    battle.enter_knockdown(ActorId(0), &mut vec![]);
+    battle.enter_knockdown(PLAYER, &mut vec![]);
     battle.actors[0].reaction.recoil.kind = RecoilKind::Down;
-    battle.step(BattleInput::default()).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
+    battle.idle().unwrap();
+    assert_eq!(battle.activity(PLAYER), Activity::Jumping);
     assert_eq!(battle.actors[0].reaction.recoil.kind, RecoilKind::Normal);
 }
 
 #[test]
 fn automatic_breakfall_waits_for_descent_and_survives_hit_stop() {
-    let mut battle = recovery_battle(Control::Auto);
+    let mut battle = recovery_battle(Auto);
     hit_recoil(&mut battle, 0, true);
     battle.actors[0].position[1] = 100.;
     battle.actors[0].movement.vertical = 2.;
     battle.actors[0].hp = battle.actors[0].equipment.max_hp;
-    battle.step(BattleInput::default()).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::Hurt);
+    battle.idle().unwrap();
+    assert_eq!(battle.activity(PLAYER), Activity::Hurt);
     battle.actors[0].movement.vertical = 0.;
     battle.actors[0].hit_stop = 3;
-    battle.step(BattleInput::default()).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::Hurt);
+    battle.idle().unwrap();
+    assert_eq!(battle.activity(PLAYER), Activity::Hurt);
     step_until(&mut battle, Activity::Jumping, 4);
     assert_eq!(battle.actors[0].reaction.recoil.kind, RecoilKind::Normal);
 }
 
 #[test]
 fn settled_launch_survives_equipment_reload_but_is_rejected_as_initial_state() {
-    let mut battle = recovery_battle(Control::Manual);
+    let mut battle = recovery_battle(Manual);
     battle.actors[0].reaction.recoil.kind = RecoilKind::SettledLaunch;
-    battle
-        .replace_equipment_batch(vec![crate::EquipmentReplacement {
-            actor: ActorId(0),
-            attributes: battle.actors[0].equipment.clone(),
-            conditions: battle.actors[0].conditions.clone(),
-            equipment: None,
-        }])
-        .unwrap();
+    let replacement = battle.actors[0].clone();
+    crate::tests::equip(&mut battle, PLAYER, replacement).unwrap();
     assert_eq!(
         battle.actors[0].reaction.recoil.kind,
         RecoilKind::SettledLaunch

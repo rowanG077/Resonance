@@ -1,73 +1,63 @@
 use super::*;
-use crate::tests::{actor, prepared};
-use crate::{ActionRequest, ActorId, Battle, BattleInput, Cue, PreparedBattle, Rejection, Side};
-use std::sync::Arc;
+use crate::ActorAvailability::{Absent, Active, Dead, Petrified};
+use crate::GuardResult;
+use crate::tests::{
+    actor, prepared,
+    scenario::Step::{Pause, Start, Tick, Wait},
+};
+use crate::{ActorId, Battle, Cue, Rejection, Side};
 
-fn battle(actor: Actor) -> Battle {
-    PreparedBattle::new(
-        vec![
-            (actor, Default::default()),
-            (crate::tests::actor(Side::Enemy), Default::default()),
-        ],
-        Default::default(),
-        0,
-    )
-    .unwrap()
-    .finish()
-    .unwrap()
+fn battle(owner: Actor) -> Battle {
+    crate::tests::prepare_actors(vec![owner, actor(Side::Enemy)], 0)
+        .finish()
+        .unwrap()
 }
 
 #[test]
 fn recovery_down_extends_stagger_only_while_active() {
+    let recovery = crate::conditions::Condition::RecoveryDown;
     let duration = resonance_content::battle_conditions::Duration {
         ticks: 900,
         prolonged: 1350,
     };
+    let apply = |battle: &mut Battle| {
+        battle
+            .apply_recovery_down(
+                ActorId(0),
+                ActorId(1),
+                [40, 40, 112],
+                duration,
+                &mut Vec::new(),
+            )
+            .unwrap();
+    };
     let mut battle = battle(actor(Side::Party));
-    battle
-        .apply_recovery_down(
-            ActorId(0),
-            ActorId(1),
-            [40, 40, 112],
-            duration,
-            &mut Vec::new(),
-        )
-        .unwrap();
+    apply(&mut battle);
     for (base, expected) in [(30, 40), (45, 55)] {
         assert_eq!(
             hitstun(&battle.actors[0], &battle.actors[1], base),
             expected
         );
     }
-    let lifetime = battle.actors[1]
-        .conditions
-        .remaining(crate::conditions::Condition::RecoveryDown)
-        .unwrap();
+    let lifetime = battle.actors[1].conditions.remaining(recovery).unwrap();
     assert_eq!(lifetime, 900);
-    for _ in 0..=lifetime {
-        battle.actors[1].advance_conditions(true);
-    }
+    battle.actors[1].advance_condition_ticks(lifetime + 1);
     assert_eq!(hitstun(&battle.actors[0], &battle.actors[1], 30), 30);
     battle.actors[0].equipment.contact.prolong = true;
-    battle
-        .apply_recovery_down(
-            ActorId(0),
-            ActorId(1),
-            [40, 40, 112],
-            duration,
-            &mut Vec::new(),
-        )
-        .unwrap();
-    assert_eq!(
-        battle.actors[1]
-            .conditions
-            .remaining(crate::conditions::Condition::RecoveryDown),
-        Some(1350)
-    );
+    apply(&mut battle);
+    assert_eq!(battle.actors[1].conditions.remaining(recovery), Some(1350));
+}
+
+#[track_caller]
+fn expect_hurt(battle: &Battle, remaining: u32) {
+    let ActorTask::Hurt { remaining: actual } = battle.runtime[0].task() else {
+        panic!("expected hurt, got {:?}", battle.activity(ActorId(0)))
+    };
+    assert_eq!(*actual, remaining);
 }
 
 #[test]
-fn hurt_recovery_waits_for_movement_and_landing() {
+fn hurt_recovery_waits_for_movement_and_landing() -> Result<()> {
     for flying in [false, true] {
         let mut owner = actor(Side::Party);
         owner.movement.flying = flying;
@@ -79,26 +69,16 @@ fn hurt_recovery_waits_for_movement_and_landing() {
         battle.actors[0].hit_stop = 2;
         let before = battle.actors[0].clone();
         for _ in 0..10 {
-            battle
-                .step(BattleInput {
-                    paused: true,
-                    ..Default::default()
-                })
-                .unwrap();
+            battle.step_paused()?;
             assert_eq!(battle.actors[0], before);
         }
-        for _ in 0..2 {
-            battle.step(BattleInput::default()).unwrap();
-            assert_eq!(battle.actors[0].position, before.position);
-            assert_eq!(battle.activity(ActorId(0)), Activity::Hurt);
-        }
-        for _ in 0..30 {
-            battle.step(BattleInput::default()).unwrap();
-            if battle.activity(ActorId(0)) == Activity::Idle {
-                break;
-            }
-        }
-        assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+        let stopped = (before.position, Activity::Hurt);
+        battle.trace_actor(ActorId(0), std::iter::repeat_n((Tick, stopped), 2), |a| {
+            (a.position, a.activity)
+        })?;
+        battle.idle_until(30, |battle, _| {
+            battle.activity(ActorId(0)) == Activity::Idle
+        })?;
         assert_eq!(battle.actors[0].hp, before.hp);
         assert_eq!(battle.actors[0].position[1] > 0., flying);
     }
@@ -107,13 +87,11 @@ fn hurt_recovery_waits_for_movement_and_landing() {
     let mut battle = battle(actor(Side::Party));
     battle.begin_hurt(owner, 3, &mut Vec::new());
     for remaining in (0..3).rev() {
-        battle.step(BattleInput::default()).unwrap();
-        assert!(
-            matches!(battle.runtime[0].task(), ActorTask::Hurt { remaining: actual } if *actual == remaining)
-        );
+        battle.idle()?;
+        expect_hurt(&battle, remaining);
         assert!(!battle.actor_command_ready(owner));
     }
-    battle.step(BattleInput::default()).unwrap();
+    battle.idle()?;
     assert_eq!(battle.activity(owner), Activity::Recovering);
     assert!(matches!(
         battle.runtime[0].task(),
@@ -124,7 +102,7 @@ fn hurt_recovery_waits_for_movement_and_landing() {
         }
     ));
     assert!(!battle.actor_command_ready(owner));
-    battle.step(BattleInput::default()).unwrap();
+    battle.idle()?;
     assert_eq!(battle.activity(owner), Activity::Idle);
     assert!(battle.actor_command_ready(owner));
 
@@ -137,35 +115,25 @@ fn hurt_recovery_waits_for_movement_and_landing() {
     delayed.actors[0].reaction.direction = [1., 0., 0.];
     let start = delayed.actors[0].position;
     for (remaining, delay) in [(3, 2), (2, 1)] {
-        delayed.step(BattleInput::default()).unwrap();
+        delayed.idle()?;
         assert_eq!(delayed.actors[0].position, start);
         assert_eq!(delayed.actors[0].reaction.recoil.delay, delay);
-        assert!(
-            matches!(delayed.runtime[0].task(), ActorTask::Hurt { remaining: actual } if *actual == remaining)
-        );
+        expect_hurt(&delayed, remaining);
     }
-    delayed.step(BattleInput::default()).unwrap();
+    delayed.idle()?;
     assert_eq!(delayed.actors[0].position[0], start[0] + 6.);
-    assert!(matches!(
-        delayed.runtime[0].task(),
-        ActorTask::Hurt { remaining: 1 }
-    ));
+    expect_hurt(&delayed, 1);
 
     for after_hit in [false, true] {
-        let definition = crate::DecisionDefinition {
+        let mut prepared = prepared(vec![actor(Side::Party), actor(Side::Enemy)], 1);
+        prepared.resources.actor_setup[1].decision = Some(crate::DecisionDefinition {
             idle_ticks: 160,
             idle_variation: 80,
-        };
-        let prepare = || {
-            let mut prepared = prepared(vec![actor(Side::Party), actor(Side::Enemy)], 1);
-            prepared.resources.actor_setup[1].decision = Some(definition);
-            prepared.finish().unwrap()
-        };
-        let mut reset = prepare();
-        let mut direct = prepare();
+        });
+        let mut reset = prepared.finish()?;
         // An armored contact may leave combo data during ordinary action recovery.
         reset.actors[1].reaction.combo_hits = 2;
-        direct.actors[1].reaction.combo_hits = 2;
+        let mut direct = reset.clone();
         reset.set_task(
             1,
             ActorTask::Recovering {
@@ -189,27 +157,21 @@ fn hurt_recovery_waits_for_movement_and_landing() {
         assert_eq!(reset.random_state(), direct.random_state());
         assert_eq!(reset.actors[1].guard, direct.actors[1].guard);
     }
+    Ok(())
 }
 
 #[test]
-fn hurt_interrupts_actor_tasks_and_rejects_commands_without_spending_tp() {
+fn hurt_interrupts_actor_tasks_and_rejects_commands_without_spending_tp() -> Result<()> {
     let mut prepared = prepared(vec![actor(Side::Party), actor(Side::Enemy)], 30);
-    crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])).events =
+    prepared.attack_mut(0).events =
         vec![(2, crate::AttackEvent::sound(Some(crate::Sound::Stream(1))))];
-    let mut battle = prepared.finish().unwrap();
-    let input = || {
-        BattleInput::from(ActionRequest {
-            actor: ActorId(0),
-            action: crate::ActionKey(0),
-            target: ActorId(1),
-        })
-    };
-    let started = battle.step(input()).unwrap();
+    let mut battle = prepared.finish()?;
+    let started = battle.play(Start(0, 0, 1))?;
     let id = started.actions[0].0;
     let mut cues = vec![];
     battle.begin_hurt(ActorId(0), 4, &mut cues);
     assert_eq!(cues, vec![Cue::Interrupted { action: id }]);
-    let interrupted = battle.step(input()).unwrap();
+    let interrupted = battle.play(Start(0, 0, 1))?;
     assert_eq!(
         interrupted.cues,
         vec![Cue::Rejected {
@@ -220,15 +182,15 @@ fn hurt_interrupts_actor_tasks_and_rejects_commands_without_spending_tp() {
     assert_eq!(interrupted.actors[0].tp, started.actors[0].tp);
     assert!(interrupted.actions.is_empty());
     for _ in 0..5 {
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle()?;
         assert_eq!(frame.actors[0].hp, started.actors[0].hp);
-        assert!(
-            !frame
-                .cues
-                .iter()
-                .any(|c| matches!(c, Cue::Completed { .. } | Cue::Sound { .. }))
-        );
+        assert!(!frame.has_cue(|c| matches!(c, Cue::Completed { .. } | Cue::Sound { .. })));
     }
+    Ok(())
+}
+
+fn suppressed(battle: &Battle, attacker: u8, target: u8) -> bool {
+    battle.suppress_recoil(ActorId(attacker), ActorId(target), 400.)
 }
 
 fn suppression_battle() -> Battle {
@@ -247,10 +209,7 @@ fn leader_recoil_suppression_uses_live_planar_distance_and_strict_range() {
     let mut battle = suppression_battle();
     for (distance, expected) in [(399.9999, true), (400., false), (400.0001, false)] {
         battle.actors[2].position = [distance, 1000., 0.];
-        assert_eq!(
-            battle.suppress_recoil(ActorId(1), ActorId(2), 400.),
-            expected
-        );
+        assert_eq!(suppressed(&battle, 1, 2), expected);
     }
     battle.actors[2].position = [0.; 3];
     assert!(!battle.suppress_recoil(ActorId(1), ActorId(2), 0.));
@@ -259,70 +218,46 @@ fn leader_recoil_suppression_uses_live_planar_distance_and_strict_range() {
 #[test]
 fn leader_recoil_suppression_preserves_control_target_and_current_kind_gates() {
     let mut battle = suppression_battle();
-    assert!(battle.suppress_recoil(ActorId(1), ActorId(2), 400.));
-    assert!(
-        !battle.suppress_recoil(ActorId(0), ActorId(2), 400.),
-        "leader's own hit"
-    );
-    assert!(
-        !battle.suppress_recoil(ActorId(1), ActorId(3), 400.),
-        "unselected target"
-    );
-    assert!(
-        !battle.suppress_recoil(ActorId(2), ActorId(0), 400.),
-        "selected enemy hits leader"
-    );
-    assert!(
-        battle.suppress_recoil(ActorId(3), ActorId(0), 400.),
-        "unselected enemy hits leader"
-    );
+    for (owner, target, expected, case) in [
+        (1, 2, true, "companion hits selected target"),
+        (0, 2, false, "leader's own hit"),
+        (1, 3, false, "unselected target"),
+        (2, 0, false, "selected enemy hits leader"),
+        (3, 0, true, "unselected enemy hits leader"),
+    ] {
+        assert_eq!(suppressed(&battle, owner, target), expected, "{case}");
+    }
     for kind in [RecoilKind::Down, RecoilKind::Launched] {
         battle.actors[2].reaction.recoil.kind = kind;
-        assert!(!battle.suppress_recoil(ActorId(1), ActorId(2), 400.));
+        assert!(!suppressed(&battle, 1, 2));
     }
     battle.actors[2].reaction.recoil.kind = RecoilKind::Normal;
-    for availability in [
-        crate::ActorAvailability::Absent,
-        crate::ActorAvailability::Dead,
-        crate::ActorAvailability::Petrified,
-    ] {
+    for availability in [Absent, Dead, Petrified] {
         battle.actors[0].availability = availability;
         battle.actors[1].control = Control::Manual;
         battle.runtime[1].target = ActorId(2);
-        assert!(
-            !battle.suppress_recoil(ActorId(0), ActorId(2), 400.),
-            "do not skip unavailable leader"
-        );
+        assert!(!suppressed(&battle, 0, 2), "do not skip unavailable leader");
     }
-    battle.actors[0].availability = crate::ActorAvailability::Active;
+    battle.actors[0].availability = Active;
     battle.actors[0].control = Control::Auto;
-    assert!(
-        battle.suppress_recoil(ActorId(0), ActorId(2), 400.),
-        "next non-auto member leads"
-    );
+    assert!(suppressed(&battle, 0, 2), "next non-auto member leads");
     battle.actors[1].control = Control::Auto;
-    assert!(
-        !battle.suppress_recoil(ActorId(1), ActorId(2), 400.),
-        "all auto"
-    );
+    assert!(!suppressed(&battle, 1, 2), "all auto");
     for actor in &mut battle.actors {
         actor.side = Side::Enemy;
     }
     battle.actors[0].control = Control::Manual;
-    assert!(
-        !battle.suppress_recoil(ActorId(1), ActorId(2), 400.),
-        "no party leader"
-    );
+    assert!(!suppressed(&battle, 1, 2), "no party leader");
 }
 
 #[test]
 fn recoil_suppression_tracks_the_live_target() -> Result<()> {
     let mut battle = suppression_battle();
-    assert!(battle.suppress_recoil(ActorId(1), ActorId(2), 400.));
+    assert!(suppressed(&battle, 1, 2));
     battle.set_decision_target(ActorId(0), ActorId(3))?;
     assert_eq!(battle.target(ActorId(0)), Some(ActorId(3)));
-    assert!(!battle.suppress_recoil(ActorId(1), ActorId(2), 400.));
-    assert!(battle.suppress_recoil(ActorId(1), ActorId(3), 400.));
+    assert!(!suppressed(&battle, 1, 2));
+    assert!(suppressed(&battle, 1, 3));
     Ok(())
 }
 
@@ -332,31 +267,28 @@ fn lethal_damage_preserves_leader_suppression_operands_until_response() {
     battle.actors[0].hp = 1;
     let previous_direction = [0., 0., -1.];
     battle.actors[0].reaction.direction = previous_direction;
-    let rule = crate::HitRule {
-        overlimit_pause: true,
-        arte: true,
-        power: crate::Power::Fixed(25),
-        reaction: ReactionRule {
-            recoil: crate::RecoilRule {
-                impulse: [4., 0.],
-                suppression_distance: 400.,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        ..crate::tests::hit()
-    };
-    let suppressed = battle.suppress_recoil(ActorId(3), ActorId(0), 400.);
-    assert!(suppressed);
+    let mut rule = crate::tests::hit();
+    rule.overlimit_pause = true;
+    rule.arte = true;
+    rule.power = crate::Power::Fixed(25);
+    rule.reaction.recoil.impulse = [4., 0.];
+    rule.reaction.recoil.suppression_distance = 400.;
+    let before = suppressed(&battle, 3, 0);
+    assert!(before);
     let [owner, target] = battle.actors.get_disjoint_mut([3, 0]).unwrap();
-    let hit = crate::damage::resolve(
+    let direction = [1., 0., 0.];
+    let mode = crate::damage::ContactMode::Ordinary;
+    let (hit, _) = crate::damage::resolve_contact(
         owner,
         target,
+        Activity::Idle,
         rule,
         100,
-        [1., 0., 0.],
+        direction,
         &mut |_| battle.random.next_u16(),
         false,
+        [2; 2],
+        mode,
     );
     assert_eq!(battle.actors[0].hp, 0);
     assert!(
@@ -364,20 +296,11 @@ fn lethal_damage_preserves_leader_suppression_operands_until_response() {
         "death admission is in the later contact tail"
     );
     assert_eq!(battle.actors[0].reaction.recoil.kind, RecoilKind::Normal);
+    assert_eq!(suppressed(&battle, 3, 0), before);
+    let enemy = actor(Side::Enemy);
+    let victim = &mut battle.actors[0];
     assert_eq!(
-        battle.suppress_recoil(ActorId(3), ActorId(0), 400.),
-        suppressed
-    );
-    assert_eq!(
-        respond(
-            &crate::tests::actor(Side::Enemy),
-            &mut battle.actors[0],
-            rule.reaction,
-            hit,
-            [1., 0., 0.],
-            suppressed,
-            crate::damage::ContactMode::Ordinary
-        ),
+        respond(&enemy, victim, rule.reaction, hit, direction, before, mode),
         None
     );
     assert_eq!(battle.actors[0].movement.forward, 0.);
@@ -387,25 +310,15 @@ fn lethal_damage_preserves_leader_suppression_operands_until_response() {
 #[test]
 fn frozen_targets_take_no_guard_or_hurt_reaction() {
     for guard in [
-        crate::GuardResult::None,
-        crate::GuardResult::Blocked {
-            first: true,
-            special: false,
-        },
-        crate::GuardResult::Broken,
+        GuardResult::None,
+        GuardResult::FIRST_BLOCK,
+        GuardResult::Broken,
     ] {
         let mut target = actor(Side::Enemy);
         target.time_stop = 30;
         let hit = crate::HitResult {
-            amount: 1,
-            hp_change: -1,
-            critical: false,
-            boosted: false,
-            reaction_suppressed: false,
-            reaction_forced: false,
-            affinity: crate::Affinity::Normal,
             guard,
-            protection: crate::HitProtection::None,
+            ..crate::damage::damage_result(1)
         };
         assert_eq!(
             respond(
@@ -425,37 +338,20 @@ fn frozen_targets_take_no_guard_or_hurt_reaction() {
 }
 
 #[test]
-fn recent_hurt_timer_uses_common_visits_including_hit_stop_but_excluding_pauses() {
+fn recent_hurt_timer_uses_common_visits_including_hit_stop_but_excluding_pauses() -> Result<()> {
     let mut battle = battle(actor(Side::Party));
     battle.actors[0].guard.recent_hurt_ticks = 3;
     battle.actors[0].reaction.hit_shake_ticks = 3;
     battle.actors[0].hit_stop = 8;
-    battle
-        .step(BattleInput {
-            paused: true,
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(battle.actors[0].guard.recent_hurt_ticks, 3);
-    assert_eq!(battle.actors[0].reaction.hit_shake_ticks, 3);
-    battle
-        .step(BattleInput {
-            paused: true,
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(battle.actors[0].guard.recent_hurt_ticks, 3);
-    battle.step(BattleInput::default()).unwrap();
-    assert_eq!(battle.actors[0].guard.recent_hurt_ticks, 2);
-    assert_eq!(battle.actors[0].reaction.hit_shake_ticks, 2);
-    battle.actors[0].availability = crate::ActorAvailability::Petrified;
-    battle.step(BattleInput::default()).unwrap();
-    assert_eq!(battle.actors[0].guard.recent_hurt_ticks, 1);
-    assert_eq!(battle.actors[0].reaction.hit_shake_ticks, 1);
-    battle.actors[0].availability = crate::ActorAvailability::Active;
-    for _ in 0..3 {
-        battle.step(BattleInput::default()).unwrap();
-    }
-    assert_eq!(battle.actors[0].guard.recent_hurt_ticks, 0);
-    assert_eq!(battle.actors[0].reaction.hit_shake_ticks, 0);
+    let clocks = |a: &crate::ActorFrame| (a.guard.recent_hurt_ticks, a.reaction.hit_shake_ticks);
+    let id = ActorId(0);
+    battle.trace_actor(
+        id,
+        [(Pause, (3, 3)), (Pause, (3, 3)), (Tick, (2, 2))],
+        clocks,
+    )?;
+    battle.actors[0].availability = Petrified;
+    battle.trace_actor(id, [(Tick, (1, 1))], clocks)?;
+    battle.actors[0].availability = Active;
+    battle.trace_actor(id, [(Wait(3), (0, 0))], clocks)
 }

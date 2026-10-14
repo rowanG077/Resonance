@@ -1,4 +1,5 @@
 use super::*;
+use crate::effect::tests::model_binding;
 use resonance_content::battle_effect::{UvAnimation, UvChange, UvFrame};
 
 fn template() -> ParticleTemplate {
@@ -8,21 +9,46 @@ fn template() -> ParticleTemplate {
 fn particle(data: ParticleTemplate) -> Particle {
     data.validate().unwrap();
     let mut effects = Effects::new(vec![], None, 1, Default::default()).unwrap();
+    let definition = ParticleDefinition {
+        model: None,
+        member: 19,
+        data,
+    };
     let id = effects
-        .spawn_particle(
-            crate::ResourceId(1),
-            Arc::new(ParticleDefinition {
-                model: None,
-                member: 19,
-                data,
-            }),
+        .spawn_at_origin(crate::ResourceId(1), definition)
+        .unwrap();
+    effects.particles.remove(&id).unwrap()
+}
+
+impl Effects {
+    pub(super) fn spawn_at_origin(
+        &mut self,
+        resource: crate::ResourceId,
+        definition: ParticleDefinition,
+    ) -> Result<ParticleId> {
+        self.spawn_particle(
+            resource,
+            Arc::new(definition),
             ActorId(0),
             ActorId(0),
             [0.; 3],
             0.,
         )
-        .unwrap();
-    effects.particles.remove(&id).unwrap()
+    }
+}
+
+impl Particle {
+    #[track_caller]
+    fn advance_ticks(&mut self, ticks: u32) -> &ParticleState {
+        for _ in 0..ticks {
+            assert!(
+                self.step(None, None).unwrap().is_none(),
+                "unexpected child at age {}",
+                self.age
+            );
+        }
+        &self.frame.state
+    }
 }
 
 #[test]
@@ -36,15 +62,12 @@ fn primary_only_brightening_retains_the_gradient_endpoint_but_fades_both_colors(
     data.fade = [4, 3, 2, 1];
     data.fade_from = 2;
     let mut particle = particle(data);
-    particle.step(None, None).unwrap();
-    particle.step(None, None).unwrap();
     assert_eq!(
-        particle.frame.state.colors,
+        particle.advance_ticks(2).colors,
         [[12, 24, 36, 48], [100, 110, 120, 130]]
     );
-    particle.step(None, None).unwrap();
     assert_eq!(
-        particle.frame.state.colors,
+        particle.advance_ticks(1).colors,
         [[8, 21, 34, 47], [96, 107, 118, 129]]
     );
 }
@@ -53,17 +76,13 @@ fn primary_only_brightening_retains_the_gradient_endpoint_but_fades_both_colors(
 fn floor_clamp_keeps_downward_motion_without_bouncing() {
     let mut data = template();
     data.ground_clamp = true;
-    data.ground_restitution = None;
-    data.bounce_effect = None;
-    data.follow_origin = false;
     data.state.offset = [0., -2., 0.];
     data.state.velocity = [0., -3., 0.];
     data.state.acceleration = [0., -1., 0.];
-    data.jerk = [0.; 3];
     let mut particle = particle(data);
     particle.frame.origin[1] = 3.;
     for velocity in [-4., -5., -6.] {
-        assert!(particle.step(None, None).unwrap().is_none());
+        particle.advance_ticks(1);
         assert_eq!(particle.frame.state.offset[1], -3.);
         assert_eq!(particle.frame.state.velocity[1], velocity);
     }
@@ -73,29 +92,20 @@ fn floor_clamp_keeps_downward_motion_without_bouncing() {
 fn floor_child_uses_the_final_motion_tick_without_clamping_or_repeating() {
     for origin_motion in [false, true] {
         let mut data = template();
-        data.follow_origin = false;
-        data.follow_orientation = false;
-        data.ground_clamp = false;
-        data.ground_restitution = None;
-        data.bounce_effect = None;
         data.floor_effect = Some(2);
         data.origin_motion = origin_motion;
         data.lifetime = Some(13);
         data.state.offset = [0., 800., 0.];
         data.state.velocity = [0., -65., 0.];
-        data.state.acceleration = [0.; 3];
-        data.jerk = [0.; 3];
         let mut particle = particle(data);
-        for _ in 0..12 {
-            assert!(particle.step(None, None).unwrap().is_none());
-        }
+        particle.advance_ticks(12);
         let request = particle.step(None, None).unwrap().unwrap();
         assert_eq!(request.appearance.member, 2);
         assert_eq!(request.origin, [0., -45., 0.]);
         assert_eq!(particle.frame.state.velocity, [0., -65., 0.]);
         assert_eq!(particle.age, 13);
         // A continuing particle emits no second child while below the floor.
-        assert!(particle.step(None, None).unwrap().is_none());
+        particle.advance_ticks(1);
         let id = particle.frame.id;
         let mut effects = Effects::new(vec![], None, 1, Default::default()).unwrap();
         effects.particles.insert(id, particle);
@@ -136,7 +146,6 @@ fn frame(duration: u32, rect: [i16; 4]) -> UvFrame {
 fn ribbon_phase_advances_continuously_at_its_period_and_wraps() {
     for period in [0_i8, 1, -1, 2, -2, -128] {
         let mut data = template();
-        data.lifetime = None;
         data.state.geometry = ParticleGeometry::Ribbon {
             length: 900.,
             width: 176.,
@@ -151,7 +160,7 @@ fn ribbon_phase_advances_continuously_at_its_period_and_wraps() {
         let mut changes = Vec::new();
         let end = if interval == 0 { 8 } else { 2 * interval };
         for age in 0..=end {
-            p.step(None, None).unwrap();
+            p.advance_ticks(1);
             let ParticleGeometry::Ribbon {
                 length,
                 width,
@@ -182,30 +191,18 @@ fn quad_scale_preserves_all_corners_and_their_motion() {
     let velocity = [[1., 2., 3.], [-1., 3., 2.], [2., -3., 1.], [-2., -1., 4.]];
     for scale in [0., 0.5, 2.] {
         let mut data = template();
-        data.geometry_acceleration_until = None;
         data.state.geometry = ParticleGeometry::Quad { vertices, velocity };
         apply_scale(&mut data.state, scale).unwrap();
-        let scaled_velocity = velocity.map(|row| row.map(|value| value * scale));
-        assert_eq!(
-            data.state.geometry,
-            ParticleGeometry::Quad {
-                vertices: vertices.map(|row| row.map(|value| value * scale)),
-                velocity: scaled_velocity,
-            }
-        );
-        let mut particle = particle(data);
-        particle.step(None, None).unwrap();
-        assert_eq!(
-            particle.frame.state.geometry,
-            ParticleGeometry::Quad {
-                vertices: std::array::from_fn(|corner| {
-                    std::array::from_fn(|axis| {
-                        (vertices[corner][axis] + velocity[corner][axis]) * scale
-                    })
-                }),
-                velocity: scaled_velocity,
-            }
-        );
+        let quad = |tick: f32| ParticleGeometry::Quad {
+            vertices: std::array::from_fn(|corner| {
+                std::array::from_fn(|axis| {
+                    (vertices[corner][axis] + tick * velocity[corner][axis]) * scale
+                })
+            }),
+            velocity: velocity.map(|row| row.map(|value| value * scale)),
+        };
+        assert_eq!(data.state.geometry, quad(0.));
+        assert_eq!(particle(data).advance_ticks(1).geometry, quad(1.));
     }
 }
 
@@ -223,34 +220,32 @@ fn palette_animation_changes_only_the_color_page() {
         loop_start: Some(0),
     });
     let mut p = particle(data);
-    p.step(None, None).unwrap();
-    assert_eq!(p.frame.state.uv, [1, 65, 30, 30]);
-    assert_eq!(p.frame.state.palettes, [255, 0]);
-    for _ in 0..4 {
-        p.step(None, None).unwrap();
+    for (ticks, uv) in [(1, [1, 65, 30, 30]), (4, [4, 5, 6, 7])] {
+        let state = p.advance_ticks(ticks);
+        assert_eq!(state.uv, uv);
+        assert_eq!(state.palettes, [255, 0]);
     }
-    assert_eq!(p.frame.state.uv, [4, 5, 6, 7]);
-    assert_eq!(p.frame.state.palettes, [255, 0]);
+}
+
+fn scrolling(rect: [i16; 4], origin: [i16; 2], step: [i16; 2], interval: u32) -> Particle {
+    let mut data = template();
+    data.state.uv = rect;
+    data.uv_animation = Some(UvAnimation::Scroll {
+        origin,
+        step,
+        interval,
+    });
+    particle(data)
 }
 
 #[test]
 fn scrolling_wraps_both_directions_within_the_rectangle() {
-    let mut data = template();
-    data.state.uv = [100, 200, 8, 10];
-    data.uv_animation = Some(UvAnimation::Scroll {
-        origin: [10, 20],
-        step: [17, -1],
-        interval: 2,
-    });
-    let mut p = particle(data);
-    p.step(None, None).unwrap();
-    p.step(None, None).unwrap();
-    assert_eq!(p.frame.state.uv, [100, 200, 8, 10]);
-    p.step(None, None).unwrap();
-    assert_eq!(p.frame.state.uv, [11, 29, 8, 10]);
+    let mut p = scrolling([100, 200, 8, 10], [10, 20], [17, -1], 2);
+    assert_eq!(p.advance_ticks(2).uv, [100, 200, 8, 10]);
+    assert_eq!(p.advance_ticks(1).uv, [11, 29, 8, 10]);
     for tick in 1..=4096 {
         let before = (tick <= 2).then(|| p.frame.clone());
-        p.step(None, None).unwrap();
+        p.advance_ticks(1);
         if let Some(before) = before {
             // A held interval, then +8.5 and -0.5 texels across a wrapping rectangle.
             assert_eq!(
@@ -269,22 +264,8 @@ fn scrolling_wraps_both_directions_within_the_rectangle() {
 
 #[test]
 fn model_scroll_keeps_signed_offsets_across_a_texture_repeat() {
-    let mut data = template();
-    data.state.uv = [0, 0, 2500, 2500];
-    data.uv_animation = Some(UvAnimation::Scroll {
-        origin: [0; 2],
-        step: [1, -15],
-        interval: 1,
-    });
-    let mut p = particle(data);
-    Arc::make_mut(&mut p.definition).model = Some(resonance_content::battle_effect::ModelBinding {
-        slot: 1,
-        animation: None,
-        repeat: false,
-        reverse_at: None,
-        program_animation: false,
-        attachment: None,
-    });
+    let mut p = scrolling([0, 0, 2500, 2500], [0; 2], [1, -15], 1);
+    Arc::make_mut(&mut p.definition).model = Some(model_binding(1, None));
     p.advance_uv(true).unwrap();
     assert_eq!(p.frame.state.uv, [0, 0, 2500, 2500]);
     let start = p.frame.clone();
@@ -307,7 +288,7 @@ fn frame_animation_loops_or_keeps_its_last_frame() {
         });
         let mut p = particle(data);
         for tick in 0..304 {
-            p.step(None, None).unwrap();
+            p.advance_ticks(1);
             let expected = if loop_start == Some(0) {
                 frames[(tick / 2) % 2]
             } else {
@@ -332,17 +313,9 @@ fn brightening_and_fading_clamp_color_channels_without_overflow() {
         data.fade = [1, 1, 2, 2];
         data.fade_from = 0;
         let mut p = particle(data);
-        p.step(None, None).unwrap();
-        assert_eq!(p.frame.state.colors, expected);
-        p.step(None, None).unwrap();
-        for (actual, before) in p
-            .frame
-            .state
-            .colors
-            .iter()
-            .flatten()
-            .zip(expected.iter().flatten())
-        {
+        assert_eq!(p.advance_ticks(1).colors, expected);
+        let colors = p.advance_ticks(1).colors;
+        for (actual, before) in colors.iter().flatten().zip(expected.iter().flatten()) {
             assert!((0..=255).contains(actual));
             assert!(if brightening {
                 actual >= before

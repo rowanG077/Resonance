@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Activity, RecoveryBenefit, ResourceId, SpellSlot,
-    tests::{actor, prepared, recovery},
+    tests::{action_request, actor, prepared, recovery},
 };
 use std::sync::Arc;
 
@@ -14,11 +14,7 @@ fn battle() -> Battle {
 }
 
 fn request() -> BattleInput {
-    BattleInput::from(ActionRequest {
-        actor: ActorId(0),
-        action: crate::ActionKey(0),
-        target: ActorId(1),
-    })
+    action_request(0, crate::ActionKey(0), 1).into()
 }
 
 fn volley(definition: crate::PreparedSpell, battle: &Battle) -> crate::release::Volley {
@@ -293,11 +289,11 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     assert_eq!(casting.casting_remaining(ActorId(0)), Some(8));
     casting.actors[0].overlimit = Default::default();
     for remaining in (0..8).rev() {
-        casting.step(BattleInput::default()).unwrap();
+        casting.idle().unwrap();
         assert_eq!(casting.casting_remaining(ActorId(0)), Some(remaining));
         assert!(!casting.summon_entry.active());
     }
-    casting.step(BattleInput::default()).unwrap();
+    casting.idle().unwrap();
     assert!(casting.summon_entry.active());
     assert_eq!(casting.actors[0].tp, 33);
     for _ in 0..160 {
@@ -509,11 +505,7 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
                 } if [0, 7, 8].contains(id) => Some((tick, *id)),
                 _ => None,
             }));
-            if frame
-                .cues
-                .iter()
-                .any(|cue| matches!(cue, Cue::Released { .. }))
-            {
+            if frame.has_cue(|cue| matches!(cue, Cue::Released { .. })) {
                 assert!(released.replace(tick).is_none());
                 battle.actors[2].position[0] += 100.;
                 if target_dies {
@@ -553,7 +545,7 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
                 tp - if released.is_some() { 8 } else { 0 }
             );
             assert_eq!(battle.actors[1].hp, enemy_hp);
-            frame = battle.step(BattleInput::default()).unwrap();
+            frame = battle.idle().unwrap();
         }
         assert_eq!(recovered.unwrap() - released.unwrap(), 10);
         let released = released.unwrap();
@@ -631,7 +623,7 @@ fn delayed_volley_preserves_shot_spacing() {
             0
         };
         for elapsed in 0..=20 + hold_ticks {
-            let frame = battle.step(BattleInput::default()).unwrap();
+            let frame = battle.idle().unwrap();
             paused += u16::from(frame.clock.paused());
             if let Some(projectile) = frame.cues.iter().find_map(|cue| match cue {
                 Cue::ProjectileStarted {
@@ -646,16 +638,16 @@ fn delayed_volley_preserves_shot_spacing() {
                     !first.frame.contact_active,
                     "birth does not submit a contact"
                 );
-                assert!(frame.cues.iter().any(|cue| matches!(cue,
+                assert!(frame.has_cue(|cue| matches!(cue,
                     Cue::InitializedEffect(effect) if effect.appearance == trail && effect.origin == first.frame.position)));
             }
-            if frame.cues.iter().any(|cue| {
+            if frame.has_cue(|cue| {
                 matches!(cue, Cue::Cutin { action, scene: crate::ArteScene::Spell(251), image, .. }
                     if *action == resident && *image == enemy_image.unwrap_or_default())
             }) {
                 portraits.push(elapsed);
             }
-            if frame.cues.iter().any(|cue| {
+            if frame.has_cue(|cue| {
                 matches!(cue,
                 Cue::EffectNotice { actor: ActorId(0), text, duration: 90 } if text == "Holy Judgment" && enemy_image.is_none())
                 || matches!(cue, Cue::Notice { actor: ActorId(0), action: crate::ActionKey(0), duration: 150 } if enemy_image.is_some())
@@ -694,10 +686,10 @@ fn target_spells_retain_the_next_update_origin_through_the_authored_duration() {
                 crate::SpellProjectile::new(4, Arc::new(second)),
             ];
             let resident = release_primary(&mut battle, definition, owner, target);
-            battle.step(BattleInput::default()).unwrap();
+            battle.idle().unwrap();
             assert!(battle.volleys[&resident].origin.is_none());
             battle.actors[target.index()].position[0] += 100.;
-            battle.step(BattleInput::default()).unwrap();
+            battle.idle().unwrap();
             let origin = battle.volleys[&resident].origin.unwrap();
             assert_eq!(origin[0], battle.actors[target.index()].position[0]);
             assert_eq!(
@@ -712,7 +704,7 @@ fn target_spells_retain_the_next_update_origin_through_the_authored_duration() {
             let mut births = Vec::new();
             let mut emitted = std::collections::BTreeSet::new();
             for elapsed in 2..=6 {
-                let frame = battle.step(BattleInput::default()).unwrap();
+                let frame = battle.idle().unwrap();
                 for projectile in frame.projectiles.iter().filter(|p| emitted.insert(p.id)) {
                     assert_eq!(projectile.position[0], origin[0]);
                     assert_eq!(projectile.position[2], origin[2]);
@@ -739,7 +731,7 @@ fn released_volley_aim_uses_the_prior_center_in_both_roster_orders() {
         battle.actors[target.index()].body.center_offset = [0., 80., 0.];
         battle.actors[target.index()].position = [100., 0., 200.];
         battle.actors[owner.index()].position = [-500., 0., 0.];
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
 
         let mut definition = crate::tests::volley();
         definition.origin = crate::SpellOrigin::SceneFixed { position: [0.; 3] };
@@ -749,25 +741,20 @@ fn released_volley_aim_uses_the_prior_center_in_both_roster_orders() {
         projectile.contact = None;
         definition.projectiles = vec![crate::SpellProjectile::new(2, Arc::new(projectile))];
         let resident = release_primary(&mut battle, definition, owner, target);
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
         battle.actors[target.index()].position = [200., 0., 300.];
         battle.actors[owner.index()].hit_stop = 3;
         let age = battle.volleys[&resident].age;
         let aim = battle.volleys[&resident].projectile_target;
         let centers = battle.actor_start_centers.clone();
-        battle
-            .step(BattleInput {
-                paused: true,
-                ..Default::default()
-            })
-            .unwrap();
+        battle.step_paused().unwrap();
         assert_eq!(battle.volleys[&resident].age, age);
         assert_eq!(battle.volleys[&resident].projectile_target, aim);
         assert_eq!(battle.actor_start_centers, centers);
 
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
         battle.actors[target.index()].position = [300., 0., 400.];
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         let id = frame
             .cues
             .iter()
@@ -812,7 +799,7 @@ fn following_spell_keeps_its_visual_target_and_samples_each_pulse_center() {
     let mut births = Vec::new();
     for elapsed in 0..=8 {
         battle.actors[1].position = [100. + elapsed as f32 * 100., 0., 50.];
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         let center = battle.actors[1].effect_origin();
         if elapsed < 3 {
             assert!(battle.volleys[&resident].origin.is_none());
@@ -862,15 +849,8 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     definition.stage_tint = Some(tint);
     definition.duration = 8;
     let gesture = crate::AttackPose {
-        motion: crate::MotionBinding {
-            model: ResourceId(7),
-            clip: 80,
-        },
-        start: 0.,
-        end: None,
         repeat: true,
-        rate: 0.5,
-        blend: 12,
+        ..crate::tests::attack_pose(7, 80, 0.5, 12)
     };
     definition.policy = crate::SpellPolicy::CasterPose {
         at: 5,
@@ -914,15 +894,10 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         .unwrap();
     for age in 1..=3 {
         assert!(!battle.command_admission_allowed());
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         assert_eq!(frame.clock, BattleClock::SpellTransition);
         assert!(!frame.cues.contains(&release));
-        assert!(
-            !frame
-                .cues
-                .iter()
-                .any(|cue| matches!(cue, Cue::StageTint(_)))
-        );
+        assert!(!frame.has_cue(|cue| matches!(cue, Cue::StageTint(_))));
         assert!(frame.clock.paused());
         assert!(!frame.clock.feedback_paused());
         assert_eq!(battle.action_age(parent), parent_age);
@@ -933,10 +908,7 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         );
         assert!(frame.projectiles.is_empty());
         assert_eq!(
-            frame
-                .cues
-                .iter()
-                .any(|cue| matches!(cue, Cue::DeferredEffect(_))),
+            frame.has_cue(|cue| matches!(cue, Cue::DeferredEffect(_))),
             age == 2
         );
     }
@@ -944,7 +916,7 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     // The opening volley will claim the scene after this tick's actor visits.
     assert!(battle.martial_finisher_blocked());
     assert_eq!(battle.actors[0].reaction.protection.remaining, 0);
-    let frame = battle.step(BattleInput::default()).unwrap();
+    let frame = battle.idle().unwrap();
     assert_eq!(frame.clock, BattleClock::Running);
     assert!(frame.cues.contains(&release));
     assert_eq!(frame.projectiles.len(), 1);
@@ -955,14 +927,9 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     assert_eq!(battle.actors[1].reaction.protection.remaining, 0);
     assert_eq!(battle.actors[2].reaction.protection.remaining, 2);
     let mut interrupted = battle.clone();
-    interrupted
-        .step(BattleInput {
-            interrupt: vec![resident],
-            ..Default::default()
-        })
-        .unwrap();
+    interrupted.step_interrupt(resident).unwrap();
     assert!(interrupted.command_admission_allowed());
-    let frame = battle.step(BattleInput::default()).unwrap();
+    let frame = battle.idle().unwrap();
     assert!(battle.action_scene_blocks(ActorId(1)));
     assert!(!frame.cues.contains(&release));
     let gesture = crate::ModelRequest::Play {
@@ -971,14 +938,9 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         pose: gesture.playback(),
     };
     assert!(frame.model_requests.contains(&gesture));
-    assert!(
-        !frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::StageTint(_)))
-    );
+    assert!(!frame.has_cue(|cue| matches!(cue, Cue::StageTint(_))));
     for age in 6..=8 {
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         assert!(!frame.model_requests.contains(&gesture));
         assert!(battle.command_admission_allowed());
         assert!(!battle.martial_finisher_blocked());
@@ -1016,15 +978,15 @@ fn periodic_spells_reset_power_only_when_releasing_projectiles() {
             choices: vec![Arc::new(spell)],
         });
         let mut battle = prepared.finish().unwrap();
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
         battle.actors[1].casting_state.power_percent = initial;
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
         assert!(battle.spell_active(ActorId(1), SpellSlot::Secondary));
         assert_eq!(battle.actors[1].casting_state.power_percent, expected);
 
         // The next roll finds the secondary slot occupied.
         battle.actors[1].casting_state.power_percent = 145;
-        battle.step(BattleInput::default()).unwrap();
+        battle.idle().unwrap();
         assert_eq!(battle.actors[1].casting_state.power_percent, 145);
     }
 }
@@ -1034,48 +996,21 @@ fn independent_slots_survive_caster_actions_and_reject_replacement() {
     let mut battle = battle();
     let mut cues = vec![];
     let primary = battle
-        .release_volley(
-            Arc::new(crate::tests::volley()),
-            ActorId(0),
-            ActorId(1),
-            SpellSlot::Primary,
-            None,
-            &mut cues,
-        )
+        .release_test_spell(ActorId(1), SpellSlot::Primary, &mut cues)
         .unwrap()
         .unwrap();
     let secondary = battle
-        .release_volley(
-            Arc::new(crate::tests::volley()),
-            ActorId(0),
-            ActorId(2),
-            SpellSlot::Secondary,
-            None,
-            &mut cues,
-        )
+        .release_test_spell(ActorId(2), SpellSlot::Secondary, &mut cues)
         .unwrap()
         .unwrap();
     assert_ne!(primary, secondary);
     let frame = battle.step(request()).unwrap();
-    assert!(frame.cues.iter().any(|cue| matches!(
-        cue,
-        Cue::Started {
-            actor: ActorId(0),
-            ..
-        }
-    )));
+    assert!(frame.started_actions(ActorId(0)).next().is_some());
     let age = battle.action_age(primary);
     cues.clear();
     assert_eq!(
         battle
-            .release_volley(
-                Arc::new(crate::tests::volley()),
-                ActorId(0),
-                ActorId(2),
-                SpellSlot::Primary,
-                None,
-                &mut cues
-            )
+            .release_test_spell(ActorId(2), SpellSlot::Primary, &mut cues)
             .unwrap(),
         None
     );
@@ -1083,24 +1018,12 @@ fn independent_slots_survive_caster_actions_and_reject_replacement() {
     assert_eq!(battle.volleys[&primary].target, ActorId(1));
     assert_eq!(battle.volleys[&secondary].target, ActorId(2));
     assert_eq!(battle.action_age(primary), age);
-    battle
-        .step(BattleInput {
-            interrupt: vec![primary],
-            ..Default::default()
-        })
-        .unwrap();
+    battle.step_interrupt(primary).unwrap();
     assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
     assert!(battle.spell_active(ActorId(0), SpellSlot::Secondary));
     assert!(
         battle
-            .release_volley(
-                Arc::new(crate::tests::volley()),
-                ActorId(0),
-                ActorId(1),
-                SpellSlot::Primary,
-                None,
-                &mut cues
-            )
+            .release_test_spell(ActorId(1), SpellSlot::Primary, &mut cues)
             .unwrap()
             .is_some()
     );
@@ -1128,11 +1051,7 @@ fn released_spell_survives_caster_interruption_hurt_and_death_then_cleans_up() {
         })
         .unwrap();
     assert_eq!(
-        frame
-            .cues
-            .iter()
-            .filter(|cue| **cue == Cue::Interrupted { action: parent })
-            .count(),
+        frame.count_cues(|cue| *cue == Cue::Interrupted { action: parent }),
         1
     );
     assert_eq!(battle.action_age(parent), None);
@@ -1140,12 +1059,12 @@ fn released_spell_survives_caster_interruption_hurt_and_death_then_cleans_up() {
     assert!(battle.spell_active(ActorId(0), SpellSlot::Primary));
 
     battle.begin_hurt(ActorId(0), 10, &mut vec![]);
-    battle.step(BattleInput::default()).unwrap();
+    battle.idle().unwrap();
     battle.actors[0].hp = 0;
     battle.enter_death(ActorId(0), &mut vec![]);
     let mut completed = false;
     for _ in 0..90 {
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         completed |= frame.cues.contains(&Cue::Completed { action: resident });
     }
     assert!(completed);
@@ -1248,7 +1167,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
             battle.actors[2].availability = crate::ActorAvailability::Active;
             battle.actors[2].position[0] += 100.;
         }
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         let effects: Vec<_> = frame
             .cues
             .iter()
@@ -1261,11 +1180,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
             assert_eq!(effects.len(), 4);
             assert_eq!(effects[0].appearance, nurse_effect(1));
             assert_eq!(
-                frame
-                    .cues
-                    .iter()
-                    .filter(|cue| matches!(cue, Cue::DeferredEffect(_)))
-                    .count(),
+                frame.count_cues(|cue| matches!(cue, Cue::DeferredEffect(_))),
                 3
             );
             for (slot, request) in effects[1..].iter().enumerate() {
@@ -1409,7 +1324,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         release_primary(&mut battle, release, ActorId(0), ActorId(2));
         let mut benefits = 0;
         for tick in 0..=6 {
-            let frame = battle.step(BattleInput::default()).unwrap();
+            let frame = battle.idle().unwrap();
             let effects = deferred_effects(&frame);
             if tick == 3 {
                 assert_eq!(
@@ -1432,22 +1347,18 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             match benefit {
                 RecoveryBenefit::Tp { .. } => {
                     assert_eq!(target.tp, if tick < 3 { 195 } else { 200 });
-                    benefits += frame
-                        .cues
-                        .iter()
-                        .filter(|cue| {
-                            matches!(
-                                cue,
-                                Cue::Recovered {
-                                    floating: true,
-                                    actor: ActorId(2),
-                                    kind: crate::RecoveryKind::Tp,
-                                    nominal: 15,
-                                    applied: 5
-                                }
-                            )
-                        })
-                        .count();
+                    benefits += frame.count_cues(|cue| {
+                        matches!(
+                            cue,
+                            Cue::Recovered {
+                                floating: true,
+                                actor: ActorId(2),
+                                kind: crate::RecoveryKind::Tp,
+                                nominal: 15,
+                                applied: 5
+                            }
+                        )
+                    });
                 }
                 RecoveryBenefit::Stat { .. } => {
                     assert_eq!(
@@ -1460,20 +1371,16 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                             Some(1800 - (tick - 3))
                         );
                     }
-                    benefits += frame
-                        .cues
-                        .iter()
-                        .filter(|cue| {
-                            matches!(
-                                cue,
-                                Cue::ConditionLabel {
-                                    actor: ActorId(2),
-                                    kind: ConditionLabel::StatUp(Condition::DefenseUp),
-                                    ..
-                                }
-                            )
-                        })
-                        .count();
+                    benefits += frame.count_cues(|cue| {
+                        matches!(
+                            cue,
+                            Cue::ConditionLabel {
+                                actor: ActorId(2),
+                                kind: ConditionLabel::StatUp(Condition::DefenseUp),
+                                ..
+                            }
+                        )
+                    });
                 }
                 RecoveryBenefit::Cure { .. } => {
                     assert_eq!(target.is_petrified(), tick < 3);
@@ -1514,7 +1421,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
     let mut benefits = 0;
     for tick in 0..=14 {
         battle.actors[2].position[0] += 10.;
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         let effects = deferred_effects(&frame);
         if (1..=9).contains(&tick) {
             assert_eq!(effects.len(), 1);
@@ -1535,22 +1442,18 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             assert!(effects.is_empty());
         }
         assert_eq!(battle.actors[2].tp, if tick < 9 { 195 } else { 200 });
-        benefits += frame
-            .cues
-            .iter()
-            .filter(|cue| {
-                matches!(
-                    cue,
-                    Cue::Recovered {
-                        actor: ActorId(2),
-                        kind: crate::RecoveryKind::Tp,
-                        nominal: 15,
-                        applied: 5,
-                        ..
-                    }
-                )
-            })
-            .count();
+        benefits += frame.count_cues(|cue| {
+            matches!(
+                cue,
+                Cue::Recovered {
+                    actor: ActorId(2),
+                    kind: crate::RecoveryKind::Tp,
+                    nominal: 15,
+                    applied: 5,
+                    ..
+                }
+            )
+        });
     }
     assert_eq!(benefits, 1);
     assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));

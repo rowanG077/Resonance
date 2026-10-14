@@ -36,6 +36,7 @@ impl BattleDamageScale {
 
 /// Independent decisions made while resolving a hit. Ineligible decisions do not draw.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum Draw {
     Variance,
     MagicResistance,
@@ -47,14 +48,6 @@ pub(crate) enum Draw {
     Avoidance,
     Ailment,
     AilmentResistance,
-}
-
-#[cfg(test)]
-fn neutral_roll(draw: Draw) -> u16 {
-    match draw {
-        Draw::Variance | Draw::MagicResistance | Draw::CriticalChance => 0,
-        _ => 99,
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -509,62 +502,6 @@ fn calculate_amount(
     (amount.clamp(0, i64::from(i32::MAX)), critical, boosted)
 }
 
-#[cfg(test)]
-pub(crate) fn resolve(
-    owner: &Actor,
-    target: &mut Actor,
-    rule: HitRule,
-    attack_power: u16,
-    incoming: [f32; 3],
-    roll: &mut dyn FnMut(Draw) -> u16,
-    all_divide: bool,
-) -> HitResult {
-    resolve_with_condition(
-        owner,
-        target,
-        crate::Activity::Idle,
-        rule,
-        attack_power,
-        incoming,
-        roll,
-        all_divide,
-        [2; 2],
-    )
-    .0
-}
-
-/// Resolve a contact in order: affinity, avoidance, guard/protection, HP, then ailments.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_with_condition(
-    owner: &Actor,
-    target: &mut Actor,
-    activity: crate::Activity,
-    rule: HitRule,
-    attack_power: u16,
-    incoming: [f32; 3],
-    roll: &mut dyn FnMut(Draw) -> u16,
-    all_divide: bool,
-    available_counts: [u8; 2],
-) -> (HitResult, Option<crate::conditions::ConditionLabel>) {
-    resolve_contact(
-        owner,
-        target,
-        activity,
-        rule,
-        if rule.kind == DamageKind::Magic {
-            u16::from(owner.casting_state.power_percent)
-        } else {
-            attack_power
-        },
-        incoming,
-        roll,
-        all_divide,
-        available_counts,
-        ContactMode::Ordinary,
-    )
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContactMode {
     Ordinary,
@@ -882,7 +819,42 @@ fn conditional_stability(
 }
 
 #[cfg(test)]
+pub(crate) fn damage_result(amount: i32) -> HitResult {
+    HitResult {
+        amount,
+        hp_change: -amount,
+        critical: false,
+        boosted: false,
+        reaction_suppressed: false,
+        reaction_forced: false,
+        affinity: Affinity::Normal,
+        guard: GuardResult::None,
+        protection: crate::HitProtection::None,
+    }
+}
+
+/// A 100% base chance, before target resistance or immunity.
+#[cfg(test)]
+pub(crate) fn certain_condition(condition: Condition) -> HitCondition {
+    HitCondition {
+        condition,
+        chance: 100,
+        value: 0,
+    }
+}
+
+#[cfg(test)]
+fn neutral_roll(draw: Draw) -> u16 {
+    match draw {
+        Draw::Variance | Draw::MagicResistance | Draw::CriticalChance => 0,
+        _ => 99,
+    }
+}
+
+#[cfg(test)]
 mod ailment_tests;
+#[cfg(test)]
+pub(crate) mod cases;
 #[cfg(test)]
 mod conditions_tests;
 #[cfg(test)]
@@ -899,841 +871,478 @@ mod technique_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Side, tests::actor};
-
-    pub(super) fn rule(kind: DamageKind, power: Power) -> HitRule {
-        HitRule {
-            overlimit_pause: true,
-            kind,
-            power,
-            ..crate::tests::hit()
-        }
-    }
+    use crate::{Activity, Control, HitProtection, Side, conditions::Conditions, tests::actor};
+    use DamageKind::{Magic, Slash, Thrust};
+    use Power::{Fixed, Normal, Percent};
+    use cases::Combat;
 
     #[test]
     fn element_selection_preserves_explicit_neutral_and_override_priority() {
+        use Element::{Fire, Ice, Water, Wind};
+        use HitElement::{Inherited, Neutral};
         for side in [Side::Party, Side::Enemy] {
             let mut owner = actor(side);
-            assert_eq!(resolve_element(HitElement::Inherited, &owner), None);
-            owner.equipment.base_element = Some(Element::Fire);
-            assert_eq!(
-                resolve_element(HitElement::Inherited, &owner),
-                Some(Element::Fire)
-            );
-            owner.elements.enchantment = Some(Element::Water);
-            assert_eq!(
-                resolve_element(HitElement::Inherited, &owner),
-                Some(Element::Water)
-            );
-            owner.elements.action = Some(Element::Wind);
-            assert_eq!(
-                resolve_element(HitElement::Inherited, &owner),
-                Some(Element::Wind)
-            );
-            assert_eq!(resolve_element(HitElement::Neutral, &owner), None);
-            assert_eq!(
-                resolve_element(HitElement::Element(Element::Ice), &owner),
-                Some(Element::Ice)
-            );
+            assert_eq!(resolve_element(Inherited, &owner), None);
+            owner.equipment.base_element = Some(Fire);
+            assert_eq!(resolve_element(Inherited, &owner), Some(Fire));
+            owner.elements.enchantment = Some(Water);
+            assert_eq!(resolve_element(Inherited, &owner), Some(Water));
+            owner.elements.action = Some(Wind);
+            assert_eq!(resolve_element(Inherited, &owner), Some(Wind));
+            assert_eq!(resolve_element(Neutral, &owner), None);
+            assert_eq!(resolve_element(HitElement::Element(Ice), &owner), Some(Ice));
             owner.elements.action = None;
             owner.elements.enchantment = None;
-            assert_eq!(
-                resolve_element(HitElement::Inherited, &owner),
-                Some(Element::Fire)
-            );
+            assert_eq!(resolve_element(Inherited, &owner), Some(Fire));
         }
     }
 
     #[test]
     fn armor_takes_hits_before_guarding_and_exposes_the_following_contact() {
-        let owner = actor(Side::Party);
-        let mut target = actor(Side::Enemy);
-        target.guard.reduction = 75;
-        target.guard.break_pressure = 10;
-        target.reaction.armor.threshold = 2;
-        let mut rule = rule(DamageKind::Slash, Power::Fixed(8));
-        rule.reaction.armor_damage = 1;
+        let mut c = Combat::new(Slash, Fixed(8));
+        c.target.guard.reduction = 75;
+        c.target.guard.break_pressure = 10;
+        c.target.reaction.armor.threshold = 2;
+        c.rule.reaction.armor_damage = 1;
         for (guarding, spent, amount, armored) in [
             (true, 1, 8, true),
             (false, 2, 8, true),
             (true, 2, 2, false),
             (false, 2, 8, false),
         ] {
-            target.guard.active = guarding;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
+            c.target.guard.active = guarding;
+            let hit = c.strike().hit;
             assert_eq!(hit.hp_change, -amount);
-            assert_eq!(target.reaction.armor.received, spent);
-            assert_eq!(hit.protection == crate::HitProtection::Armored, armored);
-            assert_eq!(
-                matches!(hit.guard, GuardResult::Blocked { .. }),
-                guarding && !armored
-            );
+            assert_eq!(c.target.reaction.armor.received, spent);
+            assert_eq!(hit.protection == HitProtection::Armored, armored);
+            assert_eq!(hit.blocked(), guarding && !armored);
         }
-        target.control = crate::Control::Enemy;
-        target.guard.enemy_chance = 100;
-        target.reaction.armor.received = 0;
+        c.target.control = Control::Enemy;
+        c.target.guard.enemy_chance = 100;
+        c.target.reaction.armor.received = 0;
+        c.fallback = |_| 0;
         for armored in [true, true, false] {
-            target.guard.active = false;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule,
-                100,
-                [0.; 3],
-                &mut |draw| {
-                    assert!(!armored || !matches!(draw, Draw::AutoGuard));
-                    0
-                },
-                false,
-            );
-            assert_eq!(hit.protection == crate::HitProtection::Armored, armored);
-            assert_eq!(matches!(hit.guard, GuardResult::Blocked { .. }), !armored);
+            c.target.guard.active = false;
+            let impact = c.strike();
+            assert!(!armored || !impact.draws.contains(&Draw::AutoGuard));
+            assert_eq!(impact.hit.protection == HitProtection::Armored, armored);
+            assert_eq!(impact.hit.blocked(), !armored);
         }
     }
 
     #[test]
     fn armor_budget_saturates_while_time_stopped_and_lethal_hits_keep_their_own_gates() {
-        let owner = actor(Side::Party);
-        let mut rule = rule(DamageKind::Slash, Power::Fixed(8));
-        rule.reaction.armor_damage = 10;
-        for affinity in [Affinity::Immune, Affinity::Absorb, Affinity::Normal] {
-            let mut target = actor(Side::Enemy);
-            target.equipment.affinities[0] = affinity;
-            target.reaction.armor.threshold = 255;
-            target.reaction.armor.received = 250;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
-            assert_eq!(
-                hit.protection == crate::HitProtection::Armored,
-                affinity == Affinity::Normal
-            );
-            let expected = if affinity == Affinity::Normal {
-                255
-            } else {
-                250
-            };
-            assert_eq!(target.reaction.armor.received, expected);
-            target.time_stop = u16::MAX;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
-            assert!(hit.protection != crate::HitProtection::Armored);
-            assert_eq!(target.reaction.armor.received, expected);
+        let mut c = Combat::new(Slash, Fixed(8));
+        c.rule.reaction.armor_damage = 10;
+        for (affinity, armored, spent) in [
+            (Affinity::Immune, false, 250),
+            (Affinity::Absorb, false, 250),
+            (Affinity::Normal, true, 255),
+        ] {
+            let mut case = c.clone();
+            case.target.equipment.affinities[0] = affinity;
+            case.target.reaction.armor.threshold = 255;
+            case.target.reaction.armor.received = 250;
+            for (stop, expected) in [(0, armored), (u16::MAX, false)] {
+                case.target.time_stop = stop;
+                assert_eq!(
+                    case.strike().hit.protection == HitProtection::Armored,
+                    expected,
+                    "{affinity:?} {stop}"
+                );
+                assert_eq!(case.target.reaction.armor.received, spent);
+            }
         }
-        let mut target = actor(Side::Enemy);
-        target.hp = 8;
-        target.reaction.armor.threshold = 20;
-        let hit = resolve(
-            &owner,
-            &mut target,
-            rule,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false,
-        );
-        assert_eq!(target.hp, 0);
-        assert!(hit.protection != crate::HitProtection::Armored);
-        assert_eq!(target.reaction.armor.received, 10);
+        c.target.hp = 8;
+        c.target.reaction.armor.threshold = 20;
+        assert_ne!(c.strike().hit.protection, HitProtection::Armored);
+        assert_eq!((c.target.hp, c.target.reaction.armor.received), (0, 10));
     }
 
     #[test]
     fn hourglass_stop_keeps_damage_but_prevents_guard_and_reaction() {
-        let owner = actor(Side::Party);
-        let mut target = actor(Side::Enemy);
-        target.control = crate::Control::Enemy;
-        target.guard.enemy_chance = 100;
-        target.guard.break_pressure = 10;
-        target.time_stop = u16::MAX;
-        let rule = rule(DamageKind::Slash, Power::Fixed(8));
-        let mut random = Random::new(1);
-        let hit = resolve(
-            &owner,
-            &mut target,
-            rule,
-            100,
-            [0.; 3],
-            &mut |_| random.next_u16(),
-            false,
-        );
+        let mut c = Combat::new(Slash, Fixed(8));
+        c.target.control = Control::Enemy;
+        c.target.guard.enemy_chance = 100;
+        c.target.guard.break_pressure = 10;
+        c.target.time_stop = u16::MAX;
+        c.random = Some(Random::new(1));
+        let hit = c.strike().hit;
         assert_eq!(hit.hp_change, -8);
-        assert!(!target.guard.active);
-        assert!(
-            crate::reaction::respond(
-                &crate::tests::actor(Side::Enemy),
-                &mut target,
-                rule.reaction,
-                hit,
-                [0.; 3],
-                false,
-                crate::damage::ContactMode::Ordinary
-            )
-            .is_none()
-        );
+        assert!(!c.target.guard.active);
+        assert!(c.respond(hit, &actor(Side::Enemy), [0.; 3]).is_none());
     }
 
     #[test]
     fn consecutive_hits_apply_feedback_until_defeat() {
-        let mut owner = actor(Side::Party);
-        owner.equipment.stats.slash = 160;
-        let mut target = actor(Side::Enemy);
-        target.equipment.stats.defense = 20;
-        target.equipment.max_hp = 300;
-        target.hp = target.equipment.max_hp;
-        target.equipment.affinities[Element::Fire as usize + 1] = Affinity::Resistant;
-        let mut hit = rule(DamageKind::Slash, Power::Normal);
-        hit.element = HitElement::Element(Element::Fire);
-        let mut random = Random::new(7);
-        let mut hits = 0;
-        for _ in 0..32 {
-            let before = target.hp;
-            let result = resolve(
-                &owner,
-                &mut target,
-                hit,
-                100,
-                [0.; 3],
-                &mut |_| random.next_u16(),
-                false,
-            );
-            assert!(result.amount > 0 && target.hp < before);
-            assert_eq!(result.hp_change, target.hp - before);
-            assert!((0..=target.equipment.max_hp).contains(&target.hp));
-            assert_eq!(result.affinity, Affinity::Resistant);
-            assert!(result.is_unblocked_damage());
-            assert!(!result.suppresses_reaction());
-            hits += 1;
-            if target.hp == 0 {
-                break;
+        let mut c = Combat::new(Slash, Normal);
+        c.owner.equipment.stats.slash = 160;
+        c.health(300);
+        c.target.equipment.stats.defense = 20;
+        c.target.equipment.affinities[Element::Fire as usize + 1] = Affinity::Resistant;
+        c.rule.element = HitElement::Element(Element::Fire);
+        c.random = Some(Random::new(7));
+        for count in 1..=32 {
+            let before = c.target.hp;
+            let hit = c.strike().hit;
+            assert!(hit.amount > 0 && c.target.hp < before);
+            assert!((0..=c.target.equipment.max_hp).contains(&c.target.hp));
+            assert_eq!(hit.affinity, Affinity::Resistant);
+            assert!(hit.is_unblocked_damage());
+            assert!(!hit.suppresses_reaction());
+            if c.target.hp == 0 {
+                assert!(count > 1, "exercise a continuous sequence of hits");
+                return;
             }
         }
-        assert!(hits > 1, "exercise a continuous sequence of hits");
-        assert_eq!(target.hp, 0, "hits must eventually defeat the target");
+        panic!("hits must eventually defeat the target");
     }
 
     #[test]
     fn critical_hits_increase_stat_based_damage_but_fixed_power_stays_fixed() {
-        let mut owner = actor(Side::Party);
-        owner.casting_state.power_percent = 100;
-        owner.equipment.stats.slash = 200;
-        let mut target = actor(Side::Enemy);
-        target.hp = 1000;
-        target.equipment.max_hp = 1000;
-        owner.equipment.stats.intelligence = 200;
-        for (kind, lucky) in [
-            (DamageKind::Slash, false),
-            (DamageKind::Magic, true),
-            (DamageKind::Magic, false),
-        ] {
-            owner.equipment.recovery.lucky = lucky;
-            for power in [Power::Normal, Power::Percent(150), Power::Fixed(40)] {
-                let hit = rule(kind, power);
-                let ordinary = resolve(
-                    &owner,
-                    &mut target.clone(),
-                    hit,
-                    100,
-                    [0.; 3],
-                    &mut neutral_roll,
-                    false,
-                );
-                let critical = resolve(
-                    &owner,
-                    &mut target.clone(),
-                    hit,
-                    100,
-                    [0.; 3],
-                    &mut |draw| match draw {
-                        Draw::Critical => 0,
-                        _ => neutral_roll(draw),
-                    },
-                    false,
-                );
-                if matches!(power, Power::Fixed(_)) {
-                    assert_eq!(critical.amount, 40);
-                    assert!(!critical.critical);
-                } else if kind == DamageKind::Magic && !lucky {
-                    assert_eq!(critical, ordinary);
+        let mut c = Combat::new(Slash, Normal);
+        c.owner.casting_state.power_percent = 100;
+        c.owner.equipment.stats.slash = 200;
+        c.owner.equipment.stats.intelligence = 200;
+        c.health(1000);
+        for (kind, lucky) in [(Slash, false), (Magic, true), (Magic, false)] {
+            c.rule.kind = kind;
+            c.owner.equipment.recovery.lucky = lucky;
+            for power in [Normal, Percent(150), Fixed(40)] {
+                c.rule.power = power;
+                let ordinary = c.clone().strike().hit;
+                let mut critical = c.clone();
+                critical.rolls.push((Draw::Critical, 0));
+                let hit = critical.strike().hit;
+                if power == Fixed(40) {
+                    assert_eq!((hit.amount, hit.critical), (40, false));
+                } else if kind == Magic && !lucky {
+                    assert_eq!(hit, ordinary);
                 } else {
-                    assert!(critical.critical && critical.amount > ordinary.amount);
+                    assert!(hit.critical && hit.amount > ordinary.amount);
                 }
-                assert_eq!(critical.hp_change, -critical.amount);
+                assert_eq!(hit.hp_change, -hit.amount);
             }
         }
     }
 
     #[test]
     fn native_rolls_have_explicit_variance_and_critical_boundaries() {
-        let mut owner = actor(Side::Party);
-        owner.casting_state.power_percent = 100;
-        owner.equipment.stats.slash = 200;
-        owner.equipment.stats.accuracy = 25;
-        let mut target = actor(Side::Enemy);
-        target.hp = 1000;
-        for (bonus, chance_roll, roll, critical) in [
-            (0, 0, 0, true),
-            (0, 0, 1, false),
-            (0, 3, 3, true),
-            (0, 3, 4, false),
-            (25, 0, 25, true),
-            (25, 0, 26, false),
-            (100, 0, 99, true),
-        ] {
-            owner.equipment.damage.critical_chance_bonus = bonus;
-            let result = resolve(
-                &owner,
-                &mut target.clone(),
-                rule(DamageKind::Slash, Power::Normal),
-                100,
-                [0.; 3],
-                &mut |draw| match draw {
-                    Draw::Critical => roll,
-                    Draw::CriticalChance => chance_roll,
-                    _ => neutral_roll(draw),
-                },
-                false,
+        use Draw::{Critical, CriticalChance, Variance};
+        let mut c = Combat::new(Slash, Normal);
+        c.owner.casting_state.power_percent = 100;
+        c.owner.equipment.stats.slash = 200;
+        c.owner.equipment.stats.accuracy = 25;
+        c.target.hp = 1000;
+        c.check(
+            [
+                ((0, 0, 0), true),
+                ((0, 0, 1), false),
+                ((0, 3, 3), true),
+                ((0, 3, 4), false),
+                ((25, 0, 25), true),
+                ((25, 0, 26), false),
+                ((100, 0, 99), true),
+            ],
+            |c, (bonus, chance, roll)| {
+                c.owner.equipment.damage.critical_chance_bonus = bonus;
+                c.rolls = vec![(Critical, roll), (CriticalChance, chance)];
+            },
+            |_, i| i.hit.critical,
+        );
+        c.owner.equipment.stats.intelligence = 100;
+        let low = (-4i16) as u16;
+        for kind in [Slash, Magic] {
+            c.rule.kind = kind;
+            c.check(
+                [(low, 96), (0, 100), (4, 104)],
+                |c, v| c.rolls.push((Variance, v)),
+                |_, i| i.hit.amount,
             );
-            assert_eq!(result.critical, critical);
         }
-        owner.equipment.damage.critical_chance_bonus = 0;
-        owner.equipment.stats.intelligence = 100;
-        for kind in [DamageKind::Slash, DamageKind::Magic] {
-            for (variance, expected) in [((-4i16) as u16, 96), (0, 100), (4, 104)] {
-                let result = resolve(
-                    &owner,
-                    &mut target.clone(),
-                    rule(kind, Power::Normal),
-                    100,
-                    [0.; 3],
-                    &mut |draw| match draw {
-                        Draw::Variance => variance,
-                        _ => neutral_roll(draw),
-                    },
-                    false,
-                );
-                assert_eq!(result.amount, expected);
-            }
-        }
+
         // Odd attack, chain strength, accuracy and hit power each truncate separately.
-        owner.equipment.stats.slash = 301;
-        owner.equipment.stats.accuracy = 100;
-        target.equipment.stats.defense = 50;
-        target.equipment.stats.evasion = 85;
-        for (variance, critical, ordinary, stunned) in
-            [((-4i16) as u16, 99, 98, 105), (4, 0, 161, 171)]
-        {
-            for (activity, expected) in [
-                (crate::Activity::Idle, ordinary),
-                (crate::Activity::Stunned, stunned),
-            ] {
-                let (hit, _) = resolve_contact(
-                    &owner,
-                    &mut target.clone(),
-                    activity,
-                    rule(DamageKind::Slash, Power::Percent(130)),
-                    85,
-                    [0.; 3],
-                    &mut |draw| match draw {
-                        Draw::Variance => variance,
-                        Draw::Critical => critical,
-                        _ => neutral_roll(draw),
-                    },
-                    false,
-                    [1, 1],
-                    ContactMode::Ordinary,
-                );
-                assert_eq!(hit.amount, expected);
-            }
-        }
+        c.owner.equipment.stats.slash = 301;
+        c.owner.equipment.stats.accuracy = 100;
+        c.target.equipment.stats.defense = 50;
+        c.target.equipment.stats.evasion = 85;
+        c.rule.kind = Slash;
+        c.rule.power = Percent(130);
+        c.power = 85;
+        c.available = [1; 2];
+        c.check(
+            [
+                ((Activity::Idle, low, 99), 98),
+                ((Activity::Stunned, low, 99), 105),
+                ((Activity::Idle, 4, 0), 161),
+                ((Activity::Stunned, 4, 0), 171),
+            ],
+            |c, (activity, variance, critical)| {
+                c.activity = activity;
+                c.rolls = vec![(Variance, variance), (Critical, critical)];
+            },
+            |_, i| i.hit.amount,
+        );
     }
 
     #[test]
     fn weapon_species_bonus_affects_only_matching_physical_targets() {
-        let mut owner = actor(Side::Party);
-        owner.casting_state.power_percent = 100;
-        owner.equipment.stats.accuracy = 25;
-        let mut target = actor(Side::Enemy);
-        target.hp = 1000;
-        target.species = crate::Species::Undead;
+        use crate::Species::{Beast, Undead};
+        let mut c = Combat::new(Slash, Normal);
+        c.owner.casting_state.power_percent = 100;
+        c.owner.equipment.stats.accuracy = 25;
+        c.target.hp = 1000;
+        c.target.species = Undead;
         for (base, power, ordinary, matching) in [
-            (7, Power::Normal, 7, 7),
-            (8, Power::Normal, 8, 9),
-            (9, Power::Normal, 9, 10),
-            (9, Power::Percent(150), 13, 14),
-            (9, Power::Fixed(9), 9, 10),
+            (7, Normal, 7, 7),
+            (8, Normal, 8, 9),
+            (9, Normal, 9, 10),
+            (9, Percent(150), 13, 14),
+            (9, Fixed(9), 9, 10),
         ] {
-            owner.equipment.stats.slash = base * 2;
-            owner.equipment.stats.thrust = base * 2;
-            owner.equipment.stats.intelligence = base;
-            for kind in [DamageKind::Slash, DamageKind::Thrust, DamageKind::Magic] {
-                for species in [
-                    None,
-                    Some(crate::Species::Undead),
-                    Some(crate::Species::Beast),
-                ] {
-                    owner.equipment.damage.weapon_species = species;
-                    let result = resolve(
-                        &owner,
-                        &mut target.clone(),
-                        rule(kind, power),
-                        100,
-                        [0.; 3],
-                        &mut neutral_roll,
-                        false,
-                    );
-                    let boosted = kind != DamageKind::Magic && species == Some(target.species);
-                    assert_eq!(result.boosted, boosted);
-                    assert_eq!(result.amount, if boosted { matching } else { ordinary });
-                }
+            c.rule.power = power;
+            let stats = &mut c.owner.equipment.stats;
+            stats.slash = base * 2;
+            stats.thrust = base * 2;
+            stats.intelligence = base;
+            for kind in [Slash, Thrust, Magic] {
+                c.rule.kind = kind;
+                let species_match = if kind == Magic {
+                    (false, ordinary)
+                } else {
+                    (true, matching)
+                };
+                c.check(
+                    [
+                        (None, (false, ordinary)),
+                        (Some(Undead), species_match),
+                        (Some(Beast), (false, ordinary)),
+                    ],
+                    |c, species| c.owner.equipment.damage.weapon_species = species,
+                    |_, i| (i.hit.boosted, i.hit.amount),
+                );
             }
         }
     }
 
     #[test]
     fn physical_guard_reduces_damage_and_stagger_until_it_breaks() {
-        let owner = actor(Side::Party);
-        for (active, enabled, breaks, expected, amount, stagger) in [
-            (false, true, false, GuardResult::None, 80, 5),
-            (
-                true,
-                true,
-                false,
-                GuardResult::Blocked {
-                    first: true,
-                    special: false,
-                },
-                20,
-                0,
-            ),
-            (true, true, true, GuardResult::Broken, 80, 5),
-            (true, false, false, GuardResult::None, 80, 5),
-        ] {
-            let mut target = actor(Side::Enemy);
-            target.hp = 500;
-            target.equipment.max_hp = 500;
-            target.guard.active = active;
-            target.guard.reduction = 75;
-            target.guard.break_pressure = 10;
-            let mut hit = rule(DamageKind::Slash, Power::Fixed(80));
-            hit.guard = GuardRule {
-                enabled,
-                suppress_sound: false,
-                pressure: 1,
-                breaks,
-                unbreakable: false,
-            };
-            hit.reaction.stagger = 5;
-            let result = resolve(
-                &owner,
-                &mut target,
-                hit,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
-            assert_eq!(result.guard, expected);
-            assert_eq!(result.amount, amount);
-            assert_eq!(result.hp_change, -amount);
-            assert_eq!(target.hp, 500 - amount);
-            assert_eq!(target.reaction.stagger.received, stagger);
-            assert_eq!(
-                target.guard.active,
-                matches!(expected, GuardResult::Blocked { .. })
-            );
-            assert!(!result.critical);
-        }
+        let mut c = Combat::new(Slash, Fixed(80));
+        c.health(500);
+        c.target.guard.reduction = 75;
+        c.target.guard.break_pressure = 10;
+        c.rule.guard.pressure = 1;
+        c.rule.reaction.stagger = 5;
+        c.check(
+            [
+                ((false, true, false), (GuardResult::None, 80, 5)),
+                ((true, true, false), (GuardResult::FIRST_BLOCK, 20, 0)),
+                ((true, true, true), (GuardResult::Broken, 80, 5)),
+                ((true, false, false), (GuardResult::None, 80, 5)),
+            ],
+            |c, row| {
+                (
+                    c.target.guard.active,
+                    c.rule.guard.enabled,
+                    c.rule.guard.breaks,
+                ) = row
+            },
+            |c, i| {
+                let hit = i.hit;
+                assert_eq!(hit.hp_change, -hit.amount);
+                assert_eq!(c.target.hp, 500 - hit.amount);
+                assert_eq!(c.target.guard.active, hit.blocked());
+                assert!(!hit.critical);
+                (hit.guard, hit.amount, c.target.reaction.stagger.received)
+            },
+        );
     }
 
     #[test]
     fn magic_consumes_normal_guard_but_special_guard_still_blocks() {
-        let mut owner = actor(Side::Party);
-        owner.casting_state.power_percent = 100;
-        owner.equipment.stats.intelligence = 200;
-        for (power, kind, amount) in [
-            (Power::Normal, GuardKind::Normal, 100),
-            (Power::Normal, GuardKind::Special, 40),
-            (Power::Fixed(200), GuardKind::Normal, 100),
-            (Power::Fixed(200), GuardKind::Special, 40),
-        ] {
-            let mut target = actor(Side::Enemy);
-            target.hp = 1000;
-            target.guard.active = true;
-            target.guard.break_pressure = 10;
-            target.guard.kind = kind;
-            let result = resolve(
-                &owner,
-                &mut target,
-                rule(DamageKind::Magic, power),
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
-            assert_eq!(result.amount, amount);
-            assert_eq!(target.guard.active, kind == GuardKind::Special);
-            assert_eq!(result.is_unblocked_damage(), kind == GuardKind::Normal);
-            assert_eq!(
-                matches!(result.guard, GuardResult::Blocked { special: true, .. }),
-                kind == GuardKind::Special
+        let mut c = Combat::new(Magic, Normal);
+        c.owner.casting_state.power_percent = 100;
+        c.owner.equipment.stats.intelligence = 200;
+        c.target.hp = 1000;
+        c.target.guard.active = true;
+        c.target.guard.break_pressure = 10;
+        for power in [Normal, Fixed(200)] {
+            c.rule.power = power;
+            c.check(
+                [
+                    (GuardKind::Normal, (100, false, true, false)),
+                    (GuardKind::Special, (40, true, false, true)),
+                ],
+                |c, kind| c.target.guard.kind = kind,
+                |c, i| {
+                    let special = matches!(i.hit.guard, GuardResult::Blocked { special: true, .. });
+                    (
+                        i.hit.amount,
+                        c.target.guard.active,
+                        i.hit.is_unblocked_damage(),
+                        special,
+                    )
+                },
             );
         }
     }
 
     #[test]
     fn bypass_guard_distinguishes_physical_hits_from_magic() {
-        use DamageKind::{Magic, Slash};
         use GuardKind::{Normal, Special};
-
-        let owner = actor(Side::Enemy);
-        for (kind, stance, suppress_small_hits, amount, blocked) in [
-            (Slash, Normal, false, 20, false),
-            (Slash, Special, false, 20, false),
-            (Slash, Special, true, 0, false),
-            (Magic, Normal, false, 10, false),
-            (Magic, Special, false, 4, true),
-        ] {
-            let mut target = actor(Side::Party);
-            target.control = crate::Control::Auto;
-            target.equipment.max_hp = 5000;
-            target.equipment.damage.suppress_small_hits = suppress_small_hits;
-            target.guard.active = true;
-            target.guard.kind = stance;
-            target.guard.auto_chance = 100;
-            let mut rule = rule(kind, Power::Fixed(20));
-            rule.guard.enabled = false;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
-            assert_eq!(hit.amount, amount);
-            assert_eq!(
-                hit.guard,
-                if blocked {
-                    GuardResult::Blocked {
-                        first: false,
-                        special: true,
-                    }
-                } else {
-                    GuardResult::None
-                }
-            );
-            assert_eq!(target.guard.active, blocked);
-        }
+        let mut c = Combat::defending(Slash, Fixed(20));
+        c.target.control = Control::Auto;
+        c.target.equipment.max_hp = 5000;
+        c.target.guard.active = true;
+        c.target.guard.auto_chance = 100;
+        c.rule.guard.enabled = false;
+        c.check(
+            [
+                ((Slash, Normal, false), (20, GuardResult::None, false)),
+                ((Slash, Special, false), (20, GuardResult::None, false)),
+                ((Slash, Special, true), (0, GuardResult::None, false)),
+                ((Magic, Normal, false), (10, GuardResult::None, false)),
+                (
+                    (Magic, Special, false),
+                    (4, GuardResult::SPECIAL_BLOCK, true),
+                ),
+            ],
+            |c, (kind, stance, suppress)| {
+                c.rule.kind = kind;
+                c.target.guard.kind = stance;
+                c.target.equipment.damage.suppress_small_hits = suppress;
+            },
+            |c, i| (i.hit.amount, i.hit.guard, c.target.guard.active),
+        );
     }
 
     #[test]
     fn magic_uses_live_cast_strength_and_random_current_resistance() {
-        let mut owner = actor(Side::Party);
-        owner.equipment.stats.intelligence = 200;
-        let mut target = actor(Side::Enemy);
-        target.hp = 2000;
-        target.equipment.stats.intelligence = 80;
-        target.equipment.stats.level = 10;
-        let hit = rule(DamageKind::Magic, Power::Percent(150));
-        let mut roll = |draw| match draw {
-            Draw::MagicResistance => 29,
-            _ => neutral_roll(draw),
-        };
-        let fresh = resolve(
-            &owner,
-            &mut target.clone(),
-            hit,
-            100,
-            [0.; 3],
-            &mut roll,
-            false,
-        );
-        assert_eq!(fresh.amount, 1);
-        owner.casting_state.power_percent = 100;
-        let baseline = resolve(
-            &owner,
-            &mut target.clone(),
-            hit,
-            100,
-            [0.; 3],
-            &mut roll,
-            false,
-        );
-        let mut resistant_target = target.clone();
-        resistant_target.equipment.stats.level = 30;
-        let resisted = resolve(
-            &owner,
-            &mut resistant_target,
-            hit,
-            100,
-            [0.; 3],
-            &mut roll,
-            false,
-        );
-        assert_eq!((baseline.amount, resisted.amount), (281, 261));
-        owner.equipment.contact.technique_balance = 100;
-        let strike = resolve(
-            &owner,
-            &mut target.clone(),
-            hit,
-            100,
-            [0.; 3],
-            &mut |draw| match draw {
-                Draw::Variance => -4i16 as u16,
-                _ => roll(draw),
-            },
-            false,
-        );
+        let mut c = Combat::new(Magic, Percent(150));
+        c.owner.equipment.stats.intelligence = 200;
+        c.target.hp = 2000;
+        c.target.equipment.stats.intelligence = 80;
+        c.target.equipment.stats.level = 10;
+        c.rolls.push((Draw::MagicResistance, 29));
+        let low = (-4i16) as u16;
         // Strike before variance gives 281 -> 295 -> 283. Reversing them gives 282.
-        assert_eq!(strike.amount, 283);
-        owner.equipment.contact.technique_balance = 0;
-        owner.attack_power = 10;
-        owner.casting_state.power_percent = 200;
-        let charged = resolve(
-            &owner,
-            &mut target.clone(),
-            hit,
-            10,
-            [0.; 3],
-            &mut roll,
-            false,
-        );
-        assert_eq!(charged.amount, baseline.amount * 2);
-        owner.equipment.damage.magic_damage_boost = true;
-        let boosted = resolve(
-            &owner,
-            &mut target.clone(),
-            hit,
-            200,
-            [0.; 3],
-            &mut roll,
-            false,
-        );
-        assert_eq!(boosted.amount, 618);
-        let divided = resolve(&owner, &mut target, hit, 200, [0.; 3], &mut roll, true);
-        assert_eq!(divided.amount, boosted.amount / 2);
-        owner.conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-            base: Condition::MagicalProtection.into(),
-            ..Default::default()
-        });
-        let protected = resolve(
-            &owner,
-            &mut target,
-            hit,
-            200,
-            [0.; 3],
-            &mut |draw| match draw {
-                Draw::Variance => -4i16 as u16,
-                _ => roll(draw),
+        c.check(
+            [
+                ((0, 10, 0, 0), 1),
+                ((100, 10, 0, 0), 281),
+                ((100, 30, 0, 0), 261),
+                ((100, 10, 100, low), 283),
+            ],
+            |c, (casting, level, balance, variance)| {
+                c.owner.casting_state.power_percent = casting;
+                c.target.equipment.stats.level = level;
+                c.owner.equipment.contact.technique_balance = balance;
+                c.rolls.push((Draw::Variance, variance));
             },
-            false,
+            |_, i| i.hit.amount,
         );
+        c.owner.attack_power = 10;
+        c.owner.casting_state.power_percent = 200;
+        c.power = 10;
+        assert_eq!(c.clone().strike().hit.amount, 281 * 2);
+        c.power = 200;
+        c.owner.equipment.damage.magic_damage_boost = true;
+        let boosted = c.clone().strike().hit;
+        assert_eq!(boosted.amount, 618);
+        c.scale.divide = true;
+        assert_eq!(c.strike().hit.amount, boosted.amount / 2);
+        c.scale.divide = false;
+        c.owner.conditions = Conditions::from_base(Condition::MagicalProtection.into());
+        c.rolls.push((Draw::Variance, low));
         // Magic Ring, protection, then variance: 562 -> 618 -> 494 -> 474.
-        assert_eq!(protected.amount, 474);
+        assert_eq!(c.strike().hit.amount, 474);
     }
 
     #[test]
     fn affinity_and_defeat_prevention_bound_large_damage_and_absorption() {
-        let owner = actor(Side::Party);
-        for (affinity, expected, change) in [
+        use Affinity::{Absorb, Immune, Resistant, Weak};
+        let mut c = Combat::new(Slash, Fixed(21));
+        for (affinity, amount, change) in [
             (Affinity::Normal, 21, -21),
-            (Affinity::Weak, 31, -31),
-            (Affinity::Resistant, 10, -10),
-            (Affinity::Absorb, 21, 21),
-            (Affinity::Immune, 0, 0),
+            (Weak, 31, -31),
+            (Resistant, 10, -10),
+            (Absorb, 21, 21),
+            (Immune, 0, 0),
         ] {
-            let mut target = actor(Side::Enemy);
-            target.equipment.affinities[0] = affinity;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule(DamageKind::Slash, Power::Fixed(21)),
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
-            assert_eq!((hit.amount, hit.hp_change), (expected, change));
-            let mut armored = actor(Side::Enemy);
-            armored.one_damage_per_hit = true;
-            armored.equipment.affinities[0] = affinity;
-            armored.reaction.armor.threshold = 5;
-            let mut forced = rule(DamageKind::Slash, Power::Fixed(21));
-            forced.reaction.force = true;
-            let hit = resolve(
-                &owner,
-                &mut armored,
-                forced,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
+            c.target.equipment.affinities[0] = affinity;
+            let hit = c.clone().strike().hit;
+            assert_eq!((hit.amount, hit.hp_change), (amount, change));
+            let mut armored = c.clone();
+            armored.target.one_damage_per_hit = true;
+            armored.target.reaction.armor.threshold = 5;
+            armored.rule.reaction.force = true;
+            let hit = armored.strike().hit;
             assert_eq!(
                 (hit.amount, hit.hp_change),
-                (expected.min(1), change.signum())
+                (amount.min(1), change.signum())
             );
             assert!(!hit.reaction_forced);
         }
-        let mut target = actor(Side::Enemy);
-        target.hp = 100_000;
-        target.equipment.max_hp = 200_000;
-        let mut hit = rule(DamageKind::Slash, Power::Fixed(u16::MAX));
-        let result = resolve(
-            &owner,
-            &mut target,
-            hit,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false,
-        );
+        let mut c = Combat::new(Slash, Fixed(u16::MAX));
+        c.target.hp = 100_000;
+        c.target.equipment.max_hp = 200_000;
+        let hit = c.strike().hit;
         assert_eq!(
-            (result.amount, result.hp_change, target.hp),
+            (hit.amount, hit.hp_change, c.target.hp),
             (65_535, -65_535, 34_465)
         );
-        target.equipment.affinities[0] = Affinity::Absorb;
-        let result = resolve(
-            &owner,
-            &mut target,
-            hit,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false,
-        );
-        assert_eq!((result.hp_change, target.hp), (65_535, 100_000));
-        target.conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-            base: Condition::Weak.into(),
-            ..Default::default()
-        });
-        assert_eq!(
-            resolve(
-                &owner,
-                &mut target,
-                hit,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false
-            )
-            .hp_change,
-            0
-        );
-        target.hp = 90_000;
-        assert_eq!(
-            resolve(
-                &owner,
-                &mut target,
-                hit,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false
-            )
-            .hp_change,
-            10_000
-        );
-        target.hp = 100;
-        target.equipment.affinities[0] = Affinity::Normal;
-        hit.power = Power::Fixed(1000);
-        hit.prevents_defeat = true;
-        resolve(
-            &owner,
-            &mut target,
-            hit,
-            100,
-            [0.; 3],
-            &mut neutral_roll,
-            false,
-        );
-        assert_eq!(target.hp, 1);
-        hit.power = Power::Fixed(0);
-        hit.prevents_defeat = false;
-        assert_eq!(
-            resolve(
-                &owner,
-                &mut target,
-                hit,
-                100,
-                [0.; 3],
-                &mut neutral_roll,
-                false
-            )
-            .amount,
-            1
-        );
-        assert_eq!(target.hp, 0);
+        c.target.equipment.affinities[0] = Absorb;
+        assert_eq!((c.strike().hit.hp_change, c.target.hp), (65_535, 100_000));
+        c.target.conditions = Conditions::from_base(Condition::Weak.into());
+        assert_eq!(c.strike().hit.hp_change, 0);
+        c.target.hp = 90_000;
+        assert_eq!(c.strike().hit.hp_change, 10_000);
+        c.target.hp = 100;
+        c.target.equipment.affinities[0] = Affinity::Normal;
+        for (power, prevents, hp) in [(1000, true, 1), (0, false, 0)] {
+            c.rule.power = Fixed(power);
+            c.rule.prevents_defeat = prevents;
+            let hit = c.strike().hit;
+            assert_eq!(c.target.hp, hp);
+            if !prevents {
+                assert_eq!(hit.amount, 1);
+            }
+        }
     }
 
     #[test]
     fn extreme_power_never_reverses_damage_or_overflows() {
-        let mut owner = actor(Side::Party);
-        owner.casting_state.power_percent = 100;
-        owner.equipment.stats.slash = i32::MAX;
-        owner.equipment.stats.intelligence = i32::MAX;
-        owner.proficiency = u8::MAX;
-        owner.attack_power = u16::MAX;
-        for kind in [DamageKind::Slash, DamageKind::Magic] {
-            let mut target = actor(Side::Enemy);
-            target.equipment.max_hp = i32::MAX;
-            target.hp = i32::MAX;
-            let hit = resolve(
-                &owner,
-                &mut target,
-                rule(kind, Power::Percent(u16::MAX)),
-                u16::MAX,
-                [0.; 3],
-                &mut neutral_roll,
-                false,
-            );
+        for kind in [Slash, Magic] {
+            let mut c = Combat::new(kind, Percent(u16::MAX));
+            c.owner.casting_state.power_percent = 100;
+            c.owner.equipment.stats.slash = i32::MAX;
+            c.owner.equipment.stats.intelligence = i32::MAX;
+            c.owner.proficiency = u8::MAX;
+            c.owner.attack_power = u16::MAX;
+            c.power = u16::MAX;
+            c.health(i32::MAX);
+            let hit = c.strike().hit;
             assert!(hit.amount > 65_535);
             assert!(hit.hp_change < 0);
-            assert_eq!(target.hp, i32::MAX - hit.amount);
-            assert!(target.hp >= 0);
+            assert_eq!(c.target.hp, i32::MAX - hit.amount);
+            assert!(c.target.hp >= 0);
         }
     }
 
     #[test]
     fn recovery_uses_full_vital_ranges_without_signed_narrowing() {
         let mut target = actor(Side::Party);
-        target.equipment.max_hp = 200_000;
-        target.hp = 10;
-        target.equipment.max_tp = u16::MAX;
-        target.tp = 40_000;
+        target.set_test_vitals((10, 200_000), (40_000, u16::MAX));
         assert_eq!(target.recovered_hp(50), (100_010, 100_000));
         assert_eq!(target.recovered_tp(50), (u16::MAX, 32_767));
         target.equipment.recovery.boost = true;
         assert_eq!(target.recovered_hp(50), (120_010, 120_000));
         target.equipment.max_hp = i32::MAX;
         assert_eq!(target.recovered_hp(i32::MAX), (i32::MAX, i32::MAX));
-        target.recover_flat_hp(i32::MAX);
-        target.recover_flat_tp(i32::MAX);
-        assert_eq!((target.hp, target.tp), (i32::MAX, u16::MAX));
-        target.recover_flat_hp(-1);
-        target.recover_flat_tp(-1);
-        assert_eq!((target.hp, target.tp), (i32::MAX, u16::MAX));
+        for amount in [i32::MAX, -1] {
+            target.recover_flat_hp(amount);
+            target.recover_flat_tp(amount);
+            assert_eq!(target.vitals(), (i32::MAX, u16::MAX));
+        }
     }
 }

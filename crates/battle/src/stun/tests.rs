@@ -1,16 +1,14 @@
 use super::*;
 use crate::Activity;
 use crate::conditions::{Condition, ConditionSet};
+use crate::damage::{certain_condition, damage_result};
 use crate::tests::{prepare_actors, prepared, step_idle};
 use crate::{
-    ActionId, ActionRequest, BattleFrame, BattleInput, GuardResult, HitRule, MeleeDefinition,
-    Power, PreparedBattle, ReactionRule, Side,
+    ActionId, BattleFrame, BattleInput, GuardResult, HitRule, MeleeDefinition, Power,
+    PreparedBattle, ReactionRule, Side,
 };
 fn actor(side: Side) -> Actor {
-    let mut actor = crate::tests::actor(side);
-    actor.body.collider = Some(crate::Collider::sphere(1.));
-
-    actor
+    crate::tests::actor_with_collider(side, 1.)
 }
 
 fn battle() -> Battle {
@@ -18,20 +16,6 @@ fn battle() -> Battle {
     prepared.resources.actor_setup[0] = Default::default();
     crate::tests::assign_action(&mut prepared, 1, crate::ActionKey(0));
     prepared.finish().unwrap()
-}
-
-fn hit() -> HitResult {
-    HitResult {
-        amount: 8,
-        hp_change: -8,
-        critical: false,
-        boosted: false,
-        reaction_suppressed: false,
-        reaction_forced: false,
-        affinity: crate::Affinity::Normal,
-        guard: GuardResult::None,
-        protection: crate::HitProtection::None,
-    }
 }
 
 fn melee() -> MeleeDefinition {
@@ -69,22 +53,14 @@ fn sleep_hit() -> MeleeDefinition {
     let mut rule = melee();
     rule.hit.kind = crate::DamageKind::Magic;
     rule.hit.reaction.stun_chance = 0;
-    rule.hit.condition = Some(crate::HitCondition {
-        condition: Condition::Sleep,
-        chance: 100,
-        value: 0,
-    });
+    rule.hit.condition = Some(certain_condition(Condition::Sleep));
     rule
 }
 
 #[test]
 fn sleep_interrupts_commands_until_the_condition_expires_or_is_cured() {
     let id = ActorId(1);
-    let request = ActionRequest {
-        actor: id,
-        target: id,
-        action: crate::ActionKey(0),
-    };
+    let request = crate::tests::action_request(1, crate::ActionKey(0), 1);
     for cure in [false, true] {
         let mut battle = battle();
         let action = battle.step(request.into()).unwrap().actions[0].0;
@@ -178,6 +154,7 @@ fn present(
 
 #[test]
 fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
+    let hit = damage_result(8);
     let mut owner = actor(Side::Party);
     let mut target = actor(Side::Enemy);
     for chance in [0, 100] {
@@ -186,7 +163,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
             ..Default::default()
         });
         let mut random = crate::state::Random::new(1);
-        assert!(!roll(&owner, &target, chance, hit(), |_| Ok(random.next_u16())).unwrap());
+        assert!(!roll(&owner, &target, chance, hit, |_| Ok(random.next_u16())).unwrap());
         assert_ne!(random.state(), 1);
     }
     target.conditions = Default::default();
@@ -196,7 +173,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
     owner.reaction.stun.chance_bonus = 100;
     target.reaction.stun.resistance = 0;
     assert!(
-        roll(&owner, &target, 0, hit(), |chance| {
+        roll(&owner, &target, 0, hit, |chance| {
             assert_eq!(chance, 105);
             Ok(0)
         })
@@ -204,7 +181,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
     );
     for case in 0..4 {
         let mut target = target.clone();
-        let mut result = hit();
+        let mut result = hit;
         match case {
             0 => target.time_stop = u16::MAX,
             1 => result.protection = crate::HitProtection::Armored,
@@ -220,7 +197,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
         assert!(!roll(&owner, &target, 100, result, |_| Ok(random.next_u16())).unwrap());
         assert_eq!(random.state(), 1);
     }
-    let mut broken = hit();
+    let mut broken = hit;
     broken.guard = GuardResult::Broken;
     assert!(
         roll(&owner, &target, 100, broken, |_| Ok(
@@ -228,17 +205,12 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
         ))
         .unwrap()
     );
-    assert!(
-        roll(&owner, &target, 10, hit(), |_| anyhow::bail!(
-            "missing draw"
-        ))
-        .is_err()
-    );
+    assert!(roll(&owner, &target, 10, hit, |_| anyhow::bail!("missing draw")).is_err());
     owner.reaction.stun.chance_bonus = 0;
     owner.equipment.stun_ex_bonus = false;
     for (value, expected) in [(3403, true), (30906, true), (47559, false)] {
         assert_eq!(
-            roll(&owner, &target, 10, hit(), |chance| {
+            roll(&owner, &target, 10, hit, |chance| {
                 assert_eq!(chance, 10);
                 Ok(value)
             })
@@ -248,7 +220,7 @@ fn stun_chance_respects_immunity_resistance_bonuses_and_guarding() {
     }
     let mut draws = 0;
     assert!(
-        !roll(&owner, &target, 0, hit(), |_| {
+        !roll(&owner, &target, 0, hit, |_| {
             draws += 1;
             Ok(0)
         })
@@ -302,44 +274,42 @@ fn recorded_random_inputs_require_matching_admission_and_each_draw_exactly_once(
         value: 33995,
     };
     let condition = crate::HitCondition {
-        condition: crate::conditions::Condition::Curse,
+        condition: Condition::Curse,
         chance: 50,
         value: 0,
     };
+    let ailments = [(false, 4343), (true, 65000)];
+    let criticals = [(CriticalRole::Chance, 58405), (CriticalRole::Roll, 3204)];
+    let recorded = RecordedInputs {
+        scatter: vec![scatter.clone()],
+        hammer_ring: vec![HammerRingLaunch {
+            key,
+            index: 2,
+            values: [44012, 6446, 53151],
+            distribution: ring,
+        }],
+        velocity: vec![velocity],
+        stun: vec![stun.clone()],
+        ailments: Some(
+            ailments
+                .map(|(resistance, value)| Ailment {
+                    key,
+                    condition,
+                    resistance,
+                    value,
+                })
+                .into(),
+        ),
+        criticals: Some(
+            criticals
+                .map(|(role, value)| Critical { key, role, value })
+                .into(),
+        ),
+        ..Default::default()
+    };
     let mut fixture = battle();
     fixture.next_action = 7;
-    fixture
-        .install_random_inputs(
-            10,
-            RecordedInputs {
-                scatter: vec![scatter.clone()],
-                hammer_ring: vec![HammerRingLaunch {
-                    key,
-                    index: 2,
-                    values: [44012, 6446, 53151],
-                    distribution: ring,
-                }],
-                velocity: vec![velocity],
-                stun: vec![stun.clone()],
-                ailments: Some(
-                    [(false, 4343), (true, 65000)]
-                        .map(|(resistance, value)| Ailment {
-                            key,
-                            condition,
-                            resistance,
-                            value,
-                        })
-                        .into(),
-                ),
-                criticals: Some(
-                    [(CriticalRole::Chance, 58405), (CriticalRole::Roll, 3204)]
-                        .map(|(role, value)| Critical { key, role, value })
-                        .into(),
-                ),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    fixture.install_random_inputs(10, recorded).unwrap();
     assert!(fixture.finish_random_inputs().is_err());
     fixture.ledger.elapsed_ticks = 10;
     assert!(
@@ -378,17 +348,11 @@ fn recorded_random_inputs_require_matching_admission_and_each_draw_exactly_once(
     assert!(inputs.stun(actual, 11).is_err());
     assert_eq!(inputs.stun(actual, 10).unwrap(), 3403);
     assert!(inputs.stun(actual, 10).is_err());
-    assert!(
-        inputs
-            .scatter(
-                actual,
-                crate::ProjectileScatter {
-                    position_range: 5,
-                    ..distribution
-                }
-            )
-            .is_err()
-    );
+    let wrong_range = crate::ProjectileScatter {
+        position_range: 5,
+        ..distribution
+    };
+    assert!(inputs.scatter(actual, wrong_range).is_err());
     assert_eq!(
         inputs.scatter(actual, distribution).unwrap(),
         scatter.values
@@ -408,23 +372,15 @@ fn recorded_random_inputs_require_matching_admission_and_each_draw_exactly_once(
     for (axis, amplitude) in [(0, 2.), (1, 3.)] {
         assert!(inputs.velocity(actual, axis, amplitude).is_err());
     }
-    assert_eq!(
-        inputs
-            .velocity(
-                Key {
-                    action: 7,
-                    ..actual
-                },
-                1,
-                2.
-            )
-            .unwrap(),
-        33995
-    );
+    let parent = Key {
+        action: 7,
+        ..actual
+    };
+    assert_eq!(inputs.velocity(parent, 1, 2.).unwrap(), 33995);
     assert!(inputs.velocity(actual, 1, 2.).is_err());
     assert!(inputs.ailment(actual, Some(condition), true).is_err());
     assert!(inputs.critical(actual, CriticalRole::Roll).is_err());
-    for (role, value) in [(CriticalRole::Chance, 58405), (CriticalRole::Roll, 3204)] {
+    for (role, value) in criticals {
         let inputs = fixture.random_inputs.as_mut().unwrap();
         assert_eq!(inputs.critical(actual, role).unwrap(), Some(value));
         assert!(inputs.critical(actual, role).is_err());
@@ -440,7 +396,7 @@ fn recorded_random_inputs_require_matching_admission_and_each_draw_exactly_once(
     ] {
         assert!(inputs.ailment(actual, condition, false).is_err());
     }
-    for (resistance, value) in [(false, 4343), (true, 65000)] {
+    for (resistance, value) in ailments {
         assert!(fixture.finish_random_inputs().is_err());
         let inputs = fixture.random_inputs.as_mut().unwrap();
         assert_eq!(
@@ -473,18 +429,11 @@ fn recorded_random_inputs_require_matching_admission_and_each_draw_exactly_once(
         .unwrap();
     let inputs = attached.random_inputs.as_mut().unwrap();
     assert!(inputs.stun(actual, 10).is_err());
-    assert_eq!(
-        inputs
-            .stun(
-                Key {
-                    clock: 12,
-                    ..attached_key
-                },
-                10
-            )
-            .unwrap(),
-        3403
-    );
+    let attached_contact = Key {
+        clock: 12,
+        ..attached_key
+    };
+    assert_eq!(inputs.stun(attached_contact, 10).unwrap(), 3403);
     attached.finish_random_inputs().unwrap();
     for invalid in [
         RecordedInputs {
@@ -535,13 +484,8 @@ fn stun_interrupts_work_and_recovers_without_resuming_it() {
                 };
                 2
             ]);
-        let start = battle
-            .step(BattleInput::from(ActionRequest {
-                actor: ActorId(1),
-                target: ActorId(1),
-                action: crate::ActionKey(0),
-            }))
-            .unwrap();
+        let request = crate::tests::action_request(1, crate::ActionKey(0), 1);
+        let start = battle.step(request.into()).unwrap();
         let action = start.actions[0].0;
         battle.actors[1].position[1] = height;
         let mut rule = melee();
@@ -562,7 +506,7 @@ fn stun_interrupts_work_and_recovers_without_resuming_it() {
         let mut selected_stun = false;
         for _ in 0..4 {
             let was_grounded = battle.actors[1].position[1] == 0.;
-            let frame = battle.step(BattleInput::default()).unwrap();
+            let frame = battle.idle().unwrap();
             let frame = present(&mut battle, &mut effects, frame);
             assert_eq!(effects.frames().len(), 1);
             assert_eq!(effects.frames()[0].member, 19);
@@ -586,7 +530,7 @@ fn stun_interrupts_work_and_recovers_without_resuming_it() {
         let hp = battle.actors[1].hp;
         let mut animated = false;
         for _ in 0..DURATION + 10 {
-            let frame = battle.step(BattleInput::default()).unwrap();
+            let frame = battle.idle().unwrap();
             let frame = present(&mut battle, &mut effects, frame);
             animated |= frame.models[0].clip == 2 && frame.models[0].frame > 0.;
             assert_eq!(
@@ -608,7 +552,7 @@ fn stun_interrupts_work_and_recovers_without_resuming_it() {
         }
         assert!(animated, "continuing stun does not restart its animation");
         assert_eq!(battle.activity(ActorId(1)), Activity::Recovering);
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         assert!(battle.actor_command_ready(ActorId(1)));
         let frame = present(&mut battle, &mut effects, frame);
         assert_eq!(
@@ -713,11 +657,11 @@ fn stun_recovers_without_body_artwork() {
     step_idle(&mut battle, DURATION - 1).unwrap();
     assert_eq!(battle.activity(ActorId(1)), Activity::Stunned);
     assert_eq!(battle.frame(vec![], None).actors[1].stun_remaining, 1);
-    let frame = battle.step(BattleInput::default()).unwrap();
+    let frame = battle.idle().unwrap();
     assert_eq!(frame.actors[1].activity, Activity::Recovering);
     assert_eq!(frame.actors[1].stun_remaining, 0);
     assert!(!battle.actor_command_ready(ActorId(1)));
-    battle.step(BattleInput::default()).unwrap();
+    battle.idle().unwrap();
     assert!(battle.actor_command_ready(ActorId(1)));
     assert_eq!(frame.actors[1].hp, 42);
     assert!(!battle.is_diagnostic());

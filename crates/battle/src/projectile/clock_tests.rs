@@ -22,23 +22,7 @@ fn elapsed_time_and_trails_continue_past_short_clocks_until_optional_retirement(
         let mut invalid = (*definition).clone();
         invalid.lifetime = Some(0);
         assert!(invalid.validate().is_err());
-        let mut projectile = Projectile::new(
-            definition,
-            ActionId(1),
-            ProjectileFrame {
-                id: ProjectileId(1),
-                owner: ActorId(0),
-                target: ActorId(1),
-                position: [0.; 3],
-                velocity: [0.; 3],
-                heading: 0.,
-                age: 0,
-                contact_active: false,
-                disarmed: false,
-                shadow: None,
-            },
-            2,
-        );
+        let mut projectile = Projectile::fixture(definition, [0.; 3], 0., 2);
         let mut emissions = Vec::new();
         for age in 0..=40_000 {
             projectile.step().unwrap();

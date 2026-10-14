@@ -1,9 +1,58 @@
 use super::*;
+use crate::damage::certain_condition;
 use crate::{
-    ActorAvailability, BattleInput, Side,
+    ActorAvailability, Side,
     tests::{actor, prepared},
 };
-use resonance_content::battle_action::Condition as HitAilment;
+
+impl Actor {
+    pub(crate) fn advance_condition_ticks(&mut self, ticks: u32) {
+        for _ in 0..ticks {
+            self.advance_conditions(true);
+        }
+    }
+
+    pub(crate) fn grant(&mut self, buff: Buff) -> Option<ConditionLabel> {
+        self.conditions.prepare_buff(buff, false).commit(self)
+    }
+}
+
+impl Conditions {
+    pub(crate) fn from_base(base: ConditionSet) -> Self {
+        Self::new(Layers {
+            base,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn from_intrinsic(intrinsic: ConditionSet) -> Self {
+        Self::new(Layers {
+            intrinsic,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn immune_to(condition: Condition) -> Self {
+        Self::new(Layers {
+            immunity: condition.into(),
+            ..Default::default()
+        })
+    }
+}
+
+fn boost(owner: &mut Actor, percent: u8) {
+    owner.grant(Buff::PhysicalBoost {
+        percent,
+        duration: 7,
+    });
+}
+
+fn extended() -> Conditions {
+    Conditions::default().with_traits(Traits {
+        extended_duration: true,
+        ..Default::default()
+    })
+}
 
 #[test]
 fn cure_erases_magnitude_and_lifetime_before_reapplication() {
@@ -42,9 +91,7 @@ fn stronger_refresh_preserves_magnitude_and_restarts_lifetime() {
         .apply_stat_condition(AttackUp, 10, 5, false);
     assert_eq!(owner.conditions.attack_with_conditions(100), 120);
     assert_eq!(owner.conditions.remaining(AttackUp), Some(5));
-    for _ in 0..4 {
-        owner.advance_conditions(true);
-    }
+    owner.advance_condition_ticks(4);
     assert_eq!(owner.conditions.remaining(AttackUp), Some(1));
     owner.advance_conditions(true);
     assert_eq!(owner.conditions.remaining(AttackUp), Some(0));
@@ -57,22 +104,26 @@ fn stronger_refresh_preserves_magnitude_and_restarts_lifetime() {
 
 #[test]
 fn stat_pairs_cancel_or_coexist() {
-    for (up, down) in [(AttackUp, AttackDown), (DefenseUp, DefenseDown)] {
-        let mut conditions = Conditions::default();
-        assert!(conditions.apply_stat_condition(up, 10, 20, false));
-        assert!(!conditions.apply_stat_condition(down, 10, 20, false));
-        assert!(conditions.active_effects().is_empty());
-        assert!(conditions.apply_stat_condition(down, 10, 20, false));
-        assert_eq!(conditions.magnitude(down), -10);
-    }
-    for (up, down) in [
-        (MagicAttackUp, MagicAttackDown),
-        (MagicDefenseUp, MagicDefenseDown),
+    for (up, down, coexist) in [
+        (AttackUp, AttackDown, false),
+        (DefenseUp, DefenseDown, false),
+        (MagicAttackUp, MagicAttackDown, true),
+        (MagicDefenseUp, MagicDefenseDown, true),
     ] {
         let mut conditions = Conditions::default();
         assert!(conditions.apply_stat_condition(up, 10, 20, false));
-        assert!(conditions.apply_stat_condition(down, 10, 20, false));
-        assert_eq!(conditions.base(), ConditionSet::of(&[up, down]));
+        assert_eq!(
+            conditions.apply_stat_condition(down, 10, 20, false),
+            coexist,
+            "{up:?}"
+        );
+        if coexist {
+            assert_eq!(conditions.base(), ConditionSet::of(&[up, down]));
+        } else {
+            assert!(conditions.active_effects().is_empty());
+            assert!(conditions.apply_stat_condition(down, 10, 20, false));
+            assert_eq!(conditions.magnitude(down), -10);
+        }
     }
 
     let mut owner = actor(Side::Party);
@@ -92,9 +143,7 @@ fn stat_pairs_cancel_or_coexist() {
     assert!(conditions.apply_stat_condition(AccuracyUp, 11, 3, true));
     assert_eq!(conditions.magnitude(AccuracyDown), 12);
     assert_eq!(conditions.accuracy_with_conditions(100), 112);
-    owner.advance_conditions(true);
-    owner.advance_conditions(true);
-    owner.advance_conditions(true);
+    owner.advance_condition_ticks(3);
     assert!(!owner.conditions.base().contains(AccuracyDown));
     assert!(owner.conditions.base().contains(AccuracyUp));
     assert_eq!(owner.conditions.accuracy_with_conditions(100), 100);
@@ -103,20 +152,17 @@ fn stat_pairs_cancel_or_coexist() {
 #[test]
 fn stat_effects_expire_independently() {
     let mut owner = actor(Side::Party);
-    owner
-        .conditions
-        .apply_stat_condition(AttackUp, 20, 1, false);
-    owner
-        .conditions
-        .apply_stat_condition(DefenseUp, 10, 2, false);
-    owner
-        .conditions
-        .apply_stat_condition(MagicAttackUp, 10, 3, false);
-    owner
-        .conditions
-        .apply_stat_condition(MagicDefenseUp, 10, 2, false);
-    owner.advance_conditions(true);
-    owner.advance_conditions(true);
+    for (condition, magnitude, ticks) in [
+        (AttackUp, 20, 1),
+        (DefenseUp, 10, 2),
+        (MagicAttackUp, 10, 3),
+        (MagicDefenseUp, 10, 2),
+    ] {
+        owner
+            .conditions
+            .apply_stat_condition(condition, magnitude, ticks, false);
+    }
+    owner.advance_condition_ticks(2);
     assert_eq!(owner.conditions.attack_with_conditions(100), 100);
     assert_eq!(owner.conditions.defense_with_conditions(100), 110);
     owner.advance_conditions(true);
@@ -131,16 +177,7 @@ fn physical_boost_uses_the_authored_amount_and_compounds_after_stat_changes() {
     owner
         .conditions
         .apply_stat_condition(AttackUp, 20, 7, false);
-    owner
-        .conditions
-        .prepare_buff(
-            Buff::PhysicalBoost {
-                percent: 25,
-                duration: 7,
-            },
-            false,
-        )
-        .commit(&mut owner);
+    boost(&mut owner, 25);
     assert_eq!(owner.conditions.attack_with_conditions(100), 150);
     assert_eq!(owner.conditions.defense_with_conditions(100), 125);
     assert_eq!(owner.conditions.magnitude(HolySong), 25);
@@ -149,28 +186,19 @@ fn physical_boost_uses_the_authored_amount_and_compounds_after_stat_changes() {
 #[test]
 fn holy_song_compounds_with_stat_buffs_and_survives_dispel_until_expiry() {
     let mut owner = actor(Side::Party);
-    owner.conditions = Conditions::new(Layers {
-        base: ConditionSet::of(&[Weak, Flare, Guard, Acuity, Revive]),
-        ..Default::default()
-    });
-    owner
-        .conditions
-        .prepare_buff(
-            Buff::PhysicalBoost {
-                percent: 10,
-                duration: 7,
-            },
-            false,
+    owner.conditions =
+        Conditions::from_base(ConditionSet::of(&[Weak, Flare, Guard, Acuity, Revive]));
+    boost(&mut owner, 10);
+    for buff in [AttackUp, DefenseUp] {
+        owner.conditions.apply_stat_condition(buff, 15, 1, false);
+    }
+    let stats = |c: &Conditions| {
+        (
+            c.attack_with_conditions(1000),
+            c.defense_with_conditions(300),
         )
-        .commit(&mut owner);
-    owner
-        .conditions
-        .apply_stat_condition(AttackUp, 15, 1, false);
-    owner
-        .conditions
-        .apply_stat_condition(DefenseUp, 15, 1, false);
-    assert_eq!(owner.conditions.attack_with_conditions(1000), 1265);
-    assert_eq!(owner.conditions.defense_with_conditions(300), 379);
+    };
+    assert_eq!(stats(&owner.conditions), (1265, 379));
 
     owner.advance_conditions(true);
     owner.conditions.cure(Cure::AntiMagic);
@@ -178,19 +206,13 @@ fn holy_song_compounds_with_stat_buffs_and_survives_dispel_until_expiry() {
         owner.conditions.base(),
         ConditionSet::of(&[HolySong, AttackUp, DefenseUp, Revive])
     );
-    assert_eq!(owner.conditions.attack_with_conditions(1000), 1265);
-    assert_eq!(owner.conditions.defense_with_conditions(300), 379);
+    assert_eq!(stats(&owner.conditions), (1265, 379));
     owner.advance_conditions(true);
-    assert_eq!(owner.conditions.attack_with_conditions(1000), 1100);
-    assert_eq!(owner.conditions.defense_with_conditions(300), 330);
-    for _ in 0..4 {
-        owner.advance_conditions(true);
-    }
+    assert_eq!(stats(&owner.conditions), (1100, 330));
+    owner.advance_condition_ticks(4);
     assert_eq!(owner.conditions.remaining(HolySong), Some(1));
-    owner.advance_conditions(true);
-    owner.advance_conditions(true);
-    assert_eq!(owner.conditions.attack_with_conditions(1000), 1000);
-    assert_eq!(owner.conditions.defense_with_conditions(300), 300);
+    owner.advance_condition_ticks(2);
+    assert_eq!(stats(&owner.conditions), (1000, 300));
 }
 
 #[test]
@@ -218,19 +240,16 @@ fn cures_preserve_passive_effects_and_equipment_layers() {
 
 #[test]
 fn ailment_cure_preserves_stronger_blessings_and_revival() {
-    let mut conditions = Conditions::new(Layers {
-        base: ConditionSet::of(&[
-            Petrified,
-            PoisonSevere,
-            AttackDown,
-            Flare,
-            AttackUp,
-            PhysicalProtection,
-            RegenerateHp,
-            Revive,
-        ]),
-        ..Default::default()
-    });
+    let mut conditions = Conditions::from_base(ConditionSet::of(&[
+        Petrified,
+        PoisonSevere,
+        AttackDown,
+        Flare,
+        AttackUp,
+        PhysicalProtection,
+        RegenerateHp,
+        Revive,
+    ]));
     conditions.cure(Cure::Ailments);
     assert_eq!(
         conditions.base(),
@@ -260,10 +279,7 @@ fn reload_preserves_only_effects_that_remain_active() {
 
 #[test]
 fn newly_imported_effects_use_recipient_duration_without_restarting_live_timers() {
-    let mut conditions = Conditions::default().with_traits(Traits {
-        extended_duration: true,
-        ..Default::default()
-    });
+    let mut conditions = extended();
     // Immunity blocks future applications, not ailments already present at entry.
     let initial = ConditionSet::of(&[Paralysis, AttackUp]);
     conditions.initialize_profile(initial, ConditionSet::EMPTY, Paralysis.into());
@@ -275,15 +291,7 @@ fn newly_imported_effects_use_recipient_duration_without_restarting_live_timers(
     conditions.initialize_profile(initial, CastingSpeed.into(), Paralysis.into());
     conditions.reload_layers(conditions.layers());
     assert_eq!(conditions.active_effects(), retained);
-    assert!(
-        conditions
-            .apply_hit(crate::HitCondition {
-                condition: HitAilment::Paralysis,
-                chance: 100,
-                value: 0,
-            })
-            .is_none()
-    );
+    assert!(conditions.apply_hit(certain_condition(Paralysis)).is_none());
     conditions.reload_layers(Layers {
         base: conditions.base().union(DefenseUp.into()),
         ..conditions.layers()
@@ -297,20 +305,9 @@ fn newly_imported_effects_use_recipient_duration_without_restarting_live_timers(
 
 #[test]
 fn recipient_traits_control_immunity_duration_and_strength() {
-    let mut conditions = Conditions::default().with_traits(Traits {
-        extended_duration: true,
-        ..Default::default()
-    });
+    let mut conditions = extended();
     for condition in [Paralysis, Heavy] {
-        assert!(
-            conditions
-                .apply_hit(crate::HitCondition {
-                    condition,
-                    chance: 100,
-                    value: 0
-                })
-                .is_some()
-        );
+        assert!(conditions.apply_hit(certain_condition(condition)).is_some());
         assert_eq!(conditions.remaining(condition), Some(750));
     }
     assert!(conditions.apply_stat_condition(DefenseDown, -10, 100, true));
@@ -334,10 +331,7 @@ fn recipient_traits_control_immunity_duration_and_strength() {
     conditions.advance(&mut None);
     assert_eq!(conditions.remaining(DefenseDown), Some(u32::MAX - 1));
     for conditions in [
-        Conditions::new(Layers {
-            immunity: DefenseDown.into(),
-            ..Default::default()
-        }),
+        Conditions::immune_to(DefenseDown),
         Conditions::default().with_traits(Traits {
             magical_ailment_guard: true,
             ..Default::default()
@@ -352,21 +346,15 @@ fn recipient_traits_control_immunity_duration_and_strength() {
 #[test]
 fn persistent_ailments_survive_elapsed_time() {
     let mut owner = actor(Side::Party);
-    for condition in [HitAilment::Weak, HitAilment::Curse] {
+    for condition in [Weak, Curse] {
         assert!(
             owner
                 .conditions
-                .apply_hit(crate::HitCondition {
-                    condition,
-                    chance: 100,
-                    value: 0
-                })
+                .apply_hit(certain_condition(condition))
                 .is_some()
         );
     }
-    for _ in 0..1000 {
-        owner.advance_conditions(true);
-    }
+    owner.advance_condition_ticks(1000);
     assert_eq!(
         owner.conditions.effective(),
         ConditionSet::of(&[Weak, Curse])
@@ -375,85 +363,52 @@ fn persistent_ailments_survive_elapsed_time() {
 
 #[test]
 fn protection_has_an_explicit_persistent_or_timed_lifetime() {
-    for (buff, condition, ailment, persistent) in [
+    use Buff::{MagicalAilmentGuard, PhysicalAilmentGuard};
+    let physical: fn(Option<u16>) -> Buff = |duration| Buff::PhysicalBarrier { duration };
+    let magical: fn(Option<u16>) -> Buff = |duration| Buff::MagicalBarrier { duration };
+    for (guard, protection, barrier, make_barrier, ailment) in [
         (
-            Buff::PhysicalAilmentGuard,
+            PhysicalAilmentGuard,
             PhysicalProtection,
-            HitAilment::Paralysis,
-            true,
+            PhysicalBarrier,
+            physical,
+            Paralysis,
         ),
         (
-            Buff::MagicalAilmentGuard,
+            MagicalAilmentGuard,
             MagicalProtection,
-            HitAilment::Weak,
-            true,
-        ),
-        (
-            Buff::PhysicalBarrier {
-                duration: Some(900),
-            },
-            PhysicalBarrier,
-            HitAilment::Paralysis,
-            false,
-        ),
-        (
-            Buff::MagicalBarrier {
-                duration: Some(900),
-            },
             MagicalBarrier,
-            HitAilment::Weak,
-            false,
-        ),
-        (
-            Buff::PhysicalBarrier { duration: None },
-            PhysicalBarrier,
-            HitAilment::Paralysis,
-            true,
-        ),
-        (
-            Buff::MagicalBarrier { duration: None },
-            MagicalBarrier,
-            HitAilment::Weak,
-            true,
+            magical,
+            Weak,
         ),
     ] {
-        let mut owner = actor(Side::Party);
-        owner
-            .conditions
-            .prepare_buff(buff, false)
-            .commit(&mut owner);
+        let timed = make_barrier(Some(900));
         // Restore and Anti-Magic can refresh a barrier granted by a summon.
-        let timed = match buff {
-            Buff::PhysicalBarrier { duration: None } => Some(Buff::PhysicalBarrier {
-                duration: Some(900),
-            }),
-            Buff::MagicalBarrier { duration: None } => Some(Buff::MagicalBarrier {
-                duration: Some(900),
-            }),
-            _ => None,
-        };
-        if let Some(buff) = timed {
-            owner
-                .conditions
-                .prepare_buff(buff, false)
-                .commit(&mut owner);
+        for (buff, refresh, condition, persistent) in [
+            (guard, None, protection, true),
+            (timed, None, barrier, false),
+            (make_barrier(None), Some(timed), barrier, true),
+        ] {
+            let mut owner = actor(Side::Party);
+            owner.grant(buff);
+            if let Some(buff) = refresh {
+                owner.grant(buff);
+            }
+            assert_eq!(owner.conditions.base(), condition.into());
+            let hit = certain_condition(ailment);
+            assert!(owner.conditions.apply_hit(hit).is_none());
+            owner.advance_condition_ticks(901);
+            owner.conditions.cure(Cure::AntiMagic);
+            assert_eq!(
+                owner.conditions.effective().contains(condition),
+                persistent,
+                "{buff:?}"
+            );
+            assert_eq!(owner.conditions.apply_hit(hit).is_none(), persistent);
+            owner.conditions.cure(Cure::All);
+            assert!(!owner.conditions.effective().contains(condition));
+            assert!(owner.conditions.apply_hit(hit).is_some());
         }
-        assert_eq!(owner.conditions.base(), condition.into());
-        let hit = crate::HitCondition {
-            condition: ailment,
-            chance: 100,
-            value: 0,
-        };
-        assert!(owner.conditions.apply_hit(hit).is_none());
-        for _ in 0..=900 {
-            owner.advance_conditions(true);
-        }
-        owner.conditions.cure(Cure::AntiMagic);
-        assert_eq!(owner.conditions.effective().contains(condition), persistent);
-        assert_eq!(owner.conditions.apply_hit(hit).is_none(), persistent);
-        owner.conditions.cure(Cure::All);
-        assert!(!owner.conditions.effective().contains(condition));
-        assert!(owner.conditions.apply_hit(hit).is_some());
     }
 }
 
@@ -461,16 +416,11 @@ fn protection_has_an_explicit_persistent_or_timed_lifetime() {
 fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
     let mut owner = actor(Side::Party);
     for element in [Element::Fire, Element::Ice] {
-        owner
-            .conditions
-            .prepare_buff(Buff::Quartz(element), false)
-            .commit(&mut owner);
+        owner.grant(Buff::Quartz(element));
         assert_eq!(owner.elements.enchantment, Some(element));
         assert_eq!(owner.conditions.remaining(Quartz), Some(1200));
     }
-    for _ in 0..1200 {
-        owner.advance_conditions(true);
-    }
+    owner.advance_condition_ticks(1200);
     assert_eq!(owner.elements.enchantment, Some(Element::Ice));
     owner.advance_conditions(true);
     assert_eq!(owner.elements.enchantment, None);
@@ -503,28 +453,16 @@ fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
 #[test]
 fn rejected_buffs_do_not_mutate() {
     let mut owner = actor(Side::Party);
-    owner.conditions = Conditions::new(Layers {
-        immunity: Flare.into(),
-        ..Default::default()
-    });
+    owner.conditions = Conditions::immune_to(Flare);
     let before = owner.clone();
-    assert_eq!(
-        owner
-            .conditions
-            .prepare_buff(Buff::Flare, false)
-            .commit(&mut owner),
-        None
-    );
+    assert_eq!(owner.grant(Buff::Flare), None);
     assert_eq!(owner, before);
 }
 
 #[test]
 fn conditions_hold_for_phase_availability_and_global_pauses_not_local_hit_stop() {
     let mut owner = actor(Side::Party);
-    owner
-        .conditions
-        .prepare_buff(Buff::Flare, false)
-        .commit(&mut owner);
+    owner.grant(Buff::Flare);
     owner.advance_conditions(false);
     for availability in [
         ActorAvailability::Absent,
@@ -539,12 +477,7 @@ fn conditions_hold_for_phase_availability_and_global_pauses_not_local_hit_stop()
     owner.hit_stop = 10;
     let mut battle = prepared(vec![owner], 0).finish().unwrap();
     let before = battle.actors[0].conditions.clone();
-    battle
-        .step(BattleInput {
-            paused: true,
-            ..Default::default()
-        })
-        .unwrap();
+    battle.step_paused().unwrap();
     assert_eq!(battle.actors[0].conditions, before);
     battle.advance_actor_common(0, &mut vec![]).unwrap();
     assert_eq!(battle.actors[0].conditions.remaining(Flare), Some(1199));
@@ -557,11 +490,7 @@ fn paralysis_only_activates_for_grounded_affected_actors() {
     owner.equipment.luck = 0;
     let mut random = crate::state::Random::new(1);
     assert!(!paralysis_controller_roll(&owner, &mut random));
-    owner.conditions.apply_hit(crate::HitCondition {
-        condition: HitAilment::Paralysis,
-        chance: 100,
-        value: 0,
-    });
+    owner.conditions.apply_hit(certain_condition(Paralysis));
     owner.position[1] = 1.;
     assert!(!paralysis_controller_roll(&owner, &mut random));
     owner.position[1] = 0.;

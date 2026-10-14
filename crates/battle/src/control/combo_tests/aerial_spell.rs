@@ -1,14 +1,15 @@
 use super::*;
-use crate::TechniqueId;
+use crate::{
+    SpellSlot::{Primary, Secondary},
+    TechniqueId,
+};
+
+const SPELL: TechniqueId = TechniqueId(213);
 
 fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
     let mut prepared = shared_prepared(mode);
 
-    let command = prepared.resources.actor_setup[0]
-        .techniques
-        .iter_mut()
-        .find(|row| row.action == crate::ActionKey(8))
-        .unwrap();
+    let command = prepared.resources.technique_mut(0, ActionKey(8));
     command.capabilities = crate::TechniqueCapabilities {
         family: Some(crate::ArteFamily::Basic),
         spell: true,
@@ -16,13 +17,9 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
         target: crate::TechniqueTarget::Enemy,
         ..Default::default()
     };
-    command.catalogue = TechniqueId(213);
+    command.catalogue = SPELL;
     prepared = prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[1, 213, 34, 4],
-            &[(1, 49), (213, 49), (34, 49)],
-        )])
+        .trained(PLAYER, &[1, 213, 34, 4], &[(1, 49), (213, 49), (34, 49)])
         .unwrap();
     let cast = Arc::make_mut(&mut prepared.resources.actions.entries[8]);
     cast.tp_cost = 7;
@@ -47,21 +44,18 @@ fn aerial_normal(battle: &mut Battle) -> Result<ActionId> {
     battle.actors[0].position[1] = 200.;
     battle.actors[0].movement.vertical = 0.;
     battle.actors[0].movement.gravity = 0.;
-    battle.start_actor_command(
-        crate::ActionRequest {
-            actor: ActorId(0),
-            action: crate::ActionKey(5),
-            target: ActorId(1),
-        },
-        &mut vec![],
-    )?;
-    let id = actor_sequence(battle).0;
-    until_age(battle, 1)?;
-    Ok(id)
+    martial(battle, ActionKey(5))
+}
+
+fn pending_spell(mode: Control, enabled: bool) -> Result<(Battle, ActionId)> {
+    let mut battle = fixture(mode, enabled);
+    let parent = aerial_normal(&mut battle)?;
+    queue_spell(&mut battle)?;
+    Ok((battle, parent))
 }
 
 fn spell_input(pressed: bool) -> BattleInput {
-    player_arte(pressed.then_some(TechniqueId(213)), [0, 80])
+    player_arte(pressed.then_some(SPELL), [0, 80])
 }
 
 fn queue_spell(battle: &mut Battle) -> Result<()> {
@@ -72,54 +66,44 @@ fn queue_spell(battle: &mut Battle) -> Result<()> {
 
 #[test]
 fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result<()> {
-    for (mode, pending) in [(Control::Manual, false), (Control::SemiAuto, true)] {
-        let mut battle = fixture(mode, true);
-        let parent = aerial_normal(&mut battle)?;
-        queue_spell(&mut battle)?;
+    for (mode, pending) in [(Manual, false), (SemiAuto, true)] {
+        let (mut battle, parent) = pending_spell(mode, true)?;
         let before_tp = battle.actors[0].tp;
         battle.runtime[0].free_arte_pending = pending;
         battle.actors[0].equipment.free_arte_chance = 100;
 
         battle.actors[0].attack_power = 70;
-        if mode == Control::SemiAuto {
+        if mode == SemiAuto {
             battle.actors[0].casting_state.power_percent = 150;
         }
-        battle.actors[0].stored_spell = Some(crate::ActionKey(8));
-        let frame = battle.step(BattleInput::default())?;
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(213)),
-            Some(50)
-        );
+        battle.actors[0].stored_spell = Some(ActionKey(8));
+        let frame = battle.idle()?;
+        assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(50));
         assert_eq!(battle.actors[0].tp, before_tp - if pending { 0 } else { 7 });
-        assert_eq!(battle.free_arte_pending(ActorId(0)), !pending);
+        assert_eq!(battle.free_arte_pending(PLAYER), !pending);
         assert_eq!(battle.actors[0].attack_power, 100);
         assert_eq!(battle.actors[0].casting_state.power_percent, 100);
-        assert_eq!(battle.actors[0].stored_spell, Some(crate::ActionKey(8)));
+        assert_eq!(battle.actors[0].stored_spell, Some(ActionKey(8)));
         assert_eq!(actor_sequence(&battle).0, parent);
 
-        assert!(frame.cues.iter().any(|cue| matches!(cue,
-            Cue::Released { parent: Some(owner), slot: crate::SpellSlot::Secondary, .. }
-                if *owner == parent)));
-        assert!(frame.cues.iter().any(|cue| matches!(cue,
-            Cue::Voice { action: Some(owner), sound: crate::Sound::Cue(0), .. }
-                if *owner == parent)));
-        assert!(!frame.cues.iter().any(|cue| matches!(cue,
-            Cue::Completed { action } if *action == parent)));
-        assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Primary));
-        assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
+        assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. } if *owner == parent);
+        assert_cue!(frame.cues, Cue::Voice { action: Some(owner), sound: crate::Sound::Cue(0), .. } if *owner == parent);
+        assert_cue!(not frame.cues, Cue::Completed { action } if *action == parent);
+        assert!(!battle.spell_active(PLAYER, Primary));
+        assert!(battle.spell_active(PLAYER, Secondary));
     }
     Ok(())
 }
 
 #[test]
 fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
-    let actor = ActorId(0);
+    let actor = PLAYER;
     for (hp, active, released) in [(49, false, false), (50, true, false), (49, true, true)] {
-        let mut battle = fixture(Control::Manual, true);
+        let mut battle = fixture(Manual, true);
         let spell = battle.prepared.actor_setup[0]
             .techniques
             .iter_mut()
-            .find(|row| row.catalogue == TechniqueId(213))
+            .find(|row| row.catalogue == SPELL)
             .unwrap();
         spell.capabilities.requires_overlimit = true;
         spell.capabilities.hp_below_percent = Some(50);
@@ -130,14 +114,11 @@ fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
         if active {
             battle.actors[0].overlimit = crate::OverLimit::active(100)?;
         }
-        battle.step(BattleInput::default())?;
-        assert_eq!(
-            battle.spell_active(actor, crate::SpellSlot::Secondary),
-            released
-        );
+        battle.idle()?;
+        assert_eq!(battle.spell_active(actor, Secondary), released);
         assert_eq!(battle.actors[0].tp, tp - if released { 7 } else { 0 });
         assert_eq!(
-            battle.technique_uses(actor, TechniqueId(213)),
+            battle.technique_uses(actor, SPELL),
             Some(if released { 50 } else { 49 })
         );
         assert_eq!(battle.actors[0].overlimit.is_active(), active && !released);
@@ -148,7 +129,7 @@ fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
 #[test]
 fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Result<()> {
     for buffered in [true, false] {
-        let mut battle = fixture(Control::Manual, true);
+        let mut battle = fixture(Manual, true);
         let parent = aerial_normal(&mut battle)?;
         if buffered {
             queue_spell(&mut battle)?;
@@ -160,9 +141,7 @@ fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Re
         battle.actors[0].movement.vertical = -2.;
         let frame = battle.step(spell_input(!buffered))?;
         assert_eq!(frame.actors[0].activity, Activity::Recovering);
-        assert!(frame.cues.iter().any(|cue| matches!(cue,
-            Cue::Released { parent: Some(owner), slot: crate::SpellSlot::Secondary, .. }
-                if *owner == parent)));
+        assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. } if *owner == parent);
         assert_eq!(battle.actors[0].tp, tp - 7);
     }
     Ok(())
@@ -170,43 +149,37 @@ fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Re
 
 #[test]
 fn secondary_busy_rejects_without_payment_while_primary_remains_independent() -> Result<()> {
-    for slot in [crate::SpellSlot::Primary, crate::SpellSlot::Secondary] {
-        let mut battle = fixture(Control::Manual, true);
-        let parent = aerial_normal(&mut battle)?;
-        queue_spell(&mut battle)?;
+    for slot in [Primary, Secondary] {
+        let (mut battle, parent) = pending_spell(Manual, true)?;
         battle.release_volley(
             Arc::new(crate::tests::volley()),
-            ActorId(0),
+            PLAYER,
             ActorId(1),
             slot,
             Some(parent),
             &mut vec![],
         )?;
         let before_tp = battle.actors[0].tp;
-        let frame = battle.step(BattleInput::default())?;
-        let released = slot == crate::SpellSlot::Primary;
+        let frame = battle.idle()?;
+        let released = slot == Primary;
         assert_eq!(
             battle.actors[0].tp,
             before_tp - if released { 7 } else { 0 }
         );
         assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(213)),
+            battle.technique_uses(PLAYER, SPELL),
             Some(if released { 50 } else { 49 })
         );
         assert_eq!(actor_sequence(&battle).0, parent);
         assert_eq!(
-            frame
-                .cues
-                .iter()
-                .filter(|cue| matches!(
-                    cue,
-                    Cue::Released {
-                        slot: crate::SpellSlot::Secondary,
-                        ..
-                    }
-                ))
-                .count(),
-            usize::from(slot == crate::SpellSlot::Primary)
+            frame.count_cues(|cue| matches!(
+                cue,
+                Cue::Released {
+                    slot: Secondary,
+                    ..
+                }
+            )),
+            usize::from(slot == Primary)
         );
     }
     Ok(())
@@ -214,75 +187,43 @@ fn secondary_busy_rejects_without_payment_while_primary_remains_independent() ->
 
 #[test]
 fn quote_rejection_disabled_ex_and_holds_preserve_count_payment_and_dispatch() -> Result<()> {
-    for (enabled, tp) in [(false, 40), (true, 6)] {
-        let mut battle = fixture(Control::Manual, enabled);
-        aerial_normal(&mut battle)?;
-        queue_spell(&mut battle)?;
+    for (enabled, tp, hit_stop) in [(false, Some(40), 0), (true, Some(6), 0), (true, None, 3)] {
+        let (mut battle, _) = pending_spell(Manual, enabled)?;
+        let tp = tp.unwrap_or(battle.actors[0].tp);
         battle.actors[0].tp = tp;
-        battle.step(BattleInput::default())?;
+        battle.actors[0].hit_stop = hit_stop;
+        battle.idle()?;
         assert_eq!(battle.actors[0].tp, tp);
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(213)),
-            Some(49)
-        );
-        assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
+        assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
+        assert!(!battle.spell_active(PLAYER, Secondary));
     }
-    let mut battle = fixture(Control::Manual, true);
-    aerial_normal(&mut battle)?;
-    queue_spell(&mut battle)?;
-    battle.actors[0].hit_stop = 3;
-    let before_tp = battle.actors[0].tp;
-    battle.step(BattleInput::default())?;
-    assert_eq!(battle.actors[0].tp, before_tp);
-    assert_eq!(
-        battle.technique_uses(ActorId(0), TechniqueId(213)),
-        Some(49)
-    );
-    assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
     Ok(())
 }
 
 #[test]
 fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Result<()> {
     for (spell, offensive) in [(false, true), (true, false)] {
-        let mut prepared = prepared_fixture(Control::Manual, true);
-        let command = prepared.resources.actor_setup[0]
-            .techniques
-            .iter_mut()
-            .find(|row| row.action == crate::ActionKey(8))
-            .unwrap();
+        let mut prepared = prepared_fixture(Manual, true);
+        let command = prepared.resources.technique_mut(0, ActionKey(8));
         command.capabilities.spell = spell;
         command.capabilities.offensive = offensive;
         assert!(prepared.finish().is_err());
     }
     for (mode, height, offensive) in [
-        (Control::Manual, 0.1, true),
-        (Control::Auto, 200., true),
-        (Control::Manual, 200., false),
+        (Manual, 0.1, true),
+        (Auto, 200., true),
+        (Manual, 200., false),
     ] {
         let mut battle = fixture(mode, true);
-        let command = battle.prepared.actor_setup[0]
-            .techniques
-            .iter_mut()
-            .find(|row| row.action == crate::ActionKey(8))
-            .unwrap();
+        let command = battle.prepared.technique_mut(0, ActionKey(8));
         command.capabilities.offensive = offensive;
         battle.actors[0].casting_state.power_percent = 150;
         let tp = battle.actors[0].tp;
         let mut cues = vec![];
-        battle.try_aerial_spell_selection(
-            ActorId(0),
-            crate::ActionKey(8),
-            height,
-            None,
-            &mut cues,
-        )?;
+        battle.try_aerial_spell_selection(PLAYER, ActionKey(8), height, None, &mut cues)?;
         assert_eq!(battle.actors[0].tp, tp);
         assert_eq!(battle.actors[0].casting_state.power_percent, 150);
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(213)),
-            Some(49)
-        );
+        assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
         assert!(cues.is_empty());
     }
     Ok(())
@@ -290,34 +231,20 @@ fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Re
 
 #[test]
 fn menu_holds_release_and_interrupting_the_parent_preserves_its_resident() -> Result<()> {
-    let mut battle = fixture(Control::Manual, true);
-    let parent = aerial_normal(&mut battle)?;
-    queue_spell(&mut battle)?;
+    let (mut battle, parent) = pending_spell(Manual, true)?;
     let before_tp = battle.actors[0].tp;
     let before_age = actor_sequence(&battle).1.age;
-    battle.step(BattleInput {
-        paused: true,
-        ..Default::default()
-    })?;
+    battle.step_paused()?;
     assert_eq!(battle.actors[0].tp, before_tp);
-    assert_eq!(
-        battle.technique_uses(ActorId(0), TechniqueId(213)),
-        Some(49)
-    );
+    assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
     assert_eq!(actor_sequence(&battle).1.age, before_age);
-    assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
-    battle.step(BattleInput::default())?;
-    assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
-    battle.step(BattleInput {
-        interrupt: vec![parent],
-        ..Default::default()
-    })?;
+    assert!(!battle.spell_active(PLAYER, Secondary));
+    battle.idle()?;
+    assert!(battle.spell_active(PLAYER, Secondary));
+    battle.step_interrupt(parent)?;
     assert!(battle.sequence(&parent).is_none());
-    assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
-    assert_eq!(
-        battle.technique_uses(ActorId(0), TechniqueId(213)),
-        Some(50)
-    );
+    assert!(battle.spell_active(PLAYER, Secondary));
+    assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(50));
     Ok(())
 }
 
@@ -325,28 +252,26 @@ fn menu_holds_release_and_interrupting_the_parent_preserves_its_resident() -> Re
 fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
     // Update zero crosses the floor. The landing pose can first start a cast on update six.
     for (mode, closed_input_ticks, finishes_airborne, input_at, expected) in [
-        (Control::Manual, None, false, -1, None),
-        (Control::Manual, None, false, 0, None),
-        (Control::Manual, None, false, 1, Some(6)),
-        (Control::Manual, None, false, 22, Some(22)),
-        (Control::Manual, None, false, 23, None),
-        (Control::Manual, Some(12), false, 10, Some(10)),
-        (Control::Manual, Some(12), false, 11, None),
-        (Control::Manual, Some(90), false, 1, None),
-        (Control::Manual, None, true, 0, None),
-        (Control::SemiAuto, None, true, 2, Some(6)),
+        (Manual, None, false, -1, None),
+        (Manual, None, false, 0, None),
+        (Manual, None, false, 1, Some(6)),
+        (Manual, None, false, 22, Some(22)),
+        (Manual, None, false, 23, None),
+        (Manual, Some(12), false, 10, Some(10)),
+        (Manual, Some(12), false, 11, None),
+        (Manual, Some(90), false, 1, None),
+        (Manual, None, true, 0, None),
+        (SemiAuto, None, true, 2, Some(6)),
     ] {
         let mut prepared = prepared_fixture(mode, false);
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
+        let attack = prepared.attack_mut(5);
         attack.recovery = 10;
         if finishes_airborne {
             attack.end_at = 1;
         }
         attack.chain_at = closed_input_ticks.map(|_| 1);
         attack.combo_input_until = closed_input_ticks.map(|tail| attack.end_at - tail);
-        Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).motions =
-            Some(missing_motions());
+        prepared.resources.control_mut(0).motions = Some(missing_motions());
         let mut battle = prepared.finish()?;
         let mut model = crate::tests::model_definition(7, [(0, 60.), (99, 8.)]);
         model.idle_motions = [Some(0), None];
@@ -365,32 +290,21 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
         let mut frame = battle.step(spell_input(input_at == 0))?;
         battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
         assert_eq!(frame.actors[0].activity, Activity::Recovering);
-        assert_eq!(battle.action_definition(parent), Some(crate::ActionKey(5)));
+        assert_eq!(battle.action_definition(parent), Some(ActionKey(5)));
         let mut started = None;
         for update in 1..=34 {
             let mut frame = battle.step(spell_input(update == input_at))?;
             battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
-            if frame.cues.iter().any(|cue| {
-                matches!(
-                    cue,
-                    Cue::Started {
-                        actor: ActorId(0),
-                        ..
-                    }
-                )
-            }) {
+            if frame.started_actions(PLAYER).next().is_some() {
                 started = Some(update);
                 break;
             }
         }
         assert_eq!(started, expected, "landing input {input_at}");
         if started.is_some() {
-            assert!(matches!(
-                battle.activity(ActorId(0)),
-                Activity::Casting { .. }
-            ));
+            assert!(matches!(battle.activity(PLAYER), Activity::Casting { .. }));
         } else {
-            assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+            assert_eq!(battle.activity(PLAYER), Activity::Idle);
         }
         assert!(battle.sequence(&parent).is_none());
     }
@@ -401,8 +315,8 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
 fn auto_companion_gets_one_landing_combo_checkpoint() -> Result<()> {
     // Visit zero crosses the floor. The first grounded visit is the checkpoint.
     for contact_visit in [1, 2] {
-        let mut battle = fixture(Control::Auto, false);
-        let owner = ActorId(0);
+        let mut battle = fixture(Auto, false);
+        let owner = PLAYER;
         battle.actors[0].equipment.combo_traits.jump_combo = true;
         let parent = aerial_normal(&mut battle)?;
         battle.actors[0].position[1] = 1.;
@@ -418,12 +332,9 @@ fn auto_companion_gets_one_landing_combo_checkpoint() -> Result<()> {
                     battle.actors[target.index()].position,
                 )?;
             }
-            let frame = battle.step(BattleInput::default())?;
+            let frame = battle.idle()?;
             assert_eq!(
-                frame
-                    .cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::Hit { actor, .. } if *actor == target)),
+                frame.hits_on(target).next().is_some(),
                 visit == contact_visit
             );
             assert_eq!(

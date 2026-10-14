@@ -1,5 +1,8 @@
 use super::*;
-use crate::{ActorAvailability, BattleInput, PreparedBattle, Side, tests::actor};
+use crate::{
+    ActorAvailability, ActorId, Cue, Side,
+    tests::{actor, prepare_actors},
+};
 use anyhow::Result;
 
 fn poisoned(base: ConditionSet, equipment: ConditionSet) -> Actor {
@@ -12,16 +15,6 @@ fn poisoned(base: ConditionSet, equipment: ConditionSet) -> Actor {
         ..Default::default()
     });
     owner
-}
-
-fn prepared() -> PreparedBattle {
-    crate::tests::prepare_actors(
-        vec![
-            poisoned(PoisonMild.into(), ConditionSet::EMPTY),
-            actor(Side::Enemy),
-        ],
-        17,
-    )
 }
 
 #[test]
@@ -68,9 +61,7 @@ fn poison_is_nonlethal_and_uses_full_hp_without_recovery_or_contact_modifiers() 
         owner.equipment.recovery.lucky = true;
         owner.guard.active = true;
         let tp = owner.tp;
-        for _ in 0..31 {
-            owner.advance_conditions(true);
-        }
+        owner.advance_condition_ticks(31);
         assert_eq!(owner.hp, expected);
         assert_eq!(owner.tp, tp);
         assert!(owner.available());
@@ -81,9 +72,7 @@ fn poison_is_nonlethal_and_uses_full_hp_without_recovery_or_contact_modifiers() 
 fn cure_removes_poison_and_its_clock_without_removing_equipment_poison() {
     for equipment in [ConditionSet::EMPTY, PoisonMild.into()] {
         let mut owner = poisoned(PoisonMild.into(), equipment);
-        for _ in 0..30 {
-            owner.advance_conditions(true);
-        }
+        owner.advance_condition_ticks(30);
         owner.conditions.cure(Cure::Physical);
         assert_eq!(owner.conditions.base(), ConditionSet::EMPTY);
         assert_eq!(owner.advance_conditions(true), !equipment.is_empty());
@@ -124,19 +113,16 @@ fn phase_and_unavailable_actors_hold_poison() {
 
 #[test]
 fn global_pauses_hold_a_due_poison_pulse_but_hit_stop_does_not() -> Result<()> {
-    let mut battle = prepared().finish().unwrap();
-    for _ in 0..30 {
-        battle.advance_condition_callbacks(0, true, &mut vec![]);
-    }
+    let owner = poisoned(PoisonMild.into(), ConditionSet::EMPTY);
+    let mut battle = prepare_actors(vec![owner, actor(Side::Enemy)], 17).finish()?;
+    battle.condition_visits(30);
     let before = battle.actors[0].conditions.clone();
-    battle.step(BattleInput {
-        paused: true,
-        ..Default::default()
-    })?;
+    battle.step_paused()?;
     assert_eq!(battle.actors[0].conditions, before);
     battle.actors[0].hit_stop = 9;
-    let frame = battle.step(BattleInput::default())?;
-    assert_eq!(frame.cues.iter().filter(|cue| matches!(cue, crate::Cue::PoisonPulse { actor } if *actor == crate::ActorId(0))).count(), 1);
+    let frame = battle.idle()?;
+    let pulses = frame.count_cues(|cue| matches!(cue, Cue::PoisonPulse { actor: ActorId(0) }));
+    assert_eq!(pulses, 1);
     assert!(frame.models.is_empty());
     assert_eq!(battle.actors[0].hp, 297);
     Ok(())

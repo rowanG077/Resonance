@@ -12,17 +12,15 @@ fn rule() -> RecoilRule {
 fn delayed_launch_releases_scaled_impulse_before_any_integration() {
     let mut movement = Movement::default();
     let mut recoil = Recoil::default();
-    let rule = RecoilRule {
-        delay: 2,
-        launch: true,
-        knock_down: true,
-        ..rule()
-    };
+    let mut launch = rule();
+    launch.delay = 2;
+    launch.launch = true;
+    launch.knock_down = true;
     let profile = RecoilProfile {
         vertical: VerticalRecoil::Scale(0.75),
         ..Default::default()
     };
-    assert!(recoil.start(&mut movement, rule, profile, false, true));
+    assert!(recoil.start(&mut movement, launch, profile, false, true));
     assert_eq!(recoil.kind, RecoilKind::Launched);
     assert_eq!(recoil.pending, [4., 7.5]);
     assert_eq!([movement.forward, movement.vertical], [0., 0.]);
@@ -62,11 +60,9 @@ fn suppressed_motion_still_keeps_vertical_recoil_and_can_be_overridden() {
 fn guard_prevents_launch_and_pending_immunity_cancels_delayed_impulses() {
     let mut movement = Movement::default();
     let mut recoil = Recoil::default();
-    let guarded = RecoilRule {
-        delay: 2,
-        launch: true,
-        ..rule()
-    };
+    let mut guarded = rule();
+    guarded.delay = 2;
+    guarded.launch = true;
     recoil.start(&mut movement, guarded, Default::default(), true, false);
     assert_eq!(recoil.kind, RecoilKind::Normal);
     assert_eq!(recoil.pending, [4., 10.]);
@@ -93,17 +89,10 @@ fn grounded_profiles_prevent_vertical_recoil_and_launch() {
         can_launch: false,
         ..Default::default()
     };
-    recoil.start(
-        &mut movement,
-        RecoilRule {
-            impulse: [6., -10.],
-            launch: true,
-            ..rule()
-        },
-        grounded,
-        false,
-        false,
-    );
+    let mut launch = rule();
+    launch.impulse = [6., -10.];
+    launch.launch = true;
+    recoil.start(&mut movement, launch, grounded, false, false);
     assert_eq!(recoil.kind, RecoilKind::Normal);
     assert_eq!(movement.vertical, 0.);
     assert_eq!(recoil.pending[1], 0.);

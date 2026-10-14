@@ -1,4 +1,11 @@
 use super::*;
+use crate::tests::scenario::Step::Hold;
+use crate::{
+    ActionId, ActionKey, Activity, ActorAvailability, Cue, Random, RecoveryTargets,
+    TechniqueCapabilities, TechniqueTarget,
+    tests::{action_request, step_idle},
+};
+
 use crate::tests::{cast_mut, recovery};
 use crate::{Control, DecisionDefinition, RecoveryBenefit, Side, SpellBenefit};
 use crate::{NormalAttack, PreparedBattle, TechniqueId};
@@ -10,18 +17,48 @@ mod movement_tests;
 #[path = "probability_tests.rs"]
 mod probability_tests;
 
-// Focused tests borrow the production view and own the random stream.
-fn selector<'a, 'r>(
-    battle: &'a Battle,
-    owner: ActorId,
-    random: &'r mut crate::Random,
-    policy: Option<ResolvedPolicy>,
-) -> selection::Selection<'a, 'r> {
-    selection::Selection {
-        battle,
-        owner,
-        policy: policy.unwrap_or_else(|| battle.companion_policy(owner).unwrap()),
-        random,
+// All scenarios use party slot 2 as the autonomous fighter. Its decision
+// stream remains independent from the battle while inspecting selections.
+const AI: ActorId = ActorId(2);
+
+impl Battle {
+    fn selector<'a, 'r>(
+        &'a self,
+        random: &'r mut Random,
+        policy: Option<ResolvedPolicy>,
+    ) -> selection::Selection<'a, 'r> {
+        selection::Selection {
+            battle: self,
+            owner: AI,
+            policy: policy.unwrap_or_else(|| self.companion_policy(AI).unwrap()),
+            random,
+        }
+    }
+
+    fn set_strategy(&mut self, choices: [u8; 3]) -> Result<()> {
+        self.refresh_strategy(&rows(self, choices))
+    }
+
+    fn decide(&mut self) -> Result<()> {
+        self.advance_companion_ai(AI, &mut Vec::new())
+    }
+
+    fn start_companion_normal(&mut self) -> Result<ActionId> {
+        let mut cues = vec![];
+        self.start_admitted_action(action_request(2, ActionKey(0), 3), &mut cues)?;
+        cues.into_iter()
+            .find_map(|cue| match cue {
+                Cue::Started { action, .. } => Some(action),
+                _ => None,
+            })
+            .context("companion normal did not start")
+    }
+
+    fn next_companion_action(&mut self, limit: usize) -> Result<&crate::action::Sequence> {
+        self.idle_until(limit, |battle, _| {
+            battle.runtime[2].task().action().is_some()
+        })?;
+        Ok(self.runtime[2].task().action().unwrap().1)
     }
 }
 
@@ -35,78 +72,45 @@ pub(crate) fn inert_decision(prepared: &mut PreparedBattle, actor: ActorId) -> D
 }
 
 pub(crate) fn prepared() -> Result<PreparedBattle> {
-    let mut actions = crate::ActionDefinitions::default();
-    let normals = crate::tests::normal_controls(&mut actions, crate::tests::attack(30), [0., 120.]);
-    let actors: Vec<_> = [
-        Control::Manual,
-        Control::SemiAuto,
-        Control::Auto,
-        Control::Enemy,
-        Control::Enemy,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, control)| {
-        let mut actor = crate::tests::actor(if index < 3 { Side::Party } else { Side::Enemy });
-        actor.control = control;
-        actor.position = [
-            [-300., 0., 100.],
-            [-300., 0., -100.],
-            [0.; 3],
-            [200., 0., 0.],
-            [900., 0., 0.],
-        ][index];
-        actor.body.collider = Some(crate::Collider::sphere(10.));
+    use Control::*;
+    let mut prepared = crate::tests::scenario::formation(
+        0x3456,
+        Some(10.),
+        [
+            (Side::Party, Manual, [-300., 100.]),
+            (Side::Party, SemiAuto, [-300., -100.]),
+            (Side::Party, Auto, [0.; 2]),
+            (Side::Enemy, Enemy, [200., 0.]),
+            (Side::Enemy, Enemy, [900., 0.]),
+        ],
+    );
+    for actor in &mut prepared.actors {
         actor.guard.recovery_rule.position_bonuses[6] = 13;
         actor.guard.auto_chance = 67;
         actor.guard.pressure = 9;
         actor.guard.recent_hurt_ticks = 11;
-        actor
-    })
-    .collect();
-    let setup: Vec<_> = (0..5)
-        .map(|i| {
-            if i >= 3 {
-                return crate::ActorSetup::default();
-            }
-            crate::ActorSetup {
-                control: Some(Arc::new(crate::ControlDefinition {
-                    walk_speed: 3.,
-                    run_speed: 6.,
-                    turn_ticks: 8,
-                    motions: None,
-                    normals,
-                })),
-                companion: Some(CompanionDefinition {
-                    tactics: Default::default(),
-                    target_strategies: crate::TargetPolicy::PARTY,
-                    positioning: crate::tests::companion_positioning(),
-                    normal_selection: crate::tests::companion_normal_selection(),
-                    initial_policy: [0; 3],
-                    defaults: [1, 5, 2],
-                    limits: std::array::from_fn(|index| {
-                        let i = index + 1;
-                        PolicyLimits {
-                            tp_reserve_percent: i as u8 * 10,
-                            healing_threshold_percent: 90 - i as u8 * 10,
-                            buff_max_level_advantage: 8,
-                            idle_tp_reserve_percent: i as u8 * 10,
-                        }
-                    }),
-                }),
-                decision: Some(DecisionDefinition {
-                    idle_ticks: 0,
-                    idle_variation: 0,
-                }),
-                ..crate::ActorSetup::default()
-            }
-        })
-        .collect();
-    let mut prepared =
-        PreparedBattle::new((actors).into_iter().zip(setup).collect(), actions, 0x3456)?;
+    }
+    let controls = prepared.controls(3., crate::tests::attack(30));
+    for slot in 0..3 {
+        inert_decision(&mut prepared, ActorId(slot));
+        let setup = &mut prepared.resources.actor_setup[slot as usize];
+        setup.control = Some(controls.clone());
+        setup.companion = Some(crate::tests::companion_profile(
+            [1, 5, 2],
+            std::array::from_fn(|index| {
+                let reserve = (index as u8 + 1) * 10;
+                PolicyLimits {
+                    tp_reserve_percent: reserve,
+                    healing_threshold_percent: 90 - reserve,
+                    buff_max_level_advantage: 8,
+                    idle_tp_reserve_percent: reserve,
+                }
+            }),
+        ));
+    }
     prepared.resources.actions.insert(recovery_cast(
         crate::tests::heal(30),
-        crate::RecoveryTargets::Target,
+        RecoveryTargets::Target,
         0,
     ));
     Ok(prepared)
@@ -114,7 +118,7 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
 
 fn recovery_cast(
     benefit: impl Into<SpellBenefit>,
-    targets: crate::RecoveryTargets,
+    targets: RecoveryTargets,
     cost: u16,
 ) -> crate::ActionDefinition {
     let mut action = crate::tests::cast(30, cost);
@@ -134,7 +138,7 @@ fn set_area(prepared: &mut PreparedBattle, origin: crate::SpellOrigin, inclusive
     let spell = support_spell(prepared);
     spell.origin = origin;
     spell.recovery[0].at = spell.transition_ticks + 1;
-    spell.recovery[0].targets = crate::RecoveryTargets::Area {
+    spell.recovery[0].targets = RecoveryTargets::Area {
         radius: 10.,
         inclusive,
     };
@@ -154,9 +158,9 @@ fn rows(battle: &Battle, choices: [u8; 3]) -> Vec<StrategyRefresh> {
 }
 
 fn technique(
-    action: crate::ActionKey,
+    action: ActionKey,
     catalogue: u16,
-    capabilities: crate::TechniqueCapabilities,
+    capabilities: TechniqueCapabilities,
 ) -> crate::PreparedTechnique {
     crate::PreparedTechnique {
         capabilities,
@@ -166,36 +170,34 @@ fn technique(
     }
 }
 
-fn spell_capabilities(healing: bool) -> crate::TechniqueCapabilities {
-    crate::TechniqueCapabilities {
+fn spell_capabilities(healing: bool) -> TechniqueCapabilities {
+    TechniqueCapabilities {
         spell: true,
         offensive: !healing,
         healing,
         target: if healing {
-            crate::TechniqueTarget::Ally
+            TechniqueTarget::Ally
         } else {
-            crate::TechniqueTarget::Enemy
+            TechniqueTarget::Enemy
         },
         ..Default::default()
     }
 }
 
-fn prepared_with_spell(capabilities: crate::TechniqueCapabilities) -> Result<PreparedBattle> {
+fn prepared_with_spell(capabilities: TechniqueCapabilities) -> Result<PreparedBattle> {
     let mut prepared = prepared()?;
-    prepared.resources.actor_setup[2].techniques =
-        vec![technique(crate::ActionKey(7), 66, capabilities)];
+    prepared.resources.actor_setup[2].techniques = vec![technique(ActionKey(7), 66, capabilities)];
     Ok(prepared)
 }
 
 #[test]
 fn automatic_offensive_cast_replaced_by_an_ally_spell_targets_the_caster() -> Result<()> {
-    let owner = ActorId(2);
-    let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+    let mut prepared = prepared_with_spell(TechniqueCapabilities {
         family: Some(crate::ArteFamily::Finisher),
         ..spell_capabilities(true)
     })?;
     let input = prepared.resources.actions.insert(crate::tests::cast(1, 0));
-    let setup = &mut prepared.resources.actor_setup[owner.index()];
+    let setup = &mut prepared.resources.actor_setup[2];
     setup.companion.as_mut().unwrap().initial_policy = [1, 1, 6];
     setup
         .techniques
@@ -207,27 +209,23 @@ fn automatic_offensive_cast_replaced_by_an_ally_spell_targets_the_caster() -> Re
         trigger: crate::CastReplacementTrigger::Chance { one_in: 1 },
     });
     let initial = prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            owner,
-            &[65],
-            &[(65, 50), (66, 0)],
-        )])?
+        .trained(AI, &[65], &[(65, 50), (66, 0)])?
         .finish()?;
     let previous = ActorId(0);
     let enemy = ActorId(3);
     for queued in [false, true] {
         let mut battle = initial.clone();
-        battle.runtime[owner.index()].support_target = previous;
+        battle.runtime[2].support_target = previous;
         if queued {
-            assert!(battle.queue_technique_target(owner, input, enemy)?);
+            assert!(battle.queue_technique_target(AI, input, enemy)?);
         }
-        battle.advance_companion_ai(owner, &mut Vec::new())?;
-        assert_eq!(battle.target(owner), Some(enemy));
-        let support = battle.runtime[owner.index()].support_target;
+        battle.decide()?;
+        assert_eq!(battle.target(AI), Some(enemy));
+        let support = battle.runtime[2].support_target;
         assert_eq!(battle.actor(support)?.side, Side::Party);
-        crate::tests::step_idle(&mut battle, 45)?;
-        assert_eq!(battle.technique_uses(owner, TechniqueId(66)), Some(1));
-        assert_eq!(battle.actor(owner)?.hp, 80);
+        step_idle(&mut battle, 45)?;
+        assert_eq!(battle.technique_uses(AI, TechniqueId(66)), Some(1));
+        assert_eq!(battle.actor(AI)?.hp, 80);
         assert_eq!(battle.actor(previous)?.hp, 50);
     }
     Ok(())
@@ -240,21 +238,21 @@ fn revival_prefers_the_player_then_the_leader_and_preserves_area_coverage() -> R
         (Control::Auto, false, ActorId(0)),
         (Control::Manual, true, ActorId(0)),
     ] {
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
             spell: true,
             revives: true,
-            target: crate::TechniqueTarget::Ally,
+            target: TechniqueTarget::Ally,
             ..Default::default()
         })?;
         prepared.resources.actions.entries[7] = Arc::new(recovery_cast(
             RecoveryBenefit::Resurrect { percent: 30 },
-            crate::RecoveryTargets::Target,
+            RecoveryTargets::Target,
             48,
         ));
         for index in [0, 1] {
             prepared.actors[index].equipment.max_hp = 2000;
             prepared.actors[index].hp = 0;
-            prepared.actors[index].availability = crate::ActorAvailability::Dead;
+            prepared.actors[index].availability = ActorAvailability::Dead;
         }
         if area {
             // Only the leader is in range. Retreating to 500 would leave both outside.
@@ -266,20 +264,11 @@ fn revival_prefers_the_player_then_the_leader_and_preserves_area_coverage() -> R
         prepared.actors[1].control = second_control;
         prepared.actors[2].equipment.max_tp = 100;
         prepared.actors[2].tp = 100;
-        prepared.resources.actor_setup[2]
-            .companion
-            .as_mut()
-            .unwrap()
-            .initial_policy = [1, 8, 2];
+        prepared.resources.companion_mut(2).initial_policy = [1, 8, 2];
         let mut battle = prepared.finish()?;
-        battle.advance_companion_ai(ActorId(2), &mut Vec::new())?;
+        battle.decide()?;
         assert_eq!(battle.runtime[2].support_target, expected);
-        for _ in 0..120 {
-            battle.step(crate::BattleInput::default())?;
-            if battle.actors[expected.index()].available() {
-                break;
-            }
-        }
+        battle.idle_until(120, |battle, _| battle.actors[expected.index()].available())?;
         assert_eq!(battle.actors[expected.index()].hp, 600);
         assert_eq!(battle.actors[2].tp, 52);
     }
@@ -307,7 +296,7 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
         ),
         (Some(resurrect), Group, [10., 5.], Some(ActorId(0))),
     ] {
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
             revives: !matches!(benefit, Some(Restore { .. })),
             ai_target_scope: scope,
             ..spell_capabilities(true)
@@ -320,12 +309,12 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
         }
         for (actor, x) in prepared.actors.iter_mut().zip(positions) {
             actor.hp = 0;
-            actor.availability = crate::ActorAvailability::Dead;
+            actor.availability = ActorAvailability::Dead;
             actor.position = [x, 0., 0.];
         }
         let battle = prepared.finish()?;
         if let Some(benefit) = benefit {
-            let caster = ActorId(2);
+            let caster = AI;
             let action = battle.prepared.actor_setup[caster.index()].techniques[0].action;
             for (id, x) in positions.into_iter().enumerate() {
                 assert_eq!(
@@ -336,7 +325,7 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
             }
         }
         let mut random = battle.random;
-        let request = selector(&battle, ActorId(2), &mut random, None).revival();
+        let request = battle.selector(&mut random, None).revival();
         assert_eq!(
             request.map(|request| request.target),
             expected,
@@ -354,9 +343,9 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
 
 fn support_opening(prepared: PreparedBattle) -> Result<Option<ActorId>> {
     let mut battle = prepared.finish()?;
-    battle.refresh_strategy(&rows(&battle, [1, 8, 2]))?;
+    battle.set_strategy([1, 8, 2])?;
     let mut random = battle.random;
-    let opening = selector(&battle, ActorId(2), &mut random, None).opening()?;
+    let opening = battle.selector(&mut random, None).opening()?;
     let OpeningAction::Action { request, .. } = opening.action else {
         panic!("expected support or a normal attack");
     };
@@ -375,31 +364,29 @@ fn support_opening(prepared: PreparedBattle) -> Result<Option<ActorId>> {
 
 #[test]
 fn companion_heals_the_weakest_reachable_ally_with_one_draw() -> Result<()> {
-    use crate::RecoveryTargets::{
-        Caster, LivingAllies, OpponentTarget, OtherAllies, SceneTarget, Target,
-    };
-    use crate::TechniqueTarget::{Ally, Enemy, SelfTarget};
+    use RecoveryTargets::{Caster, LivingAllies, OpponentTarget, OtherAllies, SceneTarget, Target};
+    use TechniqueTarget::{Ally, Enemy, SelfTarget};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
     let ally = ActorId(0);
-    let owner = ActorId(2);
+
     for (target, targets, ally_hp, owner_hp, expected) in [
         (Ally, Caster, 1, 100, None),
-        (Ally, Caster, 50, 1, Some(owner)),
+        (Ally, Caster, 50, 1, Some(AI)),
         (SelfTarget, Target, 1, 100, None),
-        (SelfTarget, SceneTarget, 50, 1, Some(owner)),
-        (SelfTarget, LivingAllies, 1, 100, Some(owner)),
+        (SelfTarget, SceneTarget, 50, 1, Some(AI)),
+        (SelfTarget, LivingAllies, 1, 100, Some(AI)),
         (Ally, LivingAllies, 1, 100, Some(ally)),
-        (SelfTarget, OtherAllies, 1, 100, Some(owner)),
+        (SelfTarget, OtherAllies, 1, 100, Some(AI)),
         (Ally, OtherAllies, 50, 1, None),
         (Ally, OpponentTarget, 1, 100, None),
         (Enemy, Target, 1, 100, None),
-        (SelfTarget, Caster, 1, 2, Some(owner)),
+        (SelfTarget, Caster, 1, 2, Some(AI)),
         (Ally, Target, 1, 2, Some(ally)),
-        (Ally, Target, 1, 1, Some(owner)),
+        (Ally, Target, 1, 1, Some(AI)),
     ] {
         let group = targets == LivingAllies;
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
             target,
             ai_target_scope: if group { Group } else { Single },
             ..spell_capabilities(true)
@@ -431,7 +418,7 @@ fn companion_uses_elemental_heal_scope_and_coverage_for_the_base_command() -> Re
         // Only the base spell is affordable. Its group variant excludes the caster.
         let action = prepared.resources.actions.insert(recovery_cast(
             crate::tests::heal(40),
-            crate::RecoveryTargets::OtherAllies,
+            RecoveryTargets::OtherAllies,
             50,
         ));
         let mut variant = technique(action, 67, spell_capabilities(true));
@@ -449,7 +436,6 @@ fn companion_uses_elemental_heal_scope_and_coverage_for_the_base_command() -> Re
 
 #[test]
 fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() -> Result<()> {
-    let owner = ActorId(2);
     let ally = ActorId(0);
     let ice = crate::Element::Ice;
     for (benefit, targets, healing) in [
@@ -458,10 +444,10 @@ fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() ->
                 percent: 20,
                 updates: 1800,
             },
-            crate::RecoveryTargets::Target,
+            RecoveryTargets::Target,
             false,
         ),
-        (crate::tests::heal(40), crate::RecoveryTargets::Caster, true),
+        (crate::tests::heal(40), RecoveryTargets::Caster, true),
     ] {
         let mut prepared = prepared_with_spell(spell_capabilities(true))?;
         prepared.actors[0].hp = 1;
@@ -472,7 +458,7 @@ fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() ->
         let mut variant = technique(
             action,
             67,
-            crate::TechniqueCapabilities {
+            TechniqueCapabilities {
                 healing,
                 ..spell_capabilities(true)
             },
@@ -486,19 +472,19 @@ fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() ->
             .with_elemental_variants([(base.catalogue, ice, variant.catalogue, 1)])?
             .finish()?;
         // Haste is disabled. The caster-only heal is enabled but misses the ally.
-        battle.set_technique_enabled(owner, action, healing)?;
+        battle.set_technique_enabled(AI, action, healing)?;
         let mut explicit = battle.clone();
-        battle.advance_companion_ai(owner, &mut Vec::new())?;
+        battle.decide()?;
         assert_eq!(battle.runtime[2].support_target, ally);
         assert!(battle.runtime[2].task().approach().is_some());
         battle.actors[2].equipment.base_element = Some(ice);
-        battle.update_approach(owner, &mut Vec::new())?;
+        battle.update_approach(AI, &mut Vec::new())?;
         assert!(battle.runtime[2].task().approach().is_none());
         assert!(battle.runtime[2].task().action().is_none());
 
         explicit.actors[2].equipment.base_element = Some(ice);
-        assert!(explicit.queue_technique_target(owner, base.action, ally)?);
-        explicit.advance_companion_ai(owner, &mut Vec::new())?;
+        assert!(explicit.queue_technique_target(AI, base.action, ally)?);
+        explicit.decide()?;
         assert_eq!(
             explicit.runtime[2].task().action().unwrap().1.action,
             action
@@ -511,22 +497,14 @@ fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() ->
 fn companion_skips_restore_at_a_weak_allys_hp_cap() -> Result<()> {
     for hp in [49, 50] {
         let mut prepared = prepared_with_spell(spell_capabilities(true))?;
-        for limits in &mut prepared.resources.actor_setup[2]
-            .companion
-            .as_mut()
-            .unwrap()
-            .limits
-        {
+        for limits in &mut prepared.resources.companion_mut(2).limits {
             limits.healing_threshold_percent = 65;
         }
         prepared.actors[1].hp = 100;
         prepared.actors[2].hp = 100;
         prepared.actors[0].hp = hp;
         prepared.actors[0].conditions =
-            crate::conditions::Conditions::new(crate::conditions::Layers {
-                base: crate::conditions::Condition::Weak.into(),
-                ..Default::default()
-            });
+            crate::tests::base_condition(crate::conditions::Condition::Weak);
         support_spell(&mut prepared).recovery[0].benefits =
             vec![RecoveryBenefit::Restore { percent: 30 }.into()];
         assert_eq!(support_opening(prepared)?, (hp < 50).then_some(ActorId(0)));
@@ -544,8 +522,8 @@ fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
         (fixed, false, 9., true),
         (fixed, true, 100., false),
     ] {
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
-            target: crate::TechniqueTarget::SelfTarget,
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
+            target: TechniqueTarget::SelfTarget,
             ..spell_capabilities(true)
         })?;
         set_area(&mut prepared, origin, inclusive);
@@ -564,7 +542,7 @@ fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
 
 #[test]
 fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Result<()> {
-    use crate::conditions::{Condition::*, Conditions, Layers};
+    use crate::conditions::Condition::*;
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
     for (condition, scope, count, should_cast) in [
@@ -574,22 +552,19 @@ fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Res
         (PoisonMild, Group, 1, false),
         (PoisonMild, Group, 2, true),
     ] {
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
             spell: true,
             ai_target_scope: scope,
-            target: crate::TechniqueTarget::Ally,
+            target: TechniqueTarget::Ally,
             ..Default::default()
         })?;
         let pulse = &mut support_spell(&mut prepared).recovery[0];
         pulse.benefits = vec![RecoveryBenefit::Cleanse.into()];
         if scope == Group {
-            pulse.targets = crate::RecoveryTargets::LivingAllies;
+            pulse.targets = RecoveryTargets::LivingAllies;
         }
         for actor in &mut prepared.actors[..count] {
-            actor.conditions = Conditions::new(Layers {
-                base: condition.into(),
-                ..Default::default()
-            });
+            actor.conditions = crate::tests::base_condition(condition);
         }
         let selected = support_opening(prepared)?;
         assert_eq!(
@@ -637,7 +612,7 @@ fn companions_seek_beneficial_heals_and_buffs_for_living_allies() -> Result<()> 
         (false, vec![distance_heal], true),
         (false, vec![Revive { fallen_hp: 75 }], true),
     ] {
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
             revives,
             healing: benefits
                 .iter()
@@ -668,9 +643,9 @@ fn strategy_changes_only_policy_and_applies_atomically() -> Result<()> {
     refresh[2].choices = [255, 0, 0];
     assert!(battle.refresh_strategy(&refresh).is_err());
     assert_eq!(battle.companion_choices(ActorId(0)).unwrap(), [0; 3]);
-    battle.refresh_strategy(&rows(&battle, [2, 1, 6]))?;
+    battle.set_strategy([2, 1, 6])?;
     assert_eq!(
-        battle.companion_policy(ActorId(2)).unwrap().position,
+        battle.companion_policy(AI).unwrap().position,
         PositionStrategy::SkillsAndMagic
     );
     assert_eq!(battle.actors[2].guard.recovery_bonus, 13);
@@ -686,11 +661,7 @@ fn strategy_changes_only_policy_and_applies_atomically() -> Result<()> {
 #[test]
 fn normal_fallback_repeats_scatter_and_keeps_modded_target_handlers() -> Result<()> {
     let mut prepared = prepared()?;
-    prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap()
-        .defaults = [4, 5, 2];
+    prepared.resources.companion_mut(2).defaults = [4, 5, 2];
     let mut battle = prepared.finish()?;
     battle.set_decision_target(ActorId(0), ActorId(3))?;
     battle.set_decision_target(ActorId(1), ActorId(4))?;
@@ -700,15 +671,12 @@ fn normal_fallback_repeats_scatter_and_keeps_modded_target_handlers() -> Result<
     for _ in 0..33 {
         expected.next_u16();
     }
-    battle.advance_companion_ai(ActorId(2), &mut Vec::new())?;
+    battle.decide()?;
     assert_eq!(battle.random.state(), expected.state());
-    assert_eq!(battle.target(ActorId(2)), Some(ActorId(3)));
+    assert_eq!(battle.target(AI), Some(ActorId(3)));
 
     let mut prepared = self::prepared()?;
-    let definition = prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap();
+    let definition = prepared.resources.companion_mut(2);
     definition.defaults = [1, 5, 2];
     definition.target_strategies[0] = crate::TargetPolicy::Farthest;
     let mut battle = prepared.finish()?;
@@ -721,9 +689,9 @@ fn normal_fallback_repeats_scatter_and_keeps_modded_target_handlers() -> Result<
             .target,
         crate::TargetPolicy::Farthest
     );
-    battle.refresh_strategy(&rows(&battle, [1, 5, 2]))?;
-    battle.advance_companion_ai(ActorId(2), &mut Vec::new())?;
-    assert_eq!(battle.target(ActorId(2)), Some(ActorId(4)));
+    battle.set_strategy([1, 5, 2])?;
+    battle.decide()?;
+    assert_eq!(battle.target(AI), Some(ActorId(4)));
     Ok(())
 }
 
@@ -733,79 +701,40 @@ mod command_tests;
 #[test]
 fn repertoire_tracks_acquisition_forgetting_and_live_enable_masks() -> Result<()> {
     let mut prepared = prepared_with_spell(spell_capabilities(false))?;
-    let owner = ActorId(2);
+
     prepared.resources.actor_setup[2].techniques[0].catalogue = TechniqueId(1);
-    let mut battle = prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            owner,
-            &[],
-            &[(1, 0)],
-        )])?
-        .finish()?;
+    let mut battle = prepared.trained(AI, &[], &[(1, 0)])?.finish()?;
     let mut random = battle.random;
-    assert!(
-        selector(&battle, owner, &mut random, None)
-            .techniques()
-            .next()
-            .is_none()
-    );
-    battle.record_technique_acquisition(owner, TechniqueId(1))?;
-    assert_eq!(
-        selector(&battle, owner, &mut random, None)
-            .techniques()
-            .count(),
-        1
-    );
-    assert!(
-        selector(&battle, owner, &mut random, None)
-            .techniques()
-            .next()
-            .is_some()
-    );
-    battle.set_technique_enabled(owner, crate::ActionKey(7), false)?;
-    assert!(
-        battle
-            .learned_technique(owner, crate::ActionKey(7))
-            .is_some()
-    );
-    assert!(
-        selector(&battle, owner, &mut random, None)
-            .techniques()
-            .next()
-            .is_none()
-    );
-    battle.forget_technique(owner, crate::ActionKey(7))?;
-    assert!(
-        selector(&battle, owner, &mut random, None)
-            .techniques()
-            .next()
-            .is_none()
-    );
-    battle.record_technique_acquisition(owner, TechniqueId(1))?;
-    assert!(
-        selector(&battle, owner, &mut random, None)
-            .techniques()
-            .next()
-            .is_some()
-    );
+    let mut repertoire = |battle: &Battle| battle.selector(&mut random, None).techniques().count();
+    let action = ActionKey(7);
+    assert_eq!(repertoire(&battle), 0);
+    battle.record_technique_acquisition(AI, TechniqueId(1))?;
+    assert_eq!(repertoire(&battle), 1);
+    battle.set_technique_enabled(AI, action, false)?;
+    assert!(battle.learned_technique(AI, action).is_some());
+    assert_eq!(repertoire(&battle), 0);
+    battle.forget_technique(AI, action)?;
+    assert_eq!(repertoire(&battle), 0);
+    battle.record_technique_acquisition(AI, TechniqueId(1))?;
+    assert_eq!(repertoire(&battle), 1);
     Ok(())
 }
 
 #[test]
 fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result<()> {
     let mut battle = prepared()?.finish().unwrap();
-    let owner = ActorId(2);
+
     battle.actors[2].equipment.control_ex.charge = true;
     let slot = battle.actors[2].control_slot.index();
     battle.cast_inputs[slot].attack_held = true;
     battle.runtime[2].idle_timer = 2;
-    for expected in 1..=3 {
-        battle.advance_ai(owner, &mut Vec::new())?;
-        assert_eq!(battle.actors[2].control_ex_state.charge_hold, expected);
-    }
-    assert_eq!(battle.activity(ActorId(2)), crate::Activity::Approaching);
-    battle.advance_ai(owner, &mut Vec::new())?;
-    assert_eq!(battle.actors[2].control_ex_state.charge_hold, 3);
+    battle.check_steps([(1, 1), (2, 2), (3, 3), (4, 3)], |battle, &visit| {
+        battle.advance_ai(AI, &mut Vec::new())?;
+        if visit == 3 {
+            assert_eq!(battle.activity(AI), Activity::Approaching);
+        }
+        Ok(battle.actors[2].control_ex_state.charge_hold)
+    })?;
     Ok(())
 }
 
@@ -840,17 +769,17 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         (haste, 20, false, true, false),
     ] {
         let (scope, targets, cost) = match benefit {
-            Recovery(PhysicalBoost { .. }) => (Group, crate::RecoveryTargets::LivingAllies, 35),
-            _ => (Single, crate::RecoveryTargets::Target, 14),
+            Recovery(PhysicalBoost { .. }) => (Group, RecoveryTargets::LivingAllies, 35),
+            _ => (Single, RecoveryTargets::Target, 14),
         };
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+        let mut prepared = prepared_with_spell(TechniqueCapabilities {
             spell: true,
-            target: crate::TechniqueTarget::Ally,
+            target: TechniqueTarget::Ally,
             ai_target_scope: scope,
             ..Default::default()
         })?;
-        let owner = ActorId(2);
-        let setup = &mut prepared.resources.actor_setup[owner.index()];
+
+        let setup = &mut prepared.resources.actor_setup[2];
         let policy = setup.companion.as_mut().unwrap();
         policy.initial_policy = [1, 4, 1]; // Nearest, Save, Frontlines.
         policy.limits[3].tp_reserve_percent = 75;
@@ -868,31 +797,23 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
                 20
             };
         }
-        prepared.actors[owner.index()].equipment.max_tp = 100;
-        prepared.actors[owner.index()].tp = 74;
+        prepared.actors[2].equipment.max_tp = 100;
+        prepared.actors[2].tp = 74;
         // Only the farther enemy is weak to water.
         prepared.actors[3].weakness_known = matches!(benefit, Enchant { .. });
         prepared.actors[3].equipment.affinities[Fire as usize + 1] = crate::Affinity::Weak;
         prepared.actors[4].weakness_known = known_water;
         prepared.actors[4].equipment.affinities[Water as usize + 1] = crate::Affinity::Weak;
         let mut battle = prepared.finish()?;
-        for _ in 0..120 {
-            battle.step(crate::BattleInput::default())?;
-            if battle.runtime[owner.index()].task().action().is_some() {
-                break;
-            }
-        }
-        let (_, action) = battle.runtime[owner.index()]
-            .task()
-            .action()
-            .context("companion never started its opening action")?;
-        assert_eq!(battle.target(owner), Some(ActorId(3)));
+        let action = battle.next_companion_action(120)?;
+        let (chosen, target, normal) = (action.action, action.target, action.normal.is_some());
+        assert_eq!(battle.target(AI), Some(ActorId(3)));
         if should_cast {
-            assert_eq!(action.action, spell, "{benefit:?}");
-            assert_eq!(battle.actors[action.target.index()].side, Side::Party);
+            assert_eq!(chosen, spell, "{benefit:?}");
+            assert_eq!(battle.actors[target.index()].side, Side::Party);
         } else {
-            assert!(action.normal.is_some(), "{benefit:?}");
-            assert_eq!(action.target, ActorId(3));
+            assert!(normal, "{benefit:?}");
+            assert_eq!(target, ActorId(3));
         }
     }
     Ok(())
@@ -901,27 +822,21 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
 #[test]
 fn hold_position_keeps_current_spot_and_suppresses_autonomous_healing() -> Result<()> {
     let mut prepared = prepared_with_spell(spell_capabilities(true))?;
-    prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap()
-        .defaults = [1, 7, 3];
+    prepared.resources.companion_mut(2).defaults = [1, 7, 3];
     prepared.actors[0].hp = 1;
     let mut battle = prepared.finish()?;
-    let owner = ActorId(2);
-    battle.set_control_mode(owner, Control::Manual)?;
-    let mut input = crate::ControlInput::neutral(owner);
+
+    battle.set_control_mode(AI, Control::Manual)?;
+    let mut input = crate::ControlInput::neutral(AI);
     input.stick = [100, 0];
     // Run beyond the formation arrival distance before handing control back.
-    for _ in 0..4 {
-        battle.step(input.into())?;
-    }
+    battle.play(Hold(input.into(), 4))?;
     assert_eq!(battle.actors[2].movement.locomotion, crate::Locomotion::Run);
     let position = battle.actors[2].position;
-    battle.set_control_mode(owner, Control::Auto)?;
+    battle.set_control_mode(AI, Control::Auto)?;
     let random = battle.random.state();
-    battle.step(crate::BattleInput::default())?;
-    assert_eq!(battle.activity(owner), crate::Activity::Idle);
+    battle.idle()?;
+    assert_eq!(battle.activity(AI), Activity::Idle);
     assert_eq!(battle.actors[2].position, position);
     assert_eq!(battle.actors[2].movement.forward, 0.);
     assert_eq!(
@@ -932,15 +847,12 @@ fn hold_position_keeps_current_spot_and_suppresses_autonomous_healing() -> Resul
     assert_eq!(battle.random.state(), random);
     assert!(battle.sequences().next().is_none());
     // A player command remains available even with the autonomous technique disabled.
-    battle.set_technique_enabled(owner, crate::ActionKey(7), false)?;
-    assert!(battle.queue_technique_target(owner, crate::ActionKey(7), ActorId(0))?);
+    battle.set_technique_enabled(AI, ActionKey(7), false)?;
+    assert!(battle.queue_technique_target(AI, ActionKey(7), ActorId(0))?);
     battle.runtime[2].idle_timer = 0;
-    battle.advance_ai(owner, &mut Vec::new())?;
+    battle.advance_ai(AI, &mut Vec::new())?;
     assert_eq!(battle.runtime[2].support_target, ActorId(0));
-    assert!(matches!(
-        battle.activity(owner),
-        crate::Activity::Casting { .. }
-    ));
+    assert!(matches!(battle.activity(AI), Activity::Casting { .. }));
     Ok(())
 }
 
@@ -950,18 +862,18 @@ fn hold_position_stops_an_uncommitted_approach_and_preserves_a_queued_order() ->
         let mut prepared = prepared_with_spell(spell_capabilities(false))?;
         prepared.resources.actor_setup[2].techniques[0].player_range = [0., 50.];
         let mut battle = prepared.finish()?;
-        let owner = ActorId(2);
+
         if explicit {
-            assert!(battle.queue_technique_target(owner, crate::ActionKey(7), ActorId(3))?);
+            assert!(battle.queue_technique_target(AI, ActionKey(7), ActorId(3))?);
         }
-        battle.advance_ai(owner, &mut Vec::new())?;
+        battle.advance_ai(AI, &mut Vec::new())?;
         assert!(battle.runtime[2].task().approach().is_some());
-        battle.refresh_strategy(&rows(&battle, [1, 5, 3]))?;
-        battle.update_approach(owner, &mut Vec::new())?;
+        battle.set_strategy([1, 5, 3])?;
+        battle.update_approach(AI, &mut Vec::new())?;
         assert_eq!(battle.runtime[2].task().approach().is_some(), explicit);
         assert_eq!(
-            battle.pending_technique(owner),
-            explicit.then_some(crate::ActionKey(7))
+            battle.pending_technique(AI),
+            explicit.then_some(ActionKey(7))
         );
     }
     Ok(())
@@ -970,46 +882,48 @@ fn hold_position_stops_an_uncommitted_approach_and_preserves_a_queued_order() ->
 #[test]
 fn imported_positioning_controls_idle_boundaries_and_timeout() -> Result<()> {
     let mut prepared = prepared()?;
-    let policy = prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap();
+    let policy = prepared.resources.companion_mut(2);
     policy.defaults = [1, 5, 3];
     policy.positioning.formation_radius = 600.;
     policy.positioning.idle_arrival_distance = 10.;
     policy.positioning.approach_timeout_ticks = 2;
     let mut battle = prepared.finish()?;
-    let owner = ActorId(2);
+
     // Request a formation point outside the editable limit, with no obstacle there.
     battle.actors[0].movement.steering.home[0] += 1000.;
-    assert_eq!(battle.formation_home(owner)?[0], 600.);
+    assert_eq!(battle.formation_home(AI)?[0], 600.);
     battle.actors[2].position = [591., 0., 0.];
-    assert!(!battle.return_position(owner)?);
+    assert!(!battle.return_position(AI)?);
     battle.actors[2].position[0] = 589.;
-    assert!(battle.return_position(owner)?);
+    assert!(battle.return_position(AI)?);
 
     battle.actors[2].position = [0.; 3];
-    battle.refresh_strategy(&rows(&battle, [1, 5, 2]))?;
-    battle.advance_companion_ai(owner, &mut Vec::new())?;
+    battle.set_strategy([1, 5, 2])?;
+    battle.decide()?;
     for _ in 0..2 {
-        assert!(battle.update_approach(owner, &mut Vec::new())?);
+        assert!(battle.update_approach(AI, &mut Vec::new())?);
     }
-    assert!(!battle.update_approach(owner, &mut Vec::new())?);
+    assert!(!battle.update_approach(AI, &mut Vec::new())?);
     assert!(battle.runtime[2].task().approach().is_none());
     Ok(())
 }
 
+fn configure_checkpoints(prepared: &mut PreparedBattle) {
+    let attack = prepared.attack_mut(0);
+    attack.chain_at = Some(2);
+    attack.chain_retry_at = Some(6);
+}
+
 fn prepared_combo_arte(weapon_reach: bool) -> Result<PreparedBattle> {
     let mut prepared = prepared()?;
-    let action = prepared.resources.actions.insert(crate::ActionDefinition {
-        normal: None,
-        tp_cost: 5,
-        execution: crate::ActionExecution::Attack(crate::tests::attack(10)),
-    });
+    let action = prepared
+        .resources
+        .actions
+        .insert(crate::ActionDefinition::attack(crate::tests::attack(10), 5));
     prepared.resources.actor_setup[2].techniques = vec![technique(
         action,
         10,
-        crate::TechniqueCapabilities {
+        TechniqueCapabilities {
             offensive: true,
             uses_weapon_reach: weapon_reach,
             ..Default::default()
@@ -1019,10 +933,9 @@ fn prepared_combo_arte(weapon_reach: bool) -> Result<PreparedBattle> {
 }
 
 fn form_replacement() -> Result<PreparedBattle> {
-    let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(false)?;
     let finisher = prepared.resources.actions.insert(crate::tests::action(6));
-    let setup = &mut prepared.resources.actor_setup[owner.index()];
+    let setup = &mut prepared.resources.actor_setup[2];
     setup.battle_form = true;
     let policy = setup.companion.as_mut().unwrap();
     policy.defaults = [1, 1, 6];
@@ -1044,44 +957,37 @@ fn form_replacement() -> Result<PreparedBattle> {
 
 #[test]
 fn queued_dive_keeps_the_approach_choice_when_over_limit_expires() -> Result<()> {
-    let owner = ActorId(2);
     let mut prepared = form_replacement()?;
-    let rows = &mut prepared.resources.actor_setup[owner.index()].techniques;
+    let rows = &mut prepared.resources.actor_setup[2].techniques;
     for row in rows.iter_mut() {
         row.capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
     }
     let (command, finisher) = (rows[0].action, rows[1].action);
     let mut battle = prepared.finish()?;
-    battle.actors[owner.index()].overlimit = crate::OverLimit::active(100)?;
-    assert!(battle.queue_technique_target(owner, command, ActorId(3))?);
-    battle.advance_companion_ai(owner, &mut vec![])?;
-    battle.update_approach(owner, &mut vec![])?;
-    assert_eq!(battle.activity(owner), crate::Activity::Jumping);
-    battle.end_overlimit(owner)?;
-    for _ in 0..60 {
-        battle.step(crate::BattleInput::default())?;
-        if let Some((_, sequence)) = battle.runtime[owner.index()].task().action() {
-            assert_eq!(sequence.action, finisher);
-            return Ok(());
-        }
-    }
-    anyhow::bail!("queued dive did not start")
+    battle.actors[2].overlimit = crate::OverLimit::active(100)?;
+    assert!(battle.queue_technique_target(AI, command, ActorId(3))?);
+    battle.decide()?;
+    battle.update_approach(AI, &mut vec![])?;
+    assert_eq!(battle.activity(AI), Activity::Jumping);
+    battle.end_overlimit(AI)?;
+    assert_eq!(battle.next_companion_action(60)?.action, finisher);
+    Ok(())
 }
 
 #[test]
 fn companion_scores_the_finisher_but_accepts_orders_for_the_original_command() -> Result<()> {
-    let owner = ActorId(2);
     let target = ActorId(3);
     let prepared = form_replacement()?;
-    let rows = &prepared.resources.actor_setup[owner.index()].techniques;
+    let rows = &prepared.resources.actor_setup[2].techniques;
     let (input, finisher) = (rows[0], rows[1].action);
     let mut battle = prepared.finish()?;
-    battle.actors[owner.index()].overlimit = crate::OverLimit::active(100)?;
+    battle.actors[2].overlimit = crate::OverLimit::active(100)?;
     battle.actors[target.index()].resistance_known = true;
     let fire = crate::Element::Fire as usize + 1;
     let candidate = |battle: &Battle| {
         let mut random = battle.random;
-        selector(battle, owner, &mut random, None)
+        battle
+            .selector(&mut random, None)
             .offensive_candidates(target)
             .next()
             .map(|row| row.action)
@@ -1091,29 +997,28 @@ fn companion_scores_the_finisher_but_accepts_orders_for_the_original_command() -
     battle.actors[target.index()].equipment.affinities[fire] = crate::Affinity::Normal;
     assert_eq!(candidate(&battle), Some(input.action));
     let mut automatic = battle.clone();
-    automatic.advance_companion_ai(owner, &mut vec![])?;
-    assert!(automatic.approach_normal(owner).is_none());
-    assert!(automatic.approach_moving(owner.index()));
+    automatic.decide()?;
+    assert!(automatic.approach_normal(AI).is_none());
+    assert!(automatic.approach_moving(2));
 
-    battle.set_technique_enabled(owner, input.action, false)?;
+    battle.set_technique_enabled(AI, input.action, false)?;
     assert_eq!(candidate(&battle), None);
-    assert!(battle.queue_technique_target(owner, input.action, target)?);
-    battle.advance_companion_ai(owner, &mut vec![])?;
-    assert!(battle.approach_within_range(owner.index()));
+    assert!(battle.queue_technique_target(AI, input.action, target)?);
+    battle.decide()?;
+    assert!(battle.approach_within_range(2));
     for _ in 0..10 {
-        battle.update_approach(owner, &mut vec![])?;
-        if battle.runtime[owner.index()].task().action().is_some() {
+        battle.update_approach(AI, &mut vec![])?;
+        if battle.runtime[2].task().action().is_some() {
             break;
         }
     }
-    let (_, sequence) = battle.runtime[owner.index()].task().action().unwrap();
+    let (_, sequence) = battle.runtime[2].task().action().unwrap();
     assert_eq!((sequence.action, sequence.target), (finisher, target));
     Ok(())
 }
 
 #[test]
 fn melee_openers_and_normal_hp_preference_follow_the_profile() -> Result<()> {
-    let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(true)?;
     let setup = &mut prepared.resources.actor_setup[2];
     let melee = setup.techniques[0].action;
@@ -1122,14 +1027,14 @@ fn melee_openers_and_normal_hp_preference_follow_the_profile() -> Result<()> {
     companion.tactics.allow_melee_openers = true;
     prepared.actors[2].equipment.max_hp = 100;
     let mut battle = prepared.finish()?;
-    battle.refresh_strategy(&rows(&battle, [1, 1, 1]))?;
+    battle.set_strategy([1, 1, 1])?;
     for (hp, allow_melee, expect_melee) in [(42, true, false), (41, true, true), (41, false, false)]
     {
         battle.actors[2].hp = hp;
-        let mut policy = battle.companion_policy(owner).unwrap();
+        let mut policy = battle.companion_policy(AI).unwrap();
         policy.tactics.allow_melee_openers = allow_melee;
         let mut random = battle.random;
-        let opening = selector(&battle, owner, &mut random, Some(policy)).opening()?;
+        let opening = battle.selector(&mut random, Some(policy)).opening()?;
         let OpeningAction::Action { request, .. } = opening.action else {
             panic!("expected a melee arte or normal attack");
         };
@@ -1160,12 +1065,13 @@ fn opening_melee_rejection_happens_after_sampling_and_the_reserve_roll() -> Resu
         .resolve([1, 6, 2])?;
     let mut branches = std::collections::BTreeSet::new();
     for seed in 0..128 {
-        random = crate::Random::new(seed);
+        random = Random::new(seed);
         let mut expected = random;
         let ranged_sampled = expected.next_u16() % 2 == 1;
         let reserve_admitted = expected.next_u16() % 100 < 25;
         branches.insert((ranged_sampled, reserve_admitted));
-        let choice = selector(&battle, ActorId(2), &mut random, Some(strategy))
+        let choice = battle
+            .selector(&mut random, Some(strategy))
             .offensive_opening_choice(ActorId(3));
         assert_eq!(
             choice.map(|choice| choice.action),
@@ -1180,12 +1086,11 @@ fn opening_melee_rejection_happens_after_sampling_and_the_reserve_roll() -> Resu
 
 #[test]
 fn martial_self_healing_checks_posture_element_and_the_weak_recovery_cap() -> Result<()> {
-    let owner = ActorId(2);
     let ice = crate::Element::Ice;
     let mut prepared = prepared_combo_arte(false)?;
     let setup = &mut prepared.resources.actor_setup[2];
-    setup.techniques[0].capabilities = crate::TechniqueCapabilities {
-        target: crate::TechniqueTarget::SelfTarget,
+    setup.techniques[0].capabilities = TechniqueCapabilities {
+        target: TechniqueTarget::SelfTarget,
         ..Default::default()
     };
     let base = setup.techniques[0];
@@ -1194,19 +1099,13 @@ fn martial_self_healing_checks_posture_element_and_the_weak_recovery_cap() -> Re
     buff.catalogue = TechniqueId(11);
     buff.element = Some(ice);
     setup.techniques.push(buff);
-    prepared.actors[2].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-        base: crate::conditions::Condition::Weak.into(),
-        ..Default::default()
-    });
+    prepared.actors[2].conditions =
+        crate::tests::base_condition(crate::conditions::Condition::Weak);
     let mut battle = prepared
         .with_elemental_variants([(base.catalogue, ice, buff.catalogue, 1)])?
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            owner,
-            &[10],
-            &[(10, 0), (11, 0)],
-        )])?
+        .trained(AI, &[10], &[(10, 0), (11, 0)])?
         .finish()?;
-    battle.refresh_strategy(&rows(&battle, [1, 1, 1]))?;
+    battle.set_strategy([1, 1, 1])?;
     let mut random = battle.random;
     for (hp, element, family, variant_heals, heal) in [
         (49, None, None, false, true),
@@ -1223,30 +1122,31 @@ fn martial_self_healing_checks_posture_element_and_the_weak_recovery_cap() -> Re
         for row in rows {
             row.capabilities.regal_family = family;
         }
-        let opening = selector(&battle, owner, &mut random, None).opening()?;
+        let opening = battle.selector(&mut random, None).opening()?;
         let OpeningAction::Action { request, .. } = opening.action else {
             panic!("expected healing or a normal attack");
         };
-        assert_eq!(request.target == owner, heal);
+        assert_eq!(request.target == AI, heal);
     }
     Ok(())
 }
 
 #[test]
 fn companion_does_not_spend_a_revival_on_a_live_opponent() -> Result<()> {
-    let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+    let mut prepared = prepared_with_spell(TechniqueCapabilities {
         revives: true,
         ..spell_capabilities(false)
     })?;
     prepared.resources.actions.entries[7] = Arc::new(recovery_cast(
         RecoveryBenefit::Resurrect { percent: 30 },
-        crate::RecoveryTargets::OpponentTarget,
+        RecoveryTargets::OpponentTarget,
         10,
     ));
     let battle = prepared.finish()?;
     let mut random = battle.random;
     assert!(
-        selector(&battle, ActorId(2), &mut random, None)
+        battle
+            .selector(&mut random, None)
             .offensive_candidates(ActorId(3))
             .next()
             .is_none()
@@ -1256,20 +1156,16 @@ fn companion_does_not_spend_a_revival_on_a_live_opponent() -> Result<()> {
 
 #[test]
 fn ranged_companion_with_a_melee_only_form_falls_back_to_normals() -> Result<()> {
-    let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(true)?;
-    let companion = prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap();
+    let companion = prepared.resources.companion_mut(2);
     companion.defaults = [1, 6, 5];
     let mut battle = prepared.finish()?;
     let mut random = battle.random;
-    let opening = selector(&battle, owner, &mut random, None).opening()?;
+    let opening = battle.selector(&mut random, None).opening()?;
     assert!(matches!(opening.action, OpeningAction::Formation));
 
     battle.prepared.actor_setup[2].battle_form = true;
-    let opening = selector(&battle, owner, &mut random, None).opening()?;
+    let opening = battle.selector(&mut random, None).opening()?;
     let OpeningAction::Action { request, .. } = opening.action else {
         panic!("a form with no ranged attack should approach");
     };
@@ -1279,9 +1175,8 @@ fn ranged_companion_with_a_melee_only_form_falls_back_to_normals() -> Result<()>
 
 #[test]
 fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -> Result<()> {
-    let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(true)?;
-    let setup = &mut prepared.resources.actor_setup[owner.index()];
+    let setup = &mut prepared.resources.actor_setup[2];
     let companion = setup.companion.as_mut().unwrap();
     companion.initial_policy = [1, 1, 6];
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
@@ -1289,43 +1184,43 @@ fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -
     let action = setup.techniques[0].action;
     prepared.actors[4].position = [0., 0., 300.];
     let idle = prepared.finish()?;
-    let tp = idle.actors[owner.index()].tp;
+    let tp = idle.actors[2].tp;
     for during_normal in [false, true] {
         let mut battle = idle.clone();
         let target = if during_normal {
-            battle.step(crate::BattleInput::default())?;
-            assert!(battle.approach_normal(owner).is_some());
-            assert_eq!(battle.target(owner), Some(ActorId(3)));
+            battle.idle()?;
+            assert!(battle.approach_normal(AI).is_some());
+            assert_eq!(battle.target(AI), Some(ActorId(3)));
             let target = ActorId(4);
-            assert!(battle.queue_technique_target_from(owner, action, target, ActorId(0))?);
+            assert!(battle.queue_technique_target_from(AI, action, target, ActorId(0))?);
             target
         } else {
-            let input = command_tests::assist_input(&battle, owner, action)?;
+            let input = command_tests::assist_input(&battle, AI, action)?;
             battle.step(input.into())?;
             ActorId(3)
         };
-        assert_eq!(battle.activity(owner), crate::Activity::Approaching);
+        assert_eq!(battle.activity(AI), Activity::Approaching);
         let mut attacked = false;
         for _ in 0..180 {
-            battle.step(crate::BattleInput::default())?;
-            let Some((_, sequence)) = battle.sequences().find(|(_, row)| row.actor == owner) else {
+            battle.idle()?;
+            let Some((_, sequence)) = battle.sequences().find(|(_, row)| row.actor == AI) else {
                 continue;
             };
             if sequence.normal.is_some() {
                 assert_eq!(sequence.target, ActorId(3));
-                assert_eq!(battle.pending_technique_target(owner), Some(target));
+                assert_eq!(battle.pending_technique_target(AI), Some(target));
                 attacked = true;
                 continue;
             }
             assert_eq!((sequence.action, sequence.target), (action, target));
-            assert!(battle.approach_body_gap(owner, target) <= 50.);
-            assert!(battle.actors[owner.index()].position[1] > 175.);
-            assert!(battle.actors[owner.index()].movement.vertical <= 0.);
+            assert!(battle.approach_body_gap(AI, target) <= 50.);
+            assert!(battle.actors[2].position[1] > 175.);
+            assert!(battle.actors[2].movement.vertical <= 0.);
             break;
         }
         assert_eq!(attacked, during_normal);
-        assert_eq!(battle.pending_technique(owner), None);
-        assert_eq!(battle.actors[owner.index()].tp, tp - 5);
+        assert_eq!(battle.pending_technique(AI), None);
+        assert_eq!(battle.actors[2].tp, tp - 5);
     }
     Ok(())
 }
@@ -1338,46 +1233,27 @@ fn grounded_normal_opening_preserves_rising_until_an_approach_reselects_it() -> 
         NormalAttack::Low,
     ] {
         let mut battle = prepared()?.finish()?;
-        let mut random;
-        let owner = ActorId(2);
         let target = ActorId(3);
-        let seed = (0..100)
-            .find(|&seed| crate::Random::new(seed).next_u16() % 4 == 1)
-            .unwrap();
-        random = crate::Random::new(seed);
-        let selected = selector(&battle, owner, &mut random, None).normal_choice(target);
+        let sample = |roll| {
+            Random::new(
+                (0..100)
+                    .find(|&seed| Random::new(seed).next_u16() % 4 == roll)
+                    .unwrap(),
+            )
+        };
+        let selected = battle.selector(&mut sample(1), None).normal_choice(target);
+        let controls = battle.prepared.actor_setup[2].control.as_ref().unwrap();
         assert_eq!(
             selected.action,
-            battle.prepared.actor_setup[2]
-                .control
-                .as_ref()
-                .unwrap()
-                .normals[NormalAttack::Rising as usize]
-                .action
+            controls.normals[NormalAttack::Rising as usize].action
         );
-        battle.request_approach(
-            crate::ActionRequest {
-                actor: owner,
-                target,
-                action: selected.action,
-            },
-            target,
-            crate::ApproachParameters {
-                minimum: battle.selection_range(owner, selected.action)[0],
-                maximum: battle.selection_range(owner, selected.action)[1],
-                motion: None,
-                motion_rate: 0.5,
-                speed: 6.,
-                turn_ticks: 8,
-            },
-        )?;
-        assert_eq!(battle.approach_normal(owner), Some(NormalAttack::Rising));
-        let next_seed = (0..100)
-            .find(|&seed| crate::Random::new(seed).next_u16() % 4 == expected as u16)
-            .unwrap();
-        battle.random = crate::Random::new(next_seed);
-        battle.advance_ai_approach(owner)?;
-        assert_eq!(battle.approach_normal(owner), Some(expected));
+        let parameters =
+            crate::tests::scenario::approach(battle.selection_range(AI, selected.action));
+        battle.request_approach(action_request(2, selected.action, 3), target, parameters)?;
+        assert_eq!(battle.approach_normal(AI), Some(NormalAttack::Rising));
+        battle.random = sample(expected as u16);
+        battle.advance_ai_approach(AI)?;
+        assert_eq!(battle.approach_normal(AI), Some(expected));
     }
     Ok(())
 }
@@ -1386,30 +1262,29 @@ fn grounded_normal_opening_preserves_rising_until_an_approach_reselects_it() -> 
 fn overlimit_summon_filter_applies_to_autonomous_choices_but_not_explicit_orders() -> Result<()> {
     let mut prepared = prepared_combo_arte(true)?;
     prepared.actors[2].overlimit = crate::OverLimit::active(200)?;
-    let companion = prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap();
+    let companion = prepared.resources.companion_mut(2);
     companion.tactics.overlimit_summons_only = true;
     companion.initial_policy = [1, 1, 6];
     let mut battle = prepared.finish()?;
     let mut random = battle.random;
-    let owner = ActorId(2);
+
     let action = battle.prepared.actor_setup[2].techniques[0].action;
     assert!(
-        selector(&battle, owner, &mut random, None)
+        battle
+            .selector(&mut random, None)
             .techniques()
             .next()
             .is_none()
     );
-    assert!(battle.queue_technique_target(owner, action, ActorId(3))?);
-    assert!(battle.request_queued_technique(owner, &mut Vec::new())?);
+    assert!(battle.queue_technique_target(AI, action, ActorId(3))?);
+    assert!(battle.request_queued_technique(AI, &mut Vec::new())?);
     assert!(battle.runtime[2].task().approach().is_some());
     battle.prepared.actor_setup[2].techniques[0]
         .capabilities
         .summon = true;
     assert!(
-        selector(&battle, owner, &mut random, None)
+        battle
+            .selector(&mut random, None)
             .techniques()
             .next()
             .is_some()
@@ -1420,76 +1295,43 @@ fn overlimit_summon_filter_applies_to_autonomous_choices_but_not_explicit_orders
 #[test]
 fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
     let mut prepared = prepared_combo_arte(true)?;
-    let normal = crate::ActionKey(0);
-    let attack =
-        crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
-    attack.chain_at = Some(2);
-    attack.chain_retry_at = Some(6);
-    let owner = ActorId(2);
+    configure_checkpoints(&mut prepared);
     prepared.actors[2].equipment.stats.level = 30;
     prepared.actors[2].equipment.max_tp = 100;
     prepared.actors[2].tp = 20;
-    prepared.resources.actor_setup[2]
-        .companion
-        .as_mut()
-        .unwrap()
-        .initial_policy = [1, 6, 1];
+    prepared.resources.companion_mut(2).initial_policy = [1, 6, 1];
     let mut battle = prepared.finish()?;
-    let mut cues = Vec::new();
-    battle.start_admitted_action(
-        crate::ActionRequest {
-            actor: owner,
-            target: ActorId(3),
-            action: normal,
-        },
-        &mut cues,
-    )?;
-    let id = cues
-        .iter()
-        .find_map(|cue| {
-            if let crate::Cue::Started { action, .. } = cue {
-                Some(*action)
-            } else {
-                None
-            }
-        })
-        .unwrap();
+    let id = battle.start_companion_normal()?;
     let mut sequence = battle.take_sequence(&id).unwrap();
     battle.update = sequence.started_at + 1;
     battle.runtime[2].combo.normal_links = 2;
-    battle.confirm_actor_contact(owner);
+    battle.confirm_actor_contact(AI);
     let seed = (0..100)
         .find(|&seed| {
-            let mut random = crate::Random::new(seed);
+            let mut random = Random::new(seed);
             random.next_u16() % 100 >= 25 && random.next_u16() % 100 >= 25
         })
         .unwrap();
-    battle.random = crate::Random::new(seed);
+    battle.random = Random::new(seed);
     let mut expected = battle.random;
-    expected.next_u16();
-    for age in 2..6 {
+    for age in 2..=7 {
+        if matches!(age, 2 | 6) {
+            expected.next_u16();
+        }
         sequence.age = age;
-        assert!(!battle.chain_normal(id, &sequence, 0., &mut Vec::new())?);
-        assert_eq!(
-            battle.random.state(),
-            expected.state(),
-            "unexpected retry at age {age}"
+        assert!(
+            !battle.chain_normal(id, &sequence, 0., &mut Vec::new())?,
+            "age {age}"
         );
+        assert_eq!(battle.random, expected, "unexpected retry at age {age}");
     }
-    sequence.age = 6;
-    expected.next_u16();
-    assert!(!battle.chain_normal(id, &sequence, 0., &mut Vec::new())?);
-    assert_eq!(battle.random.state(), expected.state());
-    sequence.age = 7;
-    assert!(!battle.chain_normal(id, &sequence, 0., &mut Vec::new())?);
-    assert_eq!(battle.random.state(), expected.state());
     Ok(())
 }
 
 #[test]
 fn auto_doll_uses_the_last_legal_normal_to_link_its_arte() -> Result<()> {
     use crate::{action_selection::BufferedAction, control::NormalState::Attack};
-    let owner = ActorId(2);
+
     let mut prepared = prepared_combo_arte(true)?;
     let advanced = prepared.resources.actions.insert(crate::tests::action(6));
     let setup = &mut prepared.resources.actor_setup[2];
@@ -1501,7 +1343,7 @@ fn auto_doll_uses_the_last_legal_normal_to_link_its_arte() -> Result<()> {
     setup.techniques.push(technique(
         advanced,
         11,
-        crate::TechniqueCapabilities {
+        TechniqueCapabilities {
             family: Some(crate::ArteFamily::Advanced),
             ..basic.capabilities
         },
@@ -1522,8 +1364,9 @@ fn auto_doll_uses_the_last_legal_normal_to_link_its_arte() -> Result<()> {
         battle.runtime[2].combo = Default::default();
         battle.runtime[2].combo.normal_links = hit - 1;
         let mut random = battle.random;
-        let next =
-            selector(&battle, owner, &mut random, None).combo(Some(Attack(NormalAttack::Neutral)));
+        let next = battle
+            .selector(&mut random, None)
+            .combo(Some(Attack(NormalAttack::Neutral)));
         if use_arte {
             assert!(
                 matches!(next, Some(BufferedAction::Technique(_))),
@@ -1534,8 +1377,8 @@ fn auto_doll_uses_the_last_legal_normal_to_link_its_arte() -> Result<()> {
             battle.runtime[2]
                 .combo
                 .record(basic.action, Some(basic.capabilities));
-            battle.confirm_actor_contact(owner);
-            let follow = selector(&battle, owner, &mut random, None).combo(None);
+            battle.confirm_actor_contact(AI);
+            let follow = battle.selector(&mut random, None).combo(None);
             assert_eq!(
                 follow,
                 Some(BufferedAction::Technique(advanced)),
@@ -1553,8 +1396,8 @@ fn neutral_combo_preference_precedes_the_automatic_finisher_fallback() -> Result
     use crate::{action_selection::BufferedAction, control::NormalState::Attack};
     use NormalAttack::{Finisher, Low, Neutral, Thrust};
     let battle = prepared()?.finish()?;
-    let owner = ActorId(2);
-    let mut policy = battle.companion_policy(owner).unwrap();
+
+    let mut policy = battle.companion_policy(AI).unwrap();
     for (preferred, fallback, expected) in [
         (Finisher, None, Finisher),
         (Finisher, Some(Low), Low),
@@ -1563,7 +1406,9 @@ fn neutral_combo_preference_precedes_the_automatic_finisher_fallback() -> Result
         policy.tactics.neutral_followup = Some(preferred);
         policy.tactics.neutral_finisher_fallback = fallback;
         let mut random = battle.random;
-        let next = selector(&battle, owner, &mut random, Some(policy)).combo(Some(Attack(Neutral)));
+        let next = battle
+            .selector(&mut random, Some(policy))
+            .combo(Some(Attack(Neutral)));
         assert!(matches!(next, Some(BufferedAction::Normal(role)) if role == expected));
     }
     Ok(())
@@ -1572,19 +1417,19 @@ fn neutral_combo_preference_precedes_the_automatic_finisher_fallback() -> Result
 #[test]
 fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Result<()> {
     let mut prepared = prepared()?;
-    let control = Arc::make_mut(prepared.resources.actor_setup[2].control.as_mut().unwrap());
+    let control = prepared.resources.control_mut(2);
     control.normals[NormalAttack::Neutral as usize].continuation = crate::NormalContinuation {
         directions: 1 << NormalAttack::Thrust as u8,
         fallback: Some(NormalAttack::Low),
         buffer_aerial_input: false,
     };
     let mut battle = prepared.finish()?;
-    let owner = ActorId(2);
+
     let mut seen = std::collections::BTreeSet::new();
     for seed in 0..30 {
-        battle.random = crate::Random::new(seed);
+        battle.random = Random::new(seed);
         assert!(battle.advance_ai_combo(
-            owner,
+            AI,
             Some(crate::control::NormalState::Attack(NormalAttack::Neutral))
         )?);
         let Some(crate::action_selection::BufferedAction::Normal(normal)) =
@@ -1613,7 +1458,7 @@ fn unchanged_approach_does_not_query_geometry_or_consume_randomness() -> Result<
             .unwrap()
             .resolve([1, 5, 2])?;
         policy.tactics.throws = throws;
-        let mut random = crate::Random::new(7);
+        let mut random = Random::new(7);
         let before = random.state();
         assert_eq!(
             selection::approach(

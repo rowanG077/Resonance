@@ -364,27 +364,47 @@ impl PreparedEffectModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::battle_effect::ModelAnimation;
+    use crate::effect::tests::model_animation;
+    use crate::model::tests::{linear_track, playback};
+
+    impl PreparedEffectModel {
+        fn clock_frame(&self) -> f32 {
+            self.animation.as_ref().unwrap().1.clock.frame
+        }
+
+        #[track_caller]
+        fn check_clock(&mut self, frames: impl IntoIterator<Item = f32>) -> Result<()> {
+            crate::tests::check_steps(self, frames.into_iter().enumerate(), |model, _| {
+                model.advance()?;
+                Ok(model.clock_frame())
+            })
+        }
+
+        fn advance_ticks(&mut self, ticks: u32) -> Result<()> {
+            for _ in 0..ticks {
+                self.advance()?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn from_test_body(source: crate::ModelDefinition) -> Result<Self> {
+            Self::new(Arc::new(EffectModelDefinition {
+                resource: source.resource,
+                skeleton: source.skeleton,
+                motions: source.motions,
+                secondary_motion: source.secondary_motion,
+            }))
+        }
+    }
 
     #[test]
     fn rebound_prototypes_share_definitions_with_independent_playback() -> Result<()> {
-        let make = |duration| -> Result<_> {
-            let source = crate::tests::model_definition(41, [(0, duration)]);
-            PreparedEffectModel::new(Arc::new(EffectModelDefinition {
-                resource: ResourceId(41),
-                skeleton: source.skeleton,
-                motions: source.motions,
-                secondary_motion: vec![],
-            }))
+        let make = |duration| {
+            PreparedEffectModel::from_test_body(crate::tests::model_definition(41, [(0, duration)]))
         };
         let prototype = make(8.)?
             .with_layers(vec![make(12.)?])?
-            .with_playback(Playback {
-                clip: 0,
-                frame: 0.,
-                rate: 1.,
-                repeat: true,
-            })?;
+            .with_playback(playback(0, 0., 1., true))?;
         let mut first = prototype.clone().with_resource(ResourceId(100));
         let second = prototype.clone().with_resource(ResourceId(200));
         assert!(Arc::ptr_eq(&prototype.definition, &first.definition));
@@ -392,9 +412,7 @@ mod tests {
             &prototype.layers[0].definition,
             &second.layers[0].definition
         ));
-        for _ in 0..3 {
-            first.advance()?;
-        }
+        first.advance_ticks(3)?;
         let sample = |model: &PreparedEffectModel| {
             model.sample_at(Mat4::IDENTITY, Quat::IDENTITY, &mut vec![], false)
         };
@@ -404,86 +422,38 @@ mod tests {
         assert_eq!(sample(&second)?.frame, 0.);
         assert_eq!(sample(&prototype)?.frame, 0.);
         assert_eq!(first.layers[0].resource(), ResourceId(100));
-        assert_eq!(
-            second.layers[0].animation.as_ref().unwrap().1.clock.frame,
-            0.
-        );
+        assert_eq!(second.layers[0].clock_frame(), 0.);
         Ok(())
     }
 
     #[test]
     fn independent_layers_keep_their_rig_and_loop_length() -> Result<()> {
-        use resonance_content::animation::{Channel, Interpolation, Track};
         let make = |duration, extra_bone| -> Result<_> {
             let mut source = crate::tests::model_definition(41, [(0, duration)]);
-            Arc::make_mut(source.motions.get_mut(&0).unwrap())
-                .tracks
-                .push(Track {
-                    bone: 0,
-                    nodes: vec![std::sync::Arc::new(
-                        resonance_content::animation::NodeTrack {
-                            visibility: None,
-                            bind: resonance_content::animation::Transform::default(),
-                            translation: Some(Channel {
-                                times: (vec![0., duration])
-                                    .into_iter()
-                                    .map(|frame| frame / 30.)
-                                    .collect(),
-                                interpolation: Interpolation::Linear,
-                                values: vec![[0.; 3], [duration, 0., 0.]],
-                            }),
-                            rotation: None,
-                            scale: None,
-                        },
-                    )],
-                });
+            source.clip_mut(0).tracks.push(linear_track(
+                0,
+                duration,
+                [[0.; 3], [duration, 0., 0.]],
+            ));
             if extra_bone {
-                let mut child = source.skeleton.bones[0].clone();
-                child.name = "child".into();
-                child.parent = Some(0);
-                child.bind.translation[1] = 5.;
-                source.skeleton.bones.push(child);
+                source.add_bone("child", 0, [0., 5., 0.]);
             }
-            PreparedEffectModel::new(Arc::new(EffectModelDefinition {
-                resource: ResourceId(41),
-                skeleton: source.skeleton,
-                motions: source.motions,
-                secondary_motion: vec![],
-            }))
+            PreparedEffectModel::from_test_body(source)
         };
-        let mut model = make(4., false)?.with_layers(vec![make(8., true)?])?;
-        model.play_repeating(0, true)?;
-        for _ in 0..10 {
-            model.advance()?;
-        }
         let world = Mat4::from_translation(Vec3::new(10., 20., 30.));
-        let frame = model.sample_at(world, Quat::IDENTITY, &mut vec![], true)?;
-        assert_eq!(frame.world, world.to_cols_array_2d());
-        assert_eq!(frame.bones.len(), 3);
-        assert_eq!(frame.bones[0][3], [1., 0., 0., 1.]);
-        assert_eq!(frame.bones[1][3], [5., 0., 0., 1.]);
-        assert_eq!(frame.bones[2][3], [5., 5., 0., 1.]);
-
-        let source = crate::tests::model_definition(41, [(0, 1.)]);
-        let mut rigid = PreparedEffectModel::new(Arc::new(EffectModelDefinition {
-            resource: ResourceId(41),
-            skeleton: source.skeleton,
-            motions: BTreeMap::new(),
-            secondary_motion: vec![],
-        }))?
-        .with_layers(vec![make(8., true)?.with_playback(Playback {
-            clip: 0,
-            frame: 0.,
-            rate: 0.5,
-            repeat: true,
-        })?])?;
-        for _ in 0..10 {
-            rigid.advance()?;
+        let mut animated = make(4., false)?.with_layers(vec![make(8., true)?])?;
+        animated.play_repeating(0, true)?;
+        let layer = make(8., true)?.with_playback(playback(0, 0., 0.5, true))?;
+        let rigid = crate::tests::effect_model(41)?.with_layers(vec![layer])?;
+        for (mut model, root_x) in [(animated, 1.), (rigid, 0.)] {
+            model.advance_ticks(10)?;
+            let frame = model.sample_at(world, Quat::IDENTITY, &mut vec![], true)?;
+            assert_eq!(frame.world, world.to_cols_array_2d());
+            assert_eq!(frame.bones.len(), 3);
+            assert_eq!(frame.bones[0][3], [root_x, 0., 0., 1.]);
+            assert_eq!(frame.bones[1][3], [5., 0., 0., 1.]);
+            assert_eq!(frame.bones[2][3], [5., 5., 0., 1.]);
         }
-        let frame = rigid.sample_at(world, Quat::IDENTITY, &mut vec![], true)?;
-        assert_eq!(frame.bones[0][3], [0., 0., 0., 1.]);
-        assert_eq!(frame.bones[1][3], [5., 0., 0., 1.]);
-        assert_eq!(frame.bones[2][3], [5., 5., 0., 1.]);
 
         let mut source = make(8., true)?;
         let definition = Arc::make_mut(&mut source.definition);
@@ -495,61 +465,33 @@ mod tests {
         let mut selected = make(4., false)?;
         Arc::make_mut(&mut selected.definition).resource = ResourceId(42);
         selected.play_repeating_from(&source, 0, true)?;
-        for _ in 0..10 {
-            selected.advance()?;
-        }
+        selected.advance_ticks(10)?;
         let frame = selected.sample_at(world, Quat::IDENTITY, &mut vec![], true)?;
         assert_eq!(frame.resource, ResourceId(42));
         assert_eq!(frame.bones.len(), 1);
         assert_eq!(frame.frame, 5.);
         assert_eq!(frame.bones[0][3], [5., 0., 0., 1.]);
         selected.play_repeating(0, true)?;
-        for _ in 0..11 {
-            selected.advance()?;
-        }
-        assert_eq!(selected.animation.as_ref().unwrap().1.clock.frame, 1.);
+        selected.advance_ticks(11)?;
+        assert_eq!(selected.clock_frame(), 1.);
         Ok(())
     }
 
     #[test]
     fn effect_model_blends_freeze_frames_and_hold_or_loop() -> Result<()> {
         let source = crate::tests::model_definition(41, [(0, 3.), (1, 12.), (2, 25.)]);
-        let mut model = PreparedEffectModel::new(Arc::new(EffectModelDefinition {
-            resource: ResourceId(41),
-            skeleton: source.skeleton,
-            motions: source.motions,
-            secondary_motion: vec![],
-        }))?;
+        let mut model = PreparedEffectModel::from_test_body(source)?;
         model.play_repeating(0, false)?;
-        for _ in 0..10 {
-            model.advance()?;
-        }
-        assert_eq!(model.animation.as_ref().unwrap().1.clock.frame, 3.);
+        model.advance_ticks(10)?;
+        assert_eq!(model.clock_frame(), 3.);
         model.reverse();
-        for expected in [2.5, 2., 1.5, 1., 0.5, 0., 0.] {
-            model.advance()?;
-            assert_eq!(model.animation.as_ref().unwrap().1.clock.frame, expected);
-        }
+        model.check_clock([2.5, 2., 1.5, 1., 0.5, 0., 0.])?;
         for repeat in [false, true] {
-            model.play(ModelAnimation {
-                model: 0,
-                clip: 1,
-                frame: 0.,
-                blend_ticks: 2,
-                rate: 0.4,
-                repeat,
-            })?;
+            model.play(model_animation(1, 0., 0.4, repeat, 2))?;
             // The request update presents frame zero, followed by two blending visits.
-            for _ in 0..3 {
-                model.advance()?;
-                assert_eq!(model.animation.as_ref().unwrap().1.clock.frame, 0.);
-            }
-            model.advance()?;
-            assert_eq!(model.animation.as_ref().unwrap().1.clock.frame, 0.4);
-            for _ in 0..31 {
-                model.advance()?;
-            }
-            let frame = model.animation.as_ref().unwrap().1.clock.frame;
+            model.check_clock([0., 0., 0., 0.4])?;
+            model.advance_ticks(31)?;
+            let frame = model.clock_frame();
             if repeat {
                 assert!((frame - 0.8).abs() < 0.00001);
             } else {
@@ -557,18 +499,8 @@ mod tests {
             }
         }
         for (frame, expected) in [(0., 0.), (25., 25.), (26., 1.), (50., 0.)] {
-            model.play(ModelAnimation {
-                model: 0,
-                clip: 2,
-                frame,
-                blend_ticks: 0,
-                rate: 0.,
-                repeat: true,
-            })?;
-            for _ in 0..3 {
-                model.advance()?;
-                assert_eq!(model.animation.as_ref().unwrap().1.clock.frame, expected);
-            }
+            model.play(model_animation(2, frame, 0., true, 0))?;
+            model.check_clock([expected; 3])?;
         }
         Ok(())
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::scenario::Step::{Pause, Tick};
 use crate::{Activity, BattleInput, ButtonInput, Control, ControlInput, ProtectionMode};
 const OWNER: ActorId = ActorId(0);
 
@@ -22,39 +23,27 @@ fn charge_uses_held_input_once_and_preserves_charge_through_recovery() {
     battle.actors[0].equipment.control_ex.charge = true;
     battle.sample_cast_inputs(&[attack(true, false)]);
     let mut cues = vec![];
-    for _ in 0..89 {
-        battle.advance_attack_charge(OWNER, &mut cues);
+    use ChargeLevel::{None, Normal};
+    for (ticks, expected) in [(89, (None, 0)), (1, (Normal, 1)), (200, (Normal, 1))] {
+        for _ in 0..ticks {
+            battle.advance_attack_charge(OWNER, &mut cues);
+        }
+        let state = &battle.actors[0].control_ex_state;
+        assert_eq!((state.charge, cues.len()), expected, "+{ticks} visits");
+        if ticks == 1 {
+            assert_eq!(state.charge_remaining, 300);
+            assert!(matches!(cues.as_slice(), [Cue::Charged { .. }]));
+        }
     }
-    assert_eq!(battle.actors[0].control_ex_state.charge, ChargeLevel::None);
-    assert!(cues.is_empty());
-    battle.advance_attack_charge(OWNER, &mut cues);
-    assert_eq!(
-        battle.actors[0].control_ex_state.charge,
-        ChargeLevel::Normal
-    );
-    assert_eq!(battle.actors[0].control_ex_state.charge_remaining, 300);
-    assert_eq!(
-        cues.iter()
-            .filter(|cue| matches!(cue, Cue::Charged { .. }))
-            .count(),
-        1
-    );
-    for _ in 0..200 {
-        battle.advance_attack_charge(OWNER, &mut cues);
-    }
-    assert_eq!(cues.len(), 1);
     battle.enter_idle(OWNER);
-    assert_eq!(
-        battle.actors[0].control_ex_state.charge,
-        ChargeLevel::Normal
-    );
-    assert_eq!(battle.actors[0].control_ex_state.charge_remaining, 300);
-    for _ in 0..299 {
-        battle.actors[0].control_ex_state.advance_charge();
+    let state = &mut battle.actors[0].control_ex_state;
+    assert_eq!((state.charge, state.charge_remaining), (Normal, 300));
+    for (ticks, charged) in [(299, true), (1, false)] {
+        for _ in 0..ticks {
+            state.advance_charge();
+        }
+        assert_eq!(state.charge.charged(), charged);
     }
-    assert!(battle.actors[0].control_ex_state.charge.charged());
-    battle.actors[0].control_ex_state.advance_charge();
-    assert!(!battle.actors[0].control_ex_state.charge.charged());
     battle.sample_cast_inputs(&[attack(false, true)]);
     battle.advance_attack_charge(OWNER, &mut cues);
     assert_eq!(battle.actors[0].control_ex_state.charge_hold, 0);
@@ -90,24 +79,14 @@ fn timed_guard_advances_under_hitstop_but_menu_holds_and_ordinary_recovery_clear
     battle.enter_player_guard(0);
     battle.actors[0].control_ex_state.guard_hold = 179;
     battle.actors[0].hit_stop = 4;
+    let rows = [(Pause, (false, 179, 0)), (Tick, (true, 180, 1))];
     battle
-        .step(BattleInput {
-            paused: true,
-            ..Default::default()
+        .trace(rows, |battle, frame| {
+            let state = &battle.actors[0].control_ex_state;
+            let cues = frame.count_cues(|cue| matches!(cue, Cue::GuardReady { .. }));
+            (state.guard_ready, state.guard_hold, cues)
         })
         .unwrap();
-    assert!(!battle.actors[0].control_ex_state.guard_ready);
-    let frame = battle.step(BattleInput::default()).unwrap();
-    assert!(battle.actors[0].control_ex_state.guard_ready);
-    assert_eq!(battle.actors[0].control_ex_state.guard_hold, 180);
-    assert_eq!(
-        frame
-            .cues
-            .iter()
-            .filter(|cue| matches!(cue, Cue::GuardReady { .. }))
-            .count(),
-        1
-    );
     battle.actors[0].control_ex_state.counter_active = true;
     battle.actors[0].control_ex_state.double_jump_used = true;
     battle.enter_idle(OWNER);

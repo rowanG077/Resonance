@@ -1,22 +1,18 @@
 use super::*;
 use crate::{
-    ContactSource, HitRule, HitShape, MeleeDefinition, Side,
-    tests::{actor, prepared},
+    ActionDefinition, ContactSource, HitRule, HitShape, MeleeDefinition, Side,
+    tests::{action_request, actor, actor_with_collider, prepared, prepared_action},
 };
 
 fn definition() -> Arc<MeleeDefinition> {
-    Arc::new(MeleeDefinition {
-        hit: HitRule {
+    crate::tests::fixed_melee(
+        HitRule {
             power: crate::Power::Fixed(5),
             ..crate::tests::hit()
         },
-        trail: None,
-        volume: crate::MeleeVolume::Fixed {
-            offset: [0.; 3],
-            radius: 30.,
-            half_height: 30.,
-        },
-    })
+        30.,
+        30.,
+    )
 }
 
 fn contact(at: u16, duration: u16, definition: &Arc<MeleeDefinition>) -> (u16, crate::AttackEvent) {
@@ -29,27 +25,32 @@ fn contact(at: u16, duration: u16, definition: &Arc<MeleeDefinition>) -> (u16, c
     )
 }
 
-fn opposing_actions() -> BattleInput {
-    BattleInput {
-        actions: (0..2)
-            .map(|index| ActionRequest {
-                actor: ActorId(index),
-                action: crate::ActionKey(index as usize),
-                target: ActorId(index ^ 1),
-            })
-            .collect(),
-        ..Default::default()
-    }
+fn armor_battle(
+    enemy: Actor,
+    party_action: ActionDefinition,
+    enemy_action: ActionDefinition,
+) -> (Battle, ActionId) {
+    let owner = actor_with_collider(Side::Party, 1.);
+    let mut prepared = prepared_action(vec![owner, enemy], party_action);
+    let enemy_action = prepared.resources.actions.insert(enemy_action);
+    crate::tests::assign_action(&mut prepared, 1, enemy_action);
+    let mut battle = prepared.finish().unwrap();
+    let first = battle
+        .step(BattleInput {
+            actions: vec![
+                action_request(0, crate::ActionKey(0), 1),
+                action_request(1, enemy_action, 0),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    (battle, started_action(&first, ActorId(1)))
 }
 
 fn started_action(frame: &BattleFrame, owner: ActorId) -> ActionId {
     frame
-        .cues
-        .iter()
-        .find_map(|cue| match cue {
-            Cue::Started { actor, action, .. } if *actor == owner => Some(*action),
-            _ => None,
-        })
+        .started_actions(owner)
+        .next()
         .expect("action admitted")
 }
 
@@ -58,21 +59,13 @@ fn candidate(mut actors: Vec<Actor>) -> PreparedBattle {
         actor.body.collider = Some(crate::Collider::sphere(1.));
     }
     let mut prepared = prepared(actors, 6);
-    let action = Arc::make_mut(&mut prepared.resources.actions.entries[0]);
-
-    crate::tests::attack_mut(action).events =
+    prepared.attack_mut(0).events =
         vec![contact(1, 2, &definition()), contact(4, 1, &definition())];
-    prepared.resources.actor_setup[0] = Default::default();
-    crate::tests::assign_action(&mut prepared, 0, crate::ActionKey(0));
     prepared
 }
 
 fn request(actor: u8) -> BattleInput {
-    BattleInput::from(ActionRequest {
-        actor: ActorId(actor),
-        action: crate::ActionKey(0),
-        target: ActorId(actor ^ 1),
-    })
+    action_request(actor, crate::ActionKey(0), actor ^ 1).into()
 }
 
 #[test]
@@ -94,8 +87,7 @@ fn contact_recovery_respects_success_capacity_and_small_hits() {
         let mut owner = actor(Side::Party);
         owner.tp = tp;
 
-        let mut target = actor(Side::Enemy);
-        target.body.collider = Some(crate::Collider::sphere(1.));
+        let mut target = actor_with_collider(Side::Enemy, 1.);
         target.facing_direction = [0., 0., -1.];
         target.heading = 180.;
         let mut hit = definition();
@@ -140,8 +132,7 @@ fn contact_recovery_respects_success_capacity_and_small_hits() {
         let mut prepared = candidate(vec![owner, actor(Side::Enemy)]);
         let mut hit = definition();
         Arc::make_mut(&mut hit).hit.arte = true;
-        crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]))
-            .events = vec![
+        prepared.attack_mut(0).events = vec![
             contact(1, 1, &hit),
             (
                 3,
@@ -155,7 +146,7 @@ fn contact_recovery_respects_success_capacity_and_small_hits() {
         let mut battle = prepared.finish().unwrap();
         let mut cues = battle.step(request(0)).unwrap().cues;
         for _ in 0..8 {
-            cues.extend(battle.step(BattleInput::default()).unwrap().cues);
+            cues.extend(battle.idle().unwrap().cues);
         }
         cues.retain(|cue| matches!(cue, Cue::ConditionLabel { .. } | Cue::EffectNotice { .. }));
         assert_eq!(
@@ -173,67 +164,41 @@ fn contact_recovery_respects_success_capacity_and_small_hits() {
 
 #[test]
 fn native_armor_survives_two_hits_then_cancels_later_work_and_clears_on_recovery() {
-    use crate::{ActionDefinition, ActionExecution, AttackEvent, PreparedAttack};
     for interrupted in [false, true] {
-        let mut actors = vec![actor(Side::Party), actor(Side::Enemy)];
-        for actor in &mut actors {
-            actor.body.collider = Some(crate::Collider::sphere(1.));
-        }
-        actors[1].reaction.armor.base = 1;
+        let mut enemy = actor_with_collider(Side::Enemy, 1.);
+        enemy.reaction.armor.base = 1;
         let mut hit = definition();
         Arc::make_mut(&mut hit).hit.reaction.armor_damage = 1;
         let contact = |at| contact(at, 1, &hit);
-        let attack = |events| ActionDefinition {
-            normal: None,
-            tp_cost: 0,
-            execution: ActionExecution::Attack(PreparedAttack {
-                events,
-                recovery: 2,
-                ..crate::tests::attack(40)
-            }),
+        let attack = |events| {
+            ActionDefinition::attack(
+                crate::PreparedAttack {
+                    events,
+                    recovery: 2,
+                    ..crate::tests::attack(40)
+                },
+                0,
+            )
         };
-        let mut prepared = PreparedBattle::new(
-            (actors)
-                .into_iter()
-                .map(|actor| (actor, Default::default()))
-                .collect(),
-            (vec![
-                attack(if interrupted {
-                    vec![contact(2), contact(5), contact(8)]
-                } else {
-                    vec![]
-                }),
-                attack(vec![(0, AttackEvent::Armor(2)), contact(30)]),
-            ])
-            .into(),
-            1,
-        )
-        .unwrap();
-        for index in 0..prepared.actors.len() {
-            crate::tests::assign_action(&mut prepared, index, crate::ActionKey(index));
-        }
-        let mut battle = prepared.finish().unwrap();
-        let first = battle.step(opposing_actions()).unwrap();
-        let enemy_action = started_action(&first, ActorId(1));
+        let strikes = if interrupted {
+            vec![contact(2), contact(5), contact(8)]
+        } else {
+            vec![]
+        };
+        let counter = attack(vec![(0, crate::AttackEvent::Armor(2)), contact(30)]);
+        let (mut battle, enemy_action) = armor_battle(enemy, attack(strikes), counter);
         assert_eq!(battle.actors[1].reaction.armor.threshold, 2);
         let mut hits = 0;
         let mut cancelled = false;
         for _ in 0..100 {
-            let frame = battle.step(BattleInput::default()).unwrap();
-            for cue in &frame.cues {
-                if let Cue::Hit {
-                    actor: ActorId(1),
-                    result,
-                    ..
-                } = cue
-                {
-                    hits += 1;
-                    assert_eq!(
-                        result.protection == crate::HitProtection::Armored,
-                        hits <= 2
-                    );
-                    assert_eq!(result.hp_change, -5);
-                }
+            let frame = battle.idle().unwrap();
+            for result in frame.hits_on(ActorId(1)) {
+                hits += 1;
+                assert_eq!(
+                    result.protection == crate::HitProtection::Armored,
+                    hits <= 2
+                );
+                assert_eq!(result.hp_change, -5);
             }
             if frame.cues.contains(&Cue::Interrupted {
                 action: enemy_action,
@@ -270,66 +235,39 @@ fn spell_row_armor_exposes_the_correct_contact_and_restores_idle_armor() {
         (Some(4), 3, 4),
         (None, 3, 3),
     ] {
-        let mut actors = vec![actor(Side::Party), actor(Side::Enemy)];
-        for actor in &mut actors {
-            actor.body.collider = Some(crate::Collider::sphere(1.));
-        }
-        actors[1].reaction.armor = crate::Armor {
+        let mut enemy = actor_with_collider(Side::Enemy, 1.);
+        enemy.reaction.armor = crate::Armor {
             base: 6,
             threshold: 6,
             received: spent,
         };
-        actors[1].guard.auto_disabled = true;
-        let mut prepared = crate::PreparedBattle::new(
-            actors
-                .into_iter()
-                .map(|actor| (actor, Default::default()))
-                .collect(),
-            vec![crate::tests::action(80), crate::tests::cast(300, 0)].into(),
-            1,
-        )
-        .unwrap();
+        enemy.guard.auto_disabled = true;
         let mut hit = definition();
-        let rule = &mut Arc::make_mut(&mut hit).hit;
-        rule.reaction.armor_damage = 1;
-        rule.reaction.hitstun = 30;
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
-        attack.end_at = 80;
-        attack.events = (0..=protected_hits)
+        let reaction = &mut Arc::make_mut(&mut hit).hit.reaction;
+        reaction.armor_damage = 1;
+        reaction.hitstun = 30;
+        let mut attack = crate::tests::action(80);
+        crate::tests::attack_mut(&mut attack).events = (0..=protected_hits)
             .map(|index| contact(2 + index * 5, 1, &hit))
             .collect();
         let mut cast = crate::tests::cast(300, 0);
-        let crate::ActionExecution::Casting(definition) = &mut cast.execution else {
-            unreachable!()
-        };
-        Arc::make_mut(definition).armor = threshold;
-        prepared.resources.actions.entries[1] = Arc::new(cast);
-        for index in 0..2 {
-            crate::tests::assign_action(&mut prepared, index, crate::ActionKey(index));
-        }
-        let mut battle = prepared.finish().unwrap();
-        let started = battle.step(opposing_actions()).unwrap();
-        let cast = started_action(&started, ActorId(1));
+        crate::tests::cast_mut(&mut cast).armor = threshold;
+        let (mut battle, cast) = armor_battle(enemy, attack, cast);
         let mut hits = 0;
         let mut interrupted = false;
         for _ in 0..200 {
-            let frame = battle.step(BattleInput::default()).unwrap();
-            for cue in &frame.cues {
-                if let Cue::Hit {
-                    actor: ActorId(1),
-                    result,
-                    ..
-                } = cue
-                {
-                    hits += 1;
-                    assert_eq!(
-                        result.protection == crate::HitProtection::Armored,
-                        hits <= protected_hits
-                    );
-                }
-                assert!(!matches!(cue, Cue::Released { action, .. } if *action == cast));
+            let frame = battle.idle().unwrap();
+            for result in frame.hits_on(ActorId(1)) {
+                hits += 1;
+                assert_eq!(
+                    result.protection == crate::HitProtection::Armored,
+                    hits <= protected_hits
+                );
             }
+            assert!(
+                !frame
+                    .has_cue(|cue| matches!(cue, Cue::Released { action, .. } if *action == cast))
+            );
             if frame.cues.contains(&Cue::Interrupted { action: cast }) {
                 assert_eq!(hits, protected_hits + 1);
                 interrupted = true;
@@ -356,22 +294,21 @@ fn contact_enters_hurt_and_cancels_pending_attack_events() {
     let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
     let mut hit = definition();
     Arc::make_mut(&mut hit).hit.reaction.hitstun = 2;
-    *crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])) =
-        crate::PreparedAttack {
-            events: vec![
-                (
-                    0,
-                    crate::AttackEvent::PassThrough {
-                        enabled: true,
-                        duration: 0,
-                    },
-                ),
-                contact(1, 1, &hit),
-                contact(3, 1, &hit),
-                (3, crate::AttackEvent::sound(Some(crate::Sound::Stream(1)))),
-            ],
-            ..crate::tests::attack(20)
-        };
+    *prepared.attack_mut(0) = crate::PreparedAttack {
+        events: vec![
+            (
+                0,
+                crate::AttackEvent::PassThrough {
+                    enabled: true,
+                    duration: 0,
+                },
+            ),
+            contact(1, 1, &hit),
+            contact(3, 1, &hit),
+            (3, crate::AttackEvent::sound(Some(crate::Sound::Stream(1)))),
+        ],
+        ..crate::tests::attack(20)
+    };
     crate::tests::assign_action(&mut prepared, 1, crate::ActionKey(0));
     let mut battle = prepared.finish().unwrap();
     let mut input = request(0);
@@ -379,7 +316,7 @@ fn contact_enters_hurt_and_cancels_pending_attack_events() {
     battle.step(input).unwrap();
     assert!(battle.bypasses_body_collision(ActorId(1)));
     battle.actors[1].hit_stop = 3;
-    let frame = battle.step(BattleInput::default()).unwrap();
+    let frame = battle.idle().unwrap();
     assert_eq!(recipients(&frame), [ActorId(1)]);
     assert!(frame.cues.contains(&Cue::Interrupted {
         action: ActionId(2)
@@ -394,9 +331,9 @@ fn contact_enters_hurt_and_cancels_pending_attack_events() {
     assert_eq!(frame.actors[1].movement.braking, 0.275);
     assert!(battle.sequence(&ActionId(2)).is_none());
     for _ in 0..6 {
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         assert_eq!(frame.actors[0].hp, 50);
-        assert!(!frame.cues.iter().any(|cue| matches!(
+        assert!(!frame.has_cue(|cue| matches!(
             cue,
             Cue::Sound {
                 actor: ActorId(1),
@@ -427,8 +364,7 @@ fn recipients(frame: &BattleFrame) -> Vec<ActorId> {
 fn mystic_combo_needs_a_contact_tick_after_the_blend() -> anyhow::Result<()> {
     for (duration, rearm, pending) in [(3, true, false), (4, true, true), (4, false, false)] {
         let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        let attack = prepared.attack_mut(0);
         attack.rearm_on_blend = rearm;
         attack.events = vec![contact(1, duration, &definition())];
         let mut battle = prepared.finish()?;
@@ -438,10 +374,7 @@ fn mystic_combo_needs_a_contact_tick_after_the_blend() -> anyhow::Result<()> {
         battle.actors[0].overlimit = crate::OverLimit::active(100)?;
         let id = started_action(&battle.step(request(0))?, ActorId(0));
         battle.sequence_mut(&id).unwrap().begin_pose_blend(3);
-        assert_eq!(
-            recipients(&battle.step(BattleInput::default())?),
-            [ActorId(1)]
-        );
+        assert_eq!(recipients(&battle.idle()?), [ActorId(1)]);
         assert_eq!(
             battle
                 .pending_mystic_combo(ActorId(1), &Default::default())
@@ -457,8 +390,7 @@ fn attack_controls_blend_rehits_for_both_party_members_and_forms() -> anyhow::Re
     for (form, rearm) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
         prepared.resources.actor_setup[0].battle_form = form;
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        let attack = prepared.attack_mut(0);
         attack.rearm_on_blend = rearm;
         let mut shot = crate::ProjectileDefinition::default();
         shot.motion.origin = crate::ProjectileOrigin::ContactFloor;
@@ -473,13 +405,11 @@ fn attack_controls_blend_rehits_for_both_party_members_and_forms() -> anyhow::Re
         let mut hits = 0;
         let mut shots = 0;
         for _ in 0..7 {
-            let frame = battle.step(BattleInput::default())?;
+            let frame = battle.idle()?;
             hits += recipients(&frame).len();
-            shots += frame
-                .cues
-                .iter()
-                .filter(|cue| matches!(cue, Cue::ProjectileStarted { action, .. } if *action == id))
-                .count();
+            shots += frame.count_cues(
+                |cue| matches!(cue, Cue::ProjectileStarted { action, .. } if *action == id),
+            );
         }
         assert_eq!(hits, if rearm { 2 } else { 1 }, "form={form}");
         assert_eq!(shots, 1, "form={form}, rearm={rearm}");
@@ -492,10 +422,7 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
     let mut distant = actor(Side::Enemy);
     distant.position[0] = 1000.;
     let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy), distant]);
-    for (at, event) in
-        &mut crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]))
-            .events
-    {
+    for (at, event) in &mut prepared.attack_mut(0).events {
         if let crate::AttackEvent::Contact {
             definition,
             duration,
@@ -515,28 +442,20 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
     }
     let mut battle = prepared.finish().unwrap();
     assert!(recipients(&battle.step(request(0)).unwrap()).is_empty());
-    assert_eq!(
-        recipients(&battle.step(BattleInput::default()).unwrap()),
-        [ActorId(1)]
-    );
+    assert_eq!(recipients(&battle.idle().unwrap()), [ActorId(1)]);
     let id = battle.snapshot().actions[0].0;
     let age = battle.action_age(id);
-    let paused = battle
-        .step(BattleInput {
-            paused: true,
-            ..Default::default()
-        })
-        .unwrap();
+    let paused = battle.step_paused().unwrap();
     assert!(recipients(&paused).is_empty());
     assert_eq!(battle.action_age(id), age);
-    assert!(recipients(&battle.step(BattleInput::default()).unwrap()).is_empty());
+    assert!(recipients(&battle.idle().unwrap()).is_empty());
     // The first window lasted two updates. A late entrant must wait for the next one.
     battle.actors[2].position = [10., 0., 0.];
-    assert!(recipients(&battle.step(BattleInput::default()).unwrap()).is_empty());
+    assert!(recipients(&battle.idle().unwrap()).is_empty());
     // One contact can hit one actor per update. The renewed window admits
     // each victim once across its two updates.
     for expected in [ActorId(1), ActorId(2)] {
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         assert_eq!(recipients(&frame), [expected]);
         let duration = frame
             .cues
@@ -553,14 +472,9 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
             .expect("active contact samples its ribbon");
         assert_eq!([0, 8].map(|remaining| duration.apply(remaining)), [1, 8]);
     }
-    let frame = battle.step(BattleInput::default()).unwrap();
+    let frame = battle.idle().unwrap();
     assert!(recipients(&frame).is_empty());
-    assert!(
-        !frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::WeaponTrail { .. }))
-    );
+    assert!(!frame.has_cue(|cue| matches!(cue, Cue::WeaponTrail { .. })));
     assert_eq!((battle.actors[1].hp, battle.actors[2].hp), (40, 45));
     // Compressed action ticks resolve independently, so a second window cannot be lost.
     for (percent, expected_hits) in [(0, 1), (100, 2)] {
@@ -572,8 +486,8 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
             10,
             false,
         );
-        crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]))
-            .events = vec![contact(0, 1, &definition()), contact(1, 1, &definition())];
+        prepared.attack_mut(0).events =
+            vec![contact(0, 1, &definition()), contact(1, 1, &definition())];
         let mut battle = prepared.finish().unwrap();
         let frame = battle.step(request(0)).unwrap();
         assert_eq!(recipients(&frame).len(), expected_hits);
@@ -604,13 +518,12 @@ fn combo_commits_after_final_contacts_and_loses_to_interruption() {
         }
         let mut hit = definition();
         Arc::make_mut(&mut hit).hit.power = crate::Power::Normal;
-        *crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])) =
-            crate::PreparedAttack {
-                events: vec![contact(1, 3, &hit)],
-                recovery: 2,
-                chain_at: Some(3),
-                ..crate::tests::attack(3)
-            };
+        *prepared.attack_mut(0) = crate::PreparedAttack {
+            events: vec![contact(1, 3, &hit)],
+            recovery: 2,
+            chain_at: Some(3),
+            ..crate::tests::attack(3)
+        };
         let mut next = crate::tests::action(0);
         crate::tests::attack_mut(&mut next).recovery = 1;
         let mut counter = crate::tests::action(0);
@@ -667,7 +580,7 @@ fn combo_commits_after_final_contacts_and_loses_to_interruption() {
             if battle.action_age(id) == Some(3) {
                 break;
             }
-            battle.step(BattleInput::default()).unwrap();
+            battle.idle().unwrap();
         }
         assert_eq!(battle.action_age(id), Some(3));
         let first_hp = battle.actors[1].hp;
@@ -682,11 +595,7 @@ fn combo_commits_after_final_contacts_and_loses_to_interruption() {
                     vec![]
                 },
                 actions: if incoming {
-                    vec![ActionRequest {
-                        actor: ActorId(2),
-                        action: counter,
-                        target: ActorId(0),
-                    }]
+                    vec![action_request(2, counter, 0)]
                 } else {
                     vec![]
                 },
@@ -698,22 +607,17 @@ fn combo_commits_after_final_contacts_and_loses_to_interruption() {
             "the final update must remember previously struck targets"
         );
         final_damage.push(2000 - battle.actors[2].hp);
-        let successors = frame.cues.iter().filter(|cue| matches!(cue,
-            Cue::Started { actor: ActorId(0), action, .. } if battle.action_definition(*action) == Some(successor)
-        )).count();
+        let successors = frame
+            .started_actions(ActorId(0))
+            .filter(|action| battle.action_definition(*action) == Some(successor))
+            .count();
         assert_eq!(successors, usize::from(chain && !incoming));
         if incoming {
             assert_eq!(battle.activity(ActorId(0)), crate::Activity::Hurt);
         }
         for _ in 0..8 {
-            let frame = battle.step(BattleInput::default()).unwrap();
-            assert!(!frame.cues.iter().any(|cue| matches!(
-                cue,
-                Cue::Started {
-                    actor: ActorId(0),
-                    ..
-                }
-            )));
+            let frame = battle.idle().unwrap();
+            assert!(frame.started_actions(ActorId(0)).next().is_none());
         }
     }
     assert!(final_damage[0] > 0);
@@ -737,11 +641,10 @@ fn queued_strikes_keep_prior_hits_and_survive_the_owners_defeat() {
             actors.push(actor(Side::Party));
         }
         let mut prepared = candidate(actors);
-        *crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])) =
-            crate::PreparedAttack {
-                events: vec![contact(0, if prior_hit { 2 } else { 1 }, &definition())],
-                ..crate::tests::attack(0)
-            };
+        *prepared.attack_mut(0) = crate::PreparedAttack {
+            events: vec![contact(0, if prior_hit { 2 } else { 1 }, &definition())],
+            ..crate::tests::attack(0)
+        };
         crate::tests::assign_action(&mut prepared, 1, crate::ActionKey(0));
         let mut battle = prepared.finish().unwrap();
         let mut input = request(0);
@@ -763,7 +666,7 @@ fn queued_strikes_keep_prior_hits_and_survive_the_owners_defeat() {
         }
         assert!(frame.outcome.is_none());
         assert_eq!(frame.recognized_result, None);
-        let frame = battle.step(BattleInput::default()).unwrap();
+        let frame = battle.idle().unwrap();
         assert_eq!(
             frame.recognized_result,
             Some(if prior_hit {
@@ -778,11 +681,10 @@ fn queued_strikes_keep_prior_hits_and_survive_the_owners_defeat() {
 #[test]
 fn projectile_can_clash_with_an_already_submitted_melee_origin_without_consuming_it() {
     let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
-    *crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0])) =
-        crate::PreparedAttack {
-            events: vec![contact(0, 1, &definition())],
-            ..crate::tests::attack(2)
-        };
+    *prepared.attack_mut(0) = crate::PreparedAttack {
+        events: vec![contact(0, 1, &definition())],
+        ..crate::tests::attack(2)
+    };
     let mut battle = prepared.finish().unwrap();
     let mut projectile = crate::tests::contact_projectile(true, true);
     projectile.clamp_ground = false;
@@ -801,10 +703,10 @@ fn projectile_can_clash_with_an_already_submitted_melee_origin_without_consuming
             [0.; 3],
         )
         .unwrap();
-    battle.step(BattleInput::default()).unwrap();
+    battle.idle().unwrap();
     let frame = battle.step(request(0)).unwrap();
     assert_eq!(recipients(&frame), [ActorId(1)]);
-    assert!(frame.cues.iter().any(|cue| matches!(
+    assert!(frame.has_cue(|cue| matches!(
         cue,
         Cue::ProjectileClashed {
             other: ContactSource::Melee {

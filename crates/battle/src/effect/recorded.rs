@@ -30,11 +30,11 @@ impl Births {
         particle: u8,
         birth: &ParticleBirth,
     ) -> Result<Option<FixtureEffectBirth>> {
-        let owner = active.actor;
-        let appearance = active.appearance;
+        let owner = active.request.owner;
+        let appearance = active.request.appearance;
         let spawn = active.spawned.len();
         let first_draw = active.samples.len();
-        let heading = active.heading;
+        let heading = active.request.heading;
         if !self.scopes.contains(&(owner, appearance, particle)) {
             return Ok(None);
         }
@@ -70,13 +70,8 @@ impl Effects {
             "effect inputs already installed"
         );
         for &(owner, appearance, particle) in scopes {
-            ensure!(
-                self.banks
-                    .get(&appearance.resource)
-                    .and_then(|bank| bank.member(appearance.member))
-                    .is_some(),
-                "recorded effect program is not prepared"
-            );
+            self.program(appearance)
+                .context("recorded effect program is not prepared")?;
             self.recorded_births
                 .scopes
                 .insert((owner, appearance, particle));

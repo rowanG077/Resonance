@@ -176,6 +176,7 @@ fn joint_rotation(locks: [bool; 2], from: Vec3, to: Vec3) -> Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::tests::secondary_chain;
 
     #[test]
     fn fighter_chain_rotation_follows_each_unlocked_direction_channel() {
@@ -195,20 +196,7 @@ mod tests {
 
     #[test]
     fn equipped_spring_uses_world_z_gravity_and_rotates_on_the_authored_joint_axes() -> Result<()> {
-        use resonance_content::secondary_motion::Joint;
-        let chain = Chain {
-            joints: [0, 1]
-                .map(|node| Joint {
-                    node,
-                    gravity: 1.,
-                    damping: 0.,
-                })
-                .to_vec(),
-            attraction: 0.03,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
+        let chain = secondary_chain(0..2, 1., 0.);
         let root = Vec3::new(0., 60., -30.);
         let authored = Mat4::from_rotation_translation(Quat::from_rotation_x(0.7), root);
         let guide = Mat4::from_translation(root + Vec3::X * 10.);
@@ -240,19 +228,9 @@ mod tests {
 
     #[test]
     fn secondary_targets_keep_the_composed_pose_and_authored_attraction() -> Result<()> {
-        use resonance_content::secondary_motion::Joint;
         let chain = Chain {
-            joints: (0..3)
-                .map(|node| Joint {
-                    node,
-                    gravity: 0.,
-                    damping: 0.,
-                })
-                .collect(),
-            attraction: 0.03,
             preserve_rotation: true,
-            rotation_locks: [false; 2],
-            collision_plane: None,
+            ..secondary_chain(0..3, 0., 0.)
         };
         let placement = Placement {
             world: Mat4::IDENTITY.to_cols_array_2d(),
@@ -303,7 +281,6 @@ mod tests {
 
     #[test]
     fn deformed_joints_follow_simulation_without_moving_guides_or_unrelated_bones() -> Result<()> {
-        use resonance_content::secondary_motion::Joint;
         let mut actor = crate::tests::actor(crate::Side::Party);
         actor.position = [12., 5., -3.];
         actor.heading = 30.;
@@ -327,17 +304,9 @@ mod tests {
             ];
             for preserve_rotation in [false, true] {
                 let chain = Chain {
-                    joints: (0..3)
-                        .map(|node| Joint {
-                            node,
-                            gravity: 0.,
-                            damping: 0.,
-                        })
-                        .collect(),
                     attraction: 0.,
                     preserve_rotation,
-                    rotation_locks: [false; 2],
-                    collision_plane: None,
+                    ..secondary_chain(0..3, 0., 0.)
                 };
                 let mut bones =
                     Palette::independent(local.iter().map(Mat4::to_cols_array_2d).collect());

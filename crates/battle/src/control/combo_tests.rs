@@ -15,8 +15,8 @@ fn normal_combo_uses_the_actors_authored_direction_and_fallback() -> Result<()> 
         (0, Some(NormalAttack::Low), Some(NormalAttack::Low)),
         (0, None, None),
     ] {
-        let mut prepared = prepared(Control::Manual);
-        let control = Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap());
+        let mut prepared = prepared(Manual);
+        let control = prepared.resources.control_mut(0);
         control.normals[NormalAttack::Neutral as usize].continuation = NormalContinuation {
             directions,
             fallback,
@@ -24,7 +24,7 @@ fn normal_combo_uses_the_actors_authored_direction_and_fallback() -> Result<()> 
         };
         let mut battle = prepared.finish()?;
         normal(&mut battle)?;
-        battle.step(player_buttons(true, false, false, [0, -80]))?;
+        battle.step(input([0, -80], true))?;
         let actual = match battle.runtime[0].combo.buffered {
             Some(BufferedAction::Normal(next)) => Some(next),
             None => None,
@@ -45,7 +45,7 @@ fn shared_prepared(mode: Control) -> PreparedBattle {
             ..crate::tests::attack(12)
         });
     }
-    //Three distinct no-EX families and one descriptor without a family bit.
+    // Three distinct no-EX families and one descriptor without a family bit.
     for row in &mut prepared.resources.actor_setup[0].techniques {
         row.capabilities.family = [
             Some(crate::ArteFamily::Basic),
@@ -57,17 +57,9 @@ fn shared_prepared(mode: Control) -> PreparedBattle {
         row.capabilities.target = crate::TechniqueTarget::Enemy;
     }
     prepared.resources.actor_setup[0].companion = Some(companion_policy(2));
-    let definition = crate::DecisionDefinition {
-        idle_ticks: 0,
-        idle_variation: 0,
-    };
-    prepared.resources.actor_setup[0].decision = Some(definition);
+    crate::companion::tests::inert_decision(&mut prepared, PLAYER);
     prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[1, 35, 34, 4],
-            &[(1, 49), (35, 49), (34, 49)],
-        )])
+        .trained(PLAYER, &[1, 35, 34, 4], &[(1, 49), (35, 49), (34, 49)])
         .unwrap()
 }
 
@@ -79,7 +71,7 @@ fn actor_sequence(battle: &Battle) -> (ActionId, &crate::action::Sequence) {
     battle
         .sequences()
         .find_map(|(&id, sequence)| {
-            (sequence.actor == ActorId(0)
+            (sequence.actor == PLAYER
                 && matches!(
                     &sequence.definition.execution,
                     crate::ActionExecution::Attack(_)
@@ -94,23 +86,24 @@ fn until_age(battle: &mut Battle, age: u32) -> Result<()> {
         if actor_sequence(battle).1.age >= age {
             return Ok(());
         }
-        battle.step(BattleInput::default())?;
+        battle.idle()?;
     }
     anyhow::bail!("actor did not reach requested age")
+}
+
+/// The input may be buffered before the link. The following visit consumes it.
+fn press_for_link(battle: &mut Battle, input: BattleInput, age: u32) -> Result<()> {
+    battle.step(input)?;
+    until_age(battle, age)?;
+    battle.idle()?;
+    Ok(())
 }
 
 fn normal(battle: &mut Battle) -> Result<ActionId> {
     // These fixtures start with an existing normal; learning becomes eligible
     // for its successor. Initial-action learning has separate admission coverage.
     let learning = std::mem::take(&mut battle.learning_members);
-    let started = battle.start_actor_command(
-        crate::ActionRequest {
-            actor: ActorId(0),
-            action: crate::ActionKey(0),
-            target: ActorId(1),
-        },
-        &mut vec![],
-    );
+    let started = battle.start_actor_command(action_request(0, ActionKey(0), 1), &mut vec![]);
     battle.learning_members = learning;
     started?;
     let id = actor_sequence(battle).0;
@@ -118,15 +111,8 @@ fn normal(battle: &mut Battle) -> Result<ActionId> {
     Ok(id)
 }
 
-fn martial(battle: &mut Battle, action: crate::ActionKey) -> Result<ActionId> {
-    battle.start_actor_command(
-        ActionRequest {
-            actor: ActorId(0),
-            target: ActorId(1),
-            action,
-        },
-        &mut vec![],
-    )?;
+fn martial(battle: &mut Battle, action: ActionKey) -> Result<ActionId> {
+    battle.start_actor_command(action_request(0, action, 1), &mut vec![])?;
     let id = actor_sequence(battle).0;
     until_age(battle, 1)?;
     Ok(id)
@@ -160,9 +146,9 @@ fn form_battle(
 
 #[test]
 fn reselecting_a_form_arte_uses_the_finishers_reach_and_fixed_cost() -> Result<()> {
-    let actor = ActorId(0);
+    let actor = PLAYER;
     let (mut battle, [base, variant, finisher]) = form_battle(
-        Control::SemiAuto,
+        SemiAuto,
         crate::MartialTrigger::Replace(vec![TechniqueId(1)]),
     )?;
     let command = ControlInput {
@@ -203,9 +189,9 @@ fn reselecting_a_form_arte_uses_the_finishers_reach_and_fixed_cost() -> Result<(
 
 #[test]
 fn form_follow_up_requires_contact_and_held_attack_after_the_elemental_variant() -> Result<()> {
-    let actor = ActorId(0);
+    let actor = PLAYER;
     let (mut initial, [base, variant, finisher]) = form_battle(
-        Control::Manual,
+        Manual,
         crate::MartialTrigger::FollowUp {
             after: vec![TechniqueId(35)],
             hold_attack: true,
@@ -230,7 +216,7 @@ fn form_follow_up_requires_contact_and_held_attack_after_the_elemental_variant()
         let expected = if linked { finisher } else { variant };
         assert_eq!(actor_sequence(&battle).1.action, expected.action);
         assert_eq!(battle.actors[0].overlimit.is_active(), !linked);
-        step_idle(&mut battle, 1)?;
+        battle.idle()?;
         assert_eq!(battle.actors[0].tp, if linked { 16 } else { 36 });
     }
     Ok(())
@@ -238,11 +224,7 @@ fn form_follow_up_requires_contact_and_held_attack_after_the_elemental_variant()
 
 #[test]
 fn buffered_arte_keeps_its_action_during_hit_stop_and_pays_once() -> Result<()> {
-    for (mode, cursed) in [
-        (Control::Manual, false),
-        (Control::SemiAuto, false),
-        (Control::Manual, true),
-    ] {
+    for (mode, cursed) in [(Manual, false), (SemiAuto, false), (Manual, true)] {
         let mut battle = shared_fixture(mode);
         let old = normal(&mut battle)?;
         battle.actors[0].equipment.combo_traits.flash = true;
@@ -253,51 +235,46 @@ fn buffered_arte_keeps_its_action_during_hit_stop_and_pays_once() -> Result<()> 
 
         assert_eq!(
             battle.runtime[0].combo.buffered,
-            Some(BufferedAction::Technique(crate::ActionKey(8)))
+            Some(BufferedAction::Technique(ActionKey(8)))
         );
         if cursed {
             battle.actors[0]
                 .conditions
-                .apply_hit(resonance_content::battle_action::HitCondition {
-                    condition: resonance_content::battle_action::Condition::Curse,
-                    chance: 100,
-                    value: 0,
-                });
+                .apply_hit(crate::damage::certain_condition(
+                    crate::conditions::Condition::Curse,
+                ));
         }
 
         until_age(&mut battle, 15)?;
         let before = battle.actors[0].tp;
-        let decision = battle.step(BattleInput::default())?;
-        assert_eq!(
-            decision.highlighted_weapon_trails.contains(ActorId(0)),
-            !cursed
-        );
+        let decision = battle.idle()?;
+        assert_eq!(decision.highlighted_weapon_trails.contains(PLAYER), !cursed);
         assert_eq!(
             decision.cues.contains(&Cue::TechniqueLinked {
-                actor: ActorId(0),
-                action: crate::ActionKey(8),
+                actor: PLAYER,
+                action: ActionKey(8),
             }),
             !cursed
         );
         if cursed {
             assert!(battle.sequence(&old).is_some());
             assert_eq!(battle.actors[0].tp, before);
-            assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(35)), Some(49));
+            assert_eq!(battle.technique_uses(PLAYER, TechniqueId(35)), Some(49));
             continue;
         }
         assert!(battle.sequence(&old).is_none());
-        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
+        assert_eq!(actor_sequence(&battle).1.action, ActionKey(8));
         assert_eq!(actor_sequence(&battle).1.age, 0);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(49));
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(35)), Some(50));
+        assert_eq!(battle.technique_uses(PLAYER, TechniqueId(34)), Some(49));
+        assert_eq!(battle.technique_uses(PLAYER, TechniqueId(35)), Some(50));
         assert_eq!(battle.actors[0].tp, before);
         assert_eq!(
             battle.actors[0].reaction.protection.mode,
             crate::ProtectionMode::Armor
         );
-        assert_eq!(battle.pending_technique(ActorId(0)), None);
+        assert_eq!(battle.pending_technique(PLAYER), None);
         assert_eq!(battle.actors[0].proficiency, 1);
-        battle.step(BattleInput::default())?;
+        battle.idle()?;
         assert_eq!(battle.actors[0].tp, before - 4);
         assert_eq!(battle.actors[0].proficiency, 1);
     }
@@ -325,30 +302,19 @@ fn normal_input_chains_at_the_next_eligible_link() -> Result<()> {
         (None, None, 26, Some(27)),
         (None, None, 27, Some(27)),
     ] {
-        let mut prepared = shared_prepared(Control::Manual);
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        let mut prepared = shared_prepared(Manual);
+        let attack = prepared.attack_mut(0);
         attack.chain_retry_at = retry;
         attack.combo_input_until = cutoff;
         attack.events.push((
             24,
-            crate::AttackEvent::Pose(crate::AttackPose {
-                motion: MotionBinding {
-                    model: ResourceId(0),
-                    clip: 39,
-                },
-                start: 0.,
-                end: None,
-                repeat: false,
-                rate: 0.25,
-                blend: 3,
-            }),
+            crate::AttackEvent::Pose(crate::tests::attack_pose(0, 39, 0.25, 3)),
         ));
         let mut battle = prepared.finish()?;
         let parent = normal(&mut battle)?;
         until_age(&mut battle, pressed_at)?;
         let Some(chained_at) = chained_at else {
-            battle.step(player_buttons(true, false, false, [0; 2]))?;
+            battle.step(input([0; 2], true))?;
             assert!(battle.runtime[0].combo.buffered.is_none());
             assert!(battle.sequence(&parent).is_some());
             continue;
@@ -359,7 +325,7 @@ fn normal_input_chains_at_the_next_eligible_link() -> Result<()> {
         }
         assert!(battle.sequence(&parent).is_none());
         let (_, next) = actor_sequence(&battle);
-        assert_eq!((next.action, next.age), (crate::ActionKey(4), 0));
+        assert_eq!((next.action, next.age), (ActionKey(4), 0));
     }
     Ok(())
 }
@@ -367,26 +333,24 @@ fn normal_input_chains_at_the_next_eligible_link() -> Result<()> {
 #[test]
 fn recovery_discards_player_combo_edges_until_a_fresh_attack_can_start() -> Result<()> {
     for (mode, opener, technique, press_remaining) in [
-        (Control::Manual, 0, false, 5),
-        (Control::Manual, 0, true, 0),
-        (Control::Manual, 7, true, 5),
-        (Control::SemiAuto, 0, true, 5),
-        (Control::SemiAuto, 0, false, 0),
+        (Manual, 0, false, 5),
+        (Manual, 0, true, 0),
+        (Manual, 7, true, 5),
+        (SemiAuto, 0, true, 5),
+        (SemiAuto, 0, false, 0),
     ] {
         let mut prepared = shared_prepared(mode);
-        let attack = crate::tests::attack_mut(Arc::make_mut(
-            &mut prepared.resources.actions.entries[opener],
-        ));
+        let attack = prepared.attack_mut(opener);
         attack.end_at = 17;
         attack.recovery = 5;
         let mut battle = prepared.finish()?;
         let parent = if opener == 0 {
             normal(&mut battle)?
         } else {
-            martial(&mut battle, crate::ActionKey(opener))?
+            martial(&mut battle, ActionKey(opener))?
         };
         until_age(&mut battle, 17)?;
-        battle.step(BattleInput::default())?;
+        battle.idle()?;
         let next_action = battle.next_action;
         for remaining in (0..=5).rev() {
             assert_eq!(battle.action_recovery_remaining(parent), Some(remaining));
@@ -401,23 +365,20 @@ fn recovery_discards_player_combo_edges_until_a_fresh_attack_can_start() -> Resu
         }
         assert!(battle.sequence(&parent).is_none());
         assert_eq!(battle.next_action, next_action);
-        battle.step(BattleInput::default())?;
-        battle.step(player_buttons(true, false, false, [0; 2]))?;
-        wait_for_action(&mut battle, crate::ActionKey(0))?;
+        battle.idle()?;
+        battle.press_attack([0; 2], ActionKey(0))?;
     }
     Ok(())
 }
 
 #[test]
 fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -> Result<()> {
-    let mut battle = shared_fixture(Control::Manual);
-    let selected = battle.step(player_buttons(true, false, false, [0; 2]))?;
+    let mut battle = shared_fixture(Manual);
+    let selected = battle.step(input([0; 2], true))?;
     assert!(selected.actions.is_empty());
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     until_age(&mut battle, 1)?;
-    battle.step(player_buttons(true, false, false, [80, 0]))?;
-    until_age(&mut battle, 15)?;
-    battle.step(BattleInput::default())?;
+    press_for_link(&mut battle, input([80, 0], true), 15)?;
     let normal = actor_sequence(&battle).0;
     assert_eq!(actor_sequence(&battle).1.age, 0);
     for percent in [0, 100] {
@@ -431,11 +392,11 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
     let entry = battle.actors[0].position;
     battle.actors[0].movement.forward = 2.;
     battle.actors[0].movement.forward_step = 3.;
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     assert_eq!(battle.actors[0].position, entry);
     assert_eq!(battle.actors[0].movement.forward_step, 3.);
-    battle.step(player_buttons(false, true, false, [0; 2]))?;
-    crate::tests::assert_close(battle.actors[0].position[0], entry[0] + 2., 0.001);
+    battle.step(arte_input(1))?;
+    assert_close(battle.actors[0].position[0], entry[0] + 2., 0.001);
     until_age(&mut battle, 15)?;
     for (third, contact, qualified) in [
         (NormalAttack::Thrust, false, false),
@@ -445,9 +406,9 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
         let mut linked = battle.clone();
         linked.runtime[0].combo.normal_kinds |= 1 << third as u8;
         if contact {
-            linked.confirm_actor_contact(ActorId(0));
+            linked.confirm_actor_contact(PLAYER);
         }
-        linked.step(BattleInput::default())?;
+        linked.idle()?;
         let milestones = &linked.ledger.achievements[0].title_milestones;
         assert_eq!(
             milestones.iter().any(|&(event, _, manual)| manual
@@ -455,21 +416,18 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
             qualified
         );
     }
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     let first = actor_sequence(&battle).0;
     assert!(battle.sequence(&normal).is_none());
-    assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(7));
+    assert_eq!(actor_sequence(&battle).1.action, ActionKey(7));
     until_age(&mut battle, 1)?;
-    battle.step(player_arte(Some(TechniqueId(35)), [0, 80]))?;
-    until_age(&mut battle, 3)?;
-
-    battle.step(BattleInput::default())?;
+    press_for_link(&mut battle, player_arte(Some(TechniqueId(35)), [0, 80]), 3)?;
     assert!(battle.sequence(&first).is_none());
-    assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(35)), Some(50));
+    assert_eq!(actor_sequence(&battle).1.action, ActionKey(8));
+    assert_eq!(battle.technique_uses(PLAYER, TechniqueId(1)), Some(50));
+    assert_eq!(battle.technique_uses(PLAYER, TechniqueId(35)), Some(50));
     assert_eq!(battle.actors[0].tp, 36);
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     assert_eq!(battle.actors[0].tp, 32);
     Ok(())
 }
@@ -477,7 +435,7 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
 #[test]
 fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()> {
     for (stop, lucky) in [(0, false), (2, false), (0, true), (2, true)] {
-        let mut prepared = shared_prepared(Control::Manual);
+        let mut prepared = shared_prepared(Manual);
         prepared.actors[0].equipment.luck = 800;
         let action = Arc::make_mut(&mut prepared.resources.actions.entries[7]);
         let mut alternate = action.clone();
@@ -498,17 +456,13 @@ fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()
         });
         let mut battle = prepared.finish()?;
         normal(&mut battle)?;
-        battle.step(player_buttons(false, true, false, [0; 2]))?;
-        until_age(&mut battle, 15)?;
-        battle.step(BattleInput::default())?;
-        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(7));
+        press_for_link(&mut battle, arte_input(1), 15)?;
+        assert_eq!(actor_sequence(&battle).1.action, ActionKey(7));
         assert_eq!(actor_sequence(&battle).1.age, 0);
 
         battle.actors[0].hit_stop = stop;
-        battle.step(player_arte(Some(TechniqueId(35)), [0, 80]))?;
-        until_age(&mut battle, 3)?;
-        battle.step(BattleInput::default())?;
-        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
+        press_for_link(&mut battle, player_arte(Some(TechniqueId(35)), [0, 80]), 3)?;
+        assert_eq!(actor_sequence(&battle).1.action, ActionKey(8));
     }
     Ok(())
 }
@@ -521,21 +475,11 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
         (true, false, false),
         (true, true, true),
     ] {
-        let mut prepared = shared_prepared(Control::Auto);
+        let mut prepared = shared_prepared(Auto);
         let action = Arc::make_mut(&mut prepared.resources.actions.entries[0]);
         action.execution = crate::ActionExecution::Attack(crate::PreparedAttack {
             chain_at: Some(15),
-            recovery_pose: Some(crate::AttackPose {
-                motion: MotionBinding {
-                    model: ResourceId(0),
-                    clip: 34,
-                },
-                start: 0.,
-                end: None,
-                rate: 0.4,
-                blend: 1,
-                repeat: false,
-            }),
+            recovery_pose: Some(crate::tests::attack_pose(0, 34, 0.4, 1)),
             recovery: 4,
             events: vec![(
                 15,
@@ -567,15 +511,13 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
         }
         let mut battle = prepared.finish()?;
         let parent = normal(&mut battle)?;
-        assert!(battle.queue_technique_target(ActorId(0), crate::ActionKey(7), ActorId(2))?);
+        assert!(battle.queue_technique_target(PLAYER, ActionKey(7), ActorId(2))?);
         battle.actors[0].tp = if affordable { 40 } else { 0 };
         until_age(&mut battle, 15)?;
         battle.actors[2].position = battle.actors[0].position;
         battle.actors[2].position[0] += 20.;
-        let frame = battle.step(BattleInput::default())?;
-        assert!(frame.cues.iter().any(|cue| matches!(cue,
-            Cue::Hit { actor: ActorId(2), source: crate::ContactSource::Melee { action, .. }, .. }
-                if *action == parent)));
+        let frame = battle.idle()?;
+        assert_cue!(frame.cues, Cue::Hit { actor: ActorId(2), source: crate::ContactSource::Melee { action, .. }, .. } if *action == parent);
         assert_eq!(
             battle.actors[2].hp,
             if pause {
@@ -596,7 +538,7 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
             frame.model_requests.iter().any(|request| matches!(
                 request,
                 crate::ModelRequest::Play {
-                    actor: ActorId(0),
+                    actor: PLAYER,
                     motion: MotionBinding { clip: 34, .. },
                     ..
                 }
@@ -605,36 +547,29 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
             "the outgoing normal plays its recovery pose only after chaining is declined",
         );
         assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(1)),
+            battle.technique_uses(PLAYER, TechniqueId(1)),
             Some(if starts { 50 } else { 49 })
         );
         assert_eq!(
             actor_sequence(&battle).1.action,
-            if starts {
-                crate::ActionKey(7)
-            } else {
-                crate::ActionKey(0)
-            }
+            if starts { ActionKey(7) } else { ActionKey(0) }
         );
         assert_eq!(battle.actors[0].tp, if affordable { 40 } else { 1 });
         if starts {
             assert_eq!(actor_sequence(&battle).1.target, ActorId(2));
-            let next = battle.step(BattleInput::default())?;
+            let next = battle.idle()?;
             assert_eq!(next.clock.paused(), pause);
             if pause {
                 assert_eq!(next.actions, frame.actions);
             }
             until_age(&mut battle, 1)?;
             assert_eq!(battle.actors[0].tp, 36);
-            assert_eq!(battle.pending_technique(ActorId(0)), None);
+            assert_eq!(battle.pending_technique(PLAYER), None);
         } else if !survives {
-            assert_eq!(battle.pending_technique(ActorId(0)), None);
+            assert_eq!(battle.pending_technique(PLAYER), None);
             assert!(!frame.cues.contains(&Cue::Completed { action: parent }));
         } else {
-            assert_eq!(
-                battle.pending_technique(ActorId(0)),
-                Some(crate::ActionKey(7))
-            );
+            assert_eq!(battle.pending_technique(PLAYER), Some(ActionKey(7)));
         }
     }
     Ok(())
@@ -652,13 +587,9 @@ fn martial_follow_up_uses_the_proficiency_of_the_current_use() -> Result<()> {
         (199, 5, 6, 6, false),
     ] {
         let mut prepared =
-            shared_prepared(Control::Manual).with_technique_learning_members(vec![
-                crate::tests::counted_techniques(ActorId(0), &[1, 35, 34, 4], &[(1, prior_uses)]),
-            ])?;
-        let opener = crate::ActionKey(7);
-        let attack = crate::tests::attack_mut(Arc::make_mut(
-            &mut prepared.resources.actions.entries[opener.0],
-        ));
+            shared_prepared(Manual).trained(PLAYER, &[1, 35, 34, 4], &[(1, prior_uses)])?;
+        let opener = ActionKey(7);
+        let attack = prepared.attack_mut(opener.0);
         attack.events.push((0, crate::AttackEvent::Braking(0.55)));
         attack.events.push((
             0,
@@ -684,18 +615,18 @@ fn martial_follow_up_uses_the_proficiency_of_the_current_use() -> Result<()> {
                 [0, 80],
             ))?;
         }
-        let expected = if links { crate::ActionKey(8) } else { opener };
+        let expected = if links { ActionKey(8) } else { opener };
         assert_eq!(actor_sequence(&battle).1.action, expected);
         assert_eq!(battle.actors[0].airborne(), !links);
         assert_eq!(battle.actors[0].tp, tp);
         let decision_x = battle.actors[0].position[0];
-        battle.step(BattleInput::default())?;
+        battle.idle()?;
         if links && decision_at == takeoff {
             assert_eq!((decision_x, battle.actors[0].position[0]), (1.5, 2.45));
         }
         assert_eq!(battle.actors[0].tp, if links { tp - 4 } else { tp });
         assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(1)),
+            battle.technique_uses(PLAYER, TechniqueId(1)),
             Some(prior_uses + 1)
         );
     }
@@ -705,23 +636,17 @@ fn martial_follow_up_uses_the_proficiency_of_the_current_use() -> Result<()> {
 #[test]
 fn only_explicitly_capable_techniques_chain_without_contact() -> Result<()> {
     for permitted in [false, true] {
-        let mut prepared = shared_prepared(Control::Auto);
+        let mut prepared = shared_prepared(Auto);
         prepared.resources.actor_setup[0].techniques[3]
             .capabilities
             .chains_without_contact = permitted;
         let mut battle = prepared.finish()?;
-        martial(&mut battle, crate::ActionKey(10))?;
-        assert!(battle.queue_technique(ActorId(0), crate::ActionKey(8))?);
+        martial(&mut battle, ActionKey(10))?;
+        assert!(battle.queue_technique(PLAYER, ActionKey(8))?);
         until_age(&mut battle, 3)?;
-        battle.step(BattleInput::default())?;
-        assert_eq!(
-            actor_sequence(&battle).1.action,
-            if permitted {
-                crate::ActionKey(8)
-            } else {
-                crate::ActionKey(10)
-            }
-        );
+        battle.idle()?;
+        let expected = if permitted { 8 } else { 10 };
+        assert_eq!(actor_sequence(&battle).1.action, ActionKey(expected));
     }
     Ok(())
 }
@@ -746,11 +671,7 @@ fn regal_fixture(mode: Control) -> Battle {
         prepared.resources.actor_setup[0].techniques[i].catalogue = TechniqueId(catalogue);
     }
     prepared = prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[176, 177, 185],
-            &[(176, 49), (177, 49), (185, 49)],
-        )])
+        .trained(PLAYER, &[176, 177, 185], &[(176, 49), (177, 49), (185, 49)])
         .unwrap();
     prepared.finish().unwrap()
 }
@@ -759,42 +680,36 @@ fn regal_fixture(mode: Control) -> Battle {
 fn requested_chain_bypasses_enabled_but_requires_current_membership_without_payment() -> Result<()>
 {
     for learned in [false, true] {
-        let mut battle = regal_fixture(Control::Auto);
-        assert!(battle.queue_technique(ActorId(0), crate::ActionKey(7))?);
+        let mut battle = regal_fixture(Auto);
+        assert!(battle.queue_technique(PLAYER, ActionKey(7))?);
         battle.runtime[0]
             .control
             .as_mut()
             .unwrap()
             .disabled_techniques
-            .insert(crate::ActionKey(7));
+            .insert(ActionKey(7));
         if !learned {
             battle.learning_members[0].member.forget(TechniqueId(176))?;
         }
 
-        let selected = battle.queue_pending_technique_chain(ActorId(0))?;
+        let selected = battle.queue_pending_technique_chain(PLAYER)?;
         assert_eq!(selected, Some(learned));
-        assert_eq!(
-            battle.pending_technique(ActorId(0)),
-            Some(crate::ActionKey(7))
-        );
+        assert_eq!(battle.pending_technique(PLAYER), Some(ActionKey(7)));
         assert_eq!(battle.actors[0].tp, 40);
-        assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(176)),
-            Some(49)
-        );
+        assert_eq!(battle.technique_uses(PLAYER, TechniqueId(176)), Some(49));
     }
     Ok(())
 }
 
 #[test]
 fn automatic_arte_does_not_fall_back_to_a_normal() -> Result<()> {
-    for action in [crate::ActionKey(7), crate::ActionKey(10)] {
-        let mut battle = shared_fixture(Control::Auto);
+    for action in [ActionKey(7), ActionKey(10)] {
+        let mut battle = shared_fixture(Auto);
         normal(&mut battle)?;
-        assert!(battle.queue_technique(ActorId(0), action)?);
+        assert!(battle.queue_technique(PLAYER, action)?);
         until_age(&mut battle, 15)?;
-        battle.confirm_actor_contact(ActorId(0));
-        battle.step(BattleInput::default())?;
+        battle.confirm_actor_contact(PLAYER);
+        battle.idle()?;
         assert_eq!(actor_sequence(&battle).1.action, action);
         until_age(&mut battle, 3)?;
         let old = actor_sequence(&battle).0;
@@ -804,10 +719,10 @@ fn automatic_arte_does_not_fall_back_to_a_normal() -> Result<()> {
             .as_mut()
             .unwrap()
             .disabled_techniques
-            .extend((7..11).map(crate::ActionKey));
-        battle.confirm_actor_contact(ActorId(0));
+            .extend((7..11).map(ActionKey));
+        battle.confirm_actor_contact(PLAYER);
 
-        battle.step(BattleInput::default())?;
+        battle.idle()?;
         assert!(battle.sequence(&old).is_some());
     }
     Ok(())
@@ -815,7 +730,7 @@ fn automatic_arte_does_not_fall_back_to_a_normal() -> Result<()> {
 
 fn add_chain_learning(
     mut prepared: PreparedBattle,
-    action: crate::ActionKey,
+    action: ActionKey,
     seed: u64,
     current: &[u16],
 ) -> Result<PreparedBattle> {
@@ -825,7 +740,7 @@ fn add_chain_learning(
     table.rules[34].required_level = 1;
     table.rules[34].learning.parent = Some(crate::tests::arte_key(1));
     table.rules[34].learning.parent_uses = 50;
-    let learner = table.member(ActorId(0), current, &[(1, 49), (34, 49)])?;
+    let learner = table.member(PLAYER, current, &[(1, 49), (34, 49)])?;
     prepared.random_seed = seed;
     let row = prepared.resources.actor_setup[0]
         .techniques
@@ -837,24 +752,23 @@ fn add_chain_learning(
 }
 
 fn learning_chain_fixture(mode: Control, seed: u64) -> Result<Battle> {
-    let prepared = add_chain_learning(shared_prepared(mode), crate::ActionKey(7), seed, &[34])?;
+    let prepared = add_chain_learning(shared_prepared(mode), ActionKey(7), seed, &[34])?;
     Ok(prepared.finish().unwrap())
 }
 
 #[test]
 fn adjacent_arte_grades_skip_their_direct_upgrade() -> Result<()> {
     use crate::ArteFamily::{Advanced, Arcane, Basic};
-    let actor = ActorId(0);
-    let opener = crate::ActionKey(7);
-    let upgrade = crate::ActionKey(9);
+    let actor = PLAYER;
+    let opener = ActionKey(7);
+    let upgrade = ActionKey(9);
     for (from, to, allowed) in [
         (Basic, Advanced, false),
         (Advanced, Arcane, false),
         (Basic, Arcane, true),
         (Arcane, Advanced, true),
     ] {
-        let mut prepared =
-            add_chain_learning(shared_prepared(Control::Manual), opener, 0, &[1, 34])?;
+        let mut prepared = add_chain_learning(shared_prepared(Manual), opener, 0, &[1, 34])?;
         for technique in &mut prepared.resources.actor_setup[0].techniques {
             if technique.action == opener {
                 technique.capabilities.family = Some(from);
@@ -875,9 +789,9 @@ fn adjacent_arte_grades_skip_their_direct_upgrade() -> Result<()> {
 
 #[test]
 fn resolved_local_and_assist_commands_reject_dormant_techniques() -> Result<()> {
-    let actor = ActorId(0);
+    let actor = PLAYER;
     let dormant = TechniqueId(1);
-    let mut battle = learning_chain_fixture(Control::Manual, 6)?;
+    let mut battle = learning_chain_fixture(Manual, 6)?;
     let before = battle.actors[0].tp;
     battle.step(player_arte(Some(dormant), [0; 2]))?;
     assert_eq!(battle.activity(actor), Activity::Idle);
@@ -885,15 +799,15 @@ fn resolved_local_and_assist_commands_reject_dormant_techniques() -> Result<()> 
 
     // Keep the command issuer manual and let the Auto recipient know only
     // arte 34. A stale assignment must not queue a prepared but unlearned arte.
-    let mut prepared = shared_prepared(Control::Auto);
+    let mut prepared = shared_prepared(Auto);
     let mut issuer = prepared.actors[0].clone();
-    issuer.control = Control::Manual;
+    issuer.control = Manual;
     issuer.control_slot = ControllerPort::Two;
     issuer.position[0] = -200.;
     prepared.actors[2] = issuer;
     prepared.resources.actor_setup[2] = prepared.resources.actor_setup[0].clone();
     prepared.targets[2] = ActorId(1);
-    let mut battle = add_chain_learning(prepared, crate::ActionKey(7), 6, &[34])?.finish()?;
+    let mut battle = add_chain_learning(prepared, ActionKey(7), 6, &[34])?.finish()?;
     let owner = ActorId(2);
     let mut cues = vec![];
     battle.consume_assist_input(owner, actor, dormant, &mut cues)?;
@@ -909,13 +823,12 @@ fn resolved_local_and_assist_commands_reject_dormant_techniques() -> Result<()> 
 
 #[test]
 fn learning_on_a_link_keeps_the_requested_technique_for_its_flash() -> Result<()> {
-    let actor = ActorId(0);
-    let requested = crate::ActionKey(7);
-    let learned = crate::ActionKey(9);
-    let mut battle =
-        add_chain_learning(shared_prepared(Control::Manual), requested, 0, &[1])?.finish()?;
+    let actor = PLAYER;
+    let requested = ActionKey(7);
+    let learned = ActionKey(9);
+    let mut battle = add_chain_learning(shared_prepared(Manual), requested, 0, &[1])?.finish()?;
     normal(&mut battle)?;
-    battle.step(player_buttons(false, true, false, [0; 2]))?;
+    battle.step(arte_input(1))?;
     until_age(&mut battle, 15)?;
     // The next learning roll succeeds after this fiftieth use.
     battle.random = crate::Random::new(17);
@@ -925,33 +838,28 @@ fn learning_on_a_link_keeps_the_requested_technique_for_its_flash() -> Result<()
         actor,
         action: requested
     }));
-    assert!(frame.cues.iter().any(|cue| matches!(cue,
-        Cue::Started { actor: owner, definition: Some(action), .. } if *owner == actor && *action == learned
-    )));
+    assert_cue!(frame.cues, Cue::Started { actor: owner, definition: Some(action), .. } if *owner == actor && *action == learned);
     Ok(())
 }
 
 #[test]
 fn rejected_or_interrupted_normal_chain_does_not_attempt_learning() -> Result<()> {
     for interrupt in [false, true] {
-        let mut battle = learning_chain_fixture(Control::Manual, 6)?;
+        let mut battle = learning_chain_fixture(Manual, 6)?;
         let old = normal(&mut battle)?;
         until_age(&mut battle, 15)?;
         if interrupt {
             battle.actors[0].hit_stop = 2;
-            battle.step(player_buttons(true, false, false, [80, 0]))?;
-            battle.step(BattleInput {
-                interrupt: vec![old],
-                ..Default::default()
-            })?;
+            battle.step(input([80, 0], true))?;
+            battle.step_interrupt(old)?;
             assert!(battle.sequence(&old).is_none());
         } else {
             battle.actors[0].equipment.normal_combo_limit = 1;
-            battle.step(player_buttons(true, false, false, [80, 0]))?;
+            battle.step(input([80, 0], true))?;
             assert_eq!(actor_sequence(&battle).0, old);
         }
         assert!(battle.technique_acquisitions().is_empty());
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
+        assert_eq!(battle.technique_uses(PLAYER, TechniqueId(1)), Some(49));
         assert_eq!(battle.actors[0].tp, 40);
     }
     Ok(())
@@ -959,60 +867,34 @@ fn rejected_or_interrupted_normal_chain_does_not_attempt_learning() -> Result<()
 
 #[test]
 fn buffered_normal_chain_starts_once_without_payment() -> Result<()> {
-    let mut battle = add_chain_learning(
-        shared_prepared(Control::Manual),
-        crate::ActionKey(7),
-        0,
-        &[1, 34],
-    )?
-    .finish()?;
-    let started = |cues: &[Cue]| {
-        cues.iter()
-            .filter_map(|cue| match cue {
-                Cue::Started {
-                    action,
-                    actor: ActorId(0),
-                    ..
-                } => Some(*action),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut frame = battle.step(player_buttons(true, false, false, [0; 2]))?;
-    for _ in 0..16 {
-        if !started(&frame.cues).is_empty() {
-            break;
-        }
-        frame = battle.step(BattleInput::default())?;
-    }
-    let initial = started(&frame.cues);
-    assert_eq!(
-        initial.len(),
-        1,
-        "the attack must start once within the admission bound"
-    );
-    assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(0));
+    let mut battle =
+        add_chain_learning(shared_prepared(Manual), ActionKey(7), 0, &[1, 34])?.finish()?;
+    let first = battle.drive_until(
+        17,
+        |_, visit| {
+            if visit == 0 {
+                input([0; 2], true)
+            } else {
+                BattleInput::default()
+            }
+        },
+        |_, frame| frame.started_actions(PLAYER).next().is_some(),
+    )?;
+    let initial: Vec<_> = first.started_actions(PLAYER).collect();
+    assert_eq!(initial.len(), 1, "expected one opening attack");
+    assert_eq!(actor_sequence(&battle).1.action, ActionKey(0));
     until_age(&mut battle, 1)?;
-    let mut chained = started(
-        &battle
-            .step(player_buttons(true, false, false, [80, 0]))?
-            .cues,
-    );
-    for _ in 0..32 {
-        chained.extend(started(&battle.step(BattleInput::default())?.cues));
-    }
-    assert_eq!(
-        chained.len(),
-        1,
-        "one buffered attack must start one successor"
-    );
+    let inputs = std::iter::once(input([80, 0], true))
+        .chain(std::iter::repeat_n(BattleInput::default(), 32));
+    let chained = battle.starts_during(PLAYER, inputs)?;
+    assert_eq!(chained.len(), 1, "expected one successor");
     assert!(battle.sequence(&initial[0]).is_none());
-    assert_eq!(actor_sequence(&battle).0, chained[0]);
-    assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(3));
+    assert_eq!(actor_sequence(&battle).0, chained[0].0);
+    assert_eq!(actor_sequence(&battle).1.action, ActionKey(3));
     assert_eq!(actor_sequence(&battle).1.target, ActorId(1));
 
     assert!(battle.technique_acquisitions().is_empty());
-    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
+    assert_eq!(battle.technique_uses(PLAYER, TechniqueId(1)), Some(49));
     assert_eq!(battle.actors[0].tp, 40);
     Ok(())
 }
@@ -1026,7 +908,7 @@ fn slasher_needs_super_blast_to_link_an_arte_past_the_third_normal() -> Result<(
         (4, false, false),
         (4, true, true),
     ] {
-        let mut prepared = shortcuts_prepared(Control::Manual);
+        let mut prepared = shortcuts_prepared(Manual);
         prepared.resources.actor_setup[0].battle_form = true;
         prepared.resources.actor_setup[0].arte_chain_limit = Some(3);
         prepared.actors[0].equipment.normal_combo_limit = 6;
@@ -1034,18 +916,17 @@ fn slasher_needs_super_blast_to_link_an_arte_past_the_third_normal() -> Result<(
         let mut battle = prepared.finish()?;
         let normals = [(0, Neutral), (80, Low), (0, Neutral), (80, Low)];
         for (x, kind) in normals.into_iter().take(count) {
-            battle.step(input([x, 0], true))?;
-            wait_for_action(&mut battle, crate::ActionKey(kind as usize))?;
+            battle.press_attack([x, 0], ActionKey(kind as usize))?;
         }
         let before = battle.actors[0].tp;
         until_age(&mut battle, 15)?;
-        let frame = battle.step(player_arte(Some(TechniqueId(1)), [0; 2]))?;
+        let frame = battle.step(arte_input(1))?;
         let link = Cue::TechniqueLinked {
-            actor: ActorId(0),
-            action: crate::ActionKey(7),
+            actor: PLAYER,
+            action: ActionKey(7),
         };
         assert_eq!(frame.cues.contains(&link), linked, "{count}, {super_blast}");
-        step_idle(&mut battle, 1)?;
+        battle.idle()?;
         assert_eq!(battle.actors[0].tp, before - if linked { 4 } else { 0 });
     }
     Ok(())
@@ -1063,13 +944,11 @@ fn rising_normal_buffers_a_grounded_press_until_the_airborne_link() -> Result<()
         if enabled {
             rule["buffer_aerial_input"] = json!(true);
         }
-        let mut prepared = prepared(Control::Manual);
-        let control = Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap());
+        let mut prepared = prepared(Manual);
+        let control = prepared.resources.control_mut(0);
         let rising = &mut control.normals[Rising as usize];
         *rising = NormalControl::bind(&serde_json::from_value(rule)?, rising.action);
-        let attack = crate::tests::attack_mut(Arc::make_mut(
-            &mut prepared.resources.actions.entries[Rising as usize],
-        ));
+        let attack = prepared.attack_mut(Rising as usize);
         attack.events.push((
             12,
             crate::AttackEvent::Move {
@@ -1078,11 +957,9 @@ fn rising_normal_buffers_a_grounded_press_until_the_airborne_link() -> Result<()
             },
         ));
         let mut battle = prepared.finish()?;
-        battle.step(player_buttons(true, false, false, [0, 80]))?;
-        wait_for_action(&mut battle, crate::ActionKey(Rising as usize))?;
+        battle.press_attack([0, 80], ActionKey(Rising as usize))?;
         assert!(!battle.actors[0].airborne());
-        battle.step(player_buttons(true, false, false, [0, -80]))?;
-        wait_for_action(&mut battle, crate::ActionKey(expected as usize))?;
+        battle.press_attack([0, -80], ActionKey(expected as usize))?;
         assert!(battle.actors[0].airborne());
     }
     Ok(())
@@ -1090,9 +967,8 @@ fn rising_normal_buffers_a_grounded_press_until_the_airborne_link() -> Result<()
 
 #[test]
 fn rising_normal_links_before_touchdown_and_counts_an_interrupted_link_on_landing() -> Result<()> {
-    let mut battle = shared_fixture(Control::Manual);
-    battle.step(player_buttons(true, false, false, [0, 80]))?;
-    wait_for_action(&mut battle, crate::ActionKey(NormalAttack::Rising as usize))?;
+    let mut battle = shared_fixture(Manual);
+    battle.press_attack([0, 80], ActionKey(NormalAttack::Rising as usize))?;
     until_age(&mut battle, 15)?;
     let owner = &mut battle.actors[0];
     owner.position[1] = 37.;
@@ -1106,16 +982,10 @@ fn rising_normal_links_before_touchdown_and_counts_an_interrupted_link_on_landin
         let frame = landing.step(player_buttons(attack, false, false, [0, -80]))?;
         assert_eq!(frame.actors[0].position[1], 0.);
         assert_eq!(landing.action_recovery_remaining(parent), Some(recovery));
-        assert!(!frame.cues.iter().any(|cue| matches!(
-            cue,
-            Cue::Started {
-                actor: ActorId(0),
-                ..
-            }
-        )));
+        assert!(frame.started_actions(PLAYER).next().is_none());
     }
 
-    battle.step(player_buttons(true, false, false, [0, -80]))?;
+    battle.step(input([0, -80], true))?;
     let (id, successor) = actor_sequence(&battle);
     assert_eq!(
         successor.normal,
@@ -1125,11 +995,11 @@ fn rising_normal_links_before_touchdown_and_counts_an_interrupted_link_on_landin
     let entry = battle.actors[0].position;
     assert_eq!(entry[1], 19.);
 
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     assert_eq!(battle.action_age(id), Some(1));
     assert_eq!(battle.actors[0].position, entry);
-    battle.step(BattleInput::default())?;
-    assert_eq!(battle.activity(ActorId(0)), Activity::Recovering);
+    battle.idle()?;
+    assert_eq!(battle.activity(PLAYER), Activity::Recovering);
     assert_eq!(battle.actors[0].position[1], 0.);
     Ok(())
 }
@@ -1137,11 +1007,11 @@ fn rising_normal_links_before_touchdown_and_counts_an_interrupted_link_on_landin
 #[test]
 fn sky_combo_allows_airborne_normals_to_continue_rising() -> Result<()> {
     for (mode, enabled, contact_age, expect_chain) in [
-        (Control::Manual, false, 14, false),
-        (Control::Manual, true, 14, true),
-        (Control::Auto, false, 14, false),
-        (Control::Auto, true, 14, true),
-        (Control::Auto, true, 16, false),
+        (Manual, false, 14, false),
+        (Manual, true, 14, true),
+        (Auto, false, 14, false),
+        (Auto, true, 14, true),
+        (Auto, true, 16, false),
     ] {
         let mut battle = shared_fixture(mode);
         battle.runtime[0]
@@ -1154,8 +1024,7 @@ fn sky_combo_allows_airborne_normals_to_continue_rising() -> Result<()> {
             .map(|technique| technique.action)
             .collect();
         battle.actors[0].equipment.combo_traits.sky_combo = enabled;
-        Arc::make_mut(battle.prepared.actor_setup[0].control.as_mut().unwrap()).normals
-            [NormalAttack::AerialSlash as usize]
+        battle.prepared.control_mut(0).normals[NormalAttack::AerialSlash as usize]
             .continuation
             .fallback = Some(NormalAttack::AerialThrust);
         let definition = battle.prepared.actor_setup[0]
@@ -1164,19 +1033,14 @@ fn sky_combo_allows_airborne_normals_to_continue_rising() -> Result<()> {
             .unwrap()
             .clone();
         battle.actors[0].position[1] = 400.;
-        battle.start_control_normal(
-            ActorId(0),
-            &definition,
-            NormalAttack::AerialSlash,
-            &mut vec![],
-        )?;
+        battle.start_control_normal(PLAYER, &definition, NormalAttack::AerialSlash, &mut vec![])?;
         let id = actor_sequence(&battle).0;
         until_age(&mut battle, contact_age)?;
         battle.actors[0].position[1] = 100.;
         battle.actors[0].movement.vertical = -9.;
-        battle.confirm_actor_contact(ActorId(0));
-        battle.step(player_buttons(true, false, false, [0; 2]))?;
-        battle.step(BattleInput::default())?;
+        battle.confirm_actor_contact(PLAYER);
+        battle.step(input([0; 2], true))?;
+        battle.idle()?;
         assert_eq!(
             battle.sequence(&id).is_none(),
             expect_chain,
@@ -1184,24 +1048,19 @@ fn sky_combo_allows_airborne_normals_to_continue_rising() -> Result<()> {
         );
         if expect_chain {
             let height = battle.actors[0].position[1];
-            battle.step(BattleInput::default())?;
+            battle.idle()?;
             assert_eq!(battle.actors[0].position[1], height);
-            battle.step(BattleInput::default())?;
+            battle.idle()?;
             assert!(battle.actors[0].movement.vertical > 0.);
             assert!(battle.actors[0].position[1] > height);
         }
-        battle.actors[0].control = Control::Manual;
-        for _ in 0..200 {
-            if battle.activity(ActorId(0)) == Activity::Idle {
-                break;
-            }
-            battle.step(BattleInput::default())?;
+        battle.actors[0].control = Manual;
+        if battle.activity(PLAYER) != Activity::Idle {
+            battle.idle_until(200, |battle, _| battle.activity(PLAYER) == Activity::Idle)?;
         }
-        assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
         assert_eq!(battle.actors[0].position[1], 0.);
-        battle.step(player_buttons(true, false, false, [0; 2]))?;
-        wait_for_action(&mut battle, crate::ActionKey(0))?;
-        battle.step(BattleInput::default())?;
+        battle.press_attack([0; 2], ActionKey(0))?;
+        battle.idle()?;
         assert_eq!(
             battle.actors[0].position[1], 0.,
             "a fresh grounded attack must not inherit aerial lift"
@@ -1215,19 +1074,19 @@ fn combo_force_retains_more_power_and_flash_protects_the_successor() -> Result<(
     for power in [100, 1] {
         let mut powers = Vec::new();
         for boosted in [false, true] {
-            let mut battle = shared_fixture(Control::Manual);
+            let mut battle = shared_fixture(Manual);
             battle.actors[0].equipment.combo_traits.flash = true;
             battle.actors[0].equipment.combo_traits.combo_force = boosted;
             let id = normal(&mut battle)?;
             battle.actors[0].attack_power = power;
-            battle.step(player_buttons(true, false, false, [0; 2]))?;
+            battle.step(input([0; 2], true))?;
             assert_eq!(battle.actors[0].attack_power, power);
             assert_eq!(
                 battle.actors[0].reaction.protection.mode,
                 crate::ProtectionMode::None
             );
             until_age(&mut battle, 15)?;
-            battle.step(BattleInput::default())?;
+            battle.idle()?;
             assert!(battle.sequence(&id).is_none());
             assert_eq!(
                 battle.actors[0].reaction.protection.mode,
@@ -1242,16 +1101,14 @@ fn combo_force_retains_more_power_and_flash_protects_the_successor() -> Result<(
 
 #[test]
 fn counter_combo_trait_allows_the_buffered_attack_to_continue() -> Result<()> {
-    let mut battle = shared_fixture(Control::Manual);
+    let mut battle = shared_fixture(Manual);
     let id = normal(&mut battle)?;
     battle.actors[0].control_ex_state.counter_active = true;
-    battle.step(player_buttons(true, false, false, [0; 2]))?;
-    until_age(&mut battle, 15)?;
-    battle.step(BattleInput::default())?;
+    press_for_link(&mut battle, input([0; 2], true), 15)?;
     assert!(battle.sequence(&id).is_some());
     assert_eq!(battle.actors[0].attack_power, 100);
     battle.actors[0].equipment.combo_traits.counter_combo = true;
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     assert!(battle.sequence(&id).is_none());
     assert!(battle.actors[0].attack_power < 100);
     Ok(())
@@ -1261,98 +1118,66 @@ fn counter_combo_trait_allows_the_buffered_attack_to_continue() -> Result<()> {
 fn landing_carries_only_techniques_still_waiting_for_the_aerial_chain_opening() -> Result<()> {
     for (jump_combo, technique, chain_at, successor, tp_cost) in [
         (false, false, 15, None, 0),
-        (true, false, 15, Some(crate::ActionKey(0)), 0),
+        (true, false, 15, Some(ActionKey(0)), 0),
         (false, true, 15, None, 0),
-        (false, true, 90, Some(crate::ActionKey(7)), 4),
+        (false, true, 90, Some(ActionKey(7)), 4),
     ] {
-        let mut prepared = shared_prepared(Control::Manual);
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
+        let mut prepared = shared_prepared(Manual);
+        let attack = prepared.attack_mut(5);
         attack.chain_at = Some(chain_at);
         let actor = &mut prepared.actors[0];
         actor.equipment.combo_traits.jump_combo = jump_combo;
 
         let mut battle = prepared.finish()?;
-        for _ in 0..12 {
-            battle.step(player_buttons(false, false, false, [0, 80]))?;
-            if battle.activity(ActorId(0)) == Activity::Jumping
-                && battle.actors()[0].position[1] > 0.1
-            {
-                break;
-            }
-        }
-        assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
-        assert!(battle.actors()[0].position[1] > 0.1);
-        let tp = battle.actors()[0].tp;
-        let mut started = false;
-        for update in 0..12 {
-            let frame = battle.step(player_buttons(update == 0, false, false, [0; 2]))?;
-            if frame.cues.iter().any(|cue| {
-                matches!(cue,
-                Cue::Started { actor: ActorId(0), action, .. }
-                    if battle.action_definition(*action) == Some(crate::ActionKey(5)))
-            }) {
-                started = true;
-                break;
-            }
-        }
-        assert!(started, "airborne normal never started");
+        battle.drive_until(
+            12,
+            |_, _| input([0, 80], false),
+            |battle, _| {
+                battle.activity(PLAYER) == Activity::Jumping && battle.actors[0].position[1] > 0.1
+            },
+        )?;
+        let tp = battle.actors[0].tp;
+        battle.drive_until(
+            12,
+            |_, visit| input([0; 2], visit == 0),
+            |battle, frame| {
+                frame
+                    .started_actions(PLAYER)
+                    .any(|action| battle.action_definition(action) == Some(ActionKey(5)))
+            },
+        )?;
 
-        let mut landed = false;
-        let mut successors = Vec::new();
-        for _ in 0..60 {
-            // Submit the assigned arte on the last airborne input visit.
-            let input = player_buttons(
-                false,
-                technique
-                    && battle.actors()[0].movement.vertical < 0.
-                    && battle.actors()[0].position[1] + battle.actors()[0].movement.vertical <= 0.1,
-                false,
-                [0; 2],
+        // Submit the assigned arte on the last airborne input visit.
+        let on_descent = |battle: &Battle, _| {
+            let owner = &battle.actors[0];
+            let dy = owner.movement.vertical;
+            let press = technique && dy < 0. && owner.position[1] + dy <= 0.1;
+            player_buttons(false, press, false, [0; 2])
+        };
+        let mut successors = vec![];
+        let landing = battle.drive_until(60, on_descent, |battle, frame| {
+            successors.extend(
+                frame
+                    .started_actions(PLAYER)
+                    .map(|id| battle.action_definition(id).unwrap()),
             );
-            let frame = battle.step(input)?;
-            for cue in &frame.cues {
-                if let Cue::Started {
-                    actor: ActorId(0),
-                    action,
-                    ..
-                } = cue
-                {
-                    successors.push(battle.action_definition(*action).unwrap());
-                }
-            }
-            if frame.actors[0].activity == Activity::Recovering || !successors.is_empty() {
-                assert!(
-                    frame.actors[0].position[1] <= 0.1,
-                    "successor started before landing"
-                );
-                landed = true;
-                break;
-            }
-        }
-        assert!(landed, "airborne normal never completed landing");
-        for update in 0..60 {
-            let frame = battle.step(player_buttons(
-                !technique && update == 0,
-                false,
-                false,
-                [0; 2],
-            ))?;
-            for cue in &frame.cues {
-                if let Cue::Started {
-                    actor: ActorId(0),
-                    action,
-                    ..
-                } = cue
-                {
-                    successors.push(battle.action_definition(*action).unwrap());
-                }
-            }
-        }
+            frame.actors[0].activity == Activity::Recovering || !successors.is_empty()
+        })?;
+        assert!(
+            landing.actors[0].position[1] <= 0.1,
+            "successor started before landing"
+        );
+        let inputs = (0..60).map(|visit| input([0; 2], !technique && visit == 0));
+        successors.extend(
+            battle
+                .starts_during(PLAYER, inputs)?
+                .into_iter()
+                .map(|(_, key)| key.unwrap()),
+        );
         assert_eq!(successors.as_slice(), successor.as_slice());
         assert_eq!(battle.actors()[0].tp, tp - tp_cost);
         if !technique && !jump_combo {
-            assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+            assert_eq!(battle.activity(PLAYER), Activity::Idle);
         }
     }
     Ok(())
@@ -1361,10 +1186,10 @@ fn landing_carries_only_techniques_still_waiting_for_the_aerial_chain_opening() 
 #[test]
 fn elemental_combo_checks_the_executed_family_and_repeated_attack() -> Result<()> {
     use crate::ArteFamily::{Advanced, Basic};
-    let actor = ActorId(0);
+    let actor = PLAYER;
     for form in [false, true] {
         for (command, ability_plus) in [(Advanced, false), (Basic, true)] {
-            let mut prepared = shared_prepared(Control::Manual);
+            let mut prepared = shared_prepared(Manual);
             let equipment = &mut prepared.actors[0].equipment;
             equipment.base_element = Some(crate::Element::Ice);
             equipment.combo_traits.ability_plus = ability_plus;
@@ -1386,9 +1211,7 @@ fn elemental_combo_checks_the_executed_family_and_repeated_attack() -> Result<()
             let old = martial(&mut battle, base.action)?;
             assert_eq!(actor_sequence(&battle).1.action, variant.action);
             let tp = battle.actors[0].tp;
-            battle.step(player_buttons(false, true, false, [0; 2]))?;
-            until_age(&mut battle, 3)?;
-            battle.step(BattleInput::default())?;
+            press_for_link(&mut battle, arte_input(1), 3)?;
             assert!(battle.sequence(&old).is_some(), "{form} {command:?}");
             assert_eq!(battle.actors[0].tp, tp);
             assert_eq!(battle.technique_uses(actor, base.catalogue), Some(50));
@@ -1403,73 +1226,29 @@ fn elemental_combo_checks_the_executed_family_and_repeated_attack() -> Result<()
 
 #[test]
 fn committed_family_chains_obey_ability_plus_and_super_chain() -> Result<()> {
-    for (actions, ability_plus, super_chain, last_allowed) in [
-        (
-            vec![crate::ActionKey(7), crate::ActionKey(7)],
-            true,
-            false,
-            false,
-        ),
-        (
-            vec![crate::ActionKey(7), crate::ActionKey(8)],
-            false,
-            false,
-            false,
-        ),
-        (
-            vec![crate::ActionKey(7), crate::ActionKey(8)],
-            true,
-            false,
-            true,
-        ),
-        (
-            vec![
-                crate::ActionKey(7),
-                crate::ActionKey(8),
-                crate::ActionKey(7),
-            ],
-            true,
-            false,
-            false,
-        ),
-        (
-            vec![crate::ActionKey(9), crate::ActionKey(10)],
-            false,
-            false,
-            false,
-        ),
-        (
-            vec![
-                crate::ActionKey(9),
-                crate::ActionKey(10),
-                crate::ActionKey(7),
-            ],
-            false,
-            true,
-            true,
-        ),
-    ] {
-        let mut prepared = shared_prepared(Control::Manual);
-        prepared.resources.actor_setup[0].techniques[1]
-            .capabilities
-            .family = Some(crate::ArteFamily::Basic);
-        prepared.resources.actor_setup[0].techniques[3]
-            .capabilities
-            .family = Some(crate::ArteFamily::Advanced);
+    let cases: &[(&[usize], bool, bool, bool)] = &[
+        (&[7, 7], true, false, false),
+        (&[7, 8], false, false, false),
+        (&[7, 8], true, false, true),
+        (&[7, 8, 7], true, false, false),
+        (&[9, 10], false, false, false),
+        (&[9, 10, 7], false, true, true),
+    ];
+    for &(actions, ability_plus, super_chain, last_allowed) in cases {
+        let mut prepared = shared_prepared(Manual);
+        let techniques = &mut prepared.resources.actor_setup[0].techniques;
+        techniques[1].capabilities.family = Some(crate::ArteFamily::Basic);
+        techniques[3].capabilities.family = Some(crate::ArteFamily::Advanced);
         let mut battle = prepared.finish()?;
         battle.actors[0].equipment.combo_traits.ability_plus = ability_plus;
         battle.actors[0].equipment.combo_traits.super_chain = super_chain;
-        martial(&mut battle, actions[0])?;
+        martial(&mut battle, ActionKey(actions[0]))?;
         for (index, &action) in actions.iter().enumerate().skip(1) {
+            let action = ActionKey(action);
             let old = actor_sequence(&battle).0;
             let tp = battle.actors[0].tp;
-            let id = battle
-                .learned_technique(ActorId(0), action)
-                .unwrap()
-                .catalogue;
-            battle.step(player_arte(Some(id), [0; 2]))?;
-            until_age(&mut battle, 3)?;
-            battle.step(BattleInput::default())?;
+            let id = battle.learned_technique(PLAYER, action).unwrap().catalogue;
+            press_for_link(&mut battle, player_arte(Some(id), [0; 2]), 3)?;
             let allowed = index + 1 < actions.len() || last_allowed;
             assert_eq!(battle.sequence(&old).is_none(), allowed, "{actions:?}");
             assert_eq!(battle.actors[0].tp, tp);

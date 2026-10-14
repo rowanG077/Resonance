@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::TechniqueId;
-use crate::{Actor, ActorId};
+use crate::{Actor, ActorAvailability, ActorId, Side};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -251,22 +251,22 @@ impl PreparedBattle {
         // Fix this difference at entry using the complete rosters.
         // Deaths and later support stat changes must not alter buff policy.
         let average_level = |side| {
-            let levels = self.actors.iter().filter(|actor| actor.side == side);
-            let count = levels.clone().count().max(1) as i32;
-            levels
-                .map(|actor| i32::from(actor.equipment.stats.level))
-                .sum::<i32>()
-                / count
+            let mut total = 0;
+            let mut count = 0;
+            for actor in self.actors.iter().filter(|actor| actor.side == side) {
+                total += i32::from(actor.equipment.stats.level);
+                count += 1;
+            }
+            total / count.max(1)
         };
-        self.resources.companion_level_advantage = (average_level(crate::Side::Party)
-            - average_level(crate::Side::Enemy))
-        .clamp(-8, 8) as i8;
+        self.resources.companion_level_advantage =
+            (average_level(Side::Party) - average_level(Side::Enemy)).clamp(-8, 8) as i8;
         self.validate_actions()?;
         self.validate_actor_setup()?;
         self.validate_escape()?;
         self.validate_actor_techniques()?;
         for (actor, setup) in self.actors.iter_mut().zip(&self.resources.actor_setup) {
-            if actor.availability == crate::ActorAvailability::Dead && !actor.airborne() {
+            if actor.availability == ActorAvailability::Dead && !actor.airborne() {
                 actor.reaction.defeat_pose = crate::death::DefeatPose::Grounded;
             }
             if setup.control.is_some() {
@@ -334,7 +334,7 @@ impl PreparedBattle {
         for (index, setup) in self.resources.actor_setup.iter().enumerate() {
             ensure!(
                 setup.companion.is_none()
-                    || self.actors[index].side == crate::Side::Party && setup.control.is_some(),
+                    || self.actors[index].side == Side::Party && setup.control.is_some(),
                 "companion policy needs a party actor with normal bindings"
             );
             ensure!(
@@ -376,28 +376,21 @@ impl PreparedBattle {
 
     pub(crate) fn validate_actor_special_guards(&self) -> Result<()> {
         for (index, setup) in self.resources.actor_setup.iter().enumerate() {
-            let Some(definition) = &setup.special_guard else {
+            let Some(definition) = setup.special_guard else {
                 continue;
             };
+            self.resources
+                .technique(ActorId(index as u8), definition)
+                .context("Special Guard has no prepared technique metadata")?;
             ensure!(
-                self.resources
-                    .technique(ActorId(index as u8), *definition)
-                    .is_some(),
-                "Special Guard has no prepared technique metadata"
-            );
-            let actor = &self.actors[index];
-
-            ensure!(
-                actor.side == crate::Side::Party,
+                self.actors[index].side == Side::Party,
                 "Special Guard requires a party actor"
             );
             ensure!(
                 self.resources
                     .actions
-                    .get(*definition)
-                    .is_some_and(|action| {
-                        matches!(&action.execution, crate::ActionExecution::Attack(_))
-                    }),
+                    .get(definition)
+                    .is_some_and(|action| matches!(action.execution, ActionExecution::Attack(_))),
                 "Special Guard action is not a prepared actor action"
             );
         }
@@ -435,17 +428,12 @@ impl PreparedBattle {
         random_seed: u64,
     ) -> Result<Self> {
         let (mut actors, actor_setup): (Vec<_>, Vec<_>) = participants.into_iter().unzip();
+        let actor_count = actors.len();
         ensure!(
-            !actors.is_empty()
-                && actors
-                    .iter()
-                    .filter(|a| a.side == crate::Side::Party)
-                    .count()
-                    <= crate::PARTY_CAPACITY
-                && actors.len() <= usize::from(u8::MAX) + 1,
+            (1..=usize::from(u8::MAX) + 1).contains(&actor_count)
+                && actors.iter().filter(|a| a.side == Side::Party).count() <= crate::PARTY_CAPACITY,
             "battle roster exceeds participant limits or is empty"
         );
-        let actor_count = actors.len();
         for actor in &mut actors {
             actor.reaction.contributor_hits.resize(actor_count, 0);
             actor.validate()?;
@@ -453,33 +441,30 @@ impl PreparedBattle {
                 actor.reaction.recoil.kind == crate::RecoilKind::Normal,
                 "initial actor recoil must be neutral"
             );
-            if actor.hp == 0 && actor.availability != crate::ActorAvailability::Absent {
-                actor.availability = crate::ActorAvailability::Dead;
+            if actor.hp == 0 && actor.availability != ActorAvailability::Absent {
+                actor.availability = ActorAvailability::Dead;
             }
         }
         crate::steering::return_position::initialize(&mut actors);
+        let first = |side| actors.iter().position(|actor| actor.side == side);
+        let (party, enemy) = (first(Side::Party), first(Side::Enemy));
+        let mut targets = Vec::with_capacity(actor_count);
         // Keep formation return positions, but place anchored stages before the
         // opening camera and models can expose a temporary spawn location.
-        for (actor, setup) in actors.iter_mut().zip(&actor_setup) {
+        for (index, (actor, setup)) in actors.iter_mut().zip(&actor_setup).enumerate() {
             if let Some(station) = setup.initial_station() {
                 actor.position = station.position;
                 actor.heading = station.heading;
             }
+            let opponent = match actor.side {
+                Side::Party => enemy,
+                Side::Enemy => party,
+            };
+            targets.push(ActorId(opponent.unwrap_or(index) as u8));
         }
         Ok(Self {
             unison: None,
-            targets: actors
-                .iter()
-                .enumerate()
-                .map(|(index, actor)| {
-                    ActorId(
-                        actors
-                            .iter()
-                            .position(|a| a.side != actor.side)
-                            .unwrap_or(index) as u8,
-                    )
-                })
-                .collect(),
+            targets,
             technique_learning_members: Vec::new(),
             camera: None,
             entry_remaining: 0,
@@ -514,11 +499,15 @@ impl PreparedBattle {
 }
 
 impl BattleResources {
-    pub fn special_guard(&self, actor: ActorId) -> Option<crate::ActionKey> {
-        self.actor_setup
-            .get(actor.index())
-            .and_then(|setup| setup.special_guard.as_ref())
-            .copied()
+    pub fn special_guard(&self, actor: ActorId) -> Option<ActionKey> {
+        self.actor_setup.get(actor.index())?.special_guard
+    }
+
+    pub(crate) fn special_guard_technique(
+        &self,
+        actor: ActorId,
+    ) -> Option<&crate::PreparedTechnique> {
+        self.technique(actor, self.special_guard(actor)?)
     }
 }
 

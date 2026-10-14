@@ -2634,7 +2634,7 @@ impl Assets {
                 .iter_mut()
                 .find(|bank| bank.resource() == resource)
             {
-                bank.bind_weapon_models(model_slot, ids[slot], WeaponSlot(0), variants);
+                bank.bind_weapon_models(model_slot, ids[slot], WeaponSlot(0), Arc::new(variants));
             }
         }
         if self.enemies.settings.entry_voice && self.events.is_none() {

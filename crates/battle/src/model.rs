@@ -2799,7 +2799,7 @@ pub(crate) fn world_at(actor: &Actor, position: [f32; 3]) -> Matrix {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod player_tests;

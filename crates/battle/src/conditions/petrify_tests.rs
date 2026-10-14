@@ -1,15 +1,12 @@
+use crate::conditions::Condition;
 use crate::conditions::{Buff, Conditions, Cure, Layers};
-use crate::conditions::{Condition, ConditionSet};
-use crate::{Actor, ActorId, Battle, BattleInput, Side};
+use crate::{Actor, ActorId, Battle, Side};
 use anyhow::Result;
 
 fn stone() -> Actor {
     let mut actor = crate::tests::actor(Side::Party);
     actor.availability = crate::ActorAvailability::Petrified;
-    actor.conditions = Conditions::new(Layers {
-        base: ConditionSet::of(&[Condition::Petrified]),
-        ..Default::default()
-    });
+    actor.conditions = Conditions::from_base(Condition::Petrified.into());
     actor
 }
 
@@ -37,13 +34,10 @@ fn petrification_holds_conditions_while_body_settles() -> Result<()> {
     actor.movement.braking = 0.75;
     actor.hit_stop = 2;
     actor.reaction.protection.item();
-    actor
-        .conditions
-        .prepare_buff(Buff::Flare, false)
-        .commit(actor);
+    actor.grant(Buff::Flare);
     let conditions = actor.conditions.clone();
     let seed = battle.random.state();
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     let actor = &battle.actors[0];
     assert_eq!(actor.position, [12., 3., 0.]);
     assert_eq!(actor.movement.forward, 2.);
@@ -57,7 +51,7 @@ fn petrification_holds_conditions_while_body_settles() -> Result<()> {
 
     battle.actors[0].position[1] = 0.;
     battle.actors[0].movement.vertical = -1.;
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     assert_eq!(battle.actors[0].position[1], 0.);
     assert_eq!(battle.actors[0].movement.forward, 1.25);
     assert_eq!(battle.actors[0].movement.vertical, 0.);
@@ -68,8 +62,8 @@ fn petrification_holds_conditions_while_body_settles() -> Result<()> {
 fn cure_keeps_intrinsic_stone_separate_from_mutable_conditions() -> Result<()> {
     let mut battle = battle();
     battle.actors[0].conditions = Conditions::new(Layers {
-        base: ConditionSet::of(&[Condition::Petrified]),
-        intrinsic: ConditionSet::of(&[Condition::Petrified]),
+        base: Condition::Petrified.into(),
+        intrinsic: Condition::Petrified.into(),
         ..Default::default()
     });
     battle.apply_cure(ActorId(0), Cure::All, &mut vec![]);
@@ -77,9 +71,9 @@ fn cure_keeps_intrinsic_stone_separate_from_mutable_conditions() -> Result<()> {
     assert!(battle.actors[0].conditions.base().is_empty());
     assert_eq!(
         battle.actors[0].conditions.effective(),
-        ConditionSet::of(&[Condition::Petrified])
+        Condition::Petrified.into()
     );
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
 
     Ok(())
 }
@@ -92,11 +86,10 @@ fn petrified_actor_publishes_current_body_after_physics() -> Result<()> {
     owner.movement.forward = 2.;
     owner.body.collider = Some(crate::Collider::sphere(10.));
 
-    let mut enemy = crate::tests::actor(Side::Enemy);
+    let mut enemy = crate::tests::actor_with_collider(Side::Enemy, 10.);
     enemy.position = [400., 0., 0.];
-    enemy.body.collider = Some(crate::Collider::sphere(10.));
     let mut battle = crate::tests::prepare_actors(vec![owner, enemy], 19).finish()?;
-    battle.step(BattleInput::default())?;
+    battle.idle()?;
     assert_eq!(battle.actors[0].target_center()[0], 12.);
     assert_eq!(battle.actors[0].position[0], 12.);
     crate::tests::assert_close(battle.body_gap(ActorId(0), ActorId(1)), 368., 0.001);
@@ -114,23 +107,13 @@ fn self_cure_restores_availability_and_idle_recovery_during_updates() -> Result<
     actor.tp = actor.equipment.max_tp - 1;
     battle.runtime[0].recovery.self_cure_updates = 299;
     battle.runtime[0].recovery.idle_updates = 119;
-    let frame = battle.step(BattleInput::default())?;
+    let frame = battle.idle()?;
     let actor = &frame.actors[0];
     assert!(actor.available());
     assert!(!actor.conditions.base().contains(Condition::Petrified));
-    assert!(
-        frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, crate::Cue::SelfCured { .. }))
-    );
-    assert!(
-        frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, crate::Cue::Recovered { .. }))
-    );
-    battle.step(BattleInput::default())?;
+    assert!(frame.has_cue(|cue| matches!(cue, crate::Cue::SelfCured { .. })));
+    assert!(frame.has_cue(|cue| matches!(cue, crate::Cue::Recovered { .. })));
+    battle.idle()?;
 
     Ok(())
 }
