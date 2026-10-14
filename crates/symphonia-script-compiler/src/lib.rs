@@ -2,6 +2,7 @@
 //! world; native signatures are supplied by the same declarations used by hosts.
 mod compile;
 mod format;
+pub mod scenario;
 mod syntax;
 
 use std::collections::BTreeMap;
@@ -12,24 +13,32 @@ pub use format::format;
 /// A source module's execution host, declared before its imports and definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptKind {
+    Assets,
     Field,
     Model,
     Library,
+    /// Readable original-game bytecode, retaining the legacy memory/native ABI.
+    Scenario,
 }
 
 impl std::fmt::Display for ScriptKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Assets => "assets",
             Self::Field => "field",
             Self::Model => "model",
             Self::Library => "library",
+            Self::Scenario => "scenario",
         })
     }
 }
 
-/// Read and validate the required leading `script field|model|library;` header.
+/// Read the required leading `script field|model|library|scenario;` header.
 pub fn script_kind(module: &str, source: &str) -> Result<ScriptKind, Diagnostic> {
-    syntax::parse(module, source).map(|module| module.kind)
+    let tokens = syntax::lex(module, source)?;
+    Ok(syntax::Cursor::new(&tokens)
+        .authored_entry()?
+        .map_or(ScriptKind::Scenario, |module| module.kind))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,13 +72,7 @@ impl SourceResolver for BTreeMap<String, String> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AssetReference {
-    /// Scalar passed to natives; resolves through this compiled module's bank.
-    pub index: u32,
-    pub kind: String,
-    pub path: String,
-}
+pub use symphonia_script::authored::AssetDeclaration as AssetReference;
 #[derive(Debug)]
 pub struct Compilation {
     pub kind: ScriptKind,
@@ -77,6 +80,8 @@ pub struct Compilation {
     pub assets: Vec<AssetReference>,
     /// Exact transitive source inputs, useful for preparation-cache invalidation.
     pub sources: BTreeMap<String, String>,
+    /// Original-VM binary for a scenario module; authored modules use their IR.
+    pub scenario_bytes: Option<std::sync::Arc<[u8]>>,
 }
 
 /// Resolve a source graph, type-check it and produce an immutable VM program.
@@ -86,7 +91,39 @@ pub fn compile(
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
 ) -> Result<Compilation, Diagnostic> {
-    compile::compile(entry_module, sources, natives)
+    let Some(source) = sources.source(entry_module) else {
+        return compile::compile(entry_module, sources, natives, None);
+    };
+    let tokens = syntax::lex(entry_module, source)?;
+    let mut input = syntax::Cursor::new(&tokens);
+    if let Some(module) = input.authored_entry()? {
+        drop(tokens);
+        return compile::compile(entry_module, sources, natives, Some((source, module)));
+    }
+    let mut inputs = BTreeMap::from([(entry_module.into(), source.into())]);
+    let definitions = scenario::Definitions::read(|module| {
+        let source = sources.source(module)?;
+        inputs.insert(module.into(), source.into());
+        Some(source)
+    })?;
+    let (program, analysis) = scenario::compile_body(input, &definitions)?;
+    Ok(Compilation {
+        kind: ScriptKind::Scenario,
+        program,
+        assets: Vec::new(),
+        sources: inputs,
+        scenario_bytes: Some(analysis.data),
+    })
+}
+
+/// Compile a pure transformation using the same grammar, checker and VM as authored scripts.
+pub fn compile_assets(
+    module: &str,
+    sources: &impl SourceResolver,
+    graph: &symphonia_script::schema::Graph,
+    root: symphonia_script::schema::TypeId,
+) -> Result<Compilation, Diagnostic> {
+    compile::compile_assets(module, sources, graph, root)
 }
 
 /// Check performs the same validation as compilation, without retaining output.
