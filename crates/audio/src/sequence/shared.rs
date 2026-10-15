@@ -261,6 +261,9 @@ pub(crate) struct EffectVoice {
     lease: Lease,
 }
 impl EffectVoice {
+    pub(crate) fn chance(&self, percent: u8) -> bool {
+        self.control.below(100) < u16::from(percent)
+    }
     pub(crate) fn active(&self) -> bool {
         self.control.owns(self.lease)
     }
