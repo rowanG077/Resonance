@@ -44,12 +44,16 @@ impl Silence {
             crate::reverb::validate_parameters(parameters)?;
         }
         Ok(Recording {
-            pcm: Vec::new(),
-            frames: self.frames as usize,
-            channels: 2,
-            rate: self.sample_rate,
+            audio: Samples {
+                pcm: Vec::new(),
+                frames: self.frames as usize,
+                channels: 2,
+                rate: self.sample_rate,
+            },
+            alternatives: Vec::new(),
             repeat: None,
             gain: 1.,
+            start_centered: false,
             sends: [0.; 2],
             release_frames: (5 * u64::from(SOURCE_RATE)).div_ceil(1000),
             reverbs,
@@ -57,21 +61,33 @@ impl Silence {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Loop {
     pub start_frame: u32,
     pub end_frame: u32,
 }
 
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+/// Try these recordings in order before falling back to the wave's own audio.
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Alternative {
+    pub chance_percent: u8,
+    pub audio: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Wave {
     pub audio: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<Alternative>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub repeat: Option<Loop>,
     #[serde(default = "unit")]
     pub gain: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_centered: bool,
     #[serde(default)]
     pub sends: [f32; 2],
     #[serde(default = "release_ms")]
@@ -93,14 +109,7 @@ impl Definition {
     ) -> Result<Self> {
         crate::package::relative_path(path)?;
         if path.ends_with(".flac") {
-            Ok(Self::Wave(Wave {
-                audio: path.into(),
-                repeat: None,
-                gain: 1.,
-                sends: [0.; 2],
-                release_ms: 5,
-                reverbs: None,
-            }))
+            Ok(Self::Wave(Wave::new(path.into())))
         } else {
             ensure!(
                 path.ends_with(".jsonc"),
@@ -168,7 +177,15 @@ impl From<Arc<Prepared>> for Prepared {
 impl Prepared {
     /// Silent timing placeholders also use the wave player.
     pub fn is_recording(&self) -> bool {
-        matches!(self, Self::Wave(wave) if !wave.pcm.is_empty())
+        matches!(self, Self::Wave(wave) if !wave.audio.pcm.is_empty())
+    }
+
+    /// Resolve the play request once. Later pan commands use their own value.
+    pub fn initial_pan(&self, requested: u8) -> u8 {
+        match self {
+            Self::Wave(wave) if wave.start_centered => 64,
+            _ => requested,
+        }
     }
 
     pub fn reverbs(&self) -> [[f32; 5]; 2] {
@@ -185,24 +202,41 @@ impl Prepared {
     }
 }
 
-pub struct Recording {
+struct Samples {
     pcm: Vec<f32>,
     frames: usize,
     channels: usize,
     rate: u32,
+}
+pub struct Recording {
+    audio: Samples,
+    alternatives: Vec<(u8, Samples)>,
     repeat: Option<Loop>,
     gain: f32,
+    start_centered: bool,
     sends: [f32; 2],
     release_frames: u64,
     reverbs: [[f32; 5]; 2],
 }
 impl Wave {
+    pub fn new(audio: String) -> Self {
+        Self {
+            audio,
+            alternatives: Vec::new(),
+            repeat: None,
+            gain: unit(),
+            start_centered: false,
+            sends: [0.; 2],
+            release_ms: release_ms(),
+            reverbs: None,
+        }
+    }
+
     fn prepare(
         self,
         environment: Option<[[f32; 5]; 2]>,
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
     ) -> Result<Recording> {
-        crate::package::relative_path(&self.audio)?;
         ensure!(
             self.gain.is_finite()
                 && (0.0..=4.0).contains(&self.gain)
@@ -224,37 +258,74 @@ impl Wave {
         for parameters in reverbs {
             crate::reverb::validate_parameters(parameters)?;
         }
-        let bytes = read(&self.audio, MAX_FLAC_BYTES)
-            .with_context(|| format!("recorded effect {}", self.audio))?;
+        ensure!(
+            self.alternatives.len() <= 255
+                && self
+                    .alternatives
+                    .iter()
+                    .all(|a| (1..100).contains(&a.chance_percent)),
+            "invalid recorded effect alternatives"
+        );
+        // The decoded budget belongs to the whole cue, including every possible take.
+        let mut remaining = MAX_SAMPLES;
+        let mut load = |path: &str| {
+            let audio = Samples::read(path, self.repeat, remaining, read)?;
+            remaining -= audio.pcm.len();
+            Ok::<_, anyhow::Error>(audio)
+        };
+        let audio = load(&self.audio)?;
+        let alternatives = self
+            .alternatives
+            .iter()
+            .map(|a| Ok((a.chance_percent, load(&a.audio)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Recording {
+            audio,
+            alternatives,
+            repeat: self.repeat,
+            gain: self.gain,
+            start_centered: self.start_centered,
+            sends: self.sends,
+            release_frames: (u64::from(self.release_ms) * u64::from(SOURCE_RATE)).div_ceil(1000),
+            reverbs,
+        })
+    }
+}
+
+impl Samples {
+    fn read(
+        path: &str,
+        repeat: Option<Loop>,
+        remaining: usize,
+        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
+    ) -> Result<Self> {
+        crate::package::relative_path(path)?;
+        let bytes =
+            read(path, MAX_FLAC_BYTES).with_context(|| format!("recorded effect {path}"))?;
         ensure!(
             bytes.len() <= MAX_FLAC_BYTES,
             "recorded effect exceeds read budget"
         );
         let reader = crate::flac::Reader::from_bytes(&bytes)
-            .with_context(|| format!("decode effect {}", self.audio))?;
+            .with_context(|| format!("decode effect {path}"))?;
         let spec = reader.format();
         let frames = spec.frames;
         let pcm = reader
-            .decode(MAX_SAMPLES)?
+            .decode(remaining)?
             .into_iter()
             .map(|sample| f32::from(sample) / 32768.)
             .collect();
-        if let Some(repeat) = self.repeat {
+        if let Some(repeat) = repeat {
             ensure!(
                 repeat.start_frame < repeat.end_frame && repeat.end_frame <= frames,
                 "effect loop exceeds the current FLAC frame count"
             );
         }
-        Ok(Recording {
+        Ok(Self {
             pcm,
             frames: frames as usize,
             channels: usize::from(spec.channels),
             rate: spec.sample_rate,
-            repeat: self.repeat,
-            gain: self.gain,
-            sends: self.sends,
-            release_frames: (u64::from(self.release_ms) * u64::from(SOURCE_RATE)).div_ceil(1000),
-            reverbs,
         })
     }
 }
@@ -288,6 +359,13 @@ impl Stream {
                         state.started = true;
                         state.voice = stream.synth.effect_voice(controls[0].priority.unwrap_or(0));
                         state.finished = state.voice.is_none();
+                        if let Some(voice) = &state.voice {
+                            state.alternative = stream
+                                .recording
+                                .alternatives
+                                .iter()
+                                .position(|(chance, _)| voice.chance(*chance));
+                        }
                     }
                     if let Some(voice) = &state.voice {
                         voice.priority(controls[0].priority.unwrap_or(0));
@@ -347,6 +425,7 @@ pub struct WaveStream {
 }
 struct WaveState {
     position: u64,
+    alternative: Option<usize>,
     controls: [LiveControls; CONTROLS_PER_BLOCK],
     voice: Option<EffectVoice>,
     started: bool,
@@ -360,6 +439,7 @@ impl Default for WaveState {
     fn default() -> Self {
         Self {
             position: 0,
+            alternative: None,
             controls: [LiveControls::default(); CONTROLS_PER_BLOCK],
             voice: None,
             started: false,
@@ -420,7 +500,10 @@ impl WaveStream {
             }
         }
         let index = (state.position / denominator) as usize;
-        let frames = self.recording.frames;
+        let audio = state
+            .alternative
+            .map_or(&self.recording.audio, |i| &self.recording.alternatives[i].1);
+        let frames = audio.frames;
         if index >= frames {
             state.finished = true;
             state.last = None;
@@ -433,22 +516,22 @@ impl WaveStream {
         };
         let fraction = (state.position % denominator) as f32 / SOURCE_RATE as f32;
         let pcm = std::array::from_fn::<_, 2, _>(|channel| {
-            if self.recording.pcm.is_empty() {
+            if audio.pcm.is_empty() {
                 return 0.;
             }
-            let channel = channel.min(self.recording.channels - 1);
-            let a = self.recording.pcm[index * self.recording.channels + channel];
-            let b = self.recording.pcm[next * self.recording.channels + channel];
+            let channel = channel.min(audio.channels - 1);
+            let a = audio.pcm[index * audio.channels + channel];
+            let b = audio.pcm[next * audio.channels + channel];
             a + (b - a) * fraction
         });
-        state.position += u64::from(self.recording.rate);
+        state.position += u64::from(audio.rate);
         let pan = controls.pan.unwrap_or(64);
         let pan = if pan <= 64 {
             f32::from(pan) / 128.
         } else {
             0.5 + f32::from(pan - 64) / 126.
         };
-        let gains = if self.recording.channels == 1 {
+        let gains = if audio.channels == 1 {
             [
                 (pan * std::f32::consts::FRAC_PI_2).cos(),
                 (pan * std::f32::consts::FRAC_PI_2).sin(),
