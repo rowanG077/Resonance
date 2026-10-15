@@ -1,12 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::BTreeMap, fs, sync::Arc};
 use symphonia_script::authored::{NativeDeclaration, Type};
 use symphonia_script_compiler::{ScriptKind, SourceResolver};
 use symphonia_script_tools::{PreparationCache, SourceTree, run};
@@ -105,53 +97,35 @@ fn cache_invalidates_native_signatures_and_new_source_shadowing_native_imports()
     assert!(cache.prepare(["main"], &sources, API).is_err());
 }
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "symphonia-script-tools-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn args(&self, command: &[&str]) -> Vec<String> {
-        command
-            .iter()
-            .map(|arg| arg.to_string())
-            .chain([self.0.to_str().unwrap().into()])
-            .collect()
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn args(command: &[&str], directory: &tempfile::TempDir) -> Vec<String> {
+    command
+        .iter()
+        .map(|arg| arg.to_string())
+        .chain([directory.path().to_str().unwrap().into()])
+        .collect()
 }
 
 #[test]
 fn source_snapshot_and_cli_preserve_comments_and_report_bad_formatting() {
-    let directory = Directory::new();
-    fs::create_dir(directory.0.join("field")).unwrap();
-    let path = directory.0.join("field/start.sym");
+    let directory = tempfile::tempdir().unwrap();
+    fs::create_dir(directory.path().join("field")).unwrap();
+    let path = directory.path().join("field/start.sym");
     let original =
         "// Comment café\nscript field;\npub fn start(){/* keep 日本語 */let value = 1;}";
     fs::write(&path, original).unwrap();
-    let tree = SourceTree::load(&directory.0).unwrap();
+    let tree = SourceTree::load(directory.path()).unwrap();
     assert_eq!(tree.modules().collect::<Vec<_>>(), ["field::start"]);
     fs::write(&path, "broken").unwrap();
     assert_eq!(tree.source("field::start"), Some(original));
     fs::write(&path, original).unwrap();
     let mut output = Vec::new();
-    assert!(run(directory.args(&["fmt", "--check"]), &[], &mut output).is_err());
-    run(directory.args(&["fmt"]), &[], &mut output).unwrap();
+    assert!(run(args(&["fmt", "--check"], &directory), &[], &mut output).is_err());
+    run(args(&["fmt"], &directory), &[], &mut output).unwrap();
     let formatted = fs::read_to_string(&path).unwrap();
     assert!(formatted.contains("// Comment café"));
     assert!(formatted.contains("/* keep 日本語 */"));
-    run(directory.args(&["fmt", "--check"]), &[], &mut output).unwrap();
-    let mut check = directory.args(&["check"]);
+    run(args(&["fmt", "--check"], &directory), &[], &mut output).unwrap();
+    let mut check = args(&["check"], &directory);
     check.push("field::start".into());
     run(check, &[], &mut output).unwrap();
     output.clear();
@@ -165,13 +139,13 @@ fn source_snapshot_and_cli_preserve_comments_and_report_bad_formatting() {
 
 #[test]
 fn filesystem_resolver_rejects_non_identifier_paths() {
-    let directory = Directory::new();
+    let directory = tempfile::tempdir().unwrap();
     fs::write(
-        directory.0.join("not-an-id.sym"),
+        directory.path().join("not-an-id.sym"),
         "script field; pub fn main() {}",
     )
     .unwrap();
-    assert!(SourceTree::load(&directory.0).is_err());
+    assert!(SourceTree::load(directory.path()).is_err());
 }
 
 #[test]
@@ -211,17 +185,17 @@ fn standard_sources_reserve_the_namespace_without_implicit_fallback() {
 
 #[test]
 fn editable_project_discovery_skips_standard_library_bytes() {
-    let directory = Directory::new();
-    fs::create_dir(directory.0.join("std")).unwrap();
-    fs::write(directory.0.join("std/flags.sym"), [0xff]).unwrap();
-    fs::write(directory.0.join("std.sym"), [0xff]).unwrap();
-    fs::write(directory.0.join("standard.sym"), "script library;").unwrap();
-    let project = SourceTree::load_project(&directory.0).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    fs::create_dir(directory.path().join("std")).unwrap();
+    fs::write(directory.path().join("std/flags.sym"), [0xff]).unwrap();
+    fs::write(directory.path().join("std.sym"), [0xff]).unwrap();
+    fs::write(directory.path().join("standard.sym"), "script library;").unwrap();
+    let project = SourceTree::load_project(directory.path()).unwrap();
     assert_eq!(project.modules().collect::<Vec<_>>(), ["standard"]);
-    assert!(SourceTree::load(&directory.0).is_err());
-    fs::write(directory.0.join("std/flags.sym"), "script library;").unwrap();
-    fs::write(directory.0.join("std.sym"), "script library;").unwrap();
-    let authored = SourceTree::load(&directory.0).unwrap();
+    assert!(SourceTree::load(directory.path()).is_err());
+    fs::write(directory.path().join("std/flags.sym"), "script library;").unwrap();
+    fs::write(directory.path().join("std.sym"), "script library;").unwrap();
+    let authored = SourceTree::load(directory.path()).unwrap();
     assert_eq!(
         authored.modules().collect::<Vec<_>>(),
         ["standard", "std", "std::flags"]
@@ -230,9 +204,9 @@ fn editable_project_discovery_skips_standard_library_bytes() {
 
 #[test]
 fn cli_checks_declaration_only_library_catalogues_and_rejects_bad_values() {
-    let directory = Directory::new();
-    let path = directory.0.join("catalogue.sym");
-    let mut args = directory.args(&["check"]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalogue.sym");
+    let mut args = args(&["check"], &directory);
     args.push("catalogue".into());
     let mut output = Vec::new();
     fs::write(&path, "script library; pub const Tail: i32 = 147;").unwrap();

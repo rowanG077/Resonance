@@ -6,6 +6,27 @@ use std::{
 };
 use symphonia_script_compiler::SourceResolver;
 
+pub(crate) fn reject_symlinks(path: &Path) -> Result<(), Error> {
+    let mut current = PathBuf::new();
+    for part in path.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::SourcePath(current));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(Error::Io {
+                    path: current,
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Keep the cooked standard library separate from a source project's modules.
 pub struct StandardSources<'a> {
     pub project: &'a dyn SourceResolver,
@@ -43,6 +64,7 @@ impl SourceTree {
     }
 
     fn read(root: &Path, project_only: bool) -> Result<Self, Error> {
+        reject_symlinks(root)?;
         let root = fs::canonicalize(root).map_err(|source| Error::Io {
             path: root.into(),
             source,
@@ -60,20 +82,21 @@ impl SourceTree {
                     source,
                 })?;
                 let path = entry.path();
+                let kind = entry.file_type().map_err(|source| Error::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if kind.is_symlink() {
+                    return Err(Error::SourcePath(path));
+                }
                 if project_only
                     && path.parent() == Some(root.as_path())
                     && matches!(entry.file_name().to_str(), Some("std" | "std.sym"))
                 {
                     continue;
                 }
-                let kind = entry.file_type().map_err(|source| Error::Io {
-                    path: path.clone(),
-                    source,
-                })?;
                 if kind.is_dir() {
                     pending.push(path);
-                } else if kind.is_symlink() {
-                    return Err(Error::SourcePath(path));
                 } else if path.extension().is_some_and(|ext| ext == "sym") {
                     if !kind.is_file() {
                         return Err(Error::SourcePath(path));

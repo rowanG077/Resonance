@@ -84,7 +84,10 @@ fn main() -> anyhow::Result<()> {
                 let selected = host.or(match kind {
                     ScriptKind::Field => Some(Host::Field),
                     ScriptKind::Model => Some(Host::Model),
-                    ScriptKind::Library => None,
+                    ScriptKind::Library | ScriptKind::Scenario => None,
+                    ScriptKind::Assets => anyhow::bail!(
+                        "asset patch '{module}' requires its Rust metadata schema and inherited document or Library context; patches are checked when the containing filesystem mod is loaded. --assets here supplies standard script modules, not a patch target"
+                    ),
                 });
                 anyhow::ensure!(
                     !matches!(
