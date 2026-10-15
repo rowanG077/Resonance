@@ -5450,6 +5450,8 @@ dependencies = [
 name = "symphonia-script-tools"
 version = "0.7.0"
 dependencies = [
+ "resonance-script-content",
+ "symphonia-constants",
  "symphonia-script",
  "symphonia-script-compiler",
  "tempfile",
