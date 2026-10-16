@@ -137,7 +137,7 @@ Duration conversions and arithmetic reject negative results immediately, before
 the value can reach a comparison, return or native call. Integer overflow and
 division by zero remain explicit faults.
 
-Entry arguments supplied by Rust or `fields.json` are checked before activation,
+Entry arguments supplied by Rust or field metadata are checked before activation,
 including scalar domains inside records, arrays and selected enum/option payloads.
 Booleans must be `0` or `1`, ticks cannot be negative, and float bit patterns must
 be finite. Invalid tags, message resources and nonzero inactive payload padding
@@ -303,41 +303,42 @@ includes the module, task and arguments.
 
 ### Running authored field entries
 
-Start the game with `--scripts ROOT` to enable editable field bindings. The
-directory contains `.sym` modules and a `fields.json` mapping field IDs to entry
-tasks. For example, place the field script above in
-`local/events/field/start.sym` and create `local/events/fields.json`:
+Field entries use ordinary content mod layers. Put the script above at
+`my-mod/scripts/field/start.sym` and add an `entry` binding to the selected field's
+`field.jsonc`, or preserve its other settings with an adjacent `field.patch.sym`:
 
-```json
-{
-  "330": {
-    "module": "field::start",
-    "task": "start",
-    "on": "arrival"
-  }
+```rust
+script assets;
+use assets::Field;
+
+pub fn patch(original: Field) -> Field {
+    let mut field = original;
+    field.entry = Some(Field::EntryTask {
+        module: "field::start",
+        task: "start",
+        arguments: [],
+        on: Field::EntryWhen::Arrival,
+    });
+    return field;
 }
 ```
 
-```sh
-cargo run -p resonance -- --scripts local/events --silent
-```
+Enable the directory with `--mod my-mod`. `arrival` (the default) runs once
+after arriving from another field; `entry` also runs after restoring a save.
+Both wait for the first player-controlled update after presentation is ready.
+The event owns foreground control while it runs, and saves are unavailable
+while it is queued or active. Omit `entry` to leave that field without an
+optional entry task.
 
-`arrival` (the default) runs once after arriving from another field; `entry` also
-runs after restoring a save. Both wait for the first player-controlled update
-after presentation is ready. The event owns foreground control while it runs,
-and saves are unavailable while it is queued or active.
-
-Field preparation rereads bindings and sources, including field revisits and
-save restores. Unchanged programs reuse the compiler cache; active tasks retain
-their original immutable generation. Compilation or missing-glyph errors block
-the replacement rather than falling back to old scripts. Message literals and
-typed substitutions are checked against the field's prepared font. Substitution
-checks cover item/character labels, the supported rename alphabet, and signed
-integer digits, including values selected on a later execution branch. Static
-asset references must already belong
-to its prepared inventory; authoring scripts does not load new graphics during
-play. Omitting `--scripts` disables optional authored field entries. Built-in
-model behaviors still load from the cooked `scripts/` directory.
+The field binding, entry modules and `scripts/std/` imports come from one
+captured library snapshot. Restart after editing to admit the new layers; active
+tasks retain their prepared generation. Unchanged programs reuse the compiler
+cache. Compilation, argument-type and missing-glyph errors fail preparation.
+Message literals and typed substitutions are checked against the field's prepared
+font, including item/character labels, the rename alphabet, signed integer digits
+and branches not reached during the current playthrough. Declared resource
+arguments validate against the final namespace. Static assets are prepared before
+activation; tasks read no loose files or compile code during playback.
 
 ## Model behavior
 
@@ -354,7 +355,7 @@ The numeric standard definitions are generated from the shared
 cooking. They cover story flags, characters, fields, music, items, monsters,
 figurines, world landmarks and travel. The generated `.sym` enums retain the
 explicit discriminants; there is no separately maintained script catalogue.
-For example, `i32(std::story::StoryFlag::SwordDancerTailVisible)` is 147,
+For example, `i32(std::story::StoryFlag::SecondSwordDancerDefeated)` is 147,
 `i32(std::characters::CharacterId::Lloyd)` is 1, and
 `i32(std::items::ItemId::MemoryGem)` is 491. Script services still accept raw
 numbers, so mods can introduce identities without changing the Rust enums.
@@ -381,7 +382,7 @@ use game::story;
 use std::story::StoryFlag;
 use std::model_nodes;
 pub fn apply() {
-    if !story::flag(i32(StoryFlag::SwordDancerTailVisible)) {
+    if !story::flag(i32(StoryFlag::SecondSwordDancerDefeated)) {
         model::set_scale(model::node(model_nodes::SwordDancerTail), 0.0, 0.0, 0.0);
     }
 }
@@ -401,16 +402,18 @@ Edit the installed `scripts/` files directly or provide those paths in a mod
 directory, then restart the application. Preparation checks and compiles the
 effective sources; no cooker-recorded checksum or recook is required. Missing or
 invalid required modules fail preparation without an embedded runtime fallback.
-The development `--scripts` option selects a field-entry project; use ordinary
-content mods to override shared or model script files.
+Field-entry bindings and shared/model script overrides use the same ordinary
+content mod layers.
 
 ## Legacy native registration
 
 `NativeCall` is a `#[repr(u8)]` enum covering the 233 catalogued native calls.
 Discriminants are their bytecode IDs. `TryFrom<u8>` checks conversion;
 `NativeCall::ALL` lists them. Interpreter control flow has separate `Op` variants.
-Calls with unresolved semantics retain `UnknownXX` names instead of guessed
-behavior. An enum variant does not grant a script access to a handler.
+The [retail declarations](../crates/symphonia-script/src/native.rs) generate both the enum
+and the inspection registry. Each argument pairs its name with its audited script type.
+An underscore leaves its word type unspecified. Calls with unresolved semantics retain
+`UnknownXX` names instead of guessed behavior. An enum variant does not grant a script access to a handler.
 
 The supported ABI is declared once in
 [`native/bindings.rs`](../crates/resonance-events/src/native/bindings.rs):
@@ -464,14 +467,55 @@ The scheduler supplies the corresponding wait condition: time, movement,
 animation, dialogue, choice, movie, voice or field handoff.
 
 The scheduler uses stable slot order, a 32-instance limit, 8,192 instructions
-per resume and 32,768 per update. Instances share script memory, while coordinate
-registers and VM stacks remain local to each instance. Resource/event handles are
-Rust IDs. Scene readiness gates script execution while dependencies are prepared.
+per resume and 32,768 per update. Instances share script memory. Each instance has
+its own VM stacks and six native result registers. Resource/event handles are Rust
+IDs. Scene readiness gates script execution while dependencies are prepared.
+
+`native::read_result_register(scenario::ResultRegister::Slot1)` reads the second
+result from the last call that wrote that slot. For example, an EX gem query
+stores the level and skill in slots 0 and 1. A ring query uses the same slots for
+mode and variant. A position query writes X, Y and Z to slots 0 through 2.
 
 ## Editing original scenarios
 
-The `scenario` authoring commands expose the existing lossless assembler and
-disassembler:
+Installed original scenarios use readable `scenario.sym` source with
+`script scenario;`. The resource's selected `.sym` is authoritative. Preparation
+compiles it using the same captured standard modules and content generation;
+playback does not load a binary fallback. Edit that file at the same path in a mod
+and restart. Messages remain a real ordered `messages.jsonc` table.
+
+The script names below describe the operands of the original opcodes. Some Rust
+`NativeCall` variants retain earlier names for compatibility.
+
+| Opcode | Scenario call | Effect |
+|---|---|---|
+| `0x30`, `0x32`, `0x3b` | `create_automatic_line_trigger`, `create_touch_line_trigger`, `create_confirmed_line_trigger` | Define a line by two XYZ points and a height. Confirmed triggers also take three metadata values. |
+| `0x34` | `adjust_party_vitals(mode)` | `scenario::PartyVitalsMode` selects recovery, damage, TP drain or revival. |
+| `0x39`, `0x3a` | `spawn_event(event_key)`, `release_event(event_handle)` | Start a background event and release its instance using the returned handle. |
+| `0x72`, `0x8e` | `set_synopsis_record(record_id, status, extra)`, `get_synopsis_status(record_id)` | Status 0 hides the entry. Values 1 through 3 select its text, using the base text when an update is absent. A write also records the level and timestamp. |
+| `0x92` | `field_system(command, argument)` | Book completion setters 9 through 11 store the low bit of the argument. Resonance returns the previous flag for all three. The original executable leaves the result unspecified. |
+| `0xa0` | `select_camera(scenario::CameraSelector::NextFieldEntry)` | Prepare the next field's entry camera. The selected template index stays unchanged. |
+| `0xa4` | `set_camera_orbit(x_degrees, y_degrees, z_degrees, distance)` | Set the orbit angles and distance. |
+| `0xa6`, `0xa7` | `set_camera_target_actor(actor_id)`, `set_camera_target_offset(x, y, z)` | Follow an actor and aim at its position plus the specified offset. |
+| `0xac` | `configure_camera_fog(mode, start_distance, end_distance, red, green, blue)` | Mode 1 enables exponential-squared perspective fog. Other modes disable it. |
+| `0xbd` | `read_result_register(register)` | Read one of the current event's six result slots. |
+| `0xc5` | `set_actor_node_visibility(actor_id, node_index, visible)` | Show or hide a model node. Index -1 skips the request. |
+| `0xd7` | `camera_path_command(operation, x_or_value, y_or_value, z_or_value, timing_or_offset_z, auxiliary)` | `CameraPathCommand::ReadAnglesToActor` takes an actor followed by X, Y and Z offsets. It writes angles into result slots 0 through 2. A separate `Rotate` command applies them. |
+
+The existing native-data tools also support readable binary round trips:
+
+```sh
+cargo run -p symphonia-script-tools -- scenario decompile scenario.ssb scenario.sym --assets local/all-assets
+cargo run -p symphonia-script-tools -- scenario compile scenario.sym edited.ssb --assets local/all-assets
+```
+
+`--assets` selects the cooked `scripts/` definitions for named native operands.
+An unchanged decompile/compile preserves the binary's widths, registry order and
+auxiliary data. Keep `.ssb` inputs/exports outside the installed library; current
+entry documents select source, not these working binaries.
+
+For instruction-level binary inspection, the lossless assembler/disassembler
+remain available:
 
 ```sh
 cargo run -p symphonia-script-tools -- scenario disassemble scenario.ssb scenario.ssasm
@@ -504,13 +548,12 @@ overlapping native layouts instead of inventing a high-level reconstruction.
 The assembly is a lossless editing tool, not a promise that every layout change
 preserves game behavior.
 
-Keep working `.ssasm` files outside the cooked library. The scenario path selected
-by the current resource document is the authoritative installed `.ssb`; the game
-does not select between source and binary versions. Publish an edited binary at
-that path in a mod directory and restart Resonance. Dialogue remains editable in
-the owning `messages.json`. Neither editing path requires cooker hashes or a new
-dependency inventory. Gameplay changes do not invalidate saves; restored games
-use the current scripts.
+Keep working `.ssasm` files and binary exports outside the cooked library.
+Assembly is a raw native editing tool, not an alternate runtime content format.
+To install a change, publish the corresponding readable `.sym` at the path selected
+by the resource document and restart. Neither scenario nor dialogue edits require
+a stored hash or dependency inventory. Restored games prepare the current source;
+saved resource keys and normal save-admission rules still apply.
 
 ## Verification
 
