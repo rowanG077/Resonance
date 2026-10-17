@@ -1,4 +1,4 @@
-//! Preserve duplicate-key validation before assembling values from many owners.
+//! JSONC comments do not weaken JSON's type or duplicate-key checks.
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -61,7 +61,50 @@ impl<'de> Deserialize<'de> for Unique {
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> anyhow::Result<Value> {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut json = bytes.to_vec();
+    let mut cursor = 0;
+    let mut quoted = false;
+    while cursor < json.len() {
+        match json[cursor] {
+            b'\\' if quoted => cursor += 2,
+            b'"' => {
+                quoted = !quoted;
+                cursor += 1;
+            }
+            b'/' if !quoted && json.get(cursor + 1) == Some(&b'/') => {
+                while cursor < json.len() && !matches!(json[cursor], b'\r' | b'\n') {
+                    json[cursor] = b' ';
+                    cursor += 1;
+                }
+            }
+            b'/' if !quoted && json.get(cursor + 1) == Some(&b'*') => {
+                json[cursor..cursor + 2].fill(b' ');
+                cursor += 2;
+                while cursor + 1 < json.len() && &json[cursor..cursor + 2] != b"*/" {
+                    if json[cursor] != b'\n' && json[cursor] != b'\r' {
+                        json[cursor] = b' ';
+                    }
+                    cursor += 1;
+                }
+                anyhow::ensure!(cursor + 1 < json.len(), "unterminated JSONC comment");
+                json[cursor..cursor + 2].fill(b' ');
+                cursor += 2;
+            }
+            b'}' | b']' if !quoted => {
+                // Comments before the delimiter have already become whitespace.
+                // An empty collection cannot have a trailing separator.
+                if let Some(before) = json[..cursor].trim_ascii_end().strip_suffix(b",")
+                    && !matches!(before.trim_ascii_end().last(), None | Some(b'{' | b'['))
+                {
+                    let comma = before.len();
+                    json[comma] = b' ';
+                }
+                cursor += 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(&json);
     let Unique(value) = Unique::deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
