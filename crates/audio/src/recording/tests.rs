@@ -26,7 +26,10 @@ fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() ->
         Some(1..4),
     )?;
     let track = Prepared::new(File::open(&path)?)?;
+    let memory = Prepared::from_source(StreamReader::from_bytes(fs::read(&path)?.into()))?;
+    assert_eq!(memory.repeat(), track.repeat());
     let mut player = track.start(48000)?;
+    let mut memory = memory.start(48000)?;
     let mut other = track.start(32000)?;
     let expected = [
         0.,
@@ -40,6 +43,7 @@ fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() ->
     ];
     for expected in expected {
         let frame = player.next_frame()?.unwrap();
+        assert_eq!(memory.next_frame()?, Some(frame));
         assert!(
             (frame[0] - expected).abs() < 0.001,
             "{frame:?} != {expected}"
