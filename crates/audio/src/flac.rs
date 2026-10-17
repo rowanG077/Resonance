@@ -1,5 +1,5 @@
 //! Native FLAC recordings, shared by streamed music and resident audio clips.
-use crate::library::StreamReader;
+use crate::stream::StreamReader;
 use anyhow::{Context, Result, ensure};
 use std::io::{Cursor, ErrorKind, Seek, SeekFrom};
 use std::ops::Range;

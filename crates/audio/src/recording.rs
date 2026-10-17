@@ -1,10 +1,10 @@
 //! Streamed music over retained file handles. Players have independent decoders.
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
+use crate::{
     flac::{Format, Reader},
-    library::StreamReader,
+    stream::StreamReader,
 };
-use std::{collections::VecDeque, fs::File, ops::Range, sync::Arc};
+use anyhow::{Context, Result, ensure};
+use std::{collections::VecDeque, fs::File, io::Seek, ops::Range, sync::Arc};
 
 struct Page {
     start: u32,
@@ -42,7 +42,11 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(file: File) -> Result<Arc<Self>> {
-        let source = StreamReader::new(file)?;
+        Self::from_source(StreamReader::new(file)?)
+    }
+
+    pub fn from_source(mut source: StreamReader) -> Result<Arc<Self>> {
+        source.rewind()?;
         let mut reader = Reader::new(source.clone())?;
         let format = reader.format();
         ensure!(
