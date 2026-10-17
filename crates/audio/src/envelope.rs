@@ -1,7 +1,9 @@
 //! Linear ADSR envelopes on the native source-frame clock.
 use crate::volume::{Ramp, frames_from_millis};
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Parameters {
     pub attack_ms: u16,
     pub decay_ms: u16,

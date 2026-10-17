@@ -16,7 +16,7 @@ fn default_number<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Variable {
     Local(u8),
@@ -24,7 +24,7 @@ pub enum Variable {
     Controller(Controller),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Controller {
     Paired(u8),
@@ -33,14 +33,14 @@ pub enum Controller {
     Lfo,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Operand {
     Variable(Variable),
     Constant(i16),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Arithmetic {
     Add,
@@ -62,14 +62,16 @@ impl Arithmetic {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Comparison {
     Equal,
     Less,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Note {
     #[serde(rename = "program")]
     pub macro_id: u16,
@@ -123,14 +125,16 @@ fn default_max_voices(value: &u8) -> bool {
     *value == 255
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", content = "parameters", rename_all = "snake_case")]
 pub enum Envelope {
     Ordinary(envelope::Parameters),
     Dls(dls::Definition),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Interpolation {
     Polyphase,
@@ -138,14 +142,16 @@ pub enum Interpolation {
     Direct,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PanAxis {
     Pan,
     Surround,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlTarget {
     Volume,
@@ -157,7 +163,17 @@ pub enum ControlTarget {
     PostAuxiliaryB,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TremoloInput {
     #[default]
@@ -170,7 +186,7 @@ impl ControlTarget {
     pub(crate) const COUNT: usize = Self::PostAuxiliaryB as usize + 1;
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepSlot {
     #[default]
@@ -184,7 +200,7 @@ impl SweepSlot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct VolumeCurve(#[serde(with = "crate::package::array")] pub [u8; 128]);
 
 impl VolumeCurve {
@@ -197,14 +213,14 @@ impl VolumeCurve {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageTarget {
     Handle(Variable),
     Macro(u16),
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Command {
     VoiceHandle {

@@ -2,6 +2,9 @@
 use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
+mod parameters;
+pub use parameters::{Buses, Parameters, optional};
+
 // Leave time for any queued input, including a delay from a previous preset.
 const MAX_PREDELAY_SECONDS: f32 = 0.1;
 const TAIL_FADE_FRAMES: u32 = crate::SOURCE_RATE / 10;

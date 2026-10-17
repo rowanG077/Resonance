@@ -7,11 +7,12 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-pub const TABLES: &str = "audio/synthesis.json";
+pub const TABLES: &str = "audio/synthesis.jsonc";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
+    #[asset_schema(as = "BTreeMap<u16, ProgramSource>")]
     #[serde(deserialize_with = "crate::package::editable::id_table")]
     pub programs: BTreeMap<u16, ProgramSource>,
     #[serde(
@@ -19,6 +20,7 @@ pub struct Recipe {
         skip_serializing_if = "BTreeMap::is_empty",
         deserialize_with = "crate::package::editable::id_table"
     )]
+    #[asset_schema(as = "BTreeMap<u16, Sample>")]
     pub samples: BTreeMap<u16, Sample>,
     pub voices: Vec<Voices>,
     #[serde(default, skip_serializing_if = "zero")]
@@ -26,12 +28,12 @@ pub struct Recipe {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "resonance_content::field_audio::reverb::optional"
+        with = "crate::reverb::optional"
     )]
     pub reverbs: Option<[[f32; 5]; 2]>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum ProgramSource {
     Inline(Vec<Command>),
@@ -40,7 +42,7 @@ pub enum ProgramSource {
 
 /// One reusable program with its direct sample bindings. It cannot include
 /// another document; calls resolve within the consuming cue's program table.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SharedProgram {
     pub instructions: Vec<Command>,
@@ -49,12 +51,13 @@ pub struct SharedProgram {
         skip_serializing_if = "BTreeMap::is_empty",
         deserialize_with = "crate::package::editable::id_table"
     )]
+    #[asset_schema(as = "BTreeMap<u16, Sample>")]
     pub samples: BTreeMap<u16, Sample>,
 }
 
 /// Voices started together. The group shares allocation limits across cue uses;
 /// timing and release behavior live in the programs, not sequence wrappers.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Voices {
     pub group: u16,
