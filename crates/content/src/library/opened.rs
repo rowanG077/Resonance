@@ -2,21 +2,29 @@
 //! canonicalize opens a handle itself; do not call it before opening for data.
 use super::*;
 
-pub(super) struct Opened {
-    pub file: File,
-    pub path: PathBuf,
-    pub metadata: fs::Metadata,
+pub(super) enum Opened {
+    File {
+        file: File,
+        path: PathBuf,
+        metadata: fs::Metadata,
+    },
+    Bytes(Arc<[u8]>),
 }
 
-impl Layer {
-    pub(super) fn open(&self, logical: &str) -> Result<Option<Opened>> {
+impl Opened {
+    pub(super) fn file(root: &Path, logical: &str, label: &str) -> Result<Option<Self>> {
         #[cfg(not(windows))]
-        let path = match self.path(logical)? {
-            Some(path) => path,
-            None => return Ok(None),
+        let path = {
+            let path = root.join(logical);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => ensure_regular(metadata.file_type(), false, label, logical)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error).with_context(|| path.display().to_string()),
+            }
+            path
         };
         #[cfg(windows)]
-        let path = self.root.join(logical);
+        let path = root.join(logical);
         let file = match File::open(&path) {
             Ok(file) => file,
             #[cfg(windows)]
@@ -30,24 +38,67 @@ impl Layer {
             }
             Err(error) => return Err(error).with_context(|| path.display().to_string()),
         };
+        super::source::reject_links(&path)?;
         #[cfg(windows)]
         let path = final_path(&file).with_context(|| format!("resolve open content {logical}"))?;
         ensure!(
-            path.starts_with(&self.root),
+            path.starts_with(root),
             "content path escapes layer {}: {logical}",
-            self.name
+            label
         );
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file(),
             "content resource is not a file in {}: {logical}",
-            self.name
+            label
         );
-        Ok(Some(Opened {
+        Ok(Some(Self::File {
             file,
             path,
             metadata,
         }))
+    }
+
+    pub(super) fn read(self, limit: usize) -> Result<Arc<[u8]>> {
+        match self {
+            Self::Bytes(bytes) => {
+                ensure!(
+                    bytes.len() <= limit,
+                    "content resource exceeds {limit} bytes"
+                );
+                Ok(bytes)
+            }
+            Self::File {
+                file,
+                path,
+                metadata,
+            } => Self::read_bounded(file, metadata.len(), limit)
+                .with_context(|| path.display().to_string()),
+        }
+    }
+
+    pub(super) fn read_bounded(reader: impl Read, length: u64, limit: usize) -> Result<Arc<[u8]>> {
+        ensure!(
+            length <= limit as u64,
+            "content resource exceeds {limit} bytes"
+        );
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length as usize)?;
+        reader
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= limit,
+            "content resource grew beyond {limit} bytes"
+        );
+        Ok(bytes.into())
+    }
+
+    pub(super) fn into_stream(self) -> Result<StreamReader> {
+        Ok(match self {
+            Self::File { file, .. } => StreamReader::new(file)?,
+            Self::Bytes(bytes) => StreamReader::from_bytes(bytes),
+        })
     }
 }
 
