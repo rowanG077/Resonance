@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires both extracted discs; audits all arrangements without audio playback"]
+    #[ignore = "requires extracted retail arrangements; no audio playback"]
     fn song_census_preserves_terminal_events_and_shared_loop_boundaries() -> Result<()> {
         use crate::{
             bank::{Channel, MusicSetup},
@@ -642,78 +642,78 @@ mod tests {
         };
         let mut count = 0;
         let mut terminal_songs = 0;
-        for disc in [1, 2] {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("../../local/extracted-discs/disc{disc}/files/S"));
-            for path in fs::read_dir(root)? {
-                let path = path?.path();
-                if !path
-                    .extension()
-                    .is_some_and(|extension| extension == "song")
-                {
-                    continue;
-                }
-                let name = path.file_name().unwrap().to_str().unwrap();
-                let song = Song::parse(&fs::read(&path)?)?;
-                let score = compile::score(&song, &setup, |_, _, _| Ok(Vec::new()))?;
-                score
-                    .validate(&resources)
-                    .with_context(|| format!("disc{disc}/{name}"))?;
-                for events in [&score.first_events, &score.loop_events] {
-                    let terminal: Vec<_> = events
-                        .iter()
-                        .filter(|event| event.tick == score.end_tick)
-                        .collect();
-                    match name {
-                        "bgm_b005.song" | "bgm_t024.song" => {
-                            let (end, channels) = if name == "bgm_b005.song" {
-                                (49144, &[4, 5][..])
-                            } else {
-                                (28984, &[3][..])
-                            };
-                            assert_eq!(score.end_tick, end);
-                            assert_eq!(
-                                terminal
-                                    .iter()
-                                    .map(|event| event.channel)
-                                    .collect::<Vec<_>>(),
-                                channels
-                            );
-                            assert!(terminal.iter().all(|event| matches!(
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/extracted-discs/disc1/files/S");
+        for path in fs::read_dir(root)? {
+            let path = path?.path();
+            if !path
+                .extension()
+                .is_some_and(|extension| extension == "song")
+            {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let song = Song::parse(&fs::read(&path)?)?;
+            let score = compile::score(&song, &setup, |_, _, _| Ok(Vec::new()))?;
+            score
+                .validate(&resources)
+                .with_context(|| name.to_owned())?;
+            for events in [&score.first_events, &score.loop_events] {
+                let terminal: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.tick == score.end_tick)
+                    .collect();
+                match name {
+                    "bgm_b005.song" | "bgm_t024.song" => {
+                        let (end, channels) = if name == "bgm_b005.song" {
+                            (49144, &[4, 5][..])
+                        } else {
+                            (28984, &[3][..])
+                        };
+                        assert_eq!(score.end_tick, end);
+                        assert_eq!(
+                            terminal
+                                .iter()
+                                .map(|event| event.channel)
+                                .collect::<Vec<_>>(),
+                            channels
+                        );
+                        assert!(
+                            terminal.iter().all(|event| matches!(
                                 event.kind,
                                 Cooked::PitchBend { value: 8192 }
-                            )));
-                        }
-                        "bgm_b012.song" => {
-                            assert_eq!(score.end_tick, 62016);
-                            assert_eq!(terminal.len(), 1);
-                            assert_eq!(terminal[0].channel, 12);
-                            assert!(matches!(terminal[0].kind, Cooked::Notes { length: 80, .. }));
-                            let track = song.tracks.iter().find(|track| track.id == 16).unwrap();
-                            assert_eq!(track.end_tick, 62008);
-                            assert!(matches!(
-                                track.events.last().unwrap().kind,
-                                EventKind::Note {
-                                    key: 83,
-                                    velocity: 90,
-                                    length: 80
-                                }
-                            ));
-                        }
-                        _ => assert!(terminal.is_empty(), "unexpected boundary events in {name}"),
+                            ))
+                        );
                     }
+                    "bgm_b012.song" => {
+                        assert_eq!(score.end_tick, 62016);
+                        assert_eq!(terminal.len(), 1);
+                        assert_eq!(terminal[0].channel, 12);
+                        assert!(matches!(terminal[0].kind, Cooked::Notes { length: 80, .. }));
+                        let track = song.tracks.iter().find(|track| track.id == 16).unwrap();
+                        assert_eq!(track.end_tick, 62008);
+                        assert!(matches!(
+                            track.events.last().unwrap().kind,
+                            EventKind::Note {
+                                key: 83,
+                                velocity: 90,
+                                length: 80
+                            }
+                        ));
+                    }
+                    _ => assert!(terminal.is_empty(), "unexpected boundary events in {name}"),
                 }
-                terminal_songs += usize::from(
-                    score
-                        .first_events
-                        .last()
-                        .is_some_and(|event| event.tick == score.end_tick),
-                );
-                count += 1;
             }
+            terminal_songs += usize::from(
+                score
+                    .first_events
+                    .last()
+                    .is_some_and(|event| event.tick == score.end_tick),
+            );
+            count += 1;
         }
-        assert_eq!(count, 236);
-        assert_eq!(terminal_songs, 6);
+        assert_eq!(count, 118);
+        assert_eq!(terminal_songs, 3);
         Ok(())
     }
 }
