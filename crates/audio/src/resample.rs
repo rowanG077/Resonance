@@ -3,7 +3,7 @@
 use crate::sample::Sample;
 use anyhow::{Result, ensure};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
 pub struct Coefficients(#[serde(with = "crate::package::coefficients")] pub [[[i16; 4]; 128]; 4]);
 
 impl Coefficients {
