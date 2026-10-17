@@ -13,6 +13,8 @@ fn original() -> Mix {
     let effects = [1., 0.5, 1., 0.8, 0.01];
     Mix::from_native(
         (0..128).map(|v| v as f32 / 127.).collect(),
+        (0..128).map(|v| (v as f32 / 127.).powi(2)).collect(),
+        None,
         [field, effects],
         [battle, effects],
     )
@@ -47,6 +49,17 @@ fn named_mix_preserves_parameters_gains_and_every_music_action() -> Result<()> {
     assert_eq!(after.field_reverbs(), before.field_reverbs());
     assert_eq!(after.battle_reverbs(), before.battle_reverbs());
     assert_eq!(after.0.voice_gains, before.0.voice_gains);
+    assert_eq!(after.0.music_gains, before.0.music_gains);
+    let buses = after.battle_reverbs();
+    let shared = after.battle_environment(buses)?;
+    assert_eq!(shared.voice_gains.as_slice(), before.0.voice_gains);
+    let mut doc = document()?;
+    doc["battle_voice_gains"] = doc["music_gains"].clone();
+    let split: Mix = serde_json::from_value(doc)?;
+    let field = split.clone().environment(split.field_reverbs())?;
+    let battle = split.battle_environment(buses)?;
+    assert_eq!(field.voice_gains.as_slice(), before.0.voice_gains);
+    assert_eq!(battle.voice_gains.as_slice(), before.0.music_gains);
     // Each selected Music owns its override; None retains the live room.
     for reverb in [
         None,
@@ -138,6 +151,7 @@ fn named_mix_rejects_missing_choices_unknown_names_and_invalid_units() -> Result
         ("/reverbs/field/decay_seconds", json!(-1)),
         ("/reverbs/field/predelay_seconds", json!(100)),
         ("/voice_gains", json!([])),
+        ("/music_gains", json!([])),
     ] {
         let mut doc = document()?;
         *doc.pointer_mut(pointer).context("fixture field")? = value;

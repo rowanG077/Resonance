@@ -36,7 +36,7 @@ impl Voice {
         Ok(())
     }
 }
-fn validate_voice_gains(gains: &[f32]) -> Result<[f32; 128]> {
+fn validate_gains(gains: &[f32]) -> Result<[f32; 128]> {
     ensure!(
         gains.len() == 128
             && gains[0] == 0.
@@ -45,7 +45,7 @@ fn validate_voice_gains(gains: &[f32]) -> Result<[f32; 128]> {
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && gains.windows(2).all(|v| v[0] <= v[1]),
-        "invalid dialogue volume curve"
+        "invalid volume curve"
     );
     Ok(gains.try_into().unwrap())
 }

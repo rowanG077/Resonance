@@ -181,9 +181,7 @@ mod tests {
         use resonance_content::{battle_audio::document::Catalogue, library::Library};
         let root = std::env::var_os("RESONANCE_TEST_ASSETS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets")
-            });
+            .expect("set RESONANCE_TEST_ASSETS to a library with sequenced battle cues");
         let mut snapshot = Library::open(&root, &[]).unwrap().snapshot();
         let catalogue = Catalogue::capture(&mut snapshot, &|| false).unwrap();
         let key = catalogue.bindings.sounds.target(id as u32).unwrap();
