@@ -1,4 +1,4 @@
-//! Geometry fixtures for behavior tests in dependent crates.
+//! Content fixtures for behavior tests in dependent crates.
 use crate::field::{CollisionGroup, ModelCollision};
 use std::sync::Arc;
 
@@ -38,4 +38,55 @@ pub fn solid_box(low: [f32; 3], high: [f32; 3]) -> Arc<ModelCollision> {
         solids: vec![cuboid(low, high)],
         floors: Vec::new(),
     })
+}
+
+pub fn options(difficulties: [&str; 3]) -> crate::options::Document {
+    use crate::{
+        menu_data::{CustomizeOption, CustomizeSettings},
+        options::*,
+    };
+    let settings = CustomizeSettings::default();
+    let themes = std::array::from_fn(|_| settings.colors.clone());
+    let labels = |names: &[&str]| {
+        names
+            .iter()
+            .map(|&name| (name.into(), name.into()))
+            .collect()
+    };
+    Document {
+        options: OPTIONS
+            .map(|name| {
+                (
+                    name.into(),
+                    CustomizeOption {
+                        name: name.into(),
+                        description: String::new(),
+                    },
+                )
+            })
+            .into(),
+        difficulties: DIFFICULTIES
+            .map(String::from)
+            .into_iter()
+            .zip(difficulties.map(String::from))
+            .collect(),
+        actions: labels(&ACTIONS),
+        color_groups: labels(&COLOR_GROUPS),
+        volume_channels: labels(&VOLUME_CHANNELS),
+        defaults: Defaults::from_settings(&settings, &themes).unwrap(),
+        themes: WINDOWS.map(String::from).into_iter().zip(themes).collect(),
+        labels: labels(&[
+            "cancel",
+            "default",
+            "cancel_help",
+            "default_help",
+            "on",
+            "off",
+            "stereo",
+            "mono",
+            "color",
+            "volume",
+        ]),
+        confirmations: labels(&CONFIRMATIONS),
+    }
 }
