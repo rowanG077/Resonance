@@ -13,17 +13,25 @@ use std::{
 
 mod opened;
 use opened::Opened;
-mod stream;
-pub use stream::StreamReader;
+mod source;
+pub use resonance_audio::stream::StreamReader;
+pub use source::{Source, SourceOrigin};
 mod capture;
 pub use capture::Capture;
+mod json;
+mod metadata;
+pub(crate) use json::decode as decode_value;
 
-pub const VERSION: u32 = 118;
+/// The same strict JSONC codec is used by importers and selected runtime input.
+pub fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(serde_json::from_value(decode_value(bytes)?)?)
+}
+
+pub const VERSION: u32 = 142;
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
-pub const DESCRIPTOR: &str = "content.json";
-pub const FIELDS: &str = "fields/mappings.json";
-pub const MOVIES: &str = "movies/mappings.json";
+pub const DESCRIPTOR: &str = "content.jsonc";
+pub const FIELDS: &str = "bindings/fields.jsonc";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +58,7 @@ impl Descriptor {
 
 /// One gameplay lookup namespace. IDs use canonical unsigned decimal keys; bank
 /// members get a separate mapping under their named bank, not a new global ID.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
 pub struct Mappings(BTreeMap<u32, String>);
 
@@ -123,22 +131,6 @@ impl Mappings {
         anyhow::ensure!(matches.next().is_none(), "ambiguous resource {target}");
         Ok(id)
     }
-
-    /// Resolve the category-relative binding into a cooked-root-relative path.
-    /// `entry` selects a directory domain's conventional entry point.
-    pub fn resolve(&self, mapping: &str, id: u32, entry: Option<&str>) -> Result<String> {
-        validate_mapping_path(mapping)?;
-        let target = self.target(id).with_context(|| mapping.to_owned())?;
-        let directory = mapping.strip_suffix("mappings.json").unwrap();
-        let mut path = format!("{directory}{target}");
-        if let Some(entry) = entry {
-            validate_path(entry)?;
-            path.push('/');
-            path.push_str(entry);
-        }
-        validate_path(&path)?;
-        Ok(path)
-    }
 }
 
 /// Logical resource paths have one spelling and never leave their content root.
@@ -146,22 +138,43 @@ pub fn validate_path(path: &str) -> Result<()> {
     crate::validate_asset_path(path)?;
     ensure!(
         !path.chars().any(char::is_control)
-            && path
-                .split('/')
-                .all(|part| !part.is_empty() && part != "." && part != ".."),
+            && !path.contains(['<', '>', '"', '|', '?', '*'])
+            && path.split('/').all(|part| !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.ends_with([' ', '.'])
+                && !matches!(
+                    part.split('.')
+                        .next()
+                        .unwrap()
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "CON"
+                        | "PRN"
+                        | "AUX"
+                        | "NUL"
+                        | "COM1"
+                        | "COM2"
+                        | "COM3"
+                        | "COM4"
+                        | "COM5"
+                        | "COM6"
+                        | "COM7"
+                        | "COM8"
+                        | "COM9"
+                        | "LPT1"
+                        | "LPT2"
+                        | "LPT3"
+                        | "LPT4"
+                        | "LPT5"
+                        | "LPT6"
+                        | "LPT7"
+                        | "LPT8"
+                        | "LPT9"
+                )),
         "invalid content path {path:?}"
     );
     Ok(())
-}
-
-fn validate_mapping_path(path: &str) -> Result<()> {
-    validate_path(path)?;
-    ensure!(is_mapping(path), "expected a mappings.json path: {path}");
-    Ok(())
-}
-
-fn is_mapping(path: &str) -> bool {
-    path == "mappings.json" || path.ends_with("/mappings.json")
 }
 
 #[derive(Debug, Clone)]
@@ -170,30 +183,23 @@ pub struct Mod {
     pub root: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Layer {
     name: String,
-    root: PathBuf,
+    source: Source,
 }
-
 impl Layer {
-    fn new(name: String, root: &Path) -> Result<Self> {
-        let root = fs::canonicalize(root).with_context(|| format!("open content layer {name}"))?;
-        ensure!(root.is_dir(), "content layer {name} is not a directory");
-        Ok(Self { name, root })
-    }
-
-    /// A regular file directly in this layer.
-    fn path(&self, logical: &str) -> Result<Option<PathBuf>> {
-        let path = self.root.join(logical);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                ensure_regular(metadata.file_type(), false, &self.name, logical)?;
-                Ok(Some(path))
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| path.display().to_string()),
+    fn contribution(&self, path: &str) -> Contribution {
+        Contribution {
+            layer: self.name.clone(),
+            origin: self.source.origin(),
+            path: path.into(),
         }
+    }
+    fn open(&self, path: &str, limit: usize) -> Result<Option<Opened>> {
+        self.source
+            .open(path, limit)
+            .with_context(|| format!("{} ({}): {path}", self.name, self.source.origin()))
     }
 }
 
@@ -211,10 +217,10 @@ fn ensure_regular(kind: fs::FileType, directory: bool, layer: &str, path: &str) 
     Ok(())
 }
 
-/// Discover automatic mods in numeric priority order. Files (such as a README)
-/// and hidden build directories are ignored; enabled directory names contain
-/// exactly six digits and a name.
+/// Discover regular mod directories and ZIP files in numeric priority order.
+/// Other files and hidden editor state are ignored; enabled names use six digits.
 pub fn discover_mods(directory: &Path) -> Result<Vec<PathBuf>> {
+    source::reject_links(directory)?;
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -228,15 +234,23 @@ pub fn discover_mods(directory: &Path) -> Result<Vec<PathBuf>> {
         let name = entry.file_name();
         let name = name.to_str().context("non-UTF-8 mod directory name")?;
         let kind = entry.file_type()?;
-        if kind.is_file() || name.starts_with('.') {
+        if name.starts_with('.') {
             continue;
         }
         ensure_regular(kind, true, "mods", name)?;
+        if kind.is_file() && !name.to_ascii_lowercase().ends_with(".zip") {
+            continue;
+        }
+        let enabled = if kind.is_file() {
+            &name[..name.len() - 4]
+        } else {
+            name
+        };
         ensure!(
-            name.len() > 7
-                && name.as_bytes()[..6].iter().all(u8::is_ascii_digit)
-                && name.as_bytes()[6] == b'-'
-                && !name[7..].trim().is_empty(),
+            enabled.len() > 7
+                && enabled.as_bytes()[..6].iter().all(u8::is_ascii_digit)
+                && enabled.as_bytes()[6] == b'-'
+                && !enabled[7..].trim().is_empty(),
             "invalid mod directory {name:?}; expected NNNNNN-modname"
         );
         mods.push(entry.path());
@@ -246,169 +260,289 @@ pub fn discover_mods(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(mods)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct IndexedFile {
-    physical: PathBuf,
-    overrides: Vec<Override>,
+    layer: Option<usize>,
+    overrides: Option<OverrideChain>,
+    observed: Option<Arc<[u8]>>,
     /// Composed documents are resolved once at startup, shared by preparations.
-    resolved: Option<Arc<[u8]>>,
+    resolved: Option<Box<metadata::Document>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Index {
+    descriptor: Descriptor,
+    layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
     directories: BTreeSet<String>,
-    documents: BTreeSet<String>,
+    metadata: metadata::Metadata,
 }
 
 impl Index {
-    fn build(layers: &[Layer]) -> Result<Self> {
-        let mut index = Self::default();
-        let mut spelling = BTreeMap::new();
-        let mut owners = BTreeMap::new();
-        for layer in layers {
-            let mut pending = vec![String::new()];
-            while let Some(parent) = pending.pop() {
-                for entry in fs::read_dir(layer.root.join(&parent))? {
-                    let entry = entry?;
-                    let name = entry
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("non-UTF-8 content name in {parent}"))?;
-                    // Version control and editor state beside a mod is not content.
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    let path = if parent.is_empty() {
-                        name
-                    } else {
-                        format!("{parent}/{name}")
-                    };
-                    validate_path(&path)?;
-                    if let Some(previous) = spelling.insert(path.to_lowercase(), path.clone()) {
-                        ensure!(
-                            previous == path,
-                            "case-conflicting content paths: {previous} and {path}"
-                        );
-                    }
-                    let kind = entry.file_type()?;
-                    ensure_regular(kind, true, &layer.name, &path)?;
-                    let physical = layer.root.join(&path);
-                    if kind.is_dir() {
-                        ensure!(
-                            !index.files.contains_key(&path),
-                            "content path is both file and directory: {path}"
-                        );
-                        index.directories.insert(path.clone());
-                        pending.push(path);
-                        continue;
-                    }
-                    ensure!(
-                        !index.directories.contains(&path),
-                        "content path is both file and directory: {path}"
-                    );
-                    let selected = index
-                        .files
-                        .entry(path.clone())
-                        .or_insert_with(|| IndexedFile {
-                            physical: physical.clone(),
-                            overrides: Vec::new(),
-                            resolved: None,
-                        });
-                    if let Some(previous) = owners.insert(path.clone(), layer.name.clone()) {
-                        selected.overrides.push(Override {
-                            path: path.clone(),
-                            previous,
-                            replacement: layer.name.clone(),
-                        });
-                    }
-                    selected.physical = physical;
-                }
-            }
-        }
-        index.resolve_documents()?;
-        Ok(index)
+    fn document(&self, path: &str) -> Option<&metadata::Document> {
+        self.files.get(path)?.resolved.as_deref()
     }
 
-    fn resolve_documents(&mut self) -> Result<()> {
-        let paths = self.files.keys().cloned().collect();
-        let layouts = crate::authoring::layouts(&paths);
-        // Documents are independent, so their owners are read and assembled
-        // on every core.
-        let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
-        let resolved = std::thread::scope(|scope| {
-            let jobs = layouts
-                .chunks(layouts.len().div_ceil(workers).max(1))
-                .map(|layouts| {
-                    scope.spawn(|| {
-                        layouts
-                            .iter()
-                            .map(|layout| self.resolve(layout, &paths))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .map(|job| job.join().expect("document resolution panicked"))
-                .collect::<Result<Vec<_>>>()
-        })?;
-        for (layout, file) in layouts.into_iter().zip(resolved.into_iter().flatten()) {
-            self.documents.insert(layout.document.clone());
-            self.files.insert(layout.document, file);
+    /// Physical entries and documents introduced by overlays occupy the same namespace.
+    fn declare_path(
+        &mut self,
+        spellings: &mut BTreeMap<String, String>,
+        path: &str,
+        directory: bool,
+    ) -> Result<()> {
+        for component in path
+            .match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .chain([path])
+        {
+            let spelling = spellings
+                .entry(component.to_lowercase())
+                .or_insert_with(|| component.to_owned());
+            ensure!(
+                spelling == component,
+                "case-conflicting content paths: {spelling} and {component}"
+            );
+            if directory || component != path {
+                ensure!(
+                    !self.files.contains_key(component),
+                    "content path is both file and directory: {component}"
+                );
+                self.directories.insert(component.to_owned());
+            } else {
+                ensure!(
+                    !self.directories.contains(path),
+                    "content path is both file and directory: {path}"
+                );
+            }
         }
         Ok(())
     }
-
-    fn resolve(
-        &self,
-        layout: &crate::authoring::Layout,
-        paths: &BTreeSet<String>,
-    ) -> Result<IndexedFile> {
-        ensure!(
-            !self.files.contains_key(&layout.document),
-            "{} has both a whole document and granular owners; use its source directory",
-            layout.document
-        );
-        let mut overrides = Vec::new();
-        let mut read = |path: &str| -> Result<serde_json::Value> {
-            let source = self
-                .files
-                .get(path)
-                .with_context(|| format!("missing authored input {path}"))?;
-            let bytes = read_limited(&source.physical, crate::preparation::JSON_LIMIT)?;
-            let value = crate::authoring::decode(&bytes)
-                .with_context(|| format!("decode authored input {path}"))?;
-            overrides.extend(source.overrides.iter().cloned());
-            Ok(value)
-        };
-        let document = layout.assemble(paths, &mut read)?;
-        let bytes = serde_json::to_vec(&document)?;
-        ensure!(
-            bytes.len() <= crate::preparation::JSON_LIMIT,
-            "assembled document exceeds size limit: {}",
-            layout.document
-        );
-        Ok(IndexedFile {
-            // An assembled document is never opened as a file.
-            physical: PathBuf::new(),
-            overrides,
-            resolved: Some(bytes.into()),
-        })
-    }
 }
 
-/// Immutable startup selection shared by every preparation. Granular documents
-/// are assembled and frozen here. Media bytes, and a document stored as one
-/// file (as test fixtures do; a cooked library has none), remain lazy and are
-/// pinned per preparation. Namespace changes require a restart.
+/// Immutable admitted metadata shared by every preparation. Media remain lazy
+/// and are pinned on their first selected read. Reopening creates a new namespace.
 #[derive(Debug, Clone)]
 pub struct Library {
-    pub descriptor: Descriptor,
     index: Arc<Index>,
-    layers: Vec<Layer>,
 }
 
 impl Library {
+    fn build(descriptor: Descriptor, layers: Vec<Layer>) -> Result<Self> {
+        let (registry, root) = crate::resources::registry()?;
+        let mut index = Index {
+            descriptor,
+            layers: Vec::new(),
+            files: BTreeMap::new(),
+            directories: BTreeSet::new(),
+            metadata: metadata::Metadata::new(registry),
+        };
+        let mut spelling = BTreeMap::new();
+        let mut layer_paths = Vec::new();
+        for (ordinal, layer) in layers.iter().enumerate() {
+            let mut paths = Vec::new();
+            layer
+                .source
+                .visit_entries(|path, directory| {
+                    validate_path(path)?;
+                    if path.split('/').any(|name| name.starts_with('.')) {
+                        return Ok(());
+                    }
+                    index.declare_path(&mut spelling, path, directory)?;
+                    if directory {
+                        return Ok(());
+                    }
+                    ensure!(!path.ends_with(".json"), "metadata must use .jsonc: {path}");
+                    if path.ends_with(".sym") || path.ends_with(".jsonc") {
+                        paths.push(path.to_owned());
+                    }
+                    let selected = index.files.entry(path.to_owned()).or_default();
+                    // Composition records replacement documents and patches in their actual layer order.
+                    if path != DESCRIPTOR && path.ends_with(".jsonc") {
+                        return Ok(());
+                    }
+                    if let Some(previous) = selected.layer {
+                        Arc::make_mut(selected.overrides.get_or_insert_with(Default::default))
+                            .push(Override {
+                                path: path.to_owned(),
+                                previous: layers[previous].name.clone(),
+                                replacement: layer.name.clone(),
+                            });
+                    }
+                    selected.layer = Some(ordinal);
+                    Ok(())
+                })
+                .with_context(|| format!("index {} ({})", layer.name, layer.source.origin()))?;
+            paths.sort();
+            layer_paths.push(paths);
+        }
+        let checks = metadata::compose(&mut index, &layers, &layer_paths, spelling, root)?;
+        index.layers = layers;
+        let library = Self {
+            index: Arc::new(index),
+        };
+        library.validate_links(checks)?;
+        Ok(library)
+    }
+    pub fn descriptor(&self) -> &Descriptor {
+        &self.index.descriptor
+    }
+
+    pub fn same_namespace(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.index, &other.index)
+    }
+
+    pub fn contains_key(&self, path: &str) -> bool {
+        self.index.files.contains_key(path)
+    }
+
+    pub(crate) fn admitted_metadata(&self, path: &str, bytes: &Arc<[u8]>) -> bool {
+        self.index
+            .document(path)
+            .is_some_and(|document| crate::same_bytes(&document.bytes, bytes))
+            || path == DESCRIPTOR
+                && serde_json::to_vec_pretty(self.descriptor())
+                    .is_ok_and(|selected| selected.as_slice() == bytes.as_ref())
+    }
+    pub fn catalogue<T: crate::resources::Resource>(
+        &self,
+    ) -> Result<&crate::resources::Catalogue<T>> {
+        self.index.metadata.catalogue()
+    }
+
+    pub fn document<T: Send + Sync + 'static>(&self, path: &str) -> Result<&T> {
+        self.index
+            .typed(path)
+            .and_then(|value| value.downcast_ref())
+            .with_context(|| format!("missing or incorrectly typed metadata {path}"))
+    }
+
+    pub fn document_arc<T: Send + Sync + 'static>(&self, path: &str) -> Result<Arc<T>> {
+        self.index
+            .typed(path)
+            .cloned()
+            .and_then(|value| value.downcast().ok())
+            .with_context(|| format!("missing or incorrectly typed metadata {path}"))
+    }
+
+    pub fn asset_reference(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> Result<symphonia_script::authored::AssetReference> {
+        Ok(symphonia_script::authored::AssetReference {
+            family: self.checked_kind(kind, key, None)?.into(),
+            key: key.into(),
+        })
+    }
+
+    pub fn validate_asset_type(
+        &self,
+        expected: &str,
+        reference: &symphonia_script::authored::AssetReference,
+    ) -> Result<()> {
+        self.checked_kind(expected, &reference.key, Some(&reference.family))
+            .map(drop)
+    }
+
+    /// Direct typed dependencies from the final admitted Rust-schema reference index.
+    pub fn referenced_resources<T: crate::resources::Resource>(
+        &self,
+        document: &str,
+    ) -> Result<BTreeSet<crate::resources::Key<T>>> {
+        let selected = self
+            .index
+            .document(document)
+            .with_context(|| format!("unadmitted metadata document {document}"))?;
+        self.catalogue::<T>()?;
+        selected
+            .references
+            .get(T::FAMILY)
+            .into_iter()
+            .flat_map(|keys| keys.keys())
+            .map(|key| crate::resources::Key::new(key.clone()))
+            .collect()
+    }
+
+    /// Exact Rust-schema reference locations retain source array order for diagnostics.
+    pub fn reference_properties<T: crate::resources::Resource>(
+        &self,
+        document: &str,
+        key: &crate::resources::Key<T>,
+        prefix: &str,
+    ) -> Vec<&str> {
+        self.index
+            .document(document)
+            .and_then(|selected| selected.references.get(T::FAMILY)?.get(key.as_str()))
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|property| property.starts_with(prefix))
+            .collect()
+    }
+
+    pub fn provenance(&self, path: &str, property: &str) -> Option<Contribution> {
+        if let Some(source) = self
+            .index
+            .metadata
+            .provenance(path, property, &self.index.layers)
+        {
+            return Some(source);
+        }
+        let selected = self.index.files.get(path)?;
+        let layer = &self.index.layers[selected.layer?];
+        (selected.resolved.is_none() || property.starts_with('$')).then(|| layer.contribution(path))
+    }
+
+    pub(crate) fn attribute(&self, document: &str, error: anyhow::Error) -> anyhow::Error {
+        let property = error
+            .downcast_ref::<crate::resources::PropertyError>()
+            .map_or("$", |error| error.path.as_str());
+        let context = match self.provenance(document, property) {
+            Some(source) => format!("{document}{property}, written by {source}"),
+            None => format!("{document}{property}"),
+        };
+        error.context(context)
+    }
+
+    pub fn validate_asset(
+        &self,
+        reference: &symphonia_script::authored::AssetReference,
+    ) -> Result<()> {
+        self.selected_family(reference).map(drop)
+    }
+    pub fn native_asset(
+        &self,
+        domain: &str,
+        original: u32,
+    ) -> Result<symphonia_script::authored::AssetReference> {
+        self.native_asset_if_bound(domain, original)?
+            .with_context(|| format!("unbound original {domain} selector {original}"))
+    }
+
+    pub fn native_key<T: crate::resources::Resource>(
+        &self,
+        id: u32,
+    ) -> Result<crate::resources::Key<T>> {
+        crate::resources::Key::new(self.native_asset(T::FAMILY, id)?.key)
+    }
+
+    /// First position of each resource in a native scan, including aliased selectors.
+    pub fn native_priorities<T: crate::resources::Resource>(
+        &self,
+        path: &str,
+    ) -> Result<BTreeMap<crate::resources::Key<T>, u32>> {
+        let mut priorities = BTreeMap::new();
+        if self.contains_key(path) {
+            for (id, key) in self
+                .document::<crate::resources::NativeBindings<T>>(path)?
+                .iter()
+            {
+                priorities.entry(key.clone()).or_insert(id);
+            }
+        }
+        Ok(priorities)
+    }
+
     /// Command-line layer order is explicit; the last directory has priority.
     /// Mods need no registration manifest or globally unique folder basename.
     pub fn open_paths(root: &Path, mods: &[PathBuf]) -> Result<Self> {
@@ -424,66 +558,97 @@ impl Library {
     }
 
     pub fn open(root: &Path, mods: &[Mod]) -> Result<Self> {
-        let base = Layer::new("base".into(), root)?;
-        let descriptor_path = base
-            .open(DESCRIPTOR)?
-            .context("missing content.json; recook the original game")?;
-        let descriptor: Descriptor = serde_json::from_slice(&read_opened(descriptor_path, 4096)?)
-            .context("decode content.json")?;
+        let mods = mods
+            .iter()
+            .map(|modification| {
+                Ok((
+                    modification.name.clone(),
+                    Source::from_path(&modification.root)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Self::from_sources(Source::from_path(root)?, &mods)
+    }
+
+    /// All storage types share one ordered namespace, admission and capture path.
+    pub fn from_sources(base: Source, mods: &[(String, Source)]) -> Result<Self> {
+        let base = Layer {
+            name: "base".into(),
+            source: base,
+        };
+        let descriptor = base
+            .open(DESCRIPTOR, 4096)?
+            .context("missing content.jsonc; recook the original game")?;
+        let descriptor: Descriptor =
+            decode(&descriptor.read(4096)?).context("decode content.jsonc")?;
         descriptor.validate()?;
         let mut names = BTreeSet::from(["base".to_owned()]);
-        let mut roots = BTreeSet::from([base.root.clone()]);
+        let mut roots = BTreeSet::from([base.source.origin()]);
         let mut layers = vec![base];
-        for modification in mods {
+        for (name, source) in mods {
             ensure!(
-                !modification.name.trim().is_empty()
-                    && !modification.name.chars().any(char::is_control)
-                    && names.insert(modification.name.clone()),
-                "invalid or duplicate mod name {:?}",
-                modification.name
+                !name.trim().is_empty()
+                    && !name.chars().any(char::is_control)
+                    && names.insert(name.clone()),
+                "invalid or duplicate mod name {name:?}"
             );
-            let layer = Layer::new(modification.name.clone(), &modification.root)?;
             ensure!(
-                roots.insert(layer.root.clone()),
+                roots.insert(source.origin()),
                 "content layer is enabled twice: {}",
-                layer.root.display()
+                source.origin()
             );
             ensure!(
-                layer.path(DESCRIPTOR)?.is_none(),
-                "mod {} cannot override content.json",
-                layer.name
+                source.open(DESCRIPTOR, 4096)?.is_none(),
+                "mod {name} cannot override content.jsonc"
             );
-            layers.push(layer);
+            layers.push(Layer {
+                name: name.clone(),
+                source: source.clone(),
+            });
         }
-        let index = Arc::new(Index::build(&layers)?);
-        Ok(Self {
-            descriptor,
-            index,
-            layers,
-        })
+        Self::build(descriptor, layers)
+    }
+
+    /// Replacements in the final namespace, including files a scene hasn't read yet.
+    pub fn overrides(&self) -> impl Iterator<Item = &Override> {
+        self.index
+            .files
+            .values()
+            .filter_map(|file| file.overrides.as_ref())
+            .flat_map(|chain| chain.iter())
+    }
+
+    /// The final property writers left by patches after the last full replacement.
+    pub fn property_sources(&self, path: &str) -> impl Iterator<Item = (&str, &Contribution)> {
+        self.index.metadata.property_sources(path)
     }
 
     /// Startup-assembled document views for inspectors and authoring tools.
     /// This shares cached bytes and never reopens the underlying source files.
     pub fn resolved_documents(&self) -> impl Iterator<Item = (&str, Arc<[u8]>)> {
-        self.index.documents.iter().map(|path| {
-            (
-                path.as_str(),
-                self.index.files[path].resolved.as_ref().unwrap().clone(),
-            )
-        })
+        self.index
+            .files
+            .iter()
+            .filter_map(|(path, file)| Some((path.as_str(), file.resolved.as_ref()?.bytes.clone())))
+    }
+
+    /// Capture all admitted documents for a metadata-only inspection. This
+    /// leaves scene media and ordinary gameplay scripts unopened.
+    pub fn metadata_snapshot(&self) -> Result<Snapshot> {
+        let mut snapshot = self.snapshot();
+        for (path, file) in &self.index.files {
+            if file.resolved.is_some() {
+                snapshot.read(path, crate::preparation::JSON_LIMIT)?;
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             library: self.clone(),
-            bytes: BTreeMap::new(),
-            mappings: BTreeMap::new(),
-            overrides: Vec::new(),
-            disk_bytes: 0,
-            directories: BTreeMap::new(),
+            captured: Default::default(),
             streams: BTreeMap::new(),
-            common: None,
             reused: None,
             source: None,
             read_locks: BTreeMap::new(),
@@ -497,15 +662,18 @@ impl Library {
         ensure!(
             common
                 .library()
-                .is_some_and(|library| library.layers == self.layers),
+                .is_some_and(|library| self.same_namespace(library)),
             "startup inputs belong to a different content namespace"
         );
         let mut snapshot = self.snapshot();
-        snapshot.common = Some(common.startup_bytes()?);
-        snapshot.overrides.extend_from_slice(common.overrides());
+        snapshot.captured.common = Some(common.startup_bytes()?);
+        snapshot.captured.scenarios = common.captured.scenarios.clone();
+        snapshot.captured.overrides = common.captured.overrides.clone();
         Ok(snapshot)
     }
 }
+
+pub(crate) type OverrideChain = Arc<Vec<Override>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Override {
@@ -514,26 +682,25 @@ pub struct Override {
     pub replacement: String,
 }
 
-pub(crate) struct CapturedFiles {
-    pub library: Library,
-    pub disk_bytes: u64,
-    pub overrides: Vec<Override>,
-    pub files: BTreeMap<String, Arc<[u8]>>,
-    pub common: Option<Arc<crate::prepared::Bytes>>,
+#[derive(Debug, Clone)]
+pub struct Contribution {
+    pub layer: String,
+    pub origin: SourceOrigin,
+    pub path: String,
+}
+impl fmt::Display for Contribution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "layer {:?} ({}): {}", self.layer, self.origin, self.path)
+    }
 }
 
 /// Captures each input on its first read. Parsing and compilation all
 /// use these same bytes. Startup-resolved metadata stays fixed; a new preparation
 /// can capture edits to ordinary media without recomposing the namespace.
 pub struct Snapshot {
-    library: Library,
-    bytes: BTreeMap<String, Arc<[u8]>>,
-    mappings: BTreeMap<String, Mappings>,
-    overrides: Vec<Override>,
-    disk_bytes: u64,
-    directories: BTreeMap<String, BTreeSet<String>>,
-    streams: BTreeMap<String, File>,
-    common: Option<Arc<crate::prepared::Bytes>>,
+    pub(crate) library: Library,
+    pub(crate) captured: crate::prepared::Captured,
+    streams: BTreeMap<String, StreamReader>,
     // A temporary read source, discarded when producing Files; never an inherited scene owner.
     reused: Option<Arc<crate::prepared::Files>>,
     source: Option<Arc<std::sync::Mutex<Snapshot>>>,
@@ -542,6 +709,51 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+    pub fn catalogue<T: crate::resources::Resource>(
+        &self,
+    ) -> Result<&crate::resources::Catalogue<T>> {
+        self.library.catalogue()
+    }
+
+    pub fn document<T: Send + Sync + 'static>(&mut self, path: &str) -> Result<&T> {
+        self.read(path, crate::preparation::JSON_LIMIT)?;
+        self.library.document(path)
+    }
+
+    pub fn document_arc<T: Send + Sync + 'static>(&mut self, path: &str) -> Result<Arc<T>> {
+        self.read(path, crate::preparation::JSON_LIMIT)?;
+        self.library.document_arc(path)
+    }
+
+    pub fn capture_catalogue<T: crate::resources::Resource>(
+        &mut self,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<crate::resources::Catalogue<T>> {
+        let catalogue = self.catalogue::<T>()?.clone();
+        for (key, _) in catalogue.iter() {
+            ensure!(!cancelled(), "{} preparation cancelled", T::FAMILY);
+            self.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+        }
+        Ok(catalogue)
+    }
+    pub fn resource<T: crate::resources::Resource>(
+        &mut self,
+        key: &crate::resources::Key<T>,
+    ) -> Result<&T> {
+        self.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+        self.catalogue::<T>()?.get(key)
+    }
+
+    pub fn capture_resource<T: crate::resources::Resource + Clone>(
+        &mut self,
+        key: &crate::resources::Key<T>,
+    ) -> Result<T> {
+        self.resource(key).cloned()
+    }
+
     /// Runtime transitions may reuse requested bytes from their preceding
     /// preparation. Output Files own only those bytes, never this scene owner.
     pub fn reuse(&mut self, files: Arc<crate::prepared::Files>) -> Result<()> {
@@ -556,76 +768,43 @@ impl Snapshot {
                 .is_some_and(|library| self.uses_library(library)),
             "reused inputs belong to a different content namespace"
         );
+        self.captured.scenarios = files.captured.scenarios.clone();
         self.reused = Some(files);
         Ok(())
     }
 
     pub fn uses_library(&self, library: &Library) -> bool {
-        self.library.layers == library.layers
+        self.library.same_namespace(library)
     }
 
     pub fn contains_key(&self, path: &str) -> bool {
-        self.bytes.contains_key(path)
-            || self
-                .common
-                .as_ref()
-                .is_some_and(|bytes| bytes.contains_key(path))
-    }
-
-    pub(crate) fn captured(&self) -> CapturedFiles {
-        CapturedFiles {
-            library: self.library.clone(),
-            disk_bytes: self.disk_bytes,
-            overrides: self.overrides.clone(),
-            files: self.bytes.clone(),
-            common: self.common.clone(),
-        }
+        self.captured.get(path).is_some()
     }
 
     /// Enumerate the startup index without accessing the filesystem.
-    pub fn files_under(&mut self, directory: &str) -> Result<&BTreeSet<String>> {
-        if !self.directories.contains_key(directory)
-            && let Some(source) = &self.source
-        {
-            let paths = source.lock().unwrap().files_under(directory)?.clone();
-            self.directories.insert(directory.into(), paths);
-        }
+    pub fn files_under(&self, directory: &str) -> Result<BTreeSet<String>> {
         validate_path(directory)?;
         ensure!(
             !self.library.index.files.contains_key(directory),
             "content namespace is not a directory: {directory}"
         );
-        if !self.directories.contains_key(directory) {
-            let prefix = format!("{directory}/");
-            let files = self
-                .library
-                .index
-                .files
-                .range(prefix.clone()..)
-                .take_while(|(path, _)| path.starts_with(&prefix))
-                .map(|(path, _)| path.clone())
-                .collect();
-            self.directories.insert(directory.into(), files);
-        }
-        Ok(&self.directories[directory])
-    }
-
-    pub(crate) fn into_captured(self) -> CapturedFiles {
-        CapturedFiles {
-            library: self.library,
-            disk_bytes: self.disk_bytes,
-            overrides: self.overrides,
-            files: self.bytes,
-            common: self.common,
-        }
+        let prefix = format!("{directory}/");
+        Ok(self
+            .library
+            .index
+            .files
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(path, _)| path.clone())
+            .collect())
     }
 
     pub fn overrides(&self) -> &[Override] {
-        &self.overrides
+        self.captured.overrides.rows()
     }
 
     pub fn descriptor(&self) -> &Descriptor {
-        &self.library.descriptor
+        self.library.descriptor()
     }
 
     pub fn read(&mut self, path: &str, limit: usize) -> Result<Arc<[u8]>> {
@@ -638,6 +817,38 @@ impl Snapshot {
         self.observe(path, limit, true)
     }
 
+    /// A reused preparation or an input pinned while admitting the namespace
+    /// supplies both the bytes and the exact override chain to buffer and stream readers.
+    fn selected_bytes(&self, path: &str) -> Option<Arc<[u8]>> {
+        if let Some(files) = &self.reused
+            && let Some(bytes) = files.captured.get(path)
+        {
+            return Some(bytes.clone());
+        }
+        let file = self.library.index.files.get(path)?;
+        let bytes = file
+            .resolved
+            .as_ref()
+            .map(|document| &document.bytes)
+            .or(file.observed.as_ref())?;
+        Some(bytes.clone())
+    }
+
+    fn record_overrides(&mut self, path: &str) {
+        let chain = if let Some(seed) = &self.reused
+            && seed.contains_key(path)
+        {
+            seed.captured.overrides.get(path)
+        } else {
+            self.library
+                .index
+                .files
+                .get(path)
+                .and_then(|file| file.overrides.as_ref())
+        };
+        self.captured.overrides.record(path, chain);
+    }
+
     fn observe(&mut self, path: &str, limit: usize, optional: bool) -> Result<Option<Arc<[u8]>>> {
         validate_path(path)?;
         if self.missing.contains(path) {
@@ -647,8 +858,14 @@ impl Snapshot {
             );
             return Ok(None);
         }
-        if self.source.is_some() && !self.bytes.contains_key(path) {
-            return self.observe_shared(path, limit, optional);
+        if self.source.is_some() && !self.captured.bytes.contains_key(path) {
+            return self.with_shared_reader(path, |reader| {
+                let bytes = reader.observe(path, limit, optional)?;
+                if let Some(bytes) = &bytes {
+                    reader.captured.record(path, bytes.clone());
+                }
+                Ok(bytes)
+            });
         }
         let checked = |bytes: Arc<[u8]>| -> Result<_> {
             ensure!(
@@ -657,124 +874,89 @@ impl Snapshot {
             );
             Ok(Some(bytes))
         };
-        if let Some(bytes) = self
-            .bytes
-            .get(path)
-            .or_else(|| self.common.as_ref().and_then(|bytes| bytes.get(path)))
-        {
+        if let Some(bytes) = self.captured.get(path) {
             return checked(bytes.clone());
         }
-        if let Some((files, bytes)) = self
-            .reused
-            .as_ref()
-            .and_then(|files| files.read(path).ok().map(|bytes| (files, bytes)))
-        {
-            let result = checked(bytes.clone())?;
-            self.overrides.extend(
-                files
-                    .overrides()
-                    .iter()
-                    .filter(|row| row.path == path)
-                    .cloned(),
-            );
-            self.bytes.insert(path.into(), bytes);
-            return Ok(result);
-        }
-        let captured = if let Some(selected) = self.library.index.files.get(path)
-            && let Some(bytes) = &selected.resolved
-        {
-            Some((bytes.clone(), selected.overrides.clone()))
+        let captured = if let Some(selection) = self.selected_bytes(path) {
+            Some(selection)
         } else if path == DESCRIPTOR {
-            Some((
-                serde_json::to_vec_pretty(&self.library.descriptor)?.into(),
-                vec![],
-            ))
+            Some(serde_json::to_vec_pretty(self.library.descriptor())?.into())
+        } else if let Some(stream) = self.streams.get(path) {
+            let bytes = Opened::read_bounded(stream.clone(), stream.len()?, limit)
+                .with_context(|| format!("read captured stream {path}"))?;
+            self.captured.disk_bytes += bytes.len() as u64;
+            Some(bytes)
         } else {
-            self.open_optional(path)?
-                .map(|(file, overrides)| -> Result<_> {
-                    let bytes =
-                        read_opened(file, limit).with_context(|| format!("read content {path}"))?;
-                    self.disk_bytes += bytes.len() as u64;
-                    Ok((Arc::<[u8]>::from(bytes), overrides))
+            self.open_optional(path, limit)?
+                .map(|file| -> Result<_> {
+                    let bytes = file
+                        .read(limit)
+                        .with_context(|| format!("read content {path}"))?;
+                    self.captured.disk_bytes += bytes.len() as u64;
+                    Ok(bytes)
                 })
                 .transpose()?
         };
-        let Some((bytes, overrides)) = captured else {
-            let kind = if is_mapping(path) {
-                "mapping"
-            } else {
-                "resource"
-            };
-            ensure!(optional, "missing content {kind} {path}");
+        let Some(bytes) = captured else {
+            ensure!(optional, "missing content resource {path}");
             self.missing.insert(path.into());
             return Ok(None);
         };
-        let bytes: Arc<[u8]> = bytes.into();
         let result = checked(bytes.clone())?;
-        self.bytes.insert(path.into(), bytes);
-        self.overrides.extend(overrides);
+        self.captured.record(path, bytes);
+        self.record_overrides(path);
         Ok(result)
     }
 
-    pub fn json<T: de::DeserializeOwned>(&mut self, path: &str, limit: usize) -> Result<T> {
-        serde_json::from_slice(&self.read(path, limit)?)
+    /// Explicit metadata references can also point to ordinary files.
+    /// Use the admitted value only when it belongs to the selected bytes and type.
+    pub(crate) fn selected_json<T: de::DeserializeOwned + Send + Sync + 'static>(
+        &mut self,
+        path: &str,
+        limit: usize,
+    ) -> Result<Arc<T>> {
+        let bytes = self.read(path, limit)?;
+        if let Some(document) = self.library.index.document(path)
+            && crate::same_bytes(&document.bytes, &bytes)
+            && let Some(value) = document
+                .typed
+                .as_ref()
+                .and_then(|value| value.clone().downcast::<T>().ok())
+        {
+            return Ok(value);
+        }
+        decode(&bytes)
+            .map(Arc::new)
             .with_context(|| format!("decode content {path}"))
     }
 
-    pub fn mappings(&mut self, path: &str) -> Result<&Mappings> {
-        validate_mapping_path(path)?;
-        if !self.mappings.contains_key(path) {
-            let mappings = self.json(path, crate::preparation::JSON_LIMIT)?;
-            self.mappings.insert(path.into(), mappings);
-        }
-        Ok(&self.mappings[path])
-    }
-
-    pub fn resolve(&mut self, mapping: &str, id: u32, entry: Option<&str>) -> Result<String> {
-        let path = self.mappings(mapping)?.resolve(mapping, id, entry)?;
-        if !self.contains_key(&path)
-            && !self
-                .reused
-                .as_ref()
-                .is_some_and(|files| files.contains_key(&path))
-            && !self
-                .source
-                .as_ref()
-                .is_some_and(|source| source.lock().unwrap().contains_key(&path))
-        {
-            self.select_optional(&path)?
-                .with_context(|| format!("{mapping} ID {id} refers to missing {path}"))?;
-        }
-        Ok(path)
+    pub fn json<T: de::DeserializeOwned>(&mut self, path: &str, limit: usize) -> Result<T> {
+        decode(&self.read(path, limit)?).with_context(|| format!("decode content {path}"))
     }
 
     pub fn field(&mut self, id: u32) -> Result<String> {
-        self.resolve(FIELDS, id, Some("field.json"))
+        let key = self
+            .library
+            .native_key::<crate::field::document::Definition>(id)?;
+        self.library.resource_entry(
+            <crate::field::document::Definition as crate::resources::Resource>::FAMILY,
+            key.as_str(),
+        )
     }
 
     pub fn movie(&mut self, id: u32) -> Result<String> {
-        self.resolve(MOVIES, id, None)
+        let key = self.library.native_key::<crate::movie::Definition>(id)?;
+        Ok(self.capture_resource(&key)?.file)
     }
 
     /// Keep this handle alive for streamed playback. Do not reopen through the
     /// base root, which would lose mod selection and replacement-file identity.
-    pub fn open_stream(&mut self, path: &str) -> Result<File> {
-        if !self.streams.contains_key(path)
-            && let Some(source) = &self.source
-        {
-            let mut source = source.lock().unwrap();
-            let file = source.open_stream(path)?;
-            self.overrides.extend(
-                source
-                    .overrides
-                    .iter()
-                    .filter(|row| row.path == path)
-                    .cloned(),
-            );
-            self.streams.insert(path.into(), file);
-        }
+    pub fn open_stream(&mut self, path: &str) -> Result<StreamReader> {
         validate_path(path)?;
         ensure!(path != DESCRIPTOR, "metadata is not a stream: {path}");
+        if !self.streams.contains_key(path) && self.source.is_some() {
+            return self.with_shared_reader(path, |reader| reader.open_stream(path));
+        }
         if !self.streams.contains_key(path) {
             ensure!(
                 self.library
@@ -784,84 +966,49 @@ impl Snapshot {
                     .is_none_or(|file| file.resolved.is_none()),
                 "resolved metadata is not a media stream: {path}"
             );
-            let (file, overrides) = self
-                .open_optional(path)?
-                .with_context(|| format!("missing content stream {path}"))?;
-            self.overrides.extend(overrides);
-            self.streams.insert(path.into(), file.file);
+            let already_captured = self.contains_key(path);
+            let captured = self
+                .captured
+                .get(path)
+                .cloned()
+                .or_else(|| self.selected_bytes(path));
+            let stream = if let Some(bytes) = captured {
+                self.captured.record(path, bytes.clone());
+                StreamReader::from_bytes(bytes)
+            } else {
+                let file = self
+                    .open_optional(path, usize::MAX)?
+                    .with_context(|| format!("missing content stream {path}"))?;
+                file.into_stream()?
+            };
+            if !already_captured {
+                self.record_overrides(path);
+            }
+            self.streams.insert(path.into(), stream);
         }
         // A repeated capture retains the same selected file even after atomic
         // path replacement. Media readers use positional I/O: duplicated OS
         // handles are not independent seek cursors on every platform.
-        Ok(self.streams[path].try_clone()?)
+        Ok(self.streams[path].clone())
     }
 
-    fn open_optional(&self, path: &str) -> Result<Option<(Opened, Vec<Override>)>> {
-        let Some((physical, overrides)) = self.select_optional(path)? else {
-            return Ok(None);
-        };
-        let layer = self
-            .library
-            .layers
-            .iter()
-            .rev()
-            .find(|layer| layer.root.join(path) == physical)
-            .context("selected content file has no owning layer")?;
-        let file = layer
-            .open(path)?
-            .with_context(|| format!("selected content resource disappeared: {path}"))?;
-        Ok(Some((file, overrides)))
-    }
-
-    fn select_optional(&self, path: &str) -> Result<Option<(PathBuf, Vec<Override>)>> {
+    fn open_optional(&self, path: &str, limit: usize) -> Result<Option<Opened>> {
         ensure!(
             !self.library.index.directories.contains(path),
             "content resource is not a file: {path}"
         );
-        Ok(self
-            .library
-            .index
-            .files
-            .get(path)
-            .map(|selected| (selected.physical.clone(), selected.overrides.clone())))
+        let Some(selected) = self.library.index.files.get(path) else {
+            return Ok(None);
+        };
+        let layer = &self.library.index.layers[selected
+            .layer
+            .context("selected file has no source layer")?];
+        let file = layer
+            .open(path, limit)?
+            .with_context(|| format!("selected content resource disappeared: {path}"))?;
+        Ok(Some(file))
     }
 }
 
-fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = File::open(path).with_context(|| path.display().to_string())?;
-    let metadata = file.metadata()?;
-    read_opened(
-        Opened {
-            file,
-            path: path.to_owned(),
-            metadata,
-        },
-        limit,
-    )
-}
-
-fn read_opened(opened: Opened, limit: usize) -> Result<Vec<u8>> {
-    let Opened {
-        file,
-        path,
-        metadata,
-    } = opened;
-    let length = metadata.len();
-    ensure!(
-        length <= limit as u64,
-        "content resource exceeds {limit} bytes: {}",
-        path.display()
-    );
-    let mut bytes = Vec::with_capacity(length as usize);
-    file.take((limit as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= limit,
-        "content resource grew beyond {limit} bytes: {}",
-        path.display()
-    );
-    Ok(bytes)
-}
-
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
