@@ -23,6 +23,9 @@ pub struct Definition {
     pub scroll: Scroll,
     pub blocks: Vec<Block>,
     pub music: Recording,
+    /// Optional MPEG-1 background. Only the separate music drives the roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
     pub final_hold_ticks: u32,
 }
 
@@ -69,6 +72,9 @@ pub enum Alignment {
 
 impl Definition {
     pub fn prepare(&self, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Result<Manifest> {
+        if let Some(path) = &self.background {
+            crate::library::validate_path(path)?;
+        }
         crate::library::validate_path(&self.music.path)?;
         let bytes =
             read(&self.music.path).with_context(|| format!("{PATH} music {}", self.music.path))?;
@@ -153,6 +159,7 @@ impl Definition {
             },
             pictures,
             music,
+            background: self.background.clone(),
             final_hold_ticks: self.final_hold_ticks,
         };
         manifest.validate().with_context(|| PATH.to_owned())?;
@@ -167,6 +174,11 @@ pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result
         ensure!(!cancelled(), "credits preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)
     })?;
+    if let Some(path) = &manifest.background {
+        snapshot
+            .pin_stream(path)
+            .with_context(|| format!("{PATH} background {path}"))?;
+    }
     let dialogue =
         snapshot.document_arc::<crate::font::DialogueArt>(crate::font::DialogueArt::PATH)?;
     let font = preparation::font(snapshot, &dialogue.font)?;

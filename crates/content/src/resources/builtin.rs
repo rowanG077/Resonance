@@ -227,6 +227,7 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
         Some(battle_stage::document::MAPPINGS),
     )?;
     registry.family::<battle_rules::Character>("battle_profiles", None)?;
+    registry.fixed::<crate::battle_action::Engagement>("enemy_ai", battle_rules::ENEMY_AI)?;
     registry
         .fixed("battle_rules", battle_rules::PARTY)?
         .validate(battle_rules::Party::validate)
@@ -473,7 +474,8 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
         .validate(font::DialogueArt::validate);
     registry
         .document("title", crate::startup::PATH, "assets::TitleScreen")?
-        .validate(crate::startup::Definition::validate);
+        .validate(crate::startup::Definition::validate)
+        .validate_links(crate::startup::Definition::validate_links);
     registry
         .document::<crate::startup::boot::Sequence>(
             "boot",
