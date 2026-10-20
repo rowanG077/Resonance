@@ -4,9 +4,9 @@ use crate::SceneClip;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Binding {
+pub(crate) struct Binding {
     motion: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     joints: crate::JointMap,
@@ -35,7 +35,7 @@ impl Binding {
 }
 
 pub fn serialize<S: Serializer>(clips: &[SceneClip], serializer: S) -> Result<S::Ok, S::Error> {
-    let mut groups = Vec::<Binding>::new();
+    let mut groups = Wire::new();
     let mut first_slot = BTreeMap::<u16, usize>::new();
     for clip in clips {
         // Some consumers choose the first matching slot without a bank. Do not
@@ -64,7 +64,7 @@ pub fn serialize<S: Serializer>(clips: &[SceneClip], serializer: S) -> Result<S:
         first_slot.entry(clip.resource_slot).or_insert(index);
     }
     // Only equal slot lists share banks: never invent a Cartesian-product target.
-    let mut result = Vec::<Binding>::new();
+    let mut result = Wire::new();
     for group in groups {
         let existing = result.iter_mut().find(|old| {
             !old.banks.is_empty()
@@ -85,7 +85,7 @@ pub fn serialize<S: Serializer>(clips: &[SceneClip], serializer: S) -> Result<S:
 }
 
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SceneClip>, D::Error> {
-    let groups = Vec::<Binding>::deserialize(deserializer)?;
+    let groups = Wire::deserialize(deserializer)?;
     let mut clips = Vec::new();
     let mut requests = BTreeSet::new();
     for group in groups {
@@ -118,6 +118,8 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Sce
     }
     Ok(clips)
 }
+
+pub(crate) type Wire = Vec<Binding>;
 
 #[cfg(test)]
 mod tests;
