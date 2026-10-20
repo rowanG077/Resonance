@@ -22,7 +22,7 @@ impl Kind {
 }
 
 /// Version of the serialized save state, independent of asset contents.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
