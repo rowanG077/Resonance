@@ -2,7 +2,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct TextureLod {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub bias: f32,
@@ -14,7 +16,9 @@ pub struct TextureLod {
     pub edge: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Sampler {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub wrap: [crate::TextureWrap; 2],
@@ -26,7 +30,17 @@ pub struct Sampler {
     pub lod: TextureLod,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
     Nearest,
@@ -77,13 +91,4 @@ mod tests {
     // Installed palette and draw coverage lives in physical_scene::tests,
     // alongside the grouped material reader. Historical JSON pointers no longer
     // describe the editable files.
-}
-
-/// Color interpretation carried by a KTX2 data format descriptor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColorSpace {
-    #[default]
-    Linear,
-    Srgb,
 }

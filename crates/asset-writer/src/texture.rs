@@ -3,6 +3,8 @@ use anyhow::{Context, Result, ensure};
 use image::{ImageDecoder, ImageEncoder};
 use std::io::{Cursor, Read};
 
+pub mod dds;
+
 #[cfg(test)]
 mod tests;
 
@@ -154,19 +156,26 @@ pub fn png(bytes: &[u8]) -> Result<Pixels> {
     })
 }
 
+/// Check the complete decoded allocation before creating or expanding pixel buffers.
+pub fn validate_mip_layout(width: u32, height: u32, count: usize) -> Result<()> {
+    byte_count(width, height)?;
+    ensure!(
+        count > 0 && count <= width.max(height).ilog2() as usize + 1,
+        "invalid texture mip level count"
+    );
+    let total: u64 = (0..count)
+        .map(|mip| u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4)
+        .sum();
+    ensure!(
+        total <= MAX_BYTES as u64,
+        "complete mip chain exceeds decoded budget"
+    );
+    Ok(())
+}
+
 pub fn validate_levels(levels: &[Pixels]) -> Result<()> {
     let first = levels.first().context("texture has no image levels")?;
-    ensure!(
-        levels.len()
-            <= (first
-                .width
-                .max(first.height)
-                .checked_ilog2()
-                .context("empty texture")?
-                + 1) as usize,
-        "texture has too many mip levels"
-    );
-    let mut total = 0;
+    validate_mip_layout(first.width, first.height, levels.len())?;
     for (index, level) in levels.iter().enumerate() {
         level.validate()?;
         ensure!(
@@ -178,11 +187,6 @@ pub fn validate_levels(levels: &[Pixels]) -> Result<()> {
             "mip {index} dimensions must be {}×{}",
             (first.width >> index).max(1),
             (first.height >> index).max(1)
-        );
-        total += level.rgba.len();
-        ensure!(
-            total <= MAX_BYTES,
-            "complete mip chain exceeds decoded budget"
         );
     }
     Ok(())
