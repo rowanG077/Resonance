@@ -1,20 +1,25 @@
 //! Bounded Rust movie codecs and device-rate conversion, independent of Bevy.
-mod container;
 mod decoder;
-mod native;
+pub use decoder::Mpeg1;
 pub mod output;
 mod stream;
-pub use stream::MovieStream;
+pub use stream::{MovieStream, VideoStream};
 
 use anyhow::{Context, Result, ensure};
-use resonance_content::library::StreamReader;
+pub use plmpeg::FrameRate;
+use resonance_audio::flac;
+use resonance_content::{
+    font::SubtitleCue,
+    library::{Snapshot, StreamReader},
+    movie,
+};
 use std::{
     fs::File,
     io::Seek,
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread,
@@ -46,48 +51,33 @@ pub enum MovieEvent {
 
 type DecodeResult<T> = std::result::Result<Option<T>, String>;
 
-/// Facts from the current media headers. Unknown stream length is supported;
-/// playback and preparation use EOF instead of a manually maintained count.
+/// Picture timing and soundtrack length from the two stream headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub width: u32,
     pub height: u32,
-    pub frame_duration: Duration,
+    pub frame_rate: FrameRate,
     pub sample_rate: u32,
-    pub audio_frames: Option<u64>,
+    pub audio_frames: u64,
 }
 
 impl Format {
+    pub fn frame_duration(self) -> Duration {
+        decoder::timestamp(self.frame_rate, 1)
+    }
+
+    /// Invert the display timestamp, allowing for rounding to the nearest nanosecond.
+    pub fn frame_at(self, position: Duration) -> u32 {
+        let rate = u128::from(self.frame_rate.numerator);
+        let frame = (position.as_nanos() * rate + rate / 2)
+            / (1_000_000_000 * u128::from(self.frame_rate.denominator));
+        frame.min(u128::from(u32::MAX)) as u32
+    }
+
     /// Keep up to ten frames, with a 64 MiB limit per queue for HD replacements.
     pub fn video_lookahead(&self) -> usize {
         let pixels = u64::from(self.width) * u64::from(self.height);
         (16 * 1024 * 1024 / pixels.max(1)).clamp(1, 10) as usize
-    }
-}
-
-enum VideoReader {
-    H4m(Box<native::Video>),
-    Mjpeg(Box<container::Video>),
-}
-
-impl VideoReader {
-    fn open(source: StreamReader) -> Result<Self> {
-        if native::is_h4m(&source)? {
-            Ok(Self::H4m(Box::new(native::Video::new(source)?)))
-        } else {
-            Ok(Self::Mjpeg(Box::new(container::Video::new(source)?)))
-        }
-    }
-
-    fn next_frame(
-        &mut self,
-        position: Duration,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Option<VideoFrame>> {
-        match self {
-            Self::H4m(video) => video.next_frame(),
-            Self::Mjpeg(video) => video.next_frame(position, cancelled),
-        }
     }
 }
 
@@ -151,100 +141,68 @@ impl<T> Drop for Track<T> {
     }
 }
 
-enum Timeline {
-    H4m(u32),
-    Matroska(StreamReader),
-}
-
 /// Independent local-file workers with bounded queues keep video backpressure
 /// from holding up audio. Dropping a track cancels it without waiting for I/O.
 pub struct MovieDecoder {
-    video: Track<VideoFrame>,
+    video: VideoStream,
     audio: Track<AudioChunk>,
     format: Format,
-    timeline: Timeline,
-    position: Arc<AtomicU64>,
+    source: StreamReader,
 }
 
 impl MovieDecoder {
-    pub fn open(path: &Path, audio_track: u16) -> Result<Self> {
-        Self::from_file(
-            File::open(path).with_context(|| format!("open movie {}", path.display()))?,
-            audio_track,
-        )
-    }
-
-    pub fn load(
-        snapshot: &mut resonance_content::library::Snapshot,
-        key: &resonance_content::movie::Key,
-    ) -> Result<Self> {
-        let file = resonance_content::movie::capture(snapshot, key)?;
-        Self::from_source(file, 0).with_context(|| format!("movie {key}"))
-    }
-
-    pub fn from_file(file: File, audio_track: u16) -> Result<Self> {
-        Self::from_source(StreamReader::new(file)?, audio_track)
-    }
-
-    pub fn from_source(mut source: StreamReader, audio_track: u16) -> Result<Self> {
-        source.rewind()?;
-        let reader = VideoReader::open(source.clone())?;
-        let audio = decoder::AudioReader::new(source.clone(), audio_track, &reader)?;
-        let (width, height, frame_duration, timeline) = match &reader {
-            VideoReader::H4m(video) => {
-                let header = video.header();
-                (
-                    u32::from(header.video().width()),
-                    u32::from(header.video().height()),
-                    Duration::from_micros(u64::from(header.microseconds_per_frame())),
-                    Timeline::H4m(header.video_frames()),
-                )
-            }
-            VideoReader::Mjpeg(video) => (
-                video.width,
-                video.height,
-                video.frame_duration,
-                Timeline::Matroska(source),
-            ),
+    pub fn open(video: &Path, audio: &Path) -> Result<Self> {
+        let open = |path: &Path| {
+            File::open(path)
+                .and_then(StreamReader::new)
+                .with_context(|| format!("open movie stream {}", path.display()))
         };
+        Self::from_source(open(video)?, open(audio)?)
+    }
+
+    pub fn load(snapshot: &mut Snapshot, key: &movie::Key) -> Result<Self> {
+        Ok(Self::load_with_subtitles(snapshot, key)?.0)
+    }
+
+    pub fn load_with_subtitles(
+        snapshot: &mut Snapshot,
+        key: &movie::Key,
+    ) -> Result<(Self, Vec<SubtitleCue>)> {
+        let captured = movie::capture(snapshot, key)?;
+        let decoder = Self::from_source(captured.stream, captured.audio)
+            .with_context(|| format!("movie {key}"))?;
+        Ok((decoder, captured.subtitles))
+    }
+
+    pub fn from_source(source: StreamReader, mut audio: StreamReader) -> Result<Self> {
+        let reader = Mpeg1::new(source.clone())?;
+        let [width, height] = reader.dimensions();
+        audio.rewind()?;
+        let audio = flac::Reader::new(audio)?;
+        let soundtrack = audio.format();
         ensure!(
-            (Duration::from_millis(10)..=Duration::from_millis(100)).contains(&frame_duration),
-            "movie frame duration must be between 10 and 100 milliseconds"
+            soundtrack.channels == 2 && soundtrack.sample_rate <= 96_000,
+            "movie playback requires stereo FLAC at 8000–96000 Hz"
         );
         let format = Format {
             width,
             height,
-            frame_duration,
-            sample_rate: audio.sample_rate,
-            audio_frames: audio.frames,
+            frame_rate: reader.rate,
+            sample_rate: soundtrack.sample_rate,
+            audio_frames: u64::from(soundtrack.frames),
         };
-        let completion = decoder::Completion::default();
-        let video_completion = completion.clone();
-        let position = Arc::<AtomicU64>::default();
-        let video_position = position.clone();
-        let video = Track::start(
-            "movie-video-decoder",
-            format.video_lookahead(),
-            move |stop, sender| {
-                decoder::video(
-                    reader,
-                    format,
-                    &video_position,
-                    stop,
-                    sender,
-                    video_completion,
-                )
-            },
-        )?;
+        let duration = Duration::from_secs_f64(
+            f64::from(soundtrack.frames) / f64::from(soundtrack.sample_rate),
+        );
+        let video = VideoStream::start(reader, format.video_lookahead(), Some(duration))?;
         let audio = Track::start("movie-audio-decoder", 16, move |stop, sender| {
-            audio.run(stop, sender, completion)
+            decoder::audio(audio, stop, sender)
         })?;
         Ok(Self {
             video,
             audio,
             format,
-            timeline,
-            position,
+            source,
         })
     }
 
@@ -252,25 +210,19 @@ impl MovieDecoder {
         self.format
     }
 
-    /// Offline capture planning only. Scan timestamps from the pinned stream,
-    /// without decoding pixels or requiring a stored frame-count inventory.
+    /// Offline capture planning only, without decoding any pixels.
     pub fn video_timestamps(&self) -> Result<Vec<Duration>> {
-        match &self.timeline {
-            Timeline::H4m(count) => Ok((0..*count)
-                .map(|i| self.format.frame_duration * i)
-                .collect()),
-            Timeline::Matroska(source) => container::Video::new(source.clone())?.timestamps(),
-        }
+        decoder::timestamps(self.source.clone(), self.format.frame_rate)
     }
 
     pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        self.video.try_next()
+        self.video.try_video()
     }
     pub fn try_audio(&self) -> Result<Option<AudioChunk>> {
         self.audio.try_next()
     }
     pub fn video_complete(&self) -> bool {
-        self.video.complete()
+        self.video.video_complete()
     }
     pub fn audio_complete(&self) -> bool {
         self.audio.complete()
@@ -285,20 +237,6 @@ impl MovieDecoder {
             return Ok(Some(MovieEvent::Audio(chunk)));
         }
         Ok((self.video_complete() && self.audio_complete()).then_some(MovieEvent::End))
-    }
-
-    /// Read a deterministic frame for capture without starting audio playback.
-    pub fn frame(path: &Path, index: u32) -> Result<VideoFrame> {
-        ensure!(index < 100_000, "movie capture frame is out of range");
-        let mut reader = VideoReader::open(StreamReader::new(File::open(path)?)?)?;
-        loop {
-            let frame = reader
-                .next_frame(Duration::ZERO, || false)?
-                .context("movie ended before capture frame")?;
-            if frame.index == index {
-                return Ok(frame);
-            }
-        }
     }
 }
 

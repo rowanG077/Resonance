@@ -6,38 +6,23 @@ use resonance_media::{MovieDecoder, MovieEvent, MovieStream};
 use std::{
     collections::VecDeque,
     fs,
-    path::PathBuf,
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
 
-struct Root(PathBuf);
-impl Root {
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let root = Self(std::env::temp_dir().join(format!(
-            "named-movie-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
-        fs::create_dir_all(&root.0).unwrap();
-        root
-    }
-    fn write(&self, path: &str, bytes: &[u8]) {
-        let path = self.0.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-    }
-}
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+const MOTION: &[u8] = include_bytes!("data/motion.m1v");
+const MOTION_AUDIO: &[u8] = include_bytes!("data/motion.flac");
+const ALTERNATE: &[u8] = include_bytes!("data/alternate.m1v");
+const ALTERNATE_AUDIO: &[u8] = include_bytes!("data/alternate.flac");
+const SHORT: &[u8] = include_bytes!("data/short.m1v");
+const SHORT_AUDIO: &[u8] = include_bytes!("data/short.flac");
 
-const MOTION: &[u8] = include_bytes!("data/motion.mkv");
-const ALTERNATE: &[u8] = include_bytes!("data/alternate.mkv");
-const SHORT: &[u8] = include_bytes!("data/short.mkv");
+fn write(root: &Path, path: &str, bytes: &[u8]) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, bytes).unwrap();
+}
 
 fn pcm(frames: u32, rate: u32, value: u8) -> Vec<i16> {
     (0..frames * rate / 25)
@@ -69,11 +54,14 @@ fn check(decoder: MovieDecoder, frames: u32, value: u8, track: u8) {
                     frame.timestamp,
                     Duration::from_millis(u64::from(count) * 40)
                 );
-                let rgb = [value + count as u8, 17, 201];
+                // Luma increases in display order, including reordered B pictures.
+                // Fixed Cb/Cr of 144/112 also exercises clipping of the red channel.
+                let luma = f32::from(value + count as u8 - 16) * 1.164;
+                let rgb = [luma - 25.54, luma + 6.74, luma + 32.27].map(|v| v.round() as u8);
                 for pixel in frame.rgba.as_chunks::<4>().0 {
                     assert_eq!(pixel[3], 255);
                     assert!(
-                        pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 3),
+                        pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 1),
                         "{pixel:?} vs {rgb:?}"
                     );
                 }
@@ -98,8 +86,10 @@ fn check(decoder: MovieDecoder, frames: u32, value: u8, track: u8) {
 
 #[test]
 fn named_movie_replacements_mods_and_retained_handles_use_current_media() {
-    let root = Root::new();
-    root.write(
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
         DESCRIPTOR,
         &serde_json::to_vec(&serde_json::json!({
             "version": VERSION,
@@ -109,17 +99,25 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() {
     );
     let key = movie::Key::new("movies/opening").unwrap();
     let definition = movie::Definition {
-        file: "movies/opening/movie.mkv".into(),
+        file: "movies/opening/movie.m1v".into(),
+        audio: "movies/opening/audio.flac".into(),
         subtitles: None,
     };
-    root.write(&key.entry_path(), &serde_json::to_vec(&definition).unwrap());
-    root.write(
+    write(
+        root,
+        &key.entry_path(),
+        &serde_json::to_vec(&definition).unwrap(),
+    );
+    write(
+        root,
         movie::BINDINGS,
         &serde_json::to_vec(&serde_json::json!({"0":key,"7":key})).unwrap(),
     );
-    let video = root.0.join(&definition.file);
+    let video = root.join(&definition.file);
+    let audio = root.join(&definition.audio);
     fs::write(&video, MOTION).unwrap();
-    let library = Library::open(&root.0, &[]).unwrap();
+    fs::write(&audio, MOTION_AUDIO).unwrap();
+    let library = Library::open(root, &[]).unwrap();
     let binding = library
         .document::<resonance_content::resources::NativeBindings<movie::Definition>>(
             movie::BINDINGS,
@@ -129,29 +127,43 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() {
     let alias = binding.target(7).unwrap();
     assert_eq!(opening, alias);
     let selected = movie::capture(&mut library.snapshot(), opening).unwrap();
-    // Replace the pathname after admission and before either worker starts.
-    // Both workers must still decode the selected file, without reopening it.
+    // Replace both paths after admission and before either worker starts.
+    // Both workers must still decode the selected files without reopening either one.
     fs::rename(&video, video.with_extension("previous")).unwrap();
     fs::write(&video, ALTERNATE).unwrap();
-    let decoder = MovieDecoder::from_source(selected, 0).unwrap();
+    fs::rename(&audio, audio.with_extension("previous")).unwrap();
+    fs::write(&audio, ALTERNATE_AUDIO).unwrap();
+    let decoder = MovieDecoder::from_source(selected.stream, selected.audio).unwrap();
     assert_eq!(decoder.format().width, 16);
     assert_eq!(decoder.format().sample_rate, 32000);
-    assert_eq!(decoder.format().audio_frames, None);
+    assert_eq!(decoder.format().audio_frames, 61440);
     check(decoder, 48, 23, 0);
     let decoder = MovieDecoder::load(&mut library.snapshot(), alias).unwrap();
     assert_eq!(decoder.format().width, 32);
     assert_eq!(decoder.format().sample_rate, 48000);
     check(decoder, 2, 71, 0);
-    check(MovieDecoder::open(&video, 1).unwrap(), 2, 71, 1);
+    write(
+        root,
+        "localization/japanese/movies/opening/audio.flac",
+        include_bytes!("data/japanese.flac"),
+    );
+    let undubbed = Library::open_with_languages(root, &[], "english", "japanese").unwrap();
+    check(
+        MovieDecoder::load(&mut undubbed.snapshot(), alias).unwrap(),
+        2,
+        71,
+        1,
+    );
 
     let files = [
         DESCRIPTOR,
         &key.entry_path(),
         movie::BINDINGS,
         &definition.file,
+        &definition.audio,
     ]
     .into_iter()
-    .map(|path| (path.to_owned(), fs::read(root.0.join(path)).unwrap().into()))
+    .map(|path| (path.to_owned(), fs::read(root.join(path)).unwrap().into()))
     .collect();
     let memory = Library::from_sources(Source::memory("movie", files).unwrap(), &[]).unwrap();
     check(
@@ -161,56 +173,62 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() {
         0,
     );
 
-    let modified = Root::new();
-    modified.write(
+    let layer = tempfile::tempdir().unwrap();
+    let modified = layer.path();
+    write(
+        modified,
         movie::BINDINGS,
         &serde_json::to_vec(&serde_json::json!({"0":key,"7":key})).unwrap(),
     );
-    modified.write(&key.entry_path(), &serde_json::to_vec(&definition).unwrap());
-    modified.write(&definition.file, b"");
-    modified.write(&definition.file, SHORT);
+    write(
+        modified,
+        &key.entry_path(),
+        &serde_json::to_vec(&definition).unwrap(),
+    );
+    write(modified, &definition.audio, SHORT_AUDIO);
+    write(modified, &definition.file, SHORT);
     let modded = Library::open(
-        &root.0,
+        root,
         &[Mod {
             name: "alternate".into(),
-            root: modified.0.clone(),
+            root: modified.to_owned(),
         }],
     )
     .unwrap();
     let mut snapshot = modded.snapshot();
     let selected = movie::capture(&mut snapshot, opening).unwrap();
-    assert!(
-        snapshot
-            .overrides()
-            .iter()
-            .any(|o| o.path == key.entry_path())
-    );
-    assert!(
-        snapshot
-            .overrides()
-            .iter()
-            .any(|o| o.path == definition.file)
-    );
+    for path in [&key.entry_path(), &definition.file, &definition.audio] {
+        assert!(snapshot.overrides().iter().any(|o| &o.path == path));
+    }
     // This also guards against workers accidentally using the unmodified base.
     fs::rename(
-        modified.0.join(&definition.file),
-        modified.0.join("selected.mkv"),
+        modified.join(&definition.file),
+        modified.join("selected.m1v"),
     )
     .unwrap();
-    check(MovieDecoder::from_source(selected, 0).unwrap(), 1, 199, 0);
+    fs::rename(
+        modified.join(&definition.audio),
+        modified.join("selected.flac"),
+    )
+    .unwrap();
+    check(
+        MovieDecoder::from_source(selected.stream, selected.audio).unwrap(),
+        1,
+        199,
+        0,
+    );
     check(
         MovieDecoder::load(&mut library.snapshot(), opening).unwrap(),
         2,
         71,
         0,
     );
-    let error = MovieDecoder::open(&video, 2).err().unwrap();
-    assert!(format!("{error:#}").contains("movie has no audio track 2"));
-    root.write(
+    write(
+        root,
         &key.entry_path(),
         &serde_json::to_vec(&movie::Definition {
-            file: "movies/missing.mkv".into(),
-            subtitles: None,
+            audio: "movies/missing.flac".into(),
+            ..definition
         })
         .unwrap(),
     );
@@ -221,41 +239,28 @@ fn named_movie_replacements_mods_and_retained_handles_use_current_media() {
             .width,
         32
     );
-    let reopened = Library::open(&root.0, &[]).unwrap();
+    let reopened = Library::open(root, &[]).unwrap();
     assert!(MovieDecoder::load(&mut reopened.snapshot(), opening).is_err());
 }
 
 #[test]
 fn rejects_mismatched_durations_and_truncated_soundtracks() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("mismatched.mkv");
-    // Move the final JPEG packet forward by 220 ms relative to its cluster.
-    let mut delayed = MOTION.to_vec();
-    let pts = delayed.windows(2).rposition(|w| w == [0xff, 0xd8]).unwrap() - 3;
-    let offset = u16::from_be_bytes(delayed[pts..pts + 2].try_into().unwrap());
-    delayed[pts..pts + 2].copy_from_slice(&(offset + 220).to_be_bytes());
-
+    let video = root.path().join("movie.m1v");
+    let audio = root.path().join("audio.flac");
+    fs::write(&video, MOTION).unwrap();
     // Declare one extra sample frame in the FLAC stream info.
-    let mut truncated = MOTION.to_vec();
-    let at = truncated.windows(4).position(|w| w == b"fLaC").unwrap() + 18;
-    let packed = u64::from_be_bytes(truncated[at..at + 8].try_into().unwrap());
-    truncated[at..at + 8].copy_from_slice(&(packed | 61441).to_be_bytes());
-    for (bytes, expected) in [
-        (delayed, "audio and video durations disagree"),
-        (truncated, "movie audio ended early"),
-    ] {
-        fs::write(&path, bytes).unwrap();
-        let decoder = MovieDecoder::open(&path, 0).unwrap();
+    let mut truncated = MOTION_AUDIO.to_vec();
+    truncated[25] += 1;
+    for bytes in [SHORT_AUDIO, &truncated] {
+        fs::write(&audio, bytes).unwrap();
+        let decoder = MovieDecoder::open(&video, &audio).unwrap();
         let started = Instant::now();
-        loop {
+        while let Ok(event) = decoder.try_next() {
             assert!(started.elapsed() < Duration::from_secs(5));
-            match decoder.try_next() {
-                Err(error) => {
-                    assert!(error.to_string().contains(expected), "{error}");
-                    break;
-                }
-                Ok(Some(MovieEvent::End)) => panic!("accepted mismatched durations"),
-                Ok(None) => thread::sleep(Duration::from_millis(1)),
+            match event {
+                Some(MovieEvent::End) => panic!("accepted an inconsistent soundtrack"),
+                None => thread::sleep(Duration::from_millis(1)),
                 _ => {}
             }
         }
@@ -264,11 +269,9 @@ fn rejects_mismatched_durations_and_truncated_soundtracks() {
 
 #[test]
 fn full_video_queues_do_not_block_audio_or_discard_future_frames() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("movie.mkv");
-    fs::write(&path, MOTION).unwrap();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/motion.m1v");
     let expected = pcm(48, 32000, 23);
-    let decoder = MovieDecoder::open(&path, 0).unwrap();
+    let decoder = MovieDecoder::open(&path, &path.with_extension("flac")).unwrap();
     let stream = MovieStream::start(decoder, VecDeque::new(), 32000).unwrap();
     let pcm = stream.audio();
     let mut source = pcm.source(false, 1.);

@@ -11,7 +11,7 @@ use std::{
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let root = PathBuf::from(args.next().unwrap_or_else(|| "local/all-assets".into()));
+    let root = PathBuf::from(args.next().unwrap_or_else(|| "local/steam-assets".into()));
     let library = resonance_content::library::Library::open(&root, &[])?;
     let bindings = library.document::<resonance_content::resources::NativeBindings<
         resonance_content::movie::Definition,

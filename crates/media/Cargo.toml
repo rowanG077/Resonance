@@ -7,16 +7,13 @@ license.workspace = true
 [dependencies]
 resonance-playback.workspace = true
 anyhow.workspace = true
-h4m = "=0.4.0"
-zune-jpeg = "=0.5.15"
-matroska-demuxer = "=0.8.1"
+plmpeg = { path = "plmpeg" }
+resonance-audio.workspace = true
 rubato = { version = "5.0.1", default-features = false }
-symphonia = { version = "0.6.1", default-features = false, features = ["flac"] }
 resonance-content.workspace = true
 
 [dev-dependencies]
 resonance-audio-device.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 hound = "3.5"
 tempfile = "3"

@@ -1,19 +1,21 @@
-The synthetic `reordered.h4m` uses the first three packets of the `h4m` 0.4.0
-test generator's `V15-16x16-inter-1` fixture, with display indices 0, 2, 1.
-One 8 kHz stereo IMA packet holds 801 frames with constant playback samples
-of 16384 on the left and −8192 on the right.
+These synthetic fixtures exercise MPEG-1 playback and separate stereo PCM16
+FLAC tracks. They contain no game assets.
 
-These synthetic MKVs were encoded with FFmpeg using Motion JPEG at 25 fps,
-quality 2, full-range 4:2:0 and stereo PCM16 encoded as FLAC in 1024-frame
-blocks. The output was piped so FLAC sample counts remain unspecified.
-No game assets or external tools are needed to run the tests.
+| Name | Dimensions | Pictures at 25 fps | Audio rate | Base |
+| --- | --- | --- | --- | --- |
+| motion | 16×16 | 48 | 32000 | 23 |
+| alternate | 32×16 | 2 | 48000 | 71 |
+| short | 16×16 | 1 | 8000 | 199 |
 
-| File | Dimensions | Frames | Rate | Tracks | Base |
-| --- | --- | --- | --- | --- | --- |
-| motion.mkv | 16×16 | 48 | 32000 | 1 | 23 |
-| alternate.mkv | 32×16 | 2 | 48000 | 2 | 71 |
-| short.mkv | 16×16 | 1 | 8000 | 1 | 199 |
+Each `.m1v` is a sequence of solid-color pictures with DC-only intra
+macroblocks. Picture `f` has Y/Cb/Cr values `(base + f, 144, 112)` in
+display order. The motion stream codes each triplet in I, P, B order
+with temporal references 0, 2, 1 relative to the triplet. The other
+streams contain only I pictures. The short stream uses the Steam movies’
+TMPGEnc `IDCPREC=3` extension, including a ten-bit DC difference.
 
-Frame `f` has solid RGB color `(base + f, 17, 201)` before JPEG compression.
-Left sample `i` on track `t` is `i - 30000 + base + t` and the right sample is
-its negative. All indices start at zero.
+The FLAC fixtures use the Resonance asset writer with 128-frame blocks
+to exercise lookahead across many small packets. Left sample `i` is
+`i - 30000 + base` and the right sample is its negative. The replacement
+`japanese.flac` matches the alternate recording with base 72 instead of 71.
+All indices start at zero.

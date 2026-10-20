@@ -58,6 +58,13 @@ opt-level = 0
 [profile.test.package."*"]
 opt-level = 2
 
+# The headless movie tests play full scenes against a real-time deadline.
+[profile.test.package.plmpeg]
+opt-level = 2
+
+[profile.test.package.resonance-media]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
