@@ -46,11 +46,13 @@ fn cancellation_after_admission_releases_active_decoders() {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets")
         });
     let library = Library::open(&root, &[]).unwrap();
+    let key = library.document::<resonance_content::resources::NativeBindings<resonance_content::movie::Definition>>(
+        resonance_content::movie::BINDINGS).unwrap().target(1).unwrap().clone();
     // Admission probes the retained stream before starting workers. Exercise
     // immediate cancellation and cancellation at different decode positions.
     for delay in [0, 1, 2, 4, 8, 16] {
         for _ in 0..8 {
-            let decoder = MovieDecoder::load(&mut library.snapshot(), 1).unwrap();
+            let decoder = MovieDecoder::load(&mut library.snapshot(), &key).unwrap();
             thread::sleep(Duration::from_millis(delay));
             let started = Instant::now();
             drop(decoder);
@@ -78,6 +80,8 @@ fn check_movie(id: u32) {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets")
         });
     let library = Library::open(&root, &[]).unwrap();
+    let key = library.document::<resonance_content::resources::NativeBindings<resonance_content::movie::Definition>>(
+        resonance_content::movie::BINDINGS).unwrap().target(id).unwrap().clone();
     let extracted = std::env::var_os("RESONANCE_EXTRACTED_TEST_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -111,7 +115,7 @@ fn check_movie(id: u32) {
             }
         }
     }
-    let decoder = MovieDecoder::load(&mut library.snapshot(), id).unwrap();
+    let decoder = MovieDecoder::load(&mut library.snapshot(), &key).unwrap();
     let times = decoder.video_timestamps().unwrap();
     assert_eq!(times.len(), source_frames as usize);
     let started = Instant::now();
