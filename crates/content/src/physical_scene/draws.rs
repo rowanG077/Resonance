@@ -2,7 +2,7 @@
 use super::{Draw, MaterialRecipe, Texture};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 struct Material {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<String>,
@@ -12,8 +12,8 @@ struct Material {
     textures: Vec<Texture>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Binding {
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub(super) struct Binding {
     meshes: Vec<Option<usize>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     draw_order: Vec<u32>,

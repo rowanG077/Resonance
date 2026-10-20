@@ -9,7 +9,7 @@ mod texture;
 
 /// Start with vertex color and apply the operations in order, clamping to [0, 1].
 /// Inherited state is explicit; native GPU stage counts are not authoring data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialRecipe {
     Inherit,
@@ -23,7 +23,9 @@ impl Default for MaterialRecipe {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialOperation {
     MultiplyTexture(u8),
@@ -66,7 +68,7 @@ impl MaterialRecipe {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Scene {
     pub mesh: String,
     /// Prepared from the GLB, never duplicated in the material document.
@@ -75,10 +77,11 @@ pub struct Scene {
     #[serde(default, skip_serializing_if = "TextureSource::is_empty")]
     pub textures: TextureSource,
     #[serde(with = "draws")]
+    #[asset_schema(as = "Vec<draws::Binding>")]
     pub draws: Vec<Draw>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureSource {
     Caller,
@@ -103,7 +106,7 @@ pub struct Draw {
     pub textures: Vec<Texture>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Texture {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub stage: u8,
@@ -120,7 +123,8 @@ pub struct Texture {
 }
 
 /// Alternate images for one texture slot. KTX2 owns dimensions and pixel format.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, symphonia_script::AssetSchema)]
+#[asset_schema(as = "texture::Image")]
 pub struct TextureImage {
     pub sampler: crate::texture::Sampler,
     pub images: Vec<String>,
@@ -128,7 +132,8 @@ pub struct TextureImage {
     pub size: Option<[u32; 2]>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, symphonia_script::AssetSchema)]
+#[asset_schema(as = "texture::Bank")]
 pub struct TextureCatalogue {
     pub textures: Vec<Option<TextureImage>>,
 }
@@ -154,11 +159,7 @@ impl Scene {
     /// This validates the physical recipe, without claiming the current renderer
     /// can project its operations or inventing textures supplied by a caller.
     pub fn validate(&self) -> Result<()> {
-        crate::library::validate_path(&self.mesh)?;
-        if let TextureSource::Local(catalogue) = &self.textures {
-            catalogue.validate()?;
-        }
-        let mut meshes = std::collections::BTreeSet::new();
+        self.validate_metadata()?;
         for draw in &self.draws {
             ensure!(
                 draw.node.as_ref().is_none_or(|node| self
@@ -170,6 +171,18 @@ impl Scene {
                 "unknown or ambiguous physical draw joint {:?}",
                 draw.node
             );
+        }
+        Ok(())
+    }
+
+    /// Admit the editable recipe before the selected GLB supplies joint names.
+    pub fn validate_metadata(&self) -> Result<()> {
+        crate::library::validate_path(&self.mesh)?;
+        if let TextureSource::Local(catalogue) = &self.textures {
+            catalogue.validate()?;
+        }
+        let mut meshes = std::collections::BTreeSet::new();
+        for draw in &self.draws {
             if let Some(mesh) = draw.mesh {
                 ensure!(
                     meshes.insert(mesh),
@@ -223,10 +236,10 @@ impl TextureCatalogue {
             }
         } else {
             ensure!(
-                path.ends_with(".json"),
-                "image bank must be KTX2 or JSON: {path}"
+                path.ends_with(".jsonc"),
+                "image bank must be KTX2 or JSONC: {path}"
             );
-            serde_json::from_slice(bytes.as_ref())?
+            crate::library::decode(bytes.as_ref())?
         };
         bank.validate()?;
         Ok(bank)
@@ -273,7 +286,8 @@ pub fn capture(
 ) -> Result<()> {
     use crate::preparation::{ASSET_LIMIT, JSON_LIMIT};
     ensure!(!cancelled(), "physical scene preparation cancelled");
-    let mut scene: Scene = snapshot.json(path, JSON_LIMIT)?;
+    let mut scene =
+        std::sync::Arc::unwrap_or_clone(snapshot.selected_json::<Scene>(path, JSON_LIMIT)?);
     let mesh = snapshot
         .read(&scene.mesh, ASSET_LIMIT)
         .with_context(|| format!("{path} mesh {}", scene.mesh))?;

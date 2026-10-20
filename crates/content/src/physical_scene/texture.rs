@@ -24,7 +24,7 @@ fn is_clamp(wrap: &[crate::TextureWrap; 2]) -> bool {
 // Bank sampling defaults to ordinary image display. The engine's separate
 // material sampler retains its repeat default; neither default depends on the
 // other. Explicit overrides replace the complete bank sampler.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct Sampling {
     #[serde(default = "clamp", skip_serializing_if = "is_clamp")]
@@ -57,9 +57,9 @@ impl From<Sampling> for Sampler {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub(super) struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sampler: Option<Sampling>,
     images: Vec<String>,
@@ -67,9 +67,9 @@ struct Settings {
     size: Option<[u32; 2]>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
-enum Image {
+pub(super) enum Image {
     Path(String),
     Settings(Settings),
 }
@@ -104,15 +104,15 @@ impl Image {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Shared {
+pub(super) struct Shared {
     sampler: Sampling,
     entries: Vec<Option<Image>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
-enum Bank {
+pub(super) enum Bank {
     Entries(Vec<Option<Image>>),
     Shared(Shared),
 }
