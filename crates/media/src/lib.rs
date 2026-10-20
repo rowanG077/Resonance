@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::library::StreamReader;
 use std::{
     fs::File,
+    io::Seek,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -173,13 +174,20 @@ impl MovieDecoder {
         )
     }
 
-    pub fn load(snapshot: &mut resonance_content::library::Snapshot, id: u32) -> Result<Self> {
-        let file = resonance_content::movie::capture(snapshot, id)?;
-        Self::from_file(file, 0).with_context(|| format!("movie {id}"))
+    pub fn load(
+        snapshot: &mut resonance_content::library::Snapshot,
+        key: &resonance_content::movie::Key,
+    ) -> Result<Self> {
+        let file = resonance_content::movie::capture(snapshot, key)?;
+        Self::from_source(file, 0).with_context(|| format!("movie {key}"))
     }
 
     pub fn from_file(file: File, audio_track: u16) -> Result<Self> {
-        let source = StreamReader::new(file)?;
+        Self::from_source(StreamReader::new(file)?, audio_track)
+    }
+
+    pub fn from_source(mut source: StreamReader, audio_track: u16) -> Result<Self> {
+        source.rewind()?;
         let reader = VideoReader::open(source.clone())?;
         let audio = decoder::AudioReader::new(source.clone(), audio_track, &reader)?;
         let (width, height, frame_duration, timeline) = match &reader {

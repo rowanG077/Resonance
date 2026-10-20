@@ -1,13 +1,39 @@
 use resonance_content::{
-    library::{Library, Mod, VERSION},
+    library::{DESCRIPTOR, GAME, Library, Mod, Source, VERSION},
     movie,
 };
 use resonance_media::{MovieDecoder, MovieEvent, MovieStream};
 use std::{
     collections::VecDeque,
-    fs, thread,
+    fs,
+    path::PathBuf,
+    thread,
     time::{Duration, Instant},
 };
+
+struct Root(PathBuf);
+impl Root {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = Self(std::env::temp_dir().join(format!(
+            "named-movie-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        fs::create_dir_all(&root.0).unwrap();
+        root
+    }
+    fn write(&self, path: &str, bytes: &[u8]) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+}
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 const MOTION: &[u8] = include_bytes!("data/motion.mkv");
 const ALTERNATE: &[u8] = include_bytes!("data/alternate.mkv");
@@ -72,101 +98,131 @@ fn check(decoder: MovieDecoder, frames: u32, value: u8, track: u8) {
 
 #[test]
 fn named_movie_replacements_mods_and_retained_handles_use_current_media() {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(
-        root.path().join("content.json"),
+    let root = Root::new();
+    root.write(
+        DESCRIPTOR,
         &serde_json::to_vec(&serde_json::json!({
             "version": VERSION,
-            "game": "tales-of-symphonia"
+            "game": GAME
         }))
         .unwrap(),
-    )
-    .unwrap();
-    // Granular owners, so that the mod below can rebind one ID.
-    resonance_content::authoring::publish(
-        root.path(),
-        resonance_content::library::MOVIES,
-        &serde_json::json!({"0":"opening.mkv","7":"opening.mkv"}),
-    )
-    .unwrap();
-    let video = root.path().join("movies/opening.mkv");
+    );
+    let key = movie::Key::new("movies/opening").unwrap();
+    let definition = movie::Definition {
+        file: "movies/opening/movie.mkv".into(),
+        subtitles: None,
+    };
+    root.write(&key.entry_path(), &serde_json::to_vec(&definition).unwrap());
+    root.write(
+        movie::BINDINGS,
+        &serde_json::to_vec(&serde_json::json!({"0":key,"7":key})).unwrap(),
+    );
+    let video = root.0.join(&definition.file);
     fs::write(&video, MOTION).unwrap();
-    let library = Library::open(root.path(), &[]).unwrap();
-    let selected = movie::capture(&mut library.snapshot(), 0).unwrap();
+    let library = Library::open(&root.0, &[]).unwrap();
+    let binding = library
+        .document::<resonance_content::resources::NativeBindings<movie::Definition>>(
+            movie::BINDINGS,
+        )
+        .unwrap();
+    let opening = binding.target(0).unwrap();
+    let alias = binding.target(7).unwrap();
+    assert_eq!(opening, alias);
+    let selected = movie::capture(&mut library.snapshot(), opening).unwrap();
     // Replace the pathname after admission and before either worker starts.
     // Both workers must still decode the selected file, without reopening it.
     fs::rename(&video, video.with_extension("previous")).unwrap();
     fs::write(&video, ALTERNATE).unwrap();
-    let decoder = MovieDecoder::from_file(selected, 0).unwrap();
+    let decoder = MovieDecoder::from_source(selected, 0).unwrap();
     assert_eq!(decoder.format().width, 16);
     assert_eq!(decoder.format().sample_rate, 32000);
     assert_eq!(decoder.format().audio_frames, None);
     check(decoder, 48, 23, 0);
-    let decoder = MovieDecoder::load(&mut library.snapshot(), 7).unwrap();
+    let decoder = MovieDecoder::load(&mut library.snapshot(), alias).unwrap();
     assert_eq!(decoder.format().width, 32);
     assert_eq!(decoder.format().sample_rate, 48000);
     check(decoder, 2, 71, 0);
     check(MovieDecoder::open(&video, 1).unwrap(), 2, 71, 1);
 
-    let modified = tempfile::tempdir().unwrap();
-    fs::create_dir_all(modified.path().join("movies/mappings")).unwrap();
-    fs::write(
-        modified.path().join("movies/mappings/0.json"),
-        br#""opening.mkv""#,
-    )
-    .unwrap();
-    fs::write(modified.path().join("movies/opening.mkv"), SHORT).unwrap();
+    let files = [
+        DESCRIPTOR,
+        &key.entry_path(),
+        movie::BINDINGS,
+        &definition.file,
+    ]
+    .into_iter()
+    .map(|path| (path.to_owned(), fs::read(root.0.join(path)).unwrap().into()))
+    .collect();
+    let memory = Library::from_sources(Source::memory("movie", files).unwrap(), &[]).unwrap();
+    check(
+        MovieDecoder::load(&mut memory.snapshot(), opening).unwrap(),
+        2,
+        71,
+        0,
+    );
+
+    let modified = Root::new();
+    modified.write(
+        movie::BINDINGS,
+        &serde_json::to_vec(&serde_json::json!({"0":key,"7":key})).unwrap(),
+    );
+    modified.write(&key.entry_path(), &serde_json::to_vec(&definition).unwrap());
+    modified.write(&definition.file, b"");
+    modified.write(&definition.file, SHORT);
     let modded = Library::open(
-        root.path(),
+        &root.0,
         &[Mod {
             name: "alternate".into(),
-            root: modified.path().to_owned(),
+            root: modified.0.clone(),
         }],
     )
     .unwrap();
     let mut snapshot = modded.snapshot();
-    let selected = movie::capture(&mut snapshot, 0).unwrap();
+    let selected = movie::capture(&mut snapshot, opening).unwrap();
     assert!(
         snapshot
             .overrides()
             .iter()
-            .any(|o| o.path == "movies/mappings/0.json")
+            .any(|o| o.path == key.entry_path())
     );
     assert!(
         snapshot
             .overrides()
             .iter()
-            .any(|o| o.path == "movies/opening.mkv")
+            .any(|o| o.path == definition.file)
     );
     // This also guards against workers accidentally using the unmodified base.
     fs::rename(
-        modified.path().join("movies/opening.mkv"),
-        modified.path().join("selected.mkv"),
+        modified.0.join(&definition.file),
+        modified.0.join("selected.mkv"),
     )
     .unwrap();
-    check(MovieDecoder::from_file(selected, 0).unwrap(), 1, 199, 0);
+    check(MovieDecoder::from_source(selected, 0).unwrap(), 1, 199, 0);
     check(
-        MovieDecoder::load(&mut library.snapshot(), 0).unwrap(),
+        MovieDecoder::load(&mut library.snapshot(), opening).unwrap(),
         2,
         71,
         0,
     );
     let error = MovieDecoder::open(&video, 2).err().unwrap();
     assert!(format!("{error:#}").contains("movie has no audio track 2"));
-    fs::write(
-        root.path().join("movies/mappings/0.json"),
-        br#""missing.mkv""#,
-    )
-    .unwrap();
+    root.write(
+        &key.entry_path(),
+        &serde_json::to_vec(&movie::Definition {
+            file: "movies/missing.mkv".into(),
+            subtitles: None,
+        })
+        .unwrap(),
+    );
     assert_eq!(
-        MovieDecoder::load(&mut library.snapshot(), 0)
+        MovieDecoder::load(&mut library.snapshot(), opening)
             .unwrap()
             .format()
             .width,
         32
     );
-    let reopened = Library::open(root.path(), &[]).unwrap();
-    assert!(MovieDecoder::load(&mut reopened.snapshot(), 0).is_err());
+    let reopened = Library::open(&root.0, &[]).unwrap();
+    assert!(MovieDecoder::load(&mut reopened.snapshot(), opening).is_err());
 }
 
 #[test]
