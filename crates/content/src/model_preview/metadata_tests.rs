@@ -21,7 +21,7 @@ fn packed(value: &Value) -> Result<Vec<u8>> {
     resonance_asset_writer::gltf::pack_glb(value, &[])
 }
 fn definition() -> Value {
-    json!({"parts":[{"mesh":"body.glb","materials":[{"meshes":[0,1,2]}]}]})
+    json!({"parts":[{"mesh":"models/previews/test/body.glb","materials":[{"meshes":[0,1,2]}]}]})
 }
 
 #[test]
@@ -29,20 +29,26 @@ fn model_edits_use_flat_layers_and_glb_geometry_ownership_with_retained_snapshot
     let base = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
     fs::write(
-        base.path().join("content.json"),
+        base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(&json!({
             "version":crate::library::VERSION,"game":crate::library::GAME
         }))?,
     )?;
+    let key = Key::new("models/previews/test")?;
+    fs::create_dir_all(base.path().join(key.as_str()))?;
+    fs::create_dir_all(modification.path().join(key.as_str()))?;
     fs::write(
-        base.path().join("model.json"),
+        base.path().join(key.entry_path()),
         serde_json::to_vec(&definition())?,
     )?;
     let mut gltf = geometry();
-    fs::write(base.path().join("body.glb"), packed(&gltf)?)?;
+    fs::write(
+        base.path().join("models/previews/test/body.glb"),
+        packed(&gltf)?,
+    )?;
     let library = crate::library::Library::open(base.path(), &[])?;
     let mut retained = library.snapshot();
-    let mut model = document::read("model.json", |p| retained.read(p, 1024 * 1024))?;
+    let mut model = retained.capture_resource(&key)?;
     document::prepare(&mut model, |p| retained.read(p, 1024 * 1024))?;
     assert_eq!((model.scale, model.elevation), (1., 0.));
     assert!(model.behavior.is_none() && model.hidden_geometry.is_empty());
@@ -78,7 +84,10 @@ fn model_edits_use_flat_layers_and_glb_geometry_ownership_with_retained_snapshot
             })
             .collect(),
     );
-    fs::write(modification.path().join("body.glb"), packed(&gltf)?)?;
+    fs::write(
+        modification.path().join("models/previews/test/body.glb"),
+        packed(&gltf)?,
+    )?;
     let edited = crate::library::Library::open(
         base.path(),
         &[crate::library::Mod {
@@ -87,7 +96,7 @@ fn model_edits_use_flat_layers_and_glb_geometry_ownership_with_retained_snapshot
         }],
     )?;
     let mut fresh = edited.snapshot();
-    let mut edited = document::read("model.json", |p| fresh.read(p, 1024 * 1024))?;
+    let mut edited = fresh.capture_resource(&key)?;
     document::prepare(&mut edited, |p| fresh.read(p, 1024 * 1024))?;
     assert_eq!(edited.parts[0].scene.bone_names, ["root", "cape"]);
     assert_eq!(
