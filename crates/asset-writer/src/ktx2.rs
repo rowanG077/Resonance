@@ -16,7 +16,7 @@ pub enum EncodeError {
     PixelLength { expected: usize, actual: usize },
     #[error("invalid original mip level count")]
     LevelCount,
-    #[error("BC7 needs block-sized dimensions and complete block payloads")]
+    #[error("invalid texture format or block payload")]
     BlockFormat,
 }
 
@@ -27,6 +27,49 @@ pub enum EncodeError {
 /// There is no variable metadata, so identical inputs produce identical bytes.
 pub fn encode_rgba8(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, EncodeError> {
     encode_levels(width, height, &[pixels])
+}
+
+/// Declare sampling transfer for an encoded RGBA8/BC7 image. Stored pixel and
+/// mip payloads are unchanged; both the Vulkan format and DFD describe the choice.
+pub fn with_transfer(mut bytes: Vec<u8>, srgb: bool) -> Result<Vec<u8>, EncodeError> {
+    let mut header = Header::from_bytes(
+        bytes
+            .get(..Header::LENGTH)
+            .ok_or(EncodeError::BlockFormat)?
+            .try_into()
+            .map_err(|_| EncodeError::BlockFormat)?,
+    )
+    .map_err(|_| EncodeError::BlockFormat)?;
+    let format = match header.format {
+        Some(Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB) => {
+            if srgb {
+                Format::R8G8B8A8_SRGB
+            } else {
+                Format::R8G8B8A8_UNORM
+            }
+        }
+        Some(Format::BC7_UNORM_BLOCK | Format::BC7_SRGB_BLOCK) => {
+            if srgb {
+                Format::BC7_SRGB_BLOCK
+            } else {
+                Format::BC7_UNORM_BLOCK
+            }
+        }
+        _ => return Err(EncodeError::BlockFormat),
+    };
+    let (basic, _) = dfd::Basic::from_format(format).map_err(|_| EncodeError::BlockFormat)?;
+    let descriptor = dfd::Block::Basic(basic).to_vec();
+    if header.index.dfd_byte_length as usize != descriptor.len() + 4 {
+        return Err(EncodeError::BlockFormat);
+    }
+    let start = header.index.dfd_byte_offset as usize + 4;
+    bytes
+        .get_mut(start..start + descriptor.len())
+        .ok_or(EncodeError::BlockFormat)?
+        .copy_from_slice(&descriptor);
+    header.format = Some(format);
+    bytes[..Header::LENGTH].copy_from_slice(&header.as_bytes());
+    Ok(bytes)
 }
 
 /// Preserve supplied mip pixels exactly, without filtering or generating levels.
@@ -66,9 +109,6 @@ pub fn encode_raw_levels(
 
 /// Store GPU-ready BC7 blocks directly, without CPU supercompression.
 pub fn encode_bc7(width: u32, height: u32, levels: &[&[u8]]) -> Result<Vec<u8>, EncodeError> {
-    if width == 0 || height == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(4) {
-        return Err(EncodeError::BlockFormat);
-    }
     validate_level_count(width, height, levels)?;
     for (index, data) in levels.iter().enumerate() {
         let expected = ((width >> index).max(1).div_ceil(4) as u64)

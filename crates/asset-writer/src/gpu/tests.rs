@@ -169,23 +169,79 @@ fn native_bc7_keeps_authored_mips_and_rgba_fallback() -> Result<()> {
             }
         }
     }
-    assert_eq!(crate::texture::ktx2(&rgba8(&bytes)?)?, decoded);
+    let rgba = rgba8(&bytes)?;
+    let pixels = decoded
+        .iter()
+        .map(|level| level.rgba.as_slice())
+        .collect::<Vec<_>>();
+    assert_eq!(rgba, crate::ktx2::encode_raw_levels(12, 8, &pixels)?);
+    assert_eq!(crate::texture::ktx2(&rgba)?, decoded);
+    let srgb = crate::ktx2::with_transfer(bytes, true)?;
+    assert_eq!(
+        Reader::new(srgb.as_slice())?.header().format,
+        Some(Format::BC7_SRGB_BLOCK)
+    );
+    let rgba = rgba8(&srgb)?;
+    let header = Reader::new(rgba.as_slice())?.header();
+    assert_eq!(header.format, Some(Format::R8G8B8A8_SRGB));
+    assert_eq!(
+        (header.pixel_width, header.pixel_height, header.level_count),
+        (12, 8, 4)
+    );
+    assert_eq!(crate::texture::ktx2(&rgba)?, decoded);
     Ok(())
 }
 
 #[test]
-fn other_sizes_are_padded_or_wrapped_as_the_console_does_without_changing_pixels() -> Result<()> {
+fn partial_blocks_preserve_dimensions_and_keep_padding_and_wrap_explicit() -> Result<()> {
     let (width, height) = (6u32, 5u32);
-    let rgba = (0..width * height * 4)
+    let mut rgba = (0..width * height * 4)
         .map(|i| (i * 37 % 251) as u8 | 1)
         .collect::<Vec<_>>();
-    assert!(encode_rgba8(width, height, &rgba).is_err());
+    rgba[3] = 0;
+    rgba[7] = 255;
     let source = |x: u32, y: u32| &rgba[((y * width + x) * 4) as usize..][..4];
     let original = Pixels {
         width,
         height,
         rgba: rgba.clone(),
     };
+    let encoded = encode_rgba8(width, height, &rgba)?;
+    assert!(is_native_compressed(&encoded)?);
+    assert_eq!(crate::texture::ktx2(&encoded)?[0].rgba[3], 0);
+    let levels = vec![
+        original.clone(),
+        Pixels {
+            width: 3,
+            height: 2,
+            rgba: [12, 34, 56, 0, 78, 90, 123, 255, 45, 67, 89, 127].repeat(2),
+        },
+        Pixels {
+            width: 1,
+            height: 1,
+            rgba: vec![245, 123, 17, 1],
+        },
+    ];
+    let encoded = encode(&levels)?;
+    let header = Reader::new(encoded.as_slice())?.header();
+    assert_eq!(
+        (header.pixel_width, header.pixel_height, header.level_count),
+        (6, 5, 3)
+    );
+    assert_eq!(header.format, Some(Format::BC7_UNORM_BLOCK));
+    let decoded = crate::texture::ktx2(&encoded)?;
+    for (source, decoded) in levels.iter().zip(&decoded) {
+        assert_eq!(
+            (source.width, source.height),
+            (decoded.width, decoded.height)
+        );
+    }
+    let srgb = crate::ktx2::with_transfer(encoded, true)?;
+    assert_eq!(
+        Reader::new(srgb.as_slice())?.header().format,
+        Some(Format::BC7_SRGB_BLOCK)
+    );
+    assert_eq!(crate::texture::ktx2(&srgb)?, decoded);
     let pixel = |pixels: &Pixels, x: u32, y: u32| {
         pixels.rgba[((y * pixels.width + x) * 4) as usize..][..4].to_vec()
     };

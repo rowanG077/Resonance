@@ -1,4 +1,4 @@
-//! Native BC7 cooking, and RGBA decoding for GPUs without it.
+//! Dimension-preserving texture cooking, and RGBA decoding for GPUs without BC7.
 use anyhow::{Result, ensure};
 use ktx2::{Format, Reader};
 
@@ -16,19 +16,24 @@ pub(crate) fn is_bc7(format: Format) -> bool {
 }
 
 /// Whether a library texture stores BC7 blocks rather than RGBA8 pixels.
-/// Any other format, or blocks that do not cover the image exactly, is an error.
 pub fn is_native_compressed(bytes: &[u8]) -> Result<bool> {
     let header = Reader::new(bytes)?.header();
     match header.format {
-        Some(format) if is_bc7(format) => {
-            ensure!(
-                header.pixel_width.is_multiple_of(4) && header.pixel_height.is_multiple_of(4),
-                "BC7 texture dimensions must be multiples of four"
-            );
-            Ok(true)
-        }
+        Some(format) if is_bc7(format) => Ok(true),
         Some(Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB) => Ok(false),
         format => anyhow::bail!("textures must be BC7 or RGBA8, not {format:?}"),
+    }
+}
+
+/// GPU format after accounting for the adapter's BC7 support and block alignment.
+pub fn upload_format(bytes: &[u8], supports_bc7: bool) -> Result<Format> {
+    let size = crate::texture::dimensions(bytes)?;
+    let aligned = size.iter().all(|n| n.is_multiple_of(4));
+    match Reader::new(bytes)?.header().format {
+        Some(format) if is_bc7(format) && supports_bc7 && aligned => Ok(format),
+        Some(Format::BC7_UNORM_BLOCK | Format::R8G8B8A8_UNORM) => Ok(Format::R8G8B8A8_UNORM),
+        Some(Format::BC7_SRGB_BLOCK | Format::R8G8B8A8_SRGB) => Ok(Format::R8G8B8A8_SRGB),
+        format => anyhow::bail!("unsupported library texture format {format:?}"),
     }
 }
 
@@ -42,19 +47,10 @@ pub fn encode_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     }])
 }
 
-/// Preserve authored mip artwork in a BC7 mip chain. Blocks cover four pixels;
-/// an image of any other size is first padded or repeated by its converter
-/// (see `Pixels`), which knows how its coordinates are addressed.
+/// Encode each authored mip as BC7, including partial blocks at the image edges.
 #[cfg(feature = "encode")]
 pub fn encode(levels: &[crate::texture::Pixels]) -> Result<Vec<u8>> {
     crate::texture::validate_levels(levels)?;
-    let first = &levels[0];
-    ensure!(
-        first.width.is_multiple_of(4) && first.height.is_multiple_of(4),
-        "BC7 needs dimensions in multiples of four, not {}×{}; pad or repeat the image first",
-        first.width,
-        first.height
-    );
     // Encoded blocks plus container metadata; cached storage stays bounded.
     let bytes = levels
         .iter()
@@ -88,16 +84,20 @@ fn encode_uncached(levels: &[crate::texture::Pixels]) -> Result<Vec<u8>> {
     )?)
 }
 
-/// Expand for an adapter without BC7.
+/// Expand for an adapter without BC7, preserving the stored transfer function.
 pub fn rgba8(bytes: &[u8]) -> Result<Vec<u8>> {
     let levels = crate::texture::ktx2(bytes)?;
     let first = &levels[0];
     let pixels = levels.iter().map(|p| p.rgba.as_slice()).collect::<Vec<_>>();
-    Ok(crate::ktx2::encode_raw_levels(
-        first.width,
-        first.height,
-        &pixels,
-    )?)
+    let rgba = crate::ktx2::encode_raw_levels(first.width, first.height, &pixels)?;
+    if matches!(
+        Reader::new(bytes)?.header().format,
+        Some(Format::BC7_SRGB_BLOCK | Format::R8G8B8A8_SRGB)
+    ) {
+        Ok(crate::ktx2::with_transfer(rgba, true)?)
+    } else {
+        Ok(rgba)
+    }
 }
 
 pub(crate) fn decode_level(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<u8>> {
