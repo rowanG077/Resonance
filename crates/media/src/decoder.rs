@@ -1,271 +1,169 @@
-use crate::{
-    AudioChunk, DecodeResult, Format, StreamReader, VideoFrame, VideoReader, container, native,
-};
+//! An MPEG-1 elementary stream supplies pictures in coding order. plmpeg
+//! reconstructs the reference pictures and emits them in display order.
+use crate::{AudioChunk, DecodeResult, StreamReader, VideoFrame};
 use anyhow::{Context, Result, ensure};
-use matroska_demuxer::TrackType;
+use plmpeg::{DecodeStatus, Decoder, Frame, FrameRate};
+use resonance_audio::flac;
 use std::{
+    io::{BufRead, BufReader, Read, Seek},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     time::Duration,
 };
-use symphonia::core::{
-    codecs::audio::{
-        AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known::CODEC_ID_FLAC,
-    },
-    packet::PacketRef,
-    units::{Duration as MediaDuration, Timestamp},
-};
 
-/// Validate durations from actual decoded streams, including containers whose
-/// headers omit lengths. Neither worker waits for the other or buffers the movie.
-#[derive(Clone, Default)]
-pub(crate) struct Completion(Arc<Mutex<[Option<Duration>; 2]>>);
-impl Completion {
-    fn finish(&self, track: usize, duration: Duration) -> Result<()> {
-        let mut values = self.0.lock().expect("movie completion poisoned");
-        values[track] = Some(duration);
-        if let [Some(video), Some(audio)] = *values {
-            ensure!(
-                video.abs_diff(audio) < Duration::from_millis(100),
-                "movie audio and video durations disagree: {audio:?} audio, {video:?} video"
-            );
-        }
-        Ok(())
+pub struct Mpeg1 {
+    input: BufReader<StreamReader>,
+    decoder: Decoder,
+    dimensions: [u32; 2],
+    pub(super) rate: FrameRate,
+}
+
+fn feed(input: &mut impl BufRead, decoder: &mut Decoder) -> Result<()> {
+    let bytes = input.fill_buf()?;
+    if bytes.is_empty() {
+        decoder.finish();
+    } else {
+        ensure!(
+            decoder.buffered_bytes() < 16 * 1024 * 1024,
+            "oversized MPEG-1 picture"
+        );
+        decoder.push(bytes)?;
+        let size = bytes.len();
+        input.consume(size);
     }
+    Ok(())
 }
 
-struct Flac {
-    input: container::Input,
-    packet: matroska_demuxer::Frame,
-    decoder: Box<dyn AudioDecoder>,
-    id: u64,
-    pub sample_rate: u32,
-    pub frames: Option<u64>,
-}
-
-impl Flac {
-    pub fn new(input: container::Input, selected: u16) -> Result<Self> {
-        let track = input
-            .tracks()
-            .iter()
-            .filter(|track| track.track_type() == TrackType::Audio)
-            .nth(usize::from(selected))
-            .with_context(|| format!("movie has no audio track {selected}"))?;
+impl Mpeg1 {
+    pub fn new(mut source: StreamReader) -> Result<Self> {
+        source.rewind()?;
+        let mut input = BufReader::with_capacity(64 * 1024, source);
+        let mut decoder = Decoder::new();
+        let sequence = loop {
+            if let Some(sequence) = decoder.read_header()? {
+                break sequence;
+            }
+            feed(&mut input, &mut decoder)?;
+        };
         ensure!(
-            track.content_encodings().is_none(),
-            "encoded container tracks are unsupported"
-        );
-        ensure!(
-            track.codec_id() == "A_FLAC",
-            "movie playback requires FLAC audio"
-        );
-        let id = track.track_number().get();
-        let info = track.audio().context("missing movie audio format")?;
-        let rate = info.sampling_frequency();
-        ensure!(
-            rate.is_finite()
-                && rate.fract() == 0.
-                && (8000. ..=96000.).contains(&rate)
-                && info.channels().get() == 2,
-            "movie playback requires stereo audio at 8000–96000 Hz"
-        );
-        let sample_rate = rate as u32;
-        let private = track
-            .codec_private()
-            .context("missing FLAC configuration")?;
-        ensure!(
-            private.len() >= 42
-                && &private[..4] == b"fLaC"
-                && private[4] & 0x7f == 0
-                && private[5..8] == [0, 0, 34],
-            "invalid FLAC stream info"
-        );
-        let mut parameters = AudioCodecParameters::new();
-        parameters.codec = CODEC_ID_FLAC;
-        parameters.with_extra_data(private[8..42].into());
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(&parameters, &AudioDecoderOptions::default())?;
-        ensure!(
-            decoder.codec_params().sample_rate == Some(sample_rate)
-                && decoder
-                    .codec_params()
-                    .channels
-                    .as_ref()
-                    .is_some_and(|c| c.count() == 2),
-            "FLAC format disagrees with container track"
-        );
-        // STREAMINFO's zero count means unspecified, not an empty soundtrack.
-        // FLAC STREAMINFO stores the total sample count in the low 36 bits.
-        let total = u64::from_be_bytes(private[18..26].try_into().unwrap()) & ((1u64 << 36) - 1);
-        let frames = (total != 0).then_some(total);
-        ensure!(
-            frames.is_none_or(|frames| frames <= u64::from(sample_rate) * 3600),
-            "movie audio exceeds one hour"
+            sequence.width <= 3840 && sequence.height <= 2160,
+            "movie exceeds 3840×2160"
         );
         Ok(Self {
             input,
-            packet: Default::default(),
             decoder,
-            id,
-            sample_rate,
-            frames,
+            dimensions: [sequence.width as u32, sequence.height as u32],
+            rate: sequence.frame_rate,
         })
     }
 
-    fn next_block(
-        &mut self,
-        audio_frames: u64,
-        cancelled: impl Fn() -> bool,
-    ) -> Result<Option<Vec<f32>>> {
-        let scale = self.input.info().timestamp_scale().get();
-        let packet = &mut self.packet;
-        while self.input.next_frame(packet)? {
-            ensure!(!cancelled(), "movie decoding cancelled");
-            if packet.track != self.id {
-                continue;
-            }
-            let pts = container::timestamp(packet.timestamp, scale)?;
-            let expected =
-                Duration::from_secs_f64(audio_frames as f64 / f64::from(self.sample_rate));
-            ensure!(
-                pts.abs_diff(expected) < Duration::from_millis(2),
-                "discontinuous movie audio timestamps"
-            );
-            let decoded = self.decoder.decode_ref(&PacketRef::new(
-                0,
-                Timestamp::new(audio_frames as i64),
-                MediaDuration::ZERO,
-                &packet.data,
-            ))?;
-            ensure!(
-                decoded.spec().rate() == self.sample_rate
-                    && decoded.spec().channels().count() == 2
-                    && (1..=65536).contains(&decoded.frames()),
-                "unexpected movie audio block format"
-            );
-            let mut samples = vec![0.0f32; decoded.samples_interleaved()];
-            decoded.copy_to_slice_interleaved(&mut samples);
-            return Ok(Some(samples));
-        }
-        Ok(None)
-    }
-}
-
-enum Audio {
-    H4m(Box<native::Audio>),
-    Flac(Box<Flac>),
-}
-
-pub(super) struct AudioReader {
-    audio: Audio,
-    pub sample_rate: u32,
-    pub frames: Option<u64>,
-}
-
-impl AudioReader {
-    pub fn new(source: StreamReader, selected: u16, video: &VideoReader) -> Result<Self> {
-        match video {
-            VideoReader::H4m(_) => {
-                let audio = native::audio(source, selected)?;
-                Ok(Self {
-                    sample_rate: audio.metadata().sample_rate(),
-                    frames: None,
-                    audio: Audio::H4m(Box::new(audio)),
-                })
-            }
-            VideoReader::Mjpeg(_) => {
-                let audio = Flac::new(container::from_source(source)?, selected)?;
-                Ok(Self {
-                    sample_rate: audio.sample_rate,
-                    frames: audio.frames,
-                    audio: Audio::Flac(Box::new(audio)),
-                })
-            }
-        }
+    pub fn dimensions(&self) -> [u32; 2] {
+        self.dimensions
     }
 
-    fn next_block(&mut self, start: u64, cancelled: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
-        match &mut self.audio {
-            Audio::Flac(reader) => reader.next_block(start, cancelled),
-            Audio::H4m(reader) => Ok(reader.next_block()?.map(|pcm| {
-                // The game's movie soundtrack swaps the decoder's stereo channels.
-                pcm.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .flat_map(|pair| [pair[1], pair[0]])
-                    .map(|s| f32::from(s) / 32768.)
-                    .collect()
-            })),
-        }
-    }
-
-    pub fn run(
-        mut self,
-        stop: &AtomicBool,
-        sender: &SyncSender<DecodeResult<AudioChunk>>,
-        completion: Completion,
-    ) -> Result<()> {
-        let cancelled = || stop.load(Ordering::Acquire);
-        let mut audio_frames = 0u64;
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         loop {
-            if cancelled() {
-                return Ok(());
+            match self.decoder.decode()? {
+                DecodeStatus::NeedMoreData => feed(&mut self.input, &mut self.decoder)?,
+                DecodeStatus::EndOfStream => return Ok(None),
+                DecodeStatus::FrameReady => {
+                    let index = u32::try_from(self.decoder.frames_decoded() - 1)?;
+                    let frame = self.decoder.frame().context("missing MPEG-1 picture")?;
+                    let [width, height] = self.dimensions;
+                    return Ok(Some(VideoFrame {
+                        index,
+                        timestamp: timestamp(self.rate, index),
+                        width,
+                        height,
+                        rgba: rgba(frame),
+                    }));
+                }
             }
-            let Some(samples) = self.next_block(audio_frames, cancelled)? else {
-                break;
-            };
-            let pts = Duration::from_secs_f64(audio_frames as f64 / f64::from(self.sample_rate));
-            let count = samples.len() as u64 / 2;
-            let start_frame = audio_frames;
-            audio_frames += count;
-            ensure!(
-                audio_frames <= u64::from(self.sample_rate) * 3600
-                    && self.frames.is_none_or(|frames| audio_frames <= frames),
-                "movie audio exceeds stream length or one-hour limit"
-            );
-            sender
-                .send(Ok(Some(AudioChunk {
-                    start_frame,
-                    timestamp: pts,
-                    samples,
-                })))
-                .context("movie consumer closed")?;
         }
-        ensure!(
-            audio_frames > 0 && self.frames.is_none_or(|frames| frames == audio_frames),
-            "movie audio ended early: {audio_frames} frames, stream declares {:?}",
-            self.frames
-        );
-        completion.finish(
-            1,
-            Duration::from_secs_f64(audio_frames as f64 / f64::from(self.sample_rate)),
-        )
     }
 }
 
-/// Independent demuxing prevents video backpressure from blocking audio.
-pub(super) fn video(
-    mut input: VideoReader,
-    format: Format,
-    position: &AtomicU64,
+// Compute from the frame number each time so 30000/1001 never accumulates
+// the rounding error of a single frame's duration.
+pub(super) fn timestamp(rate: FrameRate, index: u32) -> Duration {
+    Duration::from_secs_f64(
+        f64::from(index) * f64::from(rate.denominator) / f64::from(rate.numerator),
+    )
+}
+
+/// Offline capture planning counts picture start codes in the pinned video.
+/// The rolling four bytes also cover codes crossing read boundaries.
+pub(super) fn timestamps(mut source: StreamReader, rate: FrameRate) -> Result<Vec<Duration>> {
+    source.rewind()?;
+    let mut buffer = vec![0; 128 * 1024];
+    let mut window = u32::MAX;
+    let mut times = Vec::new();
+    loop {
+        let len = source.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        for &byte in &buffer[..len] {
+            window = (window << 8) | u32::from(byte);
+            if window == 0x0000_0100 {
+                times.push(timestamp(rate, times.len().try_into()?));
+            }
+        }
+    }
+    ensure!(!times.is_empty(), "movie contains no video frames");
+    Ok(times)
+}
+
+/// Studio-range BT.601. Chroma is shared by 2×2 luma samples. Each plane
+/// includes macroblock padding outside the display rectangle.
+fn rgba(frame: &Frame) -> Vec<u8> {
+    let mut pixels = vec![0; frame.width * frame.height * 4];
+    for (row, line) in pixels.chunks_exact_mut(frame.width * 4).enumerate() {
+        let luma = &frame.y.data[row * frame.y.width..][..frame.width];
+        let cb = &frame.cb.data[row / 2 * frame.cb.width..];
+        let cr = &frame.cr.data[row / 2 * frame.cr.width..];
+        for (x, pair) in line.chunks_mut(8).enumerate() {
+            let u = i32::from(cb[x]) - 128;
+            let v = i32::from(cr[x]) - 128;
+            for (pixel, &y) in pair.as_chunks_mut::<4>().0.iter_mut().zip(&luma[x * 2..]) {
+                let y = 298 * (i32::from(y) - 16) + 128;
+                let channel = |c: i32| ((y + c) >> 8).clamp(0, 255) as u8;
+                *pixel = [
+                    channel(409 * v),
+                    channel(-100 * u - 208 * v),
+                    channel(516 * u),
+                    255,
+                ];
+            }
+        }
+    }
+    pixels
+}
+
+pub(super) fn audio(
+    mut reader: flac::Reader<'_>,
     stop: &AtomicBool,
-    sender: &SyncSender<DecodeResult<VideoFrame>>,
-    completion: Completion,
+    sender: &SyncSender<DecodeResult<AudioChunk>>,
 ) -> Result<()> {
-    let cancelled = || stop.load(Ordering::Acquire);
-    let mut end = Duration::ZERO;
-    while !cancelled() {
-        let clock = Duration::from_nanos(position.load(Ordering::Relaxed));
-        let Some(frame) = input.next_frame(clock, cancelled)? else {
-            ensure!(!end.is_zero(), "movie contains no video frames");
-            return completion.finish(0, end);
+    let format = reader.format();
+    let mut frame = 0;
+    let mut pcm = Vec::new();
+    while frame < format.frames && !stop.load(Ordering::Acquire) {
+        pcm.clear();
+        reader.append_block(frame, &mut pcm)?;
+        let chunk = AudioChunk {
+            start_frame: u64::from(frame),
+            timestamp: Duration::from_secs_f64(f64::from(frame) / f64::from(format.sample_rate)),
+            samples: pcm
+                .iter()
+                .map(|&sample| f32::from(sample) / 32768.)
+                .collect(),
         };
-        end = frame.timestamp + format.frame_duration;
+        frame += (pcm.len() / 2) as u32;
         sender
-            .send(Ok(Some(frame)))
+            .send(Ok(Some(chunk)))
             .context("movie consumer closed")?;
     }
     Ok(())

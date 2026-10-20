@@ -196,7 +196,10 @@ class ArchiveTests(unittest.TestCase):
                     archive = package("v1.2.3", platform, binaries, root / "dist")
                     prefix = f"resonance-v1.2.3-{platform}"
                     suffix = ".exe" if platform.startswith("windows") else ""
-                    expected = {"README.md", "LICENSE", f"resonance{suffix}", f"resonance-import{suffix}"}
+                    expected = {
+                        "README.md", "LICENSE", "LICENSE-plmpeg", "LICENSE-PL_MPEG",
+                        f"resonance{suffix}", f"resonance-import{suffix}",
+                    }
                     if suffix:
                         with zipfile.ZipFile(archive) as bundle:
                             names = set(bundle.namelist())

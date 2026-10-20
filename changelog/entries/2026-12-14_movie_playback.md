@@ -4,5 +4,5 @@ prs: []
 ---
 
 # Changed
-Play original H4M movies directly and support replacement movies up to 4K with Motion JPEG video and FLAC audio in MKV files.
+Play Steam’s original MPEG-1 video with separate FLAC soundtracks. Import and playback need no external video tools. Run a full Steam import to upgrade to library format 146.
 Music, speech, sound effects and instrument samples now use lossless FLAC to reduce disk usage.

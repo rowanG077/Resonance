@@ -46,6 +46,8 @@ def package(version, platform, binaries, output, root=ROOT):
         f"resonance-import{suffix}": binaries / f"resonance-import{suffix}",
         "README.md": root / "docs/installation.md",
         "LICENSE": root / "LICENSE",
+        "LICENSE-plmpeg": root / "crates/media/plmpeg/LICENSE",
+        "LICENSE-PL_MPEG": root / "crates/media/plmpeg/LICENSE-PL_MPEG",
     }
     # Check every input before creating an archive, including both executables.
     for source in files.values():
