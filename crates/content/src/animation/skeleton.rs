@@ -1,6 +1,7 @@
 //! Read the indexed skeleton already carried by cooked GLB nodes. Attachment
 //! sampling and rendering therefore use the same rest transforms and hierarchy.
 use super::*;
+use resonance_asset_writer::gltf::glb_json;
 use std::collections::BTreeMap;
 
 /// Read gameplay-indexed node labels without decoding mesh buffers or building
@@ -242,32 +243,4 @@ pub(crate) fn rest_transform(node: &serde_json::Value) -> Result<Transform> {
         "GLB gameplay node matrix is not a TRS transform"
     );
     Ok(transform)
-}
-
-fn glb_json(bytes: &[u8]) -> Result<serde_json::Value> {
-    const GLB_HEADER: usize = 12;
-    const CHUNK_HEADER: usize = 8;
-    const VERSION: u32 = 2;
-    let word = |offset| -> Result<u32> {
-        let bytes = bytes
-            .get(offset..offset + 4)
-            .context("truncated GLB header")?;
-        Ok(u32::from_le_bytes(bytes.try_into()?))
-    };
-    ensure!(
-        bytes.get(..4) == Some(b"glTF") && word(4)? == VERSION,
-        "unsupported skeleton container"
-    );
-    ensure!(word(8)? as usize == bytes.len(), "invalid GLB length");
-    ensure!(
-        bytes.get(GLB_HEADER + 4..GLB_HEADER + CHUNK_HEADER) == Some(b"JSON"),
-        "GLB lacks leading JSON chunk"
-    );
-    let start = GLB_HEADER + CHUNK_HEADER;
-    let length = word(GLB_HEADER)? as usize;
-    Ok(serde_json::from_slice(
-        bytes
-            .get(start..start.checked_add(length).context("GLB length overflow")?)
-            .context("truncated GLB JSON")?,
-    )?)
 }

@@ -129,6 +129,59 @@ pub struct Motion {
 }
 
 impl Motion {
+    /// Restore explicitly declared flat TRS deltas against one sampled local pose.
+    /// Translation and scale are additive; quaternion tangents rotate with keys.
+    pub fn resolve_reference(
+        &self,
+        skeleton: &Skeleton,
+        reference: &Motion,
+        frame: f32,
+    ) -> Result<Self> {
+        skeleton.validate()?;
+        self.validate(skeleton)?;
+        reference.validate(skeleton)?;
+        let pose = skeleton.sample(reference, frame)?.local;
+        let tracks: std::collections::BTreeMap<_, _> = self
+            .tracks
+            .iter()
+            .map(|track| (track.bone, track))
+            .collect();
+        let tracks = pose
+            .into_iter()
+            .enumerate()
+            .map(|(bone, reference)| {
+                let mut node = if let Some(track) = tracks.get(&(bone as u16)) {
+                    ensure!(
+                        track.nodes.len() == 1 && track.nodes[0].bind == Transform::default(),
+                        "relative motion must use flat identity nodes"
+                    );
+                    (*track.nodes[0]).clone()
+                } else {
+                    NodeTrack::new(Transform::default())
+                };
+                node.bind = reference;
+                node.translation = Some(offset_channel(node.translation, reference.translation));
+                node.scale = Some(offset_channel(node.scale, reference.scale));
+                let rotation = glam::Quat::from_array(reference.rotation).normalize();
+                node.rotation = Some(reference_channel(
+                    node.rotation,
+                    [0., 0., 0., 1.],
+                    |delta, _| (rotation * glam::Quat::from_array(delta)).to_array(),
+                ));
+                Ok(Track {
+                    bone: bone as u16,
+                    nodes: vec![node.into()],
+                })
+            })
+            .collect::<Result<_>>()?;
+        let resolved = Self {
+            duration_frames: self.duration_frames,
+            tracks,
+        };
+        resolved.validate(skeleton)?;
+        Ok(resolved)
+    }
+
     pub fn validate(&self, skeleton: &Skeleton) -> Result<()> {
         self.validate_bones(skeleton.bones.len())
     }
@@ -151,6 +204,29 @@ impl Motion {
         }
         Ok(())
     }
+}
+
+fn offset_channel(channel: Option<Channel<3>>, reference: [f32; 3]) -> Channel<3> {
+    reference_channel(channel, [0.; 3], |delta, tangent| {
+        std::array::from_fn(|axis| delta[axis] + if tangent { 0. } else { reference[axis] })
+    })
+}
+
+fn reference_channel<const N: usize>(
+    channel: Option<Channel<N>>,
+    identity: [f32; N],
+    apply: impl Fn([f32; N], bool) -> [f32; N],
+) -> Channel<N> {
+    let mut channel = channel.unwrap_or(Channel {
+        interpolation: Interpolation::Step,
+        times: vec![0.],
+        values: vec![identity],
+    });
+    for (index, value) in channel.values.iter_mut().enumerate() {
+        let tangent = channel.interpolation == Interpolation::CubicSpline && index % 3 != 1;
+        *value = apply(*value, tangent);
+    }
+    channel
 }
 
 impl<const N: usize> Channel<N> {

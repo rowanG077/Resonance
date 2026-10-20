@@ -104,7 +104,7 @@ fn camera_edits_keep_step_cubic_and_static_target_behavior() -> Result<()> {
 #[test]
 fn camera_mods_keep_captured_motion_and_follow_reordered_named_nodes() -> Result<()> {
     use crate::{
-        library::{Descriptor, GAME, Library, VERSION},
+        library::{DESCRIPTOR, Descriptor, GAME, Library, VERSION},
         preparation::JSON_LIMIT,
     };
     let root = tempfile::tempdir()?;
@@ -114,7 +114,7 @@ fn camera_mods_keep_captured_motion_and_follow_reordered_named_nodes() -> Result
         std::fs::create_dir_all(p)?;
     }
     std::fs::write(
-        base.join("content.json"),
+        base.join(DESCRIPTOR),
         serde_json::to_vec(&Descriptor {
             version: VERSION,
             game: GAME.into(),

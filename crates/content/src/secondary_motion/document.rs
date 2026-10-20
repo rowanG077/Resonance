@@ -4,13 +4,15 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(transparent)]
 pub struct Definition {
     pub chains: Vec<ChainDefinition>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChainDefinition {
     pub name: String,
@@ -49,7 +51,7 @@ fn default_strength(value: &f32) -> bool {
 }
 
 /// One common value, or one value per named joint in the same order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum Parameter {
     Uniform(f32),
@@ -77,7 +79,7 @@ impl Parameter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaneDefinition {
     pub anchor: String,
@@ -139,6 +141,24 @@ impl Definition {
         let definition = Self { chains };
         definition.prepare(names)?;
         Ok(definition)
+    }
+
+    /// Check declared chain shape and parameters before model geometry is selected.
+    pub fn validate(&self) -> Result<()> {
+        let names = self
+            .chains
+            .iter()
+            .flat_map(|chain| {
+                chain
+                    .joints
+                    .iter()
+                    .chain(chain.collision_plane.iter().map(|plane| &plane.anchor))
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.prepare(&names).map(|_| ())
     }
 
     pub fn prepare(&self, names: &[String]) -> Result<Vec<Chain>> {
@@ -308,25 +328,48 @@ mod tests {
         let root = tempfile::tempdir()?;
         let edit = tempfile::tempdir()?;
         fs::write(
-            root.path().join("content.json"),
+            root.path().join(crate::library::DESCRIPTOR),
             serde_json::to_vec(&crate::library::Descriptor {
                 version: crate::library::VERSION,
                 game: crate::library::GAME.into(),
             })?,
         )?;
-        let model = json!({"parts":[{"resource":0,"mesh":"body.glb","textures":[],"materials":[],
+        let key = crate::field::document::ModelKey::new("models/field/test")?;
+        fs::create_dir_all(root.path().join(key.as_str()))?;
+        fs::create_dir_all(edit.path().join(key.as_str()))?;
+        let model = json!({"parts":[{"resource":0,"mesh":"models/field/test/body.glb","textures":[],"materials":[],
             "secondary_motion":[{"name":"hair","joints":["root","tip"],"gravity":0.4,"damping":0.8}],
-            "clips":[{"motion":"pose.glb","slots":[12],"pose_chains":["hair"]}]
+            "clips":[{"motion":"models/field/test/pose.glb","slots":[12],"pose_chains":["hair"]}]
         }]});
-        fs::write(root.path().join("model.json"), serde_json::to_vec(&model)?)?;
+        fs::write(
+            root.path().join(key.entry_path()),
+            serde_json::to_vec(&model)?,
+        )?;
+        let mesh = "models/field/test/body.glb";
+        fs::write(
+            root.path().join(mesh),
+            resonance_asset_writer::gltf::pack_glb(
+                &json!({
+                    "asset":{"version":"2.0"}, "nodes":[
+                        {"name":"root","children":[1],"extras":{"resonance_bone":0}},
+                        {"name":"tip","extras":{"resonance_bone":1}}
+                    ]
+                }),
+                &[],
+            )?,
+        )?;
         let library = Library::open(root.path(), &[])?;
         let mut captured = library.snapshot();
-        let old: crate::field::document::Model = captured.json("model.json", 4096)?;
+        let mut old: crate::field::document::Model = captured.capture_resource(&key)?;
+        assert!(
+            !captured.contains_key(mesh),
+            "metadata admission must not read model geometry"
+        );
         let mut changed = model.clone();
         changed["parts"][0]["secondary_motion"][0]["gravity"] = json!(-0.4);
         changed["parts"][0]["secondary_motion"][0]["pose_attraction"] = json!(0.7);
         fs::write(
-            edit.path().join("model.json"),
+            edit.path().join(key.entry_path()),
             serde_json::to_vec(&changed)?,
         )?;
         let modified = Library::open(
@@ -336,7 +379,9 @@ mod tests {
                 root: edit.path().into(),
             }],
         )?;
-        let new: crate::field::document::Model = modified.snapshot().json("model.json", 4096)?;
+        let mut selected = modified.snapshot();
+        let mut new: crate::field::document::Model = selected.capture_resource(&key)?;
+        assert!(!selected.contains_key(mesh));
         let names = ["root", "tip"].map(String::from);
         assert_eq!(
             old.parts[0].secondary_motion.prepare(&names)?[0].joints[1].gravity,
@@ -350,10 +395,36 @@ mod tests {
         new.parts[0]
             .secondary_motion
             .validate_selection(&new.parts[0].clips[0].pose_chains)?;
-        let retained: crate::field::document::Model = captured.json("model.json", 4096)?;
+        old.parts[0].prepare_bones(&captured.read(mesh, 4096)?)?;
+        new.parts[0].prepare_bones(&selected.read(mesh, 4096)?)?;
+        old.validate()?;
+        new.validate()?;
+        let retained: crate::field::document::Model = captured.capture_resource(&key)?;
         assert_eq!(
             retained.parts[0].secondary_motion,
             old.parts[0].secondary_motion
+        );
+        changed["parts"][0]["secondary_motion"][0]["joints"] = json!(["root", "absent"]);
+        fs::write(
+            edit.path().join(key.entry_path()),
+            serde_json::to_vec(&changed)?,
+        )?;
+        let invalid = Library::open_paths(root.path(), &[edit.path().to_owned()])?;
+        let mut invalid = invalid.snapshot();
+        let mut model = invalid.capture_resource(&key)?;
+        model.parts[0].prepare_bones(&invalid.read(mesh, 4096)?)?;
+        assert!(
+            model.validate().is_err(),
+            "selected GLB must reject absent joints"
+        );
+        changed["parts"][0]["secondary_motion"][0]["gravity"] = json!(101);
+        fs::write(
+            edit.path().join(key.entry_path()),
+            serde_json::to_vec(&changed)?,
+        )?;
+        assert!(
+            Library::open_paths(root.path(), &[edit.path().to_owned()]).is_err(),
+            "invalid dynamics must fail metadata admission"
         );
         Ok(())
     }
