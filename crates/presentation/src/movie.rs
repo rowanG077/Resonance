@@ -49,7 +49,7 @@ pub(super) struct Playback {
     pub final_frame: Option<u32>,
     pub presented_frame: Option<u32>,
     pub presented_timestamp: Option<Duration>,
-    /// Ordered picture timestamps requested by the offline startup recorder.
+    /// Ordered picture timestamps held for offline capture.
     capture_times: VecDeque<Duration>,
     decoder: Option<MovieDecoder>,
     pending_events: VecDeque<MovieEvent>,
@@ -82,11 +82,8 @@ impl Prepared {
         key: &resonance_content::movie::Key,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
-        use resonance_content::{movie::Definition, resources::Resource};
         ensure!(!cancelled(), "movie preparation cancelled");
-        let definition: Definition = snapshot.capture_resource(key)?;
-        definition.validate()?;
-        let subtitles = definition.subtitles.map_or_else(Vec::new, |s| s.cues);
+        let (decoder, subtitles) = MovieDecoder::load_with_subtitles(snapshot, key)?;
         if !subtitles.is_empty() {
             let namespace = snapshot.library().clone();
             let mut resources = crate::new_game::ScriptResources::new(&namespace, None, |path| {
@@ -96,12 +93,7 @@ impl Prepared {
                 resonance_game::authored::Resources::message(&mut resources, &line.text)?;
             }
         }
-        Self::prepare(
-            key.clone(),
-            subtitles,
-            MovieDecoder::load(snapshot, key)?,
-            cancelled,
-        )
+        Self::prepare(key.clone(), subtitles, decoder, cancelled)
     }
 
     fn prepare(
@@ -112,7 +104,7 @@ impl Prepared {
     ) -> Result<Self> {
         let format = decoder.format();
         let mut events = VecDeque::new();
-        let (mut video, mut audio, mut chunks) = (0, 0, 0);
+        let (mut video, mut audio) = (0, 0);
         let video_target = format.video_lookahead();
         let audio_target = u64::from(format.sample_rate) as usize;
         let started = Instant::now();
@@ -128,18 +120,16 @@ impl Prepared {
                 events.push_back(MovieEvent::Video(frame));
                 video += 1;
             }
-            // Small FLAC packets can reach the chunk limit before half a second.
-            // The feed continues prebuffering after preparation.
+            // Bound PCM by half a second of stereo samples plus at most one
+            // decoder-validated block, even for very small FLAC packets.
             if audio < audio_target
-                && chunks < 64
                 && let Some(chunk) = decoder.try_audio()?
             {
                 audio += chunk.samples.len();
-                chunks += 1;
                 events.push_back(MovieEvent::Audio(chunk));
             }
             if (video >= video_target || decoder.video_complete())
-                && (audio >= audio_target || chunks >= 64 || decoder.audio_complete())
+                && (audio >= audio_target || decoder.audio_complete())
             {
                 break;
             }
@@ -157,6 +147,28 @@ impl Prepared {
 impl Playback {
     pub(super) fn schedule_capture(&mut self, time: Duration) {
         self.capture_times.push_back(time);
+    }
+
+    /// Called after a zero-time update with the offline audio clock stopped.
+    pub(super) fn hold_for_capture(&mut self) -> bool {
+        if !self.is_presenting()
+            || self
+                .capture_times
+                .front()
+                .is_some_and(|&target| self.presented_timestamp == Some(target))
+        {
+            return true;
+        }
+        // advance_video leaves only future pictures queued. Until we see one
+        // or reach EOF, the decoder may still deliver a newer due picture.
+        if self.frames.is_empty() && self.stream.as_ref().is_some_and(|s| !s.video_complete()) {
+            return false;
+        }
+        if let Some(time) = self.presented_timestamp {
+            // Keep even the last picture alive through subsequent render updates.
+            self.capture_times.push_front(time);
+        }
+        true
     }
 
     pub(super) fn release_capture(&mut self) {
@@ -218,16 +230,16 @@ impl Playback {
             return Ok(Self::default());
         }
         let mut snapshot = library.snapshot();
-        let key = library.document::<resonance_content::resources::NativeBindings<resonance_content::movie::Definition>>(
-            resonance_content::movie::BINDINGS,
-        )?.target(0)?.clone();
+        use resonance_content::movie;
+        let id = movie::alternate_opening(library)?.unwrap_or(0);
+        let key = library.native_key::<movie::Definition>(id)?;
         let prepared =
             Prepared::capture(&mut snapshot, &key, || false).context("prepare opening movie")?;
         let decoder = prepared.decoder;
         let asset = decoder.format();
         Ok(Self {
             active: true,
-            resource: Some(0),
+            resource: Some(id),
             key: Some(key),
             subtitles: prepared.subtitles,
             pending_events: prepared.events,
@@ -272,7 +284,7 @@ pub(super) struct MovieCamera;
 #[derive(Component)]
 pub(super) struct MovieSurface;
 
-fn surface_image(width: u32, height: u32) -> Image {
+pub(super) fn surface_image(width: u32, height: u32) -> Image {
     let mut image = Image::new(
         Extent3d {
             width,
@@ -288,6 +300,12 @@ fn surface_image(width: u32, height: u32) -> Image {
     image
 }
 
+pub(super) fn movie_scale(width: u32, height: u32, resolution: super::Resolution) -> Vec3 {
+    let frame = Vec2::new(width as f32, height as f32);
+    let scale = (resolution.ui_size() / frame).min_element();
+    (frame * scale).extend(1.)
+}
+
 pub(super) fn setup(
     commands: &mut Commands,
     images: &mut Assets<Image>,
@@ -295,6 +313,7 @@ pub(super) fn setup(
     materials: &mut Assets<TitleText>,
     movie: &mut Playback,
     source: Handle<Image>,
+    resolution: super::Resolution,
 ) {
     // Keep a movie surface available even when startup used --skip-intro.
     let (width, height) = movie
@@ -305,7 +324,7 @@ pub(super) fn setup(
     commands.spawn((
         MovieSurface,
         Mesh2d(meshes.add(Rectangle::new(1., 1.))),
-        Transform::from_scale(Vec3::new(width as f32, height as f32, 1.)),
+        Transform::from_scale(movie_scale(width, height, resolution)),
         MeshMaterial2d(materials.add(TitleText {
             source: movie.texture.clone(),
             opacity_pulse: Vec4::new(1., 0., 0., 0.),
@@ -410,12 +429,9 @@ pub(super) fn update(
         return;
     }
     if let Some(asset) = &movie.asset {
-        let viewport = display.as_deref().copied().unwrap_or_default().0.ui_size();
-        let size = Vec2::new(asset.width as f32, asset.height as f32);
-        // Preserve the original framing and fit larger replacements without cropping.
-        let scale = (viewport / size).min_element().min(1.);
+        let resolution = display.as_deref().copied().unwrap_or_default().0;
         for (mut surface, material) in &mut surfaces {
-            surface.scale = (size * scale).extend(1.);
+            surface.scale = movie_scale(asset.width, asset.height, resolution);
             if materials
                 .get(&material.0)
                 .is_some_and(|material| material.source != movie.texture)
@@ -518,7 +534,7 @@ fn advance(
         && position.is_some_and(|time| time >= target)
     {
         // The offline mixer can pass the requested picture in one update.
-        // Cap JPEG catch-up at its PTS and hold it through GPU readback, even at EOF.
+        // Cap playback at the requested timestamp and hold it through GPU readback, even at EOF.
         if movie.presented_timestamp == Some(target) {
             return Ok(());
         }
@@ -630,8 +646,9 @@ impl Playback {
         }
         match (position, self.asset.as_ref()) {
             (Some(position), Some(asset)) => Some(
-                (position.as_nanos() / asset.frame_duration.as_nanos())
-                    .min(u128::from(self.final_frame.unwrap_or(u32::MAX))) as u32,
+                asset
+                    .frame_at(position)
+                    .min(self.final_frame.unwrap_or(u32::MAX)),
             ),
             _ => self.presented_frame,
         }

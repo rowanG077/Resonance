@@ -4,11 +4,13 @@ use crate::audio_output::{Player, Sink};
 use resonance_content::{
     HEIGHT, WIDTH,
     credits::{Manifest, Operation},
+    library::StreamReader,
 };
 use resonance_events::session_screen::{Request, Target};
 use resonance_game::clock::UPDATE_HZ;
+use resonance_media::{Mpeg1, VideoFrame, VideoStream};
 use resonance_playback::{ChannelCount, Decodable, SOURCE_RATE, SampleRate, Source};
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 const UI_DEPTH: f32 = 500.;
 
@@ -25,23 +27,59 @@ struct Draw {
     material: Handle<Surface>,
 }
 
+fn surface(image: &Handle<Image>, opaque: bool) -> Surface {
+    Surface {
+        source: image.clone(),
+        sampling: image.clone(),
+        frame_mask: image.clone(),
+        color_mask: image.clone(),
+        coverage: default(),
+        interpolation: UiInterpolation::Center,
+        opaque,
+        additive: false,
+        texture_effect: default(),
+    }
+}
+
 pub(super) struct Artwork {
     manifest: Manifest,
     images: Vec<Handle<Image>>,
     draws: Vec<Draw>,
     audio: Audio,
+    background: Option<StreamReader>,
     pub layers: Vec<Layer>,
 }
 
-impl Artwork {
-    pub fn load(
+/// Finish all fallible work against one field capture, before changing live canvases.
+pub(super) struct Prepared {
+    manifest: Manifest,
+    batches: Vec<Batch>,
+    pictures: Vec<Image>,
+    audio: Audio,
+    background: Option<StreamReader>,
+}
+
+impl Prepared {
+    pub(super) fn load(
         files: &resonance_content::prepared::Files,
         font: &BitmapFont,
-        font_material: &Handle<Surface>,
-        server: &AssetServer,
-        materials: &mut Assets<Surface>,
-    ) -> Result<Self> {
+        widths: &std::collections::BTreeMap<char, u16>,
+        formats: bevy::image::CompressedImageFormats,
+    ) -> Result<Option<Self>> {
+        if !Manifest::captured(files) {
+            return Ok(None);
+        }
         let manifest = Manifest::load(files)?;
+        let background = manifest
+            .background
+            .as_deref()
+            .map(|path| {
+                let source = files.stream(path)?;
+                // Check the header now. The decoder only runs during playback.
+                Mpeg1::new(source.clone()).with_context(|| format!("credits background {path}"))?;
+                Ok::<_, anyhow::Error>(source)
+            })
+            .transpose()?;
         let audio = Audio {
             clip: Arc::new(crate::field_audio::Clip::prepare(
                 files.read(&manifest.music.path)?,
@@ -51,30 +89,47 @@ impl Artwork {
             gain: 1.,
             mono: false,
         };
-        let batches = layout(&manifest, font)?;
+        let batches = layout(&manifest, font, widths)?;
+        let pictures = manifest
+            .pictures
+            .iter()
+            .map(|picture| {
+                let path = &picture.path;
+                crate::texture::decode(path, &default(), formats, files.read(path)?.to_vec())
+                    .with_context(|| format!("credits picture {path}"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(Self {
+            manifest,
+            batches,
+            pictures,
+            audio,
+            background,
+        }))
+    }
+
+    pub(super) fn install(
+        self,
+        field: &super::Artwork,
+        materials: &mut Assets<Surface>,
+        image_assets: &mut Assets<Image>,
+    ) -> Artwork {
+        let Self {
+            manifest,
+            batches,
+            pictures,
+            audio,
+            background,
+        } = self;
+        let font = &field.font;
         let mut images = Vec::new();
         let mut surfaces = Vec::new();
-        for picture in &manifest.pictures {
-            let image = server.load(picture.path.clone());
-            surfaces.push(materials.add(Surface {
-                source: image.clone(),
-                sampling: image.clone(),
-                frame_mask: image.clone(),
-                color_mask: image.clone(),
-                coverage: default(),
-                interpolation: UiInterpolation::Center,
-                opaque: false,
-                additive: false,
-                texture_effect: Default::default(),
-            }));
+        for picture in pictures {
+            let image = image_assets.add(picture);
+            surfaces.push(materials.add(surface(&image, false)));
             images.push(image);
         }
-        let mut background = materials
-            .get(font_material)
-            .context("credits font is missing")?
-            .clone();
-        background.opaque = true;
-        let background = materials.add(background);
+        let black = materials.add(surface(field.font_image(), true));
         let draws = batches
             .into_iter()
             .enumerate()
@@ -87,22 +142,25 @@ impl Artwork {
                     [picture.width, picture.height]
                 },
                 material: match i {
-                    0 => background.clone(),
-                    1 => font_material.clone(),
+                    0 => black.clone(),
+                    1 => field.surfaces[FONT_ATLAS].clone(),
                     _ => surfaces[i - 2].clone(),
                 },
             })
             .filter(|draw| !draw.batch.indices.is_empty())
             .collect();
-        Ok(Self {
+        Artwork {
             manifest,
             images,
             draws,
             audio,
+            background,
             layers: Vec::new(),
-        })
+        }
     }
+}
 
+impl Artwork {
     pub fn ready(&self, images: &Assets<Image>) -> bool {
         self.images.iter().all(|image| images.contains(image.id()))
     }
@@ -111,18 +169,25 @@ impl Artwork {
         if !self.layers.is_empty() {
             return;
         }
-        for (i, draw) in self.draws.iter().enumerate() {
+        for (i, draw) in self.draws.drain(..).enumerate() {
             self.layers.push(Layer::with_batch(
-                draw.material.clone(),
+                draw.material,
                 UI_DEPTH + i as f32,
-                draw.batch.clone(),
+                draw.batch,
                 draw.size,
                 commands,
             ));
         }
     }
 
-    pub fn render(&mut self, request: Option<&Request>, alpha: f32, commands: &mut Commands) {
+    pub fn render(
+        &mut self,
+        request: Option<&Request>,
+        playback: Option<&mut Playback>,
+        resolution: crate::Resolution,
+        alpha: f32,
+        commands: &mut Commands,
+    ) {
         let progress = request
             .filter(|r| r.target == Target::Credits)
             .map(|r| r.operation.progress());
@@ -140,22 +205,159 @@ impl Artwork {
                 scroll.height_pixels - i32::from(scroll.stop_margin_pixels),
             )) as f32
         });
+        let visible = progress.is_some_and(|p| p.ready);
+        let mut roll = Transform::from_xyz(0., offset, UI_DEPTH);
+        let mut black = Transform::from_xyz(0., 0., UI_DEPTH);
+        if let Some(video) = playback.and_then(|p| p.background.as_mut()) {
+            black.scale =
+                (resolution.ui_size() / Vec2::new(WIDTH as f32, HEIGHT as f32)).extend(1.);
+            roll = video.render(
+                resolution,
+                offset,
+                self.manifest.program.style.movie_column_x,
+                visible,
+                commands,
+            );
+        }
         for (i, layer) in self.layers.iter_mut().enumerate() {
-            layer.show(progress.is_some_and(|p| p.ready), commands);
-            commands.entity(layer.entity).insert(Transform::from_xyz(
-                0.,
-                if i == 0 { 0. } else { offset },
-                UI_DEPTH + i as f32,
-            ));
+            layer.show(visible, commands);
+            roll.translation.z = UI_DEPTH + i as f32;
+            commands
+                .entity(layer.entity)
+                .insert(if i == 0 { black } else { roll });
+        }
+    }
+}
+
+/// Keep the animated backdrop stationary while the text scrolls over it.
+struct Background {
+    size: [u32; 2],
+    texture: Handle<Image>,
+    movie: Layer,
+    trim: Layer,
+    stream: VideoStream,
+    frames: VecDeque<VideoFrame>,
+}
+
+impl Background {
+    fn new(world: &mut World, source: StreamReader) -> Result<Self> {
+        let video = Mpeg1::new(source)?;
+        let [w, h] = video.dimensions();
+        let stream = video.stream()?;
+        let texture = world
+            .resource_mut::<Assets<Image>>()
+            .add(crate::movie::surface_image(w, h));
+        let material = world
+            .resource_mut::<Assets<Surface>>()
+            .add(surface(&texture, true));
+        let mut batch = Batch::default();
+        batch.quad(
+            [0., 0., WIDTH as f32, HEIGHT as f32],
+            [0., 0., w as f32, h as f32],
+            [1.; 4],
+        );
+        let mut commands = world.commands();
+        let movie = Layer::with_batch(
+            material.clone(),
+            UI_DEPTH + 0.5,
+            batch,
+            [w, h],
+            &mut commands,
+        );
+        // Draw above the text and all (u8-indexed) picture layers.
+        let trim = Layer::new(material, UI_DEPTH + 258., &mut commands);
+        Ok(Self {
+            size: [w, h],
+            texture,
+            movie,
+            trim,
+            stream,
+            frames: default(),
+        })
+    }
+
+    fn render(
+        &mut self,
+        resolution: crate::Resolution,
+        offset: f32,
+        column_x: Option<u16>,
+        visible: bool,
+        commands: &mut Commands,
+    ) -> Transform {
+        let [width, height] = self.size;
+        let movie = crate::movie::movie_scale(width, height, resolution);
+        let canvas = Vec2::new(WIDTH as f32, HEIGHT as f32);
+        self.movie.show(visible, commands);
+        commands.entity(self.movie.entity).insert(
+            Transform::from_xyz(0., 0., UI_DEPTH + 0.5).with_scale(movie / canvas.extend(1.)),
+        );
+        let (scale, center, page_height) = if let Some(x) = column_x {
+            let scale = movie.x / width as f32;
+            (scale, f32::from(x) * scale - movie.x * 0.5, movie.y)
+        } else {
+            let scale = (movie.x * 0.5 / canvas.x).min(movie.y / canvas.y);
+            (scale, movie.x * 0.25, canvas.y * scale)
+        };
+        let half = canvas * 0.5;
+        let [_, top, right, bottom] = resolution.ui_rect();
+        let movie_top = half.y - movie.y * 0.5;
+        let v = |y: f32| (y - movie_top) / movie.y * height as f32;
+        // Cover the scrolled-off rows with the corresponding stationary
+        // picture strips and letterbox. A replacement can fill the frame.
+        let mut trim = Batch::default();
+        for [y0, y1] in [
+            [top, half.y - page_height * 0.5],
+            [half.y + page_height * 0.5, bottom],
+        ] {
+            if y1 > y0 {
+                trim.quad([half.x, y0, right, y1], [0.5; 4], [0., 0., 0., 1.]);
+            }
+            let (y0, y1) = (y0.max(movie_top), y1.min(movie_top + movie.y));
+            if y1 > y0 {
+                trim.quad(
+                    [half.x, y0, half.x + movie.x * 0.5, y1],
+                    [width as f32 * 0.5, v(y0), width as f32, v(y1)],
+                    [1.; 4],
+                );
+            }
+        }
+        self.trim.update(trim, self.size);
+        self.trim.show(visible, commands);
+        let y = page_height * 0.5 + (offset - half.y) * scale;
+        Transform::from_xyz(center, y, UI_DEPTH).with_scale(Vec3::new(scale, scale, 1.))
+    }
+}
+
+/// Advances can be narrower than the last glyph. Fit the actual quad bounds
+/// and preserve the original spacing and alignment of every row that fits.
+fn fit_line(row: &mut [[f32; 3]]) {
+    let (Some(first), Some(last)) = (row.first(), row.last_chunk::<4>()) else {
+        return;
+    };
+    let (left, right) = (first[0], last[1][0]);
+    let half = WIDTH as f32 * 0.5;
+    if left < -half || right > half {
+        let scale = (WIDTH as f32 / (right - left)).min(1.);
+        for [x, _, _] in row {
+            *x = (*x - (left + right) * 0.5) * scale;
         }
     }
 }
 
 /// Compose each texture batch once; scrolling only changes their transforms.
-fn layout(manifest: &Manifest, font: &BitmapFont) -> Result<Vec<Batch>> {
+fn layout(
+    manifest: &Manifest,
+    font: &BitmapFont,
+    widths: &std::collections::BTreeMap<char, u16>,
+) -> Result<Vec<Batch>> {
     let program = &manifest.program;
     let [width, height] = program.style.glyph_size.map(f32::from);
     let advance = |c: char| -> Result<f32> {
+        if program.style.movie_column_x.is_some()
+            && let Some(&advance) = widths.get(&c)
+        {
+            return Ok((f32::from(advance) * width / 48.).trunc());
+        }
         Ok(font
             .glyphs
             .get(&c)
@@ -171,6 +373,7 @@ fn layout(manifest: &Manifest, font: &BitmapFont) -> Result<Vec<Batch>> {
         [0., 0., 0., 1.],
     );
     let (mut x, mut y) = (0., 0.);
+    let mut line = 0;
     for (i, op) in program.operations.iter().enumerate() {
         match op {
             Operation::Text { text } => {
@@ -179,13 +382,18 @@ fn layout(manifest: &Manifest, font: &BitmapFont) -> Result<Vec<Batch>> {
                         .glyphs
                         .get(&c)
                         .with_context(|| format!("uncooked credits glyph {c:?}"))?;
-                    let [u, v, w, h] = glyph.rect.map(|v| v as f32);
+                    let step = advance(c)?;
+                    let crop = program
+                        .style
+                        .movie_column_x
+                        .and_then(|_| widths.get(&c).copied());
+                    let cell = if crop.is_some() { step } else { width };
                     batches[1].quad(
-                        [x, y, x + width, y + height],
-                        [u, v, u + w, v + h],
+                        [x, y, x + cell, y + height],
+                        dialogue_uv(glyph.rect, crop),
                         program.style.color.map(|v| f32::from(v) / 255.),
                     );
-                    x += advance(c)?;
+                    x += step;
                 }
             }
             Operation::CenterLine => {
@@ -205,16 +413,19 @@ fn layout(manifest: &Manifest, font: &BitmapFont) -> Result<Vec<Batch>> {
                 }
                 x = (WIDTH as f32 - length) / 2.;
             }
-            Operation::Newline => {
+            Operation::Newline | Operation::VerticalSpace { .. } => {
+                let positions = &mut batches[1].positions;
+                fit_line(&mut positions[line..]);
+                line = positions.len();
                 x = 0.;
-                y += f32::from(program.style.line_height);
+                y += if let Operation::VerticalSpace { pixels } = op {
+                    *pixels as f32
+                } else {
+                    f32::from(program.style.line_height)
+                };
             }
             Operation::Tab => x += f32::from(program.style.tab_width),
             Operation::PositionX { pixels } => x = *pixels,
-            Operation::VerticalSpace { pixels } => {
-                x = 0.;
-                y += *pixels as f32;
-            }
             Operation::Picture { index } => {
                 let picture = &manifest.pictures[usize::from(*index)];
                 let (w, h) = (picture.width as f32, picture.height as f32);
@@ -286,6 +497,7 @@ impl Decodable for Audio {
 pub(crate) struct Playback {
     operation: resonance_events::Operation,
     audio: Entity,
+    background: Option<Background>,
     ticks: u32,
     tail: Option<u32>,
     final_hold: u32,
@@ -318,12 +530,20 @@ pub(crate) fn start(world: &mut World) -> Result<()> {
         .credits
         .as_ref()
         .context("credits were not prepared")?;
-    let audio = art.audio.clone();
-    let final_hold = art.manifest.final_hold_ticks;
-    begin(world, audio, final_hold)
+    begin(
+        world,
+        art.audio.clone(),
+        art.manifest.final_hold_ticks,
+        art.background.clone(),
+    )
 }
 
-fn begin(world: &mut World, mut audio: Audio, final_hold: u32) -> Result<()> {
+fn begin(
+    world: &mut World,
+    mut audio: Audio,
+    final_hold: u32,
+    background: Option<StreamReader>,
+) -> Result<()> {
     let events = world.resource::<crate::new_game::Session>().events();
     let operation = events
         .world
@@ -339,12 +559,16 @@ fn begin(world: &mut World, mut audio: Audio, final_hold: u32) -> Result<()> {
     if !crate::field_audio::leave_field(world)? {
         return Ok(());
     }
+    let background = background
+        .map(|source| Background::new(world, source))
+        .transpose()?;
     let audio = world.resource_mut::<Assets<Audio>>().add(audio);
     let audio = world.spawn(Player(audio)).id();
     operation.advance(0).map_err(anyhow::Error::msg)?;
     world.insert_resource(Playback {
         operation,
         audio,
+        background,
         ticks: 0,
         tail: None,
         final_hold,
@@ -355,6 +579,10 @@ fn begin(world: &mut World, mut audio: Audio, final_hold: u32) -> Result<()> {
 pub(crate) fn retire(world: &mut World) {
     if let Some(playback) = world.remove_resource::<Playback>() {
         world.despawn(playback.audio);
+        if let Some(video) = playback.background {
+            world.despawn(video.movie.entity);
+            world.despawn(video.trim.entity);
+        }
     }
 }
 
@@ -379,6 +607,27 @@ fn advance(world: &mut World) {
         return;
     };
     let (position, ended) = (sink.position(), sink.empty());
+    if playback.background.is_some() {
+        let result = world.resource_scope(|world, mut playback: Mut<Playback>| -> Result<()> {
+            let video = playback.background.as_mut().unwrap();
+            if let Some(frame) = video
+                .stream
+                .advance_video(&mut video.frames, 1, Some(position))?
+            {
+                world
+                    .resource_mut::<Assets<Image>>()
+                    .get_mut(&video.texture)
+                    .context("credits movie texture missing")?
+                    .data = Some(frame.rgba);
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            retire(world);
+            crate::diagnostics::fatal(world, "Credits background failed", error);
+            return;
+        }
+    }
     let mut playback = world.resource_mut::<Playback>();
     if ended {
         playback.tail = Some(playback.tail.map_or(0, |age| age + 1));
