@@ -2,7 +2,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(tag = "device", content = "input", rename_all = "snake_case")]
 pub enum PhysicalInput {
     Key(String),
@@ -10,7 +20,18 @@ pub enum PhysicalInput {
     Axis(AxisDirection),
     Direction(ArteDirection),
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectionSource {
     Keyboard,
@@ -26,7 +47,18 @@ impl DirectionSource {
         Self::RightStick,
     ];
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectionSlot {
     Left,
@@ -46,12 +78,34 @@ impl DirectionSlot {
         matches!(self, Self::Up | Self::Down)
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 pub struct ArteDirection {
     pub source: DirectionSource,
     pub slot: DirectionSlot,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AxisDirection {
     LeftLeft,
@@ -129,7 +183,9 @@ impl PhysicalInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[repr(usize)]
 pub enum StandardAction {
@@ -272,9 +328,10 @@ impl StandardAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Keymap {
     /// Alternatives for each standard action. Keyboard and controller bindings coexist.
+    #[asset_schema(as = "Vec<Vec<PhysicalInput>>")]
     #[serde(deserialize_with = "Keymap::load_bindings")]
     pub bindings: Vec<Vec<PhysicalInput>>,
 }
@@ -530,7 +587,7 @@ impl Keymap {
 
 /// An unordered chord held together on the character's controller port.
 /// Keyboard and the first controller share port one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct InputChord(pub Vec<PhysicalInput>);
 impl InputChord {
     /// Canonical storage form for captured, assigned and loaded arte bindings.
@@ -683,9 +740,9 @@ impl InputChord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ArteBinding {
-    pub technique: u16,
+    pub technique: crate::arte::document::Key,
     pub chord: InputChord,
 }
 

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const IMAGE_PATH: &str = "ui/controls/input-prompts.ktx2";
-pub const MANIFEST_PATH: &str = "ui/controls/input-prompts.json";
+pub const MANIFEST_PATH: &str = "ui/controls/input-prompts.jsonc";
 pub const LICENSE_PATH: &str = "ui/controls/input-prompts-license.txt";
 #[cfg(test)]
 const DEFAULT_KTX2: &[u8] = include_bytes!("../../../resources/input-prompts/atlas.ktx2");
@@ -13,7 +13,7 @@ const DEFAULT_JSON: &[u8] = include_bytes!("../../../resources/input-prompts/atl
 
 /// Script-authored controller-help bank. The indices are part of the field
 /// script contract; button pixels come exclusively from the configurable atlas.
-pub const FIELD_BANK_PATH: &str = "ui/controls/gamecube.json";
+pub const FIELD_BANK_PATH: &str = "ui/controls/gamecube.jsonc";
 pub const FIELD_GLYPHS: usize = 32;
 pub const PANEL_GLYPHS: std::ops::RangeInclusive<usize> = 19..=21;
 
@@ -59,7 +59,7 @@ pub fn controller_glyph(id: usize) -> Option<ControllerGlyph> {
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Atlas {
     pub size: [u32; 2],
     pub icons: BTreeMap<String, [u32; 4]>,
@@ -111,7 +111,7 @@ mod tests {
     fn library_capture_requires_both_assets_and_keeps_mod_overrides() -> Result<()> {
         let root = tempfile::tempdir()?;
         std::fs::write(
-            root.path().join("content.json"),
+            root.path().join(crate::library::DESCRIPTOR),
             serde_json::to_vec(&crate::library::Descriptor {
                 version: crate::library::VERSION,
                 game: crate::library::GAME.into(),

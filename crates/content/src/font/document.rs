@@ -4,9 +4,9 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Definition {
+pub(super) struct Definition {
     texture: String,
     width: u32,
     height: u32,
@@ -16,7 +16,7 @@ struct Definition {
     glyphs: Vec<Group>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct Group {
     characters: Characters,
@@ -28,7 +28,7 @@ struct Group {
 }
 
 /// Long repertoires can be split across strings without adding glyphs or lines.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 enum Characters {
     Text(String),
