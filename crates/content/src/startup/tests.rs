@@ -1,6 +1,38 @@
 use super::*;
 use crate::library::{Descriptor, Library, Mod};
 use std::fs;
+use std::path::Path;
+
+pub(super) fn namespace(root: &Path) -> Result<()> {
+    let descriptor = serde_json::to_value(Descriptor {
+        version: crate::library::VERSION,
+        game: crate::library::GAME.into(),
+    })?;
+    for (path, value) in [
+        (crate::library::DESCRIPTOR, descriptor),
+        (
+            "fields/day/field.jsonc",
+            serde_json::json!({"script":"scripts/title.sym","scene":"scenes/title.jsonc","actors":"actors/title.jsonc"}),
+        ),
+        (
+            "fields/night/field.jsonc",
+            serde_json::json!({"script":"scripts/title.sym","scene":"scenes/title.jsonc","actors":"actors/title.jsonc"}),
+        ),
+        (
+            "audio/music/title/music.jsonc",
+            serde_json::json!({"file":"music.flac"}),
+        ),
+        (
+            "audio/menu.jsonc",
+            serde_json::json!({"version":super::VERSION,"cues":{}}),
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&value)?)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
@@ -10,17 +42,11 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
     for directory in [&root, &modification] {
         fs::create_dir_all(directory.join("ui/title"))?;
     }
-    fs::write(
-        root.join("content.json"),
-        serde_json::to_vec(&Descriptor {
-            version: crate::library::VERSION,
-            game: crate::library::GAME.into(),
-        })?,
-    )?;
+    namespace(&root)?;
     // The consumer binds behavior to names, not to a source array index. One
     // drawing entry is a valid mod; unused art and skipped boot need not exist.
     let mut definition: Definition = serde_json::from_value(serde_json::json!({
-        "day_field":1,"night_field":2,"music":"music.flac","cues":"cues.json",
+        "day_field":"fields/day","night_field":"fields/night","music":"audio/music/title","cues":"audio/menu.jsonc",
         "artwork":[{"image":"normal.ktx2","size":[128,32],"selected_image":{"image":"selected.ktx2","size":[128,32]},
             "choice":"continue","top":100}]
     }))?;
@@ -65,8 +91,8 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
 
 #[test]
 fn title_rejects_ambiguous_or_unsafe_artwork_without_a_legacy_reader() -> Result<()> {
-    let value = serde_json::json!({"day_field":1,"night_field":2,
-        "music":"music.flac","cues":"cues.json",
+    let value = serde_json::json!({"day_field":"fields/day","night_field":"fields/night",
+        "music":"audio/music/title","cues":"audio/menu.jsonc",
         "artwork":[{"image":"logo.ktx2","size":[128,32],"top":24}]});
     let mut definition: Definition = serde_json::from_value(value.clone())?;
     definition.validate()?;

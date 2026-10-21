@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    library::{Descriptor, Library, Mod},
+    library::{Library, Mod},
     startup,
 };
 use std::fs;
@@ -46,21 +46,15 @@ fn startup_capture_follows_mod_order_and_can_remove_all_logos() -> Result<()> {
         fs::create_dir_all(path.join("ui/boot"))?;
     }
     fs::create_dir_all(root.join("ui/title"))?;
-    fs::write(
-        root.join("content.json"),
-        serde_json::to_vec(&Descriptor {
-            version: crate::library::VERSION,
-            game: crate::library::GAME.into(),
-        })?,
-    )?;
+    crate::startup::tests::namespace(&root)?;
     fs::write(
         root.join(startup::PATH),
         serde_json::to_vec(&startup::Definition {
-            day_field: 1,
-            night_field: 2,
+            day_field: crate::field::document::Key::new("fields/day")?,
+            night_field: crate::field::document::Key::new("fields/night")?,
             artwork: vec![],
-            music: "music.flac".into(),
-            cues: "cues.json".into(),
+            music: crate::music::Key::new("audio/music/title")?,
+            cues: "audio/menu.jsonc".into(),
         })?,
     )?;
     let original = serde_json::json!([
@@ -95,7 +89,21 @@ fn startup_capture_follows_mod_order_and_can_remove_all_logos() -> Result<()> {
     assert_eq!(&*retained.read("first.ktx2", 1024)?, b"first");
     assert!(startup::capture(&mut library.snapshot(), true, &|| false).is_err());
     fs::write(modification.join(startup::BOOT), b"[]")?;
-    let (_, empty) = startup::capture(&mut modified.snapshot(), true, &|| false)?;
+    assert_eq!(
+        startup::capture(&mut modified.snapshot(), true, &|| false)?
+            .1
+            .unwrap()
+            .duration()?,
+        24
+    );
+    let current = Library::open(
+        &root,
+        &[Mod {
+            name: "logos".into(),
+            root: modification,
+        }],
+    )?;
+    let (_, empty) = startup::capture(&mut current.snapshot(), true, &|| false)?;
     assert_eq!(empty.unwrap().duration()?, 0);
     fs::remove_file(root.join(startup::BOOT))?;
     assert!(
