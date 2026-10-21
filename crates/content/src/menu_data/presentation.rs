@@ -18,7 +18,7 @@ pub struct ItemText {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemCaptions {
     #[serde(default)]
-    pub items: Vec<Option<ItemText>>,
+    pub items: BTreeMap<crate::items::Key, Option<ItemText>>,
     pub item_categories: Vec<String>,
     pub inventory_categories: Vec<String>,
     pub item_group_prompt: Option<MenuText>,
@@ -49,18 +49,6 @@ fn take(value: &mut serde_json::Value, key: &str) -> serde_json::Value {
         .and_then(|object| object.remove(key))
         .unwrap_or_default()
 }
-fn decode_rows<T: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
-    scope: &str,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Vec<Option<T>>> {
-    let rows =
-        decode_caption::<Vec<serde_json::Value>>(value, scope, diagnostics)?.unwrap_or_default();
-    rows.into_iter()
-        .enumerate()
-        .map(|(index, row)| decode_caption(row, &format!("{scope} {index}"), diagnostics))
-        .collect()
-}
 impl ItemCaptions {
     fn decode(
         mut value: serde_json::Value,
@@ -68,9 +56,24 @@ impl ItemCaptions {
     ) -> Result<Option<Self>> {
         let rows = take(&mut value, "items");
         let rows = if rows.is_null() {
-            Vec::new()
+            BTreeMap::new()
         } else {
-            decode_rows::<ItemText>(rows, "item caption", diagnostics)?
+            decode_caption::<BTreeMap<crate::items::Key, serde_json::Value>>(
+                rows,
+                "item captions",
+                diagnostics,
+            )?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, row)| {
+                let caption = if row.is_null() {
+                    None
+                } else {
+                    decode_caption(row, &format!("item caption {key}"), diagnostics)?
+                };
+                Ok((key, caption))
+            })
+            .collect::<Result<_>>()?
         };
         let [prompt, count] = ["item_group_prompt", "item_bottle_count"].map(|key| {
             value
@@ -103,13 +106,13 @@ impl StrategyText {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CookingText {
     #[serde(default)]
-    pub recipes: Vec<Option<NamedText>>,
-    pub groups: Vec<String>,
+    pub recipes: BTreeMap<crate::cooking::Key, Option<NamedText>>,
+    pub groups: BTreeMap<crate::cooking::GroupKey, String>,
     pub effects: Option<[String; 12]>,
     pub labels: BTreeMap<String, String>,
 }
 impl CookingText {
-    pub fn recipe(&self, id: usize) -> Result<&NamedText> {
+    pub fn recipe(&self, id: &crate::cooking::Key) -> Result<&NamedText> {
         self.recipes
             .get(id)
             .and_then(Option::as_ref)
@@ -129,7 +132,7 @@ impl CookingText {
 pub struct StatusText {
     pub conditions: Option<ConditionText>,
     #[serde(default)]
-    pub equipment_effects: BTreeMap<String, String>,
+    pub equipment_effects: BTreeMap<crate::items::DescriptionKey, String>,
     pub technical_type: String,
     pub strike_type: String,
 }
@@ -198,7 +201,7 @@ pub struct ExCaption {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExSkillText {
-    pub skills: BTreeMap<u8, ExCaption>,
+    pub skills: BTreeMap<crate::ex_skills::Key, ExCaption>,
     pub activation_labels: BTreeMap<ExActivation, String>,
     pub labels: BTreeMap<String, String>,
 }
@@ -207,49 +210,41 @@ pub struct ExSkillText {
 pub struct MenuPresentation {
     pub labels: BTreeMap<String, String>,
     pub items: Option<ItemCaptions>,
-    pub titles: Option<Vec<Vec<Option<NamedText>>>>,
-    pub techniques: Option<Vec<Option<NamedText>>>,
-    pub names: Option<Vec<String>>,
+    pub titles: Option<BTreeMap<crate::titles::Key, Option<NamedText>>>,
+    pub techniques: Option<BTreeMap<crate::arte::document::Key, Option<NamedText>>>,
+    pub names: Option<BTreeMap<crate::characters::Key, String>>,
     pub strategy: Option<StrategyText>,
     pub cooking: Option<CookingText>,
     pub status: Option<StatusText>,
     pub world_map: Option<WorldMapText>,
-    pub shops: Option<Vec<String>>,
+    pub shops: Option<BTreeMap<crate::menu_data::world_map::ShopKey, String>>,
     pub ex_skills: Option<ExSkillText>,
     pub monsters: Option<crate::monster::MonsterBook>,
 }
 impl MenuPresentation {
-    pub(super) fn decode(value: serde_json::Value, files: &crate::prepared::Files) -> Result<Self> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Source {
-            labels: serde_json::Value,
-            items: serde_json::Value,
-            status: serde_json::Value,
-            world_map: serde_json::Value,
-            shops: serde_json::Value,
-            monsters: serde_json::Value,
-        }
-        let diagnostics = files.diagnostics();
-        let source: Source = diagnostics
-            .attempt(
-                "menu presentation",
-                serde_json::from_value(value).map_err(anyhow::Error::from),
-            )?
-            .unwrap_or_default();
+    pub(super) fn prepare(
+        source: &document::Presentation,
+        world_names: &serde_json::Value,
+        shops: Option<BTreeMap<world_map::ShopKey, String>>,
+        monsters: Result<crate::monster::MonsterBook>,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<Self> {
         Ok(Self {
-            labels: crate::menu::decode_labels(source.labels, diagnostics, "menu label")?,
-            items: ItemCaptions::decode(source.items, diagnostics)?,
-            status: StatusText::decode(source.status, diagnostics)?,
-            world_map: decode_caption(source.world_map, "world map captions", diagnostics)?,
-            shops: decode_caption(source.shops, "shop captions", diagnostics)?,
-            monsters: diagnostics.attempt(
-                "monster directory",
-                crate::monster::MonsterBook::decode_named(source.monsters, files),
+            labels: crate::menu::decode_labels(source.labels.clone(), diagnostics, "menu label")?,
+            items: ItemCaptions::decode(source.items.clone(), diagnostics)?,
+            status: StatusText::decode(source.status.clone(), diagnostics)?,
+            world_map: diagnostics.attempt(
+                "world map captions",
+                crate::ui_art::worlds::deserialize(world_names)
+                    .map(|names| WorldMapText { names })
+                    .map_err(Into::into),
             )?,
+            shops,
+            monsters: diagnostics.attempt("monster directory", monsters)?,
             ..Self::default()
         })
     }
+
     pub(super) fn validate(&self, data: &MenuData) -> Result<()> {
         for page in MenuPage::ALL {
             data.validate_page(page)?;
@@ -273,7 +268,7 @@ impl MenuPresentation {
     pub(super) fn texts(&self) -> impl Iterator<Item = &str> {
         let mut texts: Vec<&str> = self.labels.values().map(String::as_str).collect();
         if let Some(data) = &self.items {
-            for row in data.items.iter().flatten() {
+            for row in data.items.values().flatten() {
                 texts.extend([row.name.as_str(), &row.description, &row.details]);
             }
             texts.extend(
@@ -288,14 +283,18 @@ impl MenuPresentation {
         for row in self
             .titles
             .iter()
-            .flatten()
-            .flatten()
-            .chain(self.techniques.iter().flatten())
+            .flat_map(|rows| rows.values())
+            .chain(self.techniques.iter().flat_map(|rows| rows.values()))
             .flatten()
         {
             texts.extend([row.name.as_str(), &row.description]);
         }
-        texts.extend(self.names.iter().flatten().map(String::as_str));
+        texts.extend(
+            self.names
+                .iter()
+                .flat_map(|names| names.values())
+                .map(String::as_str),
+        );
         if let Some(data) = &self.strategy {
             for row in data.groups.iter().flatten().flatten() {
                 texts.extend([row.name.as_str(), &row.description, &row.details]);
@@ -311,12 +310,12 @@ impl MenuPresentation {
             );
         }
         if let Some(data) = &self.cooking {
-            for row in data.recipes.iter().flatten() {
+            for row in data.recipes.values().flatten() {
                 texts.extend([row.name.as_str(), &row.description]);
             }
             texts.extend(
                 data.groups
-                    .iter()
+                    .values()
                     .chain(data.effects.iter().flatten())
                     .chain(data.labels.values())
                     .map(String::as_str),
@@ -334,7 +333,12 @@ impl MenuPresentation {
         if let Some(data) = &self.world_map {
             texts.extend(data.names.iter().map(String::as_str));
         }
-        texts.extend(self.shops.iter().flatten().map(String::as_str));
+        texts.extend(
+            self.shops
+                .iter()
+                .flat_map(|shops| shops.values())
+                .map(String::as_str),
+        );
         if let Some(data) = &self.ex_skills {
             for row in data.skills.values() {
                 texts.push(&row.name);
@@ -557,7 +561,7 @@ impl MenuData {
                 let text = self.items_text()?;
                 ensure!(
                     text.items.len() == self.items.len()
-                        && text.items.iter().all(Option::is_some)
+                        && text.items.values().all(Option::is_some)
                         && text.item_categories.len() == 48
                         && text.inventory_categories.len() == 9,
                     "invalid item caption bindings"
@@ -566,7 +570,7 @@ impl MenuData {
             MenuPage::Techniques | MenuPage::Unison => {
                 let text = self.technique_texts()?;
                 ensure!(
-                    text.len() == self.techniques.len() && text.iter().skip(1).all(Option::is_some),
+                    text.len() == self.techniques.len() && text.values().all(Option::is_some),
                     "invalid technique caption bindings"
                 );
             }
@@ -578,11 +582,10 @@ impl MenuData {
                 let text = self.title_texts()?;
                 ensure!(
                     text.len() == self.titles.len()
-                        && text
-                            .iter()
-                            .zip(&self.titles)
-                            .all(|(text, rules)| text.len() == rules.len()
-                                && text.iter().all(Option::is_some)),
+                        && self
+                            .titles
+                            .keys()
+                            .all(|key| text.get(key).is_some_and(Option::is_some)),
                     "invalid title caption bindings"
                 );
                 let text = self.full_names()?;
@@ -606,7 +609,7 @@ impl MenuData {
                 let text = self.cooking_text()?;
                 ensure!(
                     text.recipes.len() == self.cooking.recipes.len()
-                        && text.recipes.iter().all(Option::is_some)
+                        && text.recipes.values().all(Option::is_some)
                         && text.effects.is_some()
                         && text.groups.len() == self.cooking.groups.len(),
                     "invalid Cooking caption bindings"
@@ -690,7 +693,7 @@ impl MenuData {
                 self.strategy_presets()?;
             }
             MenuPage::WorldMap => {
-                self.world_map.validate(self.items.len())?;
+                self.world_map.validate(&self.items)?;
                 let text = self.world_map_text()?;
                 ensure!(
                     text.names.iter().all(|name| !name.is_empty()),
@@ -716,7 +719,7 @@ impl MenuData {
             .context("item captions are unavailable")?;
         Ok(text)
     }
-    pub fn title_texts(&self) -> Result<&[Vec<Option<NamedText>>]> {
+    pub fn title_texts(&self) -> Result<&BTreeMap<crate::titles::Key, Option<NamedText>>> {
         let text = self
             .presentation
             .titles
@@ -724,7 +727,9 @@ impl MenuData {
             .context("title captions are unavailable")?;
         Ok(text)
     }
-    pub fn technique_texts(&self) -> Result<&[Option<NamedText>]> {
+    pub fn technique_texts(
+        &self,
+    ) -> Result<&BTreeMap<crate::arte::document::Key, Option<NamedText>>> {
         let text = self
             .presentation
             .techniques
@@ -732,7 +737,7 @@ impl MenuData {
             .context("technique captions are unavailable")?;
         Ok(text)
     }
-    pub fn full_names(&self) -> Result<&[String]> {
+    pub fn full_names(&self) -> Result<&BTreeMap<crate::characters::Key, String>> {
         let text = self
             .presentation
             .names
@@ -740,51 +745,33 @@ impl MenuData {
             .context("character name captions are unavailable")?;
         Ok(text)
     }
-    pub fn item_text(&self, id: u16) -> Result<&ItemText> {
-        self.presentation
+    pub fn item_text(&self, key: &crate::items::Key) -> Result<&ItemText> {
+        self.items_text()?
             .items
-            .as_ref()
-            .context("item captions are unavailable")?
-            .items
-            .get(usize::from(id))
+            .get(key)
             .and_then(Option::as_ref)
             .context("unknown item caption")
     }
-    pub fn technique_text(&self, id: u16) -> Result<&NamedText> {
-        self.presentation
-            .techniques
-            .as_ref()
-            .context("technique captions are unavailable")?
-            .get(usize::from(id))
-            .and_then(Option::as_ref)
-            .context("unknown technique caption")
+    pub fn item_ui_text(&self, handle: u16) -> Result<&ItemText> {
+        self.item_text(self.item_ui_key(handle).context("unknown item UI handle")?)
     }
-    pub fn title_text(&self, character: u8, title: u8) -> Result<&NamedText> {
-        self.presentation
-            .titles
-            .as_ref()
-            .context("title captions are unavailable")?
-            .get(usize::from(
-                character
-                    .checked_sub(1)
-                    .context("invalid title character")?,
-            ))
-            .and_then(|titles| {
-                title
-                    .checked_sub(1)
-                    .and_then(|id| titles.get(usize::from(id)))
-            })
+    pub fn technique_text(&self, key: &crate::arte::document::Key) -> Result<&NamedText> {
+        self.technique_texts()?
+            .get(key)
+            .and_then(Option::as_ref)
+            .context("unknown arte caption")
+    }
+    pub fn arte_ui_text(&self, handle: u16) -> Result<&NamedText> {
+        self.technique_text(self.arte_ui_key(handle).context("unknown arte UI handle")?)
+    }
+    pub fn title_text(&self, title: &crate::titles::Key) -> Result<&NamedText> {
+        self.title_texts()?
+            .get(title)
             .and_then(Option::as_ref)
             .context("unknown title caption")
     }
-    pub fn shop_text(&self, id: u8) -> Result<&str> {
-        self.presentation
-            .shops
-            .as_ref()
-            .context("shop captions are unavailable")?
-            .get(usize::from(id))
-            .map(String::as_str)
-            .context("unknown shop caption")
+    pub fn shop_text(&self, id: &crate::menu_data::world_map::ShopKey) -> Result<&str> {
+        Ok(&self.world_map.shops.get(id).context("unknown shop")?.name)
     }
     pub fn item_group_prompt(&self) -> Result<&[MenuSpan]> {
         self.items_text()?
@@ -832,7 +819,7 @@ impl MenuData {
             .context("Strategy presets were not prepared")?;
         let presets = std::array::from_fn(|index| StrategyPreset {
             name: names[index].clone(),
-            members: self.strategy.presets[index],
+            members: self.strategy.presets[index].clone(),
         });
         for preset in &presets {
             preset.validate()?;
@@ -889,24 +876,48 @@ mod tests {
     -> Result<()> {
         let row =
             serde_json::json!({"name":"name", "description":"description", "details":"details"});
-        let mut healthy = serde_json::json!({
+        let healthy = serde_json::json!({
             "labels": {"healthy": "text"},
-            "items": {"items":[row], "item_categories":[], "inventory_categories":[], "item_group_prompt":"Use on whom?", "item_bottle_count":"Remaining: %d"},
+            "items": {"items":{"items/first":row,"items/second":row}, "item_categories":[], "inventory_categories":[], "item_group_prompt":"Use on whom?", "item_bottle_count":"Remaining: %d"},
             "status": {"conditions":{
                 "poison":"condition", "severe_poison":"condition", "paralysis":"condition", "petrified":"condition", "curse":"condition",
                 "attack_up":"condition", "attack_down":"condition", "defense_up":"condition", "defense_down":"condition", "accuracy_up":"condition", "accuracy_down":"condition",
                 "magic_attack_up":"condition", "magic_attack_down":"condition", "magic_defense_up":"condition", "knockout":"condition"
             }, "equipment_effects":{}, "technical_type":"T", "strike_type":"S"},
-            "world_map": {"names":{"sylvarant":"one","tethe_alla":"two"}}, "shops":["shop"],
-            "monsters": {"records":[], "labels":{}}
+            "world_map": {"names":{"sylvarant":"one","tethe_alla":"two"}}, "shops":{"shops/test":"shop"},
+            "monsters": {"labels":{}}
         });
-        // Preserve catalogue IDs after a failed entry; the next record stays at index 1.
-        let rows = healthy["items"]["items"].as_array_mut().unwrap();
-        rows.push(rows[0].clone());
-        let decode = |value, diagnostics: &Diagnostics| {
-            MenuPresentation::decode(value, &crate::prepared::Files::new(diagnostics.clone()))
+        // A failed entry retains its key without discarding the healthy neighboring record.
+        let fixture = crate::library::tests::Fixture::new();
+        let library = fixture.open(&[])?;
+        let decode = |mut value: serde_json::Value, diagnostics: &Diagnostics| {
+            let files = crate::prepared::Files::from_snapshot(
+                library.snapshot(),
+                || false,
+                diagnostics.clone(),
+            )?;
+            let source = document::Presentation {
+                labels: value["labels"].take(),
+                items: value["items"].take(),
+                status: value["status"].take(),
+            };
+            let shops = diagnostics.attempt(
+                "shop captions",
+                BTreeMap::deserialize(&value["shops"]).map_err(Into::into),
+            )?;
+            let monsters = crate::monster::Labels::deserialize(&value["monsters"])
+                .map_err(anyhow::Error::from)
+                .and_then(|labels| crate::monster::MonsterBook::from_labels(&labels, &files));
+            MenuPresentation::prepare(
+                &source,
+                &value["world_map"]["names"],
+                shops,
+                monsters,
+                diagnostics,
+            )
         };
         let mut expected_healthy = healthy.clone();
+        expected_healthy["monsters"]["records"] = serde_json::json!({});
         for key in [
             "titles",
             "techniques",
@@ -922,11 +933,14 @@ mod tests {
             expected_healthy
         );
         for (section, pointer) in [
-            ("/items/items/0", "/items/items/0/description"),
+            (
+                "/items/items/items~1first",
+                "/items/items/items~1first/description",
+            ),
             ("/status/conditions", "/status/conditions/poison"),
             ("/world_map", "/world_map/names"),
-            ("/shops", "/shops/0"),
-            ("/monsters", "/monsters/records"),
+            ("/shops", "/shops/shops~1test"),
+            ("/monsters", "/monsters/labels"),
         ] {
             let mut malformed = healthy.clone();
             *malformed.pointer_mut(pointer).unwrap() = false.into();
