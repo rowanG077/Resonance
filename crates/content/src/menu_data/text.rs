@@ -1,10 +1,12 @@
 use super::*;
+use crate::text::{Document, Part, append, serialize_parts};
 
 #[cfg(test)]
 mod tests;
 
 /// Menu prose with explicit line breaks, palette colors and controller icons.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, symphonia_script::AssetSchema)]
+#[asset_schema(as = "Document<Control>")]
 pub struct MenuText {
     pub lines: Vec<Vec<MenuSpan>>,
 }
@@ -73,31 +75,11 @@ pub fn button_sprite(name: &str) -> Result<u8> {
         .with_context(|| format!("unknown menu button glyph {name}"))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 enum Control {
     Color(String),
     Button(String),
-}
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Part {
-    Text(String),
-    Control(Control),
-}
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Document {
-    Text(String),
-    Parts(Vec<Part>),
-}
-
-fn append(parts: &mut Vec<Part>, text: &str) {
-    if let Some(Part::Text(previous)) = parts.last_mut() {
-        previous.push_str(text);
-    } else if !text.is_empty() {
-        parts.push(Part::Text(text.into()));
-    }
 }
 
 impl Serialize for MenuText {
@@ -126,21 +108,14 @@ impl Serialize for MenuText {
                 }
             }
         }
-        match parts.as_slice() {
-            [] => serializer.serialize_str(""),
-            [Part::Text(text)] => serializer.serialize_str(text),
-            _ => parts.serialize(serializer),
-        }
+        serialize_parts(&parts, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for MenuText {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let parts = match Document::deserialize(deserializer)? {
-            Document::Text(text) => vec![Part::Text(text)],
-            Document::Parts(parts) => parts,
-        };
+        let parts = Document::<Control>::deserialize(deserializer)?.into_parts();
         let mut result = Self {
             lines: vec![Vec::new()],
         };
