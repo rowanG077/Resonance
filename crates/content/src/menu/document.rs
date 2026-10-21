@@ -5,7 +5,7 @@ use crate::diagnostics::Diagnostics;
 #[cfg(test)]
 mod tests;
 
-const IMAGES: [&str; 17] = [
+pub const IMAGES: [&str; 17] = [
     "panel_left",
     "panel_right",
     "panel_middle",
@@ -24,8 +24,8 @@ const IMAGES: [&str; 17] = [
     "sylvarant_map",
     "tethealla_map",
 ];
-const STYLES: [&str; 3] = ["plain", "ornate", "gold"];
-const EDGES: [&str; 11] = [
+pub const STYLES: [&str; 3] = ["plain", "ornate", "gold"];
+pub const EDGES: [&str; 11] = [
     "top",
     "bottom",
     "left",
@@ -39,25 +39,15 @@ const EDGES: [&str; 11] = [
     "bottom_left_flourish",
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Image {
-    image: String,
-    size: [u32; 2],
+pub struct Image {
+    pub image: String,
+    pub size: [u32; 2],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    repeat: bool,
+    pub repeat: bool,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    opaque: bool,
-}
-impl From<&MenuTexture> for Image {
-    fn from(value: &MenuTexture) -> Self {
-        Self {
-            image: value.path.clone(),
-            size: [value.width, value.height],
-            repeat: value.repeat,
-            opaque: value.opaque,
-        }
-    }
+    pub opaque: bool,
 }
 impl From<Image> for MenuTexture {
     fn from(value: Image) -> Self {
@@ -71,31 +61,49 @@ impl From<Image> for MenuTexture {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Window {
-    fill: Image,
+pub struct Window {
+    pub fill: Image,
     /// Normally all styles use the shared background choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    patterns: Option<[Image; 5]>,
+    pub patterns: Option<[Image; 5]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    frame: Option<BTreeMap<String, Image>>,
+    pub frame: Option<BTreeMap<String, Image>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    heading: Option<Image>,
+    pub heading: Option<Image>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    cursor: Option<Image>,
-    cursor_motion: [f32; 2],
-    outset: u8,
+    pub cursor: Option<Image>,
+    pub cursor_motion: [f32; 2],
+    pub outset: u8,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    flourish_outset: [u8; 2],
+    pub flourish_outset: [u8; 2],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    foot_outset: u8,
+    pub foot_outset: u8,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    left_joins: [u8; 2],
+    pub left_joins: [u8; 2],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    left_strip: [u8; 2],
+    pub left_strip: [u8; 2],
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Definition {
+    pub fill: [u8; 4],
+    pub popup_fill: [u8; 4],
+    pub shade: [[u8; 4]; 2],
+    pub palette: BTreeMap<String, [u8; 4]>,
+    #[serde(default)]
+    pub images: BTreeMap<String, Image>,
+    pub patterns: Vec<Image>,
+    #[serde(default)]
+    pub windows: BTreeMap<String, Window>,
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sprites: sprites::SpriteDocument,
+}
+
+/// Optional rows are decoded individually when a caller requests tolerant diagnostics.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Source {
@@ -117,16 +125,57 @@ struct Source {
 
 impl MenuArt {
     pub fn decode(bytes: &[u8], diagnostics: &Diagnostics) -> Result<Self> {
-        Self::prepare(serde_json::from_slice(bytes)?, diagnostics)
+        let raw: Source = serde_json::from_slice(bytes)?;
+        let patterns: Vec<serde_json::Value> =
+            decode_art_group(raw.patterns, diagnostics, "menu background patterns")?;
+        check_pattern_count(patterns.len(), diagnostics)?;
+        let mut slots = Vec::new();
+        let mut images = Vec::new();
+        for (slot, value) in patterns.into_iter().take(5).enumerate() {
+            if let Some(image) = diagnostics.attempt(
+                &format!("menu background {}", slot + 1),
+                serde_json::from_value::<Image>(value).map_err(Into::into),
+            )? {
+                slots.push(slot);
+                images.push(image);
+            }
+        }
+        let definition = Definition {
+            fill: raw.fill,
+            popup_fill: raw.popup_fill,
+            shade: raw.shade,
+            palette: raw.palette,
+            images: decode_art_rows(raw.images, diagnostics, "menu image")?,
+            patterns: images,
+            windows: decode_art_rows(raw.windows, diagnostics, "menu window")?,
+            sprites: sprites::SpriteDocument::tolerant(raw.sprites, diagnostics)?,
+            labels: decode_labels(raw.labels, diagnostics, "menu artwork label")?,
+        };
+        Self::prepare(definition, slots, diagnostics)
     }
 
-    fn prepare(source: Source, diagnostics: &Diagnostics) -> Result<Self> {
+    /// Readers can supply an explicit document alongside a library of gameplay catalogues.
+    pub fn selected(
+        bytes: Vec<u8>,
+        library: &crate::library::Library,
+        diagnostics: &Diagnostics,
+    ) -> Result<Self> {
+        let bytes = std::sync::Arc::<[u8]>::from(bytes);
+        if library.admitted_metadata("ui/menu.jsonc", &bytes) {
+            return library.document::<Self>("ui/menu.jsonc").cloned();
+        }
+        Self::decode(&bytes, diagnostics)
+    }
+
+    fn prepare(
+        source: Definition,
+        pattern_slots: impl IntoIterator<Item = usize>,
+        diagnostics: &Diagnostics,
+    ) -> Result<Self> {
         let palette = crate::ui_art::ordered(source.palette, super::sprites::COLORS)?;
-        let sprites = MenuSprites::decode(source.sprites, &palette, diagnostics)?;
+        let sprites = source.sprites.prepare(&palette, diagnostics)?;
         let mut textures = BTreeMap::new();
-        for (name, image) in
-            decode_art_rows::<String, Image>(source.images, diagnostics, "menu image")?
-        {
+        for (name, image) in source.images {
             if let Some(index) = diagnostics.attempt(
                 &format!("menu image {name}"),
                 IMAGES
@@ -137,27 +186,11 @@ impl MenuArt {
                 textures.insert(index + 13, image.into());
             }
         }
-        let patterns: Vec<serde_json::Value> =
-            decode_art_group(source.patterns, diagnostics, "menu background patterns")?;
-        diagnostics.attempt(
-            "menu background patterns",
-            (|| {
-                ensure!(patterns.len() == 5, "expected five menu background choices");
-                Ok(())
-            })(),
-        )?;
-        for (index, value) in patterns.into_iter().take(5).enumerate() {
-            if let Some(image) = diagnostics.attempt(
-                &format!("menu background {}", index + 1),
-                serde_json::from_value::<Image>(value).map_err(anyhow::Error::from),
-            )? {
-                textures.insert(45 + index, image.into());
-            }
+        for (slot, image) in pattern_slots.into_iter().zip(source.patterns) {
+            textures.insert(45 + slot, image.into());
         }
         let mut windows = BTreeMap::new();
-        for (name, window) in
-            decode_art_rows::<String, Window>(source.windows, diagnostics, "menu window")?
-        {
+        for (name, window) in source.windows {
             let result = (|| {
                 let index = STYLES
                     .iter()
@@ -231,15 +264,28 @@ impl MenuArt {
             palette,
             textures,
             windows,
-            labels: decode_labels(source.labels, diagnostics, "menu artwork label")?,
+            labels: source.labels,
             sprites,
         })
     }
 
     /// Validate selected images without changing authored sizes. Invalid
     /// optional images stay unavailable only to the pages which draw them.
-    pub fn prepare_resources<B: AsRef<[u8]>>(&mut self, mut read: impl FnMut(&str) -> Result<B>) {
-        let images = self.sprites.prepare_catalogues(&mut read);
+    pub fn prepare_resources<B: AsRef<[u8]>>(
+        &mut self,
+        mut read: impl FnMut(&str) -> Result<B>,
+        library: &crate::library::Library,
+    ) -> Result<()> {
+        let images = self.sprites.prepare_catalogues(library)?;
+        self.bind_catalogue_images(images);
+        self.prepare_images(&mut read);
+        Ok(())
+    }
+    /// Independent image verification requires no gameplay catalogue.
+    pub fn prepare_images<B: AsRef<[u8]>>(&mut self, mut read: impl FnMut(&str) -> Result<B>) {
+        self.validate_images(&mut read);
+    }
+    fn bind_catalogue_images(&mut self, images: BTreeMap<(Sprite, usize), crate::font::UiTexture>) {
         let mut next = self.textures.keys().next_back().copied().unwrap_or(0) + 1;
         for (slot, image) in images {
             // Reuse a prepared binding when several sprites share one image.
@@ -271,6 +317,8 @@ impl MenuArt {
             });
             self.sprites.texture_slots.insert(slot, index);
         }
+    }
+    fn validate_images<B: AsRef<[u8]>>(&mut self, read: &mut impl FnMut(&str) -> Result<B>) {
         for texture in self.textures.values_mut() {
             let result = (|| {
                 crate::validate_asset_path(&texture.path)?;
@@ -290,103 +338,38 @@ impl MenuArt {
     }
 }
 
-impl Serialize for MenuArt {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Definition<'a> {
-            images: BTreeMap<&'static str, Image>,
-            patterns: Vec<Image>,
-            windows: BTreeMap<&'static str, Window>,
-            fill: [u8; 4],
-            popup_fill: [u8; 4],
-            shade: [[u8; 4]; 2],
-            palette: BTreeMap<&'a str, &'a [u8; 4]>,
-            labels: &'a BTreeMap<String, String>,
-            sprites: serde_json::Value,
-        }
-        let image = |index: usize| -> Result<Image> {
-            self.textures
-                .get(&index)
-                .map(Image::from)
-                .with_context(|| format!("missing menu image {index}"))
-        };
-        let result = (|| -> Result<_> {
-            let patterns = (45..50).map(&image).collect::<Result<Vec<_>>>()?;
-            let mut windows = BTreeMap::new();
-            for (&index, window) in &self.windows {
-                let name = *STYLES.get(index).context("unknown menu window style")?;
-                let choices = window.patterns[..5]
-                    .iter()
-                    .map(|&i| image(i))
-                    .collect::<Result<Vec<_>>>()?;
-                let frame = window
-                    .slices
-                    .map(|slices| {
-                        ensure!(
-                            image(slices[0])? == image(window.patterns[5])?,
-                            "frame and window fill must share an image"
-                        );
-                        EDGES
-                            .into_iter()
-                            .zip(&slices[1..])
-                            .map(|(name, &index)| Ok((name.into(), image(index)?)))
-                            .collect::<Result<_>>()
-                    })
-                    .transpose()?;
-                windows.insert(
-                    name,
-                    Window {
-                        fill: image(window.patterns[5])?,
-                        patterns: if choices == patterns {
-                            None
-                        } else {
-                            Some(choices.try_into().unwrap())
-                        },
-                        frame,
-                        heading: window.heading.map(&image).transpose()?,
-                        cursor: window.cursor.map(&image).transpose()?,
-                        cursor_motion: window.cursor_motion,
-                        outset: window.outset,
-                        flourish_outset: window.flourish_outset,
-                        foot_outset: window.foot_outset,
-                        left_joins: window.left_joins,
-                        left_strip: window.left_strip,
-                    },
-                );
-            }
-            Ok(Definition {
-                images: IMAGES
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, name)| {
-                        self.textures
-                            .get(&(i + 13))
-                            .map(|value| (name, Image::from(value)))
-                    })
-                    .collect(),
-                patterns,
-                windows,
-                fill: self.fill,
-                popup_fill: self.popup_fill,
-                shade: self.shade,
-                palette: crate::ui_art::named(&self.palette, super::sprites::COLORS)?,
-                labels: &self.labels,
-                sprites: self.sprites.encode(&self.palette)?,
-            })
-        })();
-        result
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
+pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(
+        labels.values().all(|text| !text.is_empty()
+            && text.len() <= 4096
+            && text.chars().all(|c| !c.is_control() || c == '\n')),
+        "invalid menu artwork label"
+    );
+    Ok(())
+}
+
+fn check_pattern_count(count: usize, diagnostics: &Diagnostics) -> Result<()> {
+    diagnostics.attempt(
+        "menu background patterns",
+        (|| {
+            ensure!(count == 5, "expected five menu background choices");
+            Ok(())
+        })(),
+    )?;
+    Ok(())
+}
+impl TryFrom<Definition> for MenuArt {
+    type Error = anyhow::Error;
+    fn try_from(source: Definition) -> Result<Self> {
+        let diagnostics = Diagnostics::new(true);
+        check_pattern_count(source.patterns.len(), &diagnostics)?;
+        Self::prepare(source, 0..5, &diagnostics)
     }
 }
 impl<'de> Deserialize<'de> for MenuArt {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Self::prepare(Source::deserialize(deserializer)?, &Diagnostics::new(true))
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Definition::deserialize(deserializer)?
+            .try_into()
             .map_err(serde::de::Error::custom)
     }
 }
