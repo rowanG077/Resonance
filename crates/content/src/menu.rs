@@ -2,36 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-mod document;
-mod sprites;
-
-pub const SHOP_LABELS: [&str; 25] = [
-    "shop_buy",
-    "shop_sell",
-    "shop_equip",
-    "shop_exit",
-    "shop_status",
-    "shop_empty",
-    "shop_confirm",
-    "shop_yes",
-    "shop_no",
-    "shop_total",
-    "shop_gald",
-    "shop_select",
-    "shop_add",
-    "shop_reduce",
-    "shop_ok",
-    "shop_info",
-    "shop_slash",
-    "shop_thrust",
-    "shop_defense",
-    "shop_accuracy",
-    "shop_evasion",
-    "shop_intelligence",
-    "shop_luck",
-    "shop_attack",
-    "shop_cannot_equip",
-];
+pub mod document;
+pub mod sprites;
 
 /// Optional label catalogues retain healthy entries and diagnose rejected text.
 pub(crate) fn decode_labels(
@@ -58,7 +30,61 @@ pub(crate) fn decode_labels(
     Ok(labels)
 }
 
-#[derive(Debug, Clone)]
+pub(crate) trait Captioned: crate::resources::Resource {
+    type Caption: serde::de::DeserializeOwned;
+    const CAPTION_KIND: &'static str;
+    const NAME_KIND: &'static str = Self::CAPTION_KIND;
+    fn text(&self) -> &serde_json::Value;
+}
+
+impl<T: crate::resources::Resource> crate::resources::Catalogue<T> {
+    pub(crate) fn captions(
+        &self,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<BTreeMap<crate::resources::Key<T>, Option<T::Caption>>>
+    where
+        T: Captioned,
+    {
+        self.iter()
+            .map(|(key, entry)| {
+                let caption = if entry.text().is_null() {
+                    None
+                } else {
+                    diagnostics.attempt(
+                        &format!("{} caption {key}", T::CAPTION_KIND),
+                        T::Caption::deserialize(entry.text()).map_err(Into::into),
+                    )?
+                };
+                Ok((key.clone(), caption))
+            })
+            .collect()
+    }
+
+    /// The name remains usable when another field of an optional caption is malformed.
+    pub(crate) fn names(
+        &self,
+        diagnostics: &crate::diagnostics::Diagnostics,
+    ) -> Result<BTreeMap<crate::resources::Key<T>, String>>
+    where
+        T: Captioned,
+    {
+        let mut names = BTreeMap::new();
+        for (key, entry) in self.iter() {
+            if !entry.text().is_null()
+                && let Some(name) = diagnostics.attempt(
+                    &format!("{} name {key}", T::NAME_KIND),
+                    String::deserialize(&entry.text()["name"]).map_err(Into::into),
+                )?
+            {
+                names.insert(key.clone(), name);
+            }
+        }
+        Ok(names)
+    }
+}
+
+#[derive(Debug, Clone, symphonia_script::AssetSchema)]
+#[asset_schema(as = "document::Definition")]
 pub struct MenuArt {
     pub textures: BTreeMap<usize, MenuTexture>,
     pub windows: BTreeMap<usize, WindowArt>,
@@ -83,7 +109,18 @@ pub struct WindowArt {
     pub left_joins: [u8; 2],
     pub left_strip: [u8; 2],
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Sprite {
     Buttons,
@@ -172,15 +209,14 @@ impl MenuArt {
     pub const PORTRAIT_TEXTURES: std::ops::Range<usize> = 19..28;
     pub const WORLD_MAP_TEXTURES: std::ops::Range<usize> = 28..30;
 
-    pub fn validate(&self, item_count: usize) -> Result<()> {
-        self.validate_layout(item_count)?;
-        ensure!(
-            self.labels.values().all(|text| !text.is_empty()
-                && text.len() <= 4096
-                && text.chars().all(|c| !c.is_control() || c == '\n')),
-            "invalid menu artwork label"
-        );
-        Ok(())
+    pub fn validate(
+        &self,
+        item_count: usize,
+        recipe_count: usize,
+        character_count: usize,
+    ) -> Result<()> {
+        self.validate_layout(item_count, recipe_count, character_count)?;
+        document::validate_labels(&self.labels)
     }
 
     /// Shared drawing invariants; page-specific resources are checked when selected.
@@ -251,7 +287,12 @@ impl MenuArt {
             .unwrap_or(Self::ATLAS_TEXTURE)
     }
 
-    pub fn validate_layout(&self, item_count: usize) -> Result<()> {
+    pub fn validate_layout(
+        &self,
+        item_count: usize,
+        recipe_count: usize,
+        character_count: usize,
+    ) -> Result<()> {
         self.validate_structure()?;
         for (&index, window) in &self.windows {
             for background in 0..window.patterns.len() {
@@ -265,12 +306,17 @@ impl MenuArt {
             self.texture(index)?;
         }
         for (group, count) in [
-            (Sprite::ItemImages, item_count),
+            (
+                Sprite::ItemImages,
+                item_count
+                    .checked_add(1)
+                    .context("item icon table overflow")?,
+            ),
             (Sprite::ItemTabs, 9),
             (Sprite::Buttons, 32),
             (Sprite::TechRanks, 2),
             (Sprite::Elements, 8),
-            (Sprite::Recipes, 24),
+            (Sprite::Recipes, recipe_count),
             (Sprite::CookingStars, 2),
             (Sprite::Portraits, 9),
             (Sprite::PetrifiedPortraits, 9),
@@ -288,14 +334,18 @@ impl MenuArt {
             );
         }
         for (&group, rects) in &self.sprites.rects {
-            for index in 0..rects.len() {
+            for (index, rect) in rects.iter().enumerate() {
+                // Item handle zero represents an empty selection in the prepared catalogue.
+                if group == Sprite::ItemImages && index == 0 && *rect == [0; 4] {
+                    continue;
+                }
                 self.sprite(group, index)?;
             }
         }
         ensure!(
             self.sprites.number_colors.len() == 18
                 && self.sprites.bar_colors.len() == 3
-                && self.sprites.names.len() == 9
+                && self.sprites.names.len() == character_count
                 && self.sprites.names.iter().all(|name| !name.is_empty()),
             "incomplete menu glyph styles"
         );
