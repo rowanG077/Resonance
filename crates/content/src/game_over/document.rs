@@ -2,7 +2,7 @@ use super::Art;
 use crate::{library::Snapshot, preparation};
 use anyhow::{Context, Result, ensure};
 
-pub const PATH: &str = "ui/game-over/game-over.json";
+pub const PATH: &str = "ui/game-over/game-over.jsonc";
 
 impl Art {
     pub fn prepare<B: AsRef<[u8]>>(
