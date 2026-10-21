@@ -281,16 +281,21 @@ impl Device {
         Ok(())
     }
 }
+/// Live output and checkpoint replay both drive scenes from these playback clocks.
+pub(super) fn attach_players(world: &mut World, control: &Control) -> Result<()> {
+    attach::<super::audio::GameAudio>(world, control)?;
+    attach::<super::field_audio::FieldSource>(world, control)?;
+    attach::<super::movie::MovieAudio>(world, control)?;
+    attach::<super::credits::Audio>(world, control)
+}
+
 fn update(world: &mut World) {
     let mut device = world
         .remove_non_send::<Device>()
         .expect("audio output missing");
     let result = (|| -> Result<()> {
         device.poll(world)?;
-        attach::<super::audio::GameAudio>(world, &device.control)?;
-        attach::<super::field_audio::FieldSource>(world, &device.control)?;
-        attach::<super::movie::MovieAudio>(world, &device.control)?;
-        attach::<super::credits::Audio>(world, &device.control)?;
+        attach_players(world, &device.control)?;
         super::testing::audio(world);
         Ok(())
     })();

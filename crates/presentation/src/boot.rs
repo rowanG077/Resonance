@@ -151,7 +151,9 @@ pub(super) fn update(
     }
     for (handle, mut transform) in &mut quads {
         let mut material = materials.get_mut(&handle.0).unwrap();
-        let opacity = Vec4::new(alpha, 0., 0., 0.);
+        // Fade the logo and its background together. The texture's coverage
+        // stays constant so the faded background only shows through clear texels.
+        let opacity = Vec4::new(1., alpha - 1., 0., 0.);
         if material.source != *source || material.opacity_pulse != opacity {
             material.source = source.clone();
             material.opacity_pulse = opacity;
@@ -226,7 +228,8 @@ mod tests {
             .get(&material)
             .unwrap();
         assert_eq!(drawn.source, image);
-        assert_eq!(drawn.opacity_pulse.x, 128. / 255.);
+        assert_eq!(drawn.opacity_pulse.x, 1.);
+        assert_eq!(drawn.opacity_pulse.x + drawn.opacity_pulse.y, 128. / 255.);
         let camera_value = app.world().get::<Camera>(camera).unwrap();
         assert!(camera_value.is_active);
         let ClearColorConfig::Custom(background) = camera_value.clear_color else {
