@@ -13,7 +13,18 @@ pub const EXPERIMENTAL_HIGH_FPS_OPTION: usize = 18;
 pub const CUSTOMIZE_OPTIONS: usize = 23;
 
 /// Portable saved preference; Automatic follows the host platform's default.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphicsBackend {
     /// Configurations saved while OpenGL was supported choose automatically.
@@ -36,7 +47,18 @@ impl GraphicsBackend {
 }
 
 /// Spatial techniques only: no history, reprojection or projection jitter.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AntiAliasing {
     Off,
@@ -100,7 +122,17 @@ impl AntiAliasing {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayMode {
     #[default]
@@ -144,14 +176,14 @@ pub fn default_display_resolution() -> [u32; 2] {
     [640, 480]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CustomizeOption {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct WindowColors {
     pub menu: [u8; 4],
     pub dialogue: [u8; 4],
@@ -186,7 +218,9 @@ impl WindowColors {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Volumes {
     pub music: u8,
     pub effects: u8,
@@ -215,7 +249,7 @@ impl Volumes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(default)]
 pub struct CustomizeSettings {
     /// Updates between characters; zero reveals the text immediately.
@@ -321,85 +355,5 @@ impl CustomizeSettings {
             "invalid customization settings"
         );
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CustomizeData {
-    pub options: Vec<CustomizeOption>,
-    pub difficulties: [String; 3],
-    pub actions: [String; 7],
-    pub color_groups: [String; 7],
-    pub volume_channels: [String; 6],
-    pub themes: [WindowColors; 3],
-    pub defaults: CustomizeSettings,
-    pub control_buttons: [u8; 7],
-    pub labels: BTreeMap<String, String>,
-    pub confirmations: BTreeMap<String, String>,
-}
-impl CustomizeData {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.options.len() == CUSTOMIZE_OPTIONS,
-            "invalid customization option count"
-        );
-        self.defaults.validate()?;
-        for key in crate::options::CONFIRMATIONS {
-            ensure!(
-                self.confirmations.get(key).is_some_and(|s| !s.is_empty()),
-                "missing option confirmation {key}"
-            );
-        }
-        for key in [
-            "cancel",
-            "default",
-            "cancel_help",
-            "default_help",
-            "on",
-            "off",
-            "stereo",
-            "mono",
-            "color",
-            "volume",
-        ] {
-            ensure!(
-                self.labels.get(key).is_some_and(|s| !s.is_empty()),
-                "missing customization label {key}"
-            );
-        }
-        Ok(())
-    }
-    pub fn texts(&self) -> impl Iterator<Item = &str> {
-        self.options
-            .iter()
-            .flat_map(|o| [&o.name, &o.description])
-            .chain(&self.difficulties)
-            .chain(&self.actions)
-            .chain(&self.color_groups)
-            .chain(&self.volume_channels)
-            .chain(self.labels.values())
-            .chain(self.confirmations.values())
-            .map(String::as_str)
-    }
-
-    pub fn option_name(&self, row: usize) -> &str {
-        if row == 6 {
-            "Keymap"
-        } else {
-            &self.options[row].name
-        }
-    }
-    pub fn option_description(&self, row: usize) -> &str {
-        if row == 6 {
-            "Map keyboard keys, controller buttons, D-pad and sticks to standard actions."
-        } else {
-            &self.options[row].description
-        }
-    }
-    pub fn confirmation(&self, key: &str) -> Result<&str> {
-        self.confirmations
-            .get(key)
-            .map(String::as_str)
-            .with_context(|| format!("missing option confirmation {key}"))
     }
 }
