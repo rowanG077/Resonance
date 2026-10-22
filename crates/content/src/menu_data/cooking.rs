@@ -3,7 +3,18 @@ use super::*;
 pub const RECIPE_COUNT: usize = 24;
 pub const RECIPE_ROWS: usize = 14;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MealEffect {
     HpRecovery,
@@ -36,91 +47,88 @@ impl MealEffect {
     ];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Ingredient {
     None,
-    Item(u16),
-    Any(u8),
+    Item(crate::items::Key),
+    Any(crate::cooking::GroupKey),
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct IngredientGroup {
     pub category: u8,
-    pub items: Vec<u16>,
+    pub items: Vec<crate::items::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct RecipeGrade {
     pub effects: Vec<MealEffect>,
     pub recovery: u8,
     pub extras: Vec<Ingredient>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct RecipeCook {
     pub base_stars: u8,
     pub grades: [RecipeGrade; 3],
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Recipe {
+    pub order: i32,
     pub required: Vec<Ingredient>,
-    pub cooks: Vec<RecipeCook>,
+    pub cooks: BTreeMap<crate::characters::Key, RecipeCook>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FoodPreferences {
-    pub likes: Vec<u16>,
-    pub dislikes: Vec<u16>,
+    pub likes: Vec<crate::items::Key>,
+    pub dislikes: Vec<crate::items::Key>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CookingData {
-    pub recipes: Vec<Recipe>,
-    pub groups: Vec<IngredientGroup>,
-    pub preferences: Vec<FoodPreferences>,
+    pub recipes: BTreeMap<crate::cooking::Key, Recipe>,
+    pub groups: BTreeMap<crate::cooking::GroupKey, IngredientGroup>,
+    pub preferences: BTreeMap<crate::characters::Key, FoodPreferences>,
     /// Genis's personal EX skill increases the meal's recovery.
-    pub bonus_skill: u8,
+    pub bonus_skill: Option<crate::ex_skills::Key>,
+    #[serde(default)]
+    pub affinity_owner: Option<crate::characters::Key>,
 }
 impl CookingData {
-    pub fn validate(&self, items: usize) -> Result<()> {
-        let valid_item = |id: &u16| *id > 0 && usize::from(*id) < items;
+    pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
+        let valid_item = |key: &crate::items::Key| items.contains_key(key);
         let valid_ingredient = |ingredient: &Ingredient| match ingredient {
             Ingredient::None => true,
-            Ingredient::Item(id) => valid_item(id),
-            Ingredient::Any(group) => usize::from(*group) < self.groups.len(),
+            Ingredient::Item(key) => valid_item(key),
+            Ingredient::Any(key) => self.groups.contains_key(key),
         };
         ensure!(
-            self.recipes.len() == RECIPE_COUNT
-                && self.groups.len() <= 256
-                && self.preferences.len() == 9
-                && self.bonus_skill != 0,
-            "invalid cooking catalog"
-        );
-        ensure!(
-            self.groups.iter().all(|group| group.category <= 49
+            self.groups.values().all(|group| group.category <= 49
                 && !group.items.is_empty()
-                && group.items.len() <= 16
                 && group.items.iter().all(valid_item)),
             "invalid ingredient group"
         );
         ensure!(
-            self.preferences
+            self.preferences.values().all(|preferences| preferences
+                .likes
                 .iter()
-                .all(|p| p.likes.iter().chain(&p.dislikes).all(valid_item)),
+                .chain(&preferences.dislikes)
+                .all(valid_item)),
             "invalid food preference"
         );
-        for (id, recipe) in self.recipes.iter().enumerate() {
+        for (key, recipe) in &self.recipes {
             ensure!(
                 !recipe.required.is_empty()
                     && recipe.required.len() <= 3
                     && recipe.required.iter().all(valid_ingredient)
-                    && recipe.cooks.len() == 9
+                    && !recipe.cooks.is_empty()
                     && recipe
                         .cooks
-                        .iter()
+                        .values()
                         .all(|cook| (1..=6).contains(&cook.base_stars)
                             && cook.grades.iter().all(|grade| grade.effects.len()
                                 <= MealEffect::ALL.len()
                                 && grade.recovery <= 100
                                 && grade.extras.len() <= 9 - recipe.required.len()
                                 && grade.extras.iter().all(valid_ingredient))),
-                "invalid recipe {id}: {recipe:?}"
+                "invalid recipe {key}"
             );
         }
         Ok(())
