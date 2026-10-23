@@ -1,38 +1,64 @@
 //! Named titles: one owner for growth, costumes, captions and award parameters.
-use crate::{diagnostics::Diagnostics, library::Mappings, menu_data, overworld::PartyCharacter};
-use anyhow::{Context, Result, ensure};
+use crate::menu_data;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const PATH: &str = "game/titles.json";
+pub type Key = crate::resources::Key<Entry>;
+impl crate::resources::Resource for Entry {
+    const FAMILY: &'static str = "title";
+    const ROOT: &'static str = "titles";
+    const ENTRY: &'static str = "title.jsonc";
+    fn validate(&self) -> Result<()> {
+        self.growth()?;
+        Ok(())
+    }
+    fn validate_links(&self, _owner: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Some(costume) = &self.costume {
+            crate::resources::property(
+                r#"$["costume"]"#,
+                crate::characters::require_owner(library, &self.character, costume, |row| {
+                    &row.character
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
 mod awards;
 pub use awards::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Document {
-    pub mappings: BTreeMap<PartyCharacter, Mappings>,
-    pub titles: BTreeMap<String, Entry>,
-    pub awards: Awards,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    /// HP/TP are whole points; the other stats support tenths of a point.
+    pub character: crate::characters::Key,
+    #[serde(default)]
+    pub order: i32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub growth: BTreeMap<Statistic, f64>,
-    /// Named costume in the character's existing battle/party mappings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub costume: Option<String>,
+    pub costume: Option<crate::costumes::Key>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub awards: BTreeMap<String, Award>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text: Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Statistic {
     Hp,
@@ -53,7 +79,8 @@ impl Statistic {
         Self::Evasion,
         Self::Accuracy,
     ];
-    pub(crate) fn scale(self) -> f64 {
+    /// Native fixed-point units per displayed stat point.
+    pub fn scale(self) -> f64 {
         if matches!(self, Self::Hp | Self::Tp) {
             1.
         } else {
@@ -63,18 +90,6 @@ impl Statistic {
 }
 
 impl Entry {
-    pub fn from_parts(rule: &menu_data::Title, text: Value, costume: Option<String>) -> Self {
-        Self {
-            growth: Statistic::ALL
-                .into_iter()
-                .zip(rule.growth)
-                .filter(|(_, n)| *n != 0)
-                .map(|(stat, n)| (stat, f64::from(n) / stat.scale()))
-                .collect(),
-            costume,
-            text,
-        }
-    }
     fn growth(&self) -> Result<[u8; 7]> {
         let mut growth = [0; 7];
         for (i, stat) in Statistic::ALL.into_iter().enumerate() {
@@ -91,171 +106,74 @@ impl Entry {
     }
 }
 
+impl crate::menu::Captioned for Entry {
+    type Caption = menu_data::NamedText;
+    const CAPTION_KIND: &'static str = "title";
+    fn text(&self) -> &Value {
+        &self.text
+    }
+}
+
 pub struct Prepared {
-    pub rules: Vec<Vec<menu_data::Title>>,
+    pub rules: BTreeMap<Key, menu_data::Title>,
     pub awards: menu_data::TitleAwardRules,
-    pub text: Vec<Vec<Value>>,
+    pub(crate) entries: crate::resources::Catalogue<Entry>,
 }
-impl Prepared {
-    pub fn captions(
-        &self,
-        diagnostics: &Diagnostics,
-    ) -> Result<Vec<Vec<Option<menu_data::NamedText>>>> {
-        self.text
-            .iter()
-            .enumerate()
-            .map(|(character, rows)| {
-                rows.iter()
-                    .enumerate()
-                    .map(|(id, text)| caption(text, character, id, diagnostics))
-                    .collect()
-            })
-            .collect()
-    }
-}
-fn caption(
-    text: &Value,
-    character: usize,
-    id: usize,
-    diagnostics: &Diagnostics,
-) -> Result<Option<menu_data::NamedText>> {
-    if text.is_null() {
-        return Ok(None);
-    }
-    diagnostics.attempt(
-        &format!("title caption {}:{}", character + 1, id + 1),
-        serde_json::from_value(text.clone()).map_err(Into::into),
-    )
-}
-
-impl Document {
-    pub fn prepare(
-        &self,
-        items: &Mappings,
-        mut costume: impl FnMut(PartyCharacter, &str) -> Result<menu_data::Costume>,
-    ) -> Result<Prepared> {
-        ensure!(
-            self.mappings.len() == 9,
-            "title mappings must cover the nine party members"
-        );
-        let mut rules = Vec::new();
-        let mut text = Vec::new();
-        for character in 1..=9 {
-            let member = PartyCharacter::try_from(character)?;
-            let mapping = self
-                .mappings
-                .get(&member)
-                .context("missing character title mappings")?;
-            let mut names = std::collections::BTreeSet::new();
-            let mut rows = Vec::new();
-            let mut captions = Vec::new();
-            for (index, (id, name)) in mapping.iter().enumerate() {
-                ensure!(
-                    id as usize == index + 1 && id <= 255,
-                    "title IDs must cover one through the last title"
-                );
-                ensure!(
-                    names.insert(name),
-                    "a character's title names must have unique IDs"
-                );
-                let entry = self
-                    .titles
-                    .get(name)
-                    .with_context(|| format!("missing title {name}"))?;
-                rows.push(menu_data::Title {
+pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
+    let catalogue = files.catalogue::<Entry>()?;
+    let rules = catalogue
+        .iter()
+        .map(|(key, entry)| {
+            Ok((
+                key.clone(),
+                menu_data::Title {
+                    character: entry.character.clone(),
+                    order: entry.order,
                     growth: entry.growth()?,
-                    costume: entry
-                        .costume
-                        .as_deref()
-                        .map(|name| costume(member, name))
-                        .transpose()?,
-                });
-                captions.push(entry.text.clone());
-            }
-            ensure!(!rows.is_empty(), "character has no titles");
-            rules.push(rows);
-            text.push(captions);
-        }
-        let awards = self.awards.prepare(&self.mappings, items)?;
-        awards.validate(&rules, items.iter().count().saturating_sub(1))?;
-        Ok(Prepared {
-            rules,
-            awards,
-            text,
+                    costume: entry.costume.clone(),
+                },
+            ))
         })
-    }
-
-    /// Dialogue needs labels only, without preparing costumes or gameplay.
-    pub fn names(&self, diagnostics: &Diagnostics) -> Result<BTreeMap<u16, String>> {
-        let mut names = BTreeMap::new();
-        for (&character, mappings) in &self.mappings {
-            for (id, name) in mappings.iter() {
-                ensure!((1..=255).contains(&id), "invalid title ID");
-                let entry = self
-                    .titles
-                    .get(name)
-                    .with_context(|| format!("missing title {name}"))?;
-                if entry.text.is_null() {
-                    continue;
-                }
-                if let Some(label) = diagnostics.attempt(
-                    &format!("title name {name}"),
-                    serde_json::from_value::<String>(entry.text["name"].clone())
-                        .map_err(Into::into),
-                )? {
-                    names.insert((u16::from(character as u8 - 1) << 8) | id as u16, label);
-                }
+        .collect::<Result<_>>()?;
+    let mut result = Prepared {
+        rules,
+        awards: Default::default(),
+        entries: catalogue.clone(),
+    };
+    let mut awards: Vec<_> = catalogue
+        .iter()
+        .flat_map(|(title, entry)| {
+            entry
+                .awards
+                .iter()
+                .map(move |(key, award)| (title, entry, key, award))
+        })
+        .collect();
+    awards.sort_by_key(|(title, _, key, award)| (award.order, *title, *key));
+    for (key, entry, _, award) in awards {
+        let owner = entry.character.clone();
+        match &award.condition {
+            Condition::Level { minimum } => result.awards.levels.push(menu_data::LevelTitleAward {
+                character: owner,
+                title: key.clone(),
+                minimum: *minimum,
+            }),
+            Condition::Combo { minimum } => result.awards.combos.push(menu_data::ComboTitleAward {
+                character: owner,
+                title: key.clone(),
+                minimum: *minimum,
+            }),
+            Condition::Equipment { requirements } => {
+                result
+                    .awards
+                    .equipment
+                    .push(menu_data::EquipmentTitleAward {
+                        character: owner,
+                        title: key.clone(),
+                        requirements: requirements.clone(),
+                    })
             }
         }
-        Ok(names)
     }
-}
-
-pub fn capture(snapshot: &mut crate::library::Snapshot) -> Result<()> {
-    let document: Document = snapshot.json(PATH, crate::preparation::JSON_LIMIT)?;
-    for (&character, mappings) in &document.mappings {
-        if mappings.iter().any(|(_, name)| {
-            document
-                .titles
-                .get(name)
-                .is_some_and(|t| t.costume.is_some())
-        }) {
-            let path = snapshot.resolve(
-                crate::battle_model::document::PARTY,
-                character as u32,
-                Some("mappings.json"),
-            )?;
-            snapshot.read(&path, crate::preparation::JSON_LIMIT)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn load(files: &crate::prepared::Files, items: &Mappings) -> Result<Prepared> {
-    let document: Document = files.json(PATH)?;
-    let mut costumes = BTreeMap::<PartyCharacter, Mappings>::new();
-    document.prepare(items, |character, name| {
-        if let std::collections::btree_map::Entry::Vacant(entry) = costumes.entry(character) {
-            let parties: Mappings = files.json(crate::battle_model::document::PARTY)?;
-            let path = parties.resolve(
-                crate::battle_model::document::PARTY,
-                character as u32,
-                Some("mappings.json"),
-            )?;
-            entry.insert(files.json(&path)?);
-        }
-        let id = costumes[&character]
-            .iter()
-            .find(|(_, target)| *target == name)
-            .with_context(|| format!("unknown title costume {character:?}/{name}"))?
-            .0;
-        Ok(match id {
-            0 => menu_data::Costume::Standard,
-            1 => menu_data::Costume::Variant1,
-            2 => menu_data::Costume::Variant2,
-            3 => menu_data::Costume::Story,
-            4 => menu_data::Costume::Variant4,
-            _ => anyhow::bail!("unsupported title costume slot {id}"),
-        })
-    })
+    Ok(result)
 }
