@@ -1,9 +1,11 @@
 //! Render choices resolved while importing an effect.
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ParticleVisual {
+    #[serde(default)]
     pub geometry: ParticleShape,
+    #[serde(default)]
     pub orientation: Orientation,
     pub texture: ParticleTexture,
     /// Sample the completed scene through the texture's opacity mask.
@@ -30,18 +32,31 @@ pub struct ParticleVisual {
     pub after_actor: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Orientation {
     World,
     FixedWorld,
     FollowMotion,
+    #[default]
     Billboard,
     Camera,
 }
 
 /// Texture-panel layout, independent of the geometry's tessellation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UvLayout {
     Repeat,
@@ -55,10 +70,13 @@ pub enum UvLayout {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParticleShape {
     NoDraw,
+    #[default]
     Quad,
     /// Three strips between concentric equilateral triangles.
     TriangleBand,
@@ -116,7 +134,9 @@ pub enum ParticleShape {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParticleTexture {
     Untextured,
@@ -150,7 +170,9 @@ impl ParticleTexture {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct ModelVisual {
     #[serde(with = "super::labels::blend")]
     pub blend: u8,

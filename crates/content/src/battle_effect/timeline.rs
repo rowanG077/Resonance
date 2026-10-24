@@ -3,12 +3,12 @@ pub use super::range::ValueRange;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ScheduledEvent {
     pub at: u32,
     pub operation: EffectOperation,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EffectOperation<Particle = u8> {
     Spawn {
@@ -84,7 +84,9 @@ impl<P> EffectOperation<P> {
 }
 
 /// Motion changes applied to one retained particle.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct MotionChange {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -113,7 +115,9 @@ pub struct MotionChange {
 }
 
 /// Assign world motion along the particle's retained emitter heading.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct ForwardMotion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +130,7 @@ fn is_zero(value: &f32) -> bool {
     *value == 0.
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolarSpread {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -164,7 +168,9 @@ fn vertices_empty(values: &[[Option<ValueRange>; 3]; 3]) -> bool {
     values.iter().all(empty)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct ModelParent {
     #[serde(rename = "previous_spawn")]
@@ -172,7 +178,7 @@ pub struct ModelParent {
     pub joint: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelAnimation {
     pub model: u8,
@@ -204,7 +210,18 @@ impl ModelAnimation {
 }
 
 /// A particle setting whose birth value contains independent shared samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(tag = "kind", content = "axis", rename_all = "snake_case")]
 pub enum BirthField {
     Offset(u8),
@@ -212,7 +229,7 @@ pub enum BirthField {
     Size(u8),
     Uv(u8),
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BirthSum {
     pub field: BirthField,
@@ -222,7 +239,9 @@ pub struct BirthSum {
 
 /// Final birth settings. Absent fields retain the prepared particle template.
 /// Ranges reference explicit shared draws; unrelated settings vary independently.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParticleBirth {
     #[serde(skip_serializing_if = "Vec::is_empty")]
