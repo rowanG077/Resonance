@@ -130,6 +130,9 @@ pub struct ScenePart {
     /// Play the field's default clip from scene entry, independently of actors.
     #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub autoplay: bool,
+    /// Begin each field pose at rest, then overlay the active clips in slot order.
+    #[serde(default, skip_serializing_if = "defaults::is_default")]
+    pub reset_pose: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texture_animations: Vec<TextureAnimation>,
     /// Prepared from the mesh's indexed nodes; the GLB owns joint names.
@@ -472,8 +475,20 @@ pub struct SceneMaterial {
         skip_serializing_if = "defaults::is_enabled"
     )]
     pub vertex_color: bool,
+    /// Add ambient light to baked vertex RGB before sampling the texture.
+    #[serde(default, skip_serializing_if = "defaults::is_default")]
+    pub additive_light: bool,
     #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub blend: bool,
+    /// Add the alpha-weighted source colour without dimming the background.
+    #[serde(default, skip_serializing_if = "defaults::is_default")]
+    pub additive: bool,
+    /// Discard fragments whose sampled alpha is below this byte value.
+    #[serde(
+        default = "default_alpha_cutoff",
+        skip_serializing_if = "is_default_alpha_cutoff"
+    )]
+    pub alpha_cutoff: u8,
     #[serde(
         default = "defaults::enabled",
         skip_serializing_if = "defaults::is_enabled"
@@ -491,6 +506,13 @@ impl SceneMaterial {
         self.draw_order = draw_order;
         self
     }
+}
+
+fn default_alpha_cutoff() -> u8 {
+    1
+}
+fn is_default_alpha_cutoff(value: &u8) -> bool {
+    *value == default_alpha_cutoff()
 }
 
 #[derive(

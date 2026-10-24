@@ -16,16 +16,41 @@ pub(super) enum Layer {
     Overlay,
 }
 
+/// Keep the actor passes selected by the script. Within each pass the
+/// shells need the shaded bodies behind them, and read-only translucent
+/// effects must blend over both without losing their depth test.
+#[derive(Clone, Copy)]
+pub(super) enum ActorPhase {
+    Body,
+    Outline,
+    Translucent,
+}
+
+impl ActorPhase {
+    pub(super) fn for_material(part: &resonance_content::ScenePart, index: usize) -> Self {
+        let material = &part.materials[index];
+        if part.outline_color_for(material).is_some() {
+            Self::Outline
+        } else if !material.depth_write && crate::materials::scene_blend(material, false).is_some()
+        {
+            Self::Translucent
+        } else {
+            Self::Body
+        }
+    }
+}
+
 impl Layer {
-    pub(super) fn field_actor(pass: i8) -> Self {
+    pub(super) fn field_actor(pass: i8, phase: ActorPhase) -> Self {
         use resonance_content::field::{DrawStage, MODEL_DRAW_SPAN};
+        let phase = phase as u32;
         match pass {
-            -4 => Self::Scene(DrawStage::TranslucentScenery.offset() + 2 * MODEL_DRAW_SPAN),
-            -3 => Self::ModelEffects(MODEL_DRAW_SPAN),
-            -2 => Self::ModelEffects(2 * MODEL_DRAW_SPAN),
-            -1 => Self::Scene(DrawStage::LateActors.offset()),
-            0..=2 => Self::Scene(DrawStage::Actors.offset() + (2 - pass) as u32),
-            _ => Self::Scene(DrawStage::Actors.offset() + 1),
+            -4 => Self::Scene(DrawStage::TranslucentScenery.offset() + 2 * MODEL_DRAW_SPAN + phase),
+            -3 => Self::ModelEffects(MODEL_DRAW_SPAN + phase),
+            -2 => Self::ModelEffects(2 * MODEL_DRAW_SPAN + phase),
+            -1 => Self::Scene(DrawStage::LateActors.offset() + phase),
+            0..=2 => Self::Scene(DrawStage::Actors.offset() + 3 * (2 - pass) as u32 + phase),
+            _ => Self::Scene(DrawStage::Actors.offset() + 3 + phase),
         }
     }
 }
@@ -51,7 +76,6 @@ impl DrawOrder {
         let layer = match layer {
             Layer::Scene(0) => Layer::Scene(pass),
             Layer::FieldOverlay(0) => Layer::FieldOverlay(pass),
-            // Actors finish their complete model in slot order within each pass.
             _ => return Self(layer, instance, material),
         };
         Self(layer, instance, material % MODEL_DRAW_SPAN)
@@ -63,17 +87,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn field_actors_draw_in_pass_then_slot_order() {
+    fn field_actors_draw_bodies_then_outlines_then_translucent_effects_in_each_pass() {
         use resonance_content::field::{DrawStage, MODEL_DRAW_SPAN};
         let mut previous = None;
         for pass in [2, 1, 0, -1, -4, -3, -2] {
-            let layer = Layer::field_actor(pass);
+            let layer = Layer::field_actor(pass, ActorPhase::Body);
+            let outline = Layer::field_actor(pass, ActorPhase::Outline);
             let first_body = DrawOrder::field_model(layer, 0, 15);
-            let first_outline = DrawOrder::field_model(layer, 0, MODEL_DRAW_SPAN);
+            let first_outline = DrawOrder::field_model(outline, 0, MODEL_DRAW_SPAN);
             let second_body = DrawOrder::field_model(layer, 1, 0);
+            let second_outline = DrawOrder::field_model(outline, 1, MODEL_DRAW_SPAN);
             assert!(previous.is_none_or(|last| last < first_body));
-            assert!(first_body < first_outline && first_outline < second_body);
-            previous = Some(second_body);
+            assert!(first_body < second_body && second_body < first_outline);
+            assert!(first_outline < second_outline);
+            let effect =
+                DrawOrder::field_model(Layer::field_actor(pass, ActorPhase::Translucent), 0, 0);
+            assert!(second_outline < effect);
+            previous = Some(effect);
         }
         // Static scenery keeps its separate foreground pass.
         assert!(
