@@ -2,22 +2,22 @@ use super::*;
 
 /// Most descriptions are plain strings; only a description that suppresses
 /// another needs an object. Text stays independently diagnosable.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum Description {
     Suppressing(SuppressingDescription),
     Text(Value),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SuppressingDescription {
     pub text: Value,
-    pub suppresses: Vec<String>,
+    pub suppresses: Vec<DescriptionKey>,
 }
 
 impl Description {
-    pub fn new(text: String, suppresses: Vec<String>) -> Self {
+    pub fn new(text: String, suppresses: Vec<DescriptionKey>) -> Self {
         if suppresses.is_empty() {
             Self::Text(text.into())
         } else {
@@ -28,7 +28,7 @@ impl Description {
         }
     }
 
-    pub(super) fn parts(&self) -> Result<(&[String], &Value)> {
+    pub(super) fn parts(&self) -> Result<(&[DescriptionKey], &Value)> {
         match self {
             Self::Suppressing(rule) => Ok((&rule.suppresses, &rule.text)),
             Self::Text(text) => {
@@ -43,12 +43,16 @@ impl Description {
 }
 
 impl Prepared {
-    pub fn description_text(&self, diagnostics: &Diagnostics) -> Result<BTreeMap<String, String>> {
+    pub fn description_text(
+        &self,
+        diagnostics: &Diagnostics,
+    ) -> Result<BTreeMap<DescriptionKey, String>> {
         let mut text = BTreeMap::new();
-        for (name, value) in &self.description_text {
+        for (name, description) in self.descriptions.iter() {
+            let (_, value) = description.parts()?;
             if let Some(value) = diagnostics.attempt(
                 &format!("equipment description {name}"),
-                serde_json::from_value(value.clone()).map_err(Into::into),
+                String::deserialize(value).map_err(Into::into),
             )? {
                 text.insert(name.clone(), value);
             }
