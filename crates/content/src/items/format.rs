@@ -1,99 +1,20 @@
 use super::*;
+use symphonia_constants::PartyCharacterId;
 
-/// Category names preserve inventory ordering and implied equipment slots.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Category(u8);
-impl Category {
-    const NAMES: [&str; 48] = [
-        "unclassified",
-        "gel",
-        "medicine",
-        "bottle",
-        "herb",
-        "utility",
-        "quartz",
-        "meat",
-        "fish",
-        "vegetable",
-        "fruit",
-        "carbs",
-        "miscellaneous_food",
-        "dual_blades",
-        "dagger",
-        "chakram",
-        "bow",
-        "kendama",
-        "staff",
-        "card",
-        "sword",
-        "axe",
-        "leg_guard",
-        "armor",
-        "guard",
-        "cloak",
-        "robe",
-        "helmet",
-        "hat",
-        "ribbon",
-        "circlet",
-        "shield",
-        "gauntlet",
-        "bracelet",
-        "gloves",
-        "charm",
-        "ring",
-        "symbol",
-        "cape",
-        "boots",
-        "jewel",
-        "doll",
-        "article",
-        "collectible",
-        "battle_item",
-        "key_item",
-        "trade_material",
-        "other",
-    ];
-    pub fn from_index(index: u8) -> Result<Self> {
-        ensure!(
-            usize::from(index) < Self::NAMES.len(),
-            "unknown item category {index}"
-        );
-        Ok(Self(index))
-    }
-    pub fn index(self) -> u8 {
-        self.0
-    }
-    pub fn equipment_kind(self) -> Option<u8> {
-        match self.0 {
-            13..=22 => Some(0),
-            23..=26 => Some(1),
-            27..=30 => Some(2),
-            31..=34 => Some(3),
-            35..=42 => Some(4),
-            _ => None,
-        }
-    }
-}
-impl TryFrom<String> for Category {
-    type Error = anyhow::Error;
-    fn try_from(name: String) -> Result<Self> {
-        Ok(Self(
-            Self::NAMES
-                .iter()
-                .position(|&value| value == name)
-                .with_context(|| format!("unknown item category {name}"))? as u8,
-        ))
-    }
-}
-impl From<Category> for String {
-    fn from(category: Category) -> Self {
-        Category::NAMES[category.0 as usize].into()
-    }
-}
+pub use symphonia_constants::ItemCategory as Category;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[repr(usize)]
 pub enum Statistic {
@@ -117,16 +38,16 @@ impl Statistic {
     ];
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CharacterGroup {
     All,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum Characters {
     Group(CharacterGroup),
-    Named(Vec<PartyCharacter>),
+    Named(Vec<crate::characters::Key>),
 }
 impl Default for Characters {
     fn default() -> Self {
@@ -137,33 +58,32 @@ impl Characters {
     pub fn is_empty(&self) -> bool {
         matches!(self, Self::Named(names) if names.is_empty())
     }
-    pub fn from_mask(mask: u16) -> Result<Self> {
-        ensure!(mask < 512, "unknown item character mask");
-        if mask == 511 {
+    pub fn contains(&self, character: &crate::characters::Key) -> bool {
+        match self {
+            Self::Group(CharacterGroup::All) => true,
+            Self::Named(owners) => owners.contains(character),
+        }
+    }
+    pub fn from_mask(
+        mask: u16,
+        bindings: &crate::resources::NativeBindings<crate::characters::Entry>,
+    ) -> Result<Self> {
+        const ALL: u16 = (1 << PartyCharacterId::ALL.len()) - 1;
+        ensure!(mask <= ALL, "unknown native item character mask");
+        if mask == ALL {
             return Ok(Self::Group(CharacterGroup::All));
         }
         Ok(Self::Named(
-            (1..=9)
-                .filter(|id| mask & (1 << (id - 1)) != 0)
-                .map(|id| PartyCharacter::try_from(id).map_err(anyhow::Error::from))
+            PartyCharacterId::ALL
+                .into_iter()
+                .filter(|id| mask & (1 << id.index()) != 0)
+                .map(|id| bindings.target(id.into()).cloned())
                 .collect::<Result<_>>()?,
         ))
     }
-    pub fn mask(&self) -> Result<u16> {
-        let Self::Named(names) = self else {
-            return Ok(511);
-        };
-        let mut mask = 0;
-        for character in names {
-            let bit = 1 << (*character as u8 - 1);
-            ensure!(mask & bit == 0, "duplicate item character");
-            mask |= bit;
-        }
-        Ok(mask)
-    }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 #[repr(usize)]
 pub enum GrowthStat {
@@ -186,13 +106,13 @@ impl GrowthStat {
         Self::Accuracy,
     ];
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EncounterAura {
     Holy,
     Dark,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Recover {
