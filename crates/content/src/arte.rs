@@ -1,33 +1,25 @@
 //! Battle technique and learning rules.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::CommonEffect;
 
 pub mod document;
 pub mod elemental;
 
-pub const PATH: &str = "game/techniques.json";
 pub const MAX_USES: u16 = 999;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(
-    default,
-    deny_unknown_fields,
-    bound(
-        serialize = "I: Serialize + Default + PartialEq, E: Serialize + Default + PartialEq",
-        deserialize = "I: Deserialize<'de> + Default, E: Deserialize<'de> + Default"
-    )
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]
-pub struct Definition<I = u16, E = u8> {
-    /// Complete asset-authored action, independent of the original arte IDs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
+#[serde(default, deny_unknown_fields)]
+pub struct Definition {
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub tp_cost: u8,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub element: E,
+    pub element: Option<crate::menu_data::Element>,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub learning: LearningRules<I>,
+    pub learning: LearningRules<document::Key>,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub capabilities: TechniqueCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -49,14 +41,11 @@ pub struct Definition<I = u16, E = u8> {
 
 /// Requirements evaluated when a technique is used. Every prerequisite group must
 /// contain a currently learned technique with the requested usage count.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(
     default,
     deny_unknown_fields,
-    bound(
-        serialize = "I: Serialize",
-        deserialize = "I: Deserialize<'de> + Default"
-    )
+    bound(serialize = "I: Serialize", deserialize = "I: Deserialize<'de>")
 )]
 pub struct LearningRules<I = u16> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,40 +66,65 @@ pub struct LearningRules<I = u16> {
     pub requires_story_unlock: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LearningRoute {
     Technical,
     Strike,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LearningPrerequisite<I = u16> {
     pub any_of: Vec<I>,
     pub minimum_uses: u16,
 }
 
-impl LearningRules {
-    fn validate(&self, definitions: usize) -> Result<()> {
-        let valid = |id: u16| id != 0 && usize::from(id) < definitions;
+impl<I> Default for LearningRules<I> {
+    fn default() -> Self {
+        Self {
+            route: None,
+            parent: None,
+            technical_successor: None,
+            strike_successor: None,
+            parent_uses: 0,
+            prerequisites: vec![],
+            excludes: vec![],
+            requires_story_unlock: false,
+        }
+    }
+}
+impl Definition {
+    /// The original menu sprites and effect palettes reserve index zero for no element.
+    pub fn element_index(&self) -> u8 {
+        self.element.map_or(0, |element| element as u8 + 1)
+    }
+}
+impl LearningRules<document::Key> {
+    fn validate(&self, entries: &crate::resources::Catalogue<document::Entry>) -> Result<()> {
+        let known = |key: &document::Key| entries.resolve(key).is_ok();
         ensure!(
             self.parent
-                .into_iter()
-                .chain(self.technical_successor)
-                .chain(self.strike_successor)
-                .chain(self.excludes.iter().copied())
-                .all(valid)
-                && self.prerequisites.iter().all(|group| {
-                    !group.any_of.is_empty() && group.any_of.iter().copied().all(valid)
-                }),
+                .iter()
+                .chain(&self.technical_successor)
+                .chain(&self.strike_successor)
+                .chain(&self.excludes)
+                .all(known)
+                && self
+                    .prerequisites
+                    .iter()
+                    .all(|group| !group.any_of.is_empty() && group.any_of.iter().all(known)),
             "invalid technique learning rule"
         );
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ArteFamily {
     Basic,
@@ -119,7 +133,9 @@ pub enum ArteFamily {
     Finisher,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RegalArteFamily {
     Ground,
@@ -127,7 +143,17 @@ pub enum RegalArteFamily {
     Aerial,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TechniqueTarget {
     Unavailable,
@@ -138,7 +164,17 @@ pub enum TechniqueTarget {
 }
 
 /// Autonomous admission scope, independent of a spell's eventual effect area.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AiTargetScope {
     #[default]
@@ -156,7 +192,17 @@ impl AiTargetScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct TechniqueCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,7 +231,9 @@ pub struct TechniqueCapabilities {
     pub healing: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionFlash {
     Basic,
@@ -193,7 +241,9 @@ pub enum AdmissionFlash {
     Arcane,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
     /// Preserve the authored cast duration despite equipment or Over Limit.
@@ -205,7 +255,17 @@ pub struct Casting {
     pub effects: CastingEffects,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CastingEffects {
     #[default]
@@ -216,76 +276,94 @@ pub enum CastingEffects {
 }
 
 impl CastingEffects {
-    pub fn opening_member(self) -> u16 {
+    pub fn opening_member(self) -> CommonEffect {
         match self {
-            Self::Angel => 51,
-            _ => 37,
+            Self::Angel => CommonEffect::AngelOpening,
+            _ => CommonEffect::SpellOpening,
         }
     }
 
     /// Pulse and release members in the common effect bank.
-    pub fn members(self) -> [u16; 2] {
+    pub fn members(self) -> [CommonEffect; 2] {
         match self {
-            Self::Standard | Self::Angel => [5, 7],
-            Self::Offensive => [3, 7],
-            Self::Healing => [4, 8],
+            Self::Standard | Self::Angel => {
+                [CommonEffect::StandardChant, CommonEffect::SpellRelease]
+            }
+            Self::Offensive => [CommonEffect::OffensiveChant, CommonEffect::SpellRelease],
+            Self::Healing => [CommonEffect::HealingChant, CommonEffect::HealingRelease],
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct Catalogue {
-    pub definitions: Vec<Definition>,
-    pub learning: Vec<Vec<u16>>,
+    pub(crate) entries: crate::resources::Catalogue<document::Entry>,
+    pub(crate) learning: BTreeMap<crate::characters::Key, Vec<document::Key>>,
+    native_priority: BTreeMap<document::Key, u32>,
 }
-
 impl Catalogue {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        Ok(files.json::<document::Document>(PATH)?.prepare()?.catalogue)
+        Self::from_library(
+            files
+                .library()
+                .context("arte metadata namespace is unavailable")?,
+        )
     }
-
-    pub fn definition(&self, id: usize) -> Result<&Definition> {
-        self.definitions
-            .get(id)
-            .context("arte ID outside catalogue")
+    pub fn definition(&self, key: &document::Key) -> Result<&Definition> {
+        Ok(&self
+            .entries
+            .get(key)
+            .with_context(|| format!("missing arte {key}"))?
+            .rules)
     }
-
-    pub fn learned_by(&self, character: u8) -> Result<&[u16]> {
+    pub fn learned_by(&self, owner: &crate::characters::Key) -> Result<&[document::Key]> {
         self.learning
-            .get(usize::from(
-                character.checked_sub(1).context("zero character ID")?,
-            ))
+            .get(owner)
             .map(Vec::as_slice)
-            .context("character has no learning list")
+            .with_context(|| format!("missing learning list for {owner}"))
+    }
+    /// Retail learning rolls and AI selections scan by original arte number.
+    /// Additional artes follow in the order declared on the character's sheet.
+    pub fn battle_candidates(&self, owner: &crate::characters::Key) -> Result<Vec<&document::Key>> {
+        let mut keys: Vec<_> = self.learned_by(owner)?.iter().collect();
+        keys.sort_by_key(|key| {
+            self.native_priority
+                .get(key)
+                .map_or(u64::MAX, |&id| u64::from(id))
+        });
+        Ok(keys)
+    }
+    pub fn new(
+        entries: crate::resources::Catalogue<document::Entry>,
+        learning: BTreeMap<crate::characters::Key, Vec<document::Key>>,
+    ) -> Result<Self> {
+        for (key, entry) in entries.iter() {
+            ensure!(
+                entry.menu.rank <= 2
+                    && (!entry.menu.event_only || entry.rules.learning.route.is_none()),
+                "invalid arte menu {key}"
+            );
+            entry.rules.learning.validate(&entries)?;
+        }
+        for (owner, list) in &learning {
+            ensure!(
+                list.iter().collect::<BTreeSet<_>>().len() == list.len()
+                    && list.iter().all(|key| entries.resolve(key).is_ok()),
+                "invalid technique learning list for {owner}"
+            );
+        }
+        Ok(Self {
+            entries,
+            learning,
+            native_priority: BTreeMap::new(),
+        })
     }
 
-    /// Complete cooked-catalogue admission. Runtime learning admits only its member's list.
-    pub fn validate(&self) -> Result<()> {
-        for character in 1..=self.learning.len() {
-            self.validate_learning(character.try_into().context("too many learning lists")?)?;
-        }
-        for row in &self.definitions {
-            row.learning.validate(self.definitions.len())?;
-        }
-        Ok(())
+    pub fn entries(&self) -> &crate::resources::Catalogue<document::Entry> {
+        &self.entries
     }
 
-    pub fn validate_learning(&self, character: u8) -> Result<&[u16]> {
-        let list = self.learned_by(character)?;
-        let unique: BTreeSet<_> = list.iter().copied().collect();
-        ensure!(
-            unique.len() == list.len()
-                && list
-                    .iter()
-                    .all(|&id| id != 0 && usize::from(id) < self.definitions.len()),
-            "invalid technique learning list"
-        );
-        for &id in list {
-            self.definitions[usize::from(id)]
-                .learning
-                .validate(self.definitions.len())?;
-        }
-        Ok(list)
+    pub fn learning(&self) -> &BTreeMap<crate::characters::Key, Vec<document::Key>> {
+        &self.learning
     }
 }
