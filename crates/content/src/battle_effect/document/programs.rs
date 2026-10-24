@@ -15,14 +15,14 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub(super) enum Entry<P = u8> {
     Group(Group<P>),
     Event(Event<P>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Group<P = u8> {
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -33,7 +33,7 @@ pub(super) struct Group<P = u8> {
     events: Vec<Event<P>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub(super) struct Event<P = u8> {
     #[serde(default, skip_serializing_if = "is_zero")]
     at: u32,
@@ -67,7 +67,7 @@ impl<P> Entry<P> {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
 pub(super) struct Programs(Vec<Vec<Entry<String>>>);
 impl Programs {

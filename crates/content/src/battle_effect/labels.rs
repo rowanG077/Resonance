@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 
 pub mod blend {
     use super::*;
-    #[derive(Clone, Copy, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
     #[serde(rename_all = "snake_case")]
-    enum Mode {
+    pub(crate) enum Mode {
         Alpha,
         Additive,
         Subtractive,
     }
+    pub(crate) type Wire = Mode;
     impl TryFrom<u8> for Mode {
         type Error = &'static str;
         fn try_from(value: u8) -> Result<Self, Self::Error> {
@@ -38,10 +39,11 @@ pub mod blend {
             .serialize(serializer)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-        Ok(Mode::deserialize(deserializer)?.into())
+        Ok(Wire::deserialize(deserializer)?.into())
     }
     pub mod optional {
         use super::*;
+        pub(crate) type Wire = Option<Mode>;
         pub fn serialize<S: Serializer>(
             value: &Option<u8>,
             serializer: S,
@@ -55,13 +57,14 @@ pub mod blend {
         pub fn deserialize<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Option<u8>, D::Error> {
-            Ok(Option::<Mode>::deserialize(deserializer)?.map(Into::into))
+            Ok(Wire::deserialize(deserializer)?.map(Into::into))
         }
     }
 }
 
 pub mod atlas {
     use super::*;
+    pub(crate) type Wire = String;
     fn name(slot: u8) -> String {
         match slot {
             2 => "actor".into(),
@@ -87,10 +90,20 @@ pub mod atlas {
         name(*value).serialize(serializer)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-        slot(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+        slot(&Wire::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
     pub mod bindings {
         use super::*;
+        pub struct Wire;
+        impl<T: symphonia_script::schema::AssetSchema>
+            symphonia_script::schema::Wire<BTreeMap<u8, T>> for Wire
+        {
+            fn register(
+                graph: &mut symphonia_script::schema::Graph,
+            ) -> symphonia_script::schema::TypeId {
+                graph.register::<BTreeMap<String, T>>()
+            }
+        }
         pub fn serialize<T: Serialize, S: Serializer>(
             value: &BTreeMap<u8, T>,
             serializer: S,
