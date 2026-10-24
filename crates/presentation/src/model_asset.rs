@@ -3,7 +3,7 @@
 use crate::materials::TitleSurface;
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
-    asset::{AssetPath, LoadContext, io::AssetSourceId},
+    asset::{AssetPath, LoadContext},
     gltf::{
         GltfAssetLabel, GltfLoaderSettings,
         extensions::{ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers},
@@ -13,7 +13,6 @@ use bevy::{
     prelude::*,
 };
 use resonance_content::{ScenePart, TextureBinding};
-use resonance_events::effect::Blend;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -66,6 +65,15 @@ pub(super) struct Skin {
 }
 
 impl Data {
+    /// Visibility follows this draw's nearest joint and its indexed ancestors.
+    /// Skip editor groups and mesh wrappers that inherit the same joint.
+    pub fn bone_chain(&self, node: &Node) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(node.bone, |&bone| {
+            let parent = self.nodes[self.bones[bone]].parent?;
+            self.nodes[parent].bone
+        })
+    }
+
     pub fn check_bones(&self, count: usize) -> Result<()> {
         ensure!(
             count == 0 || count == self.bones.len(),
@@ -327,16 +335,15 @@ impl Part {
         server: &AssetServer,
         loads: &super::loading::LoadTasks,
     ) -> Self {
-        Self::load_in(spec, server, loads, AssetSourceId::Default)
+        Self::load_in(spec, server, loads, |path| AssetPath::from(path.to_owned()))
     }
 
     pub(super) fn load_in(
         spec: ScenePart,
         server: &AssetServer,
         loads: &super::loading::LoadTasks,
-        source: AssetSourceId<'static>,
+        path: impl Fn(&str) -> AssetPath<'static>,
     ) -> Self {
-        let path = |path: &str| AssetPath::from(path.to_owned()).with_source(source.clone());
         let gltf = server
             .load_builder()
             .with_guard(loads.ticket())
@@ -358,7 +365,7 @@ impl Part {
             .is_some_and(|eyes| {
                 spec.materials
                     .iter()
-                    .filter_map(|material| material.color.as_ref())
+                    .flat_map(|material| material.color.iter().chain(&material.multiply))
                     .any(|binding| binding.texture == eyes)
             });
         let materials = spec
@@ -480,9 +487,11 @@ impl Part {
             .map(|(material, spec)| TitleSurface {
                 field_fog: true,
                 vertex_color: spec.vertex_color,
+                additive_light: spec.additive_light,
+                alpha_cutoff: spec.alpha_cutoff,
                 multiply: material.sampled[1].clone(),
                 constant_color: self.spec.outline_color_for(spec).is_some(),
-                blend: spec.blend.then_some(Blend::Alpha),
+                blend: crate::materials::scene_blend(spec, false),
                 depth_write: spec.depth_write,
                 cull: spec.cull,
                 tint: self.spec.outline_color_for(spec).map_or(Vec4::ONE, |c| {

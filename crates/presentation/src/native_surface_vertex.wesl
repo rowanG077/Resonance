@@ -140,7 +140,11 @@ fn vertex(vertex: Vertex) -> VertexOutput {
             let coordinate = floor(field_light.w * (illumination + floor(illumination / 128.0)) / 256.0) / 255.0;
             @if(VERTEX_COLORS)
             if (out.channels & 8u) != 0u {
-                out.color = vec4<f32>(floor(round(vertex.color.rgb * 255.0)
+                // Toon weapons use the original full-range palette input instead
+                // of adding the owner's light in the unlit fragment path.
+                let rgb = select(vertex.color.rgb, saturate(vertex.color.rgb * 2.0),
+                    (vertex_material.flags & 64u) != 0u);
+                out.color = vec4<f32>(floor(round(rgb * 255.0)
                     * material.ambient_color.rgb / 256.0) / 255.0, vertex.color.a);
             }
             out.world_normal = vec3<f32>(coordinate, 16.0 / 255.0, 0.0);
