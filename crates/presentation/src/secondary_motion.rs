@@ -158,6 +158,9 @@ impl Rig {
             })
             .collect();
         let chains = spec.secondary_motion.prepare(&spec.bone_names).ok()?;
+        if chains.is_empty() {
+            return None;
+        }
         if chains.iter().any(|chain| {
             chain.joints.iter().any(|j| !bones.contains_key(&j.node))
                 || chain
@@ -189,8 +192,7 @@ impl Rig {
             authored_nodes,
             chains: spec
                 .secondary_motion
-                .chains
-                .iter()
+                .active()
                 .zip(chains)
                 .map(|(definition, chain)| DrivenChain {
                     name: definition.name.clone(),
@@ -569,7 +571,7 @@ pub(super) fn bind(
 ) {
     for (root, actor, model) in &actors {
         let spec = &art.models[&actor.resource][actor.part].spec;
-        if !actor.prepared || spec.secondary_motion.is_empty() {
+        if !actor.prepared || !spec.secondary_motion.has_active_chains() {
             continue;
         }
         let names = model.named_bones();

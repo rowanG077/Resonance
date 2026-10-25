@@ -1,8 +1,12 @@
 use anyhow::{Context as ContextExt, Result};
 use bevy::{
-    asset::io::{AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, Reader, VecReader},
+    asset::{
+        AssetPath,
+        io::{AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, Reader, VecReader},
+    },
     prelude::*,
 };
+use resonance_content::prepared::Files;
 use std::{
     path::Path,
     sync::{Arc, RwLock},
@@ -10,19 +14,21 @@ use std::{
 pub(super) struct Prepared {
     pub key: resonance_content::model_preview::Key,
     pub model: Arc<resonance_content::model_preview::ModelPreview>,
-    pub files: Arc<resonance_content::prepared::Files>,
+    pub files: Arc<Files>,
     pub behavior: Option<resonance_model_behavior::PreparedBehavior>,
 }
 
-#[derive(Resource, Clone)]
-pub(super) struct Source {
-    pub files: Arc<RwLock<Option<Arc<resonance_content::prepared::Files>>>>,
+#[derive(Default)]
+struct Selection {
+    revision: u64,
+    files: Option<Arc<Files>>,
 }
 
+#[derive(Resource, Clone, Default)]
+pub(super) struct Source(Arc<RwLock<Selection>>);
+
 pub fn register(app: &mut App) {
-    let source = Source {
-        files: Default::default(),
-    };
+    let source = Source::default();
     app.insert_resource(source.clone());
     app.register_asset_source(
         "preview",
@@ -34,6 +40,21 @@ pub fn register(app: &mut App) {
     );
 }
 impl Source {
+    // Retired GPU resources and outstanding Bevy loads can outlive a language
+    // switch. Give the next selection fresh paths for meshes, clips and images.
+    pub fn reset(&self) {
+        let mut current = self.0.write().unwrap();
+        current.revision += 1;
+        current.files = None;
+    }
+
+    pub fn install(&self, files: Arc<Files>) -> impl Fn(&str) -> AssetPath<'static> {
+        let mut current = self.0.write().unwrap();
+        current.files = Some(files);
+        let revision = current.revision;
+        move |path| AssetPath::from(format!("preview://{revision}/{path}"))
+    }
+
     pub fn prepare(
         &self,
         key: &resonance_content::model_preview::Key,
@@ -84,17 +105,16 @@ fn capture(
     Ok(Prepared {
         key: key.clone(),
         model: Arc::new(model),
-        files: Arc::new(files),
+        files: Arc::new(files.without_library()),
         behavior,
     })
 }
 impl AssetReader for Source {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
-        self.files
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|files| files.read(path.to_string_lossy().as_ref()).ok())
+        let current = self.0.read().unwrap();
+        path.strip_prefix(current.revision.to_string())
+            .ok()
+            .and_then(|relative| current.files.as_ref()?.read(relative.to_str()?).ok())
             .map(|b| VecReader::new(b.to_vec()))
             .ok_or_else(|| AssetReaderError::NotFound(path.into()))
     }
