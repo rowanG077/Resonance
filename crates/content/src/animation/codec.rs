@@ -75,6 +75,9 @@ impl Motion {
                         ));
                         index
                     };
+                    if let Some(keys) = &transform.visibility {
+                        nodes[index]["extras"]["resonance_visibility"] = json!(keys);
+                    }
                     chain.push(index);
                     writer.channels(index, transform)?;
                 }
@@ -185,6 +188,7 @@ impl Nodes {
         let mut parents = vec![None; glb.nodes().len()];
         let mut by_name = BTreeMap::new();
         let mut transforms = Vec::new();
+        let mut end = 0_f32;
         for node in glb.nodes() {
             if let Some(name) = node.name() {
                 ensure!(
@@ -217,9 +221,19 @@ impl Nodes {
                     .all(|(a, b)| (a - b).abs() <= 0.0001 * (1. + a.abs())),
                 "animation node matrix cannot be represented by glTF TRS"
             );
-            transforms.push(NodeTrack::new(bind));
+            let mut transform = NodeTrack::new(bind);
+            if let Some(extras) = node.extras() {
+                let extras: Value = serde_json::from_str(extras.get())?;
+                if let Some(data) = extras.get("resonance_visibility") {
+                    let keys: Channel<1> = serde_json::from_value(data.clone())?;
+                    end = end.max(keys.times.last().copied().unwrap_or_default());
+                    transform.visibility = Some(Box::new(keys));
+                    transform.validate()?;
+                }
+            }
+            transforms.push(transform);
         }
-        let mut end = 0_f32;
+
         for channel in glb.animations().next().unwrap().channels() {
             let target = channel.target();
             ensure!(
@@ -354,12 +368,17 @@ impl Nodes {
                 cursor = parents[parent];
             }
             path.reverse();
-            if world_space || path.iter().any(|&index| transforms[index].channels().any()) {
+            if world_space
+                || path.iter().any(|&index| {
+                    transforms[index].channels().any() || transforms[index].visibility.is_some()
+                })
+            {
                 let nodes = path
                     .into_iter()
                     .filter(|&index| {
                         index == selected[bone]
-                            || transforms[index].channels().any()
+                            || (transforms[index].channels().any()
+                                || transforms[index].visibility.is_some())
                             || transforms[index].bind != Transform::default()
                     })
                     .map(|index| transforms[index].clone())
@@ -405,6 +424,8 @@ struct Writer {
     samplers: Vec<Value>,
     // Reuse ordinary arrays within this file; no digest or external registry.
     timelines: Vec<(Vec<f32>, usize)>,
+    // One-key STEP samplers keyed by timeline, vector width and exact float bits.
+    constant_samplers: BTreeMap<(usize, usize, [u32; 4]), usize>,
 }
 impl Writer {
     fn accessor<const N: usize>(&mut self, values: &[[f32; N]], kind: &str) -> usize {
@@ -443,14 +464,32 @@ impl Writer {
             self.timelines.push((curve.times.clone(), input));
             input
         };
+        let sampler = self.sampler(input, curve);
+        self.channels
+            .push(json!({"sampler":sampler, "target":{"node":node,"path":path}}));
+        Ok(())
+    }
+    fn sampler<const N: usize>(&mut self, input: usize, curve: &Channel<N>) -> usize {
+        // Keep every explicit rest-pose channel, even if many joints use the same value.
+        let key = match (curve.interpolation, curve.values.as_slice()) {
+            (Interpolation::Step, [value]) => {
+                let bits = std::array::from_fn(|i| value.get(i).map_or(0, |v| v.to_bits()));
+                Some((input, N, bits))
+            }
+            _ => None,
+        };
+        if let Some(&sampler) = key.and_then(|key| self.constant_samplers.get(&key)) {
+            return sampler;
+        }
         let output = self.accessor(&curve.values, if N == 3 { "VEC3" } else { "VEC4" });
         let sampler = self.samplers.len();
         self.samplers.push(json!({"input":input, "output":output, "interpolation": match curve.interpolation {
             Interpolation::Step => "STEP", Interpolation::Linear => "LINEAR", Interpolation::CubicSpline => "CUBICSPLINE"
         }}));
-        self.channels
-            .push(json!({"sampler":sampler, "target":{"node":node,"path":path}}));
-        Ok(())
+        if let Some(key) = key {
+            self.constant_samplers.insert(key, sampler);
+        }
+        sampler
     }
     fn channels(&mut self, node: usize, track: &NodeTrack) -> Result<()> {
         if let Some(curve) = &track.translation {

@@ -18,6 +18,7 @@ fn preview(elevation: f32) -> ModelPreview {
             translation: [0.; 3],
             clips: vec![],
             autoplay: false,
+            reset_pose: false,
             texture_animations: vec![],
             prepared_motions: None,
             prepared_geometry: None,

@@ -95,6 +95,7 @@ impl CameraMotion {
             .map(|bone| Track {
                 bone,
                 nodes: vec![std::sync::Arc::new(NodeTrack {
+                    visibility: None,
                     bind: Transform::default(),
                     translation: Some(Channel {
                         interpolation: Interpolation::Linear,

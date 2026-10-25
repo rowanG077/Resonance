@@ -28,6 +28,7 @@ fn title_pose_cache_reuses_endpoints_and_invalidates_for_new_predictions_and_com
         tracks: vec![Track {
             bone: 0,
             nodes: vec![Arc::new(NodeTrack {
+                visibility: None,
                 translation: Some(Channel {
                     interpolation: Interpolation::Linear,
                     times: vec![0., 1.],

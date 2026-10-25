@@ -190,6 +190,11 @@ fn relative_motion_resolves_a_local_pose_without_changing_interpolation() -> Res
             bone: 0,
             nodes: vec![std::sync::Arc::new(NodeTrack {
                 bind: Transform::default(),
+                visibility: Some(Box::new(Channel {
+                    interpolation: Interpolation::Step,
+                    times: vec![0., 0.5],
+                    values: vec![[1.], [0.]],
+                })),
                 translation: Some(Channel {
                     interpolation: Interpolation::CubicSpline,
                     times: vec![0., 1.],
@@ -229,6 +234,7 @@ fn relative_motion_resolves_a_local_pose_without_changing_interpolation() -> Res
     let output = Motion::decode_for_skeleton(&restored.encode(&skeleton)?, &skeleton)?;
     assert_eq!(output.duration_frames, 30.);
     for frame in [0., 7.5, 15., 30.] {
+        assert_eq!(output.tracks[0].hidden(frame), frame >= 15.);
         let fraction = frame / 30.;
         let actual = skeleton.sample(&output, frame)?.local;
         let expected = Transform {

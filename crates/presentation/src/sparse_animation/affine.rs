@@ -1509,6 +1509,7 @@ mod tests {
                     bone: 0,
                     nodes: vec![
                         std::sync::Arc::new(NodeTrack {
+                            visibility: None,
                             bind: Default::default(),
                             translation: Some(Channel {
                                 interpolation: Interpolation::Step,
@@ -1533,6 +1534,7 @@ mod tests {
                             }),
                         }),
                         std::sync::Arc::new(NodeTrack {
+                            visibility: None,
                             bind: Default::default(),
                             translation: Some(Channel {
                                 interpolation: Interpolation::Step,
@@ -1559,6 +1561,7 @@ mod tests {
                     bone: 1,
                     nodes: vec![
                         std::sync::Arc::new(NodeTrack {
+                            visibility: None,
                             bind: Default::default(),
                             translation: Some(Channel {
                                 interpolation: Interpolation::Step,
@@ -1582,6 +1585,7 @@ mod tests {
                             }),
                         }),
                         std::sync::Arc::new(NodeTrack {
+                            visibility: None,
                             bind: Default::default(),
                             translation: Some(Channel {
                                 interpolation: Interpolation::Step,
