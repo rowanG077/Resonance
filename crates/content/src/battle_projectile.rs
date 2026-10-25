@@ -3,10 +3,10 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PATH: &str = "battle/projectiles.json";
+pub const PATH: &str = "battle/projectiles.jsonc";
 pub const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
     pub version: u32,
@@ -16,14 +16,22 @@ pub struct Table {
     pub fire_ball: Option<FireBall>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Table {
+    pub fn resident(&self, id: symphonia_constants::ResidentProjectile) -> Result<&Projectile> {
+        self.records
+            .get(usize::from(id.raw()))
+            .ok_or_else(|| anyhow::anyhow!("missing resident projectile {id}"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FireBall {
     pub velocities: [[f32; 3]; 3],
     pub center_height_scale: f32,
     pub height_offset: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ResidentSpell {
     pub duration: u16,
     pub hit: crate::battle_action::ActionHit,
@@ -31,14 +39,18 @@ pub struct ResidentSpell {
     pub followup_hit: Option<crate::battle_action::ActionHit>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Effect {
     pub bank: u8,
     /// Zero disables the effect; the stored bank is still retained.
     pub member: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DamageKind {
     Slash,
@@ -46,7 +58,7 @@ pub enum DamageKind {
     Magic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HitShape {
     Box,
@@ -56,7 +68,17 @@ pub enum HitShape {
     Sphere,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoilDirection {
     Travel,
@@ -67,7 +89,7 @@ pub enum RecoilDirection {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ProjectileSteering {
     pub blend: f32,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -79,7 +101,7 @@ pub struct ProjectileSteering {
     pub planar: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ProjectileResponse {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bounce: bool,
@@ -93,7 +115,17 @@ pub struct ProjectileResponse {
     pub restitution: f32,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectileOrigin {
     #[default]
@@ -102,19 +134,21 @@ pub enum ProjectileOrigin {
     Bone(u8),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct ProjectileBoneDirection {
     pub from: u8,
     pub to: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ProjectileVelocityReset {
     pub age: u32,
     pub acceleration_scale: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ProjectileDeparture {
     pub return_speed: f32,
     pub jump_speed: f32,
@@ -123,7 +157,9 @@ pub struct ProjectileDeparture {
     pub ground_reference: [f32; 2],
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct ProjectileMotion {
     #[serde(default)]
     pub origin: ProjectileOrigin,
@@ -180,7 +216,7 @@ impl ProjectileMotion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ProjectileShadow {
     pub color: [u8; 4],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -188,7 +224,7 @@ pub struct ProjectileShadow {
     pub radius: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Contact {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_guard: bool,
@@ -208,28 +244,36 @@ pub struct Contact {
     pub clashes: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Projectile {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Projectile<B = NativeBindings> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u32>,
     pub velocity: [f32; 3],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub spawn_offset: [f32; 3],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clamp_ground: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<[u32; 2]>,
     pub motion: ProjectileMotion,
     pub contact: Contact,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<ProjectileShadow>,
+    #[serde(flatten)]
+    pub bindings: B,
+}
+
+/// Native rows select encounter banks by number. Authored projectiles bind resource keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct NativeBindings {
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub spawn_offset: [f32; 3],
     pub birth_effect: Effect,
     pub ground_effect: Effect,
     pub trail_effect: Effect,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trail_interval: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<ProjectileShadow>,
     /// Unsupported templates stay available for diagnostics without blocking import.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
