@@ -26,6 +26,9 @@ pub struct Channel<const N: usize> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeTrack {
+    /// Discrete draw state, independent of TRS and skeletal attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Box<Channel<1>>>,
     pub bind: Transform,
     pub translation: Option<Channel<3>>,
     pub rotation: Option<Channel<4>>,
@@ -36,6 +39,7 @@ impl NodeTrack {
     pub fn new(bind: Transform) -> Self {
         Self {
             bind,
+            visibility: None,
             translation: None,
             rotation: None,
             scale: None,
@@ -65,6 +69,14 @@ impl NodeTrack {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.bind.validate()?;
+        if let Some(keys) = &self.visibility {
+            keys.validate(false)?;
+            ensure!(
+                keys.interpolation == Interpolation::Step
+                    && keys.values.iter().all(|v| matches!(v[0], 0. | 1.)),
+                "invalid animated visibility"
+            );
+        }
         for channel in [&self.translation, &self.scale].into_iter().flatten() {
             channel.validate(false)?;
         }
@@ -84,6 +96,18 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn hidden(&self, frame: f32) -> bool {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.visibility.as_ref())
+            .any(|keys| {
+                let at = keys
+                    .times
+                    .partition_point(|time| *time <= frame / super::FRAME_HZ);
+                keys.values[at.saturating_sub(1)][0] == 0.
+            })
+    }
+
     pub fn channels(&self) -> TransformChannels {
         if self.is_affine() {
             TransformChannels(16)

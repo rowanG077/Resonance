@@ -32,6 +32,8 @@ impl LocalPose {
 /// the hierarchy without recovering authored channels from matrix inverses.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Palette {
+    /// Joints hidden by the current clip. Descendants inherit this at draw time.
+    pub hidden: Vec<usize>,
     pub joints: Vec<JointPose>,
     pub global: Vec<Matrix>,
 }
@@ -57,6 +59,7 @@ impl Palette {
         let matrices: Vec<_> = local.iter().map(|p| p.matrix()).collect();
         let global = skeleton.global_matrices(&matrices)?;
         Ok(Self {
+            hidden: Vec::new(),
             joints: skeleton
                 .bones
                 .iter()
@@ -73,6 +76,25 @@ impl Palette {
         })
     }
 
+    pub fn with_hidden(mut self, hidden: Vec<usize>) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    pub fn is_hidden(&self, joint: u16) -> bool {
+        if self.hidden.is_empty() {
+            return false;
+        }
+        let mut cursor = Some(usize::from(joint));
+        while let Some(index) = cursor {
+            if self.hidden.contains(&index) {
+                return true;
+            }
+            cursor = self.joints.get(index).and_then(|joint| joint.parent);
+        }
+        false
+    }
+
     pub fn bind(skeleton: &Skeleton) -> Result<Self> {
         Self::new(
             skeleton,
@@ -87,6 +109,7 @@ impl Palette {
     /// Explicit model-space bones, without a parent relationship.
     pub fn independent(global: Vec<Matrix>) -> Self {
         Self {
+            hidden: Vec::new(),
             joints: global
                 .iter()
                 .map(|&matrix| JointPose {
@@ -101,6 +124,8 @@ impl Palette {
 
     pub fn append(&mut self, next: Self) {
         let offset = self.len();
+        self.hidden
+            .extend(next.hidden.into_iter().map(|bone| bone + offset));
         self.joints.extend(next.joints.into_iter().map(|mut joint| {
             joint.parent = joint.parent.map(|parent| parent + offset);
             joint.secondary = joint.secondary.map(|root| root + offset);
@@ -112,6 +137,7 @@ impl Palette {
 
 #[derive(Debug, Clone, Copy)]
 pub struct BonePose {
+    hidden: bool,
     value: LocalPose,
     authored: Option<Channels>,
 }
@@ -157,7 +183,11 @@ pub fn sample_bone(bind: Transform, track: Option<&Track>, frame: f32) -> Result
         Some(track) => LocalPose::Trs(track.sample(frame, bind)?),
         None => LocalPose::Trs(bind),
     };
-    Ok(BonePose { value, authored })
+    Ok(BonePose {
+        value,
+        authored,
+        hidden: track.is_some_and(|t| t.hidden(frame)),
+    })
 }
 
 impl LocalPose {
@@ -221,10 +251,26 @@ impl LocalPose {
     }
 }
 
+pub fn hidden_joints(local: &[BonePose]) -> Vec<usize> {
+    local
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pose)| pose.hidden.then_some(i))
+        .collect()
+}
+
 impl BonePose {
+    pub fn blended(self, value: LocalPose) -> Self {
+        Self {
+            hidden: self.hidden,
+            ..Self::complete(value)
+        }
+    }
+
     pub fn complete(value: LocalPose) -> Self {
         Self {
             value,
+            hidden: false,
             authored: Some(Channels {
                 scale: true,
                 rotation: true,
@@ -443,6 +489,7 @@ mod tests {
             [10., 20., 30., 1.],
         ];
         let mut affine = BonePose {
+            hidden: false,
             value: LocalPose::Affine(matrix),
             authored: Some(Channels {
                 scale: false,
@@ -473,6 +520,7 @@ mod tests {
     fn affine_half_turn_transition_never_collapses_the_model() {
         let from = rotation_pose(false, 0.);
         let to = BonePose {
+            hidden: false,
             value: LocalPose::Affine([
                 [-1., 0., 0., 0.],
                 [0., -1., 0., 0.],

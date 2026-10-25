@@ -16,6 +16,12 @@ pub struct Definition {
 #[serde(deny_unknown_fields)]
 pub struct ChainDefinition {
     pub name: String,
+    /// Keep a rig's joint and animation bindings available without simulating it.
+    #[serde(
+        default = "crate::defaults::enabled",
+        skip_serializing_if = "crate::defaults::is_enabled"
+    )]
+    pub enabled: bool,
     /// Ordered GLB joint names, including the terminal guide.
     pub joints: Vec<String>,
     pub gravity: Parameter,
@@ -95,6 +101,15 @@ impl Definition {
         self.chains.is_empty()
     }
 
+    /// Prepared chains and per-clip pose influences must use the same order.
+    pub fn active(&self) -> impl Iterator<Item = &ChainDefinition> {
+        self.chains.iter().filter(|chain| chain.enabled)
+    }
+
+    pub fn has_active_chains(&self) -> bool {
+        self.active().next().is_some()
+    }
+
     pub fn from_chains(chains: Vec<(String, Chain)>, names: &[String]) -> Result<Self> {
         let name = |index: u16| {
             names
@@ -107,6 +122,7 @@ impl Definition {
             .map(|(label, chain)| {
                 chain.validate(names.len())?;
                 Ok(ChainDefinition {
+                    enabled: true,
                     name: label,
                     joints: chain
                         .joints
@@ -162,7 +178,7 @@ impl Definition {
     }
 
     pub fn prepare(&self, names: &[String]) -> Result<Vec<Chain>> {
-        if self.is_empty() {
+        if !self.has_active_chains() {
             return Ok(vec![]);
         }
         let indices: BTreeMap<_, _> = names
@@ -180,8 +196,7 @@ impl Definition {
             })?)?)
         };
         let mut labels = BTreeSet::new();
-        self.chains
-            .iter()
+        self.active()
             .map(|definition| {
                 ensure!(
                     !definition.name.trim().is_empty() && labels.insert(&definition.name),
