@@ -2,7 +2,7 @@
 use crate::battle_action::ActionPose;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
     /// Chant duration before technique adjustments and explicit enemy overrides.
