@@ -52,6 +52,7 @@ pub(super) fn install(app: &mut App) {
             PostUpdate,
             (animate, motion::apply, prediction::present)
                 .chain()
+                .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
                 .before(bevy::transform::TransformSystems::Propagate),
         );
     app.get_sub_app_mut(bevy::render::RenderApp)
@@ -109,6 +110,8 @@ struct Part {
     clip: Option<usize>,
     binding: crate::sparse_animation::Binding,
     bones: BTreeMap<String, Entity>,
+    /// Otherwise visible draws and the ancestor joints with visibility keys.
+    animated_draws: Vec<(Entity, Vec<usize>)>,
     ready: bool,
 }
 impl Part {
@@ -123,6 +126,42 @@ impl Part {
         let frame =
             tick as f32 * resonance_content::animation::FRAME_HZ / resonance_content::ANIMATION_HZ;
         Some((motion, frame.min(motion.duration_frames)))
+    }
+
+    fn update_visibility(
+        &self,
+        preview: &resonance_game::menu::preview::Preview<'_>,
+        visibility: &mut Query<&mut Visibility>,
+        shared: &gpu::Shared,
+    ) -> Result<()> {
+        let sample = self.animation_sample(preview);
+        for (entity, joints) in &self.animated_draws {
+            let hidden = sample.is_some_and(|(motion, frame)| {
+                motion
+                    .tracks
+                    .iter()
+                    .any(|track| joints.contains(&usize::from(track.bone)) && track.hidden(frame))
+            });
+            let desired = if hidden {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            if visibility.get_mut(*entity)?.set_if_neq(desired) {
+                let mut report = shared.0.lock().unwrap();
+                let draw = MainEntity::from(*entity);
+                if hidden {
+                    report.expected.remove(&draw);
+                    report.pending.remove(&draw);
+                } else {
+                    report.expected.insert(draw);
+                    if report.submitted && !report.completed.load(Ordering::Acquire) {
+                        report.restart_submission(true);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The committed pose and its disposable endpoint use the prepared model's
@@ -181,6 +220,46 @@ struct Viewer {
     prediction: prediction::Cache,
     dormant: Option<residency::Dormant>,
 }
+
+impl Viewer {
+    fn hide(&self, commands: &mut Commands) {
+        commands.entity(self.quad).insert(Visibility::Hidden);
+        commands
+            .entity(self.camera)
+            .entry::<Camera>()
+            .and_modify(|mut camera| camera.is_active = false);
+    }
+
+    fn release(&mut self, commands: &mut Commands, shared: &gpu::Shared) {
+        self.job = None;
+        self.behavior = None;
+        self.behavior_tick = None;
+        self.overrides = default();
+        self.prediction = default();
+        for part in self.parts.drain(..) {
+            if let Some(root) = part.root {
+                commands.entity(root).try_despawn();
+            }
+        }
+        self.retired.clear();
+        self.dormant = None;
+        self.hide(commands);
+        *shared.0.lock().unwrap() = default();
+    }
+}
+
+/// A translated catalogue can redirect the same entry to another model.
+pub(super) fn reset(world: &mut World) {
+    world.try_resource_scope(|world, mut viewer: Mut<Viewer>| {
+        world.resource::<source::Source>().reset();
+        let shared = world.resource::<gpu::Shared>().clone();
+        viewer.release(&mut world.commands(), &shared);
+        viewer.requested = None;
+        viewer.record = None;
+        viewer.status = PreviewStatus::Loading;
+    });
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PreviewStatus {
     Loading,
@@ -418,11 +497,7 @@ fn prepare(
                 viewer.requested = None;
             }
             viewer.behavior_tick = None;
-            commands.entity(viewer.quad).insert(Visibility::Hidden);
-            commands
-                .entity(viewer.camera)
-                .entry::<Camera>()
-                .and_modify(|mut c| c.is_active = false);
+            viewer.hide(&mut commands);
             return Ok(());
         };
         let selected = menu.preview().unwrap();
@@ -492,7 +567,7 @@ fn prepare(
             viewer.behavior = prepared.behavior;
             viewer.behavior_tick = Some(menu.tick);
             viewer.record = Some(record.clone());
-            *source.files.write().unwrap() = Some(prepared.files);
+            let path = source.install(prepared.files);
             viewer.job = None;
             viewer.parts = record
                 .preview
@@ -503,19 +578,19 @@ fn prepare(
                         spec.scene.clone(),
                         server,
                         &crate::loading::LoadTasks::default(),
-                        bevy::asset::io::AssetSourceId::from("preview"),
+                        &path,
                     ),
                     textures: spec
                         .scene
                         .textures
                         .iter()
-                        .map(|path| {
+                        .map(|texture| {
                             server
                                 .load_builder()
                                 .with_settings(|s: &mut ImageLoaderSettings| {
                                     s.sampler = ImageSampler::linear();
                                 })
-                                .load(format!("preview://{path}"))
+                                .load(path(texture))
                         })
                         .collect(),
                     toon: (spec.scene.outline_color.is_none()
@@ -526,10 +601,7 @@ fn prepare(
                             .with_settings(|s: &mut ImageLoaderSettings| {
                                 s.sampler = ImageSampler::linear();
                             })
-                            .load(format!(
-                                "preview://{}",
-                                resonance_content::model_preview::document::TOON_RAMP
-                            ))
+                            .load(path(resonance_content::model_preview::document::TOON_RAMP))
                     }),
                     spec: spec.clone(),
                     root: None,
@@ -537,6 +609,7 @@ fn prepare(
                     clip: None,
                     binding: Default::default(),
                     bones: BTreeMap::new(),
+                    animated_draws: Vec::new(),
                     ready: false,
                 })
                 .collect();
@@ -696,7 +769,7 @@ impl Part {
         let scene = &self.spec.scene;
         let instance = entities.instances.get(root)?;
         let names = instance.named_bones();
-        if !scene.secondary_motion.is_empty() {
+        if scene.secondary_motion.has_active_chains() {
             let rig = crate::secondary_motion::Rig::new(root, scene, &names)
                 .context("preview secondary-motion rig is incomplete")?;
             commands.entity(root).insert(rig);
@@ -706,6 +779,14 @@ impl Part {
             .into_iter()
             .map(|(name, (entity, _, _))| (name, entity))
             .collect();
+        let animated = self
+            .art
+            .motions
+            .iter()
+            .flat_map(|motion| &motion.tracks)
+            .filter(|track| track.nodes.iter().any(|node| node.visibility.is_some()))
+            .map(|track| usize::from(track.bone))
+            .collect::<std::collections::BTreeSet<_>>();
         for (node, &entity) in instance.data.nodes.iter().zip(&instance.nodes) {
             commands
                 .entity(entity)
@@ -735,6 +816,16 @@ impl Part {
                     },
                 ));
                 if !hidden {
+                    if !animated.is_empty() {
+                        let joints = instance
+                            .data
+                            .bone_chain(node)
+                            .filter(|joint| animated.contains(joint))
+                            .collect::<Vec<_>>();
+                        if !joints.is_empty() {
+                            self.animated_draws.push((entity, joints));
+                        }
+                    }
                     shared
                         .0
                         .lock()
@@ -757,6 +848,7 @@ fn animate(
     mut state: State,
     mut viewer: ResMut<Viewer>,
     mut transforms: Query<&mut Transform>,
+    mut visibility: Query<&mut Visibility>,
     mut affine: ResMut<crate::sparse_animation::affine::Locals>,
     mut surfaces: ResMut<Assets<Surface>>,
     shared: Res<gpu::Shared>,
@@ -811,6 +903,7 @@ fn animate(
                 index,
                 &mut poses,
             )?;
+            part.update_visibility(&preview, &mut visibility, &shared)?;
             *transforms.get_mut(part.root.context("prepared preview root missing")?)? = root_pose;
             for (&(entity, rest), &pose) in part.binding.0.iter().zip(poses.iter()) {
                 let mut local = rest;
@@ -887,23 +980,7 @@ fn fail(
         menu.busy = false;
     }
     viewer.status = PreviewStatus::Unavailable;
-    viewer.job = None;
-    viewer.behavior = None;
-    viewer.behavior_tick = None;
-    viewer.overrides = PoseOverrides::default();
-    for part in viewer.parts.drain(..) {
-        if let Some(root) = part.root {
-            commands.entity(root).try_despawn();
-        }
-    }
-    viewer.retired.clear();
-    viewer.dormant = None;
-    commands.entity(viewer.quad).insert(Visibility::Hidden);
-    commands
-        .entity(viewer.camera)
-        .entry::<Camera>()
-        .and_modify(|mut camera| camera.is_active = false);
-    *shared.0.lock().unwrap() = Default::default();
+    viewer.release(commands, shared);
 }
 
 #[cfg(test)]
@@ -932,6 +1009,7 @@ mod tests {
             clip: None,
             binding,
             bones: Default::default(),
+            animated_draws: Vec::new(),
             ready: true,
         }
     }
@@ -1022,6 +1100,11 @@ mod tests {
             tracks: vec![Track {
                 bone: 0,
                 nodes: vec![Arc::new(NodeTrack {
+                    visibility: Some(Box::new(Channel {
+                        interpolation: Interpolation::Step,
+                        times: vec![0., 0.25],
+                        values: vec![[0.], [1.]],
+                    })),
                     translation: Some(Channel {
                         interpolation: Interpolation::Linear,
                         times: vec![0., 1.],
@@ -1043,6 +1126,13 @@ mod tests {
         );
         part.art.motions.push(motion);
         part.clip = Some(0);
+        let mut world = World::new();
+        let draw = world.spawn(Visibility::Inherited).id();
+        part.animated_draws.push((draw, vec![0]));
+        let shared = gpu::Shared::default();
+        shared.0.lock().unwrap().expected.insert(draw.into());
+        let mut visibility =
+            bevy::ecs::system::SystemState::<Query<&mut Visibility>>::new(&mut world);
         let catalogue = ModelPreview {
             scale: 1.,
             elevation: 0.,
@@ -1065,6 +1155,23 @@ mod tests {
                 opacity: 255,
                 page_fade: 0,
             };
+            for clip in [Some(0), None, Some(0)] {
+                part.clip = clip;
+                part.update_visibility(
+                    &preview,
+                    &mut visibility.get_mut(&mut world).unwrap(),
+                    &shared,
+                )?;
+                let visible = clip.is_none() || expected >= 7.5;
+                assert_eq!(
+                    *world.get::<Visibility>(draw).unwrap() == Visibility::Inherited,
+                    visible
+                );
+                assert_eq!(
+                    shared.0.lock().unwrap().expected.contains(&draw.into()),
+                    visible
+                );
+            }
             for attached in [false, true] {
                 part.spec.attached_to = attached.then(|| "hand".into());
                 let root =
