@@ -62,6 +62,75 @@ fn costume_animation_groups_share_edits_and_keep_independent_parts_explicit() ->
             .to_string()
             .contains("animations section")
     );
+
+    // The selected wings are a complete admitted field Model, including owner
+    // metadata; battle projects its parts without reparsing a smaller wire.
+    let root = tempfile::tempdir()?;
+    let wings = crate::field::document::ModelKey::new("models/field/test-wings")?;
+    let party = PartyKey::new("battle/party/test")?;
+    for (path, value) in [
+        (
+            crate::library::DESCRIPTOR.to_owned(),
+            json!({
+                "version":crate::library::VERSION,"game":crate::library::GAME
+            }),
+        ),
+        (
+            "characters/test/character.jsonc".into(),
+            json!({"name":"Test"}),
+        ),
+        (
+            party.entry_path(),
+            json!({
+            "parts":[{"mesh":"body.glb"}], "wings":wings,
+                "victory":{"file":"victory.jsonc","costume":"default"}
+            }),
+        ),
+        (
+            wings.entry_path(),
+            json!({
+                "character":"characters/test", "native_resource":131428,
+                "parts":[{"mesh":"wings.glb","clips":[{
+                    "motion":"wings-motion.glb","slots":[12,36,40],"duration_seconds":99
+                }]}]
+            }),
+        ),
+    ] {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_vec(&value)?)?;
+    }
+    let geometry = resonance_asset_writer::gltf::pack_glb(
+        &json!({"asset":{"version":"2.0"},"nodes":[{
+            "name":"root","extras":{"resonance_bone":0}
+        }]}),
+        &[],
+    )?;
+    for mesh in ["body.glb", "wings.glb"] {
+        std::fs::write(root.path().join(mesh), &geometry)?;
+    }
+    std::fs::write(
+        root.path().join("wings-motion.glb"),
+        crate::animation::Motion {
+            duration_frames: 30.,
+            tracks: vec![],
+        }
+        .encode(&crate::animation::Skeleton::single("root"))?,
+    )?;
+    let library = crate::library::Library::open(root.path(), &[])?;
+    let mut snapshot = library.snapshot();
+    let (_, captured) = capture_party(&mut snapshot, &party, &Diagnostics::new(true), &|| false)?;
+    let wing = captured.wings.context("selected wings were not prepared")?;
+    assert_eq!(wing.bone_names, ["root"]);
+    assert_eq!(
+        wing.clips
+            .iter()
+            .map(|clip| clip.resource_slot)
+            .collect::<Vec<_>>(),
+        [12, 36, 40]
+    );
+    assert!(wing.clips.iter().all(|clip| clip.duration_seconds == 1.));
+    assert!(snapshot.contains_key(&wings.entry_path()));
     Ok(())
 }
 

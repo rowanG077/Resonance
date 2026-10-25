@@ -5,9 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod document;
 
-/// Cooked attachment descriptors, keyed by equipment item or carried-prop identity.
-pub type Weapons = BTreeMap<u16, Attachment>;
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Attachment {
@@ -71,7 +68,7 @@ pub struct Enemy {
     pub body: Rig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct AttachedModel {
     pub model_slot: u8,
     pub motion_slot: Option<u8>,
@@ -83,7 +80,9 @@ pub struct AttachedModel {
     pub transform: crate::animation::Transform,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentPlacement {
     Bone(u8),

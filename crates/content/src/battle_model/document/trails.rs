@@ -2,9 +2,9 @@
 use super::*;
 use std::sync::Arc;
 
-pub const MATERIALS: &str = "battle/trails.json";
+pub const MATERIALS: &str = "battle/trails.jsonc";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrailDefinition {
     /// Ordered points across the ribbon; repeated joints are permitted.
@@ -12,7 +12,7 @@ pub struct TrailDefinition {
     pub material: TrailStyle,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum TrailStyle {
     Named(String),

@@ -46,29 +46,43 @@ fn parse(name: &str) -> Option<u16> {
         .or_else(|| name.strip_prefix("slot-")?.parse().ok())
 }
 
-#[derive(Clone, Copy)]
-struct Selector(u16);
-impl Serialize for Selector {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&name(self.0))
-    }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Selector(#[serde(with = "self")] u16);
+
+/// Native body roles and action-local names share spelling, never selector identity.
+pub trait Label: Sized {
+    fn label(&self) -> String;
+    fn from_label(name: String) -> Option<Self>;
 }
-impl<'de> Deserialize<'de> for Selector {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(d)?;
+impl Label for u16 {
+    fn label(&self) -> String {
+        name(*self)
+    }
+    fn from_label(name: String) -> Option<Self> {
         parse(&name)
-            .map(Self)
-            .ok_or_else(|| D::Error::custom(format!("unknown body motion {name}")))
     }
 }
-pub fn serialize<S: Serializer>(slot: &u16, s: S) -> Result<S::Ok, S::Error> {
-    Selector(*slot).serialize(s)
+impl Label for String {
+    fn label(&self) -> String {
+        self.clone()
+    }
+    fn from_label(name: String) -> Option<Self> {
+        (!name.is_empty()).then_some(name)
+    }
 }
-pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    Ok(Selector::deserialize(d)?.0)
+pub fn serialize<M: Label, S: Serializer>(slot: &M, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&slot.label())
+}
+pub fn deserialize<'de, M: Label, D: Deserializer<'de>>(d: D) -> Result<M, D::Error> {
+    let name = String::deserialize(d)?;
+    M::from_label(name.clone())
+        .ok_or_else(|| D::Error::custom(format!("unknown body motion {name}")))
 }
 pub mod byte {
     use super::*;
+    pub(crate) type Wire = String;
+
     pub fn serialize<S: Serializer>(slot: &u8, s: S) -> Result<S::Ok, S::Error> {
         Selector(u16::from(*slot)).serialize(s)
     }
@@ -78,6 +92,8 @@ pub mod byte {
 }
 pub mod optional_byte {
     use super::*;
+    pub(crate) type Wire = Option<String>;
+
     pub fn serialize<S: Serializer>(slot: &Option<u8>, s: S) -> Result<S::Ok, S::Error> {
         slot.map(|n| Selector(u16::from(n))).serialize(s)
     }
@@ -89,6 +105,8 @@ pub mod optional_byte {
 }
 pub mod pair {
     use super::*;
+    pub(crate) type Wire = [String; 2];
+
     pub fn serialize<S: Serializer>(slots: &(u16, u16), s: S) -> Result<S::Ok, S::Error> {
         [Selector(slots.0), Selector(slots.1)].serialize(s)
     }
@@ -99,6 +117,8 @@ pub mod pair {
 }
 pub mod pairs {
     use super::*;
+    pub(crate) type Wire = Vec<[String; 2]>;
+
     pub fn serialize<S: Serializer>(slots: &[(u16, u16)], s: S) -> Result<S::Ok, S::Error> {
         slots
             .iter()
@@ -113,3 +133,6 @@ pub mod pairs {
             .collect())
     }
 }
+
+/// The existing Label codec always writes a string; native selectors remain decoder input.
+pub(crate) type Wire = String;

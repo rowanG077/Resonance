@@ -7,16 +7,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
-pub const PARTY: &str = "battle/party/mappings.json";
-pub const EQUIPMENT: &str = "meshes/equipment/mappings.json";
-
 pub mod enemy;
 pub mod trails;
 pub use trails::{TrailDefinition, TrailStyle};
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -81,7 +78,7 @@ impl Model {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Equipment {
     pub kind: EquipmentKind,
@@ -92,14 +89,16 @@ pub struct Equipment {
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EquipmentKind {
     Weapon,
     Shield,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeaponDefinition {
     pub parts: BTreeMap<u8, Model>,
@@ -107,6 +106,14 @@ pub struct WeaponDefinition {
     pub trails: BTreeMap<u8, TrailDefinition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
+}
+
+pub type EquipmentKey = crate::resources::Key<WeaponDefinition>;
+
+impl crate::resources::Resource for WeaponDefinition {
+    const FAMILY: &'static str = "equipment_model";
+    const ROOT: &'static str = "meshes/equipment";
+    const ENTRY: &'static str = "equipment.jsonc";
 }
 
 impl From<Equipment> for WeaponDefinition {
@@ -119,38 +126,18 @@ impl From<Equipment> for WeaponDefinition {
     }
 }
 
-/// An explicit null means the item has no visual attachment. A missing ID is an
-/// error, rather than silently turning broken or incomplete content invisible.
-pub fn equipment_mappings(snapshot: &mut Snapshot) -> Result<BTreeMap<u32, Option<String>>> {
-    snapshot.json(EQUIPMENT, JSON_LIMIT)
-}
-
-pub fn equipment_path(snapshot: &mut Snapshot, item: u32) -> Result<Option<String>> {
-    let mappings = equipment_mappings(snapshot)?;
-    let name = mappings
-        .get(&item)
-        .with_context(|| format!("unmapped equipment item {item}"))?;
-    name.as_ref()
-        .map(|name| {
-            crate::library::validate_path(name)?;
-            Ok(format!("meshes/equipment/{name}/equipment.json"))
-        })
-        .transpose()
-}
-
+/// Capture the actual selected model. Item emptiness and physical equipment kind
+/// belong to the caller's declared Item metadata, not to this model resource.
 pub fn capture_equipment(
     snapshot: &mut Snapshot,
-    item: u16,
+    key: &EquipmentKey,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<Attachment> {
+) -> Result<Weapon> {
     ensure!(!cancelled(), "equipment preparation cancelled");
-    let Some(path) = equipment_path(snapshot, u32::from(item))? else {
-        return Ok(Attachment::Nonvisual);
-    };
-    let definition: Equipment = snapshot.json(&path, JSON_LIMIT)?;
-    let shield = definition.kind == EquipmentKind::Shield;
-    let weapon = read_weapon(definition.into(), diagnostics, &mut |resource| {
+    let definition = snapshot.capture_resource(key)?;
+    let path = key.entry_path();
+    let weapon = read_weapon(definition, diagnostics, &mut |resource| {
         ensure!(!cancelled(), "equipment preparation cancelled");
         snapshot.read(resource, ASSET_LIMIT)
     })
@@ -162,11 +149,7 @@ pub fn capture_equipment(
         }
     }
     ensure!(!cancelled(), "equipment preparation cancelled");
-    Ok(if shield {
-        Attachment::Shield(weapon)
-    } else {
-        Attachment::Weapon(weapon)
-    })
+    Ok(weapon)
 }
 
 /// A scene-owned temporary weapon uses the same editable model bindings as an
@@ -198,29 +181,13 @@ pub fn prepare_part(
     part.scene
         .prepare_bones(&read(&part.scene.mesh)?)
         .with_context(|| part.scene.mesh.clone())?;
-    let mut prepared = Vec::new();
-    let mut named = BTreeMap::new();
-    for clip in &mut part.scene.clips {
-        let bytes = read(&clip.motion)?;
-        if !named.contains_key(&clip.motion) {
-            named.insert(
-                clip.motion.clone(),
-                crate::animation::NamedMotion::decode(&bytes)?,
-            );
-        }
-        let motion = named[&clip.motion]
-            .bind_shared(&part.scene.bone_names, &clip.joints)
-            .with_context(|| format!("decode battle motion {}", clip.motion))?;
-        clip.duration_seconds = motion.duration_frames / crate::animation::FRAME_HZ;
-        prepared.push(Some((bytes, motion)));
-    }
-    part.scene.retain_motions(prepared);
+    part.scene.prepare_motions(read, "decode battle motion")?;
     part.scene.validate(|_| true)?;
     part.selected_clip()?;
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PartyDefinition {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -232,14 +199,33 @@ pub struct PartyDefinition {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub null_motions: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wings: Option<String>,
+    pub wings: Option<crate::field::document::ModelKey>,
     pub victory: crate::battle_victory::document::Selection,
+}
+
+pub type PartyKey = crate::resources::Key<PartyDefinition>;
+
+impl crate::resources::Resource for PartyDefinition {
+    const FAMILY: &'static str = "party_model";
+    const ROOT: &'static str = "battle/party";
+    const ENTRY: &'static str = "party.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.parts.is_empty(),
+            "party model needs at least one GLB part"
+        );
+        for part in &self.parts {
+            crate::library::validate_path(&part.mesh)?;
+        }
+        Ok(())
+    }
 }
 
 /// A costume's body and outline normally share their complete clip bindings.
 /// Keep one declaration with explicit targets; independent parts keep their own
 /// group. No inheritance, lookup file or recursive reference is needed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PartAnimations {
     pub parts: Vec<usize>,
@@ -295,32 +281,15 @@ pub fn take_part_animations(parts: &mut [crate::ScenePart]) -> Vec<PartAnimation
     groups
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Visuals {
-    #[serde(flatten, with = "crate::model_parts")]
-    pub parts: Vec<crate::ScenePart>,
-}
-
-pub fn party_path(snapshot: &mut Snapshot, character: u8, costume: u8) -> Result<String> {
-    ensure!(
-        (1..=9).contains(&character),
-        "invalid party character {character}"
-    );
-    let costumes = snapshot.resolve(PARTY, u32::from(character), Some("mappings.json"))?;
-    snapshot.resolve(&costumes, u32::from(costume), Some("party.json"))
-}
-
 pub fn capture_party(
     snapshot: &mut Snapshot,
-    character: u8,
-    costume: u8,
+    key: &PartyKey,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(crate::battle_victory::document::Selection, Party)> {
     ensure!(!cancelled(), "party preparation cancelled");
-    let path = party_path(snapshot, character, costume)?;
-    let mut definition: PartyDefinition = snapshot.json(&path, JSON_LIMIT)?;
+    let path = key.entry_path();
+    let mut definition = snapshot.capture_resource(key)?;
     crate::library::validate_path(&definition.victory.file)?;
     ensure!(
         !definition.victory.costume.is_empty(),
@@ -343,14 +312,15 @@ pub fn capture_party(
             .all(|clip| !definition.null_motions.contains(&clip.resource_slot)),
         "party motion is both empty and populated in {path}"
     );
-    let wings = if let Some(path) = &definition.wings {
+    let wings = if let Some(key) = &definition.wings {
+        let path = key.entry_path();
         let result =
-            capture_visuals(snapshot, path, diagnostics, cancelled).and_then(|mut parts| {
+            capture_visuals(snapshot, key, diagnostics, cancelled).and_then(|mut parts| {
                 ensure!(parts.len() == 1, "party wings need one model in {path}");
                 Ok(parts.remove(0))
             });
         ensure!(!cancelled(), "party preparation cancelled");
-        diagnostics.attempt(path, result)?
+        diagnostics.attempt(&path, result)?
     } else {
         None
     };
@@ -366,17 +336,18 @@ pub fn capture_party(
 
 fn capture_visuals(
     snapshot: &mut Snapshot,
-    path: &str,
+    key: &crate::field::document::ModelKey,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<crate::ScenePart>> {
     ensure!(!cancelled(), "party model preparation cancelled");
-    let mut model: Visuals = snapshot.json(path, JSON_LIMIT)?;
-    ensure!(!model.parts.is_empty(), "invalid party model in {path}");
-    for part in &mut model.parts {
-        capture_scene(snapshot, path, part, diagnostics, cancelled)?;
+    let path = key.entry_path();
+    let mut parts = snapshot.capture_resource(key)?.parts;
+    ensure!(!parts.is_empty(), "invalid party model in {path}");
+    for part in &mut parts {
+        capture_scene(snapshot, &path, part, diagnostics, cancelled)?;
     }
-    Ok(model.parts)
+    Ok(parts)
 }
 
 /// Capture editable body resources with independently optional images and clips.
@@ -388,43 +359,50 @@ pub(crate) fn capture_scene(
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
+    prepare_scene_mesh(snapshot, path, part, cancelled)?;
+    capture_scene_assets(snapshot, path, part, diagnostics, cancelled)
+}
+
+fn prepare_scene_mesh(
+    snapshot: &mut Snapshot,
+    path: &str,
+    part: &mut crate::ScenePart,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
     ensure!(!cancelled(), "battle model preparation cancelled");
     let mesh = snapshot
         .read(&part.mesh, ASSET_LIMIT)
         .with_context(|| format!("{path} mesh {}", part.mesh))?;
-    part.prepare_bones(&mesh).with_context(|| path.to_owned())?;
+    part.prepare_bones(&mesh).with_context(|| path.to_owned())
+}
+
+fn capture_scene_assets(
+    snapshot: &mut Snapshot,
+    path: &str,
+    part: &mut crate::ScenePart,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
     part.validate(|_| true).with_context(|| path.to_owned())?;
     for texture in &part.textures {
         ensure!(!cancelled(), "battle model preparation cancelled");
         diagnostics.attempt(path, snapshot.read(texture, ASSET_LIMIT))?;
     }
     let mut slots = BTreeSet::new();
-    let mut prepared = Vec::new();
-    let mut named = BTreeMap::new();
-    for clip in &mut part.clips {
+    let mut sources = crate::MotionSources::new();
+    let mut motions = Vec::with_capacity(part.clips.len());
+    for clip in &part.clips {
         ensure!(
             slots.insert((clip.animation_resource, clip.resource_slot)),
             "duplicate battle motion slot in {path}"
         );
         ensure!(!cancelled(), "battle motion preparation cancelled");
-        let result = (|| {
-            let bytes = snapshot.read(&clip.motion, ASSET_LIMIT)?;
-            if !named.contains_key(&clip.motion) {
-                named.insert(
-                    clip.motion.clone(),
-                    crate::animation::NamedMotion::decode(&bytes)?,
-                );
-            }
-            let motion = named[&clip.motion].bind_shared(&part.bone_names, &clip.joints)?;
-            Ok((bytes, motion))
-        })();
-        let result = diagnostics.attempt(&clip.motion, result)?;
-        if let Some((_, motion)) = &result {
-            clip.duration_seconds = motion.duration_frames / crate::animation::FRAME_HZ;
-        }
-        prepared.push(result);
+        let bound = snapshot
+            .read(&clip.motion, ASSET_LIMIT)
+            .and_then(|bytes| clip.bind_captured(bytes, &part.bone_names, &mut sources));
+        motions.push(diagnostics.attempt(&clip.motion, bound)?);
     }
-    part.retain_motions(prepared);
+    part.retain_motions(motions);
     ensure!(!cancelled(), "battle model preparation cancelled");
     Ok(())
 }
