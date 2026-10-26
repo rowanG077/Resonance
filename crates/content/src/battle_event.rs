@@ -17,6 +17,7 @@ pub struct Scene {
     pub messages: Option<String>,
     pub audio: crate::battle_audio::Selection,
     pub actors: BTreeMap<u32, Model>,
+    pub party_actors: BTreeMap<i32, crate::characters::Key>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
