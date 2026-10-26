@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 pub mod document;
 
 pub const GROUP_COUNT: u8 = 54;
-pub const LINEUPS: &str = "battle/victory/lineups.json";
+pub const LINEUPS: &str = "battle/victory/lineups.jsonc";
 
 /// Ground-plane [x, z] positions in foreground order, followed by spectators.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Lineups {
     pub two: [[f32; 2]; 4],
@@ -31,7 +31,7 @@ impl Lineups {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, symphonia_script::AssetSchema)]
 pub struct Performances {
     #[serde(default)]
     pub ordinary: Vec<Ordinary>,
@@ -39,13 +39,13 @@ pub struct Performances {
     pub groups: Vec<Group>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, symphonia_script::AssetSchema)]
 pub struct Ordinary {
-    pub character: u8,
+    pub character: crate::characters::Key,
     /// Named preparation supplies costume identity from the lookup scope.
     /// The editable performance document does not repeat its owner's identity.
     #[serde(skip)]
-    pub costume: Option<u8>,
+    pub costume: Option<crate::costumes::Key>,
     pub selector: u8,
 
     /// Sparse motion clip for this performance.
@@ -57,7 +57,7 @@ pub struct Ordinary {
     pub unsupported_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     Pose {
@@ -79,27 +79,35 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Group {
     pub id: u8,
     /// Playback anchor for the group's recording, which can include several speakers.
-    pub character: u8,
-    pub voice: Option<crate::battle_voice::Sound>,
-    pub participants: Vec<u8>,
+    pub character: crate::characters::Key,
+    pub voice: Option<crate::sound::Key>,
+    pub participants: Vec<crate::characters::Key>,
     /// Restrict selection to this battle leader, independently of the speaker.
-    pub required_leader: Option<u8>,
+    pub required_leader: Option<crate::characters::Key>,
     pub condition: Condition,
     pub selection: SelectionRule,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelectionRule {
-    Encounter { priority: u8, formations: Vec<u16> },
-    Ordinary { priority: u8, gate: RandomGate },
+    Encounter {
+        priority: u8,
+        formations: Vec<crate::battle_rules::FormationKey>,
+    },
+    Ordinary {
+        priority: u8,
+        gate: RandomGate,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct RandomGate {
     pub mask: u16,
     pub accepted: u16,
@@ -125,7 +133,7 @@ impl SelectionRule {
                     && formations
                         .iter()
                         .enumerate()
-                        .all(|(index, id)| *id != 0 && !formations[..index].contains(id)),
+                        .all(|(index, id)| !formations[..index].contains(id)),
                 "invalid victory encounter restrictions"
             ),
             Self::Ordinary { gate, .. } => ensure!(
@@ -152,6 +160,9 @@ impl SelectionRule {
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+    fn formation(id: u16) -> crate::battle_rules::FormationKey {
+        crate::battle_rules::FormationKey::new(format!("battle/formations/test-{id}")).unwrap()
+    }
 
     #[test]
     fn gate_masks_and_overlapping_priorities_are_validated() -> Result<()> {
@@ -189,7 +200,7 @@ mod selection_tests {
                     .is_err()
             );
         }
-        for formations in [vec![], vec![0], vec![31, 31]] {
+        for formations in [vec![], vec![formation(31), formation(31)]] {
             assert!(
                 SelectionRule::Encounter {
                     priority: 0,
@@ -201,7 +212,7 @@ mod selection_tests {
         }
         let encounter = SelectionRule::Encounter {
             priority: 0,
-            formations: vec![31],
+            formations: vec![formation(31)],
         };
         encounter.validate()?;
         assert!(ordinary.conflicts_with(&ordinary));
@@ -209,14 +220,16 @@ mod selection_tests {
         assert!(!encounter.conflicts_with(&ordinary));
         assert!(!encounter.conflicts_with(&SelectionRule::Encounter {
             priority: 0,
-            formations: vec![900]
+            formations: vec![formation(900)]
         }));
         Ok(())
     }
 }
 
 /// Narrative context for a dialogue. Participant availability is checked separately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Condition {
     Always,
@@ -256,14 +269,17 @@ impl Group {
             "invalid victory group identity or participant count"
         );
         ensure!(
-            self.participants.iter().enumerate().all(|(index, id)| {
-                (1..=9).contains(id) && !self.participants[..index].contains(id)
-            }) && self.participants.contains(&self.character),
+            self.participants
+                .iter()
+                .enumerate()
+                .all(|(index, id)| { !self.participants[..index].contains(id) })
+                && self.participants.contains(&self.character),
             "invalid victory group participants"
         );
         ensure!(
             self.required_leader
-                .is_none_or(|id| self.participants.contains(&id)),
+                .as_ref()
+                .is_none_or(|id| self.participants.contains(id)),
             "victory selection leader is not a participant"
         );
         Ok(())
