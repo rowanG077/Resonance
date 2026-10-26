@@ -24,30 +24,32 @@ pub fn selector_name(id: u8) -> Result<&'static str> {
         .copied()
         .context("unknown victory selector")
 }
-pub const GROUPS: &str = "battle/victory/groups.json";
+pub const GROUPS: &str = "battle/victory/groups.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     pub file: String,
     pub costume: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition<C = BTreeMap<String, Performance>, T = Timeline> {
     pub costumes: BTreeMap<String, C>,
     pub timelines: BTreeMap<String, T>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Performance {
     pub motion: String,
     pub timeline: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Timeline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,7 +60,7 @@ pub struct Timeline {
 
 pub fn capture<'a>(
     snapshot: &mut Snapshot,
-    selections: impl IntoIterator<Item = (u8, u8, &'a Selection)>,
+    selections: impl IntoIterator<Item = (crate::characters::Key, crate::costumes::Key, &'a Selection)>,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Performances> {
@@ -66,21 +68,13 @@ pub fn capture<'a>(
     let groups = snapshot.json::<Vec<serde_json::Value>>(GROUPS, JSON_LIMIT);
     let mut result: Performances = Performances::default();
     if let Some(groups) = diagnostics.attempt(GROUPS, groups)? {
-        let mut names: Option<crate::library::Mappings> = None;
         for (index, row) in groups.into_iter().enumerate() {
             ensure!(!cancelled(), "victory preparation cancelled");
             if let Some(group) = diagnostics.attempt(
                 &format!("{GROUPS} row {index}"),
                 serde_json::from_value::<NamedGroup>(row)
                     .map_err(anyhow::Error::from)
-                    .and_then(|row| {
-                        if names.is_none() {
-                            names = Some(
-                                snapshot.json(crate::battle_model::document::PARTY, JSON_LIMIT)?,
-                            );
-                        }
-                        row.prepare(names.as_ref().unwrap())
-                    }),
+                    .and_then(NamedGroup::prepare),
             )? {
                 result.groups.push(group);
             }
@@ -91,16 +85,14 @@ pub fn capture<'a>(
         let path = &selection.file;
         ensure!(!cancelled(), "victory preparation cancelled");
         ensure!(
-            (1..=9).contains(&character) && selected.insert((character, costume)),
+            selected.insert((character.clone(), costume.clone())),
             "invalid or duplicate victory owner"
         );
         // Decode only the selected costume and each selected timeline. A broken
         // unused costume must not suppress another costume's celebrations.
-        let definition =
-            snapshot.json::<Definition<serde_json::Value, serde_json::Value>>(path, JSON_LIMIT);
-        let Some(mut definition) = diagnostics.attempt(path, definition)? else {
-            continue;
-        };
+        let mut definition = snapshot
+            .json::<Definition<serde_json::Value, serde_json::Value>>(path, JSON_LIMIT)
+            .with_context(|| format!("selected victory {path}"))?;
         let performances = (|| -> Result<BTreeMap<String, serde_json::Value>> {
             let value = definition
                 .costumes
@@ -109,9 +101,7 @@ pub fn capture<'a>(
             Ok(serde_json::from_value(value)?)
         })();
         let owner = format!("{path} costume {}", selection.costume);
-        let Some(performances) = diagnostics.attempt(&owner, performances)? else {
-            continue;
-        };
+        let performances = performances.with_context(|| owner.clone())?;
         let mut performances: Vec<_> = performances.into_iter().collect();
         performances.sort_by_key(|(key, _)| {
             SELECTORS
@@ -121,7 +111,7 @@ pub fn capture<'a>(
         });
         for (key, value) in performances {
             ensure!(!cancelled(), "victory preparation cancelled");
-            let captured = (|| {
+            let captured = (|| -> Result<Ordinary> {
                 let selector = SELECTORS
                     .iter()
                     .position(|&name| name == key)
@@ -139,19 +129,17 @@ pub fn capture<'a>(
                 )?;
                 snapshot.read(&performance.motion, ASSET_LIMIT)?;
                 Ok(Ordinary {
-                    character,
-                    costume: Some(costume),
+                    character: character.clone(),
+                    costume: Some(costume.clone()),
                     selector,
                     motion: performance.motion,
                     timeline: timeline.events,
                     unsupported_reason: timeline.unsupported_reason,
                 })
             })();
-            if let Some(row) =
-                diagnostics.attempt(&format!("{owner} performance {key}"), captured)?
-            {
-                result.ordinary.push(row);
-            }
+            result
+                .ordinary
+                .push(captured.with_context(|| format!("{owner} performance {key}"))?);
         }
     }
     ensure!(!cancelled(), "victory preparation cancelled");

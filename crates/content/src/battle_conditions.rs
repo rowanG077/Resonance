@@ -2,7 +2,19 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Condition {
     AccuracyDown,
@@ -99,7 +111,8 @@ const ALL: &[Condition] = &[
 ];
 
 /// Compact storage with a named, order-independent asset representation.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, symphonia_script::AssetSchema)]
+#[asset_schema(as = "Vec<Condition>")]
 pub struct ConditionSet(u64);
 
 impl ConditionSet {
