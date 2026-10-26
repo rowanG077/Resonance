@@ -1,59 +1,103 @@
-//! Character-owned settings and shared battle policies in one editable document.
+//! Character-owned profiles and genuinely shared battle policies.
 use crate::{
     battle_action::{ActionPose, TargetPolicy},
     battle_profile as profile,
-    battle_voice::{Sound, TimedVoice},
-    library::Mappings,
+    resources::{Key, Resource},
+    sound,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-const TARGET_CHOICES: [&str; 8] = [
-    "attack-close",
-    "attack-far",
-    "attack-same",
-    "scatter",
-    "aim-high",
-    "block-magic",
-    "reduce",
-    "protect-friend",
-];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub type ProfileKey = Key<Character>;
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Party {
-    pub normal_attacks: String,
-    pub martial_attacks: String,
-    pub characters: BTreeMap<String, Character>,
     pub technique_strategies: BTreeMap<TechniqueStrategy, Limits>,
-    pub target_strategies: BTreeMap<String, TargetPolicy>,
+    pub target_strategies: BTreeMap<TargetPolicy, TargetPolicy>,
     pub companion_positioning: profile::CompanionPositioning,
     pub companion_normal_selection: profile::CompanionNormalSelection,
     pub entry: profile::Entry,
-    pub death_voice_pairs: Vec<[String; 2]>,
-    pub elemental_contact_sounds: ContactSounds,
+    pub death_voice_pairs: Vec<[crate::characters::Key; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_voice: Option<AffinityVoice>,
+    pub elemental_contact_sounds: ContactSounds<sound::Key>,
     pub lethal_rescue_names: RescueNames,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AffinityVoice {
+    pub center: crate::characters::Key,
+    /// Order breaks equal-affinity ties.
+    pub among: Vec<crate::characters::Key>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Character {
-    pub profile: profile::Profile,
+    pub profile: profile::Profile<sound::Key>,
     pub body_collider: profile::StandingCollider,
     pub default_strategy: Strategy,
+    pub normal_attacks: BTreeMap<crate::battle_normal::document::Role, Normal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chant_sequence: Vec<(u16, ActionPose)>,
-    pub casting_voices: CastingVoices,
-    pub contact_sound: u16,
+    pub casting_voices: profile::VoicePolicy<sound::Key, crate::arte::document::Key>,
+    pub contact_sound: sound::Key,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overlimit_voice: Option<Sound>,
+    pub overlimit_voice: Option<sound::Key>,
     pub item_use_offset: [f32; 3],
 }
-
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Normal {
+    pub action: crate::action::Key,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub continuation: crate::battle_normal::document::Choices,
+    pub reach: [u16; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_retry_at: Option<u16>,
+}
+impl Resource for Character {
+    const FAMILY: &'static str = "battle-profile";
+    const ROOT: &'static str = "battle/profiles";
+    const ENTRY: &'static str = "profile.jsonc";
+    fn validate(&self) -> Result<()> {
+        self.body_collider.validate()?;
+        ensure!(
+            crate::battle_normal::document::Role::ALL
+                .iter()
+                .all(|role| self.normal_attacks.contains_key(role)),
+            "battle profile requires every directional normal role"
+        );
+        ensure!(
+            self.item_use_offset.iter().all(|v| v.is_finite()),
+            "invalid item-use offset"
+        );
+        Ok(())
+    }
+    fn validate_links(&self, owner: &ProfileKey, library: &crate::library::Library) -> Result<()> {
+        crate::resources::property(
+            "$[\"contact_sound\"]",
+            sound::require_role(library, &self.contact_sound, sound::Role::Effect),
+        )?;
+        for (role, normal) in &self.normal_attacks {
+            let action = library
+                .catalogue::<crate::action::Definition>()?
+                .get(&normal.action)?;
+            ensure!(
+                matches!(
+                    action.execution,
+                    crate::action::Execution::Martial(_)
+                        | crate::action::Execution::NativeNormal { .. }
+                ),
+                "profile {owner} normal {role:?} requires a martial action"
+            );
+        }
+        Ok(())
+    }
+}
 use crate::strategy::{PositionStrategy, TechniqueStrategy};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Strategy {
     pub target: TargetPolicy,
@@ -62,7 +106,7 @@ pub struct Strategy {
 }
 
 impl Strategy {
-    fn from_ids([target, techniques, position]: [u8; 3]) -> Result<Self> {
+    pub fn from_ids([target, techniques, position]: [u8; 3]) -> Result<Self> {
         ensure!(
             (1..=8).contains(&target),
             "invalid party targeting strategy"
@@ -74,7 +118,7 @@ impl Strategy {
         })
     }
 
-    fn ids(self) -> Result<[u8; 3]> {
+    pub fn choices(self) -> Result<[u8; 3]> {
         let target = match self.target {
             TargetPolicy::Nearest => 1,
             TargetPolicy::Farthest => 2,
@@ -93,21 +137,21 @@ impl Strategy {
 pub use profile::CompanionLimits as Limits;
 
 /// Eight element-specific contact cues; neutral contacts belong to each character.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ContactSounds {
-    pub water: u8,
-    pub wind: u8,
-    pub fire: u8,
-    pub earth: u8,
-    pub lightning: u8,
-    pub ice: u8,
-    pub light: u8,
-    pub darkness: u8,
+pub struct ContactSounds<A = u8> {
+    pub water: A,
+    pub wind: A,
+    pub fire: A,
+    pub earth: A,
+    pub lightning: A,
+    pub ice: A,
+    pub light: A,
+    pub darkness: A,
 }
 
-impl From<[u8; 8]> for ContactSounds {
-    fn from([water, wind, fire, earth, lightning, ice, light, darkness]: [u8; 8]) -> Self {
+impl<A> From<[A; 8]> for ContactSounds<A> {
+    fn from([water, wind, fire, earth, lightning, ice, light, darkness]: [A; 8]) -> Self {
         Self {
             water,
             wind,
@@ -121,8 +165,8 @@ impl From<[u8; 8]> for ContactSounds {
     }
 }
 
-impl From<ContactSounds> for [u8; 8] {
-    fn from(v: ContactSounds) -> Self {
+impl<A> From<ContactSounds<A>> for [A; 8] {
+    fn from(v: ContactSounds<A>) -> Self {
         [
             v.water,
             v.wind,
@@ -136,7 +180,7 @@ impl From<ContactSounds> for [u8; 8] {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RescueNames {
     pub angel_tear: String,
@@ -178,263 +222,52 @@ impl From<RescueNames> for [String; 5] {
     }
 }
 
-/// One fallback belongs to the caster. Only techniques with a different
-/// fallback declare an override; no recursive includes or patch language.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CastingVoices {
-    pub fallback: TimedVoice,
-    pub default: VoiceSequence,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub techniques: BTreeMap<u16, VoiceSequence>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VoiceSequence {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chant: Option<Sound>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub chant_ticks: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub self_chant: Option<Sound>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<Sound>,
-    /// An explicit {"sound":null,"ticks":0} disables the shared fallback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<TimedVoice>,
-}
-
-impl VoiceSequence {
-    fn from_sequence(v: profile::VoiceSequence, shared: TimedVoice) -> Self {
-        let fallback = TimedVoice {
-            sound: v.fallback,
-            ticks: v.fallback_ticks,
-        };
-        Self {
-            chant: v.chant,
-            chant_ticks: v.chant_ticks,
-            self_chant: v.self_chant,
-            release: v.release,
-            fallback: (fallback != shared).then_some(fallback),
-        }
-    }
-
-    fn prepare(self, shared: TimedVoice) -> profile::VoiceSequence {
-        let fallback = self.fallback.unwrap_or(shared);
-        profile::VoiceSequence {
-            chant: self.chant,
-            chant_ticks: self.chant_ticks,
-            self_chant: self.self_chant,
-            release: self.release,
-            fallback: fallback.sound,
-            fallback_ticks: fallback.ticks,
-        }
-    }
-}
-
-impl From<profile::VoicePolicy> for CastingVoices {
-    fn from(v: profile::VoicePolicy) -> Self {
-        let fallback = TimedVoice {
-            sound: v.default.fallback,
-            ticks: v.default.fallback_ticks,
-        };
-        Self {
-            fallback,
-            default: VoiceSequence::from_sequence(v.default, fallback),
-            techniques: v
-                .techniques
-                .into_iter()
-                .map(|(id, sequence)| (id, VoiceSequence::from_sequence(sequence, fallback)))
-                .collect(),
-        }
-    }
-}
-
-impl From<CastingVoices> for profile::VoicePolicy {
-    fn from(v: CastingVoices) -> Self {
-        Self {
-            default: v.default.prepare(v.fallback),
-            techniques: v
-                .techniques
-                .into_iter()
-                .map(|(id, sequence)| (id, sequence.prepare(v.fallback)))
-                .collect(),
-        }
-    }
-}
-
-fn names(mappings: &Mappings) -> Result<[&str; 9]> {
-    ensure!(
-        mappings.iter().map(|(id, _)| id).eq(1..=9),
-        "party rules require character mappings 1 through 9"
-    );
-    let names = std::array::from_fn(|i| mappings.target(i as u32 + 1).unwrap());
-    ensure!(
-        names
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            == 9,
-        "party rule names must identify distinct characters"
-    );
-    Ok(names)
-}
-
 impl Party {
-    pub fn from_table(
-        value: profile::Table,
-        normal_attacks: String,
-        martial_attacks: String,
-        mappings: &Mappings,
-    ) -> Result<Self> {
-        let names = names(mappings)?;
+    pub fn validate(&self) -> Result<()> {
+        self.companion_positioning.validate()?;
+        self.companion_normal_selection.validate()?;
         ensure!(
-            value.records.len() == 9 && value.voice_sequences.len() == 9,
-            "party rules require nine profiles and casting policies"
+            TechniqueStrategy::ALL
+                .iter()
+                .all(|key| self.technique_strategies.contains_key(key)),
+            "party strategies require every technique policy"
         );
+        for value in self.technique_strategies.values() {
+            value.validate()?;
+        }
         ensure!(
-            value.chant_sequences.keys().all(|id| (1..=9).contains(id)),
-            "chant sequence refers to an unknown character"
+            TargetPolicy::PARTY.iter().all(|key| self
+                .target_strategies
+                .get(key)
+                .is_some_and(|v| TargetPolicy::PARTY.contains(v))),
+            "party strategies require all living-opponent handlers"
         );
-        let mut characters = BTreeMap::new();
-        for (i, (profile, casting)) in value
-            .records
-            .into_iter()
-            .zip(value.voice_sequences)
-            .enumerate()
-        {
-            let row = Character {
-                profile,
-                body_collider: value.body_colliders[i],
-                default_strategy: Strategy::from_ids(value.default_strategy[i])?,
-                chant_sequence: value
-                    .chant_sequences
-                    .get(&(i as u8 + 1))
-                    .cloned()
-                    .unwrap_or_default(),
-                casting_voices: casting.into(),
-                contact_sound: value.contact_sounds.party[i],
-                overlimit_voice: value.overlimit_voices[i],
-                item_use_offset: value.item_use_offsets[i],
-            };
+        Ok(())
+    }
+    pub fn validate_links(&self, path: &str, library: &crate::library::Library) -> Result<()> {
+        self.validate()?;
+        for key in <[sound::Key; 8]>::from(self.elemental_contact_sounds.clone()) {
+            for property in
+                library.reference_properties(path, &key, "$[\"elemental_contact_sounds\"]")
+            {
+                crate::resources::property(
+                    property,
+                    crate::sound::require_role(library, &key, sound::Role::Effect),
+                )?;
+            }
+        }
+        if let Some(policy) = &self.affinity_voice {
             ensure!(
-                characters.insert(names[i].to_owned(), row).is_none(),
-                "duplicate character name"
+                !policy.among.contains(&policy.center)
+                    && policy
+                        .among
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == policy.among.len(),
+                "affinity voice cohort must contain distinct characters apart from its center"
             );
         }
-        let name = |id: u8| -> Result<String> { Ok(mappings.target(u32::from(id))?.to_owned()) };
-        Ok(Self {
-            normal_attacks,
-            martial_attacks,
-            characters,
-            technique_strategies: TechniqueStrategy::ALL
-                .into_iter()
-                .map(|strategy| (strategy, value.companion_policy[strategy as usize]))
-                .collect(),
-            target_strategies: TARGET_CHOICES
-                .into_iter()
-                .zip(value.target_strategies)
-                .map(|(name, handler)| (name.to_owned(), handler))
-                .collect(),
-            companion_positioning: value.companion_positioning,
-            companion_normal_selection: value.companion_normal_selection,
-            entry: value.entry,
-            death_voice_pairs: value
-                .death_voice_pairs
-                .into_iter()
-                .map(|[victim, recipient]| Ok([name(victim)?, name(recipient)?]))
-                .collect::<Result<_>>()?,
-            elemental_contact_sounds: value.contact_sounds.elements.into(),
-            lethal_rescue_names: value.lethal_rescue_names.into(),
-        })
-    }
-
-    pub fn prepare(
-        self,
-        mappings: &Mappings,
-        normal_attacks: Vec<[crate::battle_normal::Attack; 7]>,
-        martial_attacks: crate::battle_martial::Catalogue,
-    ) -> Result<profile::Table> {
-        let names = names(mappings)?;
-        let rows = names
-            .map(|name| {
-                self.characters
-                    .get(name)
-                    .with_context(|| format!("missing party rules for {name}"))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            self.target_strategies.len() == TARGET_CHOICES.len(),
-            "strategy needs eight target handlers"
-        );
-        let target_strategies = TARGET_CHOICES
-            .map(|name| {
-                self.target_strategies
-                    .get(name)
-                    .copied()
-                    .with_context(|| format!("missing target strategy {name}"))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .try_into()
-            .unwrap();
-        let mut companion_policy = [Limits::default(); 9];
-        for choice in TechniqueStrategy::ALL {
-            let limits = self
-                .technique_strategies
-                .get(&choice)
-                .context("missing technique strategy")?;
-            companion_policy[choice as usize] = *limits;
-        }
-        let id = |name: &str| -> Result<u8> {
-            names
-                .iter()
-                .position(|entry| *entry == name)
-                .map(|i| i as u8 + 1)
-                .with_context(|| format!("unmapped death-voice character {name}"))
-        };
-        let table = profile::Table {
-            target_strategies,
-            normal_attacks,
-            martial_attacks,
-            body_colliders: std::array::from_fn(|i| rows[i].body_collider),
-            default_strategy: rows
-                .iter()
-                .map(|row| row.default_strategy.ids())
-                .collect::<Result<Vec<_>>>()?
-                .try_into()
-                .unwrap(),
-            companion_policy,
-            companion_positioning: self.companion_positioning,
-            companion_normal_selection: self.companion_normal_selection,
-            entry: self.entry,
-            chant_sequences: rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| !row.chant_sequence.is_empty())
-                .map(|(i, row)| (i as u8 + 1, row.chant_sequence.clone()))
-                .collect(),
-            voice_sequences: rows
-                .iter()
-                .map(|row| row.casting_voices.clone().into())
-                .collect(),
-            death_voice_pairs: self
-                .death_voice_pairs
-                .into_iter()
-                .map(|[victim, recipient]| Ok([id(&victim)?, id(&recipient)?]))
-                .collect::<Result<_>>()?,
-            contact_sounds: profile::ContactSounds {
-                party: std::array::from_fn(|i| rows[i].contact_sound),
-                elements: self.elemental_contact_sounds.into(),
-            },
-            overlimit_voices: std::array::from_fn(|i| rows[i].overlimit_voice),
-            item_use_offsets: std::array::from_fn(|i| rows[i].item_use_offset),
-            records: rows.iter().map(|row| row.profile.clone()).collect(),
-            lethal_rescue_names: self.lethal_rescue_names.into(),
-        };
-        table.validate()?;
-        Ok(table)
+        Ok(())
     }
 }

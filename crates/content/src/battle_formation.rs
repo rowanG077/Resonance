@@ -2,26 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-pub const PATH: &str = "battle/formations.json";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Formations {
-    pub records: Vec<Formation>,
-    pub pools: Vec<Vec<WeightedFormation>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WeightedFormation {
-    pub formation: u16,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct WeightedFormation<F = u16> {
+    pub formation: F,
     pub weight: u16,
-}
-
-/// Declared resources include reserves with no initial actor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Formation {
-    pub settings: Settings,
-    pub resources: Vec<Resource>,
-    pub actors: Vec<Actor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,102 +16,90 @@ pub struct Settings {
     pub escape_restricted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Resource {
-    pub enemy: u16,
-    pub hidden_name: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Actor {
-    pub resource: u8,
-    pub variant: u8,
-    /// Persistent row of the enemy's body atlas, independent of facial animation.
-    #[serde(default)]
-    pub texture_variant: u8,
-    /// Select an alternate package for the first carried weapon.
-    #[serde(default)]
-    pub weapon_variant: u8,
-    pub position: Option<[i16; 2]>,
-    pub unsupported_reason: Option<String>,
-}
-
-impl Formation {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.actors
-                .iter()
-                .all(|actor| usize::from(actor.resource) < self.resources.len()),
-            "formation refers to a missing enemy slot"
-        );
-        Ok(())
-    }
-}
-
-impl Formations {
-    pub fn select(&self, pool: u16, random: u32) -> Result<u16> {
-        let entries = self
-            .pools
-            .get(usize::from(pool))
-            .context("unknown encounter pool")?;
-        let total: u32 = entries.iter().map(|entry| u32::from(entry.weight)).sum();
-        ensure!(total > 0, "empty encounter pool {pool}");
-        let mut choice = random % total;
-        for entry in entries {
-            if choice < u32::from(entry.weight) {
-                return Ok(entry.formation);
-            }
-            choice -= u32::from(entry.weight);
+pub fn select<F: Clone>(entries: &[WeightedFormation<F>], random: u32) -> Result<F> {
+    let total = entries.iter().try_fold(0u32, |total, entry| {
+        total
+            .checked_add(u32::from(entry.weight))
+            .context("encounter weights overflow")
+    })?;
+    ensure!(total > 0, "empty encounter pool");
+    let mut choice = random % total;
+    for entry in entries {
+        if choice < u32::from(entry.weight) {
+            return Ok(entry.formation.clone());
         }
-        unreachable!("choice is bounded by the total weight")
+        choice -= u32::from(entry.weight);
     }
-
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.records.is_empty() && self.records.len() <= usize::from(u16::MAX) + 1,
-            "invalid formation catalogue"
-        );
-        for record in &self.records {
-            record.validate()?;
-        }
-        for pool in &self.pools {
-            ensure!(
-                !pool.is_empty()
-                    && pool.iter().all(|entry| entry.weight > 0
-                        && usize::from(entry.formation) < self.records.len()),
-                "invalid encounter pool"
-            );
-        }
-        Ok(())
-    }
+    unreachable!("choice is bounded by the total weight")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::WeightedFormation;
+    use crate::battle_rules::{FormationKey, FormationPool, PoolKey};
 
     #[test]
-    fn weighted_encounters_use_the_actual_total_and_reject_empty_pools() {
-        let table = Formations {
-            records: vec![],
-            pools: vec![
-                vec![
+    fn capacity_counts_distinct_enemy_and_hidden_name_pairs() -> anyhow::Result<()> {
+        use crate::{
+            battle_enemy::document::Key,
+            battle_rules::{Formation, FormationReserve},
+            resources::Resource,
+        };
+        let mut formation: Formation = serde_json::from_str(r#"{"actors":[]}"#)?;
+        for i in 0..256 {
+            formation.reserves.push(FormationReserve {
+                enemy: Key::new(format!("battle/enemies/enemy-{i}"))?,
+                hidden_name: false,
+            });
+        }
+        formation.reserves.push(formation.reserves[0].clone());
+        assert_eq!(formation.slots()?.resources.len(), 256);
+        formation.reserves.last_mut().unwrap().hidden_name = true;
+        assert!(
+            formation
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("too many formation resource slots")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn weighted_encounters_use_the_actual_total_and_reject_empty_pools() -> anyhow::Result<()> {
+        let seven = FormationKey::new("battle/formations/seven")?;
+        let nine = FormationKey::new("battle/formations/nine")?;
+        let weighted = PoolKey::new("battle/encounter-pools/weighted")?;
+        let empty = PoolKey::new("battle/encounter-pools/empty")?;
+        let pools = crate::resources::Catalogue::new([(
+            weighted.clone(),
+            FormationPool {
+                choices: vec![
                     WeightedFormation {
-                        formation: 7,
+                        formation: seven.clone(),
                         weight: 60,
                     },
                     WeightedFormation {
-                        formation: 9,
+                        formation: nine.clone(),
                         weight: 50,
                     },
                 ],
-                vec![],
-            ],
-        };
-        for (random, formation) in [(0, 7), (59, 7), (60, 9), (109, 9), (110, 7)] {
-            assert_eq!(table.select(0, random).unwrap(), formation);
+            },
+        )])?;
+        for (draw, formation) in [
+            (0, &seven),
+            (59, &seven),
+            (60, &nine),
+            (109, &nine),
+            (110, &seven),
+        ] {
+            assert_eq!(&pools.get(&weighted)?.select(draw)?, formation);
         }
-        assert!(table.select(1, 0).is_err());
-        assert!(table.select(2, 0).is_err());
+        let empty_pool = FormationPool { choices: vec![] };
+        assert!(empty_pool.select(0).is_err());
+        assert!(crate::resources::Catalogue::new([(empty, empty_pool)]).is_err());
+        let missing = PoolKey::new("battle/encounter-pools/missing")?;
+        assert!(pools.get(&missing).and_then(|pool| pool.select(0)).is_err());
+        Ok(())
     }
 }
