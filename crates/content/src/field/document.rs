@@ -10,9 +10,10 @@ use std::sync::Arc;
 mod actors;
 mod common;
 pub use actors::{
-    ANIMATIONS, Actor, Actors, AnimationBinding, AnimationJoint, AnimationMappings,
-    AnimationTarget, JOINT_MAPPINGS, MODEL_GROUPS, MODELS, ModelAlias, ModelBinding, ModelMappings,
-    ModelTarget, SharedAnimationBinding, SharedBankBindings,
+    ANIMATION_BINDINGS, ANIMATIONS, Actor, Actors, AnimationBinding, AnimationJoint,
+    AnimationMappings, AnimationTarget, JOINT_MAPPINGS, MODEL_GROUPS, MODELS, ModelBinding,
+    ModelGroup, ModelMappings, ResourceSelection, STANDALONE_MODELS, SharedAnimationBinding,
+    SharedBankBindings,
 };
 pub use common::Common;
 
@@ -21,18 +22,20 @@ pub use common::Common;
 /// Every lookup uses the same effective content view and captured input bytes.
 pub fn capture_scene(
     snapshot: &mut crate::library::Snapshot,
-    id: u32,
+    key: &Key,
     cancelled: impl Fn() -> bool,
 ) -> Result<(Definition, FieldAssets)> {
-    let definition = Definition::read(snapshot, id)?;
-    let field = definition.capture_scene(snapshot, id, cancelled, None, &mut |_, _| Ok(()))?;
+    let definition = Definition::read(snapshot, key)?;
+    let field = definition.capture_scene(snapshot, key, cancelled, None, &mut |_, _| Ok(()))?;
     Ok((definition, field))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<String>,
     pub scene: String,
@@ -46,13 +49,113 @@ pub struct Definition {
     pub audio: crate::field_audio::document::Definition,
     /// All declared movie choices, independent of the current story branch.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub movies: BTreeSet<u32>,
+    pub movies: BTreeSet<crate::movie::Key>,
+    #[serde(default, skip_serializing_if = "RingScenery::is_none")]
+    pub ring_scenery: RingScenery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battle_music: Option<crate::music::Key>,
+}
+
+/// A field-local task compiled from the same captured script modules as its services.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntryTask {
+    pub module: String,
+    pub task: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<symphonia_script::authored::ScriptValue>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub on: EntryWhen,
+}
+
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryWhen {
+    #[default]
+    Arrival,
+    Entry,
+}
+
+impl EntryTask {
+    fn validate(&self) -> Result<()> {
+        let identifier = |name: &str| {
+            let mut bytes = name.bytes();
+            bytes
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        };
+        ensure!(
+            self.module.split("::").all(identifier),
+            "invalid field entry module"
+        );
+        ensure!(identifier(&self.task), "invalid field entry task");
+        Ok(())
+    }
+}
+
+pub type Key = crate::resources::Key<Definition>;
+pub type Catalogue = crate::resources::Catalogue<Definition>;
+pub type ModelKey = crate::resources::Key<Model>;
+
+impl crate::resources::Resource for Definition {
+    const FAMILY: &'static str = "field";
+    const ROOT: &'static str = "fields";
+    const ENTRY: &'static str = "field.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.script.ends_with(".sym"),
+            "field script must be SymphoniaScript source"
+        );
+        for path in self.references() {
+            validate_path(path)?;
+        }
+        if let Some(entry) = &self.entry {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+        self.audio.validate_links(library, &owner.entry_path())?;
+        if let Some(entry) = &self.entry {
+            for (index, argument) in entry.arguments.iter().enumerate() {
+                if let Some(asset) = argument.asset_ref() {
+                    crate::resources::property(
+                        format!("$[\"entry\"][\"arguments\"][{index}]"),
+                        library.validate_asset(asset),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl crate::resources::Resource for Model {
+    const FAMILY: &'static str = "field_model";
+    const ROOT: &'static str = "models/field";
+    const ENTRY: &'static str = "model.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        Model::validate_definition(self)
+    }
 }
 
 impl Definition {
-    pub fn read(snapshot: &mut crate::library::Snapshot, id: u32) -> Result<Self> {
-        let path = snapshot.field(id)?;
-        snapshot.json(&path, 1024 * 1024)
+    pub fn read(snapshot: &mut crate::library::Snapshot, key: &Key) -> Result<Self> {
+        snapshot.capture_resource(key)
     }
 
     /// Capture scene dependencies from a definition read from this snapshot.
@@ -61,19 +164,22 @@ impl Definition {
     pub fn capture_scene(
         &self,
         snapshot: &mut crate::library::Snapshot,
-        id: u32,
+        key: &Key,
         cancelled: impl Fn() -> bool,
         common: Option<&Common>,
-        captured: &mut dyn FnMut(&crate::library::Snapshot, &FieldAssets) -> Result<()>,
+        captured: &mut dyn FnMut(&mut crate::library::Snapshot, &mut FieldAssets) -> Result<()>,
     ) -> Result<FieldAssets> {
         ensure!(!cancelled(), "field preparation cancelled");
         if let Some(common) = common {
             common.prune();
         }
-        let path = snapshot.field(id)?;
+        let path = key.entry_path();
+        crate::scenario::capture(snapshot, &self.script, &cancelled)?;
+        let namespace = snapshot.library().clone();
         let mut field = self
             .assemble_documents(
-                id,
+                key,
+                &namespace,
                 |path| {
                     ensure!(!cancelled(), "field preparation cancelled");
                     snapshot.read(path, 64 * 1024 * 1024)
@@ -97,7 +203,7 @@ impl Definition {
             }
         }
         snapshot.read(&field.toon_ramp, 64 * 1024 * 1024)?;
-        captured(snapshot, &field)?;
+        captured(snapshot, &mut field)?;
         let mut read = |path: &str| {
             ensure!(!cancelled(), "field preparation cancelled");
             snapshot.read(path, 64 * 1024 * 1024)
@@ -112,14 +218,14 @@ impl Definition {
             common,
             &mut Motions::new(),
         )?;
-        field.validate().with_context(|| format!("field {id}"))?;
+        field.validate().with_context(|| format!("field {key}"))?;
         for resource in self.references().chain(field.references()) {
             read(resource).with_context(|| format!("referenced by {path}"))?;
         }
-        let settings = Common::settings(&read(&field.effects)?, common)
-            .with_context(|| format!("decode {}", field.effects))?;
-        let effects = &settings.effects;
-        Common::validate_effects(&settings, common).with_context(|| field.effects.clone())?;
+        read(&field.effects)?;
+        let effects = &namespace
+            .document::<settings::Settings>(&field.effects)?
+            .effects;
         for texture in effects.references() {
             read(texture).with_context(|| format!("referenced by {}", field.effects))?;
         }
@@ -170,20 +276,18 @@ impl Definition {
     }
 
     pub fn validate(&self) -> Result<()> {
-        for path in self.references() {
-            validate_path(path)?;
-        }
-        Ok(())
+        crate::resources::Resource::validate(self)
     }
 
     /// The caller supplies captured bytes, so assembly and validation cannot
     /// observe different versions of a resource within this preparation.
     pub fn assemble(
         &self,
-        map_id: u32,
+        key: &Key,
+        namespace: &crate::library::Library,
         mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
     ) -> Result<FieldAssets> {
-        let mut field = self.assemble_documents(map_id, &mut read, None)?;
+        let mut field = self.assemble_documents(key, namespace, &mut read, None)?;
         prepare_clips(
             field
                 .parts
@@ -194,9 +298,7 @@ impl Definition {
             None,
             &mut Motions::new(),
         )?;
-        field
-            .validate()
-            .with_context(|| format!("field {map_id}"))?;
+        field.validate().with_context(|| format!("field {key}"))?;
         Ok(field)
     }
 
@@ -205,7 +307,8 @@ impl Definition {
     /// durations and performs final field validation before using the result.
     pub(crate) fn assemble_documents(
         &self,
-        map_id: u32,
+        key: &Key,
+        namespace: &crate::library::Library,
         mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
         common: Option<&Common>,
     ) -> Result<FieldAssets> {
@@ -228,16 +331,16 @@ impl Definition {
         let bindings: Actors = json(&mut read, &self.actors)?;
         let dynamic_resources = bindings.dynamic_resources;
         let local_resources = bindings.local_resources.clone();
-        let actors = bindings
-            .assemble(&mut read, common)
+        let (actors, model_bindings) = bindings
+            .assemble(namespace, &mut read, common)
             .with_context(|| self.actors.clone())?;
-        let shared = Common::settings(&read(&scene.effects)?, common)
-            .with_context(|| format!("decode {}", scene.effects))?;
+        read(&scene.effects)?;
+        let shared = namespace.document::<settings::Settings>(&scene.effects)?;
         let particles = shared.resolve_particles(scene.particles);
         let save_point = scene.save_point.unwrap_or_else(|| {
             if actors
                 .iter()
-                .any(|actor| actor.resource == SAVE_POINT_RESOURCE)
+                .any(|actor| actor.native_resource == Some(SAVE_POINT_RESOURCE))
             {
                 shared.save_point.clone()
             } else {
@@ -245,8 +348,13 @@ impl Definition {
             }
         });
         let field = FieldAssets {
-            joint_mappings: Common::joints(&read(JOINT_MAPPINGS)?, common)?,
-            map_id,
+            joint_mappings: {
+                read(JOINT_MAPPINGS)?;
+                namespace.document_arc(JOINT_MAPPINGS)?
+            },
+            key: key.clone(),
+            ring_scenery: self.ring_scenery,
+            battle_music: self.battle_music.clone(),
             script: self.script.clone(),
             messages: self.messages.clone(),
             parts: scene.parts,
@@ -270,6 +378,7 @@ impl Definition {
                 .collect::<Result<_>>()?,
             texture_animations: scene.texture_animations,
             actors,
+            model_bindings,
             dynamic_resources,
             local_resources,
             unbound_geometry: scene.unbound_geometry,
@@ -424,17 +533,12 @@ fn prepare_clips<'a>(
         }
     }
     for ((part, prepared), sources) in parts.into_iter().zip(results).zip(sources) {
-        for (clip, motion) in part.clips.iter_mut().zip(&prepared) {
-            if let Some((_, motion)) = motion {
-                clip.duration_seconds = motion.duration_frames / crate::animation::FRAME_HZ;
-            }
-        }
         part.retain_motions_with_sources(prepared, sources);
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub parts: Vec<ScenePart>,
@@ -466,16 +570,24 @@ pub struct Scene {
     pub save_point: Option<settings::SavePointText>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Collision {
     pub ground: Vec<CollisionGroup>,
     pub regions: Vec<CollisionGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<crate::characters::Key>,
+    /// Explicit original-model provenance for native face/accessory recipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_resource: Option<u32>,
+    /// Service roles select an actual motion declared on this model's primary part.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_motions: BTreeMap<ServiceMotion, ServiceMotionBinding>,
     #[serde(flatten, with = "crate::model_parts")]
     pub parts: Vec<ScenePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,11 +625,38 @@ impl Model {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_definition()?;
         for part in &self.parts {
             part.validate(|_| true)?;
         }
+        Ok(())
+    }
+
+    pub fn validate_definition(&self) -> Result<()> {
+        for part in &self.parts {
+            part.validate_definition(|_| true)?;
+        }
         if let Some(path) = &self.collision {
             validate_path(path)?;
+        }
+        for (role, binding) in &self.service_motions {
+            crate::resources::property(
+                format!("$[\"service_motions\"][{}]", serde_json::to_string(role)?),
+                (|| -> Result<()> {
+                    validate_path(&binding.motion)?;
+                    ensure!(
+                        self.parts.first().is_some_and(|part| part
+                            .clips
+                            .iter()
+                            .filter(|clip| clip.motion == binding.motion
+                                && clip.resource_slot == binding.slot)
+                            .count()
+                            == 1),
+                        "service motion must select one primary clip: {binding:?}"
+                    );
+                    Ok(())
+                })(),
+            )?;
         }
         Ok(())
     }
@@ -526,67 +665,10 @@ impl Model {
 #[cfg(test)]
 mod visibility_tests;
 
-/// Split a prepared field without changing any geometry, timing or gameplay data.
-/// Publication supplies semantic paths and decides which model owners are shared.
-pub fn split(
-    mut field: FieldAssets,
-    camera_tracks: BTreeMap<u32, String>,
-    shared: &settings::Settings,
-) -> Result<(Scene, Collision, Vec<ActorAssets>)> {
-    let text = settings::SavePointText::from_field(&field);
-    let expected_text = if field
-        .actors
-        .iter()
-        .any(|actor| actor.resource == SAVE_POINT_RESOURCE)
-    {
-        shared.save_point.clone()
-    } else {
-        settings::SavePointText::default()
-    };
-    let particles = if field.particles == shared.resolve_particles(None) {
-        None
-    } else {
-        for recipe in field.particles.values_mut() {
-            if recipe.palette == shared.effects.palette {
-                recipe.palette.clear();
-            }
-        }
-        Some(field.particles)
-    };
-    let scene = Scene {
-        parts: field.parts,
-        panorama: field.panorama,
-        water: field.water,
-        environment: EnvironmentDocument::from_environment(
-            &field.environment,
-            &shared.environment,
-        )?,
-        camera_tracks,
-        texture_animations: field.texture_animations,
-        unbound_geometry: field.unbound_geometry,
-        contact_shadow: (field.contact_shadow != shared.contact_shadow)
-            .then_some(field.contact_shadow),
-        toon_ramp: (field.toon_ramp != shared.toon_ramp).then_some(field.toon_ramp),
-        effects: field.effects,
-        blink: (field.blink != shared.blink).then_some(field.blink),
-        particles,
-        overlays: field.overlays,
-        save_point: (text != expected_text).then_some(text),
-    };
-    Ok((
-        scene,
-        Collision {
-            ground: field.ground,
-            regions: field.regions,
-        },
-        field.actors,
-    ))
-}
-
 fn json<T: DeserializeOwned>(
     read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
     path: &str,
 ) -> Result<T> {
     validate_path(path)?;
-    serde_json::from_slice(&read(path)?).with_context(|| format!("decode {path}"))
+    crate::library::decode(&read(path)?).with_context(|| format!("decode {path}"))
 }
