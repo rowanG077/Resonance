@@ -4759,6 +4759,7 @@ name = "resonance-events"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "encoding_rs",
  "resonance-content",
  "resonance-script-content",
  "serde",

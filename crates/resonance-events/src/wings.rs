@@ -16,6 +16,7 @@ const FEATHER_PULSE_AMPLITUDE: f32 = 0.125;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WingStyle {
     Layered,
+    LayeredWithoutSparkles,
     Feathered,
     Echo,
 }
@@ -58,7 +59,9 @@ impl Wings {
 
     pub fn entrance(&self, pass: u8, age: u32) -> Option<WingEntrance> {
         let weight = match self.style {
-            WingStyle::Layered | WingStyle::Feathered if age == 1 => {
+            WingStyle::Layered | WingStyle::LayeredWithoutSparkles | WingStyle::Feathered
+                if age == 1 =>
+            {
                 Some(f32::from(pass + 1) / f32::from(Self::LAYERS))
             }
             WingStyle::Echo if pass == Self::LAYERS - 1 && age <= 2 => Some(age as f32 / 3.),

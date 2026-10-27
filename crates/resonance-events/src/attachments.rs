@@ -392,6 +392,7 @@ mod tests {
             tracks: vec![Track {
                 bone: 0,
                 nodes: vec![std::sync::Arc::new(NodeTrack {
+                    visibility: None,
                     bind: Default::default(),
                     translation: Some(Channel {
                         interpolation: Interpolation::Linear,
