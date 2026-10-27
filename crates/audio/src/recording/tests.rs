@@ -10,7 +10,7 @@ fn wave(
 ) -> Result<()> {
     fs::write(
         path,
-        resonance_asset_writer::flac::encode(2, rate, frames.as_flattened(), repeat)?,
+        resonance_formats::flac::encode(2, rate, frames.as_flattened(), repeat)?,
     )?;
     Ok(())
 }
@@ -140,7 +140,7 @@ fn recordings_pin_replaced_files_validate_current_bounds_and_use_bounded_pages()
     let fresh = Prepared::new(File::open(&path)?)?;
     assert_eq!((fresh.frames(), fresh.sample_rate()), (100, 48000));
     let invalid = root.0.join("invalid.flac");
-    let mut bad = resonance_asset_writer::flac::encode(2, 32000, &[1; 20], Some(0..10))?;
+    let mut bad = resonance_formats::flac::encode(2, 32000, &[1; 20], Some(0..10))?;
     let tag = bad.windows(10).position(|w| w == b"LOOPEND=10").unwrap();
     bad[tag + 9] = b'1';
     fs::write(&invalid, bad)?;

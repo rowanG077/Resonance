@@ -24,7 +24,7 @@ const MARKER: &str = ".resonance-gamecube";
 // signed offsets, so even a small compression error changes sample positions.
 fn lossless_texture(tpl: &[u8], index: usize) -> Result<Vec<u8>> {
     let image = crate::world_texture::tpl_base_image(tpl, index)?;
-    Ok(resonance_asset_writer::ktx2::encode_rgba8(
+    Ok(resonance_formats::ktx2::encode_rgba8(
         image.width,
         image.height,
         &image.rgba,

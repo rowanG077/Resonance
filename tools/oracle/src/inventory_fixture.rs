@@ -173,8 +173,8 @@ pub(super) fn run(
     );
     let data = fs::read(source)?;
     let original_native = fs::read(native)?;
-    let mut save: resonance_persistence::Save<resonance_game::Checkpoint> =
-        resonance_persistence::decode(&original_native)?;
+    let mut save: resonance_formats::save::Save<resonance_game::Checkpoint> =
+        resonance_formats::save::decode(&original_native)?;
     let checkpoint = super::pair::field_checkpoint(&mut save.state)?;
     let metadata_inputs = super::content::inputs(cooked)?;
     let library = resonance_content::library::Library::open(cooked, &[])?;
@@ -887,7 +887,7 @@ pub(super) fn run(
         "fixture metadata generation changed"
     );
     save.state.validate(&session_rules)?;
-    let native_bytes = resonance_persistence::encode(&save.header, &save.state)?;
+    let native_bytes = resonance_formats::save::encode(&save.header, &save.state)?;
     let report = json!({"kind":"controlled_inventory_fixture","content_inputs":metadata_inputs,"story_origin":story_change,"formation":formation,"member_vitals":member_vitals,"learned_techniques":learn_technique,"granted_items":grants,"discover_all":discover_all,
         "observed_travel":observed_travel,"visited_locations":visit_location,"visited_shops":visit_shop,
         "observed_monsters":observed_monsters,"catalogued_monsters":catalogue_monster,

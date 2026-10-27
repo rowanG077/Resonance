@@ -100,7 +100,7 @@ fn costume_animation_groups_share_edits_and_keep_independent_parts_explicit() ->
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, serde_json::to_vec(&value)?)?;
     }
-    let geometry = resonance_asset_writer::gltf::pack_glb(
+    let geometry = resonance_formats::gltf::pack_glb(
         &json!({"asset":{"version":"2.0"},"nodes":[{
             "name":"root","extras":{"resonance_bone":0}
         }]}),
@@ -137,7 +137,7 @@ fn costume_animation_groups_share_edits_and_keep_independent_parts_explicit() ->
 #[test]
 fn trail_edits_follow_named_joints_and_shared_or_inline_materials() -> Result<()> {
     let geometry = |names: [&str; 2]| -> Result<Arc<[u8]>> {
-        Ok(resonance_asset_writer::gltf::pack_glb(
+        Ok(resonance_formats::gltf::pack_glb(
             &json!({
                 "asset":{"version":"2.0"},
                 "nodes":[
@@ -240,7 +240,7 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
             {"name":"hilt", "extras":{"resonance_bone":0}, "children":[0], "translation":[5,0,0]}
         ]
     });
-    let glow = resonance_asset_writer::gltf::pack_glb(
+    let glow = resonance_formats::gltf::pack_glb(
         &json!({
             "asset":{"version":"2.0"}, "nodes":[{"name":"glow", "extras":{"resonance_bone":0}}]
         }),
@@ -261,7 +261,7 @@ fn model_edits_supply_combat_rigs_and_named_attachments_without_sidecars() -> Re
                 ("model.json", serde_json::to_vec(definition)?.into()),
                 (
                     "blade.glb",
-                    resonance_asset_writer::gltf::pack_glb(geometry, &[])?.into(),
+                    resonance_formats::gltf::pack_glb(geometry, &[])?.into(),
                 ),
                 ("glow.glb", glow.clone().into()),
             ]

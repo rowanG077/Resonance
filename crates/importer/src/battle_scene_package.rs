@@ -221,7 +221,7 @@ mod tests {
             .iter()
             .find(|(path, _)| *path == atlases[0].images[image].path)
             .unwrap();
-        let pixel = resonance_asset_writer::texture::ktx2(bytes)?[0].rgba[..3].to_vec();
+        let pixel = resonance_formats::texture::ktx2(bytes)?[0].rgba[..3].to_vec();
         assert!(
             pixel[0] >= 253 && pixel[1] <= 2 && pixel[2] <= 2,
             "sliding palette page must remain red: {pixel:?}"

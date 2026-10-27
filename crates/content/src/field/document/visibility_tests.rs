@@ -6,7 +6,7 @@ use std::fs;
 fn mesh(names: [&str; 3]) -> Result<Vec<u8>> {
     // Reversed GLB node order demonstrates that these are gameplay joint IDs,
     // not accidental positions in the editor's node array.
-    resonance_asset_writer::gltf::pack_glb(
+    resonance_formats::gltf::pack_glb(
         &json!({
             "asset":{"version":"2.0"}, "nodes":[
                 {"name":names[2],"extras":{"resonance_bone":2}},

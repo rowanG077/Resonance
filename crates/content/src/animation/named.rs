@@ -282,7 +282,7 @@ mod tests {
             .unwrap()
             .push(serde_json::json!({"name":"editor-group","translation":[3,4,5],"children":[0]}));
         json["scenes"][0]["nodes"] = serde_json::json!([1]);
-        let bytes = resonance_asset_writer::gltf::pack_glb(&json, glb.bin.as_deref().unwrap())?;
+        let bytes = resonance_formats::gltf::pack_glb(&json, glb.bin.as_deref().unwrap())?;
         let named = NamedMotion::decode(&bytes)?;
         let bound = named.bind(&["hips".into()], &BTreeMap::new())?;
         let expected = Motion::decode_for_bones(&bytes, &["hips".into()])?;

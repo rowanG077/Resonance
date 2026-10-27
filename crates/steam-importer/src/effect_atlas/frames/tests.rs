@@ -1,7 +1,7 @@
 use super::*;
 use crate::effect_atlas::{Remap, Table};
-use resonance_asset_writer::texture::Pixels;
 use resonance_content::battle_effect::{ScheduledEvent, declaration::Declaration};
+use resonance_formats::texture::Pixels;
 
 fn bank(rect: Rect) -> Result<Definition> {
     let actor: Declaration = serde_json::from_value(serde_json::json!({

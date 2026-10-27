@@ -1,11 +1,11 @@
 //! Decode GameCube TPL images, palette windows and mip levels for the mod.
 use crate::dol;
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::texture::Pixels;
 use resonance_content::{
     TextureWrap,
     texture::{Filter, Sampler, TextureLod},
 };
+use resonance_formats::texture::Pixels;
 
 fn expand5(value: u16) -> u8 {
     let bits = (value & 31) as u8;
@@ -159,7 +159,7 @@ pub(crate) fn model_palette(model: &[u8]) -> Result<&[u8]> {
 pub(crate) fn tpl_texture(tpl: &[u8], index: usize) -> Result<(Vec<u8>, bool)> {
     let levels = tpl_pixels(tpl, index, 0, false, true)?;
     let alpha = has_alpha(&levels[0].rgba);
-    Ok((resonance_asset_writer::gpu::encode(&levels)?, alpha))
+    Ok((resonance_formats::gpu::encode(&levels)?, alpha))
 }
 
 /// Decode the base image without re-encoding or reading any smaller levels.
@@ -311,7 +311,7 @@ pub(crate) fn sampler(tpl: &[u8], descriptor: usize) -> Result<Sampler> {
     Ok(sampler)
 }
 
-pub(crate) use resonance_asset_writer::texture::fingerprint as texture_key;
+pub(crate) use resonance_formats::texture::fingerprint as texture_key;
 
 pub(crate) fn has_alpha(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255)

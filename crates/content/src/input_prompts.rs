@@ -148,7 +148,7 @@ mod tests {
             atlas.icons.keys().collect::<Vec<_>>(),
             atlas.pressed.keys().collect::<Vec<_>>()
         );
-        let levels = resonance_asset_writer::texture::ktx2(DEFAULT_KTX2).unwrap();
+        let levels = resonance_formats::texture::ktx2(DEFAULT_KTX2).unwrap();
         let image = &levels[0];
         let tile = |[x, y, w, h]: [u32; 4]| {
             let mut pixels = Vec::new();
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn multipart_controls_keep_unactuated_parts_unchanged() {
         let atlas = Atlas::default();
-        let levels = resonance_asset_writer::texture::ktx2(DEFAULT_KTX2).unwrap();
+        let levels = resonance_formats::texture::ktx2(DEFAULT_KTX2).unwrap();
         let image = &levels[0];
         // Coordinates are in the source artwork's 64px design grid. Compare
         // actual exported pixels, including transparency, rather than SVG code.
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn every_letter_and_labeled_controller_button_has_distinct_rendered_pixels() {
         let atlas = Atlas::default();
-        let levels = resonance_asset_writer::texture::ktx2(DEFAULT_KTX2).unwrap();
+        let levels = resonance_formats::texture::ktx2(DEFAULT_KTX2).unwrap();
         let pixels = &levels[0];
         let crop = |name: &str| {
             let [x, y, w, h] = atlas.icons[name];
@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn keyboard_and_controller_faces_use_the_selected_color_families() {
         let atlas = Atlas::default();
-        let levels = resonance_asset_writer::texture::ktx2(DEFAULT_KTX2).unwrap();
+        let levels = resonance_formats::texture::ktx2(DEFAULT_KTX2).unwrap();
         let image = &levels[0];
         let sample = |rect: [u32; 4], x: u32, y: u32| {
             let offset = (((rect[1] + y * 4) * image.width + rect[0] + x * 4) * 4) as usize;
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn direction_accents_cover_the_arrow_without_recoloring_its_surroundings() {
         let atlas = Atlas::default();
-        let levels = resonance_asset_writer::texture::ktx2(DEFAULT_KTX2).unwrap();
+        let levels = resonance_formats::texture::ktx2(DEFAULT_KTX2).unwrap();
         let image = &levels[0];
         let pixel = |tile: [u32; 4], x: u32, y: u32| {
             let offset = (((tile[1] + y) * image.width + tile[0] + x) * 4) as usize;

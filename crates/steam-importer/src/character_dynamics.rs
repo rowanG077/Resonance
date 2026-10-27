@@ -31,7 +31,7 @@ pub(super) fn bind_actor(rig: &Rig, skeleton: &Skeleton, glb: &[u8]) -> Result<D
         .iter()
         .map(|node| source_name(&node.name))
         .collect::<Vec<_>>();
-    let json = resonance_asset_writer::gltf::glb_json(glb)?;
+    let json = resonance_formats::gltf::glb_json(glb)?;
     let friendly = skeleton
         .bones
         .iter()

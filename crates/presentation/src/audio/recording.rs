@@ -67,7 +67,7 @@ impl Recording {
     ) -> Result<(Arc<Self>, std::fs::File)> {
         let mut file = tempfile::tempfile()?;
         let mut writer =
-            resonance_asset_writer::flac::Writer::new(&mut file, 2, resonance_audio::SOURCE_RATE)?;
+            resonance_formats::flac::Writer::new(&mut file, 2, resonance_audio::SOURCE_RATE)?;
         writer.write(pcm.as_flattened())?;
         writer.finish(repeat)?;
         let main = Prepared::new(file.try_clone()?)?;

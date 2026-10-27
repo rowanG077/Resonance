@@ -1,8 +1,8 @@
 //! Restore Lloyd's scrolling sparkle layer over the stationary Steam feathers.
 use crate::{model, source::Source, ui_images};
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::ktx2;
 use resonance_content::field::{LOCAL_MODEL_RESOURCES, document};
+use resonance_formats::ktx2;
 use resonance_importer::{authoring::read_json, output};
 use std::path::Path;
 use symphonia_constants::{FieldId, FieldModelId};

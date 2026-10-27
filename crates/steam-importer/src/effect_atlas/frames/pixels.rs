@@ -1,6 +1,6 @@
 use super::*;
 use crate::effect_atlas::Table;
-use resonance_asset_writer::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
+use resonance_formats::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
 
 fn texel(source: &Pixels, x: i32, y: i32) -> [u8; 4] {
     let x = x.clamp(0, source.width as i32 - 1) as usize;

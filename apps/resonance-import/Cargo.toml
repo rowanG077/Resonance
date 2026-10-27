@@ -10,7 +10,7 @@ path = "src/main.rs"
 resonance-importer.workspace = true
 resonance-steam-importer.workspace = true
 resonance-content.workspace = true
-resonance-persistence.workspace = true
+resonance-formats = { workspace = true, features = ["saves"] }
 symphonia-script.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

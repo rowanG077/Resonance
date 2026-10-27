@@ -9,7 +9,7 @@ use replay::{
 use std::{fs, path::Path};
 
 pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
-    let expected = field_save(resonance_persistence::decode(&fs::read(save)?)?.state)?;
+    let expected = field_save(resonance_formats::save::decode(&fs::read(save)?)?.state)?;
     let mut app = harness::app(root, save, output, crate::Resolution::default())?;
     let mut steps = vec![
         field(&expected),
@@ -90,7 +90,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     );
     let store = Store::new(output.join("slots"));
     let bytes = store.read(&SlotId::new("009")?)?;
-    let saved = resonance_persistence::decode(&bytes)?;
+    let saved = resonance_formats::save::decode(&bytes)?;
     let screenshot = saved
         .screenshot
         .as_ref()

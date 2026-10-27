@@ -4,8 +4,7 @@ use super::*;
 fn ktx_replacements_and_mips_stay_with_the_preparation() -> Result<()> {
     let fixture = Fixture::new();
     let path = "meshes/sign/wood.ktx2";
-    let encode =
-        |value| resonance_asset_writer::ktx2::encode_levels(2, 2, &[&[value; 16], &[value; 4]]);
+    let encode = |value| resonance_formats::ktx2::encode_levels(2, 2, &[&[value; 16], &[value; 4]]);
     let original = encode(17)?;
     let replacement = encode(31)?;
     fixture.write(&format!("base/{path}"), &original);

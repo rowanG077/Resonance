@@ -7,7 +7,7 @@ use crate::{
     preparation::{ASSET_LIMIT, JSON_LIMIT},
 };
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::{flac, texture};
+use resonance_formats::{flac, texture};
 use std::io::Cursor;
 
 mod glb;
@@ -42,7 +42,7 @@ pub fn index_glb(bank: &str, path: &str) -> Result<Vec<u8>> {
         !members.is_empty(),
         "name the animation before indexing {path}"
     );
-    Ok(resonance_asset_writer::json::encode(&members)?)
+    Ok(resonance_formats::json::encode(&members)?)
 }
 
 /// Keep the exported changes and the exact properties they replace together.
@@ -74,7 +74,7 @@ pub(crate) fn translation(selected: &Library, name: &str) -> Result<Translation>
         properties.push(path);
     }
     Ok(Translation {
-        bytes: resonance_asset_writer::json::encode(&changes)?.into(),
+        bytes: resonance_formats::json::encode(&changes)?.into(),
         properties,
     })
 }
@@ -93,7 +93,7 @@ pub(crate) fn document(library: &Library, name: &str) -> Result<StreamReader> {
     } else {
         serde_json::from_slice(&bytes)?
     };
-    let output = resonance_asset_writer::json::to_vec(&value)?;
+    let output = resonance_formats::json::to_vec(&value)?;
     // Whitespace alone must not make a valid document too large to reimport.
     Ok(StreamReader::from_bytes(if output.len() <= JSON_LIMIT {
         output.into()

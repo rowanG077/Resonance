@@ -103,7 +103,7 @@ impl Definition {
                         None => {
                             let bytes =
                                 read(image).with_context(|| format!("{PATH} image {image}"))?;
-                            resonance_asset_writer::texture::dimensions(&bytes)
+                            resonance_formats::texture::dimensions(&bytes)
                                 .with_context(|| format!("{PATH} image {image}"))?;
                             let [width, height] = *size;
                             pictures.push(UiTexture {

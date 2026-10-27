@@ -6,11 +6,11 @@ use resonance_content::{
 use serde_json::json;
 
 pub(super) fn flac(values: &[i16], rate: u32) -> Result<Vec<u8>> {
-    resonance_asset_writer::flac::encode(1, rate, values, None)
+    resonance_formats::flac::encode(1, rate, values, None)
 }
 
 pub(super) fn looped_flac(values: &[i16], rate: u32) -> Result<Vec<u8>> {
-    resonance_asset_writer::flac::encode(1, rate, values, Some(0..values.len() as u32))
+    resonance_formats::flac::encode(1, rate, values, Some(0..values.len() as u32))
 }
 
 pub(super) fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {

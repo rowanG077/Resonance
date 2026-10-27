@@ -133,7 +133,7 @@ fn menu_and_paint_apis_name_parameters_and_distinguish_host_functions() {
 fn node_command_reads_the_edited_model_and_emits_a_compilable_reference() {
     let root = tempfile::tempdir().unwrap();
     let model = root.path().join("body.glb");
-    let bytes = resonance_asset_writer::gltf::pack_glb(
+    let bytes = resonance_formats::gltf::pack_glb(
         &serde_json::json!({
             "asset":{"version":"2.0"},
             "nodes":[

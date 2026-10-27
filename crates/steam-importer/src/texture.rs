@@ -2,7 +2,7 @@
 //! Authored mip levels, BC1 transparency and BC2/BC3 straight alpha survive.
 use super::archive::u32 as word;
 use anyhow::{Context, Result, bail, ensure};
-use resonance_asset_writer::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
+use resonance_formats::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
 
 mod descriptor;
 pub use descriptor::Descriptor;
@@ -27,8 +27,8 @@ pub struct Decoded {
 
 impl Decoded {
     pub fn ktx2(&self) -> Result<Vec<u8>> {
-        resonance_asset_writer::texture::validate_levels(&self.levels)?;
-        Ok(resonance_asset_writer::ktx2::encode_levels(
+        resonance_formats::texture::validate_levels(&self.levels)?;
+        Ok(resonance_formats::ktx2::encode_levels(
             self.levels[0].width,
             self.levels[0].height,
             &self

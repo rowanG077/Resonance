@@ -10,7 +10,7 @@ cab = "0.6"
 encoding_rs = "0.8"
 glam.workspace = true
 nod = "=2.0.0-alpha.9"
-resonance-asset-writer = { workspace = true, features = ["encode"] }
+resonance-formats = { workspace = true, features = ["encode"] }
 resonance-audio.workspace = true
 resonance-audio-cook.workspace = true
 resonance-content.workspace = true

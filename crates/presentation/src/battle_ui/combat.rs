@@ -836,7 +836,7 @@ mod tests {
         };
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
         frame.actors = vec![frame.actors[0].clone(); 3];
-        let bytes = resonance_asset_writer::ktx2::encode_rgba8(128, 64, &[255; 128 * 64 * 4])?;
+        let bytes = resonance_formats::ktx2::encode_rgba8(128, 64, &[255; 128 * 64 * 4])?;
         let mut page = EffectImage {
             path: "enemy/sprites#icon".into(),
             size: [64, 32],

@@ -58,11 +58,11 @@ pub fn write_files<P: AsRef<Path>>(
 }
 
 pub fn json(path: &Path, document: &impl serde::Serialize) -> Result<()> {
-    write(path, &resonance_asset_writer::json::encode(document)?)
+    write(path, &resonance_formats::json::encode(document)?)
 }
 
 pub fn json_file<P>(path: P, value: &impl serde::Serialize) -> Result<(P, Vec<u8>)> {
-    Ok((path, resonance_asset_writer::json::encode(value)?))
+    Ok((path, resonance_formats::json::encode(value)?))
 }
 
 pub fn resource_file<T: Resource>(key: &Key<T>, value: &T) -> Result<(String, Vec<u8>)> {

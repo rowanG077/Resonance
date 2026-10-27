@@ -109,7 +109,7 @@ fn enemy_document_edits_keep_gameplay_required_and_artwork_optional() -> Result<
     let fixture = Fixture::new();
     let key = enemies::Key::new("battle/enemies/test")?;
     let path = key.entry_path();
-    let mesh = resonance_asset_writer::gltf::pack_glb(
+    let mesh = resonance_formats::gltf::pack_glb(
         &json!({
         "asset":{"version":"2.0"},"nodes":[{"name":"root","extras":{"resonance_bone":0}}]}),
         &[],

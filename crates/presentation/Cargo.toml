@@ -19,11 +19,10 @@ bevy.workspace = true
 wgpu = { version = "=30.0.1", default-features = false, features = ["dx12", "metal", "vulkan"] }
 raw-window-handle.workspace = true
 resonance-content.workspace = true
-resonance-asset-writer.workspace = true
+resonance-formats = { workspace = true, features = ["media", "saves"] }
 resonance-game.workspace = true
 symphonia-script.workspace = true
 symphonia-constants.workspace = true
-resonance-persistence.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 serde.workspace = true

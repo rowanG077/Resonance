@@ -62,9 +62,8 @@ fn dialogue_roles_styles_and_coordinate_sizes_roundtrip() -> Result<()> {
 #[test]
 fn required_dialogue_images_preserve_document_coordinates_without_decoding_pixels() -> Result<()> {
     let art: DialogueArt = serde_json::from_value(document())?;
-    let normal = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
-    let replacement =
-        resonance_asset_writer::ktx2::encode_levels(64, 32, &[&vec![255; 64 * 32 * 4]])?;
+    let normal = resonance_formats::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
+    let replacement = resonance_formats::ktx2::encode_levels(64, 32, &[&vec![255; 64 * 32 * 4]])?;
     let original = json(&art)?;
     // Layout uses only the header. The image loader owns payload decoding.
     art.prepare_images(|_| Ok(&normal[..80]))?;

@@ -151,7 +151,7 @@ fn shared_programs_expand_current_code_and_reject_conflicting_sample_bindings() 
 }
 
 fn flac(channels: u16, rate: u32, samples: &[i16]) -> Result<Arc<[u8]>> {
-    Ok(resonance_asset_writer::flac::encode(channels, rate, samples, None)?.into())
+    Ok(resonance_formats::flac::encode(channels, rate, samples, None)?.into())
 }
 fn prepared(bytes: Arc<[u8]>, extra: serde_json::Value) -> Result<Prepared> {
     let mut definition = json!({"kind":"wave", "audio":"audio/effects/door/close.flac"});

@@ -32,7 +32,7 @@ fn entry_voice_gets_a_deadline_when_its_recording_is_ready() {
 fn shared_voice_loader_preserves_native_pcm_and_uses_the_playback_clock() -> Result<()> {
     use resonance_content::field_audio::Voice;
     let pcm: [i16; 4] = [1234, -2345, 32767, -32768];
-    let wave = |rate| resonance_asset_writer::flac::encode(1, rate, &pcm, None);
+    let wave = |rate| resonance_formats::flac::encode(1, rate, &pcm, None);
     let bytes: Arc<[u8]> = wave(32000)?.into();
     let mut voice = Voice {
         path: "audio/streams/test.flac".into(),

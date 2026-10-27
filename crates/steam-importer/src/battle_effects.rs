@@ -853,7 +853,7 @@ mod tests {
                 priority: 2
             }
         ));
-        let bytes = resonance_asset_writer::json::encode(&definition)?;
+        let bytes = resonance_formats::json::encode(&definition)?;
         let round_trip: Definition = resonance_content::library::decode(&bytes)?;
         assert_eq!(round_trip.programs, definition.programs);
         Ok(())

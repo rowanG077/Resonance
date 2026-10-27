@@ -148,7 +148,7 @@ mod tests {
     fn fixture() -> Result<(Files, ModelPart)> {
         let skeleton = Skeleton::single("root");
         let mut files = Files::default();
-        files.insert("mesh.glb".into(), resonance_asset_writer::gltf::pack_glb(
+        files.insert("mesh.glb".into(), resonance_formats::gltf::pack_glb(
             &json!({"asset":{"version":"2.0"},"nodes":[{"name":"root","extras":{"resonance_bone":0}}]}), &[],
         )?.into());
         files.insert(

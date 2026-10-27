@@ -67,7 +67,7 @@ impl Layer {
     ) -> Result<(Value, Option<Arc<[u8]>>)> {
         if let Some(value) = row {
             let bytes = keep_text
-                .then(|| resonance_asset_writer::json::to_vec(&value))
+                .then(|| resonance_formats::json::to_vec(&value))
                 .transpose()?
                 .map(Arc::from);
             return Ok((value, bytes));

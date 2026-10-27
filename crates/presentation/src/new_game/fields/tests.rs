@@ -546,7 +546,7 @@ fn scenario_path_mods_enter_field_prepare_effect_and_battle_and_reload() -> Resu
         .context("missing beacon")?;
     let sprite = &next.effects.sprites[&beacon.recipe];
     assert_eq!(sprite.texture, "effects/moonlit-pass/beacon/star.ktx2");
-    resonance_asset_writer::texture::ktx2(&next.files.read(&sprite.texture)?)?;
+    resonance_formats::texture::ktx2(&next.files.read(&sprite.texture)?)?;
     for _ in 0..120 {
         if field.player_has_control() {
             break;

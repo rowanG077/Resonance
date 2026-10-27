@@ -13,12 +13,12 @@ use crate::{
     world_texture,
 };
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::texture;
 use resonance_content::battle_effect::{
     EffectOperation, ScheduledEvent, declaration::Declaration, document::Definition,
     visual::ParticleTexture,
 };
 use resonance_content::battle_model::document::Model;
+use resonance_formats::texture;
 use std::{collections::BTreeSet, path::Path};
 use symphonia_constants::{ArenaId, BattleSequenceId, BattleSkillId, FIRST_SPELL_ACTION};
 

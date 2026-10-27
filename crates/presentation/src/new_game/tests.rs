@@ -556,8 +556,9 @@ fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() {
     let mut cold_cache = super::super::loading::Cache::default();
     let package =
         FieldPackage::prepare(&root, &checkpoint.field, &mut cold_cache, || false).unwrap();
-    let (_, crate::saves::SceneCheckpoint::Field(saved)) =
-        resonance_persistence::decode(&bytes).unwrap().into_parts()
+    let (_, crate::saves::SceneCheckpoint::Field(saved)) = resonance_formats::save::decode(&bytes)
+        .unwrap()
+        .into_parts()
     else {
         panic!("expected field save")
     };
@@ -2209,8 +2210,8 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
     let mut resident = crate::loading::Resident::default();
     resident.library = Some(library);
     let data = prepared.resources.session_data.as_ref().unwrap();
-    let header = resonance_persistence::Header {
-        version: resonance_persistence::VERSION,
+    let header = resonance_formats::save::Header {
+        version: resonance_formats::save::VERSION,
         label: "World test".into(),
         location: "Sylvarant".into(),
         played_ticks: 12345,
@@ -2248,9 +2249,9 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
         saved.progress.party.gald = u32::MAX;
         saved.progress.party.members[0].tp = u16::MAX;
         let saved = SceneCheckpoint::World(saved);
-        let bytes = resonance_persistence::encode(&header, &saved)?;
+        let bytes = resonance_formats::save::encode(&header, &saved)?;
         let (_, decoded): (_, SceneCheckpoint) =
-            resonance_persistence::decode(&bytes)?.into_parts();
+            resonance_formats::save::decode(&bytes)?.into_parts();
         let SceneCheckpoint::World(saved) = decoded else {
             panic!("world save decoded as a field")
         };
@@ -2302,9 +2303,9 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
         assert_eq!(world.travel.state(), &state);
         assert_eq!(world.events.tick(), tick);
         let menu_save = world.menu.as_ref().unwrap().checkpoint.clone().unwrap();
-        let menu_bytes = resonance_persistence::encode(&header, &menu_save)?;
+        let menu_bytes = resonance_formats::save::encode(&header, &menu_save)?;
         let (_, saved): (_, SceneCheckpoint) =
-            resonance_persistence::decode(&menu_bytes)?.into_parts();
+            resonance_formats::save::decode(&menu_bytes)?.into_parts();
         let SceneCheckpoint::World(saved) = saved else {
             panic!("world menu wrote a field save")
         };

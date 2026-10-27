@@ -986,7 +986,7 @@ mod tests {
         std::fs::create_dir(root.path().join("effects"))?;
         std::fs::write(
             root.path().join("effects/default.ktx2"),
-            resonance_asset_writer::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
+            resonance_formats::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
         )?;
         let mut app = App::new();
         app.add_plugins((
@@ -1329,7 +1329,7 @@ mod tests {
             &settings.effects.emote_texture,
             resonance_content::preparation::ASSET_LIMIT,
         )?;
-        let atlas = &resonance_asset_writer::texture::ktx2(&bytes)?[0];
+        let atlas = &resonance_formats::texture::ktx2(&bytes)?[0];
         for (kind, tick) in [
             (Kind::Surprise, 3),
             (Kind::ColorBurst, 1),

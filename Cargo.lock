@@ -4645,8 +4645,8 @@ dependencies = [
  "object",
  "procfs-core",
  "resonance-content",
+ "resonance-formats",
  "resonance-game",
- "resonance-persistence",
  "resonance-presentation",
  "scroll",
  "tempfile",
@@ -4654,31 +4654,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "resonance-asset-writer"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "bcdec_rs",
- "flacenc",
- "image",
- "ktx2",
- "resonance-asset-writer",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2",
- "structured-zstd",
- "texture-compressor",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "resonance-audio"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "resonance-asset-writer",
  "resonance-content",
+ "resonance-formats",
  "self_cell",
  "serde",
  "serde_json",
@@ -4726,7 +4707,6 @@ dependencies = [
  "glam 0.34.1",
  "gltf",
  "indexmap",
- "resonance-asset-writer",
  "resonance-audio",
  "resonance-formats",
  "serde",
@@ -4763,9 +4743,20 @@ name = "resonance-formats"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "bcdec_rs",
+ "flacenc",
+ "image",
+ "ktx2",
+ "resonance-formats",
+ "ruzstd",
  "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "structured-zstd",
+ "tempfile",
+ "texture-compressor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4773,10 +4764,10 @@ name = "resonance-game"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "resonance-asset-writer",
  "resonance-battle",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-script-content",
  "resonance-simulation-memory",
  "serde",
@@ -4797,8 +4788,8 @@ dependencies = [
  "anyhow",
  "clap",
  "resonance-content",
+ "resonance-formats",
  "resonance-importer",
- "resonance-persistence",
  "resonance-steam-importer",
  "serde_json",
  "sha2",
@@ -4815,10 +4806,10 @@ dependencies = [
  "encoding_rs",
  "glam 0.34.1",
  "nod",
- "resonance-asset-writer",
  "resonance-audio",
  "resonance-audio-cook",
  "resonance-content",
+ "resonance-formats",
  "resonance-script-content",
  "same-file",
  "serde",
@@ -4851,8 +4842,8 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
- "resonance-asset-writer",
  "resonance-content",
+ "resonance-formats",
  "same-file",
  "serde_json",
 ]
@@ -4881,22 +4872,12 @@ dependencies = [
  "matroska-demuxer",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-game",
- "resonance-persistence",
  "serde",
  "serde_json",
  "sha2",
  "symphonia-script",
- "tempfile",
-]
-
-[[package]]
-name = "resonance-persistence"
-version = "0.7.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
  "tempfile",
 ]
 
@@ -4920,17 +4901,16 @@ dependencies = [
  "image",
  "libc",
  "raw-window-handle",
- "resonance-asset-writer",
  "resonance-audio",
  "resonance-audio-device",
  "resonance-battle",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-game",
  "resonance-importer",
  "resonance-media",
  "resonance-model-behavior",
- "resonance-persistence",
  "resonance-playback",
  "resonance-simulation-memory",
  "serde",
@@ -4950,9 +4930,9 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
- "resonance-asset-writer",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-game",
  "resonance-model-behavior",
  "resonance-script-content",
@@ -4985,10 +4965,10 @@ dependencies = [
  "glam 0.34.1",
  "hound",
  "image",
- "resonance-asset-writer",
  "resonance-audio",
  "resonance-content",
  "resonance-events",
+ "resonance-formats",
  "resonance-importer",
  "serde",
  "serde_json",

@@ -249,7 +249,7 @@ fn capture_cutins(
                 anyhow::ensure!(!cutin.images.is_empty(), "empty scene cut-in");
                 let mut images = cutin.images.clone();
                 for image in &mut images {
-                    [image.width, image.height] = resonance_asset_writer::texture::dimensions(
+                    [image.width, image.height] = resonance_formats::texture::dimensions(
                         &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
                     )?;
                     image.validate()?;
@@ -895,7 +895,7 @@ mod tests {
         std::fs::write(root.path().join("broken.ktx2"), b"invalid image")?;
         std::fs::write(
             root.path().join("healthy.ktx2"),
-            resonance_asset_writer::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
+            resonance_formats::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
         )?;
         let library = Library::open(root.path(), &[])?;
         let diagnostics = Diagnostics::default();

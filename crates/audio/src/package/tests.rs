@@ -83,7 +83,7 @@ pub(crate) fn fixture() -> (Fixture, serde_json::Value) {
     let pcm: Vec<_> = sample.pcm.iter().chain(&sample.loop_pcm).copied().collect();
     fs::write(
         &path,
-        resonance_asset_writer::flac::encode(1, u32::from(sample.rate), &pcm, None).unwrap(),
+        resonance_formats::flac::encode(1, u32::from(sample.rate), &pcm, None).unwrap(),
     )
     .unwrap();
     let package = editable::Program {
@@ -2085,7 +2085,7 @@ fn sample_cache_tracks_current_flac_bytes() -> Result<()> {
     let (root, value) = fixture();
     let original: std::sync::Arc<[u8]> = fs::read(root.0.join("sample.flac"))?.into();
     let edited: Arc<[u8]> =
-        resonance_asset_writer::flac::encode(1, 32000, &[10, 20, 30, 40, 50, 1234], None)?.into();
+        resonance_formats::flac::encode(1, 32000, &[10, 20, 30, 40, 50, 1234], None)?.into();
     let mut cache = SampleCache::default();
     let mut prepare = |bytes: &std::sync::Arc<[u8]>| -> Result<Loaded> {
         let program: editable::Program = serde_json::from_value(value.clone())?;

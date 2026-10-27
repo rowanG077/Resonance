@@ -424,7 +424,7 @@ mod tests {
         let layer = tempfile::tempdir()?;
         resonance_content::library::init_mod(layer.path())?;
         std::fs::create_dir_all(layer.path().join("menus/main"))?;
-        let atlas = resonance_asset_writer::ktx2::encode_levels(16, 8, &[&[255; 16 * 8 * 4]])?;
+        let atlas = resonance_formats::ktx2::encode_levels(16, 8, &[&[255; 16 * 8 * 4]])?;
         std::fs::write(layer.path().join("menus/main/thumb.ktx2"), atlas)?;
         std::fs::write(layer.path().join("menus/main/screen.jsonc"), br#"{
             "module": "menu::main",

@@ -212,7 +212,7 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     let main = app.world().resource::<new_game::Session>().menu().unwrap();
     assert!(main.notice.is_none() && main.slots.is_none());
     let wire = store.read(&super::slot_id(0)?)?;
-    let save = resonance_persistence::decode::<SceneCheckpoint>(&wire)?;
+    let save = resonance_formats::save::decode::<SceneCheckpoint>(&wire)?;
     // Saving without a render device must still produce a loadable checkpoint.
     assert!(save.screenshot.is_none());
     let saved = save.state;

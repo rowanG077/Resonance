@@ -1053,7 +1053,7 @@ fn doll_definition(levels: &[[impl serde::Serialize; 4]; 4]) -> serde_json::Valu
 }
 
 fn doll_pixels() -> Result<(Vec<u8>, Vec<u8>)> {
-    let pixels = resonance_asset_writer::ktx2::encode_rgba8(64, 256, &vec![255; 64 * 256 * 4])?;
+    let pixels = resonance_formats::ktx2::encode_rgba8(64, 256, &vec![255; 64 * 256 * 4])?;
     // Damage the first compressed KTX2 level without changing its header.
     let mut broken = pixels.clone();
     let offset = u64::from_le_bytes(broken[80..88].try_into()?);

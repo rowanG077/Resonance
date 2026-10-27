@@ -1,6 +1,6 @@
 //! Keep the original rig, helper nodes, interpolation and exact keyframe bytes.
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::gltf::{Glb, align4, pack_glb};
+use resonance_formats::gltf::{Glb, align4, pack_glb};
 use serde_json::Value;
 
 pub(crate) fn clip(bytes: &[u8], name: &str) -> Result<Vec<u8>> {

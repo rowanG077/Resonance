@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 fn mesh(names: &[&str]) -> Result<Vec<u8>> {
-    resonance_asset_writer::gltf::pack_glb(
+    resonance_formats::gltf::pack_glb(
         &json!({
             "asset":{"version":"2.0"},
             "nodes": names.iter().enumerate().map(|(index,name)| json!({
@@ -161,7 +161,7 @@ fn image_banks_share_sampling_and_keep_real_variants_and_empty_slots() -> Result
         json!({"sampler":{"wrap":["repeat","repeat"]},"entries":["a.ktx2","b.ktx2"]})
     );
     assert!(serde_json::from_value::<TextureCatalogue>(json!({"entries":["a.ktx2"]})).is_err());
-    let image = resonance_asset_writer::ktx2::encode_rgba8(2, 1, &[255; 8])?;
+    let image = resonance_formats::ktx2::encode_rgba8(2, 1, &[255; 8])?;
     let direct = TextureCatalogue::load("title.ktx2", |_| Ok(&image))?;
     assert_eq!(direct.textures[0].as_ref().unwrap().images, ["title.ktx2"]);
     let mut graph = symphonia_script::schema::Graph::default();

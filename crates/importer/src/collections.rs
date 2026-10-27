@@ -135,7 +135,7 @@ pub(crate) fn group(
         } else {
             output::write(
                 &stage.join(file),
-                &resonance_asset_writer::json::to_vec(&Value::Object(rows))?,
+                &resonance_formats::json::to_vec(&Value::Object(rows))?,
             )?;
         }
     }

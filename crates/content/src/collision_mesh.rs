@@ -2,7 +2,7 @@
 use crate::field::CollisionGroup;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
-use resonance_asset_writer::gltf::{align4, append_floats, pack_glb};
+use resonance_formats::gltf::{align4, append_floats, pack_glb};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 

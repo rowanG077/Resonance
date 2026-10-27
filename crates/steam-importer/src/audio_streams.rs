@@ -360,7 +360,7 @@ fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
         .into_iter()
         .map(|s| (f64::from(s) * gain).round() as i16)
         .collect();
-    resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &samples, None)
+    resonance_formats::flac::encode(clock.channels, clock.sample_rate, &samples, None)
 }
 
 /// The native English setting mutes the three skit banks. Preserve their exact
@@ -430,8 +430,7 @@ pub(crate) fn voice(
         return Ok(Some(clock));
     }
     let path = format!("{prefix}media/{key}.flac");
-    let flac =
-        resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &pcm, repeat)?;
+    let flac = resonance_formats::flac::encode(clock.channels, clock.sample_rate, &pcm, repeat)?;
     output::write(&library.join(&path), &flac)?;
     Ok(None)
 }
@@ -448,7 +447,7 @@ pub(crate) fn soundtrack(bytes: &[u8], path: &Path, pictures: u64) -> Result<()>
     let frames = (pictures * 1001 * u64::from(clock.sample_rate) + 15_000) / 30_000;
     let mut pcm = adx.decode()?;
     pcm.resize(usize::try_from(frames * 2)?, 0);
-    let flac = resonance_asset_writer::flac::encode(clock.channels, clock.sample_rate, &pcm, None)?;
+    let flac = resonance_formats::flac::encode(clock.channels, clock.sample_rate, &pcm, None)?;
     output::write(path, &flac)
 }
 
@@ -459,12 +458,8 @@ pub(crate) fn wave(bytes: &[u8], bank_loop: bool) -> Result<(Vec<u8>, Option<Ran
     let clock = adx.clock;
     let repeat = adx.repeat()?.or(bank_loop.then_some(0..clock.frames));
     let pcm = adx.decode()?;
-    let flac = resonance_asset_writer::flac::encode(
-        clock.channels,
-        clock.sample_rate,
-        &pcm,
-        repeat.clone(),
-    )?;
+    let flac =
+        resonance_formats::flac::encode(clock.channels, clock.sample_rate, &pcm, repeat.clone())?;
     Ok((flac, repeat))
 }
 

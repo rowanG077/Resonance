@@ -798,7 +798,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
     std::fs::create_dir_all(overlay.path().join(exclusive.as_str()))?;
     std::fs::write(
         overlay.path().join(&wave),
-        resonance_asset_writer::flac::encode(1, 32000, &[0, 1024, -1024, 0], None)?,
+        resonance_formats::flac::encode(1, 32000, &[0, 1024, -1024, 0], None)?,
     )?;
     std::fs::write(
         overlay.path().join(exclusive.entry_path()),

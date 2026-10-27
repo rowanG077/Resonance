@@ -1,8 +1,8 @@
 //! Decode GameCube GPL models used by the effects mod.
 use crate::dol;
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::gltf::{self, Attribute};
 use resonance_content::{SceneImage, SceneMaterial, ScenePart, TextureBinding, TextureWrap};
+use resonance_formats::gltf::{self, Attribute};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -12,7 +12,7 @@ pub(crate) fn is_model(bytes: &[u8]) -> bool {
     })
 }
 
-pub(crate) use resonance_asset_writer::gltf::glb_json;
+pub(crate) use resonance_formats::gltf::glb_json;
 
 pub(crate) fn opaque_untextured(part: &mut ScenePart) {
     for material in &mut part.materials {

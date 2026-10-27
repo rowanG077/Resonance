@@ -113,7 +113,7 @@ pub(super) fn decode(
     formats: CompressedImageFormats,
     bytes: Vec<u8>,
 ) -> Result<Image> {
-    use resonance_asset_writer::{gpu, ktx2::Format};
+    use resonance_formats::{gpu, ktx2::Format};
     ensure!(is_texture(path), "textures must use KTX2: {path}");
     let format = gpu::upload_format(&bytes, formats.contains(CompressedImageFormats::BC))?;
     let srgb = matches!(format, Format::BC7_SRGB_BLOCK | Format::R8G8B8A8_SRGB);

@@ -211,7 +211,7 @@ fn local_trail_images(
         let relative = format!("{owner}/textures/weapon-trail-{selector}.ktx2");
         output::write(
             &library.join(&relative),
-            &resonance_asset_writer::ktx2::encode_rgba8(512, 512, &pixels)?,
+            &resonance_formats::ktx2::encode_rgba8(512, 512, &pixels)?,
         )?;
         set[usize::from(selector)] = Some(texture.images.len());
         texture.images.push(
@@ -227,7 +227,7 @@ fn local_trail_images(
 }
 
 fn restore_rectangles(
-    source: &resonance_asset_writer::texture::Pixels,
+    source: &resonance_formats::texture::Pixels,
     table: Option<&effect_atlas::Table>,
     selector: u8,
     rectangles: &BTreeSet<[i16; 4]>,
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn ribbon_restoration_keeps_remapped_texels_and_filter_border() -> Result<()> {
-        let source = resonance_asset_writer::texture::Pixels {
+        let source = resonance_formats::texture::Pixels {
             width: 8,
             height: 4,
             rgba: (0..4u8)

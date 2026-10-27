@@ -837,7 +837,7 @@ mod tests {
         let mesh = "meshes/equipment/selected/body.glb";
         std::fs::write(
             root.path().join(mesh),
-            resonance_asset_writer::gltf::pack_glb(
+            resonance_formats::gltf::pack_glb(
                 &serde_json::json!({"asset":{"version":"2.0"},"nodes":[{"name":"root","extras":{"resonance_bone":0}}]}),
                 &[],
             )?,

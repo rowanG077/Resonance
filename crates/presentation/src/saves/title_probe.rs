@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 
 pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Result<()> {
     let bytes = Store::new(directory).read(&SlotId::new("001")?)?;
-    let expected = field_save(resonance_persistence::decode(&bytes)?.state)?;
+    let expected = field_save(resonance_formats::save::decode(&bytes)?.state)?;
     let mut app = harness::app_with_saves(
         root,
         output,

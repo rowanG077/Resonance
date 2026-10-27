@@ -463,7 +463,7 @@ impl MenuArt {
                     texture.width > 0 && texture.height > 0,
                     "empty menu image coordinates"
                 );
-                resonance_asset_writer::texture::dimensions(read(&texture.path)?.as_ref())
+                resonance_formats::texture::dimensions(read(&texture.path)?.as_ref())
             })();
             // Selection validates the image. An unused broken portrait must not
             // prevent another page from opening, even in strict diagnostic mode.

@@ -94,7 +94,7 @@ fn render(path: &Path, loaded: Loaded) -> Result<()> {
     let directory = path.parent().context("missing music directory")?;
     fs::create_dir_all(directory)?;
     let file = BufWriter::new(fs::File::create_new(&path)?);
-    let mut writer = resonance_asset_writer::flac::Writer::new(file, 2, SOURCE_RATE)?;
+    let mut writer = resonance_formats::flac::Writer::new(file, 2, SOURCE_RATE)?;
     let rendered = recording::render(
         loaded.into(),
         &mut |frame| writer.write(&frame),

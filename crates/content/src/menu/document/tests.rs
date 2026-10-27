@@ -27,7 +27,7 @@ fn named_roles_use_document_dimensions_and_isolate_broken_optional_art() -> Resu
     let diagnostics = Diagnostics::new(false);
     let mut art = MenuArt::decode(&serde_json::to_vec(&source)?, &diagnostics)?;
     assert_eq!(diagnostics.entries().len(), 3);
-    let image = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
+    let image = resonance_formats::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
     // Only the KTX2 header is needed; no pixel decoding or external lookup.
     art.prepare_images(|_| Ok(&image[..80]));
     art.validate_structure()?;
@@ -39,7 +39,7 @@ fn named_roles_use_document_dimensions_and_isolate_broken_optional_art() -> Resu
     assert!(art.sprite(Sprite::Recipes, 0).is_err());
     assert_eq!(art.texture(MenuArt::ATLAS_TEXTURE)?.height, 16);
     // Increasing physical resolution preserves the JSON coordinate system.
-    let hd = resonance_asset_writer::ktx2::encode_levels(128, 64, &[&vec![255; 128 * 64 * 4]])?;
+    let hd = resonance_formats::ktx2::encode_levels(128, 64, &[&vec![255; 128 * 64 * 4]])?;
     art.prepare_images(|path| {
         Ok(if path == "ui/icons.ktx2" {
             &hd[..]
@@ -116,7 +116,7 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
         serde_json::json!({"order":0,"required":[],"effects":[],"cooks":{}}),
     );
     let library = fixture.open(&[])?;
-    let image = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
+    let image = resonance_formats::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
     art.prepare_resources(read, &library)?;
     let items = library.catalogue::<crate::items::Entry>()?;
@@ -151,7 +151,7 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
 fn menu_font_is_optional_and_binds_only_valid_artwork() -> Result<()> {
     let fixture = crate::library::tests::Fixture::new();
     let mut art: MenuArt = serde_json::from_value(document())?;
-    let image = resonance_asset_writer::ktx2::encode_levels(4, 4, &[&[255; 64]])?;
+    let image = resonance_formats::ktx2::encode_levels(4, 4, &[&[255; 64]])?;
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
     art.prepare_resources(read, &fixture.open(&[])?)?;
     assert!(art.font.is_none());
@@ -200,7 +200,7 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
             }
         }),
     );
-    let image = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
+    let image = resonance_formats::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
     let mut art: MenuArt = serde_json::from_value(document())?;
     let mut stock = art.clone();
@@ -271,7 +271,7 @@ fn broken_doll_sheets_are_optional_except_in_strict_mode() -> Result<()> {
             "glyphs":[{"characters":"A","position":[0,0]}]
         }),
     );
-    let sheet = resonance_asset_writer::ktx2::encode_rgba8(32, 16, &[255; 32 * 16 * 4])?;
+    let sheet = resonance_formats::ktx2::encode_rgba8(32, 16, &[255; 32 * 16 * 4])?;
     let library = fixture.open(&[])?;
     let strict = Diagnostics::new(true);
     let mut source = document();

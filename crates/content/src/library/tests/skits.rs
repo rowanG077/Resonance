@@ -2,7 +2,7 @@ use super::*;
 use crate::skit::{SkitCatalog, SkitMedia, document};
 
 fn wave(rate: u32, frames: u32) -> Result<Vec<u8>> {
-    resonance_asset_writer::flac::encode(1, rate, &vec![123; frames as usize], None)
+    resonance_formats::flac::encode(1, rate, &vec![123; frames as usize], None)
 }
 
 fn fixture() -> Result<Fixture> {

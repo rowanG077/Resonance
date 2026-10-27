@@ -72,7 +72,7 @@ pub fn prepare_overworld_test_fixture(
     )?;
     let checkpoint = SceneCheckpoint::World(session.checkpoint()?);
     let header = Header {
-        version: resonance_persistence::VERSION,
+        version: resonance_formats::save::VERSION,
         label: "Rheaird playground".into(),
         location: "Sylvarant".into(),
         played_ticks: 0,
@@ -82,7 +82,7 @@ pub fn prepare_overworld_test_fixture(
         .write(true)
         .create_new(true)
         .open(output)?
-        .write_all(&resonance_persistence::encode(&header, &checkpoint)?)?;
+        .write_all(&resonance_formats::save::encode(&header, &checkpoint)?)?;
     Ok(())
 }
 
@@ -121,7 +121,7 @@ mod tests {
         let output = work.path().join("world.json");
         prepare_overworld_test_fixture(root, &mods, &output)?;
         let bytes = fs::read(output)?;
-        resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts();
+        resonance_formats::save::decode::<SceneCheckpoint>(&bytes)?.into_parts();
         let load = |layers: &[std::path::PathBuf]| -> Result<new_game::Session> {
             let library = Library::open_paths(root, layers)?;
             let resident = crate::loading::Resident::default();
@@ -163,7 +163,7 @@ mod tests {
         let file = output.path().join("world.json");
         prepare_overworld_test_fixture(&root, &[], &file)?;
         let (_, checkpoint): (_, SceneCheckpoint) =
-            resonance_persistence::decode(&fs::read(file)?)?.into_parts();
+            resonance_formats::save::decode(&fs::read(file)?)?.into_parts();
         let SceneCheckpoint::World(checkpoint) = checkpoint else {
             anyhow::bail!("playground did not produce a world checkpoint");
         };

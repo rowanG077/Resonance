@@ -7,7 +7,7 @@ license.workspace = true
 resonance-content = { workspace = true, features = ["media-export"] }
 resonance-game.workspace = true
 resonance-presentation.workspace = true
-resonance-persistence.workspace = true
+resonance-formats = { workspace = true, features = ["saves"] }
 clap.workspace = true
 anyhow.workspace = true
 bevy.workspace = true

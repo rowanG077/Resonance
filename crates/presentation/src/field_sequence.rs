@@ -629,7 +629,7 @@ mod tests {
         let output = directory.path().join("frames");
         crate::capture_effect_sequence(&root, &output, &sequence)?;
         for frame in sequence.capture_frames {
-            let image = resonance_asset_writer::texture::png(&fs::read(
+            let image = resonance_formats::texture::png(&fs::read(
                 output.join(format!("frame-{frame:04}.png")),
             )?)?;
             // The right window pane should show greenery throughout the light animation.
@@ -669,7 +669,7 @@ mod tests {
         crate::capture_effect_sequence(&root, &output, &sequence)?;
         let mut widths = Vec::new();
         for frame in sequence.capture_frames {
-            let image = resonance_asset_writer::texture::png(&fs::read(
+            let image = resonance_formats::texture::png(&fs::read(
                 output.join(format!("frame-{frame:04}.png")),
             )?)?;
             // The guard's red boots draw together against the green cell floor.

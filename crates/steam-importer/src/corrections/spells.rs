@@ -2,8 +2,8 @@
 use crate::{source::Source, ui_images};
 use anyhow::{Context, Result, ensure};
 use image::{GenericImage, RgbaImage, imageops::crop_imm};
-use resonance_asset_writer::{ktx2, texture};
 use resonance_content::battle_effect::{EffectImage, document::Definition};
+use resonance_formats::{ktx2, texture};
 use resonance_importer::{
     authoring::{read_document, read_json},
     output,

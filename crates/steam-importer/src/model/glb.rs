@@ -1,6 +1,6 @@
 use super::super::coordinates;
 use super::*;
-use resonance_asset_writer::gltf::{self, Attribute};
+use resonance_formats::gltf::{self, Attribute};
 use serde_json::{Value, json};
 
 impl Model {

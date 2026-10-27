@@ -13,7 +13,7 @@ sha2.workspace = true
 resonance-content.workspace = true
 resonance-events.workspace = true
 resonance-game.workspace = true
-resonance-persistence.workspace = true
+resonance-formats = { workspace = true, features = ["saves"] }
 symphonia-script.workspace = true
 ffv1 = { git = "https://github.com/rust-av/ffv1", rev = "bd9eabfc14c9ad53c37b32279e276619f4390ab8" }
 matroska-demuxer = "=0.8.1"

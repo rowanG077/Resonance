@@ -718,13 +718,13 @@ mod loading_tests {
     fn the_normal_image_loader_decodes_textures_and_reports_missing_or_corrupt_files()
     -> anyhow::Result<()> {
         let [width, height] = default_atlas().size;
-        let compressed = resonance_asset_writer::gpu::encode_rgba8(
+        let compressed = resonance_formats::gpu::encode_rgba8(
             width,
             height,
             &[17, 31, 59, 255].repeat((width * height) as usize),
         )?;
         use bevy::render::render_resource::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb};
-        let srgb = resonance_asset_writer::ktx2::with_transfer(compressed.clone(), true)?;
+        let srgb = resonance_formats::ktx2::with_transfer(compressed.clone(), true)?;
         for (bytes, format) in [
             (Some(test_image()), Some(Rgba8Unorm)),
             (Some(compressed.as_slice()), Some(Rgba8Unorm)),

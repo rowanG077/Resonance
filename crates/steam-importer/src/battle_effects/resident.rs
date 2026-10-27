@@ -293,12 +293,12 @@ mod tests {
                 particle.template()?.state.palettes[0],
             )?;
             let page = resonance_importer::media::read(output.path(), &texture.images[image].path)?;
-            let levels = resonance_asset_writer::texture::ktx2(&read_document(
+            let levels = resonance_formats::texture::ktx2(&read_document(
                 output.path(),
                 page.source.as_str(),
             )?)?;
             let p = &levels[0];
-            let rgba = resonance_asset_writer::texture::rgba_region(
+            let rgba = resonance_formats::texture::rgba_region(
                 [p.width, p.height],
                 &p.rgba,
                 page.region().unwrap_or([0, 0, p.width, p.height]),

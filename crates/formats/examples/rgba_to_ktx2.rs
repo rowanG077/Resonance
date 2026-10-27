@@ -16,7 +16,7 @@ fn main() -> anyhow::Result<()> {
     let pixels = std::fs::read(&args[2])?;
     std::fs::write(
         &args[3],
-        resonance_asset_writer::ktx2::encode_rgba8(width, height, &pixels)?,
+        resonance_formats::ktx2::encode_rgba8(width, height, &pixels)?,
     )?;
     Ok(())
 }

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::fs;
 
 fn glb(nodes: Value) -> Result<Vec<u8>> {
-    resonance_asset_writer::gltf::pack_glb(&json!({"asset":{"version":"2.0"},"nodes":nodes}), &[])
+    resonance_formats::gltf::pack_glb(&json!({"asset":{"version":"2.0"},"nodes":nodes}), &[])
 }
 
 #[test]

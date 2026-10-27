@@ -69,7 +69,7 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
 fn exporting_named_music_checks_the_whole_stream_and_preserves_its_bytes() -> Result<()> {
     let fixture = Fixture::new();
     let path = "base/media/music/theme.flac";
-    let song = resonance_asset_writer::flac::encode(1, 32000, &[12; 8192], Some(50..500))?;
+    let song = resonance_formats::flac::encode(1, 32000, &[12; 8192], Some(50..500))?;
     fixture.write(path, &song);
     let library = fixture.open(&[])?;
     let asset = editable::Asset::open(&fixture.0.path().join("base"), &[], "music#theme")?;

@@ -1,7 +1,7 @@
 //! Optional texture conversion and document inspection.
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use resonance_asset_writer::{
+use resonance_formats::{
     gpu, ktx2,
     texture::{self, Pixels},
 };

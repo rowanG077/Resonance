@@ -134,7 +134,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         }))?,
     };
     let mut files = Files::default();
-    let mesh = resonance_asset_writer::gltf::pack_glb(
+    let mesh = resonance_formats::gltf::pack_glb(
         &serde_json::json!({
             "asset":{"version":"2.0"},
             "nodes":[

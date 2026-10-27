@@ -63,7 +63,7 @@ fn load_save_archive() -> Result<()> {
 
     for id in ids {
         let bytes = store.read(&id)?;
-        let save = resonance_persistence::decode::<SceneCheckpoint>(&bytes)
+        let save = resonance_formats::save::decode::<SceneCheckpoint>(&bytes)
             .with_context(|| format!("decoding {}", id.as_str()))?;
         let Slot::Saved {
             party,

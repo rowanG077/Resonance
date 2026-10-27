@@ -95,7 +95,7 @@ impl EnemyIcon {
         // The roster uses the first 32×32 logical units. Action notices use
         // the entire page, even when a replacement changes its resolution.
         let [width, height] = if page.region.is_some() {
-            resonance_asset_writer::texture::dimensions(bytes)?
+            resonance_formats::texture::dimensions(bytes)?
         } else {
             page.size
         };

@@ -366,7 +366,7 @@ mod alpha_tests {
         let product = read_materials(source, "DEL_D03_00_OBJ000.TOMDLB_D")?;
         let sample = |materials: &Materials, slot| {
             let mut image = texture::Decoded {
-                levels: vec![resonance_asset_writer::texture::Pixels {
+                levels: vec![resonance_formats::texture::Pixels {
                     width: 1,
                     height: 1,
                     rgba: vec![10, 20, 30, 40],

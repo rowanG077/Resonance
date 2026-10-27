@@ -71,10 +71,7 @@ fn descriptor_binds_its_own_payload_and_requires_matching_image_dimensions() -> 
 
 fn round_trip(decoded: &Decoded) -> Result<()> {
     let encoded = decoded.ktx2()?;
-    assert_eq!(
-        resonance_asset_writer::texture::ktx2(&encoded)?,
-        decoded.levels
-    );
+    assert_eq!(resonance_formats::texture::ktx2(&encoded)?, decoded.levels);
     Ok(())
 }
 

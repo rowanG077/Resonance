@@ -718,7 +718,7 @@ fn named_opening_prepares_short_movies_and_preserves_cancellation() -> Result<()
             .collect(),
     };
     write("fonts/subtitles/font.jsonc", serde_json::to_value(&font)?)?;
-    let atlas = resonance_asset_writer::ktx2::encode_rgba8(1, 1, &[255; 4])?;
+    let atlas = resonance_formats::ktx2::encode_rgba8(1, 1, &[255; 4])?;
     fs::write(root.path().join(&image.path), &atlas)?;
     write(
         "ui/dialogue.jsonc",

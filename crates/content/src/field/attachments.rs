@@ -151,7 +151,7 @@ mod tests {
             "texture_animations":[],
             "clips":[{"motion":"walk.glb", "slots":[3]}]
         }))?;
-        let mesh: Arc<[u8]> = resonance_asset_writer::gltf::pack_glb(geometry, &[])?.into();
+        let mesh: Arc<[u8]> = resonance_formats::gltf::pack_glb(geometry, &[])?.into();
         part.prepare_bones(&mesh)?;
         let motion: Arc<[u8]> = Motion {
             duration_frames: duration,
@@ -204,7 +204,7 @@ mod tests {
     }
     #[test]
     fn prepared_curves_are_shared_but_changed_bytes_and_bindings_are_fresh() -> Result<()> {
-        let mesh: Arc<[u8]> = resonance_asset_writer::gltf::pack_glb(
+        let mesh: Arc<[u8]> = resonance_formats::gltf::pack_glb(
             &json!({
                 "asset":{"version":"2.0"},
                 "nodes":[{"name":"root","extras":{"resonance_bone":0}}]

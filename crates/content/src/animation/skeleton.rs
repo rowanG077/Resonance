@@ -1,7 +1,7 @@
 //! Read the indexed skeleton already carried by cooked GLB nodes. Attachment
 //! sampling and rendering therefore use the same rest transforms and hierarchy.
 use super::*;
-use resonance_asset_writer::gltf::glb_json;
+use resonance_formats::gltf::glb_json;
 use std::collections::BTreeMap;
 
 /// Read gameplay-indexed node labels without decoding mesh buffers or building

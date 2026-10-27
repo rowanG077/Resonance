@@ -24,8 +24,8 @@ use super::{field_view, loading, new_game};
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 pub use menu_probe::run_menu_probe;
+use resonance_formats::save::{Header, SlotId, Store};
 use resonance_game::field::FieldCheckpoint;
-use resonance_persistence::{Header, SlotId, Store};
 use std::{
     path::PathBuf,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -49,7 +49,7 @@ pub(super) fn install(app: &mut App, options: &SaveOptions, user_config: bool) -
     let directory = options
         .directory
         .clone()
-        .map_or_else(resonance_persistence::default_directory, Ok)?;
+        .map_or_else(resonance_formats::save::default_directory, Ok)?;
     info!(
         "Save directory: {}; initial save: {:?}",
         directory.display(),
@@ -57,7 +57,7 @@ pub(super) fn install(app: &mut App, options: &SaveOptions, user_config: bool) -
     );
     if let Some(path) = &options.load {
         app.insert_resource(new_game::Request(Some(
-            resonance_persistence::read_bounded(path)
+            resonance_formats::save::read_bounded(path)
                 .with_context(|| format!("reading startup save {}", path.display()))?,
         )));
     }

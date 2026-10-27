@@ -2849,7 +2849,7 @@ pub(super) mod tests {
     }
 
     fn prepared_voice() -> (resonance_content::field_audio::Voice, Arc<[u8]>) {
-        let bytes = resonance_asset_writer::flac::encode(1, RATE, &[16384], None)
+        let bytes = resonance_formats::flac::encode(1, RATE, &[16384], None)
             .unwrap()
             .into();
         (
@@ -3398,7 +3398,7 @@ pub(super) mod tests {
         files.remove(&voice.path);
         assert!(load(&voice, &files).is_err());
 
-        let bytes = resonance_asset_writer::flac::encode(1, RATE, &[8192], None)
+        let bytes = resonance_formats::flac::encode(1, RATE, &[8192], None)
             .unwrap()
             .into();
         files.insert(voice.path.clone(), bytes);

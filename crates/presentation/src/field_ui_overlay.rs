@@ -593,7 +593,7 @@ mod tests {
             .map(|i| serde_json::json!({"images":[format!("legacy/{i}.ktx2")],"size":[16,24]}))
             .collect();
         let metadata = serde_json::to_vec(&paths)?;
-        let panel = resonance_asset_writer::ktx2::encode_rgba8(16, 24, &vec![255; 16 * 24 * 4])?;
+        let panel = resonance_formats::ktx2::encode_rgba8(16, 24, &vec![255; 16 * 24 * 4])?;
         let reads = std::cell::RefCell::new(Vec::new());
         let read = |path: &str| -> Result<Vec<u8>> {
             reads.borrow_mut().push(path.to_string());

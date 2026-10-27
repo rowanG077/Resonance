@@ -52,11 +52,11 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
     )?;
     fs::write(
         root.path().join(sheet),
-        resonance_asset_writer::ktx2::encode_rgba8(4, 1, &[255; 16])?,
+        resonance_formats::ktx2::encode_rgba8(4, 1, &[255; 16])?,
     )?;
     fs::write(
         modification.path().join(replacement),
-        resonance_asset_writer::ktx2::encode_rgba8(4, 2, &[255; 32])?,
+        resonance_formats::ktx2::encode_rgba8(4, 2, &[255; 32])?,
     )?;
     let library = Library::open(root.path(), &[])?;
     let mut retained = library.snapshot();
@@ -87,7 +87,7 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
     let files = crate::prepared::Files::from_snapshot(snapshot, || false, diagnostics.clone())?
         .without_library();
     assert_eq!(
-        resonance_asset_writer::texture::dimensions(&files.read(&b.images[0].path)?)?,
+        resonance_formats::texture::dimensions(&files.read(&b.images[0].path)?)?,
         [4, 2]
     );
     assert!(b.palette_image(0, 1).is_err());

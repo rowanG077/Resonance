@@ -164,7 +164,7 @@ mod tests {
         for (at, value) in [(76, 3f32), (80, 4.), (84, 5.)] {
             bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
         }
-        let mesh = resonance_asset_writer::gltf::pack_glb(
+        let mesh = resonance_formats::gltf::pack_glb(
             &json!({"asset":{"version":"2.0"}, "nodes":[{"name":"root","extras":{"resonance_bone":0}}],"scene":0,"scenes":[{"nodes":[0]}]}),
             &[],
         )?;

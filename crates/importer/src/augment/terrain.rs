@@ -1,7 +1,7 @@
 //! Add the sharper Sylvarant pages without touching Steam materials or UVs.
 use crate::{media, native_archive, output, parallel, world_texture};
 use anyhow::{Context, Result, ensure};
-use resonance_asset_writer::{ktx2, texture};
+use resonance_formats::{ktx2, texture};
 use std::{collections::BTreeSet, path::Path};
 
 pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {

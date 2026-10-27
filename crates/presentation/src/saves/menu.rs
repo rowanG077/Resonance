@@ -192,7 +192,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let (location, synopsis) = metadata::describe(&checkpoint, session.data())?;
             let played_ticks = checkpoint.played_ticks();
             let header = Header {
-                version: resonance_persistence::VERSION,
+                version: resonance_formats::save::VERSION,
                 label: format!("Save {}", index + 1),
                 location: location.clone(),
                 played_ticks,
@@ -208,7 +208,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                         None
                     }
                 });
-                let bytes = resonance_persistence::encode_with_screenshot(
+                let bytes = resonance_formats::save::encode_with_screenshot(
                     &header,
                     &checkpoint,
                     screenshot.as_ref().map(|png| BASE64_STANDARD.encode(png)),
@@ -216,7 +216,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                 .or_else(|error| {
                     screenshot.take().context(error)?;
                     // A large checkpoint can use the entire save budget.
-                    resonance_persistence::encode(&header, &checkpoint)
+                    resonance_formats::save::encode(&header, &checkpoint)
                 })?;
                 let party = checkpoint.into_progress().party;
                 if vacant {
@@ -279,7 +279,7 @@ fn player_slots(store: &Store) -> Result<impl Iterator<Item = (usize, SlotId)>> 
 }
 
 fn preview(
-    save: &resonance_persistence::Save<SceneCheckpoint>,
+    save: &resonance_formats::save::Save<SceneCheckpoint>,
     data: &resonance_content::session::SessionData,
 ) -> Result<Slot> {
     let checkpoint = &save.state;
@@ -373,7 +373,7 @@ impl Previews {
                     store
                         .read(&id)
                         .and_then(|bytes| {
-                            let save = resonance_persistence::decode::<SceneCheckpoint>(&bytes)?;
+                            let save = resonance_formats::save::decode::<SceneCheckpoint>(&bytes)?;
                             preview(&save, &data)
                         })
                         .unwrap_or_else(|error| {

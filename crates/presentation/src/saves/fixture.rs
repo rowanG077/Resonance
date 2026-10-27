@@ -18,13 +18,13 @@ pub fn prepare_checkpoint_fixture(
     )?;
     let state = session.field().checkpoint()?;
     let header = Header {
-        version: resonance_persistence::VERSION,
+        version: resonance_formats::save::VERSION,
         label: "Oracle checkpoint".into(),
         location: format!("Field {}", state.field),
         played_ticks: state.played_ticks,
         saved_unix_seconds: 0,
     };
-    let bytes = resonance_persistence::encode(&header, &SceneCheckpoint::Field(state))?;
+    let bytes = resonance_formats::save::encode(&header, &SceneCheckpoint::Field(state))?;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)

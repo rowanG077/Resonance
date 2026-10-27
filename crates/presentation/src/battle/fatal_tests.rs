@@ -7,10 +7,10 @@ use crate::battle_audio::Playback;
 use crate::test_support::{await_preparation, encode_field_save, field_checkpoint, run_options};
 use crate::{field_audio::validation, game_over, loading, new_game, saves};
 use bevy::prelude::KeyCode::{ArrowDown, ArrowLeft, ArrowRight, Enter, Escape};
+use resonance_formats::save::{SlotId, Store};
 use resonance_game::battle::command::{InputKind, View};
 use resonance_game::menu::Page;
 use resonance_game::{battle::encounter::fixtures::native_formation, field::FieldCheckpoint};
-use resonance_persistence::{SlotId, Store};
 use saves::title::TitleMenu;
 use std::{
     path::{Path, PathBuf},

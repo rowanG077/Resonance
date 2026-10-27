@@ -138,7 +138,7 @@ jobs:
         env:
           RESONANCE_SMOKE_OUTPUT: ${{ github.workspace }}/target/smoke
         run: |
-          cargo test --locked --profile release-fast -p resonance-asset-writer
+          cargo test --locked --profile release-fast -p resonance-formats
           cargo test --locked --profile release-fast -p resonance-importer -p resonance-steam-importer --lib
           cargo test --locked --profile release-fast -p resonance-audio-cook --lib interpolation::tests::
           cargo test --locked --profile release-fast -p resonance-import-cli -p resonance-media-tools
@@ -146,7 +146,7 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-playback --lib
           cargo test --locked --profile release-fast -p resonance-audio -p resonance-media
           cargo test --locked --profile release-fast -p resonance-oracle video::tests
-          cargo test --locked --profile release-fast -p resonance-persistence --test slots
+          cargo test --locked --profile release-fast -p resonance-formats --test slots
           cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-simulation-memory -p resonance-content -p resonance-battle --features resonance-content/media-export
           cargo test --locked --profile release-fast -p resonance-presentation --lib
           cargo test --locked --profile release-fast -p resonance --bin resonance

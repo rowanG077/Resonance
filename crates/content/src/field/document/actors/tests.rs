@@ -44,7 +44,7 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
     }
     fs::write(
         base.path().join("body.glb"),
-        resonance_asset_writer::gltf::pack_glb(
+        resonance_formats::gltf::pack_glb(
             &json!({"asset":{"version":"2.0"},"nodes":[{"name":"root","extras":{"resonance_bone":0}}]}),
             &[],
         )?,

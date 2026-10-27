@@ -26,7 +26,7 @@ fn wrapped_page(
         return Ok(None);
     };
     let sheet = files.read(&image.path)?;
-    let page = resonance_asset_writer::texture::extract_page(&sheet, region)?;
+    let page = resonance_formats::texture::extract_page(&sheet, region)?;
     crate::texture::decode(
         &image.path,
         &ImageLoaderSettings::default(),
@@ -973,7 +973,7 @@ mod tests {
     fn only_wrapping_trails_need_a_standalone_page() -> Result<()> {
         use resonance_content::{TextureWrap, prepared::Files};
         let pixels: Vec<_> = (0..24).collect();
-        let sheet = resonance_asset_writer::ktx2::encode_rgba8(3, 2, &pixels)?;
+        let sheet = resonance_formats::ktx2::encode_rgba8(3, 2, &pixels)?;
         let mut files = Files::new(Diagnostics::default());
         let mut image = EffectImage {
             path: "sheet.ktx2".into(),

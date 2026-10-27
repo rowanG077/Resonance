@@ -59,9 +59,7 @@ fn named_clips_share_a_rig_but_keep_their_own_curves_and_duration() -> Result<()
         assert_eq!(Motion::decode(&standalone)?, stop);
         assert!(Bank::parse(&standalone)?.named(Some("run")).is_err());
         let binary = |bytes: &[u8]| -> Result<usize> {
-            Ok(resonance_asset_writer::gltf::Glb::read(bytes)?
-                .binary()?
-                .len())
+            Ok(resonance_formats::gltf::Glb::read(bytes)?.binary()?.len())
         };
         assert!(binary(&standalone)? < binary(&files[group])?);
     }
@@ -84,7 +82,7 @@ fn standard_channels_and_editor_node_reordering() -> Result<()> {
     json["scenes"][0]["nodes"] = json!([0, 1]);
     json["skins"][0]["joints"] = json!([1]);
     json["animations"][0]["channels"][0]["target"]["node"] = 1.into();
-    let bytes = resonance_asset_writer::gltf::pack_glb(&json, glb.bin.as_deref().unwrap())?;
+    let bytes = resonance_formats::gltf::pack_glb(&json, glb.bin.as_deref().unwrap())?;
     let decoded = Motion::decode_for_skeleton(&bytes, &skeleton)?;
     let p = skeleton.sample_point(&decoded, 15., 0, [0.; 3])?;
     assert_eq!(p, [4., 1.5, 0.]);
@@ -189,14 +187,14 @@ fn unselected_nodes_still_require_valid_hierarchies_and_transforms() -> Result<(
         json!({"name":"unused-a","children":[2]}),
         json!({"name":"unused-b","children":[1]}),
     ]);
-    let bytes = resonance_asset_writer::gltf::pack_glb(&cyclic, glb.bin.as_deref().unwrap())?;
+    let bytes = resonance_formats::gltf::pack_glb(&cyclic, glb.bin.as_deref().unwrap())?;
     assert!(Motion::decode_for_bones(&bytes, &["root".into()]).is_err());
     assert!(NamedMotion::decode(&bytes).is_err());
     let mut shear = original;
     shear["nodes"].as_array_mut().unwrap().push(json!({
         "name":"unused-shear", "matrix":[1,0,0,0, 1,1,0,0, 0,0,1,0, 0,0,0,1]
     }));
-    let bytes = resonance_asset_writer::gltf::pack_glb(&shear, glb.bin.as_deref().unwrap())?;
+    let bytes = resonance_formats::gltf::pack_glb(&shear, glb.bin.as_deref().unwrap())?;
     assert!(NamedMotion::decode(&bytes).is_err());
     Ok(())
 }

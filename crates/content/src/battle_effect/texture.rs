@@ -44,7 +44,7 @@ impl EffectImage {
 
     pub(super) fn prepare(&mut self, read: &mut impl crate::media::Reader) -> Result<()> {
         use crate::media::Selector;
-        use resonance_asset_writer::texture;
+        use resonance_formats::texture;
         let selected = read.resolve(&self.path)?;
         ensure!(
             selected.extension() == "ktx2"

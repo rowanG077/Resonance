@@ -1,7 +1,7 @@
 //! Restore the missing scenery masks while keeping Steam geometry and materials.
 use crate::{compression, field_core, output, world_texture};
 use anyhow::{Context, Result};
-use resonance_asset_writer::{ktx2, texture};
+use resonance_formats::{ktx2, texture};
 use std::path::Path;
 
 pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {

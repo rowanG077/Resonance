@@ -29,11 +29,7 @@ pub(crate) fn write_sized(
 ) -> Result<UiTexture> {
     output::write(
         &output.join(path),
-        &resonance_asset_writer::gpu::encode_rgba8(
-            pixels.width(),
-            pixels.height(),
-            pixels.as_raw(),
-        )?,
+        &resonance_formats::gpu::encode_rgba8(pixels.width(), pixels.height(), pixels.as_raw())?,
     )?;
     Ok(UiTexture {
         path: path.into(),

@@ -364,7 +364,7 @@ mod tests {
         let mesh = "models/field/test/body.glb";
         fs::write(
             root.path().join(mesh),
-            resonance_asset_writer::gltf::pack_glb(
+            resonance_formats::gltf::pack_glb(
                 &json!({
                     "asset":{"version":"2.0"}, "nodes":[
                         {"name":"root","children":[1],"extras":{"resonance_bone":0}},

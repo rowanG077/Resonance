@@ -1,5 +1,5 @@
 use super::*;
-use resonance_asset_writer::gltf::pack_glb;
+use resonance_formats::gltf::pack_glb;
 use serde_json::{Value, json};
 
 fn triangle(surface: u32) -> CollisionGroup {

@@ -651,7 +651,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     std::fs::create_dir_all(custom.path().join("fonts/dialogue"))?;
     std::fs::write(
         custom.path().join("fonts/dialogue/french.ktx2"),
-        resonance_asset_writer::ktx2::encode_rgba8(2, 2, &[127; 16])?,
+        resonance_formats::ktx2::encode_rgba8(2, 2, &[127; 16])?,
     )?;
     let gel = custom.path().join("localization/french/items/apple-gel");
     std::fs::create_dir_all(&gel)?;
@@ -661,7 +661,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     )?;
     std::fs::write(
         custom.path().join("gel.ktx2"),
-        resonance_asset_writer::ktx2::encode_rgba8(13, 17, &[69; 13 * 17 * 4])?,
+        resonance_formats::ktx2::encode_rgba8(13, 17, &[69; 13 * 17 * 4])?,
     )?;
     let controls = custom.path().join("localization/french/ui/controls");
     std::fs::create_dir_all(&controls)?;

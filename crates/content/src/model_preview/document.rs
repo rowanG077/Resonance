@@ -78,7 +78,7 @@ mod tests {
                 gltf["skins"] = serde_json::json!([{"joints": [1, 0]}]);
             }
             let mut model = declaration.clone();
-            let bytes = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
+            let bytes = resonance_formats::gltf::pack_glb(&gltf, &[])?;
             prepare(
                 &mut model,
                 plain(|path| {
@@ -106,12 +106,12 @@ mod tests {
 
             gltf["nodes"][0]["name"] = "finger".into();
             model.parts[1].attached_to = Some("finger".into());
-            let edited = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
+            let edited = resonance_formats::gltf::pack_glb(&gltf, &[])?;
             prepare(&mut model, plain(|_| Ok(edited.clone().into())))?;
             assert_eq!(model.parts[0].scene.bone_names, ["root", "finger"]);
 
             gltf["nodes"][0]["extras"]["resonance_bone"] = 2.into();
-            let invalid = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
+            let invalid = resonance_formats::gltf::pack_glb(&gltf, &[])?;
             assert!(prepare(&mut model, plain(|_| Ok(invalid.clone().into()))).is_err());
         }
         Ok(())

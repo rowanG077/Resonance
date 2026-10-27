@@ -124,7 +124,7 @@ impl Sprite {
                 pixels.push(alpha.rgba[at + 3]);
             }
         }
-        let bytes = resonance_asset_writer::ktx2::encode_rgba8(cols, rows, &pixels)?;
+        let bytes = resonance_formats::ktx2::encode_rgba8(cols, rows, &pixels)?;
         output::write(&output.join(destination), &bytes)?;
         if image.size == [cols, rows] {
             return Ok(false);

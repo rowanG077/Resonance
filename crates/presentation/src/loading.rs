@@ -399,7 +399,7 @@ impl Pending {
                 );
             };
             let (_, mut saved) =
-                resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts();
+                resonance_formats::save::decode::<SceneCheckpoint>(&bytes)?.into_parts();
             // Resolve saved keys before either scene gathers models or script dependencies.
             saved.validate_location()?;
             saved

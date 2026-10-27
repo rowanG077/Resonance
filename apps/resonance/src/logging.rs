@@ -244,7 +244,7 @@ pub fn log_tail(directory: &Path) -> String {
 }
 
 pub fn init() -> Reports {
-    let fallback = resonance_persistence::default_directory()
+    let fallback = resonance_formats::save::default_directory()
         .ok()
         .map(|root| root.join("logs"));
     init_with_fallback(Path::new("logs"), fallback.as_deref())

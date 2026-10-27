@@ -78,7 +78,7 @@ fn toon_ramp(library: &Path) -> Result<()> {
     let pixels = row.as_flattened().repeat(32);
     output::write(
         &library.join(path("toon-ramp")),
-        &resonance_asset_writer::ktx2::encode_rgba8(256, 32, &pixels)?,
+        &resonance_formats::ktx2::encode_rgba8(256, 32, &pixels)?,
     )
 }
 

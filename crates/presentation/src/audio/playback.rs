@@ -463,13 +463,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             root.path().join("sample.flac"),
-            resonance_asset_writer::flac::encode(
-                1,
-                resonance_audio::SOURCE_RATE,
-                &[1000; 16],
-                None,
-            )
-            .unwrap(),
+            resonance_formats::flac::encode(1, resonance_audio::SOURCE_RATE, &[1000; 16], None)
+                .unwrap(),
         )
         .unwrap();
         let (mut resources, score, tables) =
@@ -636,7 +631,7 @@ mod tests {
         let root = disk_assets();
         fs::write(
             root.path().join("replacement.flac"),
-            resonance_asset_writer::flac::encode(2, 48000, &[12000, -6000].repeat(480), None)?,
+            resonance_formats::flac::encode(2, 48000, &[12000, -6000].repeat(480), None)?,
         )?;
         fs::write(
             root.path().join("audio/sounds/test/cue/recipe.jsonc"),

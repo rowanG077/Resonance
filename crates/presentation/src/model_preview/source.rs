@@ -175,7 +175,7 @@ mod tests {
             ]
         });
         fs::write(root.join(&descriptor), serde_json::to_vec(&definition)?)?;
-        let mesh_bytes = resonance_asset_writer::gltf::pack_glb(
+        let mesh_bytes = resonance_formats::gltf::pack_glb(
             &serde_json::json!({
                 "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
                 "nodes": [{"name": "root", "extras": {"resonance_bone": 0}}]

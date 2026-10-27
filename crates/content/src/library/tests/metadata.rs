@@ -918,7 +918,7 @@ fn collection_members_are_independent_across_layers_and_languages() -> Result<()
     }
 
     // Line-based translation edits still see the standalone importer's text.
-    let before = resonance_asset_writer::json::to_vec(&json!({"/text/name":"Pomme"}))?;
+    let before = resonance_formats::json::to_vec(&json!({"/text/name":"Pomme"}))?;
     let before = std::str::from_utf8(&before)?;
     let after = before.replace("Pomme", "Fruit");
     let diff = diffy::create_patch(before, &after);

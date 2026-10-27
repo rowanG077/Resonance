@@ -101,8 +101,8 @@ impl Document {
         for cutout in &self.images {
             ensure!(!cancelled(), "skit preparation cancelled");
             let bytes = snapshot.read(&cutout.image, 64 << 20)?;
-            let physical = resonance_asset_writer::texture::dimensions(&bytes)?;
-            let format = resonance_asset_writer::gpu::upload_format(&bytes, true)?;
+            let physical = resonance_formats::texture::dimensions(&bytes)?;
+            let format = resonance_formats::gpu::upload_format(&bytes, true)?;
             let scale = [physical[0] / cutout.size[0], physical[1] / cutout.size[1]];
             ensure!(
                 !scale.contains(&0)

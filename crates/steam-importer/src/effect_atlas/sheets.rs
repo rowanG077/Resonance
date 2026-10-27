@@ -1,11 +1,11 @@
 //! One bank of public sprite names. Only their stored pixels are shared.
 use crate::output;
 use anyhow::{Result, ensure};
-use resonance_asset_writer::{
+use resonance_content::media::{Binding, Selector};
+use resonance_formats::{
     ktx2,
     texture::{Pixels, fingerprint},
 };
-use resonance_content::media::{Binding, Selector};
 use resonance_importer::media;
 use std::{cmp::Reverse, collections::BTreeMap, path::Path};
 
@@ -141,7 +141,7 @@ impl Sheets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_asset_writer::texture;
+    use resonance_formats::texture;
 
     #[test]
     fn packing_preserves_each_page_across_rows_and_oversized_strips() -> Result<()> {

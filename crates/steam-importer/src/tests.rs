@@ -58,7 +58,7 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     use resonance_content::menu::{MenuArt, Sprite, casino};
 
     fn encode(pixels: &image::RgbaImage) -> Result<Vec<u8>> {
-        resonance_asset_writer::gpu::encode_rgba8(pixels.width(), pixels.height(), pixels.as_raw())
+        resonance_formats::gpu::encode_rgba8(pixels.width(), pixels.height(), pixels.as_raw())
     }
     let source = english_source()?;
     let output = tempfile::tempdir()?;
@@ -169,9 +169,9 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     let font: resonance_content::font::BitmapFont = json(root, dialogue_font::PATH)?;
     let (_, atlas) = dialogue_font::atlas(source)?;
     let texture = resonance_importer::output::read(&root.join(&font.texture))?;
-    assert!(resonance_asset_writer::gpu::is_native_compressed(&texture)?);
+    assert!(resonance_formats::gpu::is_native_compressed(&texture)?);
     assert_eq!(
-        resonance_asset_writer::texture::dimensions(&texture)?,
+        resonance_formats::texture::dimensions(&texture)?,
         [atlas.width(), atlas.height()]
     );
     let latin = ui_images::read(source, "PAL_FONTB0.TOTEXB_D")?;
@@ -626,10 +626,7 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
     let icon = &effects.artwork.context("missing enemy artwork")?.textures[&14][0].images[0];
     assert_eq!(icon.size, [32, 32]);
     let bytes = resonance_importer::authoring::read_document(output.path(), &icon.path)?;
-    assert_eq!(
-        resonance_asset_writer::texture::dimensions(&bytes)?,
-        [32, 32]
-    );
+    assert_eq!(resonance_formats::texture::dimensions(&bytes)?, [32, 32]);
     Ok(())
 }
 

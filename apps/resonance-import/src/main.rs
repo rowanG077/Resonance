@@ -86,7 +86,7 @@ fn main() -> Result<()> {
     if matches!(args.command, Action::Steam { .. } | Action::Augment { .. })
         && let Some(root) = args
             .save_directory
-            .or_else(|| resonance_persistence::default_directory().ok())
+            .or_else(|| resonance_formats::save::default_directory().ok())
     {
         for name in ["saves", "quicksaves", "backups"] {
             check_separate_directory(&root.join(name), &[assets, mods])?;

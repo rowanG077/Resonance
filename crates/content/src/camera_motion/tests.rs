@@ -11,7 +11,7 @@ fn patch(bytes: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
     let glb = gltf::binary::Glb::from_slice(bytes).unwrap();
     let mut document: Value = serde_json::from_slice(&glb.json).unwrap();
     edit(&mut document);
-    resonance_asset_writer::gltf::pack_glb(&document, glb.bin.as_deref().unwrap()).unwrap()
+    resonance_formats::gltf::pack_glb(&document, glb.bin.as_deref().unwrap()).unwrap()
 }
 
 #[test]

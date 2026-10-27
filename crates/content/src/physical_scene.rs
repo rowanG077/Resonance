@@ -227,7 +227,7 @@ impl TextureCatalogue {
         crate::library::validate_path(path)?;
         let bytes = read(path)?;
         let bank = if path.ends_with(".ktx2") {
-            resonance_asset_writer::texture::dimensions(bytes.as_ref())?;
+            resonance_formats::texture::dimensions(bytes.as_ref())?;
             Self {
                 textures: vec![Some(TextureImage {
                     sampler: Self::default_sampler(),

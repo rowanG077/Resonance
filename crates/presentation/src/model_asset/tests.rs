@@ -195,7 +195,7 @@ fn prepared_model_preserves_skin_palette_and_matches_stock_vertices() -> Result<
     });
     std::fs::write(
         root.path().join("body.glb"),
-        resonance_asset_writer::gltf::pack_glb(&json, &binary)?,
+        resonance_formats::gltf::pack_glb(&json, &binary)?,
     )?;
     // A separate app leaves Bevy's glTF loader unmodified for the reference.
     let mut stock = app(root.path(), |_| {});

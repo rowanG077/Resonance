@@ -850,7 +850,7 @@ fn collect_3d(
         let (ids, params) = match (sample, water_params) {
             (Some(sample), _) => {
                 // The validated mask rectangle fits in two words of the existing draw.
-                const { assert!(resonance_asset_writer::texture::MAX_DIMENSION <= u16::MAX as u32) };
+                const { assert!(resonance_formats::texture::MAX_DIMENSION <= u16::MAX as u32) };
                 let [x, y, w, h] = sample.mask_region.unwrap_or_default();
                 (
                     [row, 0, x | (w << 16), y | (h << 16)],

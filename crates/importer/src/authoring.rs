@@ -35,7 +35,7 @@ pub fn optional_document(library: &Path, path: &str) -> Result<Option<Vec<u8>>> 
     }
     Ok(crate::collections::member(library, path)?
         .as_ref()
-        .map(resonance_asset_writer::json::to_vec)
+        .map(resonance_formats::json::to_vec)
         .transpose()?)
 }
 

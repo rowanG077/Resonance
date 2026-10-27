@@ -319,8 +319,8 @@ pub(super) fn run(
         &observed["controlled_actor"]["position"],
         &observed["controlled_actor"]["heading_current"],
     )?;
-    let mut saved: resonance_persistence::Save<resonance_game::Checkpoint> =
-        resonance_persistence::decode(&fs::read(&save)?)?;
+    let mut saved: resonance_formats::save::Save<resonance_game::Checkpoint> =
+        resonance_formats::save::decode(&fs::read(&save)?)?;
     let saved = serde_json::to_value(field_checkpoint(&mut saved.state)?)?;
     let native_start = pair.start;
     verify_named_start(
@@ -3023,36 +3023,36 @@ mod tests {
             progress: resonance_events::SavedProgress::new(party.clone()),
             played_ticks: 0,
         };
-        let header = resonance_persistence::Header {
-            version: resonance_persistence::VERSION,
+        let header = resonance_formats::save::Header {
+            version: resonance_formats::save::VERSION,
             label: "Paired fixture".into(),
             location: "Field fixture".into(),
             played_ticks: 0,
             saved_unix_seconds: 0,
         };
-        let encoded = resonance_persistence::encode(
+        let encoded = resonance_formats::save::encode(
             &header,
             &resonance_game::Checkpoint::Field(field.clone()),
         )
         .unwrap();
-        let mut saved: resonance_persistence::Save<resonance_game::Checkpoint> =
-            resonance_persistence::decode(&encoded).unwrap();
+        let mut saved: resonance_formats::save::Save<resonance_game::Checkpoint> =
+            resonance_formats::save::decode(&encoded).unwrap();
         assert_eq!(
             field_checkpoint(&mut saved.state).unwrap().field,
             field.field
         );
         let mut wire: Value = serde_json::from_slice(&encoded).unwrap();
-        wire["header"]["version"] = json!(resonance_persistence::VERSION - 1);
+        wire["header"]["version"] = json!(resonance_formats::save::VERSION - 1);
         assert!(
-            resonance_persistence::decode::<resonance_game::Checkpoint>(
+            resonance_formats::save::decode::<resonance_game::Checkpoint>(
                 &serde_json::to_vec(&wire).unwrap()
             )
             .is_err()
         );
-        wire["header"]["version"] = json!(resonance_persistence::VERSION);
+        wire["header"]["version"] = json!(resonance_formats::save::VERSION);
         wire["state"] = serde_json::to_value(&field).unwrap();
         assert!(
-            resonance_persistence::decode::<resonance_game::Checkpoint>(
+            resonance_formats::save::decode::<resonance_game::Checkpoint>(
                 &serde_json::to_vec(&wire).unwrap()
             )
             .is_err()

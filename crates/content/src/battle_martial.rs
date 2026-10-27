@@ -930,7 +930,7 @@ mod authored_tests {
         publish("sprites.collection.jsonc", sprites);
         fixture.write(
             &format!("base/{sheet}"),
-            &resonance_asset_writer::ktx2::encode_rgba8(8, 1, &[255; 32])?,
+            &resonance_formats::ktx2::encode_rgba8(8, 1, &[255; 32])?,
         );
         let reference_path = "_packed/lloyd.glb";
         publish(

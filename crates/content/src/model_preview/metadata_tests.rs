@@ -18,7 +18,7 @@ fn geometry() -> Value {
     })
 }
 fn packed(value: &Value) -> Result<Vec<u8>> {
-    resonance_asset_writer::gltf::pack_glb(value, &[])
+    resonance_formats::gltf::pack_glb(value, &[])
 }
 fn definition() -> Value {
     json!({"parts":[{"mesh":"models/previews/test/body.glb","materials":[{"meshes":[0,1,2]}]}]})

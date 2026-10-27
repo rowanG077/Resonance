@@ -153,14 +153,14 @@ pub(crate) fn encode_field_save(
     location: &str,
     checkpoint: resonance_game::field::FieldCheckpoint,
 ) -> anyhow::Result<Vec<u8>> {
-    let header = resonance_persistence::Header {
-        version: resonance_persistence::VERSION,
+    let header = resonance_formats::save::Header {
+        version: resonance_formats::save::VERSION,
         label: label.into(),
         location: location.into(),
         played_ticks: checkpoint.played_ticks,
         saved_unix_seconds: 0,
     };
-    resonance_persistence::encode(&header, &resonance_game::Checkpoint::Field(checkpoint))
+    resonance_formats::save::encode(&header, &resonance_game::Checkpoint::Field(checkpoint))
 }
 
 pub(crate) fn actor(side: Side, hp: i32, tp: u16) -> Actor {

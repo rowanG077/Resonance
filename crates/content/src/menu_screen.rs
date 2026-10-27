@@ -125,7 +125,7 @@ pub fn capture_images(
         diagnostics.preload("menu font", cancelled, || {
             let font = snapshot.capture_resource(&crate::font::Key::from_entry_path(font_path)?)?;
             let bytes = snapshot.read(&font.texture, ASSET_LIMIT)?;
-            resonance_asset_writer::texture::dimensions(&bytes)
+            resonance_formats::texture::dimensions(&bytes)
                 .with_context(|| format!("{font_path} refers to {}", font.texture))
         })?;
     }
@@ -137,7 +137,7 @@ pub fn capture_images(
                     .read(&image.image, ASSET_LIMIT)
                     // The declared atlas uses logical coordinates. A replacement
                     // texture may have a different physical resolution.
-                    .and_then(|bytes| resonance_asset_writer::texture::dimensions(&bytes))
+                    .and_then(|bytes| resonance_formats::texture::dimensions(&bytes))
                     .with_context(|| format!("{key} image {name:?} refers to {}", image.image))
             })?;
         }
@@ -230,7 +230,7 @@ mod tests {
         let invalid = fixture.open(&["help"])?;
         assert!(capture_images(&mut invalid.snapshot(), &strict, &|| false).is_err());
 
-        let translated = resonance_asset_writer::ktx2::encode_levels(2, 4, &[&[255; 32]])?;
+        let translated = resonance_formats::ktx2::encode_levels(2, 4, &[&[255; 32]])?;
         fixture.write("help/localization/french/ui/book.ktx2", &translated);
         let library = french(&fixture, ["help"])?;
         let mut snapshot = library.snapshot();

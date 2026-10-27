@@ -5,7 +5,7 @@ use resonance_content::{
     menu_data::{SYNOPSIS_PATH, SynopsisData},
     session::SessionData,
 };
-use resonance_persistence::Header;
+use resonance_formats::save::Header;
 
 /// Resolve the local offset at the instant of the save, including daylight saving.
 pub(super) fn saved_at(header: &Header) -> Option<time::OffsetDateTime> {

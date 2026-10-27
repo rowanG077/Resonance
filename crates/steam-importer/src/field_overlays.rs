@@ -141,7 +141,7 @@ pub(crate) fn cook(
         let path = format!("{owner}/transparent.ktx2");
         output::write(
             &library.join(&path),
-            &resonance_asset_writer::ktx2::encode_rgba8(1, 1, &[0; 4])?,
+            &resonance_formats::ktx2::encode_rgba8(1, 1, &[0; 4])?,
         )?;
         let document = owner.entry_path();
         write_single(library, &document, path, [640, 480], false)?;

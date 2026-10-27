@@ -91,7 +91,7 @@ fn write_music_loop(
 ) -> Result<()> {
     fs::write(
         path,
-        resonance_asset_writer::flac::encode(2, rate, &pcm.repeat(frames), repeat)?,
+        resonance_formats::flac::encode(2, rate, &pcm.repeat(frames), repeat)?,
     )?;
     Ok(())
 }
@@ -148,7 +148,7 @@ fn named_title_audio_preserves_cue_pcm_and_captures_current_mod_samples() -> Res
     let modification = tempfile::tempdir()?;
     fs::write(
         modification.path().join("sample.flac"),
-        resonance_asset_writer::flac::encode(1, resonance_audio::SOURCE_RATE, &[-2000; 16], None)?,
+        resonance_formats::flac::encode(1, resonance_audio::SOURCE_RATE, &[-2000; 16], None)?,
     )?;
     let library = Library::open(
         root.path(),

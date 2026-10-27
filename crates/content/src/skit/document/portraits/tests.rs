@@ -4,7 +4,7 @@ use serde_json::json;
 use std::fs;
 
 fn image(size: u32) -> Result<Vec<u8>> {
-    Ok(resonance_asset_writer::ktx2::encode_rgba8(
+    Ok(resonance_formats::ktx2::encode_rgba8(
         size,
         size,
         &vec![255; (size * size * 4) as usize],
@@ -90,7 +90,7 @@ fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> 
     assert_eq!(before.images[1].image, eyes);
 
     // Replacing one cutout leaves the base and the previous snapshot intact.
-    let replacement = resonance_asset_writer::ktx2::encode_rgba8(8, 8, &[10; 8 * 8 * 4])?;
+    let replacement = resonance_formats::ktx2::encode_rgba8(8, 8, &[10; 8 * 8 * 4])?;
     write(modification.path(), eyes, &replacement)?;
     let mut fresh = open()?.snapshot();
     assert_eq!(prepare(&mut fresh)?.scale, [1; 2]);

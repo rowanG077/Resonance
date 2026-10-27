@@ -728,7 +728,7 @@ mod tests {
     #[test]
     #[ignore = "requires cooked HUD artwork; checks actual atlas coverage without a GPU"]
     fn notice_emblem_has_no_fill_holes_or_overdraw() -> Result<()> {
-        use resonance_asset_writer::texture::{Pixels, ktx2};
+        use resonance_formats::texture::{Pixels, ktx2};
 
         fn covered(batch: &Batch, image: &Pixels, point: Vec2) -> usize {
             batch

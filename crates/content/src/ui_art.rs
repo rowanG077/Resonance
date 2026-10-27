@@ -13,7 +13,7 @@ pub fn prepare_image<B: AsRef<[u8]>>(
 ) -> Result<()> {
     image.validate()?;
     read(&image.path)
-        .and_then(|bytes| resonance_asset_writer::texture::dimensions(bytes.as_ref()))
+        .and_then(|bytes| resonance_formats::texture::dimensions(bytes.as_ref()))
         .with_context(|| format!("UI image {}", image.path))?;
     Ok(())
 }

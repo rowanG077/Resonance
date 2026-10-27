@@ -18,10 +18,10 @@ fn json(root: &Path, path: &str, value: serde_json::Value) -> Result<()> {
     write(root, path, &serde_json::to_vec_pretty(&value)?)
 }
 fn wave(rate: u32, frames: u32) -> Result<Vec<u8>> {
-    resonance_asset_writer::flac::encode(2, rate, &[2000, -1000].repeat(frames as usize), None)
+    resonance_formats::flac::encode(2, rate, &[2000, -1000].repeat(frames as usize), None)
 }
 fn picture(size: u32) -> Result<Vec<u8>> {
-    Ok(resonance_asset_writer::ktx2::encode_rgba8(
+    Ok(resonance_formats::ktx2::encode_rgba8(
         size,
         size,
         &vec![255; (size * size * 4) as usize],
@@ -75,7 +75,7 @@ fn fixture() -> Result<tempfile::TempDir> {
     write(
         p,
         "ui/game-over/background.ktx2",
-        &resonance_asset_writer::ktx2::encode_rgba8(640, 480, &vec![255; 640 * 480 * 4])?,
+        &resonance_formats::ktx2::encode_rgba8(640, 480, &vec![255; 640 * 480 * 4])?,
     )?;
     json(
         p,
@@ -165,8 +165,8 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
     );
     let replacement = second.read("ui/credits/team.ktx2")?;
     assert_eq!(
-        resonance_asset_writer::texture::ktx2(&replacement)?,
-        resonance_asset_writer::texture::ktx2(&picture(24)?)?
+        resonance_formats::texture::ktx2(&replacement)?,
+        resonance_formats::texture::ktx2(&picture(24)?)?
     );
     let game_over = resonance_game::game_over::Assets::from_prepared(second.clone())?;
     assert_eq!(game_over.art.caption, "A different ending");

@@ -218,7 +218,7 @@ impl Writer {
         if skin {
             document["skins"] = json!([{"joints":(0..rig.joints).collect::<Vec<_>>()}]);
         }
-        resonance_asset_writer::gltf::pack_glb(&document, &self.binary)
+        resonance_formats::gltf::pack_glb(&document, &self.binary)
     }
 
     fn accessor<const N: usize>(&mut self, values: &[[f32; N]], kind: &str) -> usize {

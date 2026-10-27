@@ -241,7 +241,7 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
         .collect();
     fs::write(
         owner.join("replacement.flac"),
-        resonance_asset_writer::flac::encode(2, 32000, &pcm, Some(0..8))?,
+        resonance_formats::flac::encode(2, 32000, &pcm, Some(0..8))?,
     )?;
     let library = Library::open_paths(&root, &[modification.path().into()])?;
     let field = new_game::FieldPackage::capture(

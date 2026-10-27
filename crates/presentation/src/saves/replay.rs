@@ -1443,7 +1443,7 @@ fn record_live(
                 "width":resolution.width, "height":resolution.height, "unprepared_reads":unprepared,
                 "output_stage":app.world().resource::<crate::display::OutputStage>(),
                 "initial":initial, "captures":captures, "final_scene":final_scene,
-                "save_version":resonance_persistence::VERSION,
+                "save_version":resonance_formats::save::VERSION,
                 "audio_commands":app.world().resource::<crate::field_audio::Trace>().0,
             }),
         )?;
