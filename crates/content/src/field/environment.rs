@@ -130,7 +130,9 @@ impl FieldEnvironment {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EnvironmentGate {
     #[default]
@@ -184,25 +186,85 @@ pub struct AmbientParticles {
     #[serde(flatten)]
     pub emission: AmbientEmission,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AmbientEmission {
-    Drifting {
+// An atmosphere property has one Rust type. The runtime requires its resolved
+// value; declarations may omit it to inherit the corresponding shared value.
+macro_rules! overrides {
+    ($record:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        #[serde(deny_unknown_fields)]
+        struct $record {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            when: Option<EnvironmentGate>,
+            $(#[serde(skip_serializing_if = "Option::is_none")]
+            $field: Option<$ty>,)*
+        }
+        impl $record {
+            fn overlay(self, shared: Option<&Self>, mode: document::Overlay) -> Self {
+                let inherited_gate = shared.and_then(|record| record.when.as_ref());
+                let mut when = mode.property(self.when, inherited_gate);
+                if matches!(mode, document::Overlay::Compact)
+                    && inherited_gate.is_none()
+                    && matches!(when, Some(EnvironmentGate::Always))
+                {
+                    when = None;
+                }
+                Self {
+                    when,
+                    $($field: mode.property(self.$field, shared.and_then(|record| record.$field.as_ref())),)*
+                }
+            }
+        }
+    };
+}
+
+macro_rules! atmosphere_effect {
+    ($effect:ident, $overrides:ident { $($(#[serde($($attr:tt)*)])? $field:ident: $ty:ty),* $(,)? }) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $effect {
+            #[serde(default, rename = "when")]
+            pub gate: EnvironmentGate,
+            $($(#[serde($($attr)*)])? pub $field: $ty,)*
+        }
+        overrides!($overrides { $($field: $ty),* });
+    };
+}
+
+macro_rules! emitters {
+    ($($kind:ident($key:ident, $overrides:ident) { $($field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        pub enum AmbientEmission {
+            $($kind { $($field: $ty),* }),*
+        }
+        $(overrides!($overrides { sprite: SpriteRecipe, $($field: $ty),* });)*
+        #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum ParticleDocument { $($kind($overrides)),* }
+        impl ParticleDocument {
+            fn overlay(self, shared: &EnvironmentDefaults, mode: document::Overlay) -> Self {
+                match self { $(Self::$kind(record) => Self::$kind(record.overlay(shared.$key.as_ref(), mode))),* }
+            }
+            fn sprite_mut(&mut self) -> Option<&mut SpriteRecipe> {
+                match self { $(Self::$kind(record) => record.sprite.as_mut()),* }
+            }
+        }
+    };
+}
+
+emitters! {
+    Drifting(drifting, DriftingOverrides) {
         interval_ticks: u32,
         lifetime_ticks: u32,
         spawn_position: [f32; 3],
-        /// Independent integer samples in 0..spawn_counts multiply these offsets.
         spawn_step: [f32; 3],
         spawn_counts: [u16; 3],
         velocity_per_tick: [f32; 3],
         size: [f32; 2],
         color: [u8; 4],
     },
-    Fire {
-        position: [f32; 3],
-        size: f32,
-    },
-    Snow {
+    Fire(fire, FireOverrides) { position: [f32; 3], size: f32 },
+    Snow(snow, SnowOverrides) {
         count: u16,
         horizontal_offsets: [i32; 2],
         spawn_height: f32,
@@ -213,39 +275,30 @@ pub enum AmbientEmission {
         fog_range: [f32; 2],
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FieldWind {
-    #[serde(default, rename = "when")]
-    pub gate: EnvironmentGate,
-    pub first: [f32; 3],
-    pub step: [f32; 3],
-    pub count: u16,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HeatHaze {
-    #[serde(default, rename = "when")]
-    pub gate: EnvironmentGate,
-    pub sprite: SpriteRecipe,
-    pub scroll_per_tick: f32,
-    pub rotation_degrees: f32,
-    pub scale: f32,
-    pub alpha: u8,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SceneryLighting {
-    #[serde(default, rename = "when")]
-    pub gate: EnvironmentGate,
+
+atmosphere_effect!(
+    FieldWind,
+    WindOverrides {
+        first: [f32; 3],
+        step: [f32; 3],
+        count: u16,
+    }
+);
+atmosphere_effect!(
+    HeatHaze,
+    HeatHazeOverrides {
+        sprite: SpriteRecipe,
+        scroll_per_tick: f32,
+        rotation_degrees: f32,
+        scale: f32,
+        alpha: u8,
+    }
+);
+atmosphere_effect!(SceneryLighting, LightingOverrides {
     #[serde(default = "primary_scenery")]
-    pub target: RenderValue,
-    pub ambient: [u8; 3],
-    pub color: [u8; 3],
-    pub attenuation: [f32; 3],
-    pub lights: Vec<SceneryLight>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
+    target: RenderValue, ambient: [u8; 3], color: [u8; 3], attenuation: [f32; 3], lights: Vec<SceneryLight>,
+});
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SceneryLight {
     pub actor: RenderValue,

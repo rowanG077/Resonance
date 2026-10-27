@@ -1,9 +1,9 @@
 //! Atlas frames with durations, expanded once when preparing their playback.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Step {
+pub(crate) struct Step {
     frame: u8,
     ticks: u16,
 }
@@ -14,7 +14,7 @@ pub(super) fn serialize<S: Serializer>(frames: &[u8], serializer: S) -> Result<S
             "frame cycle must contain 1..=1024 ticks",
         ));
     }
-    let mut steps: Vec<Step> = Vec::new();
+    let mut steps = Wire::new();
     for &frame in frames {
         if let Some(previous) = steps.last_mut().filter(|step| step.frame == frame) {
             previous.ticks += 1;
@@ -26,7 +26,7 @@ pub(super) fn serialize<S: Serializer>(frames: &[u8], serializer: S) -> Result<S
 }
 
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-    let steps = Vec::<Step>::deserialize(deserializer)?;
+    let steps = Wire::deserialize(deserializer)?;
     let mut frames = Vec::new();
     for step in steps {
         if step.ticks == 0 || frames.len() + usize::from(step.ticks) > 1024 {
@@ -41,6 +41,8 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
     }
     Ok(frames)
 }
+
+pub(crate) type Wire = Vec<Step>;
 
 #[cfg(test)]
 mod tests {
