@@ -18,8 +18,11 @@ fn mesh(names: [&str; 3]) -> Result<Vec<u8>> {
     )
 }
 fn assemble(snapshot: &mut Snapshot) -> Result<Vec<ActorAssets>> {
-    let actors: Actors = snapshot.json("actors.json", 4096)?;
-    actors.assemble(&mut |p| snapshot.read(p, 1024 * 1024), None)
+    let actors: Actors = snapshot.json("fields/fixture/actors.jsonc", 4096)?;
+    let namespace = snapshot.library().clone();
+    Ok(actors
+        .assemble(&namespace, &mut |p| snapshot.read(p, 1024 * 1024), None)?
+        .0)
 }
 fn selections(actors: &[ActorAssets]) -> Vec<Vec<u16>> {
     actors.iter().map(|a| a.hidden_nodes.clone()).collect()
@@ -29,30 +32,30 @@ fn selections(actors: &[ActorAssets]) -> Vec<Vec<u16>> {
 fn field_visibility_uses_named_defaults_overrides_and_current_glb_joints() -> Result<()> {
     let base = tempfile::tempdir()?;
     let modifications = tempfile::tempdir()?;
-    fs::create_dir_all(base.path().join("meshes/hero"))?;
     fs::write(
-        base.path().join("content.json"),
+        base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(&json!({
             "game":crate::library::GAME,"version":crate::library::VERSION
         }))?,
     )?;
-    fs::write(
-        base.path().join("meshes/mappings.json"),
-        br#"{"1":"hero","2":{"name":"hero/alternate","model":"hero"}}"#,
-    )?;
-    fs::write(
-        base.path().join("meshes/hero/model.json"),
-        serde_json::to_vec(&json!({
-            "parts":[{"mesh":"body.glb"}],"hidden_geometry":["hat"]
-        }))?,
-    )?;
+    for name in ["hero", "alternate", "shown", "coat"] {
+        let owner = base.path().join(format!("models/field/{name}"));
+        fs::create_dir_all(&owner)?;
+        fs::write(
+            owner.join("model.jsonc"),
+            serde_json::to_vec(&json!({
+                "parts":[{"mesh":"body.glb"}],"hidden_geometry":["hat"]
+            }))?,
+        )?;
+    }
     fs::write(base.path().join("body.glb"), mesh(["root", "hat", "coat"])?)?;
-    let actors = json!({"models":["hero","hero/alternate",
-        {"resource":3,"model":"meshes/hero/model.json","hidden_geometry":[]},
-        {"resource":4,"model":"meshes/hero/model.json","hidden_geometry":["coat"]}
+    let actors = json!({"models":["models/field/hero","models/field/alternate",
+        {"model":"models/field/shown","hidden_geometry":[]},
+        {"model":"models/field/coat","hidden_geometry":["coat"]}
     ]});
+    fs::create_dir_all(base.path().join("fields/fixture"))?;
     fs::write(
-        base.path().join("actors.json"),
+        base.path().join("fields/fixture/actors.jsonc"),
         serde_json::to_vec(&actors)?,
     )?;
     let library = Library::open(base.path(), &[])?;
@@ -66,9 +69,10 @@ fn field_visibility_uses_named_defaults_overrides_and_current_glb_joints() -> Re
         modifications.path().join("body.glb"),
         mesh(["root", "coat", "hat"])?,
     )?;
+    fs::create_dir_all(modifications.path().join("fields/fixture"))?;
     fs::copy(
-        base.path().join("actors.json"),
-        modifications.path().join("actors.json"),
+        base.path().join("fields/fixture/actors.jsonc"),
+        modifications.path().join("fields/fixture/actors.jsonc"),
     )?;
     let modified = Library::open(
         base.path(),
@@ -97,11 +101,12 @@ fn field_visibility_uses_named_defaults_overrides_and_current_glb_joints() -> Re
     let mut renamed = actors;
     renamed["models"][3]["hidden_geometry"] = json!(["cloak"]);
     fs::write(
-        modifications.path().join("actors.json"),
+        modifications.path().join("fields/fixture/actors.jsonc"),
         serde_json::to_vec(&renamed)?,
     )?;
+    let renamed_library = Library::open_paths(base.path(), &[modifications.path().to_owned()])?;
     assert_eq!(
-        selections(&assemble(&mut modified.snapshot())?),
+        selections(&assemble(&mut renamed_library.snapshot())?),
         [vec![2], vec![2], vec![], vec![1]]
     );
     Ok(())

@@ -1,23 +1,19 @@
 //! Fixed default characters and weak lookups into the live fields' preparations.
 use super::*;
 use std::sync::{Mutex, Weak};
+use symphonia_constants::PartyCharacterId;
 
 pub struct Common {
     pub actors: Vec<ActorAssets>,
     pub defaults: Option<Defaults>,
     motions: Motions,
-    binding_bytes: Arc<[u8]>,
-    bindings: Arc<SharedBankBindings>,
     recent: Mutex<BTreeMap<String, (Weak<[u8]>, Weak<crate::animation::NamedMotion>)>>,
     geometry: Mutex<BTreeMap<String, Weak<crate::field::attachments::Geometry>>>,
 }
 
-/// Validated default inputs, shared only when a preparation observes the same bytes.
+/// Admitted default artwork shared by preparations in the same content namespace.
 pub struct Defaults {
     pub settings: Arc<settings::Settings>,
-    settings_bytes: Arc<[u8]>,
-    joints: Arc<BTreeMap<String, String>>,
-    joint_bytes: Arc<[u8]>,
 }
 
 impl Defaults {
@@ -26,13 +22,8 @@ impl Defaults {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
         ensure!(!cancelled(), "shared field settings cancelled");
-        let settings_bytes = snapshot.read(settings::PATH, crate::preparation::JSON_LIMIT)?;
-        let settings: settings::Settings =
-            serde_json::from_slice(&settings_bytes).context(settings::PATH)?;
-        settings.effects.validate()?;
-        settings.contact_shadow.validate()?;
-        let joint_bytes = snapshot.read(JOINT_MAPPINGS, crate::preparation::JSON_LIMIT)?;
-        let joints = serde_json::from_slice(&joint_bytes).context(JOINT_MAPPINGS)?;
+        let settings: Arc<settings::Settings> = snapshot.document_arc(settings::PATH)?;
+        snapshot.document::<BTreeMap<String, String>>(JOINT_MAPPINGS)?;
         for path in settings
             .effects
             .references()
@@ -51,12 +42,7 @@ impl Defaults {
             snapshot.read(path, crate::preparation::ASSET_LIMIT)?;
         }
         ensure!(!cancelled(), "shared field settings cancelled");
-        Ok(Self {
-            settings: Arc::new(settings),
-            settings_bytes,
-            joints: Arc::new(joints),
-            joint_bytes,
-        })
+        Ok(Self { settings })
     }
 }
 
@@ -70,31 +56,27 @@ impl Common {
         let defaults = diagnostics.preload("shared field settings", cancelled, || {
             Defaults::capture(snapshot, cancelled)
         })?;
-        let binding_bytes =
-            snapshot.read(actors::ANIMATION_BINDINGS, crate::preparation::ASSET_LIMIT)?;
-        let bindings =
-            Arc::new(serde_json::from_slice(&binding_bytes).context(actors::ANIMATION_BINDINGS)?);
-        let mappings: ModelMappings = snapshot.json(MODELS, crate::preparation::JSON_LIMIT)?;
+        snapshot.document::<SharedBankBindings>(actors::ANIMATION_BINDINGS)?;
+        let mappings = snapshot.document_arc::<ModelMappings>(MODELS)?;
+        let namespace = snapshot.library().clone();
         let mut read = |path: &str| {
             ensure!(!cancelled(), "common field preparation cancelled");
             snapshot.read(path, crate::preparation::ASSET_LIMIT)
         };
         let mut actors = Vec::new();
         let mut motions = Motions::new();
-        for id in 1..=9 {
+        for id in PartyCharacterId::ALL {
             let captured = diagnostics.preload(
                 &format!("common field character {id}"),
                 cancelled,
                 || -> Result<_> {
-                    let model = mappings
-                        .0
-                        .get(&id)
-                        .context("missing default field character")?;
+                    let model = mappings.target(id.into())?;
                     let mut selected = Actors {
-                        models: vec![ModelBinding::Shared(model.name().into())],
+                        models: vec![ModelBinding::Shared(model.clone())],
                         ..Default::default()
                     }
-                    .assemble(&mut read, None)?;
+                    .assemble(&namespace, &mut read, None)?
+                    .0;
                     prepare_clips(
                         selected.iter_mut().flat_map(|actor| &mut actor.parts),
                         &mut read,
@@ -128,63 +110,9 @@ impl Common {
             actors,
             defaults,
             motions,
-            binding_bytes,
-            bindings,
             recent: Default::default(),
             geometry: Mutex::new(geometry),
         })
-    }
-
-    pub fn settings(bytes: &Arc<[u8]>, common: Option<&Self>) -> Result<Arc<settings::Settings>> {
-        if let Some(defaults) = common.and_then(|common| common.defaults.as_ref())
-            && crate::same_bytes(bytes, &defaults.settings_bytes)
-        {
-            return Ok(defaults.settings.clone());
-        }
-        Ok(Arc::new(
-            serde_json::from_slice(bytes).context("decode field settings")?,
-        ))
-    }
-
-    pub fn validate_effects(
-        settings: &Arc<settings::Settings>,
-        common: Option<&Self>,
-    ) -> Result<()> {
-        if common
-            .and_then(|common| common.defaults.as_ref())
-            .is_some_and(|defaults| Arc::ptr_eq(settings, &defaults.settings))
-        {
-            return Ok(());
-        }
-        settings.effects.validate()
-    }
-
-    pub(super) fn joints(
-        bytes: &Arc<[u8]>,
-        common: Option<&Self>,
-    ) -> Result<Arc<BTreeMap<String, String>>> {
-        if let Some(defaults) = common.and_then(|common| common.defaults.as_ref())
-            && crate::same_bytes(bytes, &defaults.joint_bytes)
-        {
-            return Ok(defaults.joints.clone());
-        }
-        Ok(Arc::new(
-            serde_json::from_slice(bytes).context(JOINT_MAPPINGS)?,
-        ))
-    }
-
-    pub(super) fn bindings(
-        bytes: &Arc<[u8]>,
-        common: Option<&Self>,
-    ) -> Result<Arc<SharedBankBindings>> {
-        if let Some(common) = common {
-            if crate::same_bytes(&common.binding_bytes, bytes) {
-                return Ok(common.bindings.clone());
-            }
-        }
-        Ok(Arc::new(
-            serde_json::from_slice(bytes).context(actors::ANIMATION_BINDINGS)?,
-        ))
     }
 
     pub(super) fn prepare_geometry(
@@ -264,7 +192,7 @@ mod tests {
         let bytes: Arc<[u8]> = serde_json::to_vec(&settings)?.into();
         let joints: Arc<[u8]> = Arc::from(&br#"{"native-root":"root"}"#[..]);
         std::fs::create_dir(root.path().join("fields"))?;
-        std::fs::create_dir(root.path().join("meshes"))?;
+        std::fs::create_dir(root.path().join("bindings"))?;
         std::fs::create_dir(root.path().join("effects"))?;
         std::fs::write(root.path().join(settings::PATH), &bytes)?;
         std::fs::write(root.path().join(JOINT_MAPPINGS), &joints)?;
@@ -273,52 +201,68 @@ mod tests {
             b"captured image bytes",
         )?;
         std::fs::write(
-            root.path().join("content.json"),
+            root.path().join(crate::library::DESCRIPTOR),
             serde_json::to_vec(&crate::library::Descriptor {
                 version: crate::library::VERSION,
                 game: crate::library::GAME.into(),
             })?,
         )?;
         let library = crate::library::Library::open(root.path(), &[])?;
-        let defaults = Defaults::capture(&mut library.snapshot(), &|| false)?;
+        let mut snapshot = library.snapshot();
+        // Reuse is defined over admitted inputs, including metadata normalization.
+        let bytes = snapshot.read(settings::PATH, crate::preparation::JSON_LIMIT)?;
+        let defaults = Defaults::capture(&mut snapshot, &|| false)?;
         assert!(Defaults::capture(&mut library.snapshot(), &|| true).is_err());
-        let common = Common {
-            actors: Vec::new(),
-            defaults: Some(defaults),
-            motions: BTreeMap::new(),
-            binding_bytes: Arc::from([]),
-            bindings: Arc::new(SharedBankBindings::default()),
-            recent: Default::default(),
-            geometry: Default::default(),
-        };
-        let defaults = common.defaults.as_ref().unwrap();
+        let settings_arc = snapshot.document_arc::<settings::Settings>(settings::PATH)?;
+        let joints_arc = snapshot.document_arc::<BTreeMap<String, String>>(JOINT_MAPPINGS)?;
+        assert!(Arc::ptr_eq(&settings_arc, &defaults.settings));
         assert!(Arc::ptr_eq(
-            &Common::settings(&bytes, Some(&common))?,
+            &joints_arc,
+            &library.document_arc(JOINT_MAPPINGS)?
+        ));
+        let files = crate::prepared::Files::from_snapshot(snapshot, || false, Default::default())?;
+        assert!(Arc::ptr_eq(
+            &files.document_arc(settings::PATH)?,
             &defaults.settings
         ));
         assert!(Arc::ptr_eq(
-            &Common::joints(&joints, Some(&common))?,
-            &defaults.joints
+            &files.document_arc(JOINT_MAPPINGS)?,
+            &joints_arc
         ));
+
         let mut changed = settings.clone();
         changed.contact_shadow.alpha = 64;
-        let changed = Common::settings(&serde_json::to_vec(&changed)?.into(), Some(&common))?;
+        std::fs::write(
+            root.path().join(settings::PATH),
+            serde_json::to_vec(&changed)?,
+        )?;
+        let changed_library = crate::library::Library::open(root.path(), &[])?;
+        let changed = changed_library.document_arc::<settings::Settings>(settings::PATH)?;
         assert!(!Arc::ptr_eq(&changed, &defaults.settings));
         assert_eq!(changed.contact_shadow.alpha, 64);
         assert_eq!(defaults.settings.contact_shadow.alpha, 128);
         let mut invalid = settings.clone();
         invalid.effects.palette.clear();
-        let invalid = Common::settings(&serde_json::to_vec(&invalid)?.into(), Some(&common))?;
-        assert!(Common::validate_effects(&invalid, Some(&common)).is_err());
-        Common::validate_effects(&defaults.settings, Some(&common))?;
-        let changed = Common::joints(
-            &Arc::from(&br#"{"native-root":"other"}"#[..]),
-            Some(&common),
+        std::fs::write(
+            root.path().join(settings::PATH),
+            serde_json::to_vec(&invalid)?,
         )?;
-        assert!(!Arc::ptr_eq(&changed, &defaults.joints));
+        assert!(crate::library::Library::open(root.path(), &[]).is_err());
+        defaults.settings.validate()?;
+        std::fs::write(root.path().join(settings::PATH), &bytes)?;
+        std::fs::write(
+            root.path().join(JOINT_MAPPINGS),
+            br#"{"native-root":"other"}"#,
+        )?;
+        let changed_library = crate::library::Library::open(root.path(), &[])?;
+        let changed = changed_library.document_arc::<BTreeMap<String, String>>(JOINT_MAPPINGS)?;
+        assert!(!Arc::ptr_eq(&changed, &joints_arc));
         assert_eq!(changed["native-root"], "other");
-        assert!(Common::settings(&Arc::from(&b"invalid"[..]), Some(&common)).is_err());
-        assert!(Common::joints(&Arc::from(&b"invalid"[..]), Some(&common)).is_err());
+        std::fs::write(root.path().join(settings::PATH), b"invalid")?;
+        assert!(crate::library::Library::open(root.path(), &[]).is_err());
+        std::fs::write(root.path().join(settings::PATH), &bytes)?;
+        std::fs::write(root.path().join(JOINT_MAPPINGS), b"invalid")?;
+        assert!(crate::library::Library::open(root.path(), &[]).is_err());
         Ok(())
     }
 
@@ -333,8 +277,6 @@ mod tests {
         let common = Common {
             actors: vec![],
             defaults: None,
-            binding_bytes: Arc::from(&br#"{"joint_maps":{},"banks":{}}"#[..]),
-            bindings: Arc::new(SharedBankBindings::default()),
             motions: [(
                 "idle.glb".into(),
                 (
@@ -346,16 +288,37 @@ mod tests {
             recent: Default::default(),
             geometry: Default::default(),
         };
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("bindings"))?;
+        std::fs::write(
+            root.path().join(crate::library::DESCRIPTOR),
+            serde_json::to_vec(&crate::library::Descriptor {
+                version: crate::library::VERSION,
+                game: crate::library::GAME.into(),
+            })?,
+        )?;
+        std::fs::write(
+            root.path().join(ANIMATION_BINDINGS),
+            br#"{"joint_maps":{},"banks":{}}"#,
+        )?;
+        let library = crate::library::Library::open(root.path(), &[])?;
+        let bindings = library.document_arc::<SharedBankBindings>(ANIMATION_BINDINGS)?;
+        let mut selected = library.snapshot();
         assert!(Arc::ptr_eq(
-            &Common::bindings(&common.binding_bytes, Some(&common))?,
-            &common.bindings
+            &selected.document_arc(ANIMATION_BINDINGS)?,
+            &bindings
         ));
-        let edited: Arc<[u8]> =
-            Arc::from(&br#"{"joint_maps":{"edited":{"root":null}},"banks":{}}"#[..]);
-        let fresh = Common::bindings(&edited, Some(&common))?;
-        assert!(!Arc::ptr_eq(&fresh, &common.bindings));
+        assert!(selected.contains_key(ANIMATION_BINDINGS));
+        std::fs::write(
+            root.path().join(ANIMATION_BINDINGS),
+            br#"{"joint_maps":{"edited":{"root":null}},"banks":{}}"#,
+        )?;
+        let edited = crate::library::Library::open(root.path(), &[])?;
+        let fresh = edited.document_arc::<SharedBankBindings>(ANIMATION_BINDINGS)?;
+        assert!(!Arc::ptr_eq(&fresh, &bindings));
         assert!(fresh.joint_maps.contains_key("edited"));
-        assert!(Common::bindings(&Arc::from(&b"invalid"[..]), Some(&common)).is_err());
+        std::fs::write(root.path().join(ANIMATION_BINDINGS), b"invalid")?;
+        assert!(crate::library::Library::open(root.path(), &[]).is_err());
         let copied: Arc<[u8]> = bytes.to_vec().into();
         assert!(Arc::ptr_eq(
             &common.decode("idle.glb", &copied)?,
@@ -435,9 +398,13 @@ mod tests {
             let start = std::time::Instant::now();
             let mut published = false;
             let mut snapshot = library.snapshot_with(&files)?;
-            let shared = Definition::read(&mut snapshot, id)?.capture_scene(
+            let key = library
+                .document::<crate::resources::NativeBindings<Definition>>("bindings/fields.jsonc")?
+                .target(id)?
+                .clone();
+            let shared = Definition::read(&mut snapshot, &key)?.capture_scene(
                 &mut snapshot,
-                id,
+                &key,
                 || false,
                 Some(&common),
                 &mut |snapshot, field| {
@@ -461,7 +428,7 @@ mod tests {
             assert!(published);
             let shared_time = start.elapsed();
             let start = std::time::Instant::now();
-            let (_, fresh) = capture_scene(&mut library.snapshot(), id, || false)?;
+            let (_, fresh) = capture_scene(&mut library.snapshot(), &key, || false)?;
             eprintln!(
                 "field {id}: shared {:?}, fresh {:?}",
                 shared_time,
@@ -512,7 +479,11 @@ mod tests {
         let mappings: ModelMappings = library
             .snapshot()
             .json(MODELS, crate::preparation::JSON_LIMIT)?;
-        let broken = mappings.model_path(9)?;
+        let ninth = mappings.target(9)?;
+        let broken = library.catalogue::<Model>()?.get(ninth)?.parts[0]
+            .mesh
+            .clone();
+        let handle = u32::try_from(library.catalogue::<Model>()?.resolve(ninth)?)?;
         let path = overlay.path().join(&broken);
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, b"invalid unused model")?;
@@ -521,7 +492,7 @@ mod tests {
         let diagnostics = Diagnostics::default();
         let warmed = Common::capture(&mut changed.snapshot(), &diagnostics, &|| false)?;
         assert_eq!(warmed.actors.len(), 8);
-        assert!(warmed.actors.iter().all(|actor| actor.resource != 9));
+        assert!(warmed.actors.iter().all(|actor| actor.resource != handle));
         assert!(
             Common::capture(&mut changed.snapshot(), &Diagnostics::new(true), &|| false).is_err()
         );

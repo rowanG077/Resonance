@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldTextureAnimation {
     pub actor: RenderValue,
     pub texture: RenderValue,
@@ -13,7 +13,7 @@ pub struct FieldTextureAnimation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<TextureControl>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureClock {
     Field,
@@ -36,14 +36,14 @@ pub enum TextureClock {
         actors: Vec<RenderValue>,
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureControl {
     ResetUnless { setting: u8 },
     FinishWhen { setting: u8, tick: u32 },
     ClearWhenDisabled,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureMotion {
     /// Explicit frames support pauses, held endings and irregular atlas layouts.
@@ -65,7 +65,7 @@ pub enum TextureMotion {
         step: [f32; 2],
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldTextureWave {
     pub degrees_per_tick: f32,
     pub amplitude: f32,
