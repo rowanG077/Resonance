@@ -113,11 +113,22 @@ impl GameWorld {
                 let selected = resources
                     .costume_model(&member.costume)
                     .map_err(anyhow::Error::msg)?;
-                if actor.model_resource() != Some(selected) {
+                let previous_model = actor.model_resource();
+                if previous_model != Some(selected) {
                     let model = resources
                         .model(selected)
                         .context("selected costume model is missing")?;
                     Self::retain_sampled_actor(&mut self.retained_field_models, id, actor);
+                    // A costume can change in the same event tick as a spawn.
+                    // Keep the current pose and clock, using the new model's local clip.
+                    if let Some(animation) = &mut actor.animation
+                        && animation.source == crate::animation::AnimationSource::Model
+                        && Some(animation.resource) == previous_model
+                        && let Some(clip) = model.clips.get(&animation.slot)
+                    {
+                        animation.resource = selected;
+                        animation.duration_ticks = clip.duration_ticks;
+                    }
                     actor.appearance.model = Some(selected);
                     actor.native_resource = model.native_resource;
                     actor

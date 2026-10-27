@@ -329,6 +329,12 @@ pub struct UnboundGeometry {
 }
 
 impl FieldAssets {
+    pub fn set_save_point_text(&mut self, text: settings::SavePointText) {
+        self.save_point_tutorial = text.tutorial.0;
+        self.save_point_unlock = text.unlock.0;
+        self.save_point_no_gem = text.no_gem.0;
+    }
+
     pub fn references(&self) -> impl Iterator<Item = &str> {
         [
             &self.script,
@@ -453,26 +459,14 @@ impl FieldAssets {
         validate_asset_path(&self.toon_ramp)?;
         validate_asset_path(&self.effects)?;
         ensure!(self.particles.len() <= 256, "too many particle recipes");
-        for text in [
-            &self.save_point_tutorial,
-            &self.save_point_unlock,
-            &self.save_point_no_gem,
-        ] {
-            ensure!(text.len() <= 128, "system notice is too long");
-            for span in text {
-                span.validate()?;
-            }
-        }
-        ensure!(
-            !self
-                .actors
-                .iter()
-                .any(|a| a.resource == SAVE_POINT_RESOURCE)
-                || (!self.save_point_tutorial.is_empty()
-                    && !self.save_point_unlock.is_empty()
-                    && !self.save_point_no_gem.is_empty()),
-            "memory-circle tutorial is missing; recook the field"
-        );
+        settings::validate_save_point(
+            &self.model_bindings,
+            [
+                &self.save_point_tutorial,
+                &self.save_point_unlock,
+                &self.save_point_no_gem,
+            ],
+        )?;
         for overlay in self.overlays.values() {
             validate_asset_path(overlay)?;
         }

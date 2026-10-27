@@ -243,7 +243,7 @@ impl Actors {
             ensure!(!cancelled(), "script resource preparation cancelled");
             snapshot.read(path, crate::preparation::ASSET_LIMIT)
         };
-        let mut actors = if animation.is_some() {
+        let (mut actors, routes) = if animation.is_some() {
             let mut actors = assets.actors.clone();
             Self::bind_animations(
                 selected.animations,
@@ -252,23 +252,21 @@ impl Actors {
                 &namespace,
                 &mut read,
             )?;
-            actors
+            (actors, BTreeMap::new())
         } else {
-            let (actors, routes) = selected.assemble(&namespace, &mut read, None)?;
-            for (id, handle) in routes {
-                assets.model_bindings.entry(id).or_insert(handle);
-            }
+            let (actors, mut routes) = selected.assemble(&namespace, &mut read, None)?;
+            routes.retain(|id, _| !assets.model_bindings.contains_key(id));
             if let ResourceSelection::Model {
                 model,
                 binding: Some(id),
             } = selection
             {
-                assets.model_bindings.insert(
+                routes.insert(
                     *id,
                     u32::try_from(namespace.catalogue::<Model>()?.resolve(model)?)?,
                 );
             }
-            actors
+            (actors, routes)
         };
         super::prepare_clips(
             actors.iter_mut().flat_map(|actor| &mut actor.parts),
@@ -285,6 +283,17 @@ impl Actors {
                 read(path)?;
             }
         }
+        // A script can introduce the first save-point binding after field entry.
+        // Resolve its notices before publishing any of the new bindings.
+        if routes.contains_key(&SAVE_POINT_RESOURCE)
+            && !assets.model_bindings.contains_key(&SAVE_POINT_RESOURCE)
+        {
+            let definition = namespace.catalogue::<Definition>()?.get(&assets.key)?;
+            let scene: Scene = json(&mut read, &definition.scene)?;
+            let shared = namespace.document::<settings::Settings>(&assets.effects)?;
+            assets.set_save_point_text(shared.resolve_save_point(scene.save_point, &routes)?);
+        }
+        assets.model_bindings.extend(routes);
         Ok(actors)
     }
 
