@@ -9,7 +9,7 @@ mod frame_cycle;
 pub mod sprite;
 
 /// Eye atlas frames at the fixed update rate, including the open-eye rest.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
 pub struct BlinkCycle {
     #[serde(with = "frame_cycle")]
@@ -31,7 +31,7 @@ impl BlinkCycle {
 pub type OverlayArt = crate::physical_scene::TextureCatalogue;
 
 /// A textured leaf tumbling in world space, with wind expressed per gameplay tick.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FlutterRecipe<Image = String> {
     pub texture: Image,
     pub uv: [f32; 4],
@@ -63,7 +63,7 @@ impl<Image: AsRef<str>> FlutterRecipe<Image> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldEffects<Image = String> {
     pub emote_texture: Image,
     pub status_texture: Image,
@@ -81,13 +81,15 @@ pub struct FieldEffects<Image = String> {
 }
 pub const SMOKE_UPDATES: u32 = 56;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SpriteFrame {
     pub uv: [f32; 4],
     pub ticks: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SpriteRecipe<Image = String> {
     pub texture: Image,
     pub uv: [f32; 4],
@@ -142,13 +144,13 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct RefractionRecipe<Image = String> {
     pub sprite: SpriteRecipe<Image>,
     /// Signed displacements in authored scene texels.
     pub displacement: [f32; 2],
 }
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VerticalAnchor {
     #[default]
@@ -157,7 +159,7 @@ pub enum VerticalAnchor {
     Top,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Sprite {
     pub offset: [f32; 3],
     pub size: [f32; 2],
