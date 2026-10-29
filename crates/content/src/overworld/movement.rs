@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// A minimum flight floor above geometry absent from the terrain collision mesh.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlightZone {
     pub position: [f32; 2],
@@ -10,7 +10,9 @@ pub struct FlightZone {
     pub height: f32,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Default, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct FlightZones {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -27,13 +29,13 @@ impl FlightZones {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MountDistances {
     pub foot: f32,
     pub mounted: f32,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CameraDistances {
     pub close: MountDistances,
@@ -47,7 +49,7 @@ impl CameraDistances {
 }
 
 /// Probe half extents and the neighborhood radius, in world units.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CollisionSettings {
     pub radius: f32,
@@ -71,7 +73,7 @@ impl CollisionSettings {
 }
 
 /// Editable movement and camera settings, independent of the source platform.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MovementParameters {
     pub stick_maximum: f32,
