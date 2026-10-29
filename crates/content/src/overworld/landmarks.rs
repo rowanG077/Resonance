@@ -1,16 +1,26 @@
-use super::{WORLD_DEPTH, WORLD_WIDTH};
+use super::{WORLD_DEPTH, WORLD_WIDTH, World};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, num::NonZeroU16};
 
 pub use symphonia_constants::WorldInteraction as Interaction;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+fn active_interaction() -> Interaction {
+    Interaction::Active
+}
+
+fn is_active_interaction(value: &Interaction) -> bool {
+    *value == Interaction::Active
+}
+
+#[derive(
+    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Marker {
     #[default]
     None,
-    Model(u8),
+    Model(super::document::ModelKey),
     FieldPoint,
     Unmodeled,
 }
@@ -21,7 +31,7 @@ impl Marker {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ShipCameraClearance {
     /// Distances beyond the landmark's footprint where camera clearance applies.
     pub near_margin: f32,
@@ -29,7 +39,7 @@ pub struct ShipCameraClearance {
     pub height: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlightFloor {
     /// Extends the landmark footprint by this distance.
@@ -45,17 +55,21 @@ fn is_active_only(value: &bool) -> bool {
     *value
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Landmark {
-    /// World-event registry key: Sylvarant 1..255, Tethe'alla 257..511.
-    pub id: u16,
+    pub world: World,
+    #[serde(default)]
+    pub order: i32,
     pub position: [f32; 2],
     /// None follows terrain; Some(0) is an authored sea-level placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f32>,
     pub radius: f32,
-    #[serde(default, skip_serializing_if = "Interaction::is_active")]
+    #[serde(
+        default = "active_interaction",
+        skip_serializing_if = "is_active_interaction"
+    )]
     pub interaction: Interaction,
     #[serde(default, skip_serializing_if = "Marker::is_none")]
     pub marker: Marker,
@@ -63,13 +77,21 @@ pub struct Landmark {
     pub ship_camera_clearance: Option<ShipCameraClearance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight_floor: Option<FlightFloor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airborne: Option<AirborneContact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_to: Option<World>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<LocationEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battle: Option<LocationBattle>,
     pub name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map_listed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visit_alias: Option<u16>,
+    pub visit_alias: Option<Key>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shops: Vec<u8>,
+    pub shops: Vec<crate::menu_data::world_map::ShopKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shop_variants: Vec<ShopVariant>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -77,20 +99,120 @@ pub struct Landmark {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_overrides: Vec<EntryOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward_item: Option<u16>,
+    pub reward_item: Option<crate::items::Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required_character: Option<PartyCharacter>,
+    pub required_character: Option<crate::characters::Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidepost: Option<Guidepost>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub type Key = crate::resources::Key<Landmark>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AirborneContact {
+    Always,
+    Height { tolerance: f32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocationEvent {
+    Task {
+        function: String,
+    },
+    /// Original world registry kind 1; never a resource identity.
+    Native {
+        selector: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocationBattle {
+    pub formation: crate::battle_rules::FormationKey,
+    pub arena: crate::battle_stage::document::Key,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reward: Option<crate::items::Key>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<u16>,
+}
+
+impl crate::resources::Resource for Landmark {
+    const FAMILY: &'static str = "world_location";
+    const ROOT: &'static str = "world/locations";
+    const ENTRY: &'static str = "location.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (0.0..WORLD_WIDTH).contains(&self.position[0])
+                && (0.0..WORLD_DEPTH).contains(&self.position[1])
+                && self.height.is_none_or(f32::is_finite)
+                && self.radius.is_finite()
+                && (0.0..3200.0).contains(&self.radius)
+                && !self.name.is_empty(),
+            "invalid world location geometry or name"
+        );
+        if let Some(floor) = self.flight_floor {
+            ensure!(
+                [floor.margin, floor.height]
+                    .into_iter()
+                    .all(|v| v.is_finite() && v > 0.),
+                "invalid landmark flight floor"
+            );
+        }
+        if let Some(clearance) = self.ship_camera_clearance {
+            ensure!(
+                [
+                    clearance.near_margin,
+                    clearance.far_margin,
+                    clearance.height
+                ]
+                .into_iter()
+                .all(|v| v.is_finite() && v > 0.)
+                    && clearance.near_margin < clearance.far_margin,
+                "invalid landmark ship camera clearance"
+            );
+        }
+        if let Some(AirborneContact::Height { tolerance }) = self.airborne {
+            ensure!(
+                tolerance.is_finite() && tolerance > 0.,
+                "invalid airborne contact height tolerance"
+            );
+        }
+        if let Some(LocationEvent::Task { function }) = &self.event {
+            ensure!(
+                !function.is_empty() && function.contains("::"),
+                "world task needs a qualified function name"
+            );
+        }
+        if let Some(battle) = &self.battle {
+            ensure!(
+                battle.flags.iter().all(|flag| *flag < 4096),
+                "invalid location battle flag"
+            );
+        }
+        if let Some(post) = &self.guidepost {
+            post.validate()?;
+        }
+        ensure!(
+            self.entry_overrides.len() <= 8,
+            "too many landmark entry overrides"
+        );
+        for entry in &self.entry_overrides {
+            entry.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShopVariant {
     /// Word index in saved script_globals.
     pub global: usize,
     pub at_least: i32,
-    pub shops: Vec<u8>,
+    pub shops: Vec<crate::menu_data::world_map::ShopKey>,
 }
 
 impl Landmark {
@@ -99,7 +221,7 @@ impl Landmark {
         self.position.map(|value| (value / 200.).trunc() as i16)
     }
 
-    pub fn shops(&self, globals: &[i32]) -> &[u8] {
+    pub fn shops(&self, globals: &[i32]) -> &[crate::menu_data::world_map::ShopKey] {
         self.shop_variants
             .iter()
             .rev()
@@ -109,7 +231,7 @@ impl Landmark {
 }
 
 /// Authored field-return placement. Directional perimeter geometry stays native.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EntryOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,7 +245,7 @@ pub struct EntryOverride {
     pub camera_yaw: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntryPlacement {
     Fixed { position: [f32; 3] },
@@ -162,75 +284,65 @@ impl EntryOverride {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "NamedWorlds", into = "NamedWorlds")]
+/// A prepared location carries the identity selected by the shared namespace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct Located {
+    pub key: Key,
+    #[serde(flatten)]
+    pub definition: Landmark,
+}
+impl std::ops::Deref for Located {
+    type Target = Landmark;
+    fn deref(&self) -> &Self::Target {
+        &self.definition
+    }
+}
+impl std::ops::DerefMut for Located {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.definition
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Landmarks {
-    /// Source order is significant when contact radii overlap.
-    pub worlds: [Vec<Landmark>; 2],
+    pub worlds: [Vec<Located>; 2],
 }
 impl Landmarks {
+    pub fn from_catalogue(catalogue: &crate::resources::Catalogue<Landmark>) -> Result<Self> {
+        let mut worlds: [Vec<Located>; 2] = Default::default();
+        for (key, definition) in catalogue.iter() {
+            let world = definition.world.index();
+            ensure!(world < 2, "unsupported location world for {key}");
+            worlds[world].push(Located {
+                key: key.clone(),
+                definition: definition.clone(),
+            });
+        }
+        for locations in &mut worlds {
+            locations.sort_by(|a, b| (a.order, &a.key).cmp(&(b.order, &b.key)));
+        }
+        let result = Self { worlds };
+        result.validate()?;
+        Ok(result)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        let mut ids = BTreeSet::new();
-        for (world, entries) in self.worlds.iter().enumerate() {
-            ensure!(!entries.is_empty(), "world has no landmarks");
-            for entry in entries {
+        let mut keys = BTreeSet::new();
+        for (world, locations) in self.worlds.iter().enumerate() {
+            for location in locations {
                 ensure!(
-                    usize::from(entry.id / 256) == world && entry.id % 256 != 0,
-                    "landmark ID belongs to another world or uses its reserved zero ID"
+                    location.world.index() == world && keys.insert(&location.key),
+                    "duplicate or misplaced world location {}",
+                    location.key
                 );
-                ensure!(
-                    (0.0..WORLD_WIDTH).contains(&entry.position[0])
-                        && (0.0..WORLD_DEPTH).contains(&entry.position[1])
-                        && entry.height.is_none_or(f32::is_finite)
-                        && entry.radius.is_finite()
-                        && entry.radius >= 0.
-                        && entry.radius < 3200.
-                        && !entry.name.is_empty(),
-                    "invalid world landmark geometry or name"
-                );
-                if let Marker::Model(id) = entry.marker {
-                    ensure!((1..=17).contains(&id), "invalid landmark model");
-                }
-                if let Some(floor) = entry.flight_floor {
-                    ensure!(
-                        [floor.margin, floor.height]
-                            .into_iter()
-                            .all(|v| v.is_finite() && v > 0.),
-                        "invalid landmark flight floor"
-                    );
-                }
-                if let Some(clearance) = entry.ship_camera_clearance {
-                    ensure!(
-                        [
-                            clearance.near_margin,
-                            clearance.far_margin,
-                            clearance.height
-                        ]
-                        .into_iter()
-                        .all(|value| value.is_finite() && value > 0.)
-                            && clearance.near_margin < clearance.far_margin,
-                        "invalid landmark ship camera clearance"
-                    );
-                }
-                ensure!(ids.insert(entry.id), "duplicate landmark");
-                ensure!(
-                    entry.reward_item.is_none_or(|item| item < 528),
-                    "invalid landmark reward"
-                );
-                if let Some(post) = &entry.guidepost {
-                    post.validate()?;
-                }
-                ensure!(
-                    entry.entry_overrides.len() <= 8,
-                    "too many landmark entry overrides"
-                );
+                crate::resources::Resource::validate(&location.definition)?;
                 let mut directions = BTreeSet::new();
-                for rule in &entry.entry_overrides {
-                    rule.validate()?;
+                for rule in &location.entry_overrides {
                     ensure!(
                         directions.insert(rule.direction)
-                            && (rule.direction.is_some() || entry.entry_overrides.len() == 1),
-                        "ambiguous landmark entry overrides"
+                            && (rule.direction.is_some() || location.entry_overrides.len() == 1),
+                        "ambiguous entry overrides for {}",
+                        location.key
                     );
                 }
             }
@@ -240,7 +352,7 @@ impl Landmarks {
 }
 
 /// A landmark's displayed region and the flags set when it is discovered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Guidepost {
     #[serde(rename = "region")]
@@ -264,29 +376,6 @@ impl Guidepost {
 }
 
 pub use symphonia_constants::PartyCharacterId as PartyCharacter;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NamedWorlds {
-    sylvarant: Vec<Landmark>,
-    tethe_alla: Vec<Landmark>,
-}
-impl From<NamedWorlds> for Landmarks {
-    fn from(worlds: NamedWorlds) -> Self {
-        Self {
-            worlds: [worlds.sylvarant, worlds.tethe_alla],
-        }
-    }
-}
-impl From<Landmarks> for NamedWorlds {
-    fn from(landmarks: Landmarks) -> Self {
-        let [sylvarant, tethe_alla] = landmarks.worlds;
-        Self {
-            sylvarant,
-            tethe_alla,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests;
