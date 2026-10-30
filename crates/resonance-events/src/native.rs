@@ -11,7 +11,7 @@ use symphonia_constants::{
     DialogueStatus, EventControl, EventKind, OverlayActorId, ParticleRecipe, RenderingCommand,
     SorcerersRingMode, TransitionMode,
 };
-use symphonia_script::{NativeCall, Program};
+use symphonia_script::{NativeCall, Op, Program};
 use symphonia_script_vm::{Memory, NativeResult, NativeValue};
 mod battle;
 mod bindings;
@@ -23,6 +23,34 @@ mod party;
 mod skit;
 mod stage;
 mod wait;
+
+const SET_FROM_SHADE: u8 = 0xf6;
+
+pub fn prepare_field_program(mut program: Program) -> Program {
+    crate::battle_party::specialize(&mut program);
+    // A direct shade copy supplies lighting for the prop. Keep explicit colors
+    // and computed effects distinct, even if they happen to have the same RGB.
+    for shade in [
+        ActorProperty::ShadeRed,
+        ActorProperty::ShadeGreen,
+        ActorProperty::ShadeBlue,
+    ] {
+        program.specialize_native_in(
+            NativeCall::SetActorProperty as u8,
+            SET_FROM_SHADE,
+            &[
+                Op::Push(shade.into()),
+                Op::Calculate(0),
+                Op::Argument,
+                Op::Native(NativeCall::GetActorProperty as u8),
+                Op::Calculate(0),
+                Op::Argument,
+            ],
+            &[],
+        );
+    }
+    program
+}
 
 pub(crate) enum EventCommand {
     Background {
@@ -96,17 +124,37 @@ fn sprite_property(
             let scale = &mut sprite.scale[(selector.raw() - ActorProperty::ScaleX.raw()) as usize];
             (exchange(scale, value.map(|v| v as f32 / 100.)) * 100.) as i32
         }
-        ActorProperty::TintRed | ActorProperty::TintGreen | ActorProperty::TintBlue => {
-            let component =
-                &mut overlay.rgba[(selector.raw() - ActorProperty::TintRed.raw()) as usize];
-            i32::from(exchange(component, value.map(|v| v as u8)))
-        }
         ActorProperty::SpriteImage => {
             i32::from(exchange(&mut sprite.image, value.map(|v| v as u8)))
         }
         _ => return None,
     })
 }
+/// Escape Shift-JIS bytes and prefix leading digits with an underscore.
+fn exported_node_name(name: &str) -> Option<String> {
+    use std::fmt::Write;
+    let leading_digit = name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if !leading_digit && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(name);
+    if errors {
+        return None;
+    }
+    let mut exported = String::with_capacity(bytes.len());
+    if leading_digit {
+        exported.push('_');
+    }
+    for &byte in bytes.iter() {
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            exported.push(char::from(byte));
+        } else {
+            write!(exported, "X{byte:02X}_").expect("writing to a String");
+        }
+    }
+    Some(exported)
+}
+
 impl NativeHost<'_> {
     pub(super) fn reserve_slot(&mut self) -> Result<usize, String> {
         let slot = self.free_slots.trailing_zeros();
@@ -159,6 +207,28 @@ impl NativeHost<'_> {
             Some(id) => self.dispatch(op, &[id], memory, args),
             None => Ok(NativeResult::Continue(Some(0))),
         }
+    }
+    fn set_from_shade(
+        &mut self,
+        args: &[NativeValue],
+        memory: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        let result = self.actor_property_values(NativeCall::SetActorProperty, args, memory)?;
+        // Keep the halved shade for property reads, but let equipment
+        // use its own material under the field light.
+        if self.resources.halve_actor_tint_writes
+            && let Ok(property) = ActorProperty::try_from(args[1].as_scalar()?)
+            && (ActorProperty::TintRed..=ActorProperty::TintBlue).contains(&property)
+            && let Some(id) = self.optional_actor(&args[0])?
+            && let Some(actor) = self.world.actors.get_mut(&id)
+            && actor
+                .native_resource
+                .is_some_and(|id| symphonia_constants::FieldEquipmentModelId::try_from(id).is_ok())
+        {
+            actor.tint[usize::from(property.raw() - ActorProperty::TintRed.raw())] =
+                crate::effect::NEUTRAL_TINT;
+        }
+        Ok(result)
     }
     fn actor_property_values(
         &mut self,
@@ -227,19 +297,32 @@ impl NativeHost<'_> {
         )
     }
     fn find_actor_node(&mut self, actor: i32, requested: &str) -> Option<usize> {
-        let name = self
-            .resources
-            .joint_mappings
-            .get(requested)
-            .map_or(requested, String::as_str);
-        let resource = self
-            .world
-            .actors
-            .get(&actor)
-            .and_then(Actor::model_resource);
+        // Scripts probe whole ranges of party slots. An absent member
+        // should return no match without a missing-joint warning.
+        let resource = self.world.actors.get(&actor)?.model_resource();
+        let mapped = self.resources.joint_mappings.get(requested);
+        let name = mapped.map_or(requested, String::as_str);
         let result = resource
             .and_then(|id| self.resources.model(id))
-            .and_then(|model| model.names.iter().position(|node| node == name));
+            .and_then(|model| {
+                if let Some(index) = model.names.iter().position(|node| node == name) {
+                    return Some(index);
+                }
+                // Scripts can use mixed-case names even when the rig is
+                // uppercase. Accept only a unique match on the active model.
+                if mapped.is_some() || self.program.authored().is_some() {
+                    return None;
+                }
+                let exported = exported_node_name(name);
+                let mut matches = model.names.iter().enumerate().filter(|(_, node)| {
+                    node.eq_ignore_ascii_case(name)
+                        || exported
+                            .as_ref()
+                            .is_some_and(|s| node.eq_ignore_ascii_case(s))
+                });
+                let (index, _) = matches.next()?;
+                matches.next().is_none().then_some(index)
+            });
         if result.is_none() {
             let message = format!(
                 "missing joint {requested:?} (mapped to {name:?}); actor {actor}, model {resource:?}, field {:?}, event actor {}",
@@ -849,6 +932,18 @@ impl NativeHost<'_> {
                     ActorProperty::Expression => {
                         i32::from(exchange(&mut actor.appearance.expression, byte))
                     }
+                    ActorProperty::TextureVariantLayout => {
+                        // The layout sets the expression frame count.
+                        // Reads and writes both return zero.
+                        if let Some(layout) = byte {
+                            actor.appearance.texture_variant_frames = match layout {
+                                255 => None,
+                                0 => Some(2),
+                                _ => Some(4),
+                            };
+                        }
+                        0
+                    }
                     ActorProperty::InteractionLabel => exchange(
                         &mut actor.interaction_label,
                         write.map(|v| i32::from(v as i16)),
@@ -987,14 +1082,37 @@ impl NativeHost<'_> {
                     )),
                     ActorProperty::Unlit => i32::from(exchange(&mut actor.unlit, flag)),
                     ActorProperty::TintRed | ActorProperty::TintGreen | ActorProperty::TintBlue => {
-                        i32::from(exchange(
-                            &mut actor.tint
-                                [(selector.raw() - ActorProperty::TintRed.raw()) as usize],
-                            byte,
-                        ))
+                        let channel = (selector.raw() - ActorProperty::TintRed.raw()) as usize;
+                        // A sprite starts with its own RGB, then accepts
+                        // the same tint writes as a model.
+                        let component = match self.world.overlays.get_mut(&id) {
+                            Some(Overlay {
+                                kind: OverlayKind::Sprite(_),
+                                rgba,
+                                ..
+                            }) => &mut rgba[channel],
+                            _ => &mut actor.script_tint[channel],
+                        };
+                        let previous = *component;
+                        if let Some(value) = write {
+                            // When halving a tint, divide the signed value for
+                            // property reads and the low byte for the model.
+                            let divisor = if self.resources.halve_actor_tint_writes {
+                                2
+                            } else {
+                                1
+                            };
+                            *component = (value / divisor) as u8;
+                            actor.tint[channel] = value as u8 / divisor as u8;
+                        }
+                        i32::from(previous)
                     }
                     ActorProperty::Blend => exchange(
-                        &mut actor.blend,
+                        if self.resources.particle_only_actor_blend {
+                            &mut actor.emitter_blend
+                        } else {
+                            &mut actor.blend
+                        },
                         write.map(|v| Some(crate::effect::Blend::ACTOR_MODES[(v & 7) as usize])),
                     )
                     .map_or(0, |blend| blend as i32),
@@ -1202,20 +1320,26 @@ impl NativeHost<'_> {
                         }
                     }
                 }
-                // Some menus request more rows than their current text supplies.
-                let last = last.min(line);
-                require(
-                    first >= page_start && first <= last,
-                    "choice is outside the final message page",
-                )?;
+                // A translation can wrap the heading differently or put the
+                // answers on their own page. Anchor displaced choices at the
+                // bottom while keeping the script's original return values.
+                let page_last = line - page_start;
+                let (script_offset, last) = if !(page_start..=line).contains(&first)
+                    || (last > line && last - first <= page_last)
+                {
+                    ((last - page_last).min(first), last)
+                } else {
+                    // Some menus request more rows than their text supplies.
+                    (page_start, last.min(line))
+                };
                 let initial = ((a[4] & choice_flags::INITIAL_LINE) - 1).clamp(first, last);
                 let choice = crate::dialogue::Choice {
                     operation: self.world.operations.begin()?,
                     selection: crate::dialogue::Selection::Lines(crate::dialogue::LineSelection {
-                        page_start: page_start as u8,
-                        first_line: (first - page_start) as u8,
-                        last_line: (last - page_start) as u8,
-                        selected_line: (initial - page_start) as u8,
+                        script_offset,
+                        first_line: (first - script_offset) as u8,
+                        last_line: (last - script_offset) as u8,
+                        selected_line: (initial - script_offset) as u8,
                     }),
                     cancel_allowed: a[4] & choice_flags::DISABLE_CANCEL == 0,
                     confirmation: if a[4] & choice_flags::SHOULDER_CONFIRM != 0 {
@@ -1445,7 +1569,7 @@ impl NativeHost<'_> {
                 let mut playback = CameraTrack::new(resource, self.world.tick);
                 playback.playing = a[1] == 0;
                 playback.repeat = u8::from(a[2] == 1);
-                self.world.field_camera.get_or_insert_default().motion = None;
+                self.world.field_camera.get_or_insert_default().stop_path();
                 self.world.camera = Some(playback);
             }
             NativeCall::ConfigureCameraTrack | NativeCall::MapCameraTrackPosition => {
