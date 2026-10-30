@@ -1,18 +1,12 @@
 //! Native meals and ingredient lists directly into named, editable recipes.
-use crate::{dol, text};
+use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    cooking::{self, Cook, Document, Group, Icon, Ingredient, Preferences, Recipe, Selection},
-    library::Mappings,
+    cooking::{self, Cook, Group, Icon, Ingredient, Preferences, Recipe, Selection},
     menu_data::MealEffect,
-    overworld::PartyCharacter,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
-use symphonia_constants::ItemId;
+use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::RecipeId;
 
 const RECIPES: u32 = 0x80215b0c;
 const RECIPE_COUNT: usize = 24;
@@ -23,10 +17,11 @@ const LIKES: u32 = 0x80215ac4;
 const DISLIKES: u32 = 0x80215ae8;
 const LABELS: u32 = 0x80199e3c;
 
-pub fn cook_cooking(extracted: &Path, library: &Path) -> Result<()> {
-    let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    let document = convert(&exe)?;
-    crate::output::json(&library.join(cooking::PATH), &document)
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    cook_with_menu(
+        destination,
+        &crate::menu_sprites::read(destination.extraction()?)?,
+    )
 }
 
 fn ingredients(bytes: &[u8]) -> Result<Vec<u16>> {
@@ -42,11 +37,8 @@ fn ingredients(bytes: &[u8]) -> Result<Vec<u16>> {
         .collect())
 }
 
-fn item_name(id: u16) -> Result<String> {
-    Ok(ItemId::try_from(id)?
-        .resource_name()
-        .with_context(|| format!("item {id} has no maintained name"))?
-        .to_owned())
+fn item_name(id: u16) -> Result<resonance_content::items::Key> {
+    crate::items::source_key(u32::from(id))
 }
 
 fn item_list(exe: &[u8], address: u32) -> Result<Vec<u16>> {
@@ -68,7 +60,13 @@ fn lists(exe: &[u8], address: u32, count: usize) -> Result<Vec<Vec<u16>>> {
 fn named_ingredient(id: u16, from: u8, through: u8, groups: &[String]) -> Result<Ingredient> {
     let (item, any) = match id {
         1..30000 => (Some(item_name(id)?), None),
-        30000..30032 => (None, Some(groups[usize::from(id - 30000)].clone())),
+        30000..30032 => (
+            None,
+            Some(cooking::GroupKey::new(format!(
+                "cooking/groups/{}",
+                groups[usize::from(id - 30000)]
+            ))?),
+        ),
         _ => anyhow::bail!("unsupported cooking ingredient {id}"),
     };
     if from == 0 && through == 8 && any.is_none() {
@@ -154,12 +152,18 @@ fn merge_extras(grades: &[Grade; 3]) -> Vec<(u16, u8)> {
     visit(&lists, [0; 3], &mut BTreeMap::new())
 }
 
-fn convert(exe: &[u8]) -> Result<Document> {
-    let mappings: Mappings = serde_json::from_str(include_str!("recipe-names.json"))?;
+pub(crate) fn source_key(id: u32) -> Result<cooking::Key> {
+    crate::authoring::source_key(RecipeId::try_from(u16::try_from(id)?)?)
+}
+pub(crate) fn cook_with_menu(
+    destination: &crate::Destination,
+    menu: &crate::menu_sprites::MenuSource,
+) -> Result<()> {
+    let exe = &menu.exe;
     let group_names: Vec<String> =
         serde_json::from_str(include_str!("ingredient-group-names.json"))?;
     ensure!(
-        mappings.iter().count() == RECIPE_COUNT && group_names.len() == 32,
+        RecipeId::ALL.len() == RECIPE_COUNT && group_names.len() == 32,
         "cooking names do not cover source tables"
     );
     let mut recipes = BTreeMap::new();
@@ -223,7 +227,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
                 }
             }
             cooks.insert(
-                PartyCharacter::try_from(member as u8 + 1)?,
+                crate::characters::source_key(member as u32 + 1)?,
                 Cook {
                     stars: dol::u16(source, 0)?.try_into()?,
                     recovery: grades.map(|grade| grade.recovery),
@@ -232,6 +236,8 @@ fn convert(exe: &[u8]) -> Result<Document> {
             );
         }
         let recipe = Recipe {
+            icon: Some(menu.icon(resonance_content::menu::Sprite::Recipes, id)?),
+            order: id as i32,
             text: serde_json::json!({
                 "name": text::string(exe, dol::u32(row, 0)?)?,
                 "description": text::string(exe, dol::u32(row, 4)?)?,
@@ -241,9 +247,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
             cooks,
         };
         ensure!(
-            recipes
-                .insert(mappings.target(id as u32)?.to_owned(), recipe)
-                .is_none(),
+            recipes.insert(source_key(id as u32)?, recipe).is_none(),
             "duplicate recipe name"
         );
     }
@@ -255,7 +259,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
     for id in used_groups {
         let name = text::string(exe, dol::u32(source_group_names, id * 4)?)?;
         groups.insert(
-            group_names[id].clone(),
+            cooking::GroupKey::new(format!("cooking/groups/{}", group_names[id]))?,
             Group {
                 name: serde_json::to_value(name)?,
                 icon: Icon::from_index(source_icons[id])?,
@@ -274,7 +278,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
             continue;
         }
         preferences.insert(
-            PartyCharacter::try_from(id as u8 + 1)?,
+            crate::characters::source_key(id as u32 + 1)?,
             Preferences {
                 likes: likes
                     .into_iter()
@@ -316,15 +320,23 @@ fn convert(exe: &[u8]) -> Result<Document> {
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let ex_names: Mappings = serde_json::from_str(include_str!("ex-skill-names.json"))?;
     let bonus_id = dol::u16(dol::slice(exe, 0x8018d1f4, 2)?, 0)?;
-    Ok(Document {
-        mappings,
-        recipes,
-        groups,
+    let configuration = cooking::Configuration {
         preferences,
-        genis_bonus_ex_skill: ex_names.target(u32::from(bonus_id))?.to_owned(),
+        bonus_skill: Some(crate::ex_skills::source_key(u32::from(bonus_id))?),
+        affinity_owner: Some(crate::characters::source_key(1)?),
         labels: serde_json::to_value(labels)?,
         effect_names,
-    })
+    };
+    let bindings = crate::authoring::native_bindings::<Recipe, RecipeId>()?;
+    output::Publication::default()
+        .family(recipes)?
+        .family(groups)?
+        .write(
+            destination,
+            [
+                output::json_file("bindings/recipes.jsonc", &bindings)?,
+                output::json_file(cooking::PATH, &configuration)?,
+            ],
+        )
 }
