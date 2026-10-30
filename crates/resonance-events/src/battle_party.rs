@@ -7,7 +7,7 @@ use symphonia_script_vm::{Memory, NativeResult, NativeValue};
 pub(crate) const BATTLE_PARTY_CHECK: u8 = 0xf5;
 const ACTIVE_PARTY_SIZE: i32 = 4;
 
-pub fn prepare_field_program(mut program: Program) -> Program {
+pub(crate) fn specialize(program: &mut Program) {
     // Only specialize the reserve predicate: FindPartyMember(character) > 4.
     // Membership checks and reads of formation slots retain their usual meaning.
     program.specialize_native(
@@ -15,7 +15,6 @@ pub fn prepare_field_program(mut program: Program) -> Program {
         BATTLE_PARTY_CHECK,
         &[Op::Push(ACTIVE_PARTY_SIZE), Op::Calculate(0x24)],
     );
-    program
 }
 
 impl NativeHost<'_> {
@@ -47,6 +46,7 @@ mod tests {
     use crate::{
         EventRuntime, GameWorld, ResourceLibrary,
         party::{Party, tests::native_data},
+        prepare_field_program,
     };
     use std::sync::Arc;
     use symphonia_script::Width;

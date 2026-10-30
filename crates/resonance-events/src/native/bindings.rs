@@ -215,7 +215,7 @@ impl NativeHost<'_> {
         IsActorAnimationFinished = actor_query [values];
         SetActorFace = field [controlled 0];
         SetActorMouth = field [controlled 0];
-        FindActorBodyPart = field;
+        FindActorBodyPart = field [controlled 0];
         AttachActorToMember = attach_actor_to_member [values];
         CreateSceneActor = dispatch;
         SpawnInteractionActor = dispatch;
@@ -253,7 +253,8 @@ impl NativeHost<'_> {
         1,
         true,
         Self::battle_party_check,
-    );
+    )
+    .register_values(super::SET_FROM_SHADE, 3, true, Self::set_from_shade);
 }
 
 #[cfg(test)]
