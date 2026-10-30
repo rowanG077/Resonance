@@ -29,6 +29,7 @@ pub(crate) const PHASE_PROPERTY: i32 =
 pub(crate) struct Assets {
     pub textures: [Option<(u32, u8)>; 2],
     pub rising_light_destination: Option<[f32; 3]>,
+    pub single_tick_column_stacks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1036,6 +1037,7 @@ impl Emitter {
                             owner: None,
                             image: RefractionImage::Ripple,
                             palette: 0,
+                            tint: [None; 3],
                             orientation: SpriteOrientation::World,
                             angular_velocity: [0.; 3],
                             rotation: [0., 0., 90.],
@@ -1338,6 +1340,7 @@ fn inward_release(
         owner: Some(owner),
         image: RefractionImage::Ripple,
         palette: 0,
+        tint: [None; 3],
         orientation: SpriteOrientation::Camera,
         angular_velocity: [0.; 3],
         rotation: [0.; 3],
@@ -1404,7 +1407,7 @@ fn rotated(v: [f32; 3], axis: [f32; 3], degrees: f32) -> [f32; 3] {
     std::array::from_fn(|i| v[i] * cos + cross[i] * sin + axis[i] * dot * (1. - cos))
 }
 fn inherit(particle: &mut BillboardEffect, actor: &Actor) {
-    for (color, value) in particle.rgba[..3].iter_mut().zip(actor.tint) {
+    for (color, value) in particle.rgba[..3].iter_mut().zip(actor.script_tint) {
         if value != NEUTRAL_TINT {
             *color = value;
         }

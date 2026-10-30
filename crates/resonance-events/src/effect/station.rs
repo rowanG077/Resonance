@@ -51,7 +51,7 @@ impl Transfer {
         };
         let mut target = world.actors[&player].position;
         target[2] += PLAYER_HEIGHT;
-        let color = world.actors[&station].tint;
+        let color = world.actors[&station].script_tint;
         let age = world.tick - self.born;
         if age >= TRANSFER_TICKS + AFTERGLOW_TICKS {
             return self.operation.complete(None);
@@ -129,7 +129,7 @@ impl Transfer {
             return Ok(());
         }
         let station = world.actor_id(self.station)?;
-        let color = world.actors[&station].tint;
+        let color = world.actors[&station].script_tint;
         for (index, light) in self
             .lights
             .iter()

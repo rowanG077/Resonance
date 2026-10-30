@@ -309,6 +309,7 @@ mod tests {
                 owner: None,
                 image: resonance_events::effect::RefractionImage::Ripple,
                 palette: resonance_events::effect::NEUTRAL_PALETTE,
+                tint: [None; 3],
                 orientation: resonance_events::effect::SpriteOrientation::World,
                 angular_velocity: [0.; 3],
                 rotation: [0.; 3],
