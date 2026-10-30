@@ -1,30 +1,30 @@
 //! Native item rows directly into the named item catalogue.
-use crate::{dol, text};
+use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     items::{
         self, Action, Category, Characters, Description, EncounterAura, Entry, GrowthStat,
         Statistic,
     },
-    library::Mappings,
     menu_data::{EquipmentProperties, ItemAttention, ItemText, ItemView},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
-use symphonia_constants::{ItemId, KnownId};
+use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::{EquipmentEffectId, ItemId};
 
 const ITEMS: u32 = 0x801fad98;
-const COUNT: usize = 528;
+const COUNT: usize = ItemId::ALL.len();
 const STRIDE: usize = 60;
 const DESCRIPTIONS: u32 = 0x80199bd0;
 
-pub fn cook_items(extracted: &Path, library: &Path) -> Result<()> {
-    let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    let document = convert(&exe)?;
-    crate::output::json(&library.join(items::PATH), &document)
+pub(crate) fn source_key(id: u32) -> Result<items::Key> {
+    crate::authoring::source_key(ItemId::try_from(u16::try_from(id)?)?)
+}
+
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    cook_with_menu(
+        destination,
+        &crate::menu_sprites::read(destination.extraction()?)?,
+    )
 }
 
 fn caption(exe: &[u8], row: &[u8], at: usize) -> Result<String> {
@@ -36,115 +36,191 @@ fn caption(exe: &[u8], row: &[u8], at: usize) -> Result<String> {
     }
 }
 
-fn attention(id: usize) -> Option<ItemAttention> {
+fn attention(id: ItemId) -> Option<ItemAttention> {
     use ItemAttention::*;
     match id {
-        1 | 2 | 8 => Some(LowHp),
-        3 | 4 | 9 => Some(LowTp),
-        5..=7 => Some(LowVitals),
-        10 => Some(Ailment),
-        11 => Some(Knockout),
-        12 => Some(AllAilments),
-        13 => Some(MagicalAilment),
+        ItemId::AppleGel | ItemId::LemonGel | ItemId::EnergyTablets => Some(LowHp),
+        ItemId::OrangeGel | ItemId::PineappleGel | ItemId::SpiritBottle => Some(LowTp),
+        ItemId::MelangeGel | ItemId::MiracleGel | ItemId::Elixir => Some(LowVitals),
+        ItemId::PanaceaBottle => Some(Ailment),
+        ItemId::LifeBottle => Some(Knockout),
+        ItemId::MiracleBottle => Some(AllAilments),
+        ItemId::AntiMagicBottle => Some(MagicalAilment),
         _ => None,
     }
 }
 
-fn view(id: usize) -> Option<ItemView> {
+fn view(id: ItemId) -> Option<ItemView> {
     use ItemView::*;
     match id {
-        68 => Some(TetheallaMap),
-        69 => Some(SylvarantMap),
-        70 => Some(CollectorsBook),
-        71 => Some(MonsterList),
-        72 => Some(FigurineBook),
-        73 => Some(TrainingManual),
+        ItemId::TetheAllaMap => Some(TetheallaMap),
+        ItemId::SylvarantMap => Some(SylvarantMap),
+        ItemId::CollectorSBook => Some(CollectorsBook),
+        ItemId::MonsterList => Some(MonsterList),
+        ItemId::FigurineBook => Some(FigurineBook),
+        ItemId::TrainingManual => Some(TrainingManual),
+        ItemId::RenameGem => Some(NameEditor),
         _ => None,
     }
 }
 
-fn field_use(id: usize, flags: u8) -> Option<Action> {
+fn recovery(id: ItemId) -> Option<(u8, u8, bool)> {
+    Some(match id {
+        ItemId::AppleGel => (30, 0, false),
+        ItemId::LemonGel => (60, 0, false),
+        ItemId::OrangeGel => (0, 30, false),
+        ItemId::PineappleGel => (0, 60, false),
+        ItemId::MelangeGel => (30, 30, false),
+        ItemId::MiracleGel => (60, 60, false),
+        ItemId::Elixir => (100, 100, false),
+        ItemId::EnergyTablets => (30, 0, true),
+        ItemId::SpiritBottle => (0, 30, true),
+        _ => return None,
+    })
+}
+
+fn field_use(id: ItemId, flags: u8) -> Option<Action> {
     if flags & 1 == 0 {
         return None;
     }
-    match id {
-        1..=9 => {
-            let (hp, tp, party) = [
-                (30, 0, false),
-                (60, 0, false),
-                (0, 30, false),
-                (0, 60, false),
-                (30, 30, false),
-                (60, 60, false),
-                (100, 100, false),
-                (30, 0, true),
-                (0, 30, true),
-            ][id - 1];
-            Some(Action::Recover { hp, tp, party })
-        }
-        10 | 12 => Some(Action::Cure),
-        11 => Some(Action::Revive),
-        22 => Some(Action::Transform),
-        23 => Some(Action::EncounterRate {
-            aura: EncounterAura::Holy,
-        }),
-        24 => Some(Action::EncounterRate {
-            aura: EncounterAura::Dark,
-        }),
-        25..=36 => {
-            let index = (id - 25) % 6;
-            let strong = id >= 31;
-            let percent = index < 2;
-            let amount = if percent {
-                if strong { 10. } else { 5. }
-            } else if strong {
-                3.
-            } else {
-                1.
-            };
-            let stat = [
-                GrowthStat::MaxTp,
-                GrowthStat::MaxHp,
-                GrowthStat::Strength,
-                GrowthStat::Defense,
-                GrowthStat::Accuracy,
-                GrowthStat::Evasion,
-            ][index];
-            Some(Action::Herb {
-                stat,
-                amount,
-                percent,
-            })
-        }
-        _ => None,
+    if let Some((hp, tp, party)) = recovery(id) {
+        return Some(Action::Recover { hp, tp, party });
     }
+    let herb = |stat, strong| {
+        let percent = matches!(stat, GrowthStat::MaxTp | GrowthStat::MaxHp);
+        let amount = match (percent, strong) {
+            (true, true) => 10.,
+            (true, false) => 5.,
+            (false, true) => 3.,
+            (false, false) => 1.,
+        };
+        Action::Herb {
+            stat,
+            amount,
+            percent,
+        }
+    };
+    Some(match id {
+        ItemId::PanaceaBottle | ItemId::MiracleBottle => Action::Cure,
+        ItemId::LifeBottle => Action::Revive,
+        ItemId::RuneBottle => Action::Transform,
+        ItemId::HolyBottle => Action::EncounterRate {
+            aura: EncounterAura::Holy,
+        },
+        ItemId::DarkBottle => Action::EncounterRate {
+            aura: EncounterAura::Dark,
+        },
+        ItemId::Savory => herb(GrowthStat::MaxTp, false),
+        ItemId::Sage => herb(GrowthStat::MaxHp, false),
+        ItemId::Lavender => herb(GrowthStat::Strength, false),
+        ItemId::Bellebane => herb(GrowthStat::Defense, false),
+        ItemId::Rosemary => herb(GrowthStat::Accuracy, false),
+        ItemId::Saffron => herb(GrowthStat::Evasion, false),
+        ItemId::RedSavory => herb(GrowthStat::MaxTp, true),
+        ItemId::RedSage => herb(GrowthStat::MaxHp, true),
+        ItemId::RedLavender => herb(GrowthStat::Strength, true),
+        ItemId::RedBellebane => herb(GrowthStat::Defense, true),
+        ItemId::RedRosemary => herb(GrowthStat::Accuracy, true),
+        ItemId::RedSaffron => herb(GrowthStat::Evasion, true),
+        _ => return None,
+    })
 }
 
-fn convert(exe: &[u8]) -> Result<items::Document> {
-    let mappings = Mappings::new(
+fn battle_use(id: ItemId) -> Option<items::BattlePolicy> {
+    use items::BattleUse::*;
+    use resonance_content::menu_data::Element;
+    let effect = match id {
+        ItemId::Elixir => FullRecovery,
+        ItemId::PanaceaBottle => Cure,
+        ItemId::LifeBottle => Revive,
+        ItemId::MiracleBottle => CureAll,
+        ItemId::AntiMagicBottle => AntiMagic,
+        ItemId::FlareBottle | ItemId::FlanoirPotion => Flare,
+        ItemId::GuardBottle => Guard,
+        ItemId::AcuityBottle => Acuity,
+        ItemId::SyrupBottle | ItemId::PalmaPotion => PhysicalAilmentGuard,
+        ItemId::ShellBottle | ItemId::MizuhoPotion => MagicalAilmentGuard,
+        ItemId::MagicLens => Scan,
+        ItemId::AllDivide => AllDivide,
+        ItemId::Hourglass => Hourglass,
+        ItemId::AquaQuartz => Quartz {
+            element: Element::Water,
+        },
+        ItemId::GreenQuartz => Quartz {
+            element: Element::Wind,
+        },
+        ItemId::RedQuartz => Quartz {
+            element: Element::Fire,
+        },
+        ItemId::YellowQuartz => Quartz {
+            element: Element::Earth,
+        },
+        ItemId::BlueQuartz => Quartz {
+            element: Element::Ice,
+        },
+        ItemId::PurpleQuartz => Quartz {
+            element: Element::Lightning,
+        },
+        ItemId::BlackQuartz => Quartz {
+            element: Element::Darkness,
+        },
+        ItemId::WhiteQuartz => Quartz {
+            element: Element::Light,
+        },
+        _ => {
+            let (hp, tp, party) = recovery(id)?;
+            Recover { hp, tp, party }
+        }
+    };
+    Some(items::BattlePolicy {
+        records_gel_use: matches!(effect, Recover { party: false, .. }),
+        records_potion_use: matches!(
+            effect,
+            Flare | Guard | Acuity | PhysicalAilmentGuard | MagicalAilmentGuard
+        ),
+        effect,
+    })
+}
+
+pub(crate) fn cook_with_menu(
+    destination: &crate::Destination,
+    menu: &crate::menu_sprites::MenuSource,
+) -> Result<()> {
+    let exe = &menu.exe;
+    let models = crate::battle_equipment::source_bindings(destination.extraction()?)?;
+    ensure!(
         ItemId::ALL
             .iter()
-            .filter_map(|&id| id.resource_name().map(|name| (id.value(), name.to_owned())))
-            .collect(),
-    )?;
-    ensure!(
-        mappings.iter().count() == COUNT,
+            .filter(|id| id.resource_name().is_some())
+            .count()
+            == COUNT - 1,
         "item names do not cover native table"
     );
+    let characters = crate::characters::native_bindings()?;
     let mut entries = BTreeMap::new();
     let mut used_descriptions = BTreeSet::new();
     for (id, row) in dol::slice(exe, ITEMS, COUNT * STRIDE)?
         .chunks_exact(STRIDE)
         .enumerate()
+        .skip(1)
     {
-        let category = Category::from_index(row[0x1a])?;
+        let id = ItemId::try_from(u16::try_from(id)?)?;
+        let category = Category::try_from(row[0x1a])?;
         let raw_mask = u16::from(row[0x15]);
         let mut mask = raw_mask | ((raw_mask & 0x20) << 3);
-        if [236, 284, 327, 363].contains(&id) {
+        if matches!(
+            id,
+            ItemId::Flamberge | ItemId::Brunnhilde | ItemId::Sigurd | ItemId::Arredoval
+        ) {
             mask &= !0x20;
         }
         let properties = properties(id, row)?;
-        used_descriptions.extend(properties.descriptions.iter().cloned());
+        used_descriptions.extend(properties.descriptions.iter().map(|key| {
+            key.as_str()
+                .strip_prefix("equipment-descriptions/")
+                .unwrap()
+                .to_owned()
+        }));
         let stats = Statistic::ALL
             .into_iter()
             .enumerate()
@@ -161,7 +237,7 @@ fn convert(exe: &[u8]) -> Result<items::Document> {
         let price = u32::try_from(dol::u32(row, 4)? as i32).context("negative item price")?;
         let entry = Entry {
             category,
-            characters: Characters::from_mask(mask)?,
+            characters: Characters::from_mask(mask, &characters)?,
             stack_limit: None,
             field_usable: row[0x17] & 1 != 0,
             battle_usable: row[0x17] & 2 != 0,
@@ -170,11 +246,20 @@ fn convert(exe: &[u8]) -> Result<items::Document> {
             properties,
             price,
             transforms_to: (transform != 0)
-                .then(|| mappings.target(u32::from(transform)))
-                .transpose()?
-                .map(str::to_owned),
+                .then(|| source_key(u32::from(transform)))
+                .transpose()?,
             field_use: field_use(id, row[0x17]),
             attention: attention(id),
+            meal_recovery_excluded: matches!(
+                id,
+                ItemId::PurpleSatay | ItemId::WhiteSatay | ItemId::RedSatay | ItemId::BlackSatay
+            ),
+            battle_use: battle_use(id),
+            icon: Some(menu.icon(
+                resonance_content::menu::Sprite::ItemImages,
+                usize::from(id.raw()),
+            )?),
+            model: models.get(&u32::from(id)).cloned().flatten(),
             text: serde_json::to_value(ItemText {
                 name: caption(exe, row, 0)?,
                 description: caption(exe, row, 0x34)?,
@@ -183,109 +268,75 @@ fn convert(exe: &[u8]) -> Result<items::Document> {
         };
         ensure!(
             entries
-                .insert(mappings.target(id as u32)?.to_owned(), entry)
+                .insert(crate::authoring::source_key(id)?, entry)
                 .is_none(),
             "duplicate item name"
         );
     }
     let equipment_descriptions = descriptions(exe, &used_descriptions)?;
-    Ok(items::Document {
-        mappings,
-        items: entries,
-        equipment_descriptions,
-    })
+    let bindings = crate::authoring::native_bindings::<Entry, ItemId>()?;
+    output::Publication::default()
+        .family(entries)?
+        .family(equipment_descriptions)?
+        .write(
+            destination,
+            [output::json_file("bindings/items.jsonc", &bindings)?],
+        )
 }
 
-fn descriptions(exe: &[u8], used: &BTreeSet<String>) -> Result<BTreeMap<String, Description>> {
+fn descriptions(
+    exe: &[u8],
+    used: &BTreeSet<String>,
+) -> Result<BTreeMap<items::DescriptionKey, Description>> {
     let overrides = dol::slice(exe, 0x8035c93c, 8)?;
     let mut result = BTreeMap::new();
     for name in used {
-        let id = (0..109u8)
-            .find(|&id| effect_name(id).ok().flatten() == Some(name.as_str()))
+        let id = EquipmentEffectId::ALL
+            .into_iter()
+            .find(|id| id.resource_name() == Some(name.as_str()))
             .with_context(|| format!("missing source equipment description {name}"))?;
         let mut suppresses = Vec::new();
         for target in overrides
             .chunks_exact(2)
-            .filter_map(|pair| (pair[0] == id).then_some(pair[1]))
+            .filter_map(|pair| (pair[0] == id.raw()).then_some(pair[1]))
             .chain(
-                (id == 12)
-                    .then_some([1, 3, 4, 5, 6, 7, 9, 10])
+                (id == EquipmentEffectId::PhysicalAilmentImmunity)
+                    .then_some(
+                        [
+                            EquipmentEffectId::PoisonImmunity,
+                            EquipmentEffectId::ParalysisImmunity,
+                            EquipmentEffectId::WeaknessImmunity,
+                            EquipmentEffectId::PetrificationImmunity,
+                            EquipmentEffectId::Unassigned6,
+                            EquipmentEffectId::CurseImmunity,
+                            EquipmentEffectId::ReducedItemEffectImmunity,
+                            EquipmentEffectId::HeavyImmunity,
+                        ]
+                        .map(EquipmentEffectId::raw),
+                    )
                     .into_iter()
                     .flatten(),
             )
         {
-            if let Some(target) = effect_name(target)?
+            if let Some(target) = EquipmentEffectId::try_from(target)?.resource_name()
                 && used.contains(target)
             {
-                suppresses.push(target.to_owned());
+                suppresses.push(items::DescriptionKey::new(format!(
+                    "equipment-descriptions/{target}"
+                ))?);
             }
         }
         let pointer = dol::u32(dol::slice(exe, DESCRIPTIONS + u32::from(id) * 4, 4)?, 0)?;
         result.insert(
-            name.clone(),
+            items::DescriptionKey::new(format!("equipment-descriptions/{name}"))?,
             Description::new(text::string(exe, pointer)?, suppresses),
         );
     }
     Ok(result)
 }
 
-fn effect_name(id: u8) -> Result<Option<&'static str>> {
-    if [0, 6, 33, 38, 39, 84, 85, 86, 87].contains(&id) {
-        return Ok(None);
-    }
-    let names = [
-        (1, "poison-immunity"),
-        (2, "stun-immunity"),
-        (3, "paralysis-immunity"),
-        (4, "weakness-immunity"),
-        (5, "petrification-immunity"),
-        (7, "curse-immunity"),
-        (9, "reduced-item-effect-immunity"),
-        (10, "heavy-immunity"),
-        (12, "physical-ailment-immunity"),
-        (13, "physical-ailment-resistance"),
-        (14, "shorter-stun"),
-        (47, "faster-casting"),
-        (48, "third-tp-cost"),
-        (49, "half-tp-cost"),
-        (50, "small-hp-regeneration"),
-        (51, "small-tp-regeneration"),
-        (52, "large-hp-regeneration"),
-        (53, "large-tp-regeneration"),
-        (60, "hp-on-defeat"),
-        (61, "tp-on-defeat"),
-        (64, "increased-physical-damage"),
-        (65, "reduced-physical-damage"),
-        (68, "increased-magic-damage"),
-        (73, "faster-movement"),
-        (74, "slower-movement"),
-        (79, "experience-bonus-50-percent"),
-        (80, "experience-bonus-100-percent"),
-        (81, "gald-bonus-50-percent"),
-        (82, "gald-bonus-100-percent"),
-        (83, "faster-escape"),
-        (97, "plant-damage"),
-        (98, "undead-damage"),
-        (99, "beast-damage"),
-        (100, "magical-damage"),
-        (101, "machine-damage"),
-        (102, "human-damage"),
-        (103, "bird-damage"),
-        (104, "insect-damage"),
-        (105, "aquatic-damage"),
-        (106, "immaterial-damage"),
-        (107, "dragon-damage"),
-        (108, "angel-damage"),
-    ];
-    Ok(Some(
-        names
-            .into_iter()
-            .find_map(|(value, name)| (value == id).then_some(name))
-            .with_context(|| format!("unidentified equipment description {id}"))?,
-    ))
-}
-
-fn properties(id: usize, row: &[u8]) -> Result<EquipmentProperties> {
+fn properties(id: ItemId, row: &[u8]) -> Result<EquipmentProperties> {
+    use EquipmentEffectId as E;
     use resonance_content::{
         battle_profile::Species,
         menu_data::{
@@ -293,21 +344,12 @@ fn properties(id: usize, row: &[u8]) -> Result<EquipmentProperties> {
         },
     };
     ensure!(row[0x13] <= 8, "invalid weapon element");
-    let primary = row[0x14];
-    let effects = [row[0x26], row[0x28], row[0x2a], row[0x2c]];
-    let species = [
-        Species::Plant,
-        Species::Undead,
-        Species::Beast,
-        Species::Magical,
-        Species::Machine,
-        Species::Human,
-        Species::Bird,
-        Species::Insect,
-        Species::Aquatic,
-        Species::Immaterial,
-        Species::Dragon,
-        Species::Angel,
+    let primary = E::try_from(row[0x14])?;
+    let effects = [
+        E::try_from(row[0x26])?,
+        E::try_from(row[0x28])?,
+        E::try_from(row[0x2a])?,
+        E::try_from(row[0x2c])?,
     ];
     let mut value = EquipmentProperties {
         attack_element: row[0x13]
@@ -324,36 +366,55 @@ fn properties(id: usize, row: &[u8]) -> Result<EquipmentProperties> {
             .collect(),
         critical_chance_bonus: row[0x12],
         technique_drift: row[0x31] as i8,
-        species_bonus: (97..=108)
-            .contains(&primary)
-            .then(|| species[(primary - 97) as usize]),
-        physical_damage_boost: id == 415,
-        physical_damage_reduction: id == 416,
-        magic_damage_boost: id == 417,
-        kills_damage: [158, 174, 189, 204, 218, 227, 241, 257, 273].contains(&id),
+        species_bonus: match primary {
+            E::PlantDamage => Some(Species::Plant),
+            E::UndeadDamage => Some(Species::Undead),
+            E::BeastDamage => Some(Species::Beast),
+            E::MagicalDamage => Some(Species::Magical),
+            E::MachineDamage => Some(Species::Machine),
+            E::HumanDamage => Some(Species::Human),
+            E::BirdDamage => Some(Species::Bird),
+            E::InsectDamage => Some(Species::Insect),
+            E::AquaticDamage => Some(Species::Aquatic),
+            E::ImmaterialDamage => Some(Species::Immaterial),
+            E::DragonDamage => Some(Species::Dragon),
+            E::AngelDamage => Some(Species::Angel),
+            _ => None,
+        },
+        physical_damage_boost: id == ItemId::AttackRing,
+        physical_damage_reduction: id == ItemId::DefenseRing,
+        magic_damage_boost: id == ItemId::MagicRing,
+        kills_damage: matches!(
+            id,
+            ItemId::Nebilim
+                | ItemId::EvilEye
+                | ItemId::Disaster
+                | ItemId::HeartOfChaos
+                | ItemId::GatesOfHell
+                | ItemId::Fafnir
+                | ItemId::SoulEater
+                | ItemId::Diablos
+                | ItemId::Apocalypse
+        ),
         rescue: match id {
-            414 => Some(EquipmentRescue::Chance),
-            457 => Some(EquipmentRescue::Consumable),
+            ItemId::ReviveRing => Some(EquipmentRescue::Chance),
+            ItemId::ReverseDoll => Some(EquipmentRescue::Consumable),
             _ => None,
         },
         descriptions: std::iter::once(primary)
             .chain(effects)
-            .map(effect_name)
-            .filter_map(|result| match result {
-                Ok(Some(name)) => Some(Ok(name.to_owned())),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
-            })
+            .filter_map(EquipmentEffectId::resource_name)
+            .map(|name| items::DescriptionKey::new(format!("equipment-descriptions/{name}")))
             .collect::<Result<Vec<_>>>()?,
         ..Default::default()
     };
     if let Some((stat, percent)) = match id {
-        454 => Some((ExStat::MaxHp, 30)),
-        455 => Some((ExStat::MaxTp, 30)),
-        419 => Some((ExStat::Defense, 10)),
-        399 => Some((ExStat::Defense, 15)),
-        398 => Some((ExStat::Defense, 5)),
-        418 => Some((ExStat::Strength, 10)),
+        ItemId::BlackOnyx => Some((ExStat::MaxHp, 30)),
+        ItemId::Moonstone => Some((ExStat::MaxTp, 30)),
+        ItemId::GuardianSymbol => Some((ExStat::Defense, 10)),
+        ItemId::BlueTalisman => Some((ExStat::Defense, 15)),
+        ItemId::Talisman => Some((ExStat::Defense, 5)),
+        ItemId::WarriorSymbol => Some((ExStat::Strength, 10)),
         _ => None,
     } {
         value.stat_bonuses.push(ExStatBonus { stat, percent });
@@ -363,64 +424,109 @@ fn properties(id: usize, row: &[u8]) -> Result<EquipmentProperties> {
         std::iter::once((primary, false)).chain(effects.into_iter().map(|effect| (effect, true)))
     {
         match effect {
-            0 => {}
-            81 => value.gald_one_and_a_half = true,
-            82 => value.gald_double = true,
-            83 => value.quick_escape = true,
-            1..=5 | 7 | 10 | 12..=14 | 39 | 47..=53 | 60..=61 | 86..=87 if !active => {}
-            1 => {
+            E::None => {}
+            E::GaldBonus50Percent => value.gald_one_and_a_half = true,
+            E::GaldBonus100Percent => value.gald_double = true,
+            E::FasterEscape => value.quick_escape = true,
+            E::PoisonImmunity
+            | E::StunImmunity
+            | E::ParalysisImmunity
+            | E::WeaknessImmunity
+            | E::PetrificationImmunity
+            | E::CurseImmunity
+            | E::HeavyImmunity
+            | E::PhysicalAilmentImmunity
+            | E::PhysicalAilmentResistance
+            | E::ShorterStun
+            | E::HeavyBoots
+            | E::FasterCasting
+            | E::ThirdTpCost
+            | E::HalfTpCost
+            | E::SmallHpRegeneration
+            | E::SmallTpRegeneration
+            | E::LargeHpRegeneration
+            | E::LargeTpRegeneration
+            | E::HpOnDefeat
+            | E::TpOnDefeat
+            | E::DarkSeal
+            | E::DemonsSeal
+                if !active => {}
+            E::PoisonImmunity => {
                 value.immunities.insert(Ailment::Poison);
             }
-            2 => {
+            E::StunImmunity => {
                 value.immunities.insert(Ailment::Stun);
             }
-            3 => {
+            E::ParalysisImmunity => {
                 value.immunities.insert(Ailment::Paralysis);
             }
-            4 => {
+            E::WeaknessImmunity => {
                 value.immunities.insert(Ailment::Weak);
             }
-            5 => {
+            E::PetrificationImmunity => {
                 value.immunities.insert(Ailment::Petrify);
             }
-            7 => {
+            E::CurseImmunity => {
                 value.immunities.insert(Ailment::Curse);
             }
-            10 => {
+            E::HeavyImmunity => {
                 value.immunities.insert(Ailment::Heavy);
             }
-            12 => {
+            E::PhysicalAilmentImmunity => {
                 value.immunities.insert(Ailment::PhysicalAilments);
             }
-            13 => value.ailment_resistance = true,
-            14 => value.short_stun = true,
-            39 => {
+            E::PhysicalAilmentResistance => value.ailment_resistance = true,
+            E::ShorterStun => value.short_stun = true,
+            E::HeavyBoots => {
                 value.ailments.insert(Ailment::Heavy);
             }
-            47 => value.faster_casting = true,
-            48 => value.tp_discount = value.tp_discount.max(TpDiscount::Third),
-            49 => value.tp_discount = TpDiscount::Half,
-            50 => value.hp_regeneration += 1,
-            51 => value.tp_regeneration += 1,
-            52 => value.hp_regeneration += 3,
-            53 => value.tp_regeneration += 3,
-            60 => value.kill_hp_recovery = true,
-            61 => value.kill_tp_recovery = true,
-            73 if active => value.movement_bonus += 1,
-            74 if active => value.movement_bonus -= 1,
-            86 => {
+            E::FasterCasting => value.faster_casting = true,
+            E::ThirdTpCost => value.tp_discount = value.tp_discount.max(TpDiscount::Third),
+            E::HalfTpCost => value.tp_discount = TpDiscount::Half,
+            E::SmallHpRegeneration => value.hp_regeneration += 1,
+            E::SmallTpRegeneration => value.tp_regeneration += 1,
+            E::LargeHpRegeneration => value.hp_regeneration += 3,
+            E::LargeTpRegeneration => value.tp_regeneration += 3,
+            E::HpOnDefeat => value.kill_hp_recovery = true,
+            E::TpOnDefeat => value.kill_tp_recovery = true,
+            E::FasterMovement if active => value.movement_bonus += 1,
+            E::SlowerMovement if active => value.movement_bonus -= 1,
+            E::DarkSeal => {
                 value.ailments.insert(Ailment::Curse);
                 value.defense_halved = true;
                 value.experience_percent = value.experience_percent.max(50);
             }
-            87 => {
+            E::DemonsSeal => {
                 value
                     .ailments
                     .extend([Ailment::Poison, Ailment::Curse, Ailment::PhysicalAilments]);
                 value.experience_percent = 100;
             }
-            33 | 38 | 64 | 65 | 68 | 73 | 74 | 84 | 85 | 97..=108 => {}
-            _ => value.unsupported_modifier = true,
+            E::Venom
+            | E::GhostShell
+            | E::IncreasedPhysicalDamage
+            | E::ReducedPhysicalDamage
+            | E::IncreasedMagicDamage
+            | E::FasterMovement
+            | E::SlowerMovement
+            | E::RabbitsFootFirst
+            | E::RabbitsFootSecond
+            | E::PlantDamage
+            | E::UndeadDamage
+            | E::BeastDamage
+            | E::MagicalDamage
+            | E::MachineDamage
+            | E::HumanDamage
+            | E::BirdDamage
+            | E::InsectDamage
+            | E::AquaticDamage
+            | E::ImmaterialDamage
+            | E::DragonDamage
+            | E::AngelDamage => {}
+            E::Unassigned6
+            | E::ReducedItemEffectImmunity
+            | E::ExperienceBonus50Percent
+            | E::ExperienceBonus100Percent => value.unsupported_modifier = true,
         }
     }
     Ok(value)
