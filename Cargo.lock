@@ -4838,11 +4838,13 @@ dependencies = [
  "resonance-audio-cook",
  "resonance-content",
  "resonance-script-content",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
  "symphonia-constants",
  "symphonia-script",
+ "symphonia-script-compiler",
  "tempfile",
 ]
 
