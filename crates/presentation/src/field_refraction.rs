@@ -81,7 +81,9 @@ fn sync(
     };
     let world = &state.get().events.world;
     let (recipe, air, textures) = art.refraction();
-    let heat = art.heat_haze();
+    // At zero displacement a scene copy would still tint and quantize its quad.
+    let enabled = recipe.displacement != [0.; 2];
+    let heat = art.heat_haze().filter(|_| enabled);
     let heat_enabled = heat.is_some_and(|(recipe, _)| {
         recipe.gate.active(
             world.texture_animation_enabled,
@@ -114,10 +116,16 @@ fn sync(
         textures[1].clone(),
         heat.map_or_else(|| textures[1].clone(), |(_, image)| image.clone()),
     ];
+    let mut effects: Vec<_> = if enabled {
+        world.refractions.iter().collect()
+    } else {
+        Vec::new()
+    };
+    effects.sort_unstable_by_key(|(_, effect)| effect.draw_order);
     let settings = Settings {
         uv: [recipe.sprite.uv, air.uv].map(Vec4::from_array),
         parameters: Vec4::new(
-            world.refractions.len() as f32,
+            effects.len() as f32,
             // Normalize authored displacement across output resolutions.
             recipe.displacement[0] / resonance_content::WIDTH as f32,
             recipe.displacement[1] / resonance_content::SCENE_HEIGHT as f32,
@@ -142,8 +150,6 @@ fn sync(
             )
         });
     let view_from_world = camera.to_matrix().inverse();
-    let mut effects: Vec<_> = world.refractions.iter().collect();
-    effects.sort_unstable_by_key(|(_, effect)| effect.draw_order);
     for (entity, projection) in &views {
         let clip_from_world = projection.get_clip_from_view() * view_from_world;
         let pulses = effects
@@ -182,15 +188,16 @@ fn sync(
                         a,
                     );
                 }
+                let mut tint = art.palette(effect.palette);
+                for (channel, value) in tint.iter_mut().zip(effect.tint) {
+                    *channel = value.unwrap_or(*channel);
+                }
                 Pulse {
                     center: clip_from_world * position.extend(1.),
                     right: clip_from_world * (rotation * Vec3::X * size).extend(0.),
                     up: clip_from_world * (rotation * Vec3::Y * size).extend(0.),
                     opacity: Vec4::new(alpha, effect.image as u8 as f32, 0., 0.),
-                    tint: Vec4::from_array(
-                        art.palette(effect.palette)
-                            .map(|v| f32::from(v) * 4. / 255.),
-                    ),
+                    tint: Vec4::from_array(tint.map(|v| f32::from(v) * 4. / 255.)),
                 }
             })
             .collect();

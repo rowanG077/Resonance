@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     effect::{BlinkCycle, FieldEffects, FlutterRecipe},
-    font::SystemText,
+    font::{SystemText, TextSpan},
 };
 
 pub const PATH: &str = "fields/settings.jsonc";
@@ -31,6 +31,27 @@ pub struct SavePointText {
     pub no_gem: SystemText,
 }
 
+pub(super) fn validate_save_point(
+    bindings: &BTreeMap<u32, u32>,
+    notices: [&[TextSpan]; 3],
+) -> Result<()> {
+    let required = bindings.contains_key(&SAVE_POINT_RESOURCE);
+    for (name, spans) in ["tutorial", "unlock", "no_gem"].into_iter().zip(notices) {
+        ensure!(
+            !required || !spans.is_empty(),
+            "missing memory-circle {name} notice"
+        );
+        ensure!(
+            spans.len() <= 128,
+            "memory-circle {name} notice is too long"
+        );
+        for span in spans {
+            span.validate_system()?;
+        }
+    }
+    Ok(())
+}
+
 impl Settings {
     pub fn validate(&self) -> Result<()> {
         self.effects.validate()?;
@@ -49,6 +70,22 @@ impl Settings {
         }
         particles
     }
+
+    /// Local notices override the whole set. Only the native service binding
+    /// requires notices and selects the shared text when there is no override.
+    pub fn resolve_save_point(
+        &self,
+        local: Option<SavePointText>,
+        bindings: &BTreeMap<u32, u32>,
+    ) -> Result<SavePointText> {
+        let text = match local {
+            Some(local) => local,
+            None if bindings.contains_key(&SAVE_POINT_RESOURCE) => self.save_point.clone(),
+            None => SavePointText::default(),
+        };
+        validate_save_point(bindings, [&text.tutorial.0, &text.unlock.0, &text.no_gem.0])?;
+        Ok(text)
+    }
 }
 
 /// Minimal valid shared artwork for tests without an installed game library.
@@ -65,6 +102,7 @@ pub fn test_fixture() -> Settings {
     Settings {
         effects: FieldEffects {
             emote_texture: sprite.texture.clone(),
+            emote_placements: Vec::new(),
             status_texture: sprite.texture.clone(),
             flashback_mask: sprite.texture.clone(),
             sprites: effect::sprite::all()
@@ -78,6 +116,9 @@ pub fn test_fixture() -> Settings {
             air_refraction: sprite,
             mouth_cycle: vec![0],
             rising_light_destination: [0.; 3],
+            single_tick_column_stacks: false,
+            particle_only_actor_blend: false,
+            halve_actor_tint_writes: false,
         },
         blink: BlinkCycle { frames: vec![0] },
         contact_shadow: ContactShadow {

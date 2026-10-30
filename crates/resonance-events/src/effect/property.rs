@@ -53,10 +53,10 @@ impl Property {
             Ok(Key::RotationX | Key::RotationY | Key::RotationZ) => {
                 Self::Rotation(index(Key::RotationX), scaled)
             }
-            Ok(Key::Orientation) => Self::Orientation(if value & 1 == 0 {
-                SpriteOrientation::World
-            } else {
-                SpriteOrientation::Camera
+            Ok(Key::Orientation) => Self::Orientation(match value {
+                2 => SpriteOrientation::WorldYUp,
+                _ if value & 1 == 0 => SpriteOrientation::World,
+                _ => SpriteOrientation::Camera,
             }),
             Ok(Key::Blend) => Self::Blend(if value & 3 == 3 {
                 Some(Blend::Previous)
@@ -151,6 +151,7 @@ impl crate::GameWorld {
             if !matches!(
                 change,
                 Property::Growth(_)
+                    | Property::Color(0..=2, _)
                     | Property::Rotation(_, _)
                     | Property::Spin(_, _)
                     | Property::Velocity(_, _)
@@ -188,6 +189,7 @@ impl crate::GameWorld {
                 } else if let Some(effect) = self.refractions.get_mut(&handle) {
                     match change {
                         Property::Growth(value) => effect.growth = value,
+                        Property::Color(channel, value) => effect.tint[channel] = Some(value),
                         Property::Velocity(axis, value) => effect.velocity[axis] = value,
                         Property::Speed(value) => effect.speed = value,
                         Property::NormalizeVelocity(value) => effect.normalize_velocity = value,
