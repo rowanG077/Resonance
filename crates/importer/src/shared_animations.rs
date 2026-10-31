@@ -4,14 +4,14 @@
 //! in one binding table; a motion is cooked once even when several scenes use it.
 use crate::{
     character_models, compression, dol, field_actors, field_bank_bindings, field_core,
-    field_npc_models, mesh_mappings, native_archive, text, world_gpl, world_motion,
+    field_npc_models, mesh_mappings, native_archive, output, text, world_gpl, world_motion,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     animation::Skeleton,
     field::document::{
-        AnimationJoint, AnimationMappings, AnimationTarget, SharedAnimationBinding,
-        SharedBankBindings,
+        ANIMATION_BINDINGS, ANIMATIONS, AnimationJoint, AnimationMappings, AnimationTarget,
+        SharedAnimationBinding, SharedBankBindings,
     },
     library::Mappings,
 };
@@ -21,6 +21,7 @@ use std::{
     path::Path,
     sync::Mutex,
 };
+use symphonia_constants::FieldAnimationId;
 
 // These native members are byte-identical to the unsuffixed bank clip. Their
 // bank identities stay distinct, but they need only one editable motion GLB.
@@ -34,34 +35,24 @@ const SHARED_MOTIONS: [u32; 22] = [
 // by the global resource table.
 const STANDALONE_COUNT: u32 = (0x801f_86b8 - 0x801f_85e4) / 4;
 
-fn embedded_member(extracted: &Path, exe: &[u8], field: u32, id: u32) -> Result<Option<Vec<u8>>> {
-    let rows = dol::slice(exe, field_core::PHASES, field_core::FIELD_COUNT * 24)?;
-    let at = field as usize * 24;
-    let row = rows
-        .get(at..at + 24)
-        .context("field ID exceeds native catalogue")?;
-    let Some(archive) = field_core::native_archive(extracted, exe, row, field as usize)? else {
-        return Ok(None);
-    };
-    let Some(bank) = field_core::optional_section(&archive, 7)? else {
+fn embedded_member(archive: &[u8], id: u32) -> Result<Option<&[u8]>> {
+    let Some(bank) = field_core::optional_section(archive, 7)? else {
         return Ok(None);
     };
     Ok(field_npc_models::field_model_entries(bank)?
         .into_iter()
         .find(|(member, _)| u32::from(*member) == id)
-        .map(|(_, bytes)| bytes.to_vec()))
-}
-
-fn embedded_bank(extracted: &Path, exe: &[u8], field: u32, id: u32) -> Result<Option<Vec<u8>>> {
-    Ok(embedded_member(extracted, exe, field, id)?
-        .filter(|bytes| world_motion::indexed_joints(bytes).is_ok()))
+        .map(|(_, bytes)| bytes))
 }
 
 fn embedded_model(extracted: &Path, id: u32) -> Result<Vec<u8>> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    for field in 0..field_core::FIELD_COUNT as u32 {
-        if let Some(bytes) = embedded_member(extracted, &exe, field, id)? {
-            return Ok(bytes);
+    let rows = dol::slice(&exe, field_core::PHASES, field_core::FIELD_COUNT * 24)?;
+    for (field, row) in rows.chunks_exact(24).enumerate() {
+        if let Some(archive) = field_core::native_archive(extracted, &exe, row, field)?
+            && let Some(bytes) = embedded_member(&archive, id)?
+        {
+            return Ok(bytes.to_vec());
         }
     }
     anyhow::bail!("no native field contains model {id}")
@@ -109,15 +100,22 @@ fn embedded_sources(extracted: &Path, ids: &BTreeSet<u32>) -> Result<BTreeMap<u3
 /// Read a bank from the field that selected it, or from the executable's
 /// global resource catalogue. A lone embedded ID is located from native MAP
 /// archives, so there is no maintained source-field table.
-pub(crate) fn read_bank(extracted: &Path, field: Option<u32>, id: u32) -> Result<Vec<u8>> {
+pub(crate) fn read_bank(
+    extracted: &Path,
+    field: Option<(&[u8], &[u8])>,
+    id: u32,
+) -> Result<Vec<u8>> {
     if id >> 16 != 0 || id < STANDALONE_COUNT {
-        return field_actors::read_shared_resource(extracted, id);
+        return match field {
+            Some((exe, _)) => field_actors::resource(extracted, exe, id),
+            None => field_actors::read_shared_resource(extracted, id),
+        };
     }
-    let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    if let Some(field) = field {
-        if let Some(bytes) = embedded_bank(extracted, &exe, field, id)? {
-            return Ok(bytes);
-        }
+    if let Some((_, archive)) = field
+        && let Some(bytes) = embedded_member(archive, id)?
+        && world_motion::indexed_joints(bytes).is_ok()
+    {
+        return Ok(bytes.to_vec());
     }
     embedded_sources(extracted, &BTreeSet::from([id]))?
         .remove(&id)
@@ -174,15 +172,8 @@ pub(crate) fn native_motion_banks(
             "invalid motion bank {group}"
         );
         for index in 0..count {
-            let at = 4 + index * 8;
-            let start = dol::u32(&bank, at)? as usize;
-            let size = dol::u32(&bank, at + 4)? as usize;
-            if size != 0 {
-                keep(
-                    group << 16 | index as u32,
-                    bank.get(start..start + size)
-                        .context("motion member exceeds bank")?,
-                )?;
+            if let Some(member) = native_archive::group_member(&bank, index)? {
+                keep(group << 16 | index as u32, member)?;
             } else {
                 aliases.insert(group << 16 | index as u32, group << 16);
             }
@@ -192,11 +183,13 @@ pub(crate) fn native_motion_banks(
 }
 
 fn names(ids: impl IntoIterator<Item = u32>) -> Result<BTreeMap<u32, String>> {
-    let mut names: BTreeMap<u32, String> =
-        serde_json::from_str(include_str!("field-animation-names.json"))?;
+    let mut names = FieldAnimationId::ALL
+        .into_iter()
+        .filter_map(|id| id.resource_name().map(|name| (id.raw(), name.to_owned())))
+        .collect::<BTreeMap<_, _>>();
     for id in ids {
         if !names.contains_key(&id) {
-            names.insert(id, field_actors::animation_name(id, &names));
+            names.insert(id, field_actors::animation_name(id));
         }
     }
     names.insert(131328, "characters/colette/package-131328".into());
@@ -229,9 +222,17 @@ pub(crate) fn motion_path(id: u32, name: &str) -> Result<String> {
     Ok(format!("animations/{canonical}.glb"))
 }
 
-pub(crate) fn mapped_motion_path(library: &Path, id: u32) -> Result<String> {
-    crate::authoring::read_json::<AnimationMappings>(library, "animations/mappings.json")?
-        .motion(id)
+/// A physical animation mapping belongs to this cook and is needed only by fields with banks.
+#[derive(Default)]
+pub(crate) struct BankMappings(std::sync::OnceLock<Result<AnimationMappings>>);
+
+impl BankMappings {
+    pub(crate) fn read(&self, library: &Path) -> Result<&AnimationMappings> {
+        self.0
+            .get_or_init(|| crate::authoring::read_json(library, ANIMATIONS))
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
 }
 
 fn reference(library: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -241,7 +242,7 @@ fn reference(library: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     if owner.0 == "unassigned" {
         return Ok(None);
     }
-    let body = library.join(format!("meshes/{}/meshes/body.glb", owner.0));
+    let body = library.join(format!("models/field/{}/meshes/body.glb", owner.0));
     Ok(Some(fs::read(&body).with_context(|| {
         format!("shared animation needs body {}", body.display())
     })?))
@@ -278,37 +279,17 @@ fn bindings(extracted: &Path, owner: &str) -> Result<Vec<(u16, String)>> {
 
 pub(crate) fn unassigned_track_names(native: &[u8]) -> Result<BTreeMap<u16, String>> {
     let indices = world_motion::indexed_joints(native)?;
-    let named = (|| -> Result<BTreeMap<u16, String>> {
-        ensure!(
-            dol::u32(native, 16)? != 0 && dol::u32(native, 20)? != 0,
-            "motion has no name table"
-        );
-        let count = usize::from(dol::u16(native, 12)?);
-        let mut cursor = dol::u32(native, 20)? as usize;
-        let mut raw = Vec::with_capacity(count);
-        for index in 0..count {
-            let tail = native.get(cursor..).context("motion names exceed source")?;
-            let end = tail
-                .iter()
-                .position(|&byte| byte == 0)
-                .context("unterminated motion joint name")?;
-            let (label, invalid) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&tail[..end]);
-            ensure!(!invalid, "invalid native motion joint name");
-            raw.push((dol::u16(native, 36 + index * 16 + 10)?, label.into_owned()));
-            cursor += end + 1;
-        }
-        Ok(world_gpl::animation_target_bindings(raw)
+    if let Some(names) = field_bank_bindings::source_names(native).ok().flatten() {
+        return Ok(world_gpl::animation_target_bindings(names)
             .into_iter()
-            .collect())
-    })();
+            .collect());
+    }
     // Some unassigned motions carry an unusable nominal name table. Their
     // joint IDs are still authoritative and match the generic cooked GLB.
-    Ok(named.unwrap_or_else(|_| {
-        indices
-            .into_iter()
-            .map(|id| (id, format!("joint-{id}")))
-            .collect()
-    }))
+    Ok(indices
+        .into_iter()
+        .map(|id| (id, format!("joint-{id}")))
+        .collect())
 }
 
 fn unassigned(native: &[u8]) -> Result<Vec<u8>> {
@@ -355,37 +336,6 @@ fn encode(extracted: &Path, library: &Path, native: &[u8], id: u32, name: &str) 
         .with_context(|| format!("convert shared animation {id} ({name})"))
 }
 
-fn existing_motions(library: &Path) -> Result<BTreeMap<Vec<u8>, String>> {
-    let mut directories = vec![library.to_owned()];
-    let mut motions = BTreeMap::new();
-    while let Some(directory) = directories.pop() {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                directories.push(entry.path());
-            } else if entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "glb")
-            {
-                let path = entry.path();
-                let relative = crate::output::asset_path(path.strip_prefix(library)?)?;
-                if relative.starts_with("animations/") || relative.contains("/animations/") {
-                    motions
-                        .entry(fs::read(&path)?)
-                        .and_modify(|existing: &mut String| {
-                            if relative.as_str() < existing.as_str() {
-                                *existing = relative.clone();
-                            }
-                        })
-                        .or_insert(relative);
-                }
-            }
-        }
-    }
-    Ok(motions)
-}
-
 fn cook_selected(
     extracted: &Path,
     library: &Path,
@@ -394,8 +344,15 @@ fn cook_selected(
 ) -> Result<()> {
     let (native, aliases) = native_motion_banks(extracted)?;
     let known = names(native.keys().chain(aliases.keys()).copied())?;
-    let mut selection = if let Some(field) = selected_field {
-        let selected = field_actors::declared_animation_banks(extracted, field)?;
+    let source = selected_field
+        .map(|field| field_core::read(extracted, field))
+        .transpose()?;
+    let source = source
+        .as_ref()
+        .map(|(exe, archive)| (exe.as_slice(), archive.as_slice()));
+    let mut selection = if let (Some(field), Some((exe, archive))) = (selected_field, source) {
+        let selected =
+            field_actors::Resources::read(archive, true)?.animation_banks(extracted, exe)?;
         for (&id, name) in &selected {
             ensure!(
                 known.get(&id) == Some(name),
@@ -423,11 +380,8 @@ fn cook_selected(
     }
     let embedded = if selected_field.is_none() {
         let mut missing = BTreeSet::new();
-        for (&id, name) in &selection {
-            if id >> 16 == 0
-                && id >= STANDALONE_COUNT
-                && !library.join(motion_path(id, name)?).is_file()
-            {
+        for &id in selection.keys() {
+            if id >> 16 == 0 && id >= STANDALONE_COUNT {
                 missing.insert(id);
             }
         }
@@ -435,75 +389,54 @@ fn cook_selected(
     } else {
         BTreeMap::new()
     };
-    const MAPPINGS: &str = "animations/mappings.json";
-    let path = library.join(MAPPINGS);
-    let mut targets = if (selected.is_some() || selected_field.is_some())
-        && crate::authoring::document_exists(library, MAPPINGS)
-    {
-        crate::authoring::read_json::<AnimationMappings>(library, MAPPINGS)?
-    } else {
-        AnimationMappings(BTreeMap::new())
-    };
-    let mut available = None;
+    let path = library.join(ANIMATIONS);
+    let targets = AnimationMappings(
+        known
+            .iter()
+            .map(|(&id, name)| {
+                let target = if id == 131328 {
+                    field_npc_models::motion_only_target()
+                } else if let Some(&resource) = aliases.get(&id) {
+                    AnimationTarget::Alias {
+                        name: name.clone(),
+                        resource,
+                    }
+                } else {
+                    let motion = motion_path(id, name)?;
+                    if motion == format!("animations/{name}.glb") {
+                        AnimationTarget::Named(name.clone())
+                    } else {
+                        AnimationTarget::Shared {
+                            name: name.clone(),
+                            motion,
+                        }
+                    }
+                };
+                Ok((id, target))
+            })
+            .collect::<Result<_>>()?,
+    );
     for (&id, name) in &selection {
-        if targets
-            .motion(id)
-            .is_ok_and(|path| library.join(path).is_file())
-        {
-            continue;
-        }
         if id == 131328 {
-            targets.0.insert(
-                id,
-                field_npc_models::cook_motion_only_npc(extracted, library)?.0,
-            );
+            field_npc_models::cook_motion_only_npc(extracted, library)?;
             continue;
         }
-        if let Some(&resource) = aliases.get(&id) {
-            targets.0.insert(
-                id,
-                AnimationTarget::Alias {
-                    name: name.clone(),
-                    resource,
-                },
-            );
+        if aliases.contains_key(&id) {
             continue;
         }
-        let mut motion = motion_path(id, name)?;
-        let path = library.join(&motion);
-        if !path.is_file() {
-            if available.is_none() {
-                available = Some(existing_motions(library)?);
-            }
-            let available = available.as_mut().unwrap();
-            let bytes = if let Some(bytes) = native.get(&id).or_else(|| embedded.get(&id)) {
-                encode(extracted, library, bytes, id, name)
-            } else {
-                encode(
-                    extracted,
-                    library,
-                    &read_bank(extracted, selected_field, id)?,
-                    id,
-                    name,
-                )
-            };
-            let bytes = bytes.with_context(|| format!("shared animation {id} ({name})"))?;
-            if let Some(existing) = available.get(&bytes) {
-                motion = existing.clone();
-            } else {
-                crate::output::write(&path, &bytes)?;
-                available.insert(bytes, motion.clone());
-            }
-        }
-        let target = if motion == format!("animations/{name}.glb") {
-            AnimationTarget::Named(name.clone())
+        let bytes = if let Some(bytes) = native.get(&id).or_else(|| embedded.get(&id)) {
+            encode(extracted, library, bytes, id, name)
         } else {
-            AnimationTarget::Shared {
-                name: name.clone(),
-                motion,
-            }
-        };
-        targets.0.insert(id, target);
+            encode(
+                extracted,
+                library,
+                &read_bank(extracted, source, id)?,
+                id,
+                name,
+            )
+        }
+        .with_context(|| format!("shared animation {id} ({name})"))?;
+        output::write(&library.join(motion_path(id, name)?), &bytes)?;
     }
     let mut used_names = BTreeSet::new();
     for (_, name) in targets.iter() {
@@ -512,16 +445,12 @@ fn cook_selected(
             "duplicate animation bank name {name}"
         );
     }
-    crate::output::write(&path, &resonance_asset_writer::json::encode(&targets)?)
+    output::write(&path, &resonance_asset_writer::json::encode(&targets)?)
 }
 
 /// Convert a selected native resource ID, or all known shared animations.
 /// Models must already exist so exported clips carry their editable rest rigs.
-pub fn cook_shared_animations(
-    extracted: &Path,
-    library: &Path,
-    selected: Option<u32>,
-) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, selected: Option<u32>) -> Result<()> {
     cook_selected(extracted, library, selected, None)
 }
 
@@ -537,6 +466,7 @@ pub fn cook_shared_animations_for_field(
 /// Preserve loose motions without inventing script IDs or unproven owners.
 /// Mods can reference these ordinary GLBs directly through SceneClip.motion.
 pub fn cook_original_animations(extracted: &Path, library: &Path) -> Result<()> {
+    let mut files = Vec::new();
     for source in [
         "mdl_ask_i00_00.anm",
         "mdl_ask_i00_00_l.anm",
@@ -547,20 +477,23 @@ pub fn cook_original_animations(extracted: &Path, library: &Path) -> Result<()> 
         "mdl_spd_t00.anm",
     ] {
         let name = source.strip_suffix(".anm").unwrap().to_ascii_lowercase();
-        let path = library.join(format!("animations/unidentified/{name}.glb"));
-        if !path.is_file() {
-            let native = native_archive::read_named(&extracted.join("disc1/files"), source)?;
-            crate::output::write(
-                &path,
-                &unassigned(&native).with_context(|| format!("original motion {source}"))?,
-            )?;
-        }
+        let path = format!("animations/unidentified/{name}.glb");
+        let native = native_archive::read_named(&extracted.join("disc1/files"), source)?;
+        files.push((
+            path,
+            unassigned(&native).with_context(|| format!("original motion {source}"))?,
+        ));
     }
-    Ok(())
+    output::clear_scopes(
+        library,
+        &[extracted],
+        &[output::Scope::Tree("animations/unidentified")],
+    )?;
+    output::write_files(library, files)
 }
 
 type JointMap = resonance_content::JointMap;
-type Target = (u32, String, u16, u16);
+type Target = (u32, resonance_content::field::document::ModelKey, u16, u16);
 type Binding = (String, JointMap, Vec<String>);
 
 /// Collect native actor targets once per bank, retaining one definition for an
@@ -600,12 +533,14 @@ pub fn cook_shared_animation_bindings(
     let (labels, tracks): (BTreeMap<_, _>, BTreeMap<_, _>) = sources.into_iter().unzip();
     let batches = fields.chunks(fields.len().div_ceil(crate::parallel::workers()));
     let batches = batches.collect::<Vec<_>>();
+    let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
+    let mappings = BankMappings::default();
     let targets = Mutex::new(BTreeMap::<Target, Binding>::new());
     crate::parallel::for_each(&batches, |_, fields| {
         let mut cache = field_bank_bindings::Bindings::default();
         for &field in *fields {
             let rows = field_bank_bindings::native_bank_bindings(
-                extracted, library, field, &native, &labels, &mut cache,
+                extracted, library, field, &exe, &native, &labels, &mappings, &mut cache,
             )
             .with_context(|| format!("derive shared animation bindings in field {field}"))?;
             let mut targets = targets.lock().unwrap();
@@ -645,14 +580,25 @@ pub fn cook_shared_animation_bindings(
     })?;
     let targets = targets.into_inner().unwrap();
     ensure!(!targets.is_empty(), "no shared animation bindings found");
-    let mut actor_parts = BTreeMap::<(u32, String, u16, Binding), BTreeSet<u16>>::new();
+    let mut actor_parts = BTreeMap::<
+        (
+            u32,
+            resonance_content::field::document::ModelKey,
+            u16,
+            Binding,
+        ),
+        BTreeSet<u16>,
+    >::new();
     for ((id, actor, part, slot), binding) in targets {
         actor_parts
             .entry((id, actor, slot, binding))
             .or_default()
             .insert(part);
     }
-    let mut grouped = BTreeMap::<(u32, Vec<u16>, u16, Binding), Vec<String>>::new();
+    let mut grouped = BTreeMap::<
+        (u32, Vec<u16>, u16, Binding),
+        Vec<resonance_content::field::document::ModelKey>,
+    >::new();
     for ((id, actor, slot, binding), parts) in actor_parts {
         grouped
             .entry((id, parts.into_iter().collect(), slot, binding))
@@ -704,32 +650,6 @@ pub fn cook_shared_animation_bindings(
                 pose_chains,
             });
     }
-    let path = library.join("animations/bindings.json");
-    crate::output::write(&path, &resonance_asset_writer::json::encode(&definitions)?)
-}
-
-#[cfg(test)]
-mod reuse_tests {
-    use super::*;
-
-    #[test]
-    fn reused_motion_inventory_finds_nested_paths_on_every_platform() -> Result<()> {
-        let work = tempfile::tempdir()?;
-        for path in [
-            "meshes/characters/hero/animations/idle.glb",
-            "animations/shared.glb",
-        ] {
-            let physical = work.path().join(path);
-            fs::create_dir_all(physical.parent().unwrap())?;
-            fs::write(physical, b"identical motion")?;
-        }
-        fs::write(work.path().join("body.glb"), b"not an animation owner")?;
-        let inventory = existing_motions(work.path())?;
-        assert_eq!(inventory.len(), 1);
-        assert_eq!(
-            inventory[b"identical motion".as_slice()],
-            "animations/shared.glb"
-        );
-        Ok(())
-    }
+    let path = library.join(ANIMATION_BINDINGS);
+    output::write(&path, &resonance_asset_writer::json::encode(&definitions)?)
 }
