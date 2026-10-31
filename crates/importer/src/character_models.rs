@@ -1,18 +1,17 @@
 //! Party field models and their reusable editable motions.
-#[path = "character_dynamics/mod.rs"]
-pub(crate) mod character_dynamics;
+use crate::mesh_mappings::{ModelAlias, ModelTarget};
+use crate::output::clip;
 
 use crate::{
-    compression, dol, field_core,
+    character_dynamics, dol, field_core,
     native_archive::{member, read_named},
     text, world_gpl, world_motion, world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    AppearanceTextures, AtlasChannel, CullFace, SceneClip, ScenePart,
+    AppearanceTextures, AtlasChannel, ScenePart,
     field::{
-        FIELD_SERVICE_MOTION_RESOURCE_BASE, ServiceMotion,
-        document::{Model, ModelAlias, ModelTarget},
+        FIELD_SERVICE_MOTION_RESOURCE_BASE, ServiceMotion, ServiceMotionBinding, document::Model,
     },
 };
 use serde::Deserialize;
@@ -20,23 +19,72 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::LazyLock,
 };
 use symphonia_constants::PartyCharacterId;
 
 #[derive(Deserialize)]
-struct Costume {
-    name: String,
+pub(crate) struct Costume {
+    pub name: String,
     body: Option<String>,
+    battle: Option<String>,
 }
 
-pub(crate) fn party_body_name(character: u8, variant: u8) -> Result<String> {
-    let costumes: BTreeMap<u8, BTreeMap<u8, Costume>> =
-        serde_json::from_str(include_str!("costume-names.json"))?;
-    let costume = costumes
+impl Costume {
+    fn body_name(&self) -> &str {
+        self.body.as_deref().unwrap_or(&self.name)
+    }
+    pub(crate) fn battle_name(&self) -> &str {
+        self.battle.as_deref().unwrap_or(&self.name)
+    }
+}
+
+type Costumes = BTreeMap<u8, BTreeMap<u8, Costume>>;
+
+pub(crate) fn costumes() -> Result<&'static Costumes> {
+    static NAMES: LazyLock<serde_json::Result<Costumes>> =
+        LazyLock::new(|| serde_json::from_str(include_str!("costume-names.json")));
+    NAMES.as_ref().map_err(anyhow::Error::new)
+}
+
+pub(crate) fn costume(character: u8, variant: u8) -> Result<&'static Costume> {
+    costumes()?
         .get(&character)
-        .and_then(|row| row.get(&variant))
-        .context("unnamed party costume")?;
-    Ok(costume.body.as_deref().unwrap_or(&costume.name).to_owned())
+        .and_then(|rows| rows.get(&variant))
+        .context("unnamed party costume")
+}
+
+pub(crate) fn dynamics(
+    name: &str,
+    mesh: &[u8],
+    bindings: &[(u16, String)],
+    bones: &[String],
+) -> Result<resonance_content::secondary_motion::Definition> {
+    let names = bindings
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect::<Vec<_>>();
+    character_dynamics::bind(name, &world_gpl::glb_json(mesh)?, &names, bones)
+}
+
+pub(crate) fn party_dynamics(
+    character: u8,
+    mesh: &[u8],
+    bindings: &[(u16, String)],
+    bones: &[String],
+) -> Result<resonance_content::secondary_motion::Definition> {
+    let tags = [
+        "llo00", "col00", "gen00", "ref00", "shi00", "zel00", "pre00", "reg00", "kra00",
+    ];
+    let tag = character
+        .checked_sub(1)
+        .and_then(|i| tags.get(usize::from(i)))
+        .context("unknown party model")?;
+    dynamics(tag, mesh, bindings, bones)
+}
+
+pub(crate) fn party_body_name(character: u8, variant: u8) -> Result<&'static str> {
+    Ok(costume(character, variant)?.body_name())
 }
 
 pub(crate) fn body_materials(part: &mut ScenePart, character: u8, variant: u8) {
@@ -44,11 +92,7 @@ pub(crate) fn body_materials(part: &mut ScenePart, character: u8, variant: u8) {
     if matches!((character, variant), (1, 2) | (7, 4)) {
         return;
     }
-    for material in &mut part.materials {
-        if material.color.is_none() && material.multiply.is_none() {
-            material.blend = false;
-        }
-    }
+    world_gpl::opaque_untextured(part);
 }
 
 /// The native party body, used when a field animates that body as scenery.
@@ -85,48 +129,55 @@ pub(crate) fn party_joint_bindings(
     world_gpl::animation_bindings(&party_body(extracted, character, variant)?)
 }
 
+fn field_model(character: u8, variant: u8) -> Result<ModelTarget> {
+    let (variants, costume) = costumes()?
+        .get(&character)
+        .and_then(|variants| Some((variants, variants.get(&variant)?)))
+        .context("native party costume has no declared field model")?;
+    let base = crate::characters::source_key(u32::from(character))?;
+    let body = costume.body_name();
+    let model = if variant == 0 || body == "default" {
+        base.to_string()
+    } else {
+        format!("{base}/{body}")
+    };
+    // The story selector still owns its named field model when it reuses another body.
+    if variant == 3
+        && (costume.body.is_some()
+            || variants
+                .range(..variant)
+                .any(|(_, earlier)| earlier.body_name() == body))
+    {
+        Ok(ModelTarget::Alias(ModelAlias {
+            name: format!("{base}/story"),
+            model,
+        }))
+    } else {
+        Ok(ModelTarget::Model(model))
+    }
+}
+
 /// Party IDs and costume aliases for the shared mesh mapping document.
-pub fn party_model_mappings() -> Result<BTreeMap<u32, ModelTarget>> {
-    let costumes: BTreeMap<u8, BTreeMap<u8, Costume>> =
-        serde_json::from_str(include_str!("costume-names.json"))?;
+pub(crate) fn party_model_mappings() -> Result<BTreeMap<u32, ModelTarget>> {
     let mut mappings = BTreeMap::new();
-    for id in 1_u8..=9 {
-        let name = PartyCharacterId::try_from(id)?
-            .resource_name()
-            .context("unnamed party character")?;
-        let base = format!("characters/{name}");
-        mappings.insert(u32::from(id), ModelTarget::Model(base.clone()));
-        let mut seen = BTreeSet::from(["default"]);
-        for (&variant, costume) in &costumes[&id] {
-            if variant == 0 {
-                continue;
-            }
-            let owner = costume.body.as_deref().unwrap_or(&costume.name);
-            let target = if owner == "default" {
-                base.clone()
-            } else {
-                format!("{base}/{owner}")
-            };
-            let alias = variant == 3 && (costume.body.is_some() || seen.contains(owner));
-            let model = if alias {
-                ModelTarget::Alias(ModelAlias {
-                    name: format!("{base}/story"),
-                    model: target,
-                })
-            } else {
-                ModelTarget::Model(target)
-            };
-            seen.insert(owner);
-            mappings.insert(
-                resonance_content::appearance::costume_resource(u32::from(id), variant),
-                model,
-            );
+    for (&character, variants) in costumes()? {
+        for &variant in variants.keys() {
+            let resource =
+                resonance_content::appearance::costume_resource(u32::from(character), variant);
+            mappings.insert(resource, field_model(character, variant)?);
         }
     }
     Ok(mappings)
 }
 
-fn inline_name(exe: &[u8], address: u32, width: usize) -> Result<String> {
+pub(crate) fn source_key(
+    character: u8,
+    costume: u8,
+) -> Result<resonance_content::field::document::ModelKey> {
+    field_model(character, costume)?.key()
+}
+
+pub(crate) fn inline_name(exe: &[u8], address: u32, width: usize) -> Result<String> {
     let row = dol::slice(exe, address, width)?;
     let end = row
         .iter()
@@ -198,19 +249,8 @@ pub(crate) fn appearance(model: &[u8], sizes: &[(u32, u32)]) -> Result<Option<Ap
     .then_some(appearance))
 }
 
-fn clip(path: String, slot: u16, bank: Option<u32>) -> SceneClip {
-    SceneClip {
-        motion: path,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: bank,
-        pose_chains: Vec::new(),
-    }
-}
-
-fn motion_name(slot: u16, service: bool) -> String {
-    match (slot, service) {
+fn motion_path(base: &str, slot: u16, service: bool) -> String {
+    let name: String = match (slot, service) {
         (12, false) => "idle".into(),
         (36, false) => "walk".into(),
         (40, false) => "run".into(),
@@ -221,15 +261,71 @@ fn motion_name(slot: u16, service: bool) -> String {
         (40, true) => "field-service-pull-block".into(),
         (52, true) => "field-service-cast-ring".into(),
         _ => format!("motion-{slot}"),
+    };
+    format!("{base}/animations/{name}.glb")
+}
+
+fn store_motion(
+    base: &str,
+    slot: u16,
+    service: bool,
+    encoded: Vec<u8>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    local: &mut Vec<(Vec<u8>, String)>,
+) -> Result<String> {
+    let signature = (!service).then(|| motion_signature(&encoded)).transpose()?;
+    if let Some(signature) = &signature {
+        if let Some((_, path)) = local.iter().find(|(bytes, _)| bytes == signature) {
+            return Ok(path.clone());
+        }
     }
+    let path = motion_path(base, slot, service);
+    ensure!(
+        files.insert(path.clone(), encoded).is_none(),
+        "duplicate party motion path {path}"
+    );
+    if let Some(signature) = signature {
+        local.push((signature, path.clone()));
+    }
+    Ok(path)
+}
+
+/// Project the initial native pose through the same media naming as the model cook.
+pub(crate) fn source_start_idle(root: &Path) -> Result<ServiceMotionBinding> {
+    let exe = fs::read(root.join("disc1/sys/main.dol"))?;
+    let base = source_key(1, 0)?;
+    let body = party_body(root, 1, 0)?;
+    let (paths, alpha, _) = texture_paths(
+        world_texture::model_palette(&body)?,
+        base.as_str(),
+        "body",
+        None,
+    )?;
+    let (glb, _) = world_gpl::static_model(&body, paths, alpha)?;
+    let bindings = world_gpl::animation_bindings(&body)?;
+    let name = inline_name(&exe, 0x8017_e4c0, 12)?;
+    let motions = read_named(&root.join("disc1/files"), &name)?;
+    let mut files = BTreeMap::new();
+    let mut local = Vec::new();
+    for source_slot in 2..31 {
+        let Some(native) = member(&motions, source_slot, 31)? else {
+            continue;
+        };
+        let slot = 4 + source_slot as u16 * 4;
+        let expanded = world_motion::expand(native)?;
+        let encoded = world_motion::encode_bound(&expanded, &glb, &bindings)?;
+        let motion = store_motion(base.as_str(), slot, false, encoded, &mut files, &mut local)?;
+        if slot == 116 {
+            return Ok(ServiceMotionBinding { motion, slot });
+        }
+    }
+    anyhow::bail!("native initial party pose is absent")
 }
 
 /// Compare authored curves without the costume's slightly different bind pose.
 pub(crate) fn motion_signature(glb: &[u8]) -> Result<Vec<u8>> {
-    ensure!(glb.get(..4) == Some(b"glTF"), "invalid motion GLB");
-    let json_len = u32::from_le_bytes(glb.get(12..16).context("short GLB")?.try_into()?) as usize;
-    let json: serde_json::Value =
-        serde_json::from_slice(glb.get(20..20 + json_len).context("short GLB JSON")?)?;
+    let chunks = resonance_asset_writer::gltf::Glb::read(glb)?;
+    let json: serde_json::Value = serde_json::from_slice(chunks.json)?;
     let nodes = json["nodes"].as_array().context("motion has no nodes")?;
     let channels = json["animations"][0]["channels"]
         .as_array()
@@ -252,16 +348,7 @@ pub(crate) fn motion_signature(glb: &[u8]) -> Result<Vec<u8>> {
         "bufferViews": json["bufferViews"],
         "targets": targets,
     }))?;
-    let chunk = 20 + json_len;
-    let bin_len = u32::from_le_bytes(
-        glb.get(chunk..chunk + 4)
-            .context("short GLB binary")?
-            .try_into()?,
-    ) as usize;
-    signature.extend_from_slice(
-        glb.get(chunk + 8..chunk + 8 + bin_len)
-            .context("short GLB binary data")?,
-    );
+    signature.extend_from_slice(chunks.binary()?);
     Ok(signature)
 }
 
@@ -329,19 +416,10 @@ pub(crate) fn pose_chains(
     Ok(selected)
 }
 
-fn write(files: BTreeMap<String, Vec<u8>>, library: &Path) -> Result<()> {
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
-}
-
 /// One native body owner writes its meshes, textures, motions and model metadata.
-pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) -> Result<()> {
+pub fn cook(root: &Path, library: &Path, selected: Option<u8>) -> Result<()> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
-    let costumes: BTreeMap<u8, BTreeMap<u8, Costume>> =
-        serde_json::from_str(include_str!("costume-names.json"))?;
+    let costumes = costumes()?;
     if let Some(id) = selected {
         ensure!((1..=9).contains(&id), "invalid party character {id}");
     }
@@ -363,7 +441,6 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
         let motions = read_named(&root.join("disc1/files"), &motions_name)?;
         let services = read_named(&root.join("disc1/files"), &service_name)?;
         let mut seen_bodies = BTreeSet::new();
-        let mut shared_motions: Vec<(Vec<u8>, String)> = Vec::new();
         for variant in 0..5_u8 {
             let Some(costume) = costumes.get(&id).and_then(|row| row.get(&variant)) else {
                 continue;
@@ -388,9 +465,9 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
             let body = member(&package, 0, 2)?.context("missing character body")?;
             let outline = member(&package, 1, 2)?.context("missing character outline")?;
             let base = if variant == 0 {
-                format!("meshes/characters/{name}")
+                format!("models/field/characters/{name}")
             } else {
-                format!("meshes/characters/{name}/{}", costume.name)
+                format!("models/field/characters/{name}/{}", costume.name)
             };
             let (body_paths, body_alpha, sizes) = texture_paths(
                 world_texture::model_palette(body)?,
@@ -409,31 +486,10 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
             body_part.appearance = appearance(body, &sizes)?;
             body_part.prepare_bones(&body_glb)?;
             let bindings = world_gpl::animation_bindings(body)?;
-            let source_names = bindings
-                .iter()
-                .map(|(_, name)| name.clone())
-                .collect::<Vec<_>>();
-            let json_len =
-                u32::from_le_bytes(body_glb.get(12..16).context("short body GLB")?.try_into()?)
-                    as usize;
-            let body_json: serde_json::Value = serde_json::from_slice(
-                body_glb
-                    .get(20..20 + json_len)
-                    .context("short body GLB JSON")?,
-            )?;
-            let tag = [
-                "llo00", "col00", "gen00", "ref00", "shi00", "zel00", "pre00", "reg00", "kra00",
-            ][usize::from(id - 1)];
-            let dynamics =
-                character_dynamics::bind(tag, &body_json, &source_names, &body_part.bone_names)?;
+            let dynamics = party_dynamics(id, &body_glb, &bindings, &body_part.bone_names)?;
             body_part.secondary_motion = dynamics.clone();
 
-            let normalized_outline = if dol::u32(outline, 0)? == 0 {
-                world_gpl::with_primary_palette(body, outline)?
-            } else {
-                outline.to_vec()
-            };
-            let own_outline = dol::u32(outline, 0)? != 0;
+            let (normalized_outline, own_outline) = world_gpl::layered_model(body, outline)?;
             let (outline_paths, outline_alpha, _) = if own_outline {
                 texture_paths(
                     world_texture::model_palette(&normalized_outline)?,
@@ -452,18 +508,13 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
             outline_part.mesh = format!("{base}/meshes/outline.glb");
             files.insert(outline_part.mesh.clone(), outline_glb);
             outline_part.resource = 1;
-            outline_part.outline_color = Some([0, 0, 0, 127]);
             outline_part.secondary_motion = dynamics.clone();
-            for material in &mut outline_part.materials {
-                material.cull = CullFace::Front;
-                material.blend = true;
-                material.draw_order += 65536;
-            }
+            world_gpl::outline(&mut outline_part, 65536);
 
             let mut requests = Vec::new();
             for source_slot in 2..31 {
                 if let Some(bytes) = member(&motions, source_slot, 31)? {
-                    requests.push((4 + source_slot as u16 * 4, None, false, bytes));
+                    requests.push((4 + source_slot as u16 * 4, None, None, bytes));
                 }
             }
             for motion in ServiceMotion::ALL {
@@ -473,11 +524,12 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
                     requests.push((
                         slot,
                         Some(FIELD_SERVICE_MOTION_RESOURCE_BASE + u32::from(id)),
-                        true,
+                        Some(motion),
                         bytes,
                     ));
                 }
             }
+            let mut service_motions = BTreeMap::new();
             let mut used_slots = BTreeSet::new();
             let mut local_motions: Vec<(Vec<u8>, String)> = Vec::new();
             for (slot, bank, service, native) in requests {
@@ -485,42 +537,35 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
                     used_slots.insert((slot, bank)),
                     "duplicate party motion request"
                 );
-                let expanded = if dol::u32(native, 0)? == 0x007b_7960 {
-                    native.to_vec()
-                } else {
-                    compression::decode(native)?
-                };
+                let expanded = world_motion::expand(native)?;
                 let encoded = world_motion::encode_bound(&expanded, &body_glb, &bindings)
                     .with_context(|| {
                         format!("convert {name} costume {} motion {slot}", costume.name)
                     })?;
                 let selected_chains =
                     pose_chains(&expanded, &bindings, &body_part.bone_names, &dynamics)?;
-                let signature = motion_signature(&encoded)?;
-                let path = if let Some((_, path)) = local_motions
-                    .iter()
-                    .chain(shared_motions.iter())
-                    .find(|(bytes, _)| bytes == &signature)
-                {
-                    path.clone()
-                } else {
-                    let label = motion_name(slot, service);
-                    let mut path = format!("{base}/animations/{label}.glb");
-                    let mut suffix = 2;
-                    while files.contains_key(&path) {
-                        path = format!("{base}/animations/{label}-variant-{suffix}.glb");
-                        suffix += 1;
-                    }
-                    files.insert(path.clone(), encoded.clone());
-                    local_motions.push((signature, path.clone()));
-                    path
-                };
+                let path = store_motion(
+                    &base,
+                    slot,
+                    service.is_some(),
+                    encoded,
+                    &mut files,
+                    &mut local_motions,
+                )?;
+                if let Some(role) = service {
+                    service_motions.insert(
+                        role,
+                        ServiceMotionBinding {
+                            motion: path.clone(),
+                            slot,
+                        },
+                    );
+                }
                 let mut binding = clip(path, slot, bank);
                 binding.pose_chains = selected_chains;
                 body_part.clips.push(binding.clone());
                 outline_part.clips.push(binding);
             }
-            shared_motions.extend(local_motions);
             let hidden_geometry = body_part
                 .bone_names
                 .iter()
@@ -528,15 +573,23 @@ pub fn cook_character_models(root: &Path, library: &Path, selected: Option<u8>) 
                 .cloned()
                 .collect();
             let document = Model {
+                character: Some(resonance_content::characters::Key::new(format!(
+                    "characters/{name}"
+                ))?),
+                native_resource: Some(resonance_content::appearance::costume_resource(
+                    u32::from(id),
+                    variant,
+                )),
+                service_motions,
                 parts: vec![body_part, outline_part],
                 collision: None,
                 hidden_geometry,
             };
             files.insert(
-                format!("{base}/model.json"),
+                format!("{base}/model.jsonc"),
                 resonance_asset_writer::json::encode(&document)?,
             );
         }
-        write(files, library)
+        crate::output::write_files(library, files)
     })
 }
