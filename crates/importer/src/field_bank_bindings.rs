@@ -1,11 +1,12 @@
 //! Native actor-to-motion bindings contributed by a field's selected banks.
+use crate::mesh_mappings::ModelTarget;
 use crate::{
     character_attachments, character_models, dol, field_actors, field_core, field_npc_models,
     mesh_mappings, shared_animations, world_gpl,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    field::document::{AnimationBinding, AnimationJoint, Model, ModelMappings, ModelTarget},
+    field::document::{ANIMATION_BINDINGS, AnimationBinding, AnimationJoint, Model},
     secondary_motion::Definition,
 };
 use std::{
@@ -16,7 +17,7 @@ use std::{
 
 #[derive(Clone)]
 struct Rig {
-    name: String,
+    name: resonance_content::field::document::ModelKey,
     joints: Vec<(u16, String, String)>,
     parts: Vec<u16>,
     dynamics: Definition,
@@ -49,12 +50,12 @@ fn selected_rigs(
     extracted: &Path,
     library: &Path,
     banks: &BTreeMap<u32, String>,
-    script: &[u8],
+    resources: &field_actors::Resources,
     cache: &mut Bindings,
 ) -> Result<Vec<Rig>> {
     let models = mesh_mappings::mesh_mappings()?.0;
-    let mut selected = field_actors::declared_static_resources(script)?
-        .into_iter()
+    let mut selected = resources
+        .declared()
         .filter(|id| models.contains_key(id) && !banks.contains_key(id))
         .collect::<BTreeSet<_>>();
     // The field loader offers every party costume, and Colette's equipped wings
@@ -113,11 +114,9 @@ fn selected_rigs(
         };
         let dynamics =
             if model.name().starts_with("characters/") && !model.name().contains("/wings") {
-                let path = format!("meshes/{}/model.json", model.model());
-                let model: Model = serde_json::from_slice(
-                    &fs::read(library.join(&path))
-                        .with_context(|| format!("read actor dynamics from {path}"))?,
-                )?;
+                let path = model.key()?.entry_path();
+                let model: Model = crate::authoring::read_json(library, &path)
+                    .with_context(|| format!("read actor dynamics from {path}"))?;
                 model
                     .parts
                     .into_iter()
@@ -128,7 +127,7 @@ fn selected_rigs(
                 Definition::default()
             };
         let mut rig = Rig {
-            name: model.name().to_owned(),
+            name: model.key()?,
             joints,
             parts,
             dynamics,
@@ -156,23 +155,21 @@ pub(crate) fn global_rigs(
 ) -> Result<BTreeMap<String, Vec<AnimationJoint>>> {
     let mut sources = Vec::new();
     for (path, standalone) in [
-        ("meshes/mappings.json", false),
-        ("meshes/standalone/mappings.json", true),
+        ("bindings/field-models.jsonc", false),
+        ("bindings/standalone-models.jsonc", true),
     ] {
-        let mappings: ModelMappings = crate::authoring::read_json(library, path)?;
+        let mappings: resonance_content::resources::NativeBindings<Model> =
+            crate::authoring::read_json(library, path)?;
         sources.extend(
             mappings
-                .0
-                .into_iter()
-                .map(|(id, target)| (id, target, standalone)),
+                .iter()
+                .map(|(id, key)| (id, key.clone(), standalone)),
         );
     }
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     for (id, target, standalone) in sources {
-        let mut model: Model = serde_json::from_slice(&fs::read(
-            library.join(format!("meshes/{}/model.json", target.model())),
-        )?)?;
+        let mut model: Model = crate::authoring::read_json(library, &target.entry_path())?;
         model.parts.retain(|part| seen.insert(part.mesh.clone()));
         if !model.parts.is_empty() {
             selected.push((id, standalone, model.parts));
@@ -251,16 +248,19 @@ pub(crate) fn global_rigs(
 
 /// Field-owned models exist after the scene pass; merge their native joint
 /// selections once so dynamically requested banks work on these actors too.
-pub fn cook_local_animation_rigs(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     use resonance_content::field::document::{Actors, SharedBankBindings};
-    let path = library.join("animations/bindings.json");
-    let mut bindings: SharedBankBindings = serde_json::from_slice(
-        &crate::authoring::read_document(library, "animations/bindings.json")?,
-    )?;
-    let fields: BTreeMap<u32, String> =
-        crate::authoring::read_json(library, "fields/mappings.json")?;
+    let path = library.join(ANIMATION_BINDINGS);
+    let mut bindings: SharedBankBindings =
+        crate::authoring::read_json(library, ANIMATION_BINDINGS)?;
+    let fields: resonance_content::resources::NativeBindings<
+        resonance_content::field::document::Definition,
+    > = crate::authoring::read_json(library, "bindings/fields.jsonc")?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    let fields = fields.into_iter().collect::<Vec<_>>();
+    let fields = fields
+        .iter()
+        .map(|(id, key)| (id, key.clone()))
+        .collect::<Vec<_>>();
     let workers = crate::parallel::workers();
     for (batch_index, batch) in fields.chunks(workers).enumerate() {
         let prepared = crate::parallel::map(batch, |index, (id, name)| {
@@ -271,22 +271,16 @@ pub fn cook_local_animation_rigs(extracted: &Path, library: &Path) -> Result<()>
                 fields.len()
             );
             let mut field_rigs = Vec::new();
-            let actors: Actors = serde_json::from_slice(
-                &crate::authoring::read_document(library, &format!("fields/{name}/actors.json"))
-                    .with_context(|| format!("read field {id} ({name}) actors"))?,
-            )?;
+            let actors: Actors =
+                crate::authoring::read_json(library, &format!("{name}/actors.jsonc"))
+                    .with_context(|| format!("read field {id} ({name}) actors"))?;
             let locals = actors
-                .models
-                .into_iter()
-                .filter_map(|model| match model {
-                    resonance_content::field::document::ModelBinding::Local(actor)
-                        if resonance_content::field::LOCAL_MODEL_RESOURCES
-                            .contains(&actor.resource) =>
-                    {
-                        Some(actor)
-                    }
-                    _ => None,
+                .native_models
+                .iter()
+                .filter(|(original, _)| {
+                    resonance_content::field::LOCAL_MODEL_RESOURCES.contains(original)
                 })
+                .map(|(id, key)| (id, key.clone()))
                 .collect::<Vec<_>>();
             if locals.is_empty() {
                 return Ok(Vec::new());
@@ -294,20 +288,16 @@ pub fn cook_local_animation_rigs(extracted: &Path, library: &Path) -> Result<()>
             let row = dol::slice(&exe, field_core::PHASES + id * 24, 24)?;
             let archive = field_core::native_archive(extracted, &exe, row, id as usize)?
                 .with_context(|| format!("field {id} ({name}) local rig archive missing"))?;
-            for (index, actor) in locals.iter().enumerate() {
+            for (index, (original, key)) in locals.iter().enumerate() {
                 eprintln!(
-                    "    [{}/{} models] {} ({:#x})",
+                    "    [{}/{} models] {key} ({original:#x})",
                     index + 1,
-                    locals.len(),
-                    actor.model,
-                    actor.resource
+                    locals.len()
                 );
                 let section = 16
-                    + (actor.resource - resonance_content::field::LOCAL_MODEL_RESOURCES.start)
-                        as usize;
-                let package = field_core::optional_section(&archive, section)?
-                .with_context(|| format!("field {id} ({name}) local resource {:#x}, section {section}, model {} has no package", actor.resource, actor.model))?;
-                let model: Model = serde_json::from_slice(&fs::read(library.join(&actor.model))?)?;
+                    + (original - resonance_content::field::LOCAL_MODEL_RESOURCES.start) as usize;
+                let package=field_core::optional_section(&archive,section)?.with_context(||format!("field {id} ({name}) native local source {original:#x}, section {section}, model {key} has no package"))?;
+                let model: Model = crate::authoring::read_json(library, &key.entry_path())?;
                 for part in model.parts {
                     let body = if world_gpl::is_model(package) {
                         package
@@ -353,35 +343,56 @@ pub(crate) struct Track {
     pub(crate) name: Option<String>,
 }
 
+fn name_offset(motion: &[u8]) -> Result<Option<usize>> {
+    if dol::u32(motion, 16)? == 0 || dol::u32(motion, 20)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(dol::u32(motion, 20)? as usize))
+}
+
+pub(crate) fn source_names(motion: &[u8]) -> Result<Option<Vec<(u16, String)>>> {
+    name_offset(motion)?
+        .map(|offset| read_names(motion, offset))
+        .transpose()
+}
+
+fn read_names(motion: &[u8], mut cursor: usize) -> Result<Vec<(u16, String)>> {
+    let count = usize::from(dol::u16(motion, 12)?);
+    let mut names = Vec::with_capacity(count);
+    for index in 0..count {
+        let tail = motion
+            .get(cursor..)
+            .context("field motion names exceed source")?;
+        let end = tail
+            .iter()
+            .position(|&byte| byte == 0)
+            .context("unterminated field motion joint name")?;
+        let (name, invalid) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&tail[..end]);
+        ensure!(!invalid, "invalid field motion joint name");
+        names.push((dol::u16(motion, 36 + index * 16 + 10)?, name.into_owned()));
+        cursor += end + 1;
+    }
+    Ok(names)
+}
+
 pub(crate) fn source_tracks(native: &[u8]) -> Result<Vec<Track>> {
     let count = usize::from(dol::u16(native, 12)?);
-    let names_present = dol::u32(native, 16)? != 0 && dol::u32(native, 20)? != 0;
-    let names = (|| -> Result<Vec<String>> {
-        ensure!(names_present, "motion has no name table");
-        let mut cursor = dol::u32(native, 20)? as usize;
-        (0..count)
-            .map(|_| {
-                let tail = native
-                    .get(cursor..)
-                    .context("animation names exceed source")?;
-                let end = tail
-                    .iter()
-                    .position(|&byte| byte == 0)
-                    .context("unterminated animation joint name")?;
-                let (label, invalid) =
-                    encoding_rs::SHIFT_JIS.decode_without_bom_handling(&tail[..end]);
-                ensure!(!invalid, "invalid native animation joint name");
-                cursor += end + 1;
-                Ok(label.into_owned())
+    if let Some(offset) = name_offset(native)?
+        && let Ok(named) = read_names(native, offset)
+    {
+        return Ok(named
+            .into_iter()
+            .map(|(id, name)| Track {
+                id,
+                name: Some(name),
             })
-            .collect()
-    })()
-    .ok();
+            .collect());
+    }
     (0..count)
         .map(|index| {
             Ok(Track {
                 id: dol::u16(native, 36 + index * 16 + 10)?,
-                name: names.as_ref().map(|names| names[index].clone()),
+                name: None,
             })
         })
         .collect()
@@ -423,32 +434,33 @@ pub(crate) fn native_bank_bindings(
     extracted: &Path,
     library: &Path,
     field_id: u32,
+    exe: &[u8],
     motions: &BTreeMap<u32, Vec<u8>>,
     known_labels: &BTreeMap<u32, BTreeMap<u16, String>>,
+    mappings: &shared_animations::BankMappings,
     cache: &mut Bindings,
 ) -> Result<BTreeMap<u32, Vec<AnimationBinding>>> {
     ensure!(
         (field_id as usize) < field_core::FIELD_COUNT,
         "field ID {field_id} is outside native catalogue"
     );
-    let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let row = dol::slice(&exe, field_core::PHASES + field_id * 24, 24)?;
     let Some(archive) = field_core::native_archive(extracted, &exe, row, field_id as usize)? else {
         return Ok(BTreeMap::new());
     };
-    let banks = field_actors::animation_banks(extracted, &exe, &archive)?;
+    let resources = field_actors::Resources::read(&archive, true)?;
+    let banks = resources.animation_banks(extracted, &exe)?;
     if banks.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let script = field_core::optional_section(&archive, 6)?.context("field has no script")?;
-    let rigs = selected_rigs(extracted, library, &banks, script, cache)?;
+    let rigs = selected_rigs(extracted, library, &banks, &resources, cache)?;
     let mut result = BTreeMap::new();
     for (id, name) in banks {
         let loaded;
         let native = if let Some(bytes) = motions.get(&id) {
             bytes.as_slice()
         } else {
-            loaded = shared_animations::read_bank(extracted, Some(field_id), id)?;
+            loaded = shared_animations::read_bank(extracted, Some((exe, &archive)), id)?;
             &loaded
         };
         let tracks = source_tracks(native)?;
@@ -462,10 +474,10 @@ pub(crate) fn native_bank_bindings(
             .map(|track| labels.get(&track.id).cloned())
             .collect::<Vec<_>>();
         let automatic = target.iter().flatten().collect::<BTreeSet<_>>();
-        let path = shared_animations::mapped_motion_path(library, id)?;
+        let path = mappings.read(library)?.motion(id)?;
         let mut groups = BTreeMap::<
             (Vec<u16>, BTreeMap<String, Option<String>>, Vec<String>),
-            Vec<String>,
+            Vec<resonance_content::field::document::ModelKey>,
         >::new();
         for rig in &rigs {
             let selections = selected_tracks(&rig.joints, &tracks);
