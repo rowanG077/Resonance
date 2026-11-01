@@ -197,6 +197,7 @@ impl SavePoints {
                         owner: None,
                         image: resonance_events::effect::RefractionImage::Ripple,
                         palette: NEUTRAL_PALETTE,
+                        tint: [None; 3],
                         orientation: resonance_events::effect::SpriteOrientation::World,
                         angular_velocity: [0.; 3],
                         rotation: [0.; 3],
@@ -300,10 +301,11 @@ mod tests {
         let resources = ResourceLibrary {
             library: Some(library),
             memory_circle_text: MemoryCircleText {
-                tutorial: vec![resonance_content::font::TextSpan {
-                    text: "A notice".into(),
-                    color: 4,
-                }],
+                tutorial: serde_json::from_str::<resonance_content::font::SystemText>(
+                    r#"["Press ",{"button":"a_pressed"}," to save."]"#,
+                )
+                .unwrap()
+                .0,
                 ..Default::default()
             },
             ..Default::default()
@@ -389,6 +391,8 @@ mod tests {
         step(&mut points, &mut events, true, 0);
         assert!(!events.world.input_enabled);
         assert!(!events.world.event_flags.contains(&TUTORIAL_SEEN));
+        let pages = crate::dialogue::pages(&events.world.dialogue[&0].body, 0).unwrap();
+        assert_eq!(pages[0].glyphs[6].input_glyph, Some(6));
         let operation = events.world.dialogue[&0].operation.clone();
         step(&mut points, &mut events, true, 0);
         assert_eq!(events.world.dialogue[&0].operation.id(), operation.id());
