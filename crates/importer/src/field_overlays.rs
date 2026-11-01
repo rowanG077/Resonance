@@ -21,7 +21,7 @@ pub(crate) fn image_files(texture: TextureImage, ktx: Vec<u8>) -> Result<[(Strin
     };
     Ok([
         (
-            path.replace(".ktx2", ".json"),
+            path.replace(".ktx2", ".jsonc"),
             resonance_asset_writer::json::encode(&document)?,
         ),
         (path, ktx),
@@ -45,19 +45,16 @@ pub(crate) fn overlay_files(
     if repeat {
         texture.sampler.wrap = [resonance_content::TextureWrap::Repeat; 2];
     }
-    let (ktx, size) = world_texture::tpl_interface_texture(source, 0, texture.sampler.wrap)?;
+    let (ktx, size) = world_texture::tpl_interface_texture(source, 0)?;
     texture.size = Some(size);
     image_files(texture, ktx)
 }
 
 fn cook_image(library: &Path, name: &str, source: &[u8], repeat: bool) -> Result<()> {
-    for (path, bytes) in overlay_files(name, source, repeat)? {
-        crate::output::write(&library.join(path), &bytes)?;
-    }
-    Ok(())
+    crate::output::write_files(library, overlay_files(name, source, repeat)?)
 }
 
-pub fn cook_field_overlay_media(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     for (id, name, repeat) in [(68611, "radial-burst", false), (68614, "ornate-ring", true)] {
         let native = field_actors::read_shared_resource(extracted, id)?;
         cook_image(library, name, &native, repeat)?;
