@@ -1,16 +1,16 @@
 //! Shared field actors selected by native tables, with readable known names.
+use crate::mesh_mappings::ModelTarget;
+use crate::output::{self, clip};
 use crate::{
     character_models, compression, dol, field_core, field_local_models, native_archive, text,
     world_gpl, world_motion, world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    AppearanceTextures, AtlasChannel, CullFace, SceneClip,
+    AppearanceTextures, AtlasChannel,
     field::{
         collision_mesh,
-        document::{
-            AnimationTarget, Model, ModelAlias, ModelMappings, ModelTarget, SharedAnimationBinding,
-        },
+        document::{AnimationTarget, Model, SharedAnimationBinding},
     },
 };
 use std::{
@@ -18,6 +18,7 @@ use std::{
     fs,
     path::Path,
 };
+use symphonia_constants::FieldModelId;
 
 pub(crate) fn native_bank(extracted: &Path, exe: &[u8]) -> Result<Vec<u8>> {
     grouped_bank(extracted, exe, 2)
@@ -25,94 +26,32 @@ pub(crate) fn native_bank(extracted: &Path, exe: &[u8]) -> Result<Vec<u8>> {
 
 pub(crate) fn member(bank: &[u8], id: u32) -> Result<&[u8]> {
     ensure!(id >> 16 == 2, "resource {id} is not in the NPC bank");
-    let count = dol::u32(bank, 0)? as usize;
-    let index = (id & 0xffff) as usize;
-    ensure!(
-        index < count && 4 + count * 8 <= bank.len(),
-        "invalid NPC resource bank"
-    );
-    let at = 4 + index * 8;
-    let start = dol::u32(bank, at)? as usize;
-    let size = dol::u32(bank, at + 4)? as usize;
-    ensure!(
-        start >= 4 + count * 8 && size > 0,
-        "missing NPC resource {id}"
-    );
-    bank.get(start..start + size)
-        .context("NPC resource exceeds bank")
+    native_archive::group_member(bank, (id & 0xffff) as usize)?
+        .with_context(|| format!("missing NPC resource {id}"))
 }
 
-fn body_pair(package: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-    let Some(body) = field_core::optional_section(package, 0)? else {
-        return Ok(None);
-    };
-    Ok(Some((
-        body.to_vec(),
-        field_core::optional_section(package, 1)?
-            .unwrap_or_default()
-            .to_vec(),
-    )))
-}
-
-fn npc_geometry_owners(
-    extracted: &Path,
-    bank: &[u8],
-    names: &BTreeMap<u32, String>,
-) -> Result<BTreeMap<(Vec<u8>, Vec<u8>), String>> {
-    let mut owners = BTreeMap::new();
-    for (&id, name) in names.iter().filter(|(id, _)| **id >> 16 == 2) {
-        if let Some(pair) = body_pair(member(bank, id)?)? {
-            owners.entry(pair).or_insert_with(|| name.clone());
-        }
-    }
-    for (id, target) in character_models::party_model_mappings()? {
-        let package = character_models::party_package(extracted, id as u8, (id >> 8) as u8)?;
-        let body = native_archive::member(&package, 0, 2)?.context("party has no body")?;
-        let outline = native_archive::member(&package, 1, 2)?.unwrap_or_default();
-        owners.insert((body.to_vec(), outline.to_vec()), target.model().to_owned());
-    }
-    Ok(owners)
-}
-
-/// Native NPC rows missing from the known-name catalogue still get request routes.
-/// Full-package aliases share an owner; body-only matches keep distinct documents.
+/// Unnamed source slots keep their own resource; equal bytes do not assign owners.
 pub(crate) fn npc_mappings(extracted: &Path) -> Result<BTreeMap<u32, ModelTarget>> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let bank = native_bank(extracted, &exe)?;
-    let names: BTreeMap<u32, String> = serde_json::from_str(include_str!("mesh-model-names.json"))?;
-    let owners = npc_geometry_owners(extracted, &bank, &names)?;
-    let mut packages = BTreeMap::<&[u8], String>::new();
-    for (&id, name) in names.iter().filter(|(id, _)| **id >> 16 == 2) {
-        packages
-            .entry(member(&bank, id)?)
-            .or_insert_with(|| name.clone());
-    }
     let mut mappings = BTreeMap::new();
     for index in 0..dol::u32(&bank, 0)? {
         let id = 0x20000 + index;
-        if names.contains_key(&id) || dol::u32(&bank, 8 + index as usize * 8)? == 0 {
+        if FieldModelId::try_from(id).is_ok() || dol::u32(&bank, 8 + index as usize * 8)? == 0 {
             continue;
         }
-        let package = member(&bank, id)?;
-        let Some(pair) = body_pair(package)? else {
-            continue;
-        };
-        let name = owners
-            .get(&pair)
-            .map(|owner| format!("{owner}/npc-{id}"))
-            .unwrap_or_else(|| format!("unidentified/model-{id}"));
-        let target = if let Some(owner) = packages.get(package) {
-            ModelTarget::Alias(ModelAlias {
-                name,
-                model: owner.clone(),
-            })
-        } else {
-            packages.insert(package, name.clone());
-            ModelTarget::Model(name)
-        };
-        mappings.insert(id, target);
+        if field_core::optional_section(member(&bank, id)?, 0)?.is_some() {
+            mappings.insert(id, ModelTarget::Model(format!("unidentified/model-{id}")));
+        }
     }
     Ok(mappings)
+}
+
+pub(crate) fn motion_only_target() -> AnimationTarget {
+    AnimationTarget::Shared {
+        name: "characters/colette/package-131328".into(),
+        motion: "animations/characters/colette/package-131328.glb".into(),
+    }
 }
 
 /// The native Colette package has three motions but no body of its own.
@@ -123,17 +62,17 @@ pub(crate) fn cook_motion_only_npc(
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let bank = native_bank(extracted, &exe)?;
     let package = member(&bank, 131328)?;
-    let mesh = fs::read(library.join("meshes/characters/colette/meshes/body.glb"))?;
+    let mesh = fs::read(library.join("models/field/characters/colette/meshes/body.glb"))?;
     let joints = character_models::party_joint_bindings(extracted, 2, 0)?;
-    let mappings: ModelMappings = crate::authoring::read_json(library, "meshes/mappings.json")?;
+    let mappings = crate::mesh_mappings::mesh_mappings()?;
     let actors = mappings
         .0
         .values()
         .filter(|target| {
             target.name().starts_with("characters/colette") && !target.name().contains("/wings")
         })
-        .map(|target| target.name().to_owned())
-        .collect::<Vec<_>>();
+        .map(|target| target.key())
+        .collect::<Result<Vec<_>>>()?;
     ensure!(!actors.is_empty(), "motion-only NPC has no Colette actors");
     let name = "characters/colette/package-131328";
     let mut shared = BTreeMap::<Vec<u8>, String>::new();
@@ -141,22 +80,13 @@ pub(crate) fn cook_motion_only_npc(
     for (index, suffix) in [(2, ""), (8, "-walk"), (9, "-run")] {
         let bytes = field_core::optional_section(package, index)?
             .context("motion-only NPC lacks expected motion")?;
-        let native = if dol::u32(bytes, 0)? == 0x007b_7960 {
-            bytes.to_vec()
-        } else {
-            compression::decode(bytes)?
-        };
+        let native = world_motion::expand(bytes)?;
         let bytes = world_motion::encode_bound(&native, &mesh, &joints)?;
-        let motion = if let Some(path) = shared.get(&bytes) {
-            path.clone()
-        } else {
+        let motion = output::shared_path(&mut shared, bytes, |bytes| {
             let path = format!("animations/{name}{suffix}.glb");
-            if !library.join(&path).is_file() {
-                crate::output::write(&library.join(&path), &bytes)?;
-            }
-            shared.insert(bytes, path.clone());
-            path
-        };
+            output::write(&library.join(&path), bytes)?;
+            Ok(path)
+        })?;
         bindings.push(SharedAnimationBinding {
             actors: actors.clone(),
             parts: vec![0, 1],
@@ -166,13 +96,7 @@ pub(crate) fn cook_motion_only_npc(
             pose_chains: Vec::new(),
         });
     }
-    Ok((
-        AnimationTarget::Shared {
-            name: name.into(),
-            motion: bindings[0].motion.clone(),
-        },
-        bindings,
-    ))
+    Ok((motion_only_target(), bindings))
 }
 
 /// Return selected model bodies for field-local motion remaps without cooking media.
@@ -220,17 +144,14 @@ fn atlas_variant(model: &[u8]) -> Result<Option<AtlasChannel>> {
     }))
 }
 
-/// Convert a model and store its textures, as the console wraps them.
-/// Returns the mesh, its part and the source size of each texture.
-fn textured_model(
-    library: &Path,
-    base: &str,
-    layer: &str,
+/// Convert a model with the console's texture wrapping. The caller owns texture paths and reuse.
+pub(crate) fn textured_model(
     model: &[u8],
-    shared: &mut BTreeMap<[u8; 32], String>,
+    palette: Option<&[u8]>,
+    mut texture: impl FnMut(usize, &[resonance_asset_writer::texture::Pixels]) -> Result<String>,
 ) -> Result<(Vec<u8>, resonance_content::ScenePart)> {
     let mut pixels = Vec::new();
-    if let Some(tpl) = palette(model)? {
+    if let Some(tpl) = palette {
         for index in 0..dol::u32(tpl, 4)? as usize {
             pixels.push(world_texture::tpl_pixels(tpl, index, 0, false, true)?);
         }
@@ -245,20 +166,13 @@ fn textured_model(
         .collect();
     let (mut mesh, mut part) =
         world_gpl::static_model(model, vec![String::new(); pixels.len()], alpha)?;
-    let wrapped = world_gpl::console_wrap(&mut mesh, &mut part, &sizes)?;
+    let wrapped =
+        world_gpl::console_wrap(&mut mesh, &mut part, &sizes).context("model textures")?;
     for (index, mut levels) in pixels.into_iter().enumerate() {
         if wrapped[index] != [false; 2] {
             levels = resonance_asset_writer::texture::console_wrapped(&levels, wrapped[index]);
         }
-        part.textures[index] =
-            world_texture::shared_path(shared, world_texture::texture_key(&levels), || {
-                let path = format!("{base}/textures/{layer}-texture-{index}.ktx2");
-                crate::output::write(
-                    &library.join(&path),
-                    &resonance_asset_writer::gpu::encode(&levels)?,
-                )?;
-                Ok(path)
-            })?;
+        part.textures[index] = texture(index, &levels)?;
     }
     Ok((mesh, part))
 }
@@ -271,131 +185,84 @@ fn write_shared(
 ) -> Result<String> {
     use sha2::{Digest, Sha256};
     let key: [u8; 32] = Sha256::digest(&bytes).into();
-    if let Some(owner) = shared.get(&key) {
-        return Ok(owner.clone());
-    }
-    crate::output::write(&library.join(&path), &bytes)?;
-    shared.insert(key, path.clone());
-    Ok(path)
+    output::shared_path(shared, key, |_| {
+        output::write(&library.join(&path), &bytes)?;
+        Ok(path)
+    })
 }
 
-fn clip(path: String, slot: u16) -> SceneClip {
-    SceneClip {
-        motion: path,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: None,
-        pose_chains: Vec::new(),
-    }
+pub(crate) fn convert_named(library: &Path, id: FieldModelId, package: &[u8]) -> Result<()> {
+    convert(
+        library,
+        id.raw(),
+        id.resource_name().context("unnamed field model")?,
+        package,
+    )
 }
 
 pub(crate) fn convert(library: &Path, id: u32, name: &str, package: &[u8]) -> Result<()> {
-    convert_with_owner(library, id, name, package, None)
-}
-
-/// Reuse proven identical geometry, while converting this package's own motions.
-pub(crate) fn convert_with_owner(
-    library: &Path,
-    id: u32,
-    name: &str,
-    package: &[u8],
-    owner: Option<&str>,
-) -> Result<()> {
-    convert_shared(library, id, name, package, owner, &mut BTreeMap::new())
-}
-
-/// Share identical textures, geometry and motions; keep model bindings editable.
-pub(crate) fn convert_shared(
-    library: &Path,
-    id: u32,
-    name: &str,
-    package: &[u8],
-    owner: Option<&str>,
-    shared: &mut BTreeMap<[u8; 32], String>,
-) -> Result<()> {
-    convert_package(library, name, package, owner, shared, false)
-        .with_context(|| format!("resource {id} ({name})"))
+    convert_package(
+        library,
+        &ModelTarget::Model(name.to_owned()),
+        package,
+        Some(id),
+        false,
+    )
+    .with_context(|| format!("resource {id} ({name})"))
 }
 
 pub(crate) fn convert_package(
     library: &Path,
-    name: &str,
+    target: &ModelTarget,
     package: &[u8],
-    owner: Option<&str>,
-    shared: &mut BTreeMap<[u8; 32], String>,
+    native_resource: Option<u32>,
     battle: bool,
 ) -> Result<()> {
+    let name = target.model();
+    let mut owner_media = BTreeMap::new();
+    let shared = &mut owner_media;
     let body = field_core::optional_section(package, 0)?.context("NPC has no body")?;
     ensure!(world_gpl::is_model(body), "invalid native actor model");
-    let base = format!("meshes/{name}");
-    let reused: Option<Model> = owner
-        .map(|owner| -> Result<Model> {
-            Ok(serde_json::from_slice(&fs::read(
-                library.join(format!("meshes/{owner}/model.json")),
-            )?)?)
+    let base = format!("models/field/{name}");
+    let textured = |model: &[u8], layer: &str, shared: &mut BTreeMap<[u8; 32], String>| {
+        textured_model(model, palette(model)?, |index, levels| {
+            output::shared_path(shared, world_texture::texture_key(levels), |_| {
+                let path = format!("{base}/textures/{layer}-texture-{index}.ktx2");
+                output::write(
+                    &library.join(&path),
+                    &resonance_asset_writer::gpu::encode(levels)?,
+                )?;
+                Ok(path)
+            })
         })
-        .transpose()?;
-    let (mesh, mut body_part) = if let Some(model) = &reused {
-        let part = model
-            .parts
-            .first()
-            .context("geometry owner has no body")?
-            .clone();
-        (fs::read(library.join(&part.mesh))?, part)
-    } else {
-        let (mesh, mut part) = textured_model(library, &base, "body", body, shared)
-            .with_context(|| format!("model {name} body"))?;
-        part.mesh = write_shared(
-            library,
-            format!("{base}/meshes/body.glb"),
-            mesh.clone(),
-            shared,
-        )?;
-        (mesh, part)
     };
+    let (mesh, mut body_part) =
+        textured(body, "body", shared).with_context(|| format!("model {name} body"))?;
+    body_part.mesh = write_shared(
+        library,
+        format!("{base}/meshes/body.glb"),
+        mesh.clone(),
+        shared,
+    )?;
     body_part.appearance = Some(AppearanceTextures {
         eyes: body[0x0c].checked_sub(1).map(usize::from),
         mouth: body[0x0d].checked_sub(1).map(usize::from),
         variant: atlas_variant(body)?,
         costume: None,
     });
-    for material in &mut body_part.materials {
-        if material.color.is_none() && material.multiply.is_none() {
-            material.blend = false;
-        }
-    }
+    world_gpl::opaque_untextured(&mut body_part);
     body_part.prepare_bones(&mesh)?;
     let bindings = world_gpl::animation_bindings(body)?;
-    if reused.is_none() && name.starts_with("characters/") {
-        let json_len =
-            u32::from_le_bytes(mesh.get(12..16).context("short NPC GLB")?.try_into()?) as usize;
-        let gltf: serde_json::Value =
-            serde_json::from_slice(mesh.get(20..20 + json_len).context("short NPC GLB JSON")?)?;
-        let source_names = bindings
-            .iter()
-            .map(|(_, name)| name.clone())
-            .collect::<Vec<_>>();
-        body_part.secondary_motion = character_models::character_dynamics::bind(
+    if name.starts_with("characters/") {
+        body_part.secondary_motion = character_models::dynamics(
             name.strip_prefix("characters/").unwrap(),
-            &gltf,
-            &source_names,
+            &mesh,
+            &bindings,
             &body_part.bone_names,
         )?;
     }
     let mut clips = Vec::new();
     let mut unique = BTreeMap::<Vec<u8>, String>::new();
-    for clip in reused
-        .iter()
-        .flat_map(|model| &model.parts)
-        .flat_map(|part| &part.clips)
-    {
-        let bytes = fs::read(library.join(&clip.motion))?;
-        unique.insert(
-            character_models::motion_signature(&bytes)?,
-            clip.motion.clone(),
-        );
-    }
     let count = dol::u32(package, 0)? as usize;
     for index in 2..count {
         let Some(native) = field_core::optional_section(package, index)? else {
@@ -424,9 +291,7 @@ pub(crate) fn convert_package(
         let glb = world_motion::encode_bound(&expanded, &mesh, &bindings)
             .with_context(|| format!("model {name} motion slot {slot}"))?;
         let signature = character_models::motion_signature(&glb)?;
-        let path = if let Some(path) = unique.get(&signature) {
-            path.clone()
-        } else {
+        let path = output::shared_path(&mut unique, signature, |_| {
             let label = if battle {
                 resonance_content::battle_motion::name(slot).to_owned()
             } else {
@@ -437,16 +302,14 @@ pub(crate) fn convert_package(
                     _ => format!("motion-{slot}"),
                 }
             };
-            let path = write_shared(
+            write_shared(
                 library,
                 format!("{base}/animations/{label}.glb"),
                 glb,
                 shared,
-            )?;
-            unique.insert(signature, path.clone());
-            path
-        };
-        let mut binding = clip(path, slot);
+            )
+        })?;
+        let mut binding = clip(path, slot, None);
         if !body_part.secondary_motion.is_empty() {
             binding.pose_chains = character_models::pose_chains(
                 &expanded,
@@ -460,20 +323,10 @@ pub(crate) fn convert_package(
     }
     body_part.clips = clips.clone();
     let mut parts = vec![body_part];
-    if let Some(model) = &reused {
-        for mut part in model.parts.iter().skip(1).cloned() {
-            part.clips = clips.clone();
-            parts.push(part);
-        }
-    } else if let Some(outline) = field_core::optional_section(package, 1)? {
-        let own_palette = dol::u32(outline, 0)? != 0;
-        let normalized = if own_palette {
-            outline.to_vec()
-        } else {
-            world_gpl::with_primary_palette(body, outline)?
-        };
+    if let Some(outline) = field_core::optional_section(package, 1)? {
+        let (normalized, own_palette) = world_gpl::layered_model(body, outline)?;
         let (outline_mesh, part) = if own_palette {
-            textured_model(library, &base, "outline", &normalized, shared)
+            textured(&normalized, "outline", shared)
         } else {
             // An outline drawing the body's textures would need the same wrap.
             let scaled = |binding: &Option<resonance_content::TextureBinding>| {
@@ -503,7 +356,6 @@ pub(crate) fn convert_package(
             shared,
         )?;
         part.resource = 1;
-        part.outline_color = Some([0, 0, 0, 127]);
         if let Some(variant) = atlas_variant(&normalized)? {
             part.appearance = Some(AppearanceTextures {
                 eyes: None,
@@ -514,11 +366,7 @@ pub(crate) fn convert_package(
         }
         part.secondary_motion = parts[0].secondary_motion.clone();
         part.clips = clips;
-        for material in &mut part.materials {
-            material.cull = CullFace::Front;
-            material.blend = true;
-            material.draw_order += 65536;
-        }
+        world_gpl::outline(&mut part, 65536);
         parts.push(part);
     }
     let hidden_geometry = parts[0]
@@ -549,11 +397,14 @@ pub(crate) fn convert_package(
         None
     };
     let document = Model {
+        character: None,
+        native_resource,
+        service_motions: Default::default(),
         parts,
         collision,
         hidden_geometry,
     };
-    crate::output::json(&library.join(format!("{base}/model.json")), &document)
+    output::resource(library, &target.key()?, &document)
 }
 
 /// One named shared NPC/prop, without recooking the whole resource bank.
@@ -565,12 +416,14 @@ pub fn cook_field_npc_model(extracted: &Path, library: &Path, id: u32) -> Result
         !aliases.contains_key(&id),
         "NPC model {id} is an alias; cook its physical owner instead"
     );
-    let names: BTreeMap<u32, String> = serde_json::from_str(include_str!("mesh-model-names.json"))?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let bank = native_bank(extracted, &exe)?;
     let additions = npc_mappings(extracted)?;
-    let name = match names.get(&id) {
-        Some(name) => name.as_str(),
+    let name = match FieldModelId::try_from(id)
+        .ok()
+        .and_then(FieldModelId::resource_name)
+    {
+        Some(name) => name,
         None => match additions
             .get(&id)
             .context("NPC has no body; use its animation route")?
@@ -582,13 +435,7 @@ pub fn cook_field_npc_model(extracted: &Path, library: &Path, id: u32) -> Result
         },
     };
     let package = member(&bank, id)?;
-    let owners = npc_geometry_owners(extracted, &bank, &names)?;
-    let owner = body_pair(package)?
-        .and_then(|pair| owners.get(&pair))
-        .filter(|owner| {
-            owner.as_str() != name && library.join(format!("meshes/{owner}/model.json")).is_file()
-        });
-    convert_with_owner(library, id, name, package, owner.map(String::as_str))
+    convert(library, id, name, package)
 }
 
 /// Group one is the shared field-effect bank; group two is the NPC bank.
@@ -605,24 +452,11 @@ pub(crate) fn grouped_bank(extracted: &Path, exe: &[u8], group: u32) -> Result<V
 }
 
 pub(crate) fn grouped_member(bank: &[u8], id: u32) -> Result<&[u8]> {
-    let count = dol::u32(bank, 0)? as usize;
-    let index = (id & 0xffff) as usize;
-    ensure!(
-        index < count && 4 + count * 8 <= bank.len(),
-        "field model {id} exceeds its native bank"
-    );
-    let mut at = 4 + index * 8;
-    if dol::u32(bank, at + 4)? == 0 {
-        at = 4;
+    if let Some(member) = native_archive::group_member(bank, (id & 0xffff) as usize)? {
+        return Ok(member);
     }
-    let start = dol::u32(bank, at)? as usize;
-    let size = dol::u32(bank, at + 4)? as usize;
-    ensure!(
-        start >= 4 + count * 8 && size > 0,
-        "field model {id} has no native bank member"
-    );
-    bank.get(start..start + size)
-        .with_context(|| format!("field model {id} exceeds its native bank"))
+    native_archive::group_member(bank, 0)?
+        .with_context(|| format!("field model {id} has no native bank member"))
 }
 
 pub(crate) fn expanded_member(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -693,25 +527,27 @@ pub(crate) fn field_sources(
         .collect())
 }
 
-/// Publish every named shared field model from one native physical source.
-/// Alias IDs remain in meshes/mappings.json and do not duplicate media.
-pub fn cook_field_models(extracted: &Path, library: &Path) -> Result<()> {
-    let names: BTreeMap<u32, String> = serde_json::from_str(include_str!("mesh-model-names.json"))?;
+// These two field selectors use sym_corp.bin and minini.bin in the DOL's
+// standalone table. Other small field selectors resolve through MAP section 7.
+fn uses_standalone_model(id: u32) -> bool {
+    id == FieldModelId::EncounterSkullIselia.raw() || id == FieldModelId::Noishe.raw()
+}
+
+/// Publish each shared field model from its native source.
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let aliases: BTreeMap<u32, String> =
         serde_json::from_str(include_str!("mesh-model-aliases.json"))?;
-    let mut selected = names
-        .iter()
-        .filter(|(id, _)| {
-            (**id >> 16 <= 2 || service_source(**id).is_some()) && !aliases.contains_key(*id)
+    let mut selected = FieldModelId::ALL
+        .into_iter()
+        .filter(|id| {
+            (id.raw() >> 16 <= 2 || service_source(id.raw()).is_some())
+                && !aliases.contains_key(&id.raw())
         })
-        .filter(|(_, name)| !library.join(format!("meshes/{name}/model.json")).is_file())
-        .map(|(&id, name)| (id, name.clone()))
+        .filter_map(|id| id.resource_name().map(|name| (id.raw(), name.to_owned())))
         .collect::<BTreeMap<_, _>>();
     for (id, target) in npc_mappings(extracted)? {
         if let ModelTarget::Model(name) = target {
-            if !library.join(format!("meshes/{name}/model.json")).is_file() {
-                selected.insert(id, name);
-            }
+            selected.insert(id, name);
         }
     }
     if selected.is_empty() {
@@ -734,13 +570,8 @@ pub fn cook_field_models(extracted: &Path, library: &Path) -> Result<()> {
         .any(|id| *id >> 16 == 2)
         .then(|| native_bank(extracted, &exe))
         .transpose()?;
-    let mut geometry = npcs
-        .as_ref()
-        .map(|bank| npc_geometry_owners(extracted, bank, &names))
-        .transpose()?
-        .unwrap_or_default();
     let mut selected = selected.into_iter().collect::<Vec<_>>();
-    selected.sort_by_key(|(id, _)| (!names.contains_key(id), *id));
+    selected.sort_by_key(|(id, _)| (FieldModelId::try_from(*id).is_err(), *id));
     for (id, name) in selected {
         if service_source(id).is_some() {
             convert(library, id, &name, &service_package(extracted, &exe, id)?)
@@ -748,11 +579,10 @@ pub fn cook_field_models(extracted: &Path, library: &Path) -> Result<()> {
             continue;
         }
         let package = match id >> 16 {
-            0 => match fields.remove(&id) {
-                Some(package) => package,
-                None => standalone_package(extracted, &exe, id)
-                    .with_context(|| format!("field model {id} has no MAP or standalone source"))?,
-            },
+            0 if uses_standalone_model(id) => standalone_package(extracted, &exe, id)?,
+            0 => fields
+                .remove(&id)
+                .with_context(|| format!("field model {id} has no MAP source"))?,
             1 => expanded_member(grouped_member(
                 effects.as_deref().context("missing effect bank")?,
                 id,
@@ -760,22 +590,8 @@ pub fn cook_field_models(extracted: &Path, library: &Path) -> Result<()> {
             2 => member(npcs.as_deref().context("missing NPC bank")?, id)?.to_vec(),
             _ => unreachable!(),
         };
-        let pair = if id >> 16 == 2 {
-            body_pair(&package)?
-        } else {
-            None
-        };
-        let owner = pair
-            .as_ref()
-            .and_then(|pair| geometry.get(pair))
-            .filter(|owner| {
-                **owner != name && library.join(format!("meshes/{owner}/model.json")).is_file()
-            });
-        convert_with_owner(library, id, &name, &package, owner.map(String::as_str))
+        convert(library, id, &name, &package)
             .with_context(|| format!("convert shared field model {id} ({name})"))?;
-        if let Some(pair) = pair {
-            geometry.entry(pair).or_insert(name);
-        }
     }
     Ok(())
 }
@@ -891,20 +707,23 @@ pub fn cook_field_model(extracted: &Path, library: &Path, field_id: u32, id: u32
         (field_id as usize) < field_core::FIELD_COUNT,
         "field ID is outside native catalogue"
     );
-    let names: BTreeMap<u32, String> = serde_json::from_str(include_str!("mesh-model-names.json"))?;
-    let name = names.get(&id).context("unnamed field model")?;
+    ensure!(
+        FieldModelId::try_from(id).is_ok(),
+        "unknown native field model selector {id}"
+    );
+    let mappings = crate::mesh_mappings::mesh_mappings()?;
+    let target = mappings.0.get(&id).context("unnamed field model")?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
+    let publish = |package: &[u8]| convert_package(library, target, package, Some(id), false);
     if service_source(id).is_some() {
-        return convert(library, id, name, &service_package(extracted, &exe, id)?);
+        return publish(&service_package(extracted, &exe, id)?);
+    }
+    if uses_standalone_model(id) {
+        return publish(&standalone_package(extracted, &exe, id)?);
     }
     if id >> 16 == 1 {
         let bank = grouped_bank(extracted, &exe, 1)?;
-        return convert(
-            library,
-            id,
-            name,
-            &expanded_member(grouped_member(&bank, id)?)?,
-        );
+        return publish(&expanded_member(grouped_member(&bank, id)?)?);
     }
     ensure!(id <= u16::MAX as u32, "field model ID is too large");
     let rows = dol::slice(&exe, field_core::PHASES, field_core::FIELD_COUNT * 24)?;
@@ -912,13 +731,9 @@ pub fn cook_field_model(extracted: &Path, library: &Path, field_id: u32, id: u32
     let archive = field_core::native_archive(extracted, &exe, row, field_id as usize)?
         .context("field has no native archive")?;
     let bank = field_core::optional_section(&archive, 7)?.context("field has no model bank")?;
-    let package = field_model_entries(bank)?
+    let (_, package) = field_model_entries(bank)?
         .into_iter()
         .find(|&(resource, _)| u32::from(resource) == id)
-        .map(|(_, package)| package.to_vec());
-    let package = match package {
-        Some(package) => package,
-        None => standalone_package(extracted, &exe, id)?,
-    };
-    convert(library, id, name, &package)
+        .with_context(|| format!("field {field_id} has no model {id} in its MAP bank"))?;
+    publish(package)
 }
