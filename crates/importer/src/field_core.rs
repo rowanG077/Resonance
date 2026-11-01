@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::field::{CollisionGroup, collision_mesh, document::Collision};
 use std::{fs, path::Path};
 use symphonia_constants::FieldId;
-use symphonia_script::{Program, message, scenario};
 
 pub(crate) const PHASES: u32 = 0x801e4060;
 pub(crate) const FIELD_COUNT: usize = 547;
@@ -16,7 +15,8 @@ pub(crate) fn optional_section(bytes: &[u8], index: usize) -> Result<Option<&[u8
         "invalid field section table"
     );
     let table_end = 4 + count * 4;
-    let start = dol::u32(bytes, 4 + index * 4)? as usize;
+    let (offsets, _) = bytes[4..table_end].as_chunks::<4>();
+    let start = u32::from_be_bytes(offsets[index]) as usize;
     if start == 0 {
         return Ok(None);
     }
@@ -24,10 +24,9 @@ pub(crate) fn optional_section(bytes: &[u8], index: usize) -> Result<Option<&[u8
         start >= table_end && start < bytes.len(),
         "invalid field section offset"
     );
-    let end = (0..count)
-        .map(|slot| dol::u32(bytes, 4 + slot * 4).map(|at| at as usize))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
+    let end = offsets
+        .iter()
+        .map(|&offset| u32::from_be_bytes(offset) as usize)
         .filter(|&at| at > start && at <= bytes.len())
         .min()
         .unwrap_or(bytes.len());
@@ -153,8 +152,21 @@ pub(crate) fn collision_groups(bytes: &[u8], short_indices: bool) -> Result<Vec<
     Ok(groups)
 }
 
+pub(crate) fn collision(archive: &[u8]) -> Result<Collision> {
+    Ok(Collision {
+        ground: optional_section(archive, 4)?
+            .map(|bytes| collision_groups(bytes, false))
+            .transpose()?
+            .unwrap_or_default(),
+        regions: optional_section(archive, 5)?
+            .map(|bytes| collision_groups(bytes, false))
+            .transpose()?
+            .unwrap_or_default(),
+    })
+}
+
 /// `selected` converts one field for a focused check; `None` converts all fields.
-pub fn cook_field_core(extracted: &Path, library: &Path, selected: Option<u32>) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, selected: Option<u32>) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let phases = dol::slice(&exe, PHASES, FIELD_COUNT * 24)?;
     if let Some(id) = selected {
@@ -182,30 +194,16 @@ pub fn cook_field_core(extracted: &Path, library: &Path, selected: Option<u32>) 
         let native = section(&archive, 6).with_context(|| format!("field {id}"))?;
         let script = crate::field_gameplay::prepare(id, native)?;
         let script = script.as_ref();
-        let header =
-            scenario::parse_header(script).with_context(|| format!("field {id} script"))?;
-        Program::decode(script).with_context(|| format!("field {id} script"))?;
-        let messages = message::parse(
-            script
-                .get(header.auxiliary_offset()..)
-                .context("field message offset exceeds script")?,
-        )
-        .with_context(|| format!("field {id} messages"))?;
-        let base = library.join("fields").join(field_name(id));
-        crate::output::write(&base.join("scripts/scenario.ssb"), script)?;
-        if !messages.is_empty() {
-            crate::output::json(&base.join("messages.json"), &messages)?;
-        }
-        let collision = Collision {
-            ground: optional_section(&archive, 4)?
-                .map(|bytes| collision_groups(bytes, false))
-                .transpose()?
-                .unwrap_or_default(),
-            regions: optional_section(&archive, 5)?
-                .map(|bytes| collision_groups(bytes, false))
-                .transpose()?
-                .unwrap_or_default(),
-        };
+        let owner = format!("fields/{}", field_name(id));
+        crate::scripts::scenario(
+            extracted,
+            library,
+            &owner,
+            script,
+            symphonia_script_compiler::scenario::Context::FieldScene(u16::try_from(id)?),
+        )?;
+        let base = library.join(owner);
+        let collision = collision(&archive)?;
         if collision
             .ground
             .iter()

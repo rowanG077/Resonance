@@ -2,15 +2,15 @@
 use crate::{dol, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    foraging,
-    library::{FIELDS, Mappings},
+    field::document::{Definition, Key},
+    menu_data::FieldForaging,
+    resources::NativeBindings,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
 };
-use symphonia_constants::{FieldId, ItemId};
 
 const PHASES: u32 = 0x801e4060;
 const COUNT: usize = 547;
@@ -44,15 +44,6 @@ fn source_files(root: &Path) -> Result<BTreeSet<String>> {
     Ok(files)
 }
 
-fn field_name(id: u32) -> String {
-    u16::try_from(id)
-        .ok()
-        .and_then(|raw| FieldId::try_from(raw).ok())
-        .and_then(FieldId::resource_name)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("field-{id:04}"))
-}
-
 fn choices(selector: u8) -> Result<&'static [usize]> {
     Ok(match selector {
         0 => &[],
@@ -73,10 +64,13 @@ fn choices(selector: u8) -> Result<&'static [usize]> {
     })
 }
 
-fn convert(exe: &[u8], files: &BTreeSet<String>) -> Result<(Mappings, foraging::Document)> {
+fn convert(
+    exe: &[u8],
+    files: &BTreeSet<String>,
+) -> Result<(NativeBindings<Definition>, FieldForaging)> {
     let mut fields = BTreeMap::new();
     let mut names = BTreeSet::new();
-    let mut areas: BTreeMap<Vec<usize>, Vec<String>> = BTreeMap::new();
+    let mut selected_fields = BTreeMap::new();
     for (id, row) in dol::slice(exe, PHASES, COUNT * 24)?
         .chunks_exact(24)
         .enumerate()
@@ -96,18 +90,21 @@ fn convert(exe: &[u8], files: &BTreeSet<String>) -> Result<(Mappings, foraging::
         if !files.contains(&resource.to_ascii_lowercase()) {
             continue;
         }
-        let name = field_name(id as u32);
+        let name = crate::field_core::field_name(id);
         ensure!(names.insert(name.clone()), "duplicate field name {name}");
-        fields.insert(id as u32, name.clone());
+        let key = Key::new(format!("fields/{name}"))?;
+        fields.insert(id as u32, key.clone());
         let selected = choices(row[4] >> 4).with_context(|| format!("field {id}"))?;
         if !selected.is_empty() {
-            areas.entry(selected.to_vec()).or_default().push(name);
+            selected_fields.insert(
+                key,
+                selected
+                    .iter()
+                    .map(|&index| POOLS[index].0.to_owned())
+                    .collect(),
+            );
         }
     }
-    let items: BTreeMap<_, _> = ItemId::ALL
-        .iter()
-        .filter_map(|id| id.resource_name().map(|name| (id.raw(), name)))
-        .collect();
     let pools = POOLS
         .into_iter()
         .map(|(name, address, count)| {
@@ -115,48 +112,31 @@ fn convert(exe: &[u8], files: &BTreeSet<String>) -> Result<(Mappings, foraging::
                 .chunks_exact(2)
                 .map(|row| {
                     let id = dol::u16(row, 0)?;
-                    Ok(items
-                        .get(&id)
-                        .with_context(|| format!("unnamed forage item {id}"))?
-                        .to_string())
+                    crate::items::source_key(u32::from(id))
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok((name.to_owned(), values))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let areas = areas
-        .into_iter()
-        .map(|(selected, fields)| foraging::Area {
-            fields,
-            pools: selected
-                .into_iter()
-                .map(|index| POOLS[index].0.to_owned())
-                .collect(),
-        })
-        .collect();
-    Ok((Mappings::new(fields)?, foraging::Document { pools, areas }))
+    Ok((
+        NativeBindings::new(fields)?,
+        FieldForaging {
+            pools,
+            fields: selected_fields,
+        },
+    ))
 }
 
-pub fn cook_field_directory(root: &Path, library: &Path) -> Result<Vec<u32>> {
-    let mapping_path = library.join(FIELDS);
-    let forage_path = library.join(foraging::PATH);
+pub fn cook(root: &Path, library: &Path) -> Result<Vec<u32>> {
+    let mapping_path = library.join("bindings/fields.jsonc");
+    let forage_path = library.join("game/foraging.jsonc");
     let executable = root.join("disc1/sys/main.dol");
     let exe = fs::read(&executable)
         .with_context(|| format!("read GameCube executable {}", executable.display()))?;
     let files = source_files(root)?;
     let (mappings, foraging) = convert(&exe, &files)?;
     let selected = mappings.iter().map(|(id, _)| id).collect();
-    for (path, document) in [
-        (
-            &mapping_path,
-            resonance_asset_writer::json::encode(&mappings)?,
-        ),
-        (
-            &forage_path,
-            resonance_asset_writer::json::encode(&foraging)?,
-        ),
-    ] {
-        crate::output::write(&path, &document)?;
-    }
+    crate::output::json(&mapping_path, &mappings)?;
+    crate::output::json(&forage_path, &foraging)?;
     Ok(selected)
 }
