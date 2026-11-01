@@ -134,6 +134,36 @@ pub struct Session {
     field_departure: Option<FieldDeparture>,
 }
 impl Session {
+    pub fn change_language(&mut self, prepared: &super::Prepared) -> Result<()> {
+        let resources = &prepared.resources;
+        let menu = Arc::new(crate::menu::Resources {
+            session: resources
+                .session_data
+                .clone()
+                .context("world party data missing")?,
+            data: resources
+                .menu_data
+                .clone()
+                .context("world menu data missing")?,
+            files: prepared.files.clone(),
+        });
+        self.events
+            .change_language(prepared.program.clone(), resources.clone())?;
+        let assets = Arc::make_mut(&mut self.assets);
+        assets.files = prepared.files.clone();
+        assets.resources = resources.clone();
+        assets.program = prepared.program.clone();
+        assets.story_rules = prepared.story_rules.clone();
+        assets.landmarks = Arc::new(prepared.definition.landmarks.clone());
+        self.locations.definitions = assets.landmarks.clone();
+        self.locations.story_rules = assets.story_rules.clone();
+        self.skits.change_language(resources.skits.clone());
+        if let Some(active) = &mut self.menu {
+            active.change_language(menu);
+        }
+        Ok(())
+    }
+
     pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
         Self {
             events: self.events.fork_for_prediction(fork),
@@ -864,6 +894,7 @@ impl Session {
             }
             if menu.closed {
                 self.menu = None;
+                self.events.finish_script_scene()?;
                 self.events.world.input_enabled = true;
                 self.travel_audio(self.travel.state().mount)?;
             }

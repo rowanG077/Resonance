@@ -249,8 +249,38 @@ fn compass_steering_follows_camera_input_instead_of_accumulating() -> Result<()>
         rheairds_owned: true,
         landing_clear: true,
     };
-    let mut travel = Travel::new(state(Mount::Foot), parameters())?;
-    for steering in [0., 1., 1., -1., 0., 0.] {
+    let mut start = state(Mount::Foot);
+    start.camera_yaw = PI;
+    let mut travel = Travel::new(start, parameters())?;
+    for (steering, secondary, expected) in [
+        (0., [0., 0.], 0_f32),
+        (1., [0., 0.], 63.),
+        (1., [-1., 0.], 63.),
+        (-1., [0., 0.], -63.),
+        (-1., [0.5, 0.], 19.),
+        (1., [-0.5, 0.5], -19.),
+        (0., [0.25, 0.], 0.),
+        (0., [1., 0.], 63.),
+        (0., [0., 0.], 0.),
+    ] {
+        let previous = travel.state().camera_yaw;
+        travel.step(
+            Input {
+                rotate_camera: steering,
+                secondary,
+                ..Default::default()
+            },
+            &context,
+            &terrain,
+            &rules,
+        )?;
+        assert_eq!(travel.camera_turn_input(), expected);
+        let delta = travel.state().camera_yaw - previous;
+        assert!((delta - (expected * 0.01125).to_radians()).abs() < 1e-6);
+    }
+    // The stock input range never hits the one-sided cap.
+    Arc::make_mut(&mut travel.parameters).camera_turn_degrees = 0.02;
+    for (steering, degrees) in [(1., 1_f32), (-1., -1.26)] {
         let previous = travel.state().camera_yaw;
         travel.step(
             Input {
@@ -261,11 +291,43 @@ fn compass_steering_follows_camera_input_instead_of_accumulating() -> Result<()>
             &terrain,
             &rules,
         )?;
-        assert_eq!(
-            travel.camera_turn_input(),
-            steering * parameters().stick_maximum
-        );
-        assert_eq!(travel.state().camera_yaw == previous, steering == 0.);
+        assert!((travel.state().camera_yaw - previous - degrees.to_radians()).abs() < 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn both_shoulders_return_to_north_and_require_release_before_steering() -> Result<()> {
+    let terrain = terrain(TerrainSurface::Grassland);
+    let rules = rules();
+    let context = Context {
+        event_flags: &Default::default(),
+        rheairds_owned: true,
+        landing_clear: true,
+    };
+    for side in [-1_f32, 1.] {
+        let mut start = state(Mount::Foot);
+        start.camera_yaw = (side * 2.5_f32.to_radians()).rem_euclid(TAU);
+        let mut travel = Travel::new(start, parameters())?;
+        let mut step = |recenter_camera, rotate_camera| -> Result<f32> {
+            travel.step(
+                Input {
+                    recenter_camera,
+                    rotate_camera,
+                    ..Default::default()
+                },
+                &context,
+                &terrain,
+                &rules,
+            )?;
+            Ok(travel.state().camera_yaw)
+        };
+        let expected = (side * 1_f32.to_radians()).rem_euclid(TAU);
+        assert!((step(true, 0.)? - expected).abs() < 1e-6);
+        assert_eq!(step(false, 1.)?, 0.);
+        assert_eq!(step(false, 1.)?, 0.);
+        assert_eq!(step(false, 0.)?, 0.);
+        assert!(step(false, 1.)? > 0.);
     }
     Ok(())
 }

@@ -99,8 +99,12 @@ pub struct MovementParameters {
     pub lift_step: f32,
     pub minimum_lift_step: f32,
     pub descent_easing_height: f32,
+    /// Controller units at full camera stick deflection or a shoulder press.
+    pub camera_input_maximum: f32,
     /// Degrees per unit of camera rotation input.
     pub camera_turn_degrees: f32,
+    /// Radians per tick when returning the view to north.
+    pub camera_recenter_step: f32,
     pub collision: CollisionSettings,
     /// Native scene-transfer precision, in steps per radian.
     pub heading_quantization: f32,
@@ -132,7 +136,9 @@ impl MovementParameters {
             self.lift_step,
             self.minimum_lift_step,
             self.descent_easing_height,
+            self.camera_input_maximum,
             self.camera_turn_degrees,
+            self.camera_recenter_step,
             self.heading_quantization,
             self.camera_yaw_quantization,
         ];

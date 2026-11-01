@@ -16,8 +16,8 @@ pub struct Prepared {
     pub definition: Arc<Package>,
     pub files: Arc<Files>,
     pub resources: Arc<ResourceLibrary>,
-    program: Arc<Program>,
-    story_rules: Arc<super::scripts::Rules>,
+    pub(super) program: Arc<Program>,
+    pub(super) story_rules: Arc<super::scripts::Rules>,
 }
 
 impl Prepared {
