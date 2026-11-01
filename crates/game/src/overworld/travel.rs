@@ -37,10 +37,31 @@ pub struct Input {
     /// Shoulder controls rotate the camera on foot and steer a vehicle when
     /// the primary stick is centered horizontally.
     pub rotate_camera: f32,
+    /// Holding both shoulders returns the camera to north.
+    pub recenter_camera: bool,
     pub toggle_perspective: bool,
     pub cycle_map: bool,
 }
 impl Input {
+    fn camera_input(self, maximum: f32) -> f32 {
+        // Round each axis down in steps of 1/72. The 80-unit input bias
+        // offsets part of the 128-unit dead zone, leaving 48 to remove
+        // before halving the remaining travel.
+        let [x, y] = self.secondary.map(|axis| {
+            let scaled = (axis * 72.).floor() * (maximum * 2. + 48.) / 72.;
+            scaled.signum() * ((scaled.abs() - 48.).max(0.) / 2.).trunc()
+        });
+        // The left shoulder supplies X only when centered. The right
+        // shoulder is checked after X, and only when Y is centered.
+        if self.rotate_camera > 0. && y == 0. {
+            maximum
+        } else if self.rotate_camera < 0. && x == 0. {
+            -maximum
+        } else {
+            x
+        }
+    }
+
     pub(super) fn validate(self) -> Result<()> {
         ensure!(
             self.stick
@@ -117,6 +138,8 @@ pub struct Travel {
     camera_distance: f32,
     enemy_radius: f32,
     camera_turn_input: f32,
+    recentering: bool,
+    shoulders_locked: bool,
     map_opacity: [u8; 2],
     stick_divisor: f32,
     speed: f32,
@@ -147,6 +170,8 @@ impl Travel {
             next_animation: 1,
             camera_distance,
             camera_turn_input: 0.,
+            recentering: false,
+            shoulders_locked: false,
             stick_divisor,
             speed: 0.,
             vehicle_speed: 0.,
@@ -385,6 +410,11 @@ impl Travel {
                 (distances[1] - distances[0]) / p.zoom_transition_ticks,
             );
         }
+        // A two-shoulder press starts a turn that finishes even on release.
+        // Ignore a remaining shoulder until both buttons have been released.
+        self.recentering |= input.recenter_camera;
+        self.shoulders_locked =
+            input.recenter_camera || (self.shoulders_locked && input.rotate_camera != 0.);
         let camera_input = if matches!(self.state.mount, Mount::Foot | Mount::Noishe) {
             let [x, y] = input.stick;
             self.speed = (x.hypot(y).min(1.) * p.stick_maximum) / self.stick_divisor;
@@ -394,7 +424,11 @@ impl Travel {
             if self.speed > 0. {
                 self.state.heading = (x.atan2(-y) - self.state.camera_yaw).rem_euclid(TAU);
             }
-            input.rotate_camera * p.stick_maximum + input.secondary[0] * p.stick_maximum
+            if self.shoulders_locked {
+                0.
+            } else {
+                input.camera_input(p.camera_input_maximum)
+            }
         } else {
             self.state.heading = (PI - self.state.camera_yaw).rem_euclid(TAU);
             self.vehicle_motion(input);
@@ -414,9 +448,17 @@ impl Travel {
         }
         self.state.position = self.state.position.translated(delta)?;
         self.camera_turn_input = camera_input;
-        self.state.camera_yaw = (self.state.camera_yaw
-            + camera_input * self.parameters.camera_turn_degrees.to_radians())
-        .rem_euclid(TAU);
+        let yaw = &mut self.state.camera_yaw;
+        if self.recentering {
+            let north = if *yaw < PI { 0. } else { TAU };
+            *yaw = approach(*yaw, north, self.parameters.camera_recenter_step).rem_euclid(TAU);
+            self.recentering = *yaw != 0.;
+        }
+        if !self.recentering {
+            // Only positive turns are capped at one degree per update.
+            let degrees = (camera_input * self.parameters.camera_turn_degrees).min(1.);
+            *yaw = (*yaw + degrees.to_radians()).rem_euclid(TAU);
+        }
         if !is_airborne(self.state.mount) {
             self.state.altitude = self.state.position.map()[2];
         }
@@ -691,7 +733,7 @@ impl Travel {
             (self.vehicle_speed - acceleration).max(0.)
         };
         self.speed = 0.;
-        let steering = if input.stick[0] == 0. {
+        let steering = if input.stick[0] == 0. && !self.shoulders_locked {
             input.rotate_camera
         } else {
             input.stick[0]

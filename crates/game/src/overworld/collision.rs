@@ -296,8 +296,8 @@ impl Query<'_> {
                 self.origin[1] + delta[1],
                 self.origin[2],
             ];
-            if self.clear_at(trial, mode)
-                && let Some(face) = self.face(trial, mode)
+            if let Some(face) = self.face(trial, mode)
+                && (self.clear_at(trial, mode) || self.can_step_inland(trial, delta, mode))
             {
                 let surface = face.ground(trial);
                 let [nx, ny, nz] = surface.normal;
@@ -325,6 +325,18 @@ impl Query<'_> {
             surface: None,
             slope: [0.; 3],
         })
+    }
+
+    // At some exits (e.g. Ozette) the center is on land but a corner hangs
+    // over the bank. Check a full 30 Hz stride for clearance while moving
+    // just one 60 Hz step. Never extend the probe from a valid footprint.
+    fn can_step_inland(&self, trial: [f32; 3], delta: [f32; 2], mode: Mode) -> bool {
+        let next = [trial[0] + delta[0], trial[1] + delta[1], trial[2]];
+        mode == Mode::Ground
+            && !self.has_clearance(mode)
+            && self.surface(mode).is_some()
+            && self.face(next, mode).is_some()
+            && self.clear_at(next, mode)
     }
 }
 #[derive(Debug, Clone, Copy)]
