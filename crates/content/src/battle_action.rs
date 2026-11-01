@@ -275,6 +275,20 @@ pub enum TargetPolicy {
     NearestIncapacitated,
 }
 
+impl TargetPolicy {
+    /// Party strategy slots in the order used by saves and the menu.
+    pub const PARTY: [Self; 8] = [
+        Self::Nearest,
+        Self::Farthest,
+        Self::Leader,
+        Self::Spread,
+        Self::Flying,
+        Self::Casting,
+        Self::LowestHp,
+        Self::Protect,
+    ];
+}
+
 impl TryFrom<u8> for TargetPolicy {
     type Error = anyhow::Error;
 
