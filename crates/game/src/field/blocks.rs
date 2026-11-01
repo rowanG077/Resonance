@@ -82,17 +82,17 @@ pub(super) struct Blocks {
 }
 impl Blocks {
     pub fn settle(&mut self, world: &mut GameWorld, mesh: &WalkMesh) {
-        mesh.with_actors(world.actors.values())
-            .settle_scenery(world, self.moving());
+        // A push can move other blocks through the room script. Check support
+        // between cells so a linked block crossing a pit finishes the same step.
+        if !matches!(
+            self.grip.as_ref().map(|g| &g.phase),
+            Some(Phase::Moving { .. })
+        ) {
+            mesh.with_world_actors(world).settle_scenery(world);
+        }
     }
     pub fn active(&self) -> bool {
         self.grip.is_some()
-    }
-    pub fn moving(&self) -> Option<i32> {
-        self.grip
-            .as_ref()
-            .filter(|g| matches!(g.phase, Phase::Moving { .. }))
-            .map(|g| g.block)
     }
     pub fn target(world: &GameWorld) -> Option<i32> {
         let player = world.actors.get(&world.controlled_actor)?;
@@ -113,7 +113,7 @@ impl Blocks {
         if !self.active() && (!events.player_has_control() || !input.pressed(Button::Accept)) {
             return Ok(());
         }
-        let mesh = &mesh.with_actors(events.world.actors.values());
+        let mesh = &mesh.with_world_actors(&events.world);
         if self.grip.is_none() {
             let world = &events.world;
             if !world.input_enabled || world.mapped_input_disabled || !input.pressed(Button::Accept)
@@ -187,7 +187,7 @@ impl Blocks {
         let release = !valid
             || world.mapped_input_disabled
             || (holding && !world.input.held.contains(Button::Accept));
-        let holding_mesh = (holding && !release).then(|| mesh.with_actors(world.actors.values()));
+        let holding_mesh = (holding && !release).then(|| mesh.with_world_actors(world));
         if release
             || holding_mesh
                 .as_ref()
@@ -613,7 +613,7 @@ mod tests {
             hold_cell(&mut events, &mesh, &mut blocks, [0., 1.]);
             assert_eq!(events.world.actors[&2].position, [0.; 3]);
             let world = &events.world;
-            assert!(!mesh.with_actors(world.actors.values()).can_move_block(
+            assert!(!mesh.with_world_actors(world).can_move_block(
                 &world.actors[&2],
                 &world.actors[&1],
                 [CELL, 0.],
@@ -809,14 +809,14 @@ mod tests {
             blocks.settle(&mut events.world, &mesh);
             assert_eq!(events.world.actors[&3].position[2], 150.);
             assert!(
-                mesh.with_actors(events.world.actors.values())
+                mesh.with_world_actors(&events.world)
                     .block_supported(&events.world.actors[&3])
             );
             events.world.actors.get_mut(&2).unwrap().model_collision = None;
             events.world.actors.get_mut(&3).unwrap().position[2] = plane;
             assert!(
                 !mesh
-                    .with_actors(events.world.actors.values())
+                    .with_world_actors(&events.world)
                     .block_supported(&events.world.actors[&3])
             );
             blocks.settle(&mut events.world, &mesh);
