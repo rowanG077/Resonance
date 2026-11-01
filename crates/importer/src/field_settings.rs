@@ -1,5 +1,5 @@
 //! Shared field effects from the executable's small sprite tables and native TPLs.
-use crate::{compression, dol, menu_sprites, text};
+use crate::{compression, dol, menu_sprites, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     effect::{
@@ -288,7 +288,7 @@ fn environment() -> Result<EnvironmentDefaults> {
     }))?)
 }
 
-pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let extracted = &root.join("disc1");
     let exe = fs::read(extracted.join("sys/main.dol"))?;
     let effects = source(extracted, &exe, 0x8017a568)?;
@@ -306,11 +306,11 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
         ("lightning-and-flames", 7),
         ("flashback-mask", 8),
     ] {
-        crate::output::write(&library.join(&path(role)), &image(&effects, index)?)?;
+        output::write(&library.join(&path(role)), &image(&effects, index)?)?;
     }
-    crate::output::write(&library.join(&path("status")), &image(&status, 0)?)?;
-    crate::output::write(&library.join(&path("dust")), &image(&sand, 0)?)?;
-    crate::output::write(&library.join(&path("toon-ramp")), &toon_image(&toon)?)?;
+    output::write(&library.join(&path("status")), &image(&status, 0)?)?;
+    output::write(&library.join(&path("dust")), &image(&sand, 0)?)?;
+    output::write(&library.join(&path("toon-ramp")), &toon_image(&toon)?)?;
     let palette = palette(&exe)?;
     let mut sprites = BTreeMap::new();
     for id in effect::sprite::all() {
@@ -369,5 +369,5 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
         save_point: save_point(&exe)?,
         environment: environment()?,
     };
-    crate::output::json(&library.join("fields/settings.json"), &settings)
+    output::json(&library.join("fields/settings.jsonc"), &settings)
 }
