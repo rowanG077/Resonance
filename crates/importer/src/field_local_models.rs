@@ -1,4 +1,5 @@
 //! Field-owned actor packages, directly from native MAP sections.
+use crate::output::{self, clip};
 use crate::{
     character_models, compression, dol, field_actors, field_core, field_npc_models, mesh_mappings,
     shared_animations, world_gpl, world_motion, world_texture,
@@ -6,17 +7,17 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use resonance_asset_writer::gpu;
 use resonance_content::{
-    AppearanceTextures, CullFace, SceneClip, SceneImage,
+    AppearanceTextures, SceneImage,
     field::{
         ModelCollision, collision_mesh,
         document::{Actor, Model},
     },
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 const LOCAL_BASE: u32 = 0xffee_0000;
 
-pub(crate) fn local_motion_sections(archive: &[u8]) -> Result<Vec<usize>> {
+pub(crate) fn local_motion_sections(archive: &[u8]) -> Result<Vec<(usize, &[u8])>> {
     let count = dol::u32(archive, 0)? as usize;
     let mut sections = Vec::new();
     for section in 16..count {
@@ -24,14 +25,14 @@ pub(crate) fn local_motion_sections(archive: &[u8]) -> Result<Vec<usize>> {
             continue;
         };
         if bytes.len() >= 36 && dol::u32(bytes, 0)? == 0x007b_7960 {
-            sections.push(section - 16);
+            sections.push((section - 16, bytes));
         }
     }
     Ok(sections)
 }
 
 /// Bind each local resource to a field-owned definition decoded from its own slot.
-pub(crate) fn local_models(id: u32, archive: &[u8]) -> Result<Vec<(usize, Actor)>> {
+pub(crate) fn local_models(id: u32, archive: &[u8]) -> Result<Vec<(usize, u32, Actor)>> {
     let root = format!("fields/{}", field_core::field_name(id as usize));
     let mut models = Vec::new();
     for section in 16..dol::u32(archive, 0)? as usize {
@@ -45,11 +46,14 @@ pub(crate) fn local_models(id: u32, archive: &[u8]) -> Result<Vec<(usize, Actor)
         if dol::u32(package, 0)? != 31 && !world_gpl::is_model(package) {
             continue;
         }
-        let model = format!("{root}/models/unidentified-{}.json", section - 15);
+        let model = resonance_content::field::document::ModelKey::new(format!(
+            "models/field/{root}/unidentified-{}",
+            section - 15
+        ))?;
         models.push((
             section,
+            resource,
             Actor {
-                resource,
                 model,
                 hidden_geometry: None,
             },
@@ -58,21 +62,11 @@ pub(crate) fn local_models(id: u32, archive: &[u8]) -> Result<Vec<(usize, Actor)
     Ok(models)
 }
 
-fn clip(motion: String, slot: u16, bank: Option<u32>) -> SceneClip {
-    SceneClip {
-        motion,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: bank,
-        pose_chains: Vec::new(),
-    }
-}
-
 fn shared_clips(
     extracted: &Path,
     library: &Path,
-    field_id: u32,
+    source: (&[u8], &[u8]),
+    mappings: &shared_animations::BankMappings,
     banks: &BTreeMap<u32, String>,
 ) -> Result<
     Vec<(
@@ -88,7 +82,7 @@ fn shared_clips(
     let party = [
         "lloyd", "colette", "genis", "raine", "sheena", "zelos", "presea", "regal", "kratos",
     ];
-    let mappings = mesh_mappings::mesh_mappings()?;
+    let models = mesh_mappings::mesh_mappings()?;
     let mut npc_ids = BTreeMap::new();
     for name in banks.values() {
         if !name.starts_with("characters/") {
@@ -100,7 +94,7 @@ fn shared_clips(
             .context("field animation has no owner")?;
         if !party.contains(&owner) {
             let target = format!("characters/{owner}");
-            let id = mappings
+            let id = models
                 .0
                 .iter()
                 .find(|(_, model)| model.name() == target)
@@ -118,12 +112,7 @@ fn shared_clips(
             .collect::<Vec<_>>(),
     )?;
     let embedded = if npc_ids.values().any(|id| *id <= u16::MAX as u32) {
-        let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-        let rows = dol::slice(&exe, field_core::PHASES, field_core::FIELD_COUNT * 24)?;
-        let row = &rows[field_id as usize * 24..field_id as usize * 24 + 24];
-        let archive = field_core::native_archive(extracted, &exe, row, field_id as usize)?
-            .context("field animation owner has no native archive")?;
-        field_core::optional_section(&archive, 7)?
+        field_core::optional_section(source.1, 7)?
             .map(field_npc_models::field_model_entries)
             .transpose()?
             .unwrap_or_default()
@@ -178,7 +167,7 @@ fn shared_clips(
                 .split('/')
                 .nth(1)
                 .context("field animation has no owner")?;
-            let native = shared_animations::read_bank(extracted, Some(field_id), *id)?;
+            let native = shared_animations::read_bank(extracted, Some(source), *id)?;
             let joints = crate::field_bank_bindings::source_tracks(&native)?;
             let empty = Vec::new();
             let rig = rigs.get(owner).unwrap_or(&empty);
@@ -188,12 +177,7 @@ fn shared_clips(
                 world_motion::shared_track_names(&native, rig)
                     .with_context(|| format!("field animation {id} {name}"))?
             };
-            Ok((
-                *id,
-                shared_animations::mapped_motion_path(library, *id)?,
-                joints,
-                labels,
-            ))
+            Ok((*id, mappings.read(library)?.motion(*id)?, joints, labels))
         })
         .collect()
 }
@@ -256,8 +240,13 @@ struct ModelOutput<'a> {
 
 impl ModelOutput<'_> {
     fn write(&self, suffix: &str, bytes: &[u8]) -> Result<String> {
-        let path = format!("{}{suffix}", self.base);
-        crate::output::write(&self.library.join(&path), bytes)?;
+        let leaf = if suffix.starts_with('.') {
+            format!("body{suffix}")
+        } else {
+            suffix.trim_start_matches('-').to_owned()
+        };
+        let path = format!("{}/{leaf}", self.base);
+        output::write(&self.library.join(&path), bytes)?;
         Ok(path)
     }
 
@@ -267,18 +256,18 @@ impl ModelOutput<'_> {
         pixels: &[resonance_asset_writer::texture::Pixels],
         suffix: &str,
     ) -> Result<String> {
-        let key = world_texture::texture_key(pixels);
-        if let Some(path) = textures.get(&key) {
-            return Ok(path.clone());
-        }
-        let encoded = gpu::encode(pixels).with_context(|| format!("{}{suffix}", self.base))?;
-        let path = self.write(suffix, &encoded)?;
-        textures.insert(key, path.clone());
-        Ok(path)
+        output::shared_path(textures, world_texture::texture_key(pixels), |_| {
+            let encoded = gpu::encode(pixels).with_context(|| format!("{}{suffix}", self.base))?;
+            self.write(suffix, &encoded)
+        })
     }
 
     fn model(&self, model: &Model) -> Result<()> {
-        crate::output::json(&self.library.join(format!("{}.json", self.base)), model)
+        output::resource(
+            self.library,
+            &resonance_content::field::document::ModelKey::new(self.base)?,
+            model,
+        )
     }
 }
 
@@ -292,13 +281,14 @@ fn convert(
         Vec<crate::field_bank_bindings::Track>,
         BTreeMap<u16, String>,
     )],
-    local_motions: &[usize],
+    local_motions: &[(usize, &[u8])],
     output: ModelOutput<'_>,
-    motions: &mut BTreeMap<Vec<u8>, String>,
-    textures: &mut BTreeMap<[u8; 32], String>,
 ) -> Result<()> {
+    let mut own_motions = BTreeMap::<Vec<u8>, String>::new();
+    let mut own_textures = BTreeMap::new();
+    let motions = &mut own_motions;
+    let textures = &mut own_textures;
     let native = field_core::optional_section(archive, section)?.context("local actor missing")?;
-    let base = output.base;
     let bare = world_gpl::is_model(native);
     if bare && !bare_local_model(native)? {
         let palette = if section + 1 < dol::u32(archive, 0)? as usize {
@@ -328,39 +318,20 @@ fn convert(
         normalized[..4].copy_from_slice(&(end as u32).to_be_bytes());
     }
     let body = normalized.as_slice();
-    let mut paths = Vec::new();
-    let mut alpha = Vec::new();
-    let mut images = Vec::new();
-    let mut sizes = Vec::new();
-    if start != 0 {
+    let palette = if start != 0 {
         let tpl = body.get(start..end).context("local palette exceeds body")?;
         ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "local body lacks TPL");
-        for index in 0..dol::u32(tpl, 4)? as usize {
-            let pixels = world_texture::tpl_pixels(tpl, index, 0, false, true)?;
-            alpha.push(world_texture::has_alpha(&pixels[0].rgba));
-            sizes.push([pixels[0].width, pixels[0].height]);
-            paths.push(format!("{base}-texture-{}.ktx2", index + 1));
-            images.push(pixels);
-        }
-    }
-    let (mut mesh, mut part) = world_gpl::static_model(body, paths.clone(), alpha)
-        .with_context(|| format!("local actor section {section}"))?;
-    let wrapped = world_gpl::console_wrap(&mut mesh, &mut part, &sizes)
-        .with_context(|| format!("local actor section {section} textures"))?;
-    for (index, mut pixels) in images.into_iter().enumerate() {
-        if wrapped[index] != [false; 2] {
-            pixels = resonance_asset_writer::texture::console_wrapped(&pixels, wrapped[index]);
-        }
-        paths[index] =
-            output.texture(textures, &pixels, &format!("-texture-{}.ktx2", index + 1))?;
-    }
-    part.textures = paths.clone();
+        Some(tpl)
+    } else {
+        None
+    };
+    let (mesh, mut part) = field_npc_models::textured_model(body, palette, |index, pixels| {
+        output.texture(textures, pixels, &format!("-texture-{}.ktx2", index + 1))
+    })
+    .with_context(|| format!("local actor section {section}"))?;
+    let paths = part.textures.clone();
     if start == 0 {
-        for material in &mut part.materials {
-            if material.color.is_none() && material.multiply.is_none() {
-                material.blend = false;
-            }
-        }
+        world_gpl::opaque_untextured(&mut part);
     }
     part.mesh = output.write(".glb", &mesh)?;
     let bindings = world_gpl::animation_bindings(body)?;
@@ -380,25 +351,17 @@ fn convert(
             continue;
         }
         let slot = u16::try_from(4 + index * 4)?;
-        let expanded = if dol::u32(native, 0)? == 0x007b_7960 {
-            native.to_vec()
-        } else {
-            compression::decode(native)?
-        };
+        let expanded = world_motion::expand(native)?;
         let motion = world_motion::encode_bound(&expanded, &mesh, &bindings)
             .with_context(|| format!("local actor {section} motion {slot}"))?;
-        let path = if let Some(path) = motions.get(&motion) {
-            path.clone()
-        } else {
+        let path = output::shared_path(motions, motion, |motion| {
             let label = if slot == 12 {
                 "idle".to_owned()
             } else {
                 format!("motion-{slot}")
             };
-            let path = output.write(&format!("-{label}.glb"), &motion)?;
-            motions.insert(motion, path.clone());
-            path
-        };
+            output.write(&format!("-{label}.glb"), motion)
+        })?;
         part.clips.push(clip(path, slot, None));
     }
     for (id, path, joints, rig) in shared {
@@ -406,11 +369,8 @@ fn convert(
         binding.joints = shared_joint_map(&bindings, &target, joints, rig).into();
         part.clips.push(binding);
     }
-    for &index in local_motions {
-        let motion = field_core::optional_section(archive, 16 + index)?
-            .context("field local motion is missing")?;
-        let joints = world_motion::indexed_joints(motion)?;
-        let source_names = world_motion::indexed_track_names(motion)?;
+    for &(index, motion) in local_motions {
+        let source_names = world_motion::Decoded::read(motion)?.indexed_track_names();
         let mut binding = clip(
             format!("{root}/animations/local-motion-{index}.glb"),
             12,
@@ -418,17 +378,8 @@ fn convert(
         );
         binding.joints = bindings
             .iter()
-            .filter(|(id, _)| joints.binary_search(id).is_ok())
             .filter_map(|(id, _)| {
-                Some((
-                    target.get(id)?.clone(),
-                    Some(
-                        source_names
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_else(|| format!("joint-{id}")),
-                    ),
-                ))
+                Some((target.get(id)?.clone(), Some(source_names.get(id)?.clone())))
             })
             .collect::<BTreeMap<_, _>>()
             .into();
@@ -473,11 +424,7 @@ fn convert(
                 variant: None,
                 costume: None,
             });
-            for material in &mut part.materials {
-                if material.color.is_none() && material.multiply.is_none() {
-                    material.blend = false;
-                }
-            }
+            world_gpl::opaque_untextured(&mut part);
         }
         part.bone_names
             .iter()
@@ -487,12 +434,7 @@ fn convert(
     };
     let mut parts = vec![part];
     if let Some(outline) = outline {
-        let own_palette = dol::u32(outline, 0)? != 0;
-        let normalized = if own_palette {
-            outline.to_vec()
-        } else {
-            world_gpl::with_primary_palette(body, outline)?
-        };
+        let (normalized, own_palette) = world_gpl::layered_model(body, outline)?;
         let outline_paths = if own_palette {
             let tpl = world_texture::model_palette(&normalized)?;
             let mut outline_paths = Vec::new();
@@ -515,16 +457,14 @@ fn convert(
         )?;
         part.mesh = output.write("-part-1.glb", &outline_mesh)?;
         part.resource = 1;
-        part.outline_color = Some([0, 0, 0, 127]);
         part.clips = parts[0].clips.clone();
-        for material in &mut part.materials {
-            material.cull = CullFace::Front;
-            material.blend = true;
-            material.draw_order += 65536;
-        }
+        world_gpl::outline(&mut part, 65536);
         parts.push(part);
     }
     let model = Model {
+        character: None,
+        native_resource: None,
+        service_motions: Default::default(),
         parts,
         collision,
         hidden_geometry,
@@ -547,29 +487,33 @@ fn bare_local_model(bytes: &[u8]) -> Result<bool> {
 }
 
 /// Convert a field's native local actor packages.
-pub fn cook_field_local_models(extracted: &Path, library: &Path, id: u32) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, id: u32) -> Result<()> {
     let (exe, archive) = field_core::read(extracted, id)?;
-    let banks = field_actors::animation_banks(extracted, &exe, &archive)?;
-    cook_local_models(extracted, library, id, &archive, &banks)
+    let banks = field_actors::Resources::read(&archive, true)?.animation_banks(extracted, &exe)?;
+    cook_local_models(
+        extracted,
+        library,
+        id,
+        (&exe, &archive),
+        &banks,
+        &Default::default(),
+    )
 }
 
 pub(crate) fn cook_local_models(
     extracted: &Path,
     library: &Path,
     id: u32,
-    archive: &[u8],
+    source: (&[u8], &[u8]),
     banks: &BTreeMap<u32, String>,
+    mappings: &shared_animations::BankMappings,
 ) -> Result<()> {
+    let (_, archive) = source;
     let root = format!("fields/{}", field_core::field_name(id as usize));
-    let shared = shared_clips(extracted, library, id, banks)?;
+    let shared = shared_clips(extracted, library, source, mappings, banks)?;
     let local_motions = local_motion_sections(archive)?;
-    let mut motions = BTreeMap::new();
-    let mut textures = BTreeMap::new();
-    for (section, actor) in local_models(id, archive)? {
-        let base = actor
-            .model
-            .strip_suffix(".json")
-            .context("local model lacks .json")?;
+    for (section, _, actor) in local_models(id, archive)? {
+        let base = actor.model.as_str();
         convert(
             archive,
             &root,
@@ -577,8 +521,6 @@ pub(crate) fn cook_local_models(
             &shared,
             &local_motions,
             ModelOutput { library, base },
-            &mut motions,
-            &mut textures,
         )?;
     }
     Ok(())
@@ -603,6 +545,9 @@ fn cook_separate_palette(archive: &[u8], section: usize, output: ModelOutput<'_>
     let (mesh, mut part) = world_gpl::static_model(&body, vec![texture_path], vec![transparent])?;
     part.mesh = output.write(".glb", &mesh)?;
     output.model(&Model {
+        character: None,
+        native_resource: None,
+        service_motions: Default::default(),
         parts: vec![part],
         collision: None,
         hidden_geometry: Vec::new(),
@@ -636,6 +581,9 @@ fn cook_scene_capture(archive: &[u8], section: usize, output: ModelOutput<'_>) -
     material.blend = false;
     part.mesh = output.write(".glb", &mesh)?;
     output.model(&Model {
+        character: None,
+        native_resource: None,
+        service_motions: Default::default(),
         parts: vec![part],
         collision: None,
         hidden_geometry: Vec::new(),
