@@ -11,7 +11,7 @@ const IMAGES: [&str; 4] = [
     "ui/boot/licensed-by-nintendo.ktx2",
 ];
 
-pub fn cook_boot(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let source = fs::read(extracted.join("disc1/files/boot.tpl"))?;
     ensure!(
         crate::dol::u32(&source, 4)? == 4,
@@ -23,15 +23,11 @@ pub fn cook_boot(extracted: &Path, library: &Path) -> Result<()> {
     for (index, path) in IMAGES.into_iter().enumerate() {
         let (width, height, rgba) = menu_sprites::decode_image(&source, index)?;
         backgrounds[index].copy_from_slice(&rgba[..3]);
-        // Two logos are 379 pixels wide; a transparent column completes their blocks.
-        let mut logo = resonance_asset_writer::texture::Pixels {
-            width,
-            height,
-            rgba,
-        };
-        logo.pad_to_blocks();
-        sizes[index] = [logo.width, logo.height];
-        images.push((path, resonance_asset_writer::gpu::encode(&[logo])?));
+        sizes[index] = [width, height];
+        images.push((
+            path,
+            resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?,
+        ));
     }
     let sequence = BootAssets(
         [
@@ -52,11 +48,14 @@ pub fn cook_boot(extracted: &Path, library: &Path) -> Result<()> {
         .collect(),
     );
     sequence.duration()?;
-    for (path, bytes) in images {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    let output = library.join("ui/boot/sequence.json");
-    crate::output::json(&output, &sequence)?;
-    Ok(())
+    images.push((
+        "ui/boot/sequence.jsonc",
+        resonance_asset_writer::json::encode(&sequence)?,
+    ));
+    crate::output::clear_scopes(
+        library,
+        &[extracted],
+        &[crate::output::Scope::Tree("ui/boot")],
+    )?;
+    crate::output::write_files(library, images)
 }

@@ -1,11 +1,18 @@
 //! GameCube dialogue glyphs and story captions into their final editable assets.
-use crate::{dol, native_archive, text, world_texture};
+use crate::{
+    dol, native_archive, text,
+    world_texture::{self, rgb5a3},
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::font::{
     BitmapFont, DialogueArt, Glyph, MovieSubtitles, SelectionArt, SubtitleCue, SubtitleLine,
     UiTexture,
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 const FONT_FILE: u32 = 0x8017_cc00;
 const PALETTE: u32 = 0x801f_88a0;
@@ -40,24 +47,6 @@ fn advance(exe: &[u8], code: u16) -> Result<u32> {
     let index = usize::from((code >> 8) - 0x81) * 192 + usize::from(code & 255) - 64;
     let width = dol::slice(exe, ADVANCES, 288)?[index];
     Ok(if width == 0 { 24 } else { u32::from(width) })
-}
-
-fn rgb5a3(value: u16) -> [u8; 4] {
-    if value & 0x8000 != 0 {
-        let channel = |shift| {
-            let v = ((value >> shift) & 31u16) as u8;
-            (v << 3) | (v >> 2)
-        };
-        [channel(10), channel(5), channel(0), 255]
-    } else {
-        let alpha = ((value >> 12) & 7) as u8;
-        [
-            ((value >> 8) & 15) as u8 * 17,
-            ((value >> 4) & 15) as u8 * 17,
-            (value & 15) as u8 * 17,
-            (alpha << 5) | (alpha << 2) | (alpha >> 1),
-        ]
-    }
 }
 
 fn glyph(source: &[u8], code: u16) -> Result<[u8; 576]> {
@@ -179,7 +168,7 @@ fn font(exe: &[u8], source: &[u8]) -> Result<(BitmapFont, Vec<u8>)> {
         }
     }
     let font = BitmapFont {
-        texture: "fonts/dialogue.ktx2".into(),
+        texture: "fonts/dialogue/atlas.ktx2".into(),
         width,
         height,
         line_height: 24,
@@ -231,39 +220,40 @@ fn subtitles(exe: &[u8], font: &BitmapFont) -> Result<MovieSubtitles> {
     Ok(track)
 }
 
-pub fn cook_dialogue_font(extracted: &Path, library: &Path) -> Result<()> {
+pub(crate) fn movie_subtitles(extracted: &Path) -> Result<MovieSubtitles> {
     let disc = extracted.join("disc1");
     let exe = fs::read(disc.join("sys/main.dol"))?;
     let filename = text::string(&exe, FONT_FILE)?;
     let source = native_archive::read_named(&disc.join("files"), &filename)?;
-    let (mut font, rgba) = font(&exe, &source)?;
-    // Glyph rectangles keep their pixels; transparent rows complete the last blocks.
-    let mut atlas = resonance_asset_writer::texture::Pixels {
-        width: font.width,
-        height: font.height,
-        rgba,
-    };
-    atlas.pad_to_blocks();
-    (font.width, font.height) = (atlas.width, atlas.height);
-    let captions = subtitles(&exe, &font)?;
-    for (relative, bytes) in [
+    subtitles(&exe, &font(&exe, &source)?.0)
+}
+
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
+    let disc = extracted.join("disc1");
+    let exe = fs::read(disc.join("sys/main.dol"))?;
+    let filename = text::string(&exe, FONT_FILE)?;
+    let source = native_archive::read_named(&disc.join("files"), &filename)?;
+    let (font, rgba) = font(&exe, &source)?;
+    let mut files = font_styles(&exe, &disc.join("files"))?;
+    files.extend([
         (
-            "fonts/dialogue.json",
+            "fonts/dialogue/font.jsonc".to_owned(),
             resonance_asset_writer::json::encode(&font)?,
         ),
         (
-            "fonts/dialogue.ktx2",
-            resonance_asset_writer::gpu::encode(&[atlas])?,
+            "fonts/dialogue/atlas.ktx2".to_owned(),
+            resonance_asset_writer::gpu::encode_rgba8(font.width, font.height, &rgba)?,
         ),
-        (
-            "ui/story-subtitles.json",
-            resonance_asset_writer::json::encode(&captions)?,
-        ),
-    ] {
-        let path = library.join(relative);
-        crate::output::write(&path, &bytes)?;
-    }
-    cook_font_styles(extracted, library)
+    ]);
+    crate::output::clear_scopes(
+        library,
+        &[extracted],
+        &[
+            crate::output::Scope::Tree("fonts/dialogue"),
+            crate::output::Scope::Tree("fonts/styles"),
+        ],
+    )?;
+    crate::output::write_files(library, files)
 }
 
 const WINDOW_IMAGES: [&str; 9] = [
@@ -282,7 +272,16 @@ const WINDOW_IMAGES: [&str; 9] = [
 /// Their original 24-pixel cell grid stays editable without repeated glyph maps.
 pub fn cook_font_styles(extracted: &Path, library: &Path) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    let directory = extracted.join("disc1/files");
+    let files = font_styles(&exe, &extracted.join("disc1/files"))?;
+    crate::output::clear_scopes(
+        library,
+        &[extracted],
+        &[crate::output::Scope::Tree("fonts/styles")],
+    )?;
+    crate::output::write_files(library, files)
+}
+
+fn font_styles(exe: &[u8], directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let palette = dol::slice(&exe, PALETTE, 8)?;
     let colors = std::array::from_fn::<_, 4, _>(|i| {
         rgb5a3(u16::from_be_bytes([palette[i * 2], palette[i * 2 + 1]]))
@@ -290,7 +289,6 @@ pub fn cook_font_styles(extracted: &Path, library: &Path) -> Result<()> {
     let mut files = (0..16)
         .map(|index| text::pointer(&exe, 0x801f_88c0 + index * 4))
         .collect::<Result<Vec<_>>>()?;
-    let table = files.clone();
     for entry in fs::read_dir(&directory)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if (name.ends_with("fontb0.dat") || name.ends_with("fontb1.dat")) && !files.contains(&name)
@@ -305,11 +303,10 @@ pub fn cook_font_styles(extracted: &Path, library: &Path) -> Result<()> {
             .trim_end_matches('_')
             .replace('_', "-")
     };
-    let mut unique = BTreeMap::<Vec<u8>, String>::new();
-    let mut images = BTreeMap::new();
-    let mut styles = BTreeMap::<String, BTreeMap<String, String>>::new();
+    let mut seen = BTreeSet::new();
+    let mut output = Vec::new();
     for source in files {
-        if images.contains_key(&source) {
+        if seen.contains(&source) {
             continue;
         }
         let bytes = fs::read(directory.join(&source))?;
@@ -328,61 +325,22 @@ pub fn cook_font_styles(extracted: &Path, library: &Path) -> Result<()> {
         } else {
             name
         };
-        let path = if let Some(path) = unique.get(&bytes) {
-            path.clone()
-        } else {
-            let rgba = bytes
-                .iter()
-                .flat_map(|byte| {
-                    [6, 4, 2, 0]
-                        .into_iter()
-                        .flat_map(move |shift| colors[usize::from(byte >> shift & 3)])
-                })
-                .collect::<Vec<_>>();
-            let path = format!("fonts/styles/{name}-{role}.ktx2");
-            write_asset(
-                library,
-                &path,
-                &resonance_asset_writer::gpu::encode_rgba8(384, (bytes.len() / 96) as u32, &rgba)?,
-            )?;
-            unique.insert(bytes, path.clone());
-            path
-        };
-        styles
-            .entry(name)
-            .or_default()
-            .insert(role.into(), path.clone());
-        images.insert(source, path);
+        let rgba = bytes
+            .iter()
+            .flat_map(|byte| {
+                [6, 4, 2, 0]
+                    .into_iter()
+                    .flat_map(move |shift| colors[usize::from(byte >> shift & 3)])
+            })
+            .collect::<Vec<_>>();
+        let path = format!("fonts/styles/{name}-{role}.ktx2");
+        output.push((
+            path,
+            resonance_asset_writer::gpu::encode_rgba8(384, (bytes.len() / 96) as u32, &rgba)?,
+        ));
+        seen.insert(source);
     }
-    let mut mappings = BTreeMap::new();
-    for index in 0..8 {
-        let name = style(&table[index]);
-        let name = if name.is_empty() {
-            "standard".to_owned()
-        } else {
-            name
-        };
-        styles.insert(
-            name.clone(),
-            BTreeMap::from([
-                ("basic".into(), images[&table[index]].clone()),
-                ("kanji".into(), images[&table[index + 8]].clone()),
-            ]),
-        );
-        mappings.insert(index as u32, name);
-    }
-    write_asset(
-        library,
-        "fonts/mappings.json",
-        &resonance_asset_writer::json::encode(&mappings)?,
-    )?;
-    write_asset(
-        library,
-        "fonts/styles.json",
-        &resonance_asset_writer::json::encode(
-            &serde_json::json!({"cell": [24,24], "styles": styles}),
-        )?,
-    )
+    Ok(output)
 }
 
 fn image(tpl: &[u8], index: usize, path: &str) -> Result<(UiTexture, Vec<u8>)> {
@@ -397,59 +355,22 @@ fn image(tpl: &[u8], index: usize, path: &str) -> Result<(UiTexture, Vec<u8>)> {
         world_texture::tpl_texture(tpl, index)?.0
     } else {
         ensure!(matches!(format, 2 | 8), "unsupported dialogue image format");
-        let (block_width, block_height): (usize, usize) = if format == 2 { (8, 4) } else { (8, 8) };
-        let columns = (width as usize).div_ceil(block_width);
-        let rows = (height as usize).div_ceil(block_height);
-        let source = dol::u32(tpl, descriptor + 8)? as usize;
-        let packed = tpl
-            .get(source..source + columns * rows * 32)
-            .context("truncated dialogue image")?;
-        let colors = if format == 8 {
+        if format == 8 {
             let header = dol::u32(tpl, table + index * 8 + 4)? as usize;
             ensure!(header != 0, "dialogue cursor has no palette");
-            let count = usize::from(dol::u16(tpl, header)?);
             ensure!(
                 dol::u32(tpl, header + 4)? == 2,
                 "unsupported cursor palette"
             );
+            let count = usize::from(dol::u16(tpl, header)?);
             let start = dol::u32(tpl, header + 8)? as usize;
-            (0..count)
-                .map(|i| dol::u16(tpl, start + i * 2).map(rgb5a3))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-        let mut rgba = vec![0; (width * height * 4) as usize];
-        for (block_index, block) in packed.chunks_exact(32).enumerate() {
-            let left = block_index % columns * block_width;
-            let top = block_index / columns * block_height;
-            for y in 0..block_height {
-                for x in 0..block_width {
-                    if left + x >= width as usize || top + y >= height as usize {
-                        continue;
-                    }
-                    let pixel = y * block_width + x;
-                    let color = if format == 2 {
-                        let value = block[pixel];
-                        let intensity = (value & 15) * 17;
-                        [intensity, intensity, intensity, (value >> 4) * 17]
-                    } else {
-                        let value = block[pixel / 2];
-                        let id = if pixel % 2 == 0 {
-                            value >> 4
-                        } else {
-                            value & 15
-                        };
-                        *colors
-                            .get(usize::from(id))
-                            .context("dialogue cursor palette index is missing")?
-                    };
-                    let at = ((top + y) * width as usize + left + x) * 4;
-                    rgba[at..at + 4].copy_from_slice(&color);
-                }
-            }
+            ensure!(
+                tpl.get(start..start + count * 2).is_some(),
+                "truncated dialogue palette"
+            );
         }
-        resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?
+        let image = world_texture::tpl_base_image(tpl, index)?;
+        resonance_asset_writer::gpu::encode_rgba8(width, height, &image.rgba)?
     };
     Ok((
         UiTexture {
@@ -509,7 +430,7 @@ pub fn cook_dialogue_art(extracted: &Path, library: &Path) -> Result<()> {
         bob_step: float(0)? * if mode == 0 { 2. } else { 1. } / divisor,
     };
     let art = DialogueArt {
-        font: "fonts/dialogue.json".into(),
+        font: "fonts/dialogue/font.jsonc".into(),
         textures,
         cursor,
         selection,
@@ -517,7 +438,7 @@ pub fn cook_dialogue_art(extracted: &Path, library: &Path) -> Result<()> {
     art.validate()?;
     write_asset(
         library,
-        "ui/dialogue.json",
+        "ui/dialogue.jsonc",
         &resonance_asset_writer::json::encode(&art)?,
     )
 }
