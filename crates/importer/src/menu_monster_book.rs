@@ -1,12 +1,12 @@
 //! Original enemy records directly into the named Monster Book document.
-use crate::{dol, enemy_package::EnemyPackages, text};
+use crate::{dol, enemy_package::EnemyPackages, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     menu_data::Element,
-    monster::{MONSTER_COUNT, MONSTER_VERSION, MonsterStats},
+    monster::{self, MONSTER_COUNT, MonsterStats},
+    resources::Resource,
 };
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs};
 use symphonia_constants::MonsterId;
 
 const RECORDS: u32 = 0x802113f4;
@@ -53,7 +53,7 @@ fn variant(row: &[u8]) -> Result<MonsterStats> {
     })
 }
 
-fn monster(exe: &[u8], id: u8, source: &[u8]) -> Result<Value> {
+fn monster(exe: &[u8], id: u8, source: &[u8], key: &monster::Key) -> Result<monster::Monster> {
     ensure!(source.starts_with(b"em8\0"), "invalid enemy package");
     let metadata = source
         .get(usize::from(dol::u16(source, 4)?)..)
@@ -100,42 +100,38 @@ fn monster(exe: &[u8], id: u8, source: &[u8]) -> Result<Value> {
             .filter_map(|(i, element)| test(affinities[i + 1]).then_some(element))
             .collect()
     };
-    let name = MonsterId::try_from(id)
-        .ok()
-        .and_then(MonsterId::resource_name)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("model-{id:04}"));
-    let drops =
-        [dol::u16(metadata, 0x48)?, dol::u16(metadata, 0x4a)?].map(|id| (id != 0).then_some(id));
-    let steal = dol::u16(metadata, 0x4c)?;
-    let mut record = json!({
-        "version": MONSTER_VERSION,
-        "id": id,
-        "name": text::string(exe, dol::u32(row, 0)?)?,
-        "location": location,
-        "category": category,
-        "unseen_count_group": row[8],
-        "statistics": statistics,
-        "drops": drops,
-        "drop_chances": [metadata[0x4e], metadata[0x4f]],
-        "grade": dol::u16(metadata, 0x1ea)? as i16,
-        "steal": (steal != 0).then_some(steal),
-        "steal_chance": metadata[0x50],
-        "attack_element": attack_element.checked_sub(1).map(|index| Element::ALL[index as usize]),
-        "affinities": affinities,
-        "preview": format!("meshes/monsters/{name}/model.json"),
-    });
-    let weaknesses = elements(|value| value == 1);
-    let resistances = elements(|value| value > 1);
-    if affinities == [0; 9] {
-        record.as_object_mut().unwrap().remove("affinities");
-    }
-    if !weaknesses.is_empty() {
-        record["weaknesses"] = json!(weaknesses);
-    }
-    if !resistances.is_empty() {
-        record["resistances"] = json!(resistances);
-    }
+    let item = |at| {
+        let id = dol::u16(metadata, at)?;
+        (id != 0)
+            .then(|| crate::items::source_key(u32::from(id)))
+            .transpose()
+    };
+    let name = key.as_str().strip_prefix("monsters/").unwrap();
+    let record = monster::Monster {
+        data: monster::Data {
+            number: u16::from(id) + 1,
+            name: text::string(exe, dol::u32(row, 0)?)?,
+            location,
+            category,
+            unseen_count_group: row[8],
+            statistics,
+            drops: [item(0x48)?, item(0x4a)?],
+            drop_chances: [metadata[0x4e], metadata[0x4f]],
+            grade: dol::u16(metadata, 0x1ea)? as i16,
+            steal: item(0x4c)?,
+            steal_chance: metadata[0x50],
+            attack_element: attack_element
+                .checked_sub(1)
+                .map(|index| Element::ALL[index as usize]),
+            affinities,
+            weaknesses: elements(|value| value == 1),
+            resistances: elements(|value| value > 1),
+        },
+        preview: resonance_content::model_preview::Key::new(format!(
+            "models/previews/monsters/{name}"
+        ))?,
+    };
+    record.validate()?;
     Ok(record)
 }
 
@@ -172,17 +168,28 @@ fn labels(exe: &[u8]) -> Result<BTreeMap<String, String>> {
     Ok(labels)
 }
 
-pub fn cook_menu_monster_book(extracted: &Path, library: &Path) -> Result<()> {
-    let output = library.join("game/menu/monster-book.json");
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    let extracted = destination.extraction()?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
-    let mut packages = EnemyPackages::open(&extracted.join("disc1"))?;
+    let packages = EnemyPackages::open(&extracted.join("disc1"))?;
+    let bindings = crate::authoring::native_bindings::<monster::Monster, MonsterId>()?;
     let records = (0..MONSTER_COUNT)
         .map(|id| {
             let id = u8::try_from(id)?;
-            monster(&exe, id, &packages.read(id)?).with_context(|| format!("convert monster {id}"))
+            let key = bindings.target(u32::from(id))?.clone();
+            let record = monster(&exe, id, &packages.read(id)?, &key)
+                .with_context(|| format!("convert monster {id}"))?;
+            Ok((key, record))
         })
         .collect::<Result<Vec<_>>>()?;
-    let document = json!({"labels": labels(&exe)?, "records": records});
-    crate::output::json(&output, &document)?;
-    Ok(())
+    let labels = monster::Labels {
+        labels: labels(&exe)?,
+    };
+    output::Publication::default().family(records)?.write(
+        destination,
+        [
+            output::json_file("game/menu/monster-book.jsonc", &labels)?,
+            output::json_file(monster::BINDINGS, &bindings)?,
+        ],
+    )
 }
