@@ -5,7 +5,7 @@ use resonance_content::menu_data::{MANUAL_CHAPTERS, ManualChapter, ManualTopic, 
 use std::{fs, path::Path};
 
 /// Read the GameCube executable and write `game/menu/manual.json`.
-pub fn cook_manual(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let executable = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let document = convert(&executable)?;
     document.validate()?;

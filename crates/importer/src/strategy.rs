@@ -3,7 +3,6 @@ use crate::{dol, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     library::Mappings,
-    overworld::PartyCharacter,
     strategy::{
         self, Actions, Caption, Choice, Choices, Document, Group, Keyboard, Lane, Orders,
         Overrides, Preset,
@@ -19,10 +18,9 @@ const KEYBOARD: u32 = 0x801ab150;
 #[derive(Deserialize)]
 struct Names {
     groups: BTreeMap<Group, Mappings>,
-    presets: Mappings,
 }
 
-pub fn cook_strategy(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let document = convert(&exe)?;
     crate::output::json(&library.join(strategy::PATH), &document)
@@ -30,6 +28,7 @@ pub fn cook_strategy(extracted: &Path, library: &Path) -> Result<()> {
 
 fn convert(exe: &[u8]) -> Result<Document> {
     let names: Names = serde_json::from_str(include_str!("strategy-names.json"))?;
+    let character_bindings = crate::characters::native_bindings()?;
     let lanes = dol::slice(exe, 0x8035c044, 6)?;
     let mut groups = BTreeMap::new();
     for (index, (address, extent)) in GROUPS.into_iter().enumerate() {
@@ -51,7 +50,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
             mappings.iter().count() == count,
             "strategy names do not cover choices"
         );
-        let mut options = BTreeMap::new();
+        let mut options = Vec::new();
         for (id, row) in dol::slice(exe, address, count * 16)?
             .chunks_exact(16)
             .enumerate()
@@ -60,16 +59,8 @@ fn convert(exe: &[u8]) -> Result<Document> {
             // The source shares Zelos's availability bit with Kratos.
             let mask = mask | ((mask & 0x20) << 3);
             ensure!(mask > 0 && mask < 512, "invalid strategy character mask");
-            let characters = if mask == 511 {
-                None
-            } else {
-                Some(
-                    (1..=9)
-                        .filter(|member| mask & (1 << (member - 1)) != 0)
-                        .map(|member| PartyCharacter::try_from(member as u8).map_err(Into::into))
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            };
+            let characters =
+                resonance_content::items::Characters::from_mask(mask, &character_bindings)?;
             let description = [4, 8]
                 .into_iter()
                 .map(|offset| text::string(exe, dol::u32(row, offset)?))
@@ -78,6 +69,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
                 .filter(|line| !line.is_empty())
                 .collect();
             let choice = Choice {
+                name: mappings.target(id as u32)?.to_owned(),
                 text: serde_json::to_value(Caption {
                     name: text::string(exe, dol::u32(row, 0)?)?,
                     description,
@@ -89,17 +81,11 @@ fn convert(exe: &[u8]) -> Result<Document> {
                     None
                 },
             };
-            ensure!(
-                options
-                    .insert(mappings.target(id as u32)?.to_owned(), choice)
-                    .is_none(),
-                "duplicate strategy choice name"
-            );
+            options.push(choice);
         }
         groups.insert(
             group,
             Choices {
-                mappings: mappings.clone(),
                 name: serde_json::to_value(text::pointer(exe, 0x801ab12c + index as u32 * 4)?)?,
                 options,
             },
@@ -114,7 +100,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
             "invalid default strategy position {id}"
         );
         default_positions.insert(
-            PartyCharacter::try_from(index as u8 + 1)?,
+            crate::characters::source_key(index as u32 + 1)?,
             Lane::from_index(lanes[usize::from(id - 1)])?,
         );
     }
@@ -132,7 +118,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid strategy order width"))
     };
-    let mut presets = BTreeMap::new();
+    let mut presets = Vec::new();
     for (id, source) in dol::slice(exe, PRESETS, 3 * 60)?
         .chunks_exact(60)
         .enumerate()
@@ -155,7 +141,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
             }
             let [member_action, member_skill, member_position] = order_names(row)?;
             characters.insert(
-                PartyCharacter::try_from(index as u8 + 1)?,
+                crate::characters::source_key(index as u32 + 1)?,
                 Overrides {
                     action: (row[0] != default[0]).then_some(member_action),
                     skill_magic: (row[1] != default[1]).then_some(member_skill),
@@ -163,18 +149,15 @@ fn convert(exe: &[u8]) -> Result<Document> {
                 },
             );
         }
-        presets.insert(
-            names.presets.target(id as u32)?.to_owned(),
-            Preset {
-                name: serde_json::to_value(text::string(exe, PRESETS + id as u32 * 60)?)?,
-                default: Orders {
-                    action,
-                    skill_magic,
-                    position,
-                },
-                characters,
+        presets.push(Preset {
+            name: serde_json::to_value(text::string(exe, PRESETS + id as u32 * 60)?)?,
+            default: Orders {
+                action,
+                skill_magic,
+                position,
             },
-        );
+            characters,
+        });
     }
 
     let keyboard = dol::slice(exe, KEYBOARD, 90)?;
@@ -197,8 +180,8 @@ fn convert(exe: &[u8]) -> Result<Document> {
     let labels = text::table::<6>(exe, 0x801ab0fc)?;
     Ok(Document {
         groups,
-        preset_mappings: names.presets,
         presets,
+        default_position: Lane::Middle,
         default_positions,
         keyboard: serde_json::to_value(Keyboard {
             rows,
