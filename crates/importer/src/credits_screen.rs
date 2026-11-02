@@ -260,7 +260,9 @@ fn blocks(source: &[u8], pictures: &[u8]) -> Result<(Vec<Block>, i32)> {
     Ok((group_lines(blocks), height))
 }
 
-pub fn cook_credits_screen(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
+    let destination = crate::Destination::new(library, &[extracted])?;
+    let library = destination.path();
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let files = extracted.join("disc1/files");
     let source = native_archive::read_named(&files, &text::string(&exe, 0x801d_facc)?)?;
@@ -277,6 +279,7 @@ pub fn cook_credits_screen(extracted: &Path, library: &Path) -> Result<()> {
         );
         outputs.push((path, world_texture::tpl_texture(&pictures, index)?.0));
     }
+    let music = "ui/credits/credits.flac";
     let definition = Definition {
         style: Style {
             glyph_size: [23, 25],
@@ -291,20 +294,17 @@ pub fn cook_credits_screen(extracted: &Path, library: &Path) -> Result<()> {
         },
         blocks,
         music: Recording {
-            path: "audio/music/credits.flac".into(),
+            path: music.into(),
             sample_rate: None,
         },
         final_hold_ticks: 180,
     };
     let mut json = serde_json::to_vec_pretty(&serde_json::to_value(&definition)?)?;
     json.push(b'\n');
-    outputs.push(("ui/credits/credits.json".into(), json));
-    let wave = library.join("audio/music/credits.flac");
+    outputs.push(("ui/credits/credits.jsonc".into(), json));
+    let wave = library.join(music);
     let adx = native_archive::read_named(&files, &text::string(&exe, 0x801d_fad8)?)?;
-    for (path, bytes) in outputs {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
+    crate::output::write_files(library, outputs)?;
     audio_speech::write_adx_flac(&adx, &wave)?;
     Ok(())
 }

@@ -35,16 +35,22 @@ fn texture(sizes: &Sizes, name: &str) -> UiTexture {
     }
 }
 
-fn definition(sizes: &Sizes) -> Definition {
+fn definition(sizes: &Sizes) -> Result<Definition> {
     let artwork = |image, selected: Option<&str>, choice, top| Artwork {
         image: texture(sizes, image),
         selected_image: selected.map(|name| texture(sizes, name)),
         choice,
         top,
     };
-    Definition {
-        day_field: 474,
-        night_field: 531,
+    Ok(Definition {
+        day_field: resonance_content::field::document::Key::new(format!(
+            "fields/{}",
+            field_core::field_name(474)
+        ))?,
+        night_field: resonance_content::field::document::Key::new(format!(
+            "fields/{}",
+            field_core::field_name(531)
+        ))?,
         artwork: vec![
             artwork("logo", None, None, 24.),
             artwork("copyright", None, None, 417.),
@@ -67,9 +73,9 @@ fn definition(sizes: &Sizes) -> Definition {
                 353.,
             ),
         ],
-        music: "audio/music/tales-of-symphonia.flac".into(),
-        cues: "audio/menu.json".into(),
-    }
+        music: crate::audio_music::source_key(1)?,
+        cues: "audio/menu.jsonc".into(),
+    })
 }
 
 fn field(extracted: &Path, exe: &[u8], id: usize) -> Result<Vec<u8>> {
@@ -108,7 +114,7 @@ fn title_field_art(extracted: &Path, exe: &[u8]) -> Result<Vec<(String, Vec<u8>)
     Ok(output)
 }
 
-pub fn cook_title_screen(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let disc = extracted.join("disc1");
     let exe = fs::read(disc.join("sys/main.dol"))?;
     let filename = text::string(&exe, 0x8017_d870)?;
@@ -127,10 +133,8 @@ pub fn cook_title_screen(extracted: &Path, library: &Path) -> Result<()> {
             resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?,
         ));
     }
-    let definition = definition(&sizes);
+    let definition = definition(&sizes)?;
     definition.validate()?;
-    for (path, bytes) in output {
-        crate::output::write(&library.join(&path), &bytes)?;
-    }
+    crate::output::write_files(library, output)?;
     crate::output::json(&library.join(startup::PATH), &definition)
 }

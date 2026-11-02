@@ -19,10 +19,10 @@ const PICTURES: [&str; 10] = [
 pub(crate) fn picture_path(section: usize) -> Option<String> {
     PICTURES
         .get(section.checked_sub(20)?)
-        .map(|name| format!("{name}.json"))
+        .map(|name| format!("{name}.jsonc"))
 }
 
-pub fn cook_ui_emotions(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let archive = ui_controls::field_archive(extracted, 354)?;
     cook_pictures(&archive, library)
 }
