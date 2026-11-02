@@ -1,19 +1,19 @@
 //! Native figurine names directly into the editable Figure Collection catalogue.
-use crate::{dol, text};
+use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
-use resonance_content::figurine::{FIGURINE_COUNT, FIGURINE_VERSION};
-use serde_json::json;
-use std::{fs, path::Path};
+use resonance_content::figurine::{self, FIGURINE_COUNT, Figurine};
+use std::fs;
 use symphonia_constants::FigurineId;
 
 const RECORDS: u32 = 0x8022_80c0;
 const TITLE: u32 = 0x8019_d6f4;
 const STRIDE: usize = 80;
 
-pub fn cook_menu_figurines(extracted: &Path, library: &Path) -> Result<()> {
-    let output = library.join("game/menu/figurines.json");
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    let extracted = destination.extraction()?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let title = text::pointer(&exe, TITLE)?;
+    let bindings = crate::authoring::native_bindings::<Figurine, FigurineId>()?;
     let records = dol::slice(&exe, RECORDS, FIGURINE_COUNT * STRIDE)?
         .chunks_exact(STRIDE)
         .enumerate()
@@ -22,20 +22,23 @@ pub fn cook_menu_figurines(extracted: &Path, library: &Path) -> Result<()> {
                 .with_context(|| format!("figurine {id} has no name"))?;
             let resource = dol::u32(row, 8)?;
             ensure!(resource < 0x8000_0000, "figurine {id} has no native model");
-            let identity = FigurineId::try_from(u16::try_from(id)?)
-                .with_context(|| format!("figurine {id} has no readable identity"))?;
-            let path = identity
-                .resource_name()
-                .with_context(|| format!("figurine {id} has no readable path"))?;
-            Ok(json!({
-                "id": id,
-                "name": name,
-                "preview": format!("meshes/figurines/{path}/model.json"),
-                "version": FIGURINE_VERSION,
-            }))
+            let key = bindings.target(u32::try_from(id)?)?.clone();
+            let path = key.as_str().strip_prefix("figurines/").unwrap();
+            let record = Figurine {
+                number: u16::try_from(id + 1)?,
+                name,
+                preview: resonance_content::model_preview::Key::new(format!(
+                    "models/previews/figurines/{path}"
+                ))?,
+            };
+            Ok((key, record))
         })
         .collect::<Result<Vec<_>>>()?;
-    let document = json!({"title": title, "records": records});
-    crate::output::json(&output, &document)?;
-    Ok(())
+    output::Publication::default().family(records)?.write(
+        destination,
+        [
+            output::json_file("game/menu/figurines.jsonc", &figurine::Labels { title })?,
+            output::json_file(figurine::BINDINGS, &bindings)?,
+        ],
+    )
 }
