@@ -64,7 +64,7 @@ pub(crate) fn local_texture(archive: &[u8], section: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn cook_ui_controls(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let archive = field_archive(extracted, FIELD)?;
     let atlas = local_texture(&archive, 16)?;
     ensure!(
