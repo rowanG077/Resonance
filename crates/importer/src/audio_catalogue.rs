@@ -1,23 +1,19 @@
 //! One shared lookup for the native field and battle sound effect banks.
 use crate::audio_effects;
 use anyhow::{Result, ensure};
-use resonance_content::library::Mappings;
-use std::{collections::BTreeMap, path::Path};
+use resonance_content::{field_audio::document::EFFECTS, resources::NativeBindings, sound};
+use std::path::Path;
 
-pub fn cook_audio_catalogue(root: &Path, library: &Path) -> Result<()> {
-    let output = library.join("audio/mappings.json");
-    let mut entries = BTreeMap::new();
-    for mapping in [
-        audio_effects::cook_effects(root, library, None)?,
-        audio_effects::cook_battle_cues(root, library, None)?,
-    ] {
-        for (id, target) in mapping.iter() {
-            ensure!(
-                entries.insert(id, target.to_owned()).is_none(),
-                "duplicate audio cue ID {id}"
-            );
-        }
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
+    let mut entries = audio_effects::cook_effects(root, library, None)?;
+    for (id, target) in audio_effects::cook_battle_cues(root, library, None)? {
+        ensure!(
+            entries.insert(id, target).is_none(),
+            "duplicate audio cue ID {id}"
+        );
     }
-    crate::output::json(&output, &Mappings::new(entries)?)?;
-    Ok(())
+    crate::output::json(
+        &library.join(EFFECTS),
+        &NativeBindings::<sound::Definition>::new(entries)?,
+    )
 }
