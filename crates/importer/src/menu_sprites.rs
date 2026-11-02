@@ -1,7 +1,7 @@
 //! Native menu pictures directly into the one editable icon atlas.
 use crate::{compression, dialogue_font, dol, rel::Rel, text};
 use anyhow::{Context, Result, ensure};
-use resonance_content::menu::{MenuSprites, MenuTexture, Sprite};
+use resonance_content::menu::{Sprite, document::Image};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const SIZE: usize = 1024;
@@ -116,7 +116,32 @@ fn overlay(base: &mut (u32, u32, Vec<u8>), top: (u32, u32, Vec<u8>)) -> Result<(
     Ok(())
 }
 
-pub(crate) fn sprites(extracted: &Path, exe: &[u8]) -> Result<(MenuTexture, MenuSprites, Vec<u8>)> {
+/// The menu and both catalogues draw from the exact same packed atlas.
+pub(crate) struct MenuSource {
+    pub exe: Vec<u8>,
+    pub atlas: Image,
+    pub rects: BTreeMap<Sprite, Vec<[u32; 4]>>,
+    pub pixels: Vec<u8>,
+}
+impl MenuSource {
+    pub fn icon(&self, group: Sprite, id: usize) -> Result<resonance_content::items::Icon> {
+        let rect = self
+            .rects
+            .get(&group)
+            .context("native icon group is absent")?
+            .get(id)
+            .context("native icon is absent")?;
+        Ok(resonance_content::items::Icon {
+            image: self.atlas.image.clone(),
+            size: self.atlas.size,
+            rect: *rect,
+        })
+    }
+}
+
+pub(crate) fn read(extracted: &Path) -> Result<MenuSource> {
+    let executable = fs::read(extracted.join("disc1/sys/main.dol"))?;
+    let exe = executable.as_slice();
     let mut atlas = Atlas::new();
     let mut rects = BTreeMap::new();
     let hud = Rel::read(fs::read(extracted.join("disc1/files/US_r_Top2field.rel"))?)?;
@@ -224,20 +249,15 @@ pub(crate) fn sprites(extracted: &Path, exe: &[u8]) -> Result<(MenuTexture, Menu
     );
     equipment.push(dialogue_font::menu_glyph(exe, extracted, character)?);
     rects.insert(Sprite::EquipmentMarkers, atlas.add_all(equipment)?);
-    let bytes = resonance_asset_writer::gpu::encode_rgba8(SIZE as u32, SIZE as u32, &atlas.pixels)?;
-    Ok((
-        MenuTexture {
-            path: "ui/menu/icons.ktx2".into(),
-            width: SIZE as u32,
-            height: SIZE as u32,
+    Ok(MenuSource {
+        exe: executable,
+        atlas: Image {
+            image: "ui/menu/icons.ktx2".into(),
+            size: [SIZE as u32; 2],
             repeat: false,
             opaque: false,
         },
-        {
-            let mut sprites = MenuSprites::default();
-            sprites.rects = rects;
-            sprites
-        },
-        bytes,
-    ))
+        rects,
+        pixels: atlas.pixels,
+    })
 }
