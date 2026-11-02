@@ -2,9 +2,10 @@
 use crate::{dol, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::menu_data::{
-    SYNOPSIS_COUNT, SYNOPSIS_PATH, SynopsisData, SynopsisEntry, SynopsisLine, SynopsisLocation,
-    SynopsisSpan,
+    SYNOPSIS_COUNT, SYNOPSIS_MONTHS, SYNOPSIS_PATH, SynopsisData, SynopsisEntry, SynopsisLine,
+    SynopsisLocation, SynopsisSpan,
 };
+use resonance_content::{library::Mappings, menu_data::document::unique_name, overworld::World};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const ENTRIES: u32 = 0x802a1c30;
@@ -122,11 +123,15 @@ fn location(exe: &[u8], id: u16) -> Result<Option<SynopsisLocation>> {
     if id >= 0x152 {
         return Ok(None);
     }
-    let world = u8::from(id >= 0x100);
+    let world = if id >= 0x100 {
+        World::TetheAlla
+    } else {
+        World::Sylvarant
+    };
     let point = if id & 255 == 0 {
         None
     } else {
-        let table = dol::u32(dol::slice(exe, WORLD_TABLES + u32::from(world) * 4, 4)?, 0)?;
+        let table = dol::u32(dol::slice(exe, WORLD_TABLES + world as u32 * 4, 4)?, 0)?;
         let row = dol::slice(exe, table + u32::from(id & 255) * 20, 8)?;
         Some([
             (dol::u32(row, 0)? as i32 / 300) as i16,
@@ -142,43 +147,59 @@ fn convert(exe: &[u8]) -> Result<SynopsisData> {
         alternate: dol::slice(exe, ALTERNATE_CODES, 66 * 2)?,
         advances: dol::slice(exe, ADVANCES, 288)?,
     };
-    let entries = dol::slice(exe, ENTRIES, SYNOPSIS_COUNT * 24)?
+    let mut entries = BTreeMap::new();
+    let mut mappings = BTreeMap::new();
+    for (id, row) in dol::slice(exe, ENTRIES, SYNOPSIS_COUNT * 24)?
         .chunks_exact(24)
-        .map(|row| {
-            let initial = dol::u32(row, 12)?;
-            let text = if initial == 0 {
-                Vec::new()
-            } else {
-                wrap(&text::string(exe, initial)?, &font)?
-            };
-            let mut updates = BTreeMap::new();
-            for (state, offset) in [(2, 16), (3, 20)] {
-                let pointer = dol::u32(row, offset)?;
-                if pointer != 0 {
-                    let lines = wrap(&text::string(exe, pointer)?, &font)?;
-                    if lines != text {
-                        updates.insert(state, lines);
-                    }
+        .enumerate()
+    {
+        let initial = dol::u32(row, 12)?;
+        let text = if initial == 0 {
+            Vec::new()
+        } else {
+            wrap(&text::string(exe, initial)?, &font)?
+        };
+        let mut updates = BTreeMap::new();
+        for (state, offset) in [(2, 16), (3, 20)] {
+            let pointer = dol::u32(row, offset)?;
+            if pointer != 0 {
+                let lines = wrap(&text::string(exe, pointer)?, &font)?;
+                if lines != text {
+                    updates.insert(state, lines);
                 }
             }
-            Ok(SynopsisEntry {
-                heading: text::string(exe, dol::u32(row, 4)?)?,
-                title: text::string(exe, dol::u32(row, 8)?)?,
-                location: location(exe, dol::u16(row, 2)?)?,
-                text,
-                updates,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }
+        let entry = SynopsisEntry {
+            heading: text::string(exe, dol::u32(row, 4)?)?,
+            title: text::string(exe, dol::u32(row, 8)?)?,
+            location: location(exe, dol::u16(row, 2)?)?,
+            text,
+            updates,
+        };
+        let key = match entries.iter().find(|(_, existing)| **existing == entry) {
+            Some((key, _)) => String::clone(key),
+            None => {
+                let key = unique_name(&entry.title, &entries);
+                entries.insert(key.clone(), entry);
+                key
+            }
+        };
+        mappings.insert(id as u32, key);
+    }
     let document = SynopsisData {
+        mappings: Mappings::new(mappings)?,
         entries,
-        months: text::table(exe, 0x801df814)?,
+        months: SYNOPSIS_MONTHS
+            .map(String::from)
+            .into_iter()
+            .zip(text::table::<12>(exe, 0x801df814)?)
+            .collect(),
     };
     document.validate()?;
     Ok(document)
 }
 
-pub fn cook_menu_synopsis(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let document = convert(&fs::read(extracted.join("disc1/sys/main.dol"))?)?;
     crate::output::json(&library.join(SYNOPSIS_PATH), &document)
 }

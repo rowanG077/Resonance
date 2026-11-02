@@ -1,24 +1,16 @@
-//! Native customization choices and defaults to `game/options.json`.
+//! Native customization choices and defaults to `game/options.jsonc`.
 use crate::{dol, text};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use resonance_content::{
-    menu_data::{CustomizeOption, Volumes, WindowColors},
-    options::{self, Defaults, Document},
+    menu_data::{CustomizeOption, CustomizeSettings, Volumes, WindowColors, button_sprite},
+    options::{self, Document},
 };
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub fn cook_options(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let document = convert(&exe)?;
     crate::output::json(&library.join(options::PATH), &document)
-}
-
-fn named<T>(names: &[&str], values: impl IntoIterator<Item = T>) -> BTreeMap<String, T> {
-    names
-        .iter()
-        .map(|name| (*name).into())
-        .zip(values)
-        .collect()
 }
 
 fn colors(row: &[u8]) -> WindowColors {
@@ -35,22 +27,19 @@ fn colors(row: &[u8]) -> WindowColors {
 }
 
 fn convert(exe: &[u8]) -> Result<Document> {
-    let engine: serde_json::Value = serde_json::from_str(include_str!("options-engine.json"))?;
+    #[derive(serde::Deserialize)]
+    struct EngineOptions {
+        options: BTreeMap<String, CustomizeOption>,
+        confirmations: BTreeMap<String, String>,
+    }
+    let mut engine: EngineOptions = serde_json::from_str(include_str!("options-engine.json"))?;
     let names = text::table::<14>(exe, 0x80219cc0)?;
     let help = text::table::<14>(exe, 0x8019ac94)?;
-    let mut choices = named(
-        &options::OPTIONS[..13],
-        names
-            .into_iter()
-            .zip(help)
-            .map(|(name, description)| CustomizeOption { name, description }),
-    );
-    for name in &options::OPTIONS[13..] {
-        choices.insert(
-            (*name).into(),
-            serde_json::from_value(engine["options"][name].clone())
-                .with_context(|| format!("missing engine option {name}"))?,
-        );
+    // The fourteenth native row is the reset action.
+    for ((key, name), description) in options::OPTIONS.into_iter().zip(names).zip(help).take(13) {
+        engine
+            .options
+            .insert(key.into(), CustomizeOption { name, description });
     }
     let mut labels = BTreeMap::new();
     for (name, address) in [
@@ -68,52 +57,15 @@ fn convert(exe: &[u8]) -> Result<Document> {
     for (name, address) in [("color", 0x8035cbd4), ("volume", 0x8035cbd8)] {
         labels.insert(name.into(), text::string(exe, address)?);
     }
-    ensure!(
-        dol::slice(exe, 0x8035caec, 7)? == options::control_buttons(),
-        "unsupported native control button glyphs"
-    );
-    let themes: BTreeMap<_, _> = named(
-        &options::WINDOWS,
-        dol::slice(exe, 0x8019ad10, 84)?
-            .chunks_exact(28)
-            .map(colors),
-    );
+    let theme_colors = dol::slice(exe, 0x8019ad10, 84)?;
     let original = dol::slice(exe, 0x80219cf8, 48)?;
-    let selected_window = usize::from((original[7] >> 4) & 3);
-    let selected_theme = options::WINDOWS
-        .get(selected_window)
-        .context("invalid default window")?;
-    let current_colors = colors(&original[16..44]);
-    let action_names = original[8..15]
-        .iter()
-        .map(|&id| {
-            Ok(options::ACTIONS
-                .get(usize::from(id))
-                .context("invalid default button action")?
-                .to_string())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        action_names
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            == 7,
-        "duplicate default button action"
-    );
     let enabled = |mask| original[1] & mask != 0;
-    let defaults = Defaults {
+    let defaults = CustomizeSettings {
         message_speed: original[0],
-        difficulty: options::DIFFICULTIES
-            .get(usize::from(original[15]))
-            .context("invalid default difficulty")?
-            .to_string(),
-        window: (*selected_theme).into(),
-        background: options::BACKGROUNDS
-            .get(usize::from(original[7] & 15))
-            .context("invalid default background")?
-            .to_string(),
-        colors: (current_colors != themes[*selected_theme]).then_some(current_colors),
+        battle_rank: original[15],
+        window: (original[7] >> 4) & 3,
+        background: original[7] & 15,
+        colors: colors(&original[16..44]),
         volumes: Volumes {
             music: original[2],
             effects: original[3],
@@ -122,37 +74,37 @@ fn convert(exe: &[u8]) -> Result<Document> {
             battle_voice: original[6],
         },
         stereo: enabled(2),
-        controls: named(&options::BUTTONS, action_names),
+        button_map: original[8..15].try_into()?,
         battle_voiceover: enabled(128),
         event_voiceover: enabled(64),
         skit_notifications: enabled(32),
         movie_subtitles: enabled(16),
         battle_auto_zoom: enabled(8),
         rumble: enabled(4),
-        flexible_battle_party: false,
-        combined_battles: false,
-        learn_elemental_artes: false,
-        learn_both_arte_paths: false,
-        graphics_backend: Default::default(),
-        anti_aliasing: Default::default(),
-        vsync: false,
-        experimental_high_fps: false,
-        display_mode: Default::default(),
-        resolution: resonance_content::menu_data::default_display_resolution(),
+        ..Default::default()
     };
+    let themes: [_; 3] = std::array::from_fn(|i| colors(&theme_colors[i * 28..]));
     let document = Document {
-        options: choices,
-        difficulties: named(&options::DIFFICULTIES, text::table::<3>(exe, 0x8019aa18)?),
-        actions: named(&options::ACTIONS, text::table::<7>(exe, 0x8019aa24)?),
-        color_groups: named(&options::COLOR_GROUPS, text::table::<7>(exe, 0x8019adcc)?),
-        volume_channels: named(
-            &options::VOLUME_CHANNELS,
-            text::table::<6>(exe, 0x8019ae48)?,
-        ),
-        themes,
-        defaults,
+        options: engine.options,
+        difficulties: named(options::DIFFICULTIES, text::table(exe, 0x8019aa18)?),
+        actions: named(options::ACTIONS, text::table(exe, 0x8019aa24)?),
+        color_groups: named(options::COLOR_GROUPS, text::table(exe, 0x8019adcc)?),
+        volume_channels: named(options::VOLUME_CHANNELS, text::table(exe, 0x8019ae48)?),
+        defaults: options::Defaults::from_settings(&defaults, &themes)?,
+        themes: named(options::WINDOWS, themes),
         labels,
-        confirmations: serde_json::from_value(engine["confirmations"].clone())?,
+        confirmations: engine.confirmations,
     };
+    document.validated_defaults()?;
+    for (&glyph, button) in dol::slice(exe, 0x8035caec, 7)?.iter().zip(options::BUTTONS) {
+        ensure!(
+            glyph == button_sprite(&format!("{button}_pressed"))?,
+            "unsupported control button glyph roles"
+        );
+    }
     Ok(document)
+}
+
+fn named<T, const N: usize>(names: [&str; N], values: [T; N]) -> BTreeMap<String, T> {
+    names.map(String::from).into_iter().zip(values).collect()
 }

@@ -31,10 +31,5 @@
       "5": "l-range-magic",
       "6": "skills-magic"
     }
-  },
-  "presets": {
-    "0": "reserve",
-    "1": "guard",
-    "2": "all-out"
   }
 }
