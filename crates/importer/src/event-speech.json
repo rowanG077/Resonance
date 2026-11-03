@@ -36,6 +36,14 @@
       "030-a": "raine-032",
       "031-a": "raine-033",
       "032-a": "colette-034"
+    },
+    "fields": [
+      340
+    ],
+    "speakers": {
+      "001-a": "raine",
+      "002-a": "raine",
+      "004-a": "raine"
     }
   },
   "2": {
@@ -95,6 +103,23 @@
       "052-a": "genis-052",
       "053-a": "lloyd-053",
       "054-a": "kratos-046"
+    },
+    "fields": [
+      306
+    ],
+    "speakers": {
+      "001-a": "botta",
+      "003-a": "unidentified",
+      "006-a": "unidentified",
+      "008-a": "unidentified",
+      "009-a": "unidentified",
+      "010-a": "genis",
+      "011-a": "lloyd",
+      "012-a": "lloyd",
+      "013-a": "kratos"
+    },
+    "aliases": {
+      "054-a": "kratos-046"
     }
   },
   "3": {
@@ -131,7 +156,10 @@
       "027-a": "remiel-029",
       "028-a": "colette-030",
       "029-a": "remiel-031"
-    }
+    },
+    "fields": [
+      309
+    ]
   },
   "4": {
     "name": "chosen-journey-preparations",
@@ -151,7 +179,10 @@
       "013-a": "kratos-013",
       "014-a": "mayor-014",
       "015-a": "mayor-015"
-    }
+    },
+    "fields": [
+      336
+    ]
   },
   "5": {
     "name": "colette-and-lloyd-in-iselia",
@@ -182,6 +213,12 @@
       "025-a": "genis-024",
       "026-a": "genis-025",
       "016-a": "unidentified-silent-001"
+    },
+    "fields": [
+      331
+    ],
+    "silent": {
+      "016-a": "unidentified-silent"
     }
   },
   "6": {
@@ -286,6 +323,34 @@
       "097-a": "unidentified-097",
       "098-a": "forcystus-098",
       "001-b": "unidentified-silent-001"
+    },
+    "fields": [
+      192,
+      193
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "038-a": "unidentified",
+      "049-a": "unidentified",
+      "050-a": "unidentified",
+      "052-a": "unidentified",
+      "053-a": "unidentified",
+      "055-a": "unidentified",
+      "056-a": "unidentified",
+      "057-a": "unidentified",
+      "075-a": "unidentified",
+      "076-a": "unidentified",
+      "077-a": "unidentified",
+      "078-a": "unidentified",
+      "079-a": "unidentified",
+      "082-a": "unidentified",
+      "084-a": "unidentified",
+      "096-a": "forcystus",
+      "097-a": "unidentified",
+      "098-a": "forcystus"
+    },
+    "silent": {
+      "001-b": "unidentified-silent"
     }
   },
   "7": {
@@ -343,7 +408,11 @@
       "050-a": "lloyd-050",
       "051-a": "lloyd-051",
       "052-a": "colette-052"
-    }
+    },
+    "fields": [
+      373,
+      374
+    ]
   },
   "8": {
     "name": "colettes-birthday",
@@ -383,7 +452,10 @@
       "033-a": "lloyd-033",
       "034-a": "colette-034",
       "035-a": "lloyd-035"
-    }
+    },
+    "fields": [
+      373
+    ]
   },
   "9": {
     "name": "dirks-key-crest",
@@ -418,7 +490,10 @@
       "027-a": "lloyd-028",
       "028-a": "dirk-029",
       "029-a": "genis-030"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "11": {
     "name": "colettes-farewell-letter",
@@ -433,6 +508,18 @@
       "008-a": "colette-008",
       "009-a": "colette-009",
       "010-a": "colette-010"
+    },
+    "speakers": {
+      "001-a": "colette",
+      "002-a": "colette",
+      "003-a": "colette",
+      "004-a": "colette",
+      "005-a": "colette",
+      "006-a": "colette",
+      "007-a": "colette",
+      "008-a": "colette",
+      "009-a": "colette",
+      "010-a": "colette"
     }
   },
   "12": {
@@ -474,6 +561,21 @@
       "034-a": "forcystus-034",
       "035-a": "forcystus-035",
       "036-a": "genis-036"
+    },
+    "fields": [
+      341
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "003-a": "unidentified",
+      "004-a": "unidentified",
+      "005-a": "forcystus",
+      "011-a": "unidentified",
+      "022-a": "unidentified",
+      "027-a": "unidentified",
+      "030-a": "unidentified",
+      "031-a": "unidentified",
+      "033-a": "unidentified"
     }
   },
   "16": {
@@ -520,6 +622,20 @@
       "039-a": "unidentified-039",
       "040-a": "unidentified-040",
       "024-b": "unidentified-silent-001"
+    },
+    "fields": [
+      341
+    ],
+    "speakers": {
+      "010-a": "unidentified",
+      "015-a": "unidentified",
+      "016-a": "unidentified",
+      "024-a": "unidentified",
+      "039-a": "unidentified",
+      "040-a": "unidentified"
+    },
+    "silent": {
+      "024-b": "unidentified-silent"
     }
   },
   "17": {
@@ -559,6 +675,21 @@
       "032-a": "lloyd-032",
       "033-a": "kratos-033",
       "034-a": "raine-034"
+    },
+    "fields": [
+      276
+    ],
+    "speakers": {
+      "002-a": "yuan",
+      "004-a": "yuan",
+      "005-a": "yuan",
+      "008-a": "yuan",
+      "009-a": "unidentified",
+      "011-a": "yuan",
+      "015-a": "yuan",
+      "017-a": "yuan",
+      "019-a": "yuan",
+      "020-a": "yuan"
     }
   },
   "18": {
@@ -577,7 +708,10 @@
       "011-a": "colette-011",
       "012-a": "lloyd-012",
       "013-a": "colette-013"
-    }
+    },
+    "fields": [
+      489
+    ]
   },
   "19": {
     "name": "triet-night-with-raine",
@@ -614,7 +748,11 @@
       "029-a": "kratos-030",
       "030-a": "lloyd-031",
       "031-a": "lloyd-032"
-    }
+    },
+    "fields": [
+      490,
+      525
+    ]
   },
   "20": {
     "name": "approaching-triet-ruins",
@@ -638,7 +776,10 @@
       "017-a": "lloyd-017",
       "018-a": "kratos-018",
       "019-a": "kratos-019"
-    }
+    },
+    "fields": [
+      218
+    ]
   },
   "21": {
     "name": "triet-ruins-entrance",
@@ -660,7 +801,10 @@
       "015-a": "genis-015",
       "016-a": "lloyd-016",
       "017-a": "kratos-017"
-    }
+    },
+    "fields": [
+      218
+    ]
   },
   "22": {
     "name": "releasing-the-fire-seal",
@@ -694,6 +838,23 @@
       "028-a": "colette-or-genis-027",
       "029-a": "colette-or-genis-027",
       "012-a": "unidentified-silent-001"
+    },
+    "fields": [
+      221
+    ],
+    "speakers": {
+      "003-a": "unidentified",
+      "004-a": "unidentified",
+      "005-a": "unidentified",
+      "006-a": "unidentified",
+      "019-a": "remiel",
+      "028-a": "colette-or-genis"
+    },
+    "silent": {
+      "012-a": "unidentified-silent"
+    },
+    "aliases": {
+      "029-a": "colette-or-genis-027"
     }
   },
   "23": {
@@ -736,7 +897,11 @@
       "035-a": "lloyd-035",
       "036-a": "colette-036",
       "037-a": "colette-037"
-    }
+    },
+    "fields": [
+      218,
+      250
+    ]
   },
   "24": {
     "name": "assassin-at-the-inn",
@@ -780,7 +945,12 @@
       "037-a": "lloyd-037",
       "038-a": "kratos-038",
       "039-a": "lloyd-039"
-    }
+    },
+    "fields": [
+      38,
+      459,
+      488
+    ]
   },
   "25": {
     "name": "sheena-on-ossa-trail",
@@ -831,6 +1001,24 @@
       "008-a": "genis-silent-001",
       "009-a": "lloyd-silent-002",
       "012-a": "unidentified-silent-003"
+    },
+    "fields": [
+      347,
+      350
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "005-a": "sheena",
+      "007-a": "sheena",
+      "031-a": "unidentified",
+      "034-a": "unidentified",
+      "036-a": "unidentified",
+      "037-a": "unidentified"
+    },
+    "silent": {
+      "008-a": "genis-silent",
+      "009-a": "lloyd-silent",
+      "012-a": "unidentified-silent"
     }
   },
   "26": {
@@ -881,6 +1069,33 @@
       "043-a": "unidentified-silent-009",
       "044-a": "unidentified-silent-010",
       "045-a": "unidentified-silent-011"
+    },
+    "fields": [
+      63,
+      82
+    ],
+    "speakers": {
+      "002-a": "unidentified",
+      "007-a": "unidentified",
+      "008-a": "unidentified",
+      "011-a": "unidentified",
+      "012-a": "unidentified",
+      "013-a": "unidentified",
+      "014-a": "unidentified",
+      "015-a": "unidentified"
+    },
+    "silent": {
+      "020-a": "unidentified-silent",
+      "021-a": "unidentified-silent",
+      "022-a": "unidentified-silent",
+      "023-a": "unidentified-silent",
+      "024-a": "unidentified-silent",
+      "025-a": "unidentified-silent",
+      "041-a": "unidentified-silent",
+      "042-a": "unidentified-silent",
+      "043-a": "unidentified-silent",
+      "044-a": "unidentified-silent",
+      "045-a": "unidentified-silent"
     }
   },
   "27": {
@@ -966,6 +1181,29 @@
       "079-a": "chocolat-078",
       "079-b": "chocolat-079",
       "004-a": "unidentified-silent-001"
+    },
+    "fields": [
+      58,
+      64
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "002-a": "unidentified",
+      "005-a": "unidentified",
+      "006-a": "unidentified",
+      "007-a": "unidentified",
+      "009-a": "unidentified",
+      "012-a": "unidentified",
+      "013-a": "unidentified",
+      "023-a": "unidentified",
+      "035-a": "unidentified",
+      "036-a": "unidentified",
+      "037-a": "unidentified",
+      "046-a": "unidentified",
+      "052-a": "unidentified"
+    },
+    "silent": {
+      "004-a": "unidentified-silent"
     }
   },
   "28": {
@@ -1103,7 +1341,11 @@
       "130-a": "lloyd-130",
       "131-a": "neil-131",
       "132-a": "neil-132"
-    }
+    },
+    "fields": [
+      65,
+      66
+    ]
   },
   "29": {
     "name": "rescuing-chocolat",
@@ -1199,6 +1441,24 @@
       "086-a": "unidentified-089",
       "087-a": "magnius-090",
       "088-a": "unidentified-silent-001"
+    },
+    "fields": [
+      198,
+      201,
+      206,
+      207
+    ],
+    "speakers": {
+      "017-a": "unidentified",
+      "054-a": "unidentified",
+      "055-a": "unidentified",
+      "081-a": "unidentified",
+      "082-a": "unidentified",
+      "085-a": "unidentified",
+      "086-a": "unidentified"
+    },
+    "silent": {
+      "088-a": "unidentified-silent"
     }
   },
   "30": {
@@ -1224,6 +1484,13 @@
       "018-a": "lloyd-018",
       "019-a": "colette-019",
       "020-a": "colette-020"
+    },
+    "fields": [
+      6,
+      522
+    ],
+    "speakers": {
+      "020-a": "colette"
     }
   },
   "31": {
@@ -1303,7 +1570,12 @@
       "072-a": "colette-072",
       "073-a": "colette-073",
       "074-a": "colette-074"
-    }
+    },
+    "fields": [
+      6,
+      240,
+      522
+    ]
   },
   "32": {
     "name": "colettes-lost-voice",
@@ -1397,6 +1669,16 @@
       "079-b": "unidentified-silent-002",
       "083-b": "unidentified-silent-003",
       "084-b": "unidentified-silent-004"
+    },
+    "fields": [
+      6,
+      522
+    ],
+    "silent": {
+      "078-b": "unidentified-silent",
+      "079-b": "unidentified-silent",
+      "083-b": "unidentified-silent",
+      "084-b": "unidentified-silent"
     }
   },
   "33": {
@@ -1461,6 +1743,22 @@
       "047-b": "unidentified-silent-002",
       "054-a": "unidentified-silent-003",
       "055-a": "unidentified-silent-004"
+    },
+    "fields": [
+      10
+    ],
+    "speakers": {
+      "002-a": "colette-or-genis",
+      "026-a": "sephie-or-undine"
+    },
+    "silent": {
+      "001-a": "unidentified-silent",
+      "047-b": "unidentified-silent",
+      "054-a": "unidentified-silent",
+      "055-a": "unidentified-silent"
+    },
+    "aliases": {
+      "003-a": "colette-or-genis-001"
     }
   },
   "34": {
@@ -1537,6 +1835,17 @@
       "069-a": "sheena-069",
       "071-a": "sheena-070",
       "070-a": "unidentified-silent-001"
+    },
+    "fields": [
+      448
+    ],
+    "speakers": {
+      "019-a": "unidentified",
+      "030-a": "unidentified",
+      "071-a": "sheena"
+    },
+    "silent": {
+      "070-a": "unidentified-silent"
     }
   },
   "35": {
@@ -1551,6 +1860,15 @@
       "007-a": "lloyd-007",
       "008-a": "sheena-008",
       "002-b": "unidentified-silent-001"
+    },
+    "fields": [
+      453
+    ],
+    "speakers": {
+      "002-a": "unidentified"
+    },
+    "silent": {
+      "002-b": "unidentified-silent"
     }
   },
   "36": {
@@ -1589,6 +1907,20 @@
       "032-a": "kvar-031",
       "033-a": "lloyd-032",
       "030-a": "unidentified-silent-001"
+    },
+    "fields": [
+      211
+    ],
+    "speakers": {
+      "009-a": "unidentified",
+      "010-a": "unidentified",
+      "021-a": "kvar",
+      "022-a": "kvar",
+      "023-a": "kvar",
+      "025-a": "kvar"
+    },
+    "silent": {
+      "030-a": "unidentified-silent"
     }
   },
   "37": {
@@ -1640,6 +1972,14 @@
       "044-a": "raine-044",
       "045-a": "kratos-045",
       "046-a": "genis-046"
+    },
+    "fields": [
+      208,
+      213
+    ],
+    "speakers": {
+      "037-a": "unidentified",
+      "038-a": "unidentified"
     }
   },
   "39": {
@@ -1714,6 +2054,15 @@
       "066-a": "lloyd-067",
       "067-a": "raine-068",
       "068-a": "raine-069"
+    },
+    "fields": [
+      241,
+      448,
+      522
+    ],
+    "speakers": {
+      "003-a": "unidentified",
+      "004-a": "unidentified"
     }
   },
   "40": {
@@ -1754,6 +2103,22 @@
       "033-a": "unidentified-033",
       "035-a": "sheena-034",
       "034-a": "unidentified-silent-001"
+    },
+    "fields": [
+      216
+    ],
+    "speakers": {
+      "002-a": "unidentified",
+      "007-a": "unidentified",
+      "009-a": "unidentified",
+      "010-a": "unidentified",
+      "011-a": "unidentified",
+      "026-a": "unidentified",
+      "031-a": "unidentified",
+      "033-a": "unidentified"
+    },
+    "silent": {
+      "034-a": "unidentified-silent"
     }
   },
   "41": {
@@ -1821,6 +2186,17 @@
       "057-a": "raine-060",
       "058-a": "lloyd-061",
       "059-a": "colette-062"
+    },
+    "fields": [
+      208,
+      217
+    ],
+    "speakers": {
+      "002-a": "pronyma",
+      "050-a": "unidentified",
+      "051-a": "unidentified",
+      "052-a": "unidentified",
+      "053-a": "unidentified"
     }
   },
   "42": {
@@ -1924,6 +2300,14 @@
       "096-a": "kratos-096",
       "097-a": "lloyd-097",
       "098-a": "lloyd-098"
+    },
+    "fields": [
+      300,
+      301,
+      305
+    ],
+    "speakers": {
+      "083-a": "unidentified"
     }
   },
   "43": {
@@ -2051,6 +2435,23 @@
       "118-a": "yggdrasill-120",
       "119-a": "kratos-121",
       "120-a": "kratos-122"
+    },
+    "fields": [
+      147,
+      535
+    ],
+    "speakers": {
+      "049-a": "colette",
+      "050-a": "colette",
+      "051-a": "colette",
+      "053-a": "colette",
+      "056-a": "colette",
+      "057-a": "colette",
+      "058-a": "colette",
+      "058-b": "colette",
+      "060-a": "colette",
+      "060-b": "colette",
+      "103-a": "unidentified"
     }
   },
   "44": {
@@ -2099,6 +2500,12 @@
       "041-a": "lloyd-041",
       "042-a": "lloyd-042",
       "043-a": "unidentified-043"
+    },
+    "fields": [
+      277
+    ],
+    "speakers": {
+      "043-a": "unidentified"
     }
   },
   "45": {
@@ -2151,6 +2558,33 @@
       "045-a": "lloyd-045",
       "046-a": "sheena-046",
       "008-b": "unidentified-silent-001"
+    },
+    "fields": [
+      276
+    ],
+    "speakers": {
+      "001-a": "yuan",
+      "003-a": "yuan",
+      "007-a": "yuan",
+      "008-a": "yuan",
+      "009-a": "yuan",
+      "010-a": "yuan",
+      "015-a": "yuan",
+      "020-a": "yuan",
+      "022-a": "yuan",
+      "024-a": "yuan",
+      "029-a": "yuan",
+      "033-a": "yuan",
+      "034-a": "yuan",
+      "035-a": "yuan",
+      "036-a": "yuan",
+      "038-a": "yuan",
+      "040-a": "yuan",
+      "041-a": "yuan",
+      "042-a": "unidentified"
+    },
+    "silent": {
+      "008-b": "unidentified-silent"
     }
   },
   "46": {
@@ -2205,6 +2639,12 @@
       "048-a": "sheena-047",
       "049-a": "lloyd-048",
       "033-a": "unidentified-silent-001"
+    },
+    "fields": [
+      268
+    ],
+    "silent": {
+      "033-a": "unidentified-silent"
     }
   },
   "47": {
@@ -2214,6 +2654,12 @@
       "002-a": "sheena-002",
       "004-a": "lloyd-003",
       "003-a": "unidentified-silent-001"
+    },
+    "fields": [
+      278
+    ],
+    "silent": {
+      "003-a": "unidentified-silent"
     }
   },
   "48": {
@@ -2252,6 +2698,14 @@
       "019-a": "unidentified-silent-001",
       "020-a": "unidentified-silent-002",
       "032-a": "unidentified-silent-003"
+    },
+    "fields": [
+      416
+    ],
+    "silent": {
+      "019-a": "unidentified-silent",
+      "020-a": "unidentified-silent",
+      "032-a": "unidentified-silent"
     }
   },
   "49": {
@@ -2293,6 +2747,27 @@
       "016-a": "unidentified-silent-001",
       "017-a": "unidentified-silent-002",
       "018-a": "unidentified-silent-003"
+    },
+    "fields": [
+      376
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "002-a": "unidentified",
+      "003-a": "zelos",
+      "004-a": "zelos",
+      "005-a": "unidentified",
+      "006-a": "unidentified",
+      "007-a": "unidentified",
+      "008-a": "unidentified",
+      "011-a": "unidentified",
+      "015-a": "unidentified",
+      "029-a": "unidentified"
+    },
+    "silent": {
+      "016-a": "unidentified-silent",
+      "017-a": "unidentified-silent",
+      "018-a": "unidentified-silent"
     }
   },
   "50": {
@@ -2322,7 +2797,10 @@
       "022-a": "lloyd-022",
       "023-a": "genis-023",
       "024-a": "raine-024"
-    }
+    },
+    "fields": [
+      377
+    ]
   },
   "51": {
     "name": "tethealla-bridge-escape",
@@ -2375,6 +2853,13 @@
       "046-a": "genis-046",
       "047-a": "zelos-047",
       "048-a": "lloyd-048"
+    },
+    "fields": [
+      75
+    ],
+    "speakers": {
+      "014-a": "unidentified",
+      "016-a": "unidentified"
     }
   },
   "52": {
@@ -2491,6 +2976,12 @@
       "109-a": "colette-109",
       "110-a": "lloyd-110",
       "111-a": "colette-111"
+    },
+    "fields": [
+      416
+    ],
+    "speakers": {
+      "008-a": "unidentified"
     }
   },
   "53": {
@@ -2514,6 +3005,19 @@
       "016-a": "unidentified-016",
       "017-a": "lloyd-017",
       "018-a": "colette-018"
+    },
+    "fields": [
+      468
+    ],
+    "speakers": {
+      "003-a": "unidentified",
+      "004-a": "unidentified",
+      "005-a": "unidentified",
+      "007-a": "regal",
+      "009-a": "regal",
+      "014-a": "regal",
+      "015-a": "regal",
+      "016-a": "unidentified"
     }
   },
   "54": {
@@ -2537,6 +3041,12 @@
       "016-a": "raine-016",
       "017-a": "lloyd-017",
       "015-b": "unidentified-silent-001"
+    },
+    "fields": [
+      434
+    ],
+    "silent": {
+      "015-b": "unidentified-silent"
     }
   },
   "55": {
@@ -2580,6 +3090,17 @@
       "036-a": "zelos-036",
       "037-a": "raine-037",
       "038-a": "sheena-038"
+    },
+    "fields": [
+      517
+    ],
+    "speakers": {
+      "009-a": "regal",
+      "012-a": "regal",
+      "013-a": "regal",
+      "015-a": "regal",
+      "016-a": "regal",
+      "017-a": "unidentified"
     }
   },
   "56": {
@@ -2673,6 +3194,22 @@
       "047-a": "unidentified-silent-001",
       "069-a": "unidentified-silent-002",
       "070-a": "unidentified-silent-003"
+    },
+    "fields": [
+      326,
+      327
+    ],
+    "speakers": {
+      "009-a": "regal",
+      "011-a": "regal",
+      "013-a": "regal",
+      "067-a": "unidentified",
+      "070-c": "regal"
+    },
+    "silent": {
+      "047-a": "unidentified-silent",
+      "069-a": "unidentified-silent",
+      "070-a": "unidentified-silent"
     }
   },
   "57": {
@@ -2714,6 +3251,16 @@
       "034-a": "raine-034",
       "035-a": "raine-035",
       "036-a": "lloyd-036"
+    },
+    "fields": [
+      426,
+      431
+    ],
+    "speakers": {
+      "003-a": "unidentified",
+      "005-a": "unidentified",
+      "008-a": "unidentified",
+      "009-a": "unidentified"
     }
   },
   "58": {
@@ -2763,7 +3310,11 @@
       "042-a": "zelos-042",
       "043-a": "zelos-043",
       "044-a": "zelos-044"
-    }
+    },
+    "fields": [
+      138,
+      139
+    ]
   },
   "59": {
     "name": "ozette-pursuit",
@@ -2794,6 +3345,16 @@
       "024-a": "rodyle-024",
       "025-a": "lloyd-025",
       "026-a": "lloyd-026"
+    },
+    "fields": [
+      425
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "004-a": "unidentified",
+      "006-a": "unidentified",
+      "021-a": "unidentified",
+      "023-a": "rodyle"
     }
   },
   "60": {
@@ -2869,7 +3430,12 @@
       "067-a": "lloyd-068",
       "068-a": "genis-069",
       "069-a": "genis-070"
-    }
+    },
+    "fields": [
+      425,
+      426,
+      431
+    ]
   },
   "61": {
     "name": "pact-with-volt",
@@ -2948,6 +3514,25 @@
       "041-a": "unidentified-silent-007",
       "046-a": "unidentified-silent-008",
       "055-a": "unidentified-silent-009"
+    },
+    "fields": [
+      475
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "002-a": "unidentified",
+      "003-a": "unidentified"
+    },
+    "silent": {
+      "006-a": "unidentified-silent",
+      "015-a": "unidentified-silent",
+      "019-a": "unidentified-silent",
+      "023-a": "unidentified-silent",
+      "036-a": "unidentified-silent",
+      "037-a": "unidentified-silent",
+      "041-a": "unidentified-silent",
+      "046-a": "unidentified-silent",
+      "055-a": "unidentified-silent"
     }
   },
   "62": {
@@ -2968,6 +3553,12 @@
       "013-a": "yuan-013",
       "014-a": "unidentified-014",
       "015-a": "yuan-015"
+    },
+    "fields": [
+      251
+    ],
+    "speakers": {
+      "014-a": "unidentified"
     }
   },
   "63": {
@@ -3045,6 +3636,13 @@
       "069-a": "raine-070",
       "070-a": "lloyd-071",
       "071-a": "raine-072"
+    },
+    "fields": [
+      137,
+      242
+    ],
+    "speakers": {
+      "041-a": "unidentified"
     }
   },
   "64": {
@@ -3102,7 +3700,11 @@
       "044-a": "mithos-050",
       "045-a": "lloyd-051",
       "046-a": "genis-052"
-    }
+    },
+    "fields": [
+      425,
+      432
+    ]
   },
   "65": {
     "name": "searching-for-alicia",
@@ -3136,6 +3738,15 @@
       "004-a": "regal-silent-002",
       "023-b": "unidentified-silent-003",
       "023-c": "unidentified-silent-004"
+    },
+    "fields": [
+      11
+    ],
+    "silent": {
+      "003-a": "unidentified-silent",
+      "004-a": "regal-silent",
+      "023-b": "unidentified-silent",
+      "023-c": "unidentified-silent"
     }
   },
   "66": {
@@ -3170,6 +3781,20 @@
       "027-a": "mithos-027",
       "028-a": "regal-028",
       "029-a": "lloyd-029"
+    },
+    "fields": [
+      11,
+      26
+    ],
+    "speakers": {
+      "005-a": "alicia",
+      "008-a": "alicia",
+      "010-a": "alicia",
+      "011-a": "alicia",
+      "012-a": "alicia",
+      "014-a": "alicia",
+      "016-a": "alicia",
+      "018-a": "alicia"
     }
   },
   "67": {
@@ -3224,6 +3849,15 @@
       "047-a": "lloyd-047",
       "048-a": "kuchinawa-048",
       "032-a": "unidentified-silent-001"
+    },
+    "fields": [
+      234
+    ],
+    "speakers": {
+      "026-a": "unidentified"
+    },
+    "silent": {
+      "032-a": "unidentified-silent"
     }
   },
   "68": {
@@ -3258,7 +3892,10 @@
       "026-a": "genis-027",
       "027-a": "raine-028",
       "028-a": "mithos-029"
-    }
+    },
+    "fields": [
+      238
+    ]
   },
   "69": {
     "name": "alliance-with-the-renegades",
@@ -3347,7 +3984,10 @@
       "082-a": "yuan-082",
       "083-a": "yuan-083",
       "084-a": "botta-084"
-    }
+    },
+    "fields": [
+      199
+    ]
   },
   "70": {
     "name": "island-ranch-confrontation",
@@ -3451,6 +4091,16 @@
       "097-a": "mithos-097",
       "098-a": "genis-098",
       "099-a": "mithos-099"
+    },
+    "fields": [
+      137,
+      223,
+      231,
+      232
+    ],
+    "speakers": {
+      "070-a": "unidentified",
+      "073-a": "unidentified"
     }
   },
   "71": {
@@ -3521,7 +4171,11 @@
       "063-a": "lloyd-063",
       "064-a": "gnome-064",
       "065-a": "gnome-065"
-    }
+    },
+    "fields": [
+      237,
+      323
+    ]
   },
   "72": {
     "name": "pact-with-celsius",
@@ -3556,6 +4210,18 @@
       "028-a": "lloyd-028",
       "029-a": "celsius-029",
       "030-a": "celsius-030"
+    },
+    "fields": [
+      323,
+      325
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "002-a": "unidentified",
+      "003-a": "unidentified",
+      "004-a": "unidentified",
+      "005-a": "celsius",
+      "007-a": "celsius"
     }
   },
   "73": {
@@ -3582,6 +4248,17 @@
       "019-a": "lloyd-019",
       "020-a": "shadow-020",
       "021-a": "shadow-021"
+    },
+    "fields": [
+      127
+    ],
+    "speakers": {
+      "008-a": "shadow",
+      "012-a": "shadow",
+      "014-a": "shadow",
+      "018-a": "shadow",
+      "020-a": "shadow",
+      "021-a": "shadow"
     }
   },
   "74": {
@@ -3630,6 +4307,13 @@
       "042-a": "lloyd-041",
       "017-a": "unidentified-silent-001",
       "026-b": "unidentified-silent-002"
+    },
+    "fields": [
+      510
+    ],
+    "silent": {
+      "017-a": "unidentified-silent",
+      "026-b": "unidentified-silent"
     }
   },
   "75": {
@@ -3659,6 +4343,12 @@
       "019-a": "presea-022",
       "020-a": "efreet-023",
       "021-a": "efreet-024"
+    },
+    "fields": [
+      221
+    ],
+    "speakers": {
+      "021-a": "efreet"
     }
   },
   "76": {
@@ -3687,7 +4377,11 @@
       "019-a": "luna-021",
       "020-a": "yuan-022",
       "021-a": "kratos-023"
-    }
+    },
+    "fields": [
+      366,
+      369
+    ]
   },
   "77": {
     "name": "the-giant-kharlan-tree",
@@ -3786,6 +4480,16 @@
       "093-a": "yuan-092",
       "094-a": "lloyd-093",
       "061-a": "unidentified-silent-001"
+    },
+    "fields": [
+      238
+    ],
+    "speakers": {
+      "071-a": "unidentified",
+      "072-a": "unidentified"
+    },
+    "silent": {
+      "061-a": "unidentified-silent"
     }
   },
   "78": {
@@ -3820,6 +4524,18 @@
       "027-a": "chocolat-027",
       "028-a": "lloyd-028",
       "029-a": "lloyd-029"
+    },
+    "fields": [
+      195
+    ],
+    "speakers": {
+      "003-a": "unidentified",
+      "004-a": "unidentified",
+      "005-a": "unidentified",
+      "008-a": "unidentified",
+      "009-a": "unidentified",
+      "011-a": "unidentified",
+      "014-a": "unidentified"
     }
   },
   "80": {
@@ -3931,6 +4647,12 @@
       "105-a": "presea-104",
       "106-a": "lloyd-105",
       "103-a": "presea-silent-001"
+    },
+    "fields": [
+      197
+    ],
+    "silent": {
+      "103-a": "presea-silent"
     }
   },
   "81": {
@@ -3967,7 +4689,10 @@
       "029-a": "lloyd-029",
       "030-a": "kratos-030",
       "031-a": "lloyd-031"
-    }
+    },
+    "fields": [
+      193
+    ]
   },
   "82": {
     "name": "sheenas-summon-spirit-plan",
@@ -3982,7 +4707,11 @@
       "008-a": "sheena-008",
       "009-a": "altessa-009",
       "010-a": "mithos-010"
-    }
+    },
+    "fields": [
+      80,
+      139
+    ]
   },
   "83": {
     "name": "colettes-cruxis-illness",
@@ -4008,7 +4737,11 @@
       "019-a": "raine-019",
       "020-a": "lloyd-020",
       "021-a": "yuan-021"
-    }
+    },
+    "fields": [
+      193,
+      276
+    ]
   },
   "84": {
     "name": "iselia-after-the-earthquake",
@@ -4038,7 +4771,10 @@
       "023-a": "zelos-023",
       "024-a": "zelos-024",
       "025-a": "kratos-025"
-    }
+    },
+    "fields": [
+      336
+    ]
   },
   "85": {
     "name": "returning-to-dirks-house",
@@ -4150,7 +4886,11 @@
       "103-a": "sheena-105",
       "104-a": "lloyd-106",
       "105-a": "sheena-107"
-    }
+    },
+    "fields": [
+      372,
+      374
+    ]
   },
   "86": {
     "name": "dirks-house-night-with-colette",
@@ -4184,7 +4924,10 @@
       "027-a": "lloyd-027",
       "028-a": "lloyd-028",
       "029-a": "colette-029"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "87": {
     "name": "dirks-house-night-with-genis",
@@ -4222,7 +4965,10 @@
       "031-a": "genis-031",
       "032-a": "lloyd-032",
       "033-a": "genis-033"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "88": {
     "name": "dirks-house-night-with-raine",
@@ -4261,7 +5007,10 @@
       "032-a": "raine-032",
       "033-a": "lloyd-033",
       "034-a": "raine-034"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "89": {
     "name": "dirks-house-night-with-zelos",
@@ -4309,7 +5058,10 @@
       "040-a": "zelos-041",
       "041-a": "lloyd-042",
       "042-a": "zelos-043"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "90": {
     "name": "dirks-house-night-with-presea",
@@ -4359,7 +5111,10 @@
       "041-a": "presea-043",
       "042-a": "lloyd-044",
       "043-a": "presea-045"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "91": {
     "name": "dirks-house-night-with-regal",
@@ -4405,7 +5160,10 @@
       "039-a": "lloyd-039",
       "040-a": "lloyd-040",
       "041-a": "regal-041"
-    }
+    },
+    "fields": [
+      372
+    ]
   },
   "92": {
     "name": "seles-and-the-cruxis-crystal",
@@ -4439,7 +5197,11 @@
       "027-a": "zelos-027",
       "028-a": "zelos-028",
       "029-a": "lloyd-029"
-    }
+    },
+    "fields": [
+      117,
+      118
+    ]
   },
   "93": {
     "name": "tethealla-tower-of-salvation",
@@ -4481,7 +5243,11 @@
       "035-a": "kratos-035",
       "036-a": "lloyd-036",
       "037-a": "kratos-037"
-    }
+    },
+    "fields": [
+      148,
+      150
+    ]
   },
   "94": {
     "name": "escaping-the-angels-cell",
@@ -4520,7 +5286,10 @@
       "029-a": "regal-032",
       "030-a": "lloyd-033",
       "031-a": "lloyd-034"
-    }
+    },
+    "fields": [
+      500
+    ]
   },
   "95": {
     "name": "infiltrating-the-angels-city",
@@ -4561,6 +5330,26 @@
       "034-a": "genis-034",
       "035-a": "unidentified-035",
       "036-a": "unidentified-036"
+    },
+    "fields": [
+      501,
+      504
+    ],
+    "speakers": {
+      "007-a": "unidentified",
+      "009-a": "unidentified",
+      "011-a": "unidentified",
+      "012-a": "unidentified",
+      "014-a": "unidentified",
+      "017-a": "unidentified",
+      "018-a": "unidentified",
+      "021-a": "unidentified",
+      "023-a": "unidentified",
+      "027-a": "unidentified",
+      "030-a": "unidentified",
+      "031-a": "unidentified",
+      "035-a": "unidentified",
+      "036-a": "unidentified"
     }
   },
   "96": {
@@ -4650,6 +5439,12 @@
       "080-a": "genis-082",
       "081-a": "raine-083",
       "082-a": "lloyd-084"
+    },
+    "fields": [
+      536
+    ],
+    "speakers": {
+      "007-a": "unidentified"
     }
   },
   "97": {
@@ -4755,6 +5550,17 @@
       "097-a": "lloyd-098",
       "098-a": "unidentified-099",
       "099-a": "unidentified-100"
+    },
+    "fields": [
+      140,
+      143
+    ],
+    "speakers": {
+      "001-a": "unidentified",
+      "002-a": "unidentified",
+      "025-a": "unidentified",
+      "098-a": "unidentified",
+      "099-a": "unidentified"
     }
   },
   "98": {
@@ -4828,6 +5634,13 @@
       "063-a": "colette-066",
       "064-a": "colette-067",
       "053-a": "unidentified-silent-001"
+    },
+    "fields": [
+      313,
+      317
+    ],
+    "silent": {
+      "053-a": "unidentified-silent"
     }
   },
   "99": {
@@ -4889,7 +5702,11 @@
       "054-a": "genis-054",
       "055-a": "lloyd-055",
       "056-a": "genis-056"
-    }
+    },
+    "fields": [
+      313,
+      317
+    ]
   },
   "100": {
     "name": "flanoir-night-with-raine",
@@ -4941,7 +5758,11 @@
       "044-a": "raine-045",
       "045-a": "lloyd-046",
       "046-a": "raine-047"
-    }
+    },
+    "fields": [
+      313,
+      317
+    ]
   },
   "101": {
     "name": "flanoir-night-with-sheena",
@@ -5016,6 +5837,14 @@
       "069-a": "sheena-068",
       "047-a": "unidentified-silent-001",
       "050-a": "unidentified-silent-002"
+    },
+    "fields": [
+      313,
+      317
+    ],
+    "silent": {
+      "047-a": "unidentified-silent",
+      "050-a": "unidentified-silent"
     }
   },
   "102": {
@@ -5086,6 +5915,13 @@
       "063-a": "lloyd-063",
       "065-a": "zelos-064",
       "064-a": "unidentified-silent-001"
+    },
+    "fields": [
+      313,
+      317
+    ],
+    "silent": {
+      "064-a": "unidentified-silent"
     }
   },
   "103": {
@@ -5167,6 +6003,16 @@
       "028-a": "unidentified-silent-002",
       "058-a": "unidentified-silent-003",
       "074-a": "unidentified-silent-004"
+    },
+    "fields": [
+      313,
+      317
+    ],
+    "silent": {
+      "008-b": "unidentified-silent",
+      "028-a": "unidentified-silent",
+      "058-a": "unidentified-silent",
+      "074-a": "unidentified-silent"
     }
   },
   "104": {
@@ -5229,7 +6075,11 @@
       "055-a": "lloyd-055",
       "056-a": "regal-056",
       "057-a": "regal-057"
-    }
+    },
+    "fields": [
+      313,
+      317
+    ]
   },
   "105": {
     "name": "flanoir-night-with-kratos",
@@ -5302,6 +6152,13 @@
       "066-a": "kratos-066",
       "067-a": "lloyd-067",
       "068-a": "lloyd-068"
+    },
+    "fields": [
+      313,
+      317
+    ],
+    "speakers": {
+      "002-a": "unidentified"
     }
   },
   "106": {
@@ -5376,7 +6233,10 @@
       "064-a": "zelos-067",
       "065-a": "lloyd-068",
       "066-a": "zelos-069"
-    }
+    },
+    "fields": [
+      314
+    ]
   },
   "107": {
     "name": "zelos-at-the-tower",
@@ -5459,6 +6319,16 @@
       "074-a": "sheena-076",
       "001-a": "unidentified-silent-001",
       "005-a": "unidentified-silent-002"
+    },
+    "fields": [
+      150
+    ],
+    "speakers": {
+      "037-a": "unidentified"
+    },
+    "silent": {
+      "001-a": "unidentified-silent",
+      "005-a": "unidentified-silent"
     }
   },
   "108": {
@@ -5561,6 +6431,16 @@
       "045-a": "unidentified-silent-003",
       "046-a": "unidentified-silent-004",
       "076-a": "unidentified-silent-005"
+    },
+    "fields": [
+      184
+    ],
+    "silent": {
+      "008-a": "unidentified-silent",
+      "009-a": "unidentified-silent",
+      "045-a": "unidentified-silent",
+      "046-a": "unidentified-silent",
+      "076-a": "unidentified-silent"
     }
   },
   "109": {
@@ -5582,7 +6462,10 @@
       "013-a": "kratos-014",
       "014-a": "kratos-015",
       "015-a": "lloyd-016"
-    }
+    },
+    "fields": [
+      184
+    ]
   },
   "110": {
     "name": "heimdall-night-with-colette",
@@ -5642,6 +6525,15 @@
       "044-a": "unidentified-silent-001",
       "047-a": "unidentified-silent-002",
       "051-a": "unidentified-silent-003"
+    },
+    "fields": [
+      284,
+      285
+    ],
+    "silent": {
+      "044-a": "unidentified-silent",
+      "047-a": "unidentified-silent",
+      "051-a": "unidentified-silent"
     }
   },
   "111": {
@@ -5691,6 +6583,13 @@
       "043-a": "lloyd-042",
       "044-a": "genis-043",
       "027-a": "unidentified-silent-001"
+    },
+    "fields": [
+      284,
+      285
+    ],
+    "silent": {
+      "027-a": "unidentified-silent"
     }
   },
   "112": {
@@ -5740,7 +6639,11 @@
       "042-a": "raine-042",
       "043-a": "raine-043",
       "044-a": "lloyd-044"
-    }
+    },
+    "fields": [
+      284,
+      285
+    ]
   },
   "113": {
     "name": "heimdall-night-with-sheena",
@@ -5789,7 +6692,11 @@
       "042-a": "lloyd-042",
       "043-a": "sheena-043",
       "044-a": "lloyd-044"
-    }
+    },
+    "fields": [
+      284,
+      285
+    ]
   },
   "114": {
     "name": "heimdall-night-with-zelos",
@@ -5858,7 +6765,11 @@
       "061-a": "lloyd-062",
       "062-a": "zelos-063",
       "063-a": "lloyd-064"
-    }
+    },
+    "fields": [
+      284,
+      285
+    ]
   },
   "115": {
     "name": "heimdall-night-with-presea",
@@ -5907,6 +6818,13 @@
       "043-a": "presea-042",
       "044-a": "lloyd-043",
       "030-a": "unidentified-silent-001"
+    },
+    "fields": [
+      284,
+      285
+    ],
+    "silent": {
+      "030-a": "unidentified-silent"
     }
   },
   "116": {
@@ -5966,7 +6884,11 @@
       "052-a": "regal-052",
       "053-a": "regal-053",
       "054-a": "regal-054"
-    }
+    },
+    "fields": [
+      284,
+      285
+    ]
   },
   "117": {
     "name": "duel-with-kratos",
@@ -6031,6 +6953,12 @@
       "058-a": "lloyd-058",
       "059-a": "yuan-059",
       "010-a": "unidentified-silent-001"
+    },
+    "fields": [
+      484
+    ],
+    "silent": {
+      "010-a": "unidentified-silent"
     }
   },
   "118": {
@@ -6070,7 +6998,10 @@
       "031-a": "origin-032",
       "032-a": "origin-033",
       "033-a": "origin-034"
-    }
+    },
+    "fields": [
+      484
+    ]
   },
   "119": {
     "name": "mithos-in-the-cruxis-crystal",
@@ -6119,6 +7050,14 @@
       "042-a": "kratos-042",
       "043-a": "colette-043",
       "044-a": "colette-044"
+    },
+    "fields": [
+      484
+    ],
+    "aliases": {
+      "025-a": "lloyd-020",
+      "030-a": "lloyd-016",
+      "035-a": "lloyd-020"
     }
   },
   "120": {
@@ -6171,6 +7110,13 @@
       "043-a": "kratos-045",
       "044-a": "kratos-046",
       "045-a": "lloyd-047"
+    },
+    "fields": [
+      291,
+      484
+    ],
+    "speakers": {
+      "036-a": "unidentified"
     }
   },
   "121": {
@@ -6224,6 +7170,13 @@
       "043-a": "lloyd-046",
       "044-a": "lloyd-047",
       "036-a": "unidentified-silent-001"
+    },
+    "fields": [
+      372,
+      374
+    ],
+    "silent": {
+      "036-a": "unidentified-silent"
     }
   },
   "122": {
@@ -6247,6 +7200,12 @@
       "016-a": "lloyd-016",
       "017-a": "unidentified-017",
       "018-a": "lloyd-018"
+    },
+    "fields": [
+      129
+    ],
+    "speakers": {
+      "017-a": "unidentified"
     }
   },
   "123": {
@@ -6410,6 +7369,25 @@
       "156-a": "mithos-156",
       "157-a": "colette-157",
       "158-a": "lloyd-158"
+    },
+    "fields": [
+      238,
+      502,
+      530
+    ],
+    "speakers": {
+      "014-a": "unidentified",
+      "035-a": "unidentified",
+      "053-a": "unidentified",
+      "074-a": "unidentified",
+      "091-a": "unidentified",
+      "110-a": "unidentified",
+      "133-a": "unidentified",
+      "149-a": "unidentified"
+    },
+    "aliases": {
+      "154-a": "mithos-016",
+      "155-a": "mithos-017"
     }
   },
   "124": {
@@ -6533,6 +7511,15 @@
       "094-a": "unidentified-silent-002",
       "095-a": "unidentified-silent-003",
       "098-a": "unidentified-silent-004"
+    },
+    "fields": [
+      503
+    ],
+    "silent": {
+      "093-a": "unidentified-silent",
+      "094-a": "unidentified-silent",
+      "095-a": "unidentified-silent",
+      "098-a": "unidentified-silent"
     }
   },
   "125": {
@@ -6754,6 +7741,32 @@
       "212-a": "kratos-214",
       "213-a": "kratos-215",
       "042-a": "unidentified-silent-001"
+    },
+    "fields": [
+      501
+    ],
+    "speakers": {
+      "011-a": "unidentified",
+      "056-a": "lloyd",
+      "060-a": "unidentified",
+      "061-a": "unidentified",
+      "064-a": "unidentified",
+      "065-a": "unidentified",
+      "066-a": "unidentified",
+      "070-a": "unidentified",
+      "071-a": "unidentified",
+      "072-a": "unidentified",
+      "119-a": "unidentified",
+      "153-a": "unidentified",
+      "191-a": "lloyd",
+      "195-a": "lloyd",
+      "199-a": "lloyd",
+      "200-a": "lloyd",
+      "200-b": "lloyd",
+      "201-a": "lloyd"
+    },
+    "silent": {
+      "042-a": "unidentified-silent"
     }
   },
   "126": {
@@ -6925,6 +7938,62 @@
       "007-b": "unidentified-silent-007",
       "113-a": "unidentified-silent-008",
       "116-a": "unidentified-silent-009"
+    },
+    "fields": [
+      500
+    ],
+    "speakers": {
+      "014-a": "unidentified",
+      "017-a": "unidentified",
+      "021-a": "unidentified",
+      "022-a": "unidentified",
+      "022-b": "unidentified",
+      "024-a": "unidentified",
+      "025-a": "unidentified",
+      "027-a": "unidentified",
+      "030-a": "unidentified",
+      "031-a": "unidentified",
+      "034-a": "unidentified",
+      "035-a": "unidentified",
+      "041-a": "unidentified",
+      "043-a": "unidentified",
+      "044-a": "unidentified",
+      "047-a": "unidentified",
+      "048-a": "unidentified",
+      "050-a": "unidentified",
+      "051-a": "unidentified",
+      "053-a": "unidentified",
+      "065-a": "unidentified",
+      "071-a": "unidentified",
+      "087-a": "unidentified",
+      "088-a": "unidentified",
+      "089-a": "unidentified",
+      "090-a": "unidentified",
+      "107-a": "unidentified",
+      "114-a": "unidentified",
+      "115-a": "unidentified",
+      "123-a": "unidentified",
+      "141-a": "unidentified",
+      "142-a": "unidentified",
+      "146-a": "unidentified",
+      "149-b": "unidentified",
+      "151-a": "unidentified",
+      "155-a": "unidentified"
+    },
+    "silent": {
+      "002-a": "unidentified-silent",
+      "003-a": "unidentified-silent",
+      "004-a": "unidentified-silent",
+      "005-a": "unidentified-silent",
+      "006-a": "unidentified-silent",
+      "007-a": "unidentified-silent",
+      "007-b": "unidentified-silent",
+      "113-a": "unidentified-silent",
+      "116-a": "unidentified-silent"
+    },
+    "aliases": {
+      "121-a": "presea-058",
+      "154-a": "colette-115"
     }
   },
   "127": {
@@ -6944,7 +8013,10 @@
       "012-a": "lloyd-012",
       "013-a": "kratos-013",
       "014-a": "lloyd-014"
-    }
+    },
+    "fields": [
+      502
+    ]
   },
   "128": {
     "name": "before-the-final-battle",
@@ -6976,6 +8048,12 @@
       "023-a": "lloyd-025",
       "024-a": "lloyd-026",
       "022-d": "unidentified-silent-001"
+    },
+    "fields": [
+      136
+    ],
+    "silent": {
+      "022-d": "unidentified-silent"
     }
   },
   "129": {
@@ -6993,7 +8071,10 @@
       "010-a": "zelos-010",
       "011-a": "presea-011",
       "012-a": "regal-012"
-    }
+    },
+    "fields": [
+      136
+    ]
   },
   "130": {
     "name": "the-final-confrontation-with-mithos",
@@ -7061,6 +8142,19 @@
       "061-a": "lloyd-061",
       "062-a": "unidentified-062",
       "063-a": "lloyd-063"
+    },
+    "fields": [
+      136
+    ],
+    "speakers": {
+      "048-a": "unidentified",
+      "050-a": "unidentified",
+      "051-a": "unidentified",
+      "053-a": "unidentified",
+      "057-a": "unidentified",
+      "058-a": "unidentified",
+      "059-a": "unidentified",
+      "062-a": "unidentified"
     }
   },
   "131": {
@@ -7130,6 +8224,25 @@
       "060-a": "lloyd-062",
       "061-a": "colette-063",
       "062-a": "unidentified-064"
+    },
+    "fields": [
+      152,
+      534
+    ],
+    "speakers": {
+      "002-a": "unidentified",
+      "003-a": "unidentified",
+      "005-a": "unidentified",
+      "006-a": "unidentified",
+      "007-a": "unidentified",
+      "009-a": "unidentified",
+      "010-a": "unidentified",
+      "044-a": "unidentified",
+      "045-a": "unidentified",
+      "046-a": "unidentified",
+      "048-a": "unidentified",
+      "050-a": "unidentified",
+      "062-a": "unidentified"
     }
   },
   "132": {
@@ -7201,6 +8314,29 @@
       "065-a": "lloyd-064",
       "066-a": "lloyd-065",
       "010-a": "unidentified-silent-001"
+    },
+    "fields": [
+      26,
+      139,
+      152,
+      326,
+      344,
+      360,
+      372,
+      405
+    ],
+    "speakers": {
+      "026-a": "unidentified",
+      "027-a": "unidentified",
+      "035-a": "tethealla-king",
+      "037-a": "tethealla-king",
+      "039-a": "tethealla-king",
+      "054-a": "unidentified",
+      "055-a": "unidentified",
+      "056-a": "unidentified"
+    },
+    "silent": {
+      "010-a": "unidentified-silent"
     }
   },
   "201": {
@@ -7236,7 +8372,10 @@
       "028-a": "zelos-028",
       "029-a": "zelos-029",
       "030-a": "lloyd-030"
-    }
+    },
+    "fields": [
+      395
+    ]
   },
   "202": {
     "name": "zelos-farewell-letter",
@@ -7256,6 +8395,15 @@
       "013-a": "lloyd-013",
       "014-a": "noishe-014",
       "015-a": "lloyd-015"
+    },
+    "fields": [
+      314,
+      317
+    ],
+    "speakers": {
+      "003-a": "zelos",
+      "004-a": "zelos",
+      "005-a": "zelos"
     }
   },
   "203": {
@@ -7283,7 +8431,10 @@
       "020-a": "regal-020",
       "021-a": "regal-021",
       "022-a": "regal-022"
-    }
+    },
+    "fields": [
+      178
+    ]
   },
   "204": {
     "name": "sheena-holds-back-the-roots",
@@ -7331,6 +8482,12 @@
       "041-a": "sheena-041",
       "042-a": "sheena-042",
       "043-a": "unidentified-043"
+    },
+    "fields": [
+      179
+    ],
+    "speakers": {
+      "043-a": "unidentified"
     }
   },
   "205": {
@@ -7382,7 +8539,10 @@
       "044-a": "raine-044",
       "045-a": "lloyd-045",
       "046-a": "raine-046"
-    }
+    },
+    "fields": [
+      180
+    ]
   },
   "206": {
     "name": "presea-enters-the-locked-room",
@@ -7412,7 +8572,11 @@
       "023-a": "presea-023",
       "024-a": "lloyd-024",
       "025-a": "lloyd-025"
-    }
+    },
+    "fields": [
+      173,
+      181
+    ]
   },
   "207": {
     "name": "genis-stops-the-trap",
@@ -7456,6 +8620,12 @@
       "037-a": "genis-037",
       "038-a": "lloyd-038",
       "039-a": "genis-039"
+    },
+    "fields": [
+      182
+    ],
+    "aliases": {
+      "016-a": "lloyd-015"
     }
   },
   "208": {
@@ -7472,7 +8642,10 @@
       "009-a": "lloyd-009",
       "010-a": "lloyd-010",
       "011-a": "lloyd-011"
-    }
+    },
+    "fields": [
+      183
+    ]
   },
   "209": {
     "name": "lloyd-reaches-the-tower-trap",
@@ -7499,7 +8672,11 @@
       "020-a": "raine-020",
       "021-a": "raine-021",
       "022-a": "zelos-022"
-    }
+    },
+    "fields": [
+      183,
+      184
+    ]
   },
   "210": {
     "name": "virginias-story",
@@ -7583,6 +8760,41 @@
       "053-a": "raine-077",
       "054-a": "virginia-diary-keeper-078",
       "055-a": "raine-079"
+    },
+    "fields": [
+      185,
+      188,
+      189
+    ],
+    "speakers": {
+      "001-a": "virginia-diary-keeper",
+      "003-a": "virginia-diary-keeper",
+      "028-a": "virginia-diary-keeper",
+      "030-a": "virginia-diary-keeper",
+      "030-b": "virginia-diary-keeper",
+      "032-a": "virginia-diary-keeper",
+      "032-b": "virginia-diary-keeper",
+      "034-a": "virginia-diary-keeper",
+      "034-b": "virginia-diary-keeper",
+      "036-a": "virginia-diary-keeper",
+      "036-b": "virginia-diary-keeper",
+      "036-c": "virginia-diary-keeper",
+      "036-d": "virginia-diary-keeper",
+      "038-a": "virginia-diary-keeper",
+      "038-b": "virginia-diary-keeper",
+      "038-c": "virginia-diary-keeper",
+      "040-a": "virginia-diary-keeper",
+      "040-b": "virginia-diary-keeper",
+      "041-a": "virginia-diary-keeper",
+      "044-a": "virginia-diary",
+      "044-b": "virginia-diary",
+      "044-c": "virginia-diary",
+      "044-d": "virginia-diary",
+      "046-a": "virginia-diary-keeper",
+      "046-b": "virginia-diary-keeper",
+      "048-a": "virginia-diary-keeper",
+      "051-a": "virginia-diary-keeper",
+      "054-a": "virginia-diary-keeper"
     }
   },
   "212": {
@@ -7699,6 +8911,43 @@
       "079-a": "unidentified-silent-003",
       "080-a": "unidentified-silent-004",
       "081-a": "unidentified-silent-005"
+    },
+    "fields": [
+      11,
+      26
+    ],
+    "speakers": {
+      "031-a": "alicia",
+      "034-a": "alicia",
+      "048-a": "alicia",
+      "050-a": "alicia",
+      "051-a": "alicia",
+      "052-a": "alicia",
+      "054-a": "alicia",
+      "055-a": "alicia",
+      "057-a": "alicia",
+      "058-a": "alicia",
+      "060-a": "alicia",
+      "062-a": "unidentified",
+      "063-a": "unidentified",
+      "074-a": "alicia",
+      "075-a": "alicia",
+      "082-a": "alicia",
+      "083-a": "alicia",
+      "084-a": "alicia",
+      "086-a": "alicia",
+      "087-a": "alicia",
+      "088-a": "alicia",
+      "092-a": "alicia",
+      "093-a": "alicia",
+      "100-a": "unidentified"
+    },
+    "silent": {
+      "061-a": "regal-silent",
+      "078-a": "unidentified-silent",
+      "079-a": "unidentified-silent",
+      "080-a": "unidentified-silent",
+      "081-a": "unidentified-silent"
     }
   },
   "213": {
@@ -7735,6 +8984,39 @@
       "029-a": "silence-029",
       "030-a": "silence-030",
       "031-a": "silence-031"
+    },
+    "silent": {
+      "001-a": "silence",
+      "002-a": "silence",
+      "003-a": "silence",
+      "004-a": "silence",
+      "005-a": "silence",
+      "006-a": "silence",
+      "007-a": "silence",
+      "008-a": "silence",
+      "009-a": "silence",
+      "010-a": "silence",
+      "011-a": "silence",
+      "012-a": "silence",
+      "013-a": "silence",
+      "014-a": "silence",
+      "015-a": "silence",
+      "016-a": "silence",
+      "017-a": "silence",
+      "018-a": "silence",
+      "019-a": "silence",
+      "020-a": "silence",
+      "021-a": "silence",
+      "022-a": "silence",
+      "023-a": "silence",
+      "024-a": "silence",
+      "025-a": "silence",
+      "026-a": "silence",
+      "027-a": "silence",
+      "028-a": "silence",
+      "029-a": "silence",
+      "030-a": "silence",
+      "031-a": "silence"
     }
   }
 }
