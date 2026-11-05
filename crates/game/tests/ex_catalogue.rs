@@ -7,7 +7,7 @@ use resonance_events::party::Party;
 #[test]
 #[ignore = "requires current EX library; metadata-only mods"]
 fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> Result<()> {
-    use resonance_content::{characters::Gem, resources::Key};
+    use resonance_content::resources::Key;
     let retained = gameplay(&common::library(), true)?;
     let original = SessionData::load(&retained)?;
     let strong_key = Key::<resonance_content::ex_skills::Skill>::new("ex-skills/strong")?;
@@ -18,16 +18,10 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     let regal = common::original::<resonance_content::characters::Entry>(8);
     let presea = common::original::<resonance_content::characters::Entry>(7);
     let lemon = Key::<resonance_content::items::Entry>::new("items/lemon")?;
-    let mut strong = retained
-        .catalogue::<resonance_content::ex_skills::Skill>()?
-        .get(&strong_key)?
-        .clone();
+    let mut strong = retained.catalogue()?.get(&strong_key)?.clone();
     strong.stat_bonuses[0].percent = 10;
     strong.text["name"] = "Mighty".into();
-    let mut skill = retained
-        .catalogue::<resonance_content::ex_skills::Skill>()?
-        .get(&compound)?
-        .clone();
+    let mut skill = retained.catalogue()?.get(&compound)?.clone();
     let shared = skill
         .combinations
         .iter_mut()
@@ -38,28 +32,9 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
         [lloyd.clone(), sheena.clone(), regal.clone()].into()
     );
     shared.requires = vec![strong_key.clone(), dodge.clone()];
-    let mut character = retained
-        .catalogue::<resonance_content::characters::Entry>()?
-        .get(&lloyd)?
-        .clone();
+    let mut character = retained.catalogue()?.get(&lloyd)?.clone();
     let initial = character.initial.as_mut().unwrap();
-    initial.ex_gems = [
-        (
-            1,
-            Gem {
-                level: 5,
-                skill: Some(strong_key.clone()),
-            },
-        ),
-        (
-            2,
-            Gem {
-                level: 5,
-                skill: Some(dodge.clone()),
-            },
-        ),
-    ]
-    .into();
+    initial.ex_gems = common::starting_gems(5, [strong_key.clone(), dodge.clone()]).into();
     initial.compound_ex_skills = vec![compound.clone()];
     initial.recent_compound_ex_skills = vec![compound.clone()];
     let mut forage = retained
@@ -160,12 +135,7 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     gathered.recover(&data)?;
     assert_eq!(gathered.items[&berry], 1);
     assert!(gathered.found_items.contains(&berry));
-    let mut saved: Party = serde_json::from_slice(&serde_json::to_vec(&Party::new(
-        &original,
-        Default::default(),
-    )?)?)?;
-    saved.bind_rules(&data);
-    saved.validate(&data)?;
+    let saved = common::existing_save(&original, &data)?;
     assert_eq!(saved.members[0].ex_skills, std::array::from_fn(|_| None));
     assert_eq!(
         SessionData::load(&retained)?

@@ -1,6 +1,15 @@
 use super::*;
-use crate::battle::encounter::fixtures::native_formation;
-use resonance_battle::TechniqueId;
+use crate::battle::results::test_support::{
+    Source, asset_root, fixture_options, native_key, native_member, technique,
+};
+use resonance_battle::{Battle, BattlePhase, TechniqueId};
+use resonance_content::{
+    arte::document::{Entry as ArteEntry, Key as ArteKey},
+    characters::Entry as CharacterEntry,
+    diagnostics::Diagnostics,
+    library::Library,
+};
+use resonance_events::party::Party;
 
 #[test]
 fn conversations_select_the_first_matching_branch_and_bind_each_enemy_instance() -> Result<()> {
@@ -64,23 +73,25 @@ fn conversations_select_the_first_matching_branch_and_bind_each_enemy_instance()
     Ok(())
 }
 
+fn enter_combat(battle: &mut Battle) -> Result<()> {
+    for _ in 0..600 {
+        let frame = battle.step(Default::default())?;
+        if battle.phase() == BattlePhase::Combat && !frame.clock.paused() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("prepared encounter did not reach active combat")
+}
+
 #[test]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
-    use crate::battle::results::item_tests::{native_handle, native_key};
-    use resonance_content::{diagnostics::Diagnostics, session::SessionData};
-    use resonance_events::{battle::DefeatPolicy, party::Party};
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
-        });
-
+    let root = asset_root("cooked");
     let overlay = tempfile::tempdir()?;
     resonance_content::library::init_mod(overlay.path())?;
     let first_item = overlay.path().join("items/aa-gel");
     std::fs::create_dir_all(&first_item)?;
-    let base = resonance_content::library::Library::open_paths(&root, &[])?;
+    let base = Library::open_paths(&root, &[])?;
     std::fs::write(
         first_item.join("item.jsonc"),
         base.snapshot().read(
@@ -91,67 +102,46 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
     for paranoid in [false, true] {
         let diagnostics = Diagnostics::new(paranoid);
         let library = if paranoid {
-            resonance_content::library::Library::open_paths(&root, &[overlay.path().to_owned()])?
+            Library::open_paths(&root, &[overlay.path().to_owned()])?
         } else {
             base.clone()
         };
-        let files =
-            resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
-        let session = SessionData::load(&files)?;
-        let menus = session.rules.as_deref().context("missing menu rules")?;
-        let mut party = Party::new(&session, Default::default())?;
+        let source = Source::load(&library, &diagnostics)?;
+        let session = &source.session;
+        let menus = &source.menus;
+        let mut party = source.party(&[1, 3])?;
         party.battle_rules.modifiers = 0x0150;
         party.battle_rules.attack_adjustment = -50;
         party.battle_rules.defense_adjustment = 50;
         party.battle_rules.intelligence_adjustment = -25;
-        let lloyd = native_key::<resonance_content::characters::Entry>(&session, 1)?;
-        let genis_owner = native_key::<resonance_content::characters::Entry>(&session, 3)?;
-        let first = native_key::<resonance_content::arte::document::Entry>(&session, 1)?;
-        let second = native_key::<resonance_content::arte::document::Entry>(&session, 2)?;
-        let technique = |id| -> Result<_> {
-            Ok(TechniqueId(native_handle::<
-                resonance_content::arte::document::Entry,
-            >(&session, id)?))
-        };
-        party.formation = vec![lloyd.clone(), genis_owner.clone()];
-        party.field_leader = Some(lloyd.clone());
-        let genis_member = party
-            .member_index(&genis_owner)
-            .map_err(anyhow::Error::msg)?;
+        let lloyd = native_member(&party, session, 1)?;
+        let genis_member = native_member(&party, session, 3)?;
+        let first = native_key::<ArteEntry>(session, 1)?;
+        let second = native_key::<ArteEntry>(session, 2)?;
+        let guard_key = native_key::<ArteEntry>(session, 34)?;
+        let id = |original| technique(session, original);
+        let (fang, followup, guard) = (id(1)?, id(2)?, id(34)?);
+        let (fire_ball, stalagmite) = (id(66)?, id(75)?);
         party.members[genis_member].techniques.clear();
         party.members[genis_member].disabled_techniques.clear();
         party.members[genis_member].arte_bindings.clear();
-        let lloyd = party.member_index(&lloyd).map_err(anyhow::Error::msg)?;
         party.members[lloyd].techniques = [first.clone(), second.clone()].into();
-        party.members[lloyd].set_active_shortcuts([
-            Some(first.clone()),
-            Some(second.clone()),
-            None,
-            None,
-        ]);
+        let initial = [Some(first.clone()), Some(second.clone()), None, None];
+        party.members[lloyd].set_active_shortcuts(initial.clone());
         party.members[lloyd].technique_uses = [(first.clone(), 17), (second.clone(), 23)].into();
-        party.validate(&session)?;
-        let inputs = Assets::capture(
-            &mut library.snapshot(),
-            menus,
-            &session,
-            &party,
-            native_formation(&library, 2, 13, DefeatPolicy::ResumeEvent)?,
-            files.diagnostics().clone(),
-            &(|| false),
-        )?;
+        party.validate(session)?;
+        let inputs = source.capture(&party, 2)?;
         assert!(
             inputs
                 .arte_scenes
-                .contains_key(&resonance_battle::ArteScene::Spell(technique(75)?.0))
+                .contains_key(&resonance_battle::ArteScene::Spell(stalagmite.0))
         );
         use resonance_battle::learning::{
             LearningAttempt, LearningCatalogue, LearningEntry, LearningMode,
         };
-        let fire_ball = technique(66)?;
         let learner = LearningCatalogue::new(Arc::clone(&inputs.catalogue))?.prepare_member(
             LearningEntry {
-                character: genis_owner.clone(),
+                character: party.members[genis_member].character.clone(),
                 level: 5,
                 balance: 0,
                 angel_progress: 0,
@@ -169,18 +159,11 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 |_| true,
                 || 0,
             )?,
-            Some(technique(70)?)
+            Some(id(70)?)
         );
-        let result = inputs.prepare(
-            menus,
-            PrepareOptions {
-                random_seed: 1234,
-                field: Some(library.native_key(332)?),
-                story: 2500,
-                ..Default::default()
-            },
-            |request| Ok(Some(request)),
-        )?;
+        let result = inputs.prepare(menus, fixture_options(&library, 1234)?, |request| {
+            Ok(Some(request))
+        })?;
         assert!(!diagnostics.has_errors());
         let (stun_bank, stun) = result.stun_particle.as_ref().context("stun bird missing")?;
         let render = result
@@ -205,101 +188,87 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 Some(resonance_battle::item::Effect::Recover { hp: 30, tp: 0 })
             ));
         }
+        let adjustments = resonance_battle::CombatAdjustments {
+            attack: -50,
+            defense: 50,
+            intelligence: -25,
+            attack_quarters: 1,
+            defense_eighths: 1,
+            accuracy_quarters: 1,
+        };
         for actor in battle.actors() {
+            let party = actor.side == resonance_battle::Side::Party;
             assert_eq!(
                 actor.combat_adjustments,
-                if actor.side == resonance_battle::Side::Party {
-                    resonance_battle::CombatAdjustments {
-                        attack: -50,
-                        defense: 50,
-                        intelligence: -25,
-                        attack_quarters: 1,
-                        defense_eighths: 1,
-                        accuracy_quarters: 1,
-                    }
+                if party {
+                    adjustments
                 } else {
                     Default::default()
                 }
             );
         }
         let actor = battle.actor_ids().next().unwrap();
-        let supported = battle
-            .prepared_technique(actor, technique(1)?)
-            .context("supported Demon Fang missing")?
-            .action;
-        assert!(battle.prepared_technique(actor, technique(2)?).is_some());
+        let genis = battle.actor_ids().nth(1).unwrap();
+        let prepared = |owner, arte| {
+            battle
+                .prepared_technique(owner, arte)
+                .unwrap_or_else(|| panic!("missing capacity for {arte:?}, actor {owner:?}"))
+                .action
+        };
+        let supported = prepared(actor, fang);
+        prepared(actor, followup);
+        assert_eq!(battle.technique_is_current(actor, followup), Some(true));
+        for (arte, uses) in [(fang, 17), (followup, 23)] {
+            assert_eq!(battle.technique_uses(actor, arte), Some(uses));
+        }
+        assert_eq!(party.members[lloyd].active_shortcuts(), initial);
+        for (arte, duration) in [(id(63)?, 315), (fire_ball, 90)] {
+            let action = prepared(genis, arte);
+            assert_eq!(result.feedback.casting[&action].notice_duration(), duration);
+        }
+
+        // Both the caster and the fighter have dormant actions. Learning each
+        // must reuse its prepared slot and preserve the original shortcuts.
+        let guard_action = prepared(actor, guard);
+        let spell_action = prepared(genis, stalagmite);
+        for (owner, arte) in [(actor, guard), (genis, stalagmite)] {
+            assert_eq!(battle.technique_is_current(owner, arte), Some(false));
+        }
+        enter_combat(&mut battle)?;
         assert_eq!(
-            battle.technique_is_current(actor, technique(2)?),
-            Some(true)
+            battle.record_technique_acquisition(genis, stalagmite)?,
+            spell_action
         );
-        assert_eq!(battle.technique_uses(actor, technique(1)?), Some(17));
-        assert_eq!(battle.technique_uses(actor, technique(2)?), Some(23));
-        let guard_key = native_key::<resonance_content::arte::document::Entry>(&session, 34)?;
-        let project = |battle: &resonance_battle::Battle, party: &mut Party| {
+        assert_eq!(battle.technique_is_current(genis, stalagmite), Some(true));
+
+        let project = |battle: &Battle, party: &mut Party| {
             crate::battle::results::Candidate::project_learning(
-                &session,
+                session,
                 battle,
                 &result.results.actors,
                 party,
             )
         };
-        assert_eq!(
-            party.members[lloyd].active_shortcuts(),
-            [Some(first.clone()), Some(second.clone()), None, None]
-        );
-        let guard = battle
-            .prepared_technique(actor, technique(34)?)
-            .context("dormant Special Guard capacity missing")?
-            .action;
-        assert_eq!(
-            battle.technique_is_current(actor, technique(34)?),
-            Some(false)
-        );
-        let genis = battle.actor_ids().nth(1).unwrap();
-        for (id, duration) in [(63, 315), (66, 90)] {
-            let action = battle
-                .prepared_technique(genis, technique(id)?)
-                .unwrap()
-                .action;
-            assert_eq!(result.feedback.casting[&action].notice_duration(), duration);
-        }
-        let stalagmite = battle
-            .prepared_technique(genis, technique(75)?)
-            .context("unlearned Stalagmite capacity missing")?
-            .action;
-        assert_eq!(
-            battle.technique_is_current(genis, technique(75)?),
-            Some(false)
-        );
-        for _ in 0..600 {
-            let frame = battle.step(Default::default())?;
-            if battle.phase() == resonance_battle::BattlePhase::Combat && !frame.clock.paused() {
-                break;
-            }
-        }
-        assert!(battle.phase() != resonance_battle::BattlePhase::Entry);
-        assert_eq!(
-            battle.record_technique_acquisition(genis, technique(75)?)?,
-            stalagmite
-        );
-        assert_eq!(
-            battle.technique_is_current(genis, technique(75)?),
-            Some(true)
-        );
-        assert_eq!(
-            battle.record_technique_acquisition(actor, technique(34)?)?,
-            guard
-        );
-        project(&battle, &mut party)?;
-        assert_eq!(
-            party.members[lloyd].active_shortcuts(),
-            [
-                Some(first.clone()),
-                Some(second),
-                Some(guard_key.clone()),
-                None
-            ]
-        );
+        let learn_guard = |battle: &mut Battle,
+                           party: &mut Party,
+                           expected: [Option<ArteKey>; 4]|
+         -> Result<()> {
+            assert_eq!(
+                battle.record_technique_acquisition(actor, guard)?,
+                guard_action
+            );
+            project(battle, party)?;
+            assert_eq!(party.members[lloyd].active_shortcuts(), expected);
+            Ok(())
+        };
+        let with_guard = |second: Option<&ArteKey>, third: Option<&ArteKey>| {
+            [Some(first.clone()), second.cloned(), third.cloned(), None]
+        };
+        learn_guard(
+            &mut battle,
+            &mut party,
+            with_guard(Some(&second), Some(&guard_key)),
+        )?;
         // Forgetting an arte invalidates all inputs for it, including
         // recorded combinations and another member's assist command.
         use resonance_content::input::{InputChord, PhysicalInput};
@@ -313,7 +282,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         assert_eq!(party.arte_binding_target(lloyd, &combo), selection);
         assert_eq!(party.members[genis_member].shortcut(4), selection);
-        battle.forget_technique(actor, guard)?;
+        battle.forget_technique(actor, guard_action)?;
         project(&battle, &mut party)?;
         assert_eq!(party.arte_binding_target(lloyd, &combo), None);
         assert_eq!(party.members[genis_member].shortcut(4), None);
@@ -321,28 +290,19 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         party
             .assign_technique(lloyd, 1, None)
             .map_err(anyhow::Error::msg)?;
-        battle.record_technique_acquisition(actor, technique(34)?)?;
-        project(&battle, &mut party)?;
-        assert_eq!(
-            party.members[lloyd].active_shortcuts(),
-            [Some(first.clone()), Some(guard_key.clone()), None, None]
-        );
+        learn_guard(&mut battle, &mut party, with_guard(Some(&guard_key), None))?;
         let copy = party.members[lloyd].shortcut(0);
         party
             .assign_technique(lloyd, 1, copy)
             .map_err(anyhow::Error::msg)?;
-        battle.forget_technique(actor, guard)?;
+        battle.forget_technique(actor, guard_action)?;
         project(&battle, &mut party)?;
-        battle.record_technique_acquisition(actor, technique(34)?)?;
-        project(&battle, &mut party)?;
-        assert_eq!(
-            party.members[lloyd].active_shortcuts(),
-            [Some(first.clone()), Some(first), Some(guard_key), None]
-        );
-        assert_eq!(
-            battle.technique_is_current(actor, technique(2)?),
-            Some(true)
-        );
+        learn_guard(
+            &mut battle,
+            &mut party,
+            with_guard(Some(&first), Some(&guard_key)),
+        )?;
+        assert_eq!(battle.technique_is_current(actor, followup), Some(true));
         let target = battle
             .target(actor)
             .context("prepared action has no target")?;
@@ -353,7 +313,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 target,
             },
         ))?;
-        assert_eq!(battle.technique_uses(actor, technique(1)?), Some(18));
+        assert_eq!(battle.technique_uses(actor, fang), Some(18));
         assert!(!battle.is_diagnostic());
     }
     Ok(())
@@ -362,23 +322,22 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
 #[test]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<()> {
-    use crate::battle::results::item_tests::{
-        enter_battle, escape, load_fixture, native_handle, native_item_id, native_key, release,
-        step,
+    use crate::battle::results::test_support::{
+        enter_battle, escape, load_fixture, native_item_with_id, release, step, use_on_self,
     };
-    use resonance_battle::{
-        ActionRequest, Activity, BattleInput, ControlInput, Cue, item::Release,
-    };
-    use resonance_content::diagnostics::Diagnostics;
+    use Fault::*;
+    use resonance_battle::{ActionRequest, Activity, BattleInput, ControlInput, Cue};
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    enum Fault {
+        Intact,
+        EntryClips,
+        Body,
+        Attachment,
+        Mesh,
+        Definition,
+    }
     let mut placement = None;
-    for fault in [
-        "intact",
-        "entry clips",
-        "body",
-        "enemy attachment",
-        "enemy mesh",
-        "enemy definition",
-    ] {
+    for fault in [Intact, EntryClips, Body, Attachment, Mesh, Definition] {
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
             let loaded = load_fixture(
@@ -390,11 +349,11 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                     party.settings.battle_controls[0] = 1;
                     // Newly learned spells replace Fire Ball without spending TP.
                     party.members[2].level = 2;
-                    if matches!(fault, "enemy mesh" | "enemy definition") {
+                    if matches!(fault, Mesh | Definition) {
                         use resonance_content::battle_enemy::document;
                         let key = native_key::<document::Entry>(session, 49)?;
                         let entry = snapshot.capture_resource(&key)?;
-                        let (path, bytes) = if fault == "enemy mesh" {
+                        let (path, bytes) = if fault == Mesh {
                             // Keep the metadata owner valid and fail its selected media.
                             // A missing referenced resource is rejected earlier at admission.
                             let model = &entry
@@ -419,81 +378,74 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                     Ok(())
                 },
             );
-            if fault == "enemy definition" || (paranoid && fault == "enemy mesh") {
-                assert!(loaded.is_err(), "missing enemy input accepted: {fault}");
+            if fault == Definition || (paranoid && fault == Mesh) {
+                assert!(loaded.is_err(), "missing enemy input accepted: {fault:?}");
                 continue;
             }
             let mut fixture = loaded?;
-            let ghost = native_key::<resonance_content::battle_enemy::document::Entry>(
-                &fixture.session,
-                49,
-            )?;
-            let item = native_key::<resonance_content::items::Entry>(&fixture.session, 1)?;
-            let item_handle = native_item_id(&fixture.session, 1)?;
-            let arte =
-                native_key::<resonance_content::arte::document::Entry>(&fixture.session, 66)?;
-            let technique = TechniqueId(native_handle::<resonance_content::arte::document::Entry>(
-                &fixture.session,
-                66,
-            )?);
-            let genis = native_key::<resonance_content::characters::Entry>(&fixture.session, 3)?;
-            let ghost_slot = u8::try_from(
-                fixture
-                    .inputs
-                    .enemies
-                    .resources
-                    .iter()
-                    .position(|resource| resource.key == ghost)
-                    .context("Ghost was not selected")?,
-            )?;
+            let session = &fixture.session;
+            let ghost =
+                native_key::<resonance_content::battle_enemy::document::Entry>(session, 49)?;
+            let (item, item_handle) = native_item_with_id(session, 1)?;
+            let arte = native_key::<ArteEntry>(session, 66)?;
+            let technique = technique(session, 66)?;
+            let genis = native_key::<CharacterEntry>(session, 3)?;
+            let ghost_slot = fixture
+                .inputs
+                .enemies
+                .resources
+                .iter()
+                .position(|resource| resource.key == ghost)
+                .context("Ghost was not selected")?;
             let inputs = &mut fixture.inputs;
-            if fault == "enemy mesh" {
-                assert!(!inputs.enemy_models.contains_key(&ghost_slot));
+            if fault == Mesh {
+                assert!(inputs.enemy_inputs[ghost_slot].model.is_none());
                 assert!(diagnostics.has_errors());
             }
             inputs.stage.actor_color = [40, 50, 60, 255];
             for spawn in &mut inputs.enemies.spawns {
                 spawn.position = None;
             }
-            for source in inputs.enemy_definitions.values_mut() {
-                source.entry_row = resonance_content::battle_enemy::EntryRow::Random;
+            for input in &mut inputs.enemy_inputs {
+                input.definition.entry_row = resonance_content::battle_enemy::EntryRow::Random;
             }
             match fault {
-                "entry clips" => {
+                EntryClips => {
                     for actor in &mut inputs.party_actors {
                         actor.motions.clear();
                     }
-                    for (_, motions) in inputs.enemy_models.values_mut() {
-                        motions.clear();
+                    for input in &mut inputs.enemy_inputs {
+                        input.motions.clear();
                     }
                 }
-                "body" => {
+                Body => {
                     for actor in &mut inputs.party_actors {
                         actor.source.body.skeleton.bones[0].parent = Some(0);
                     }
-                    for (source, _) in inputs.enemy_models.values_mut() {
+                    for source in inputs
+                        .enemy_inputs
+                        .iter_mut()
+                        .filter_map(|input| input.model.as_mut())
+                    {
                         source.source.body.skeleton.bones[0].parent = Some(0);
                     }
                 }
-                "enemy attachment" => {
-                    inputs
-                        .enemy_models
-                        .get_mut(&ghost_slot)
+                Attachment => {
+                    inputs.enemy_inputs[ghost_slot]
+                        .model
+                        .as_mut()
                         .unwrap()
-                        .0
                         .source
                         .body
                         .attachments
                         .clear();
                 }
-                "intact" | "enemy mesh" => {}
-                _ => unreachable!(),
+                Intact | Mesh => {}
+                Definition => unreachable!("missing metadata cannot reach preparation"),
             }
-            let prepared = fixture.prepare(2500, |request| Ok(Some(request)));
-            if matches!(fault, "entry clips" | "body" | "enemy mesh")
-                || (paranoid && fault != "intact")
-            {
-                assert!(prepared.is_err(), "strict preparation accepted {fault}");
+            let prepared = fixture.prepare(2500);
+            if matches!(fault, EntryClips | Body | Mesh) || (paranoid && fault != Intact) {
+                assert!(prepared.is_err(), "strict preparation accepted {fault:?}");
                 continue;
             }
             let mut fixture = prepared?;
@@ -508,7 +460,7 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                 battle.random_state(),
             );
             if let Some(expected) = &placement {
-                assert_eq!(&before, expected, "{fault}");
+                assert_eq!(&before, expected, "{fault:?}");
             } else {
                 placement = Some(before);
             }
@@ -525,16 +477,8 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                     }),
                 )?;
             }
-            assert_ne!(battle.actors()[user.index()].position, origin, "{fault}");
-            release(
-                candidate,
-                battle,
-                Release {
-                    user,
-                    target: user,
-                    item: item_handle,
-                },
-            )?;
+            assert_ne!(battle.actors()[user.index()].position, origin, "{fault:?}");
+            release(candidate, battle, use_on_self(user, item_handle))?;
             assert_eq!(battle.ledger().items[user.index()], 1);
             assert_eq!(candidate.items().party.items[&item], 1);
             for _ in 0..120 {
@@ -566,10 +510,10 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
                     break;
                 }
             }
-            assert!(released, "{fault}");
-            assert!(battle.actors()[user.index()].tp < tp, "{fault}");
+            assert!(released, "{fault:?}");
+            assert!(battle.actors()[user.index()].tp < tp, "{fault:?}");
             assert_eq!(battle.technique_uses(user, technique), Some(1));
-            assert!(!battle.is_diagnostic(), "{fault}");
+            assert!(!battle.is_diagnostic(), "{fault:?}");
             let outcome = escape(candidate, battle)?;
             let completed = fixture.candidate.finish(battle, &outcome)?;
             assert_eq!(completed.party.items[&item], 1);
@@ -591,7 +535,7 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
 struct GhostWolfFixture {
     inputs: Assets,
     menus: Arc<MenuData>,
-    diagnostics: resonance_content::diagnostics::Diagnostics,
+    diagnostics: Diagnostics,
     authored: resonance_content::action::Definition,
 }
 
@@ -605,29 +549,24 @@ impl GhostWolfFixture {
         ability_plus: bool,
         extra: &[std::path::PathBuf],
     ) -> Result<Self> {
-        use resonance_content::{diagnostics::Diagnostics, library::Library, session::SessionData};
-        use resonance_events::{battle::DefeatPolicy, party::Party};
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| repo.join("local/steam-assets"));
+        let root = asset_root("steam-assets");
         let imported = format!(
             "Ghost Wolf requires current imported assets at {}",
             root.display()
         );
         let mod_root = std::env::var_os("RESONANCE_TEST_MOD_ASSETS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| repo.join("mods/ghost-wolf"));
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/ghost-wolf")
+            });
         let library = Library::open_paths(
             &root,
             &std::iter::once(mod_root)
                 .chain(extra.iter().cloned())
                 .collect::<Vec<_>>(),
         )?;
-        let ghost = resonance_content::arte::document::Key::new("battle/artes/ghost-wolf")?;
-        let entry = library
-            .catalogue::<resonance_content::arte::document::Entry>()?
-            .get(&ghost)?;
+        let ghost = ArteKey::new("battle/artes/ghost-wolf")?;
+        let entry = library.catalogue::<ArteEntry>()?.get(&ghost)?;
         let authored = library
             .catalogue::<resonance_content::action::Definition>()?
             .get(&entry.action)?
@@ -640,72 +579,44 @@ impl GhostWolfFixture {
             "Ghost Wolf is not an ordinary martial action"
         );
         let diagnostics = Diagnostics::new(true);
-        let files =
-            resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
-        let session = SessionData::load(&files)?;
-        let menus = session.rules.clone().context("missing menu rules")?;
-        let mut party = Party::new(&session, Default::default())?;
-        party.formation = formation
-            .iter()
-            .map(|&id| library.native_key::<resonance_content::characters::Entry>(u32::from(id)))
-            .collect::<Result<Vec<_>>>()?;
-        let owner = library.native_key::<resonance_content::characters::Entry>(1)?;
-        let member = party
-            .member_index(&owner)
-            .map_err(anyhow::Error::msg)
-            .context("Lloyd is absent")?;
+        let source = Source::load(&library, &diagnostics)?;
+        let session = &source.session;
+        let mut party = source.party(formation)?;
+        let member = native_member(&party, session, 1).context("Lloyd is absent")?;
         party.settings.battle_controls = [1; 4];
         assert!(
             !party.members[member].techniques.contains(&ghost),
             "{imported}"
         );
-        party
-            .raise_level(&session, member, 5, None, || 0)
-            .map_err(anyhow::Error::msg)?;
-        assert!(
-            !party.members[member].techniques.contains(&ghost),
-            "{imported}"
-        );
-        party
-            .raise_level(&session, member, 6, None, || 0)
-            .map_err(anyhow::Error::msg)?;
-        assert!(
-            party.members[member].techniques.contains(&ghost),
-            "{imported}"
-        );
+        for (level, learned) in [(5, false), (6, true)] {
+            party
+                .raise_level(session, member, level, None, || 0)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                party.members[member].techniques.contains(&ghost),
+                learned,
+                "{imported} at level {level}"
+            );
+        }
         // A follow-up normal should test input recovery, without pausing to
         // acquire the native Demon Fang arte on that first normal attack.
-        party.members[member]
-            .techniques
-            .insert(library.native_key::<resonance_content::arte::document::Entry>(1)?);
+        let member = &mut party.members[member];
+        let arte = |id| library.native_key::<ArteEntry>(id);
+        member.techniques.insert(arte(1)?);
         if ability_plus {
-            // Already learned, so the opening cannot acquire Demon Fang.
-            party.members[member].techniques.extend(
-                [1, 14, 254]
-                    .map(|id| library.native_key::<resonance_content::arte::document::Entry>(id))
-                    .into_iter()
-                    .collect::<Result<Vec<_>>>()?,
-            );
-            party.members[member].ex_gems = [4, 0, 0, 0];
-            party.members[member].ex_skills = [
+            member.techniques.extend([arte(14)?, arte(254)?]);
+            member.ex_gems = [4, 0, 0, 0];
+            member.ex_skills = [
                 Some(library.native_key::<resonance_content::ex_skills::Skill>(15)?),
                 None,
                 None,
                 None,
             ];
-            party.members[member].base_stats[1] = 100;
-            party.members[member].tp = 100;
+            member.base_stats[1] = 100;
+            member.tp = 100;
         }
-        party.validate(&session)?;
-        let inputs = Assets::capture(
-            &mut library.snapshot(),
-            &menus,
-            &session,
-            &party,
-            native_formation(&library, 1, 13, DefeatPolicy::ResumeEvent)?,
-            diagnostics.clone(),
-            &|| false,
-        )?;
+        party.validate(session)?;
+        let inputs = source.capture(&party, 1)?;
         for name in ["launch", "vapor", "impact", "finisher"] {
             assert!(inputs.authored_effects.contains_key(
                 &resonance_content::action::EffectKey::new(format!(
@@ -721,7 +632,7 @@ impl GhostWolfFixture {
         );
         Ok(Self {
             inputs,
-            menus,
+            menus: source.menus,
             diagnostics,
             authored,
         })
@@ -734,16 +645,11 @@ impl GhostWolfFixture {
         attack
     }
     fn ghost(&self) -> Result<TechniqueId> {
-        self.technique(&resonance_content::arte::document::Key::new(
-            "battle/artes/ghost-wolf",
-        )?)
+        self.technique(&ArteKey::new("battle/artes/ghost-wolf")?)
     }
-    fn technique(&self, key: &resonance_content::arte::document::Key) -> Result<TechniqueId> {
+    fn technique(&self, key: &ArteKey) -> Result<TechniqueId> {
         Ok(TechniqueId(u16::try_from(
-            self.inputs
-                .files
-                .catalogue::<resonance_content::arte::document::Entry>()?
-                .resolve(key)?,
+            self.inputs.files.catalogue::<ArteEntry>()?.resolve(key)?,
         )?))
     }
     fn native_arte(&self, original: u32) -> Result<TechniqueId> {
@@ -753,7 +659,7 @@ impl GhostWolfFixture {
                 .files
                 .library()
                 .context("battle namespace missing")?
-                .native_key::<resonance_content::arte::document::Entry>(original)?,
+                .native_key::<ArteEntry>(original)?,
         )
     }
     fn sound(&self, key: &resonance_content::sound::Key) -> Result<Sound> {
@@ -770,12 +676,7 @@ impl GhostWolfFixture {
             .files
             .library()
             .context("battle namespace missing")?;
-        Ok(PrepareOptions {
-            random_seed,
-            field: Some(library.native_key::<resonance_content::field::document::Definition>(332)?),
-            story: 2500,
-            ..Default::default()
-        })
+        fixture_options(library, random_seed)
     }
 
     fn battle(&self, random_seed: u64) -> Result<resonance_battle::Battle> {
@@ -786,13 +687,8 @@ impl GhostWolfFixture {
             })?
             .core;
         battle.suppress_automatic_decisions();
-        for _ in 0..600 {
-            let frame = battle.step(Default::default())?;
-            if battle.phase() == resonance_battle::BattlePhase::Combat && !frame.clock.paused() {
-                return Ok(battle);
-            }
-        }
-        anyhow::bail!("Ghost Wolf fixture did not reach active combat")
+        enter_combat(&mut battle)?;
+        Ok(battle)
     }
 
     fn place(
@@ -829,8 +725,7 @@ impl GhostWolfFixture {
 }
 
 fn action_inputs(formation: &[u8]) -> Result<(Assets, Arc<MenuData>)> {
-    use crate::battle::results::item_tests::load_fixture;
-    use resonance_content::diagnostics::Diagnostics;
+    use crate::battle::results::test_support::load_fixture;
 
     let fixture = load_fixture(
         formation,
@@ -839,12 +734,7 @@ fn action_inputs(formation: &[u8]) -> Result<(Assets, Arc<MenuData>)> {
         Diagnostics::new(true),
         |_, _, _, _, _| Ok(()),
     )?;
-    let menus = fixture
-        .session
-        .rules
-        .clone()
-        .context("missing menu rules")?;
-    Ok((fixture.inputs, menus))
+    Ok((fixture.inputs, fixture.menus))
 }
 
 fn technique_track<'a>(
@@ -946,21 +836,16 @@ fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> 
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Result<()> {
     use resonance_content::{
-        action, battle_audio,
+        action,
         battle_normal::{Event, ProjectileRef},
     };
     let fixture = GhostWolfFixture::load(&[1], false)?;
-    let library = fixture
-        .inputs
-        .files
-        .library()
-        .context("named library required")?;
-    let audio = battle_audio::document::Catalogue::capture(&mut library.snapshot(), &|| false)?;
+    let audio = fixture.inputs.audio.clone();
     let options = fixture.options(1234)?;
     // Reuse Demon Fang's physical flight/contact settings in an ordinary named projectile.
     let projectile_key = action::ProjectileKey::new("battle/projectiles/ghost-wolf-test")?;
     let demon_fang = action::Key::new("battle/artes/demon-fang-lloyd")?;
-    let mut technique = fixture.inputs.actions[&demon_fang].clone();
+    let mut technique = fixture.inputs.actions.get(&demon_fang)?.clone();
     let action::Execution::Technique { track, .. } = &mut technique.execution else {
         anyhow::bail!("Demon Fang technique missing");
     };
@@ -1002,9 +887,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
             _ => None,
         })
         .context("Ghost Wolf contact missing")?;
-    let (_, _, baseline) = fixture
-        .inputs
-        .prepare_named(&fixture.menus, options, &audio)?;
+    let (_, _, baseline) = fixture.inputs.prepare_named(&fixture.menus, options)?;
     let cues = audio
         .sounds
         .iter()
@@ -1052,22 +935,13 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
     let layer = tempfile::tempdir()?;
     resonance_content::library::init_mod(layer.path())?;
     let action_key = action::Key::new("battle/artes/ghost-wolf")?;
-    let publish = |path: &str, bytes: Vec<u8>| -> Result<()> {
-        let path = layer.path().join(path);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        Ok(std::fs::write(path, bytes)?)
-    };
-    publish(&action_key.entry_path(), serde_json::to_vec(&authored)?)?;
-    publish(&demon_fang.entry_path(), serde_json::to_vec(&technique)?)?;
-    publish(
-        &projectile_key.entry_path(),
-        serde_json::to_vec(&projectile)?,
-    )?;
+    use crate::menu_fixture::write;
+    write(layer.path(), &action_key.entry_path(), &authored)?;
+    write(layer.path(), &demon_fang.entry_path(), &technique)?;
+    write(layer.path(), &projectile_key.entry_path(), &projectile)?;
     let changed = GhostWolfFixture::load_with(&[1], false, &[layer.path().to_owned()])?;
     let options = changed.options(1234)?;
-    let (_, _, selected) = changed
-        .inputs
-        .prepare_named(&changed.menus, options, &audio)?;
+    let (_, _, selected) = changed.inputs.prepare_named(&changed.menus, options)?;
     for cue in cues {
         assert!(
             selected.sounds.contains(&cue),
@@ -1085,7 +959,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
             contact.hit.sound = Some(missing.clone());
         }
     }
-    publish(&action_key.entry_path(), serde_json::to_vec(&authored)?)?;
+    write(layer.path(), &action_key.entry_path(), &authored)?;
     let error = GhostWolfFixture::load_with(&[1], false, &[layer.path().to_owned()])
         .err()
         .context("an unavailable contact cue must fail before playback")?;
@@ -1097,110 +971,153 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
 #[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<()> {
-    use resonance_battle::{ActionRequest, BattleInput, Cue};
+    use resonance_battle::{ActionRequest, Activity, BattleFrame, BattleInput, ControlInput, Cue};
+    use resonance_content::battle_normal::Event;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Pass {
+        Hit,
+        Miss,
+        Far,
+        Interrupt,
+        CrossInterrupt,
+    }
+    use Pass::*;
+
     let fixture = GhostWolfFixture::load(&[1, 3], false)?;
     let authored = fixture.attack();
     let (traversal_at, traversal_duration) = authored
         .events
         .iter()
         .find_map(|(at, event)| match event {
-            resonance_content::battle_normal::Event::TraverseTarget { duration, .. } => {
-                Some((u32::from(*at), u32::from(*duration)))
-            }
+            Event::TraverseTarget { duration, .. } => Some((u32::from(*at), u32::from(*duration))),
             _ => None,
         })
         .context("Ghost Wolf traversal missing")?;
     let first_contact_at = authored
         .events
         .iter()
-        .filter_map(|(at, event)| {
-            matches!(event, resonance_content::battle_normal::Event::Contact(_))
-                .then_some(u32::from(*at))
-        })
+        .filter_map(|(at, event)| matches!(event, Event::Contact(_)).then_some(u32::from(*at)))
         .min()
         .context("Ghost Wolf contacts missing")?;
     let (voice_at, expected_voice) = authored
         .events
         .iter()
         .find_map(|(at, event)| match event {
-            resonance_content::battle_normal::Event::Voice(Some(sound)) => {
-                Some((u32::from(*at), sound))
-            }
+            Event::Voice(Some(sound)) => Some((u32::from(*at), sound)),
             _ => None,
         })
         .context("Ghost Wolf voice missing")?;
+    let turns = authored
+        .events
+        .iter()
+        .filter_map(|(at, event)| matches!(event, Event::Turn(_)).then_some(u32::from(*at)));
+    let turn = turns.clone().min().context("Ghost Wolf turn missing")?
+        ..turns.max().context("Ghost Wolf turn missing")?;
+    let traversal_end = traversal_at + traversal_duration;
     let expected_voice = fixture.sound(expected_voice)?;
     let early_interrupt_at = traversal_at.min(first_contact_at).min(voice_at) / 2;
     let maximum_updates = 2 * (u32::from(authored.duration) + u32::from(authored.recovery)) + 60;
+    let ghost = fixture.ghost()?;
     let mut missed_close_passes = Vec::new();
     for (mode, initial_distance) in [
-        ("hit", 40.),
-        ("hit", 60.),
-        ("hit", 80.),
-        ("hit", 100.),
-        ("hit", 120.),
-        ("miss", 120.),
-        ("far", 500.),
-        ("far", 2000.),
-        ("interrupt", 120.),
-        ("cross_interrupt", 120.),
+        (Hit, 40.),
+        (Hit, 60.),
+        (Hit, 80.),
+        (Hit, 100.),
+        (Hit, 120.),
+        (Miss, 120.),
+        (Far, 500.),
+        (Far, 2000.),
+        (Interrupt, 120.),
+        (CrossInterrupt, 120.),
     ] {
         let mut battle = fixture.battle(1234)?;
         let (owner, target) = fixture.place(
             &mut battle,
             [0., 0., 0.],
-            [initial_distance, if mode == "miss" { 500. } else { 0. }, 0.],
+            [initial_distance, if mode == Miss { 500. } else { 0. }, 0.],
         )?;
         let action = battle
-            .prepared_technique(owner, fixture.ghost()?)
+            .prepared_technique(owner, ghost)
             .context("authored arte unavailable")?
             .action;
         let tp = battle.actors()[0].tp;
         let hp = battle.actors()[2].hp;
         battle.observe_fixture_contact_damage();
-        let mut frames = vec![battle.step(BattleInput::from(ActionRequest {
+        let mut frame = battle.step(BattleInput::from(ActionRequest {
             actor: owner,
             target,
             action,
-        }))?];
+        }))?;
         assert_eq!(battle.actors()[0].tp, tp - 12);
-        assert_eq!(battle.technique_uses(owner, fixture.ghost()?), Some(1));
+        assert_eq!(battle.technique_uses(owner, ghost), Some(1));
+        let mut hit_updates = Vec::new();
+        let mut running_updates = 0;
+        let (mut notice, mut cried) = (false, false);
+        let mut observe = |frame: &BattleFrame| {
+            if !frame.clock.paused() && frame.actors[owner.index()].hit_stop == 0 {
+                running_updates += 1;
+            }
+            let mut hit = false;
+            for cue in &frame.cues {
+                match cue {
+                    Cue::Hit {
+                        owner: source,
+                        actor,
+                        ..
+                    } if *source == owner && *actor == target => hit = true,
+                    Cue::Notice { actor, .. } if *actor == owner => notice = true,
+                    Cue::Voice { actor, sound, .. }
+                        if *actor == owner && *sound == expected_voice =>
+                    {
+                        cried = true
+                    }
+                    _ => {}
+                }
+            }
+            if hit
+                && let Some((_, _, age)) =
+                    frame.actions.iter().find(|(_, actor, _)| *actor == owner)
+            {
+                // Completed frames report the age of the next update.
+                hit_updates.push(age.saturating_sub(1));
+            }
+        };
+        observe(&frame);
         let mut interrupted = false;
         let mut pass_end_separation = None;
         for _ in 0..maximum_updates {
-            let interrupt = frames
-                .last()
-                .unwrap()
+            let interrupt = frame
                 .actions
                 .iter()
                 .filter(|(_, actor, age)| {
                     *actor == owner
                         && !interrupted
-                        && (mode == "interrupt" && *age >= early_interrupt_at
-                            || mode == "cross_interrupt"
-                                && (first_contact_at..traversal_at + traversal_duration)
-                                    .contains(age)
-                                && battle.actors()[target.index()].hp < hp
-                                && battle.actors()[owner.index()].movement.forward > 0.)
+                        && match mode {
+                            Interrupt => *age >= early_interrupt_at,
+                            CrossInterrupt => {
+                                (first_contact_at..traversal_end).contains(age)
+                                    && battle.actors()[target.index()].hp < hp
+                                    && battle.actors()[owner.index()].movement.forward > 0.
+                            }
+                            _ => false,
+                        }
                 })
                 .map(|(id, _, _)| *id)
                 .collect::<Vec<_>>();
             let interrupting_now = !interrupt.is_empty();
             interrupted |= interrupting_now;
-            frames.push(battle.step(BattleInput {
+            frame = battle.step(BattleInput {
                 interrupt,
                 ..Default::default()
-            })?);
-            if mode == "hit"
+            })?;
+            observe(&frame);
+            if mode == Hit
                 && pass_end_separation.is_none()
-                && frames
-                    .last()
-                    .unwrap()
+                && frame
                     .actions
                     .iter()
-                    .any(|(_, actor, age)| {
-                        *actor == owner && *age > traversal_at + traversal_duration
-                    })
+                    .any(|(_, actor, age)| *actor == owner && *age > traversal_end)
             {
                 pass_end_separation = Some(
                     battle.actors()[owner.index()].position[0]
@@ -1214,24 +1131,20 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
                     "interrupting the action must stop its traversal immediately"
                 );
             }
-            if battle.activity(owner) == resonance_battle::Activity::Idle {
+            if battle.activity(owner) == Activity::Idle {
                 break;
             }
         }
-        assert_eq!(interrupted, matches!(mode, "interrupt" | "cross_interrupt"));
-        if mode == "far" {
+        assert_eq!(interrupted, matches!(mode, Interrupt | CrossInterrupt));
+        if mode == Far {
             let position = battle.actors()[owner.index()].position;
             assert!(
                 position[0].hypot(position[2]) <= 200.001,
                 "an out-of-range Ghost Wolf must remain a bounded lunge: {position:?}"
             );
         }
-        assert_eq!(battle.activity(owner), resonance_battle::Activity::Idle);
-        let running_updates = frames
-            .iter()
-            .filter(|frame| !frame.clock.paused() && frame.actors[owner.index()].hit_stop == 0)
-            .count();
-        eprintln!("Ghost Wolf {mode}: control returned after {running_updates} running updates");
+        assert_eq!(battle.activity(owner), Activity::Idle);
+        eprintln!("Ghost Wolf {mode:?}: control returned after {running_updates} running updates");
         assert!(
             running_updates <= 70,
             "Ghost Wolf kept Lloyd locked for {running_updates} running updates"
@@ -1242,16 +1155,16 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
             .filter(|c| c.owner_id == owner && c.target_id == target)
             .collect::<Vec<_>>();
         eprintln!(
-            "Ghost Wolf {mode} at {initial_distance}: {} contacts, HP {hp} -> {}, final position {:?}, pass clearance {pass_end_separation:?}",
+            "Ghost Wolf {mode:?} at {initial_distance}: {} contacts, HP {hp} -> {}, final position {:?}, pass clearance {pass_end_separation:?}",
             hits.len(),
             battle.actors()[2].hp,
             battle.actors()[0].position
         );
-        if mode == "hit" && hits.len() != 2 {
+        if mode == Hit && hits.len() != 2 {
             missed_close_passes.push((initial_distance, hits.len()));
             continue;
         }
-        if mode == "hit" {
+        if mode == Hit {
             let clearance = pass_end_separation.context("traversal endpoint not observed")?;
             assert!(
                 (60.0..=85.0).contains(&clearance),
@@ -1272,47 +1185,16 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
                 hits[1].owner.facing_direction[2].abs() > 0.1,
                 "the finishing sweep must connect while Lloyd is turning"
             );
-            let hit_updates = frames
-                .iter()
-                .filter(|frame| {
-                    frame.cues.iter().any(|cue| {
-                        matches!(cue, Cue::Hit { owner: hit_owner, actor, .. }
-                            if *hit_owner == owner && *actor == target)
-                    })
-                })
-                .filter_map(|frame| {
-                    frame.actions.iter().find_map(|(_, actor, age)| {
-                        // Completed frames report the age of the next update.
-                        (*actor == owner).then_some(age.saturating_sub(1))
-                    })
-                })
-                .collect::<Vec<_>>();
-            let turn_updates = authored
-                .events
-                .iter()
-                .filter_map(|(at, event)| {
-                    matches!(event, resonance_content::battle_normal::Event::Turn(_))
-                        .then_some(u32::from(*at))
-                })
-                .collect::<Vec<_>>();
             assert_eq!(hit_updates.len(), 2);
-            let turn_start = *turn_updates
-                .iter()
-                .min()
-                .context("Ghost Wolf turn missing")?;
-            let turn_end = *turn_updates
-                .iter()
-                .max()
-                .context("Ghost Wolf turn missing")?;
             assert!(
-                (turn_start..turn_end).contains(&hit_updates[1]),
+                turn.contains(&hit_updates[1]),
                 "the finishing contact must occur before the turn completes"
             );
             assert!(
                 battle.actors()[0].facing_direction[0] < -0.99,
                 "Lloyd must finish facing the enemy behind him"
             );
-        } else if mode == "cross_interrupt" {
+        } else if mode == CrossInterrupt {
             assert_eq!(
                 hits.len(),
                 1,
@@ -1323,34 +1205,21 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
             assert!(hits.is_empty());
             assert_eq!(battle.actors()[2].hp, hp);
         }
-        assert!(
-            frames
-                .iter()
-                .flat_map(|f| &f.cues)
-                .any(|cue| matches!(cue, Cue::Notice { actor, .. } if *actor == owner))
-        );
-        let cried = frames.iter().flat_map(|frame| &frame.cues).any(|cue| {
-            matches!(cue, Cue::Voice { actor, sound, .. }
-                if *actor == owner && *sound == expected_voice)
-        });
+        assert!(notice, "Ghost Wolf {mode:?} did not announce the arte");
         assert_eq!(
             cried,
-            mode != "interrupt",
+            mode != Interrupt,
             "an early interruption must also cancel the pending voice"
         );
         assert!(!fixture.diagnostics.has_errors());
         assert!(!battle.is_diagnostic());
-        if mode == "hit" {
-            let mut control = resonance_battle::ControlInput::neutral(owner);
-            control.attack = resonance_battle::ButtonInput {
-                pressed: true,
-                held: true,
-                released: false,
-            };
+        if mode == Hit {
+            let mut control = ControlInput::neutral(owner);
+            control.attack = crate::battle::results::test_support::edge();
             battle.step(BattleInput::from(control))?;
             assert_eq!(
                 battle.activity(owner),
-                resonance_battle::Activity::Approaching,
+                Activity::Approaching,
                 "a normal attack must be selected as soon as recovery ends"
             );
             // Ground input selects first; the following actor visit admits it.
@@ -1358,10 +1227,10 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
             assert!(next.cues.iter().any(|cue| matches!(cue,
                 Cue::Started { actor, definition: Some(next), .. } if *actor == owner && *next != action)),
                 "the selected normal attack must start on the next visit: {:?}", next.cues);
-        } else if mode == "miss" {
+        } else if mode == Miss {
             let before = battle.actors()[owner.index()].position;
             for _ in 0..8 {
-                let mut control = resonance_battle::ControlInput::neutral(owner);
+                let mut control = ControlInput::neutral(owner);
                 control.stick = [80, 0];
                 battle.step(BattleInput::from(control))?;
             }
@@ -1384,25 +1253,24 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Result<()> {
     use resonance_battle::WeaponTrailDuration::{AtLeast, Set};
-    use resonance_battle::{Activity, BattleInput, ButtonInput, ControlInput, Cue};
+    use resonance_battle::{Activity, BattleInput, ControlInput, Cue};
     let fixture = GhostWolfFixture::load(&[1], true)?;
     for initial_distance in [60., 80., 100.] {
         let mut battle = fixture.battle(0)?;
         assert!(battle.actors()[0].equipment.combo_traits.ability_plus);
         let (owner, target) =
             fixture.place(&mut battle, [0., 0., 0.], [initial_distance, 0., 0.])?;
-        let ghost_wolf = battle
-            .prepared_technique(owner, fixture.ghost()?)
-            .context("Ghost Wolf unavailable")?
-            .action;
-        let lightning_tiger = battle
-            .prepared_technique(owner, fixture.native_arte(254)?)
-            .context("Lightning Tiger unavailable")?
-            .action;
-        let alpha = battle
-            .prepared_technique(owner, fixture.native_arte(14)?)
-            .context("Sword Rain: Alpha unavailable")?
-            .action;
+        let techniques = [
+            fixture.ghost()?,
+            fixture.native_arte(254)?,
+            fixture.native_arte(14)?,
+        ];
+        let [ghost_wolf, lightning_tiger, alpha] = techniques.map(|technique| {
+            battle
+                .prepared_technique(owner, technique)
+                .unwrap_or_else(|| panic!("missing chained arte {technique:?}"))
+                .action
+        });
         let initial_tp = battle.actors()[0].tp;
         let mut started = Vec::new();
         let mut hits = Vec::new();
@@ -1416,19 +1284,11 @@ fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Res
             if tick == 0 || (age >= 5 && queued_stage < started.len() && started.len() < 6) {
                 let stage = started.len();
                 if stage < 3 {
-                    control.attack = ButtonInput {
-                        pressed: true,
-                        held: true,
-                        released: false,
-                    };
+                    control.attack = crate::battle::results::test_support::edge();
                     // Three forward inputs alternate the native low and neutral slashes.
                     control.stick = [80, 0];
                 } else {
-                    control.assigned_arte = Some(match stage {
-                        3 => fixture.ghost()?,
-                        4 => fixture.native_arte(254)?,
-                        _ => fixture.native_arte(14)?,
-                    });
+                    control.assigned_arte = Some(techniques[stage - 3]);
                 }
                 queued_stage = stage;
             }
@@ -1505,15 +1365,13 @@ fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Res
             hits.iter().map(|(_, stage, _)| *stage).collect::<Vec<_>>(),
             [1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6]
         );
-        assert_eq!(battle.technique_uses(owner, fixture.ghost()?), Some(1));
-        assert_eq!(
-            battle.technique_uses(owner, fixture.native_arte(254)?),
-            Some(1)
-        );
-        assert_eq!(
-            battle.technique_uses(owner, fixture.native_arte(14)?),
-            Some(1)
-        );
+        for technique in techniques {
+            assert_eq!(
+                battle.technique_uses(owner, technique),
+                Some(1),
+                "arte {technique:?}"
+            );
+        }
         assert_eq!(battle.actors()[0].tp, initial_tp - 36);
         assert_eq!(battle.activity(owner), Activity::Idle);
         assert!(!fixture.diagnostics.has_errors());

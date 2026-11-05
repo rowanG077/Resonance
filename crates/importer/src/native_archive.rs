@@ -63,24 +63,47 @@ pub(crate) fn group_member(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> 
     ))
 }
 
+/// Native directories can be aliased and unordered. The next distinct
+/// pointer, not the next directory entry, ends the selected member.
+fn next_offset(directory: &[u8], start: usize) -> Option<usize> {
+    directory
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&raw| u32::from_be_bytes(raw) as usize)
+        .filter(|&offset| offset > start)
+        .min()
+}
+
+/// Battle packages have a fixed-size directory and may contain unrelated
+/// pointers outside the package. Only in-file pointers bound the payload.
+pub(crate) fn battle_member<'a>(
+    package: &'a [u8],
+    field: usize,
+    directory: std::ops::Range<usize>,
+    invalid: &'static str,
+) -> Result<Option<&'a [u8]>> {
+    let start = dol::u32(package, field)? as usize;
+    if start == 0 {
+        return Ok(None);
+    }
+    ensure!((directory.end..package.len()).contains(&start), invalid);
+    let end = next_offset(&package[directory], start).unwrap_or(package.len());
+    Ok(Some(&package[start..end.min(package.len())]))
+}
+
 pub(crate) fn member(bytes: &[u8], index: usize, expected: usize) -> Result<Option<&[u8]>> {
     let count = dol::u32(bytes, 0)? as usize;
     ensure!(
         count == expected && index < count,
         "unexpected native archive"
     );
-    let offsets = (0..count)
-        .map(|slot| dol::u32(bytes, 4 + slot * 4).map(|at| at as usize))
-        .collect::<Result<Vec<_>>>()?;
-    let start = offsets[index];
+    ensure!(count <= (bytes.len() - 4) / 4, "truncated executable word");
+    let start = dol::u32(bytes, 4 + index * 4)? as usize;
     if start == 0 {
         return Ok(None);
     }
-    let end = offsets
-        .into_iter()
-        .filter(|&offset| offset > start)
-        .min()
-        .unwrap_or(bytes.len());
+    let end = next_offset(&bytes[4..4 + count * 4], start).unwrap_or(bytes.len());
     ensure!(start >= 4 + count * 4, "archive member overlaps directory");
     Ok(Some(
         bytes

@@ -1,7 +1,6 @@
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Initial {
     pub costume: crate::costumes::Key,
     pub title: crate::titles::Key,
@@ -50,28 +49,17 @@ fn default_luck(v: &u8) -> bool {
     *v == 50
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Neutral,
-    Up,
-    Down,
-    Side,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Direction {
+        Neutral,
+        Up,
+        Down,
+        Side,
+    }
 }
 impl Direction {
-    pub const ALL: [Self; 4] = [Self::Neutral, Self::Up, Self::Down, Self::Side];
-
     pub fn from_index(index: usize) -> Result<Self> {
         Self::ALL
             .get(index)
@@ -96,11 +84,9 @@ impl Direction {
         }
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Gem {
     pub level: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<crate::ex_skills::Key>,
 }
 
@@ -114,14 +100,8 @@ impl Initial {
                 32767,
             )?;
         }
-        let mut equipment = std::array::from_fn(|_| None);
-        for (slot, key) in &self.equipment {
-            equipment[*slot as usize] = Some(key.clone());
-        }
-        let mut shortcuts = std::array::from_fn(|_| None);
-        for (direction, key) in &self.shortcuts {
-            shortcuts[*direction as usize] = Some(key.clone());
-        }
+        let equipment = Slot::ALL.map(|slot| self.equipment.get(&slot).cloned());
+        let shortcuts = Direction::ALL.map(|slot| self.shortcuts.get(&slot).cloned());
         let (mut ex_gems, mut ex_skills) = ([0; 4], std::array::from_fn(|_| None));
         for (slot, gem) in &self.ex_gems {
             ensure!(

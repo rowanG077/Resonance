@@ -5,7 +5,7 @@ press **Down** from the command strip and choose **Characters**. Both links
 open the same character sheet, with current stats beside Equipment, Tech
 and Strategy.
 
-Use a [current Steam import](../../crates/steam-importer/README.md#rebuild-the-library)
+Use a [current Steam import](../../crates/importer/README.md#rebuild-the-library)
 and launch from the repository root.
 
 ```sh

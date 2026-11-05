@@ -6,7 +6,6 @@ use crate::{
     resources::Resource,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -51,9 +50,7 @@ impl Key {
 }
 
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "title";
-    const ROOT: &'static str = "titles";
-    const ENTRY: &'static str = "title.jsonc";
+    resource_paths!("title", "titles");
     fn validate(&self) -> Result<()> {
         self.growth()?;
         Ok(())
@@ -75,18 +72,15 @@ pub use awards::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub character: crate::characters::Key,
     #[serde(default)]
     pub order: i32,
     /// Ranked battle awards compete for one slot per character. Lower values win.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle_priority: Option<i32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub growth: BTreeMap<Statistic, f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub costume: Option<crate::costumes::Key>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub awards: BTreeMap<String, Award>,
@@ -94,38 +88,20 @@ pub struct Entry {
     pub text: Value,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Statistic {
-    Hp,
-    Tp,
-    Strength,
-    Defense,
-    Intelligence,
-    Evasion,
-    Accuracy,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Statistic {
+        Hp,
+        Tp,
+        Strength,
+        Defense,
+        Intelligence,
+        Evasion,
+        Accuracy,
+    }
 }
 impl Statistic {
-    pub const ALL: [Self; 7] = [
-        Self::Hp,
-        Self::Tp,
-        Self::Strength,
-        Self::Defense,
-        Self::Intelligence,
-        Self::Evasion,
-        Self::Accuracy,
-    ];
     /// Native fixed-point units per displayed stat point.
     pub fn scale(self) -> f64 {
         if matches!(self, Self::Hp | Self::Tp) {

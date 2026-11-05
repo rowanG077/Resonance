@@ -20,7 +20,7 @@ pub fn source_bindings() -> Result<NativeBindings<Model>> {
     for (&character, variants) in character_models::costumes()? {
         for &variant in variants.keys() {
             let resource = costume_resource(u32::from(character), variant);
-            keys.insert(resource, character_models::source_key(character, variant)?);
+            keys.insert(resource, character_models::named_key(character, variant)?);
         }
     }
     let aliases: BTreeMap<u32, String> =

@@ -167,8 +167,7 @@ impl Read for Host<'_> {
         } else {
             self.live_party()?;
         }
-        let page =
-            equipment::Page::for_menu(self.menu, self.combat).map_err(|error| error.to_string())?;
+        let page = equipment::Page::for_menu(self.menu, self.combat).script()?;
         Ok((page, &mut self.cache.equipment))
     }
     fn charge_read(&mut self) -> Result<(), String> {
@@ -218,27 +217,10 @@ impl Read for Host<'_> {
 }
 
 pub(super) const fn bindings<H: Read>() -> NativeBindings<H> {
-    let api = equip::reads(NativeBindings::new());
-    let api = gameplay::reads(api);
-    let api = slots::reads(api);
-    let api = ui::reads(api);
-    let api = items::reads(api);
-    let api = status::reads(api);
-    let api = rename::reads(api);
-    let api = tech::reads(api);
-    let api = super::unison::reads(api);
-    let api = super::strategy::reads(api);
-    let api = customize::reads(api);
-    let api = ex_skill::reads(api);
-    let api = cooking::reads(api);
-    let api = grade_shop::reads(api);
-    let api = catalogue::reads(api);
-    let api = collection::reads(api);
-    let api = manual::reads(api);
-    let api = world_map::reads(api);
-    let api = synopsis::reads(api);
-    let api = service::reads(api);
-    let api = shop::reads(api);
-    let api = crafting::reads(api);
-    casino::reads(api)
+    let api = NativeBindings::new();
+    menu_modules!(api.reads;
+        equip, gameplay, slots, ui, items, status, rename, tech, unison, strategy,
+        customize, ex_skill, cooking, grade_shop, catalogue, collection, manual,
+        world_map, synopsis, service, shop, crafting, casino
+    )
 }

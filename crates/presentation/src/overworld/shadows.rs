@@ -15,12 +15,13 @@ const NOISHE: Model = Model::Actor(WorldActorId::Noishe.raw());
 #[derive(Component)]
 pub(super) struct Anchor;
 
-pub(super) fn is_anchor(model: Model, flight: Option<usize>) -> bool {
-    matches!(model, Model::Character(_, false) | SHIP) || (model == RHEAIRD && flight == Some(0))
+pub(super) fn is_anchor(model: &Model, placement: &Placement) -> bool {
+    matches!(*model, Model::Character(_, false) | SHIP)
+        || (*model == RHEAIRD && matches!(placement, Placement::Flight(0)))
 }
 
 pub(super) fn casts(instance: &Instance) -> bool {
-    instance.enemy.is_some()
+    matches!(instance.placement, Placement::Enemy(_))
         || matches!(
             instance.model,
             Model::Character(..) | RHEAIRD | SHIP | NOISHE | TREASURE
@@ -36,16 +37,14 @@ pub(super) fn update_range(
     instance: &Instance,
     layers: &mut Query<&mut RenderLayers>,
 ) {
-    let position = if instance.model == TREASURE {
-        instance
-            .landmark
-            .as_ref()
-            .and_then(|id| scene.landmarks.get(id).copied())
-    } else {
-        instance
-            .enemy
-            .and_then(|slot| scene.session.enemies.get(slot))
-            .map(|symbol| symbol.position)
+    let position = match &instance.placement {
+        Placement::Landmark(id) if instance.model == TREASURE => scene.landmarks.get(id).copied(),
+        Placement::Enemy(slot) => scene
+            .session
+            .enemies
+            .get(*slot)
+            .map(|symbol| symbol.position),
+        _ => None,
     };
     let Some(position) = position else { return };
     let target = if scene.session.travel.within_ground_shadow_range(position) {
@@ -148,19 +147,15 @@ fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{native::Drawn, test_support};
-    use bevy::render::RenderApp;
+    use crate::test_support::gpu;
 
     #[test]
     #[ignore = "requires a GPU; reads the shadow projected onto a world surface"]
     fn terrain_shadow_follows_the_caster_and_clears_when_disabled() -> Result<()> {
-        let mut app = App::new();
-        app.add_plugins(test_support::render_plugins());
-        let target = Image::new_target_texture(64, 64, crate::renderer::SCENE_COLOR_FORMAT, None);
-        let scene = app.world_mut().resource_mut::<Assets<Image>>().add(target);
-        test_support::native_scene(&mut app, scene.clone());
+        let mut app = gpu::app(default());
+        let scene = gpu::scene(&mut app, 64, 64);
         app.add_systems(Startup, setup);
-        test_support::finish_app(&mut app)?;
+        crate::test_support::finish_app(&mut app)?;
         app.update();
         let world = app.world_mut();
         let mesh = world.resource_mut::<Assets<Mesh>>().add(
@@ -168,23 +163,26 @@ mod tests {
                 .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.75, 1., 0.25, 1.]; 4]),
         );
         let [terrain, opaque, translucent] =
-            world.resource_scope(|world, mut records: Mut<WorldRecords>| {
+            world.resource_scope(|world, mut records: Mut<SurfaceRecords>| {
                 let mut surfaces = world.resource_mut::<Assets<WorldSurface>>();
-                let caster = |opacity| WorldSurface {
-                    constant_color: true,
-                    tint: Vec4::new(1., 1., 1., opacity),
-                    blend: Some(Blend::Alpha),
-                    ..default()
+                let caster = |opacity| {
+                    WorldSurface::new(
+                        TitleSurface {
+                            constant_color: true,
+                            tint: Vec4::new(1., 1., 1., opacity),
+                            blend: Some(Blend::Alpha),
+                            ..default()
+                        },
+                        false,
+                        false,
+                    )
                 };
                 [
-                    WorldSurface {
-                        receives_shadow: true,
-                        ..default()
-                    },
+                    WorldSurface::new(default(), true, false),
                     caster(1.),
                     caster(0.5),
                 ]
-                .map(|surface| records.add(surface, &mut surfaces))
+                .map(|surface| records.add_world(surface, &mut surfaces))
             });
         let terrain = world
             .spawn((
@@ -221,11 +219,11 @@ mod tests {
         world
             .entity_mut(mask)
             .insert(Transform::from_xyz(96., -128., 512.));
-        test_support::render_until(
+        gpu::render_until(
             &mut app,
             "shadow and terrain draws did not become ready",
             |app| {
-                let drawn = app.sub_app(RenderApp).world().resource::<Drawn>();
+                let drawn = gpu::drawn(app);
                 drawn.pending == 0
                     && [terrain, caster]
                         .iter()
@@ -233,9 +231,7 @@ mod tests {
             },
         )?;
         let sample = |app: &mut App| -> Result<[[u8; 4]; 2]> {
-            let pixels = test_support::capture_image(app, scene.clone())?
-                .try_into_dynamic()?
-                .to_rgba8();
+            let pixels = gpu::capture(app, &scene)?;
             // Screen positions directly beneath the caster before and after it moves.
             Ok([pixels.get_pixel(48, 24).0, pixels.get_pixel(48, 40).0])
         };

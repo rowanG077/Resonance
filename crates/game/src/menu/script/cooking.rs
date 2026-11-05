@@ -2,24 +2,12 @@
 use super::*;
 use resonance_content::{
     cooking::{Key as RecipeKey, Recipe as RecipeAsset},
-    menu_data::{Ingredient, MealEffect, MenuData, Recipe},
+    menu_data::{Ingredient as RecipeIngredient, MealEffect, MenuData, Recipe},
 };
 use resonance_events::party::{CookingError, Meal, Party};
 
-const SELECTION: Type = record!("game::cooking::Selection", chef, recipe, count);
 const EFFECT: Type = record!("game::cooking::Effect", name: TEXT, recovery);
-const MEAL: Type = record! {
-    "game::cooking::Meal", success: Bool, ingredients, effect_count,
-    effects: Type::Array { element: &EFFECT, len: MealEffect::ALL.len() as u16 },
-};
-
-const RECIPE: Type = record! {
-    "game::cooking::Recipe", known: Bool, available: Bool, icon, name: TEXT,
-    description: TEXT, stars, grade, required, ingredients,
-};
 const SOURCE: Type = variants!("game::cooking::Source", Recipe(I32, I32) = 0, Meal = 1);
-const INGREDIENT: Type = record!("game::cooking::Ingredient", name: TEXT, category, stock);
-const USE: Type = record!("game::cooking::IngredientRecipe", name: TEXT, required: Bool);
 
 const OUTCOME: Type = variants! {
     "game::cooking::Outcome",
@@ -56,7 +44,7 @@ fn chef<'a>(
     key: &RecipeKey,
     recipe: &'a Recipe,
     slot: i32,
-) -> Result<(u8, u8, &'a [Ingredient]), String> {
+) -> Result<(u8, u8, &'a [RecipeIngredient]), String> {
     let owner = party
         .formation
         .get(slot as usize)
@@ -77,10 +65,10 @@ fn recipes_using(
 ) -> Result<Vec<(RecipeKey, bool)>, String> {
     let item = items::item_key(data, id)?;
     let cooking = &data.cooking;
-    let contains = |ingredient: &Ingredient| match ingredient {
-        Ingredient::None => false,
-        Ingredient::Item(key) => key == item,
-        Ingredient::Any(group) => cooking
+    let contains = |ingredient: &RecipeIngredient| match ingredient {
+        RecipeIngredient::None => false,
+        RecipeIngredient::Item(key) => key == item,
+        RecipeIngredient::Any(group) => cooking
             .groups
             .get(group)
             .is_some_and(|g| g.items.contains(item)),
@@ -121,7 +109,7 @@ impl Host<'_> {
 }
 
 menu_reads! {
-    cooking::selected() -> SELECTION => |h, _| {
+    cooking::selected() => |h| {
         let (menu, cache) = h.cached_service(Service::Cooking)?;
         let party = &menu.checkpoint.as_ref().ok_or("no cooking checkpoint")?.progress().party;
         let chef = party
@@ -134,123 +122,121 @@ menu_reads! {
             .iter()
             .position(|key| Some(key) == party.cooking.recipe.as_ref())
             .map_or(-1, |row| row as i32);
-        Ok(NativeResult::Values(vec![
-            chef,
-            recipe,
-            rows.len() as i32,
-        ]))
+    } -> Selection {
+        chef, recipe, count = rows.len() as i32,
     };
-    cooking::meal(with_names: Bool) -> MEAL => |h, a, t| {
+    cooking::meal(with_names: Bool) => |h, t| {
         let meal = meal(h.service(Service::Cooking)?)?;
-        let mut fields = Vec::with_capacity(MEAL.slots());
-        fields.extend([
-            meal.success.into(), meal.ingredients.len() as i32, meal.effects.len() as i32,
-        ]);
+        let mut effects = [[-1; 2]; MealEffect::ALL.len()];
         // A meal contains at most one entry per effect. Its receipt can be
         // inspected even when the optional captions have not been prepared.
-        let captions = if a[0] != 0 && !meal.effects.is_empty() {
-            Some(h.data()?.cooking_text().map_err(|e| e.to_string())?)
+        let captions = if with_names && !meal.effects.is_empty() {
+            Some(h.data()?.cooking_text().script()?)
         } else {
             None
         };
-        for (&effect, &amount) in &meal.effects {
+        for (slot, (&effect, &amount)) in effects.iter_mut().zip(&meal.effects) {
             let name = match captions {
-                Some(c) => t.insert(c.effect(effect).map_err(|e| e.to_string())?)?,
+                Some(c) => t.insert(c.effect(effect).script()?)?,
                 None => -1,
             };
             let recovery = match effect {
                 MealEffect::HpRecovery | MealEffect::TpRecovery => amount.into(),
                 _ => -1,
             };
-            fields.extend([name, recovery]);
+            *slot = [name, recovery];
         }
-        fields.resize(MEAL.slots(), -1);
-        Ok(NativeResult::Values(fields))
+    } -> Meal {
+        success: Bool = meal.success, ingredients = meal.ingredients.len() as i32,
+        effect_count = meal.effects.len() as i32, effects: [EFFECT; MealEffect::ALL.len()],
     };
-    cooking::recipe(row, chef_slot) -> RECIPE => |h, a, t| {
+    cooking::recipe(row, chef_slot) => |h, t| {
         let (menu, cache) = h.cached_service(Service::Cooking)?;
-        let key = cache.cooking.recipe(menu, a[0])?;
+        let key = cache.cooking.recipe(menu, row)?;
         let party = menu.party();
         if !party.cooking.knows(key) {
-            return Ok(NativeResult::Values(vec![0, 0, -1, -1, -1, 0, 0, 0, 0]));
+            let missing: Recipe = [0, 0, -1, -1, -1, 0, 0, 0, 0];
+            return values(missing);
         }
         let resources = menu.resources.as_ref().ok_or("missing cooking data")?;
         let data = &resources.data;
         let recipe = data.cooking.recipes.get(key).ok_or("recipe is not prepared")?;
-        let (stars, grade, extras) = chef(party, key, recipe, a[1])?;
-        let text = data.cooking_text().and_then(|c| c.recipe(key)).map_err(|e| e.to_string())?;
+        let (stars, grade, extras) = chef(party, key, recipe, chef_slot)?;
+        let text = data.cooking_text().and_then(|c| c.recipe(key)).script()?;
         let icon = resources.session.catalogue::<RecipeAsset>()
-            .and_then(|c| c.resolve(key)).map_err(|e| e.to_string())?;
+            .and_then(|c| c.resolve(key)).script()?;
         let required = recipe.required.len();
-        Ok(NativeResult::Values(vec![
-            1, party.has_ingredients(data, key).into(), icon as i32,
-            t.insert(&text.name)?, t.insert(&text.description)?, stars.into(), grade.into(),
-            required as i32, (required + extras.len()) as i32,
-        ]))
+    } -> Recipe {
+        known: Bool = 1,
+        available: Bool = party.has_ingredients(data, key),
+        icon = icon as i32,
+        name: TEXT = t.insert(&text.name)?,
+        description: TEXT = t.insert(&text.description)?, stars, grade,
+        required = required as i32,
+        ingredients = (required + extras.len()) as i32,
     };
-    cooking::ingredient(source: SOURCE, index) -> INGREDIENT => |h, a, t| {
+    cooking::ingredient(source: [SOURCE], index: usize) => |h, t| {
         let (menu, cache) = h.cached_service(Service::Cooking)?;
         let data = &menu.resources.as_ref().ok_or("missing cooking data")?.data;
         let party = menu.party();
-        let index = a[3] as usize;
         // A meal records the actual items consumed, including substitutions for groups.
-        let ingredient = if a[0] == 1 {
+        let ingredient = if source[0] == 1 {
             let item = meal(menu)?.ingredients.get(index).ok_or("invalid meal ingredient")?;
-            &Ingredient::Item(item.clone())
+            &RecipeIngredient::Item(item.clone())
         } else {
-            let key = cache.cooking.recipe(menu, a[1])?;
+            let key = cache.cooking.recipe(menu, source[1])?;
             let recipe = data.cooking.recipes.get(key).ok_or("recipe is not prepared")?;
-            let (_, _, extras) = chef(party, key, recipe, a[2])?;
+            let (_, _, extras) = chef(party, key, recipe, source[2])?;
             recipe.required.iter().chain(extras).nth(index).ok_or("invalid recipe ingredient")?
         };
         let (name, category) = match ingredient {
-            Ingredient::None => ("", 0),
-            Ingredient::Item(id) => {
+            RecipeIngredient::None => ("", 0),
+            RecipeIngredient::Item(id) => {
                 let item = data.items.get(id).ok_or("cooking item is not prepared")?;
-                let text = data.item_text(id).map_err(|e| e.to_string())?;
+                let text = data.item_text(id).script()?;
                 (text.name.as_str(), item.category.raw())
             }
-            Ingredient::Any(id) => {
+            RecipeIngredient::Any(id) => {
                 let group = data.cooking.groups.get(id).ok_or("ingredient group is not prepared")?;
-                let captions = data.cooking_text().map_err(|e| e.to_string())?;
+                let captions = data.cooking_text().script()?;
                 let name = captions.groups.get(id).ok_or("ingredient caption was not prepared")?;
                 (name.as_str(), group.category)
             }
         };
-        Ok(NativeResult::Values(vec![
-            t.insert(name)?, category.into(), party.ingredient_count(data, ingredient).into(),
-        ]))
+    } -> Ingredient {
+        name: TEXT = t.insert(name)?, category,
+        stock = party.ingredient_count(data, ingredient),
     };
-    cooking::ingredient_recipe(item_id, row) -> USE => |h, a, t| {
-        let id = a[0];
-        if h.cache().cooking.uses.as_ref().is_none_or(|(item, _)| *item != id) {
-            let list = recipes_using(h.data()?, h.party()?, id)?;
-            h.cache().cooking.uses = Some((id, list));
+    cooking::ingredient_recipe(item_id, row: usize) => |h, t| {
+        if h.cache().cooking.uses.as_ref().is_none_or(|(item, _)| *item != item_id) {
+            let list = recipes_using(h.data()?, h.party()?, item_id)?;
+            h.cache().cooking.uses = Some((item_id, list));
         }
         let (_, list) = h.cache().cooking.uses.as_ref().unwrap();
-        let index = a[1] as usize;
         // A missing name marks the end, including an empty list.
-        let Some((key, required)) = list.get(index).cloned() else {
-            if index != list.len() {
+        let Some((key, required)) = list.get(row).cloned() else {
+            if row != list.len() {
                 return Err("invalid recipe index".into());
             }
-            return Ok(NativeResult::Values(vec![-1, 0]));
+            let missing: IngredientRecipe = [-1, 0];
+            return values(missing);
         };
-        let text = h.data()?.cooking_text().and_then(|c| c.recipe(&key)).map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![t.insert(&text.name)?, required.into()]))
+        let text = h.data()?.cooking_text().and_then(|c| c.recipe(&key)).script()?;
+    } -> IngredientRecipe {
+        name: TEXT = t.insert(&text.name)?, required: Bool,
     };
 }
 
 menu_api! {
-    cooking::set_chef(chef_slot) -> Bool => |h, a| {
+    cooking::set_chef(chef_slot: usize) -> Bool => |h| {
         h.edit_cooking()?;
-        scalar(h.menu.set_cooking_chef(a[0] as usize))
+        scalar(h.menu.set_cooking_chef(chef_slot))
     };
-    cooking::set_recipe(row) -> Bool => |h, a| {
+    cooking::set_recipe(row: usize) -> Bool => |h| {
         h.edit_cooking()?;
-        scalar(h.menu.set_cooking_recipe(a[0] as usize))
+        scalar(h.menu.set_cooking_recipe(row))
     };
-    cooking::cook() -> OUTCOME => |h, _| {
+    cooking::cook() -> OUTCOME => |h| {
         h.edit_cooking()?;
         let outcome = match h.menu.cook_selected_meal() {
             Ok(()) => 0,

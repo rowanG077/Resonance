@@ -22,10 +22,7 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     steps.push(Step::select(Event::TitleLoad, Key::Down));
     open_list(&mut steps, Load);
     steps.push(Step::capture("title-load-list"));
-    steps.push(Step::Hold {
-        keys: vec![],
-        updates: 30,
-    });
+    steps.push(Step::hold([], 30));
     steps.push(Step::capture("title-load-held"));
     select_ninth(&mut steps, Load);
     steps.push(Step::capture("title-load-selected"));

@@ -299,8 +299,7 @@ impl Artwork {
         let rect @ [left, _, right, _] = resolution.ui_rect();
         let mut background = Batch::default();
         background.quad(rect, [0.5; 4], [0., 0., 0., 0.5]);
-        self.layers[0].update(background, [font.width, font.height]);
-        self.layers[0].show(true, commands);
+        self.layers[0].publish_ref(&background, [font.width, font.height], commands);
         let mut text = Batch::default();
         if let Some(start) = scene.panel_started {
             let opacity = fade(start, 4, 144);
@@ -339,8 +338,7 @@ impl Artwork {
             }
             fit_subtitle_line(positions, left - 320., right - 320.);
         }
-        self.layers[1].update(text, [font.width, font.height]);
-        self.layers[1].show(true, commands);
+        self.layers[1].publish_ref(&text, [font.width, font.height], commands);
         for (index, layer) in self.layers[2..].iter_mut().enumerate() {
             let Some(portrait) = scene.portraits.values().nth(index) else {
                 commands.entity(layer.entity).remove::<Composition>();
@@ -410,8 +408,7 @@ impl Artwork {
                 p[0] = x - 320. + dx * cos + dy * sin;
                 p[1] = 240. - y - dx * sin + dy * cos;
             }
-            layer.update(batch, [1, 1]);
-            layer.show(true, commands);
+            layer.publish_ref(&batch, [1, 1], commands);
         }
         self.shown = Some(selected);
         Ok(true)
@@ -646,13 +643,8 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU with BC texture support"]
     fn compressed_tiles_are_copied_into_the_canvas_on_the_gpu() -> Result<()> {
-        use bevy::render::render_resource::{
-            BufferDescriptor, BufferUsages, MapMode, TexelCopyBufferInfo, TexelCopyBufferLayout,
-        };
-        let mut app = App::new();
-        app.add_plugins(crate::test_support::render_plugins_with_features(
-            wgpu::Features::TEXTURE_COMPRESSION_BC,
-        ));
+        use crate::test_support::gpu;
+        let mut app = gpu::app(wgpu::Features::TEXTURE_COMPRESSION_BC);
         install(&mut app);
         crate::test_support::finish_app(&mut app)?;
         let format = TextureFormat::Bc7RgbaUnorm;
@@ -683,43 +675,13 @@ mod tests {
         app.update();
         let render = app.sub_app(RenderApp).world();
         let device = render.resource::<RenderDevice>();
-        let buffer = device.create_buffer(&BufferDescriptor {
-            label: None,
-            size: 256,
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            render
-                .resource::<RenderAssets<GpuImage>>()
-                .get(canvas.id())
-                .context("canvas was not uploaded")?
-                .texture
-                .as_image_copy(),
-            TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(1),
-                },
-            },
-            Extent3d {
-                width: 8,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-        );
-        render.resource::<RenderQueue>().submit([encoder.finish()]);
-        buffer
-            .slice(..)
-            .map_async(MapMode::Read, |result| result.unwrap());
-        device.poll(wgpu::PollType::wait_indefinitely())?;
-        assert_eq!(
-            buffer.slice(..).get_mapped_range()?[..32],
-            [[1; 16], [9; 16]].concat()
-        );
+        let canvas = render
+            .resource::<RenderAssets<GpuImage>>()
+            .get(canvas.id())
+            .context("canvas was not uploaded")?;
+        let encoder = device.create_command_encoder(&Default::default());
+        let bytes = gpu::read_rows(render, encoder, &canvas.texture)?;
+        assert_eq!(bytes[..32], [[1; 16], [9; 16]].concat());
         Ok(())
     }
 }

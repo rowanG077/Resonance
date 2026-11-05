@@ -8,9 +8,8 @@ use resonance_events::effect::Blend;
 mod geometry;
 mod record_buffer;
 mod stream;
-mod vertex;
+pub(super) mod vertex;
 mod world;
-mod world_state;
 pub(crate) use geometry::{GeometryData, GeometryFrame, GeometryMesh, GeometryVertex};
 pub(crate) use record_buffer::RecordStats as SurfaceRecordStats;
 pub(crate) use stream::Records as SurfaceRecords;
@@ -18,7 +17,6 @@ pub(crate) use stream::SurfacePublication;
 pub(crate) use vertex::FLAGS as SURFACE_CHANNELS;
 pub(super) use vertex::has_uv;
 pub(crate) use world::WorldSurface;
-pub(crate) use world_state::WorldRecords;
 
 #[cfg(test)]
 #[path = "surface_shader_tests.rs"]
@@ -63,69 +61,9 @@ impl MaterialSlot {
 }
 
 pub(super) fn install(app: &mut App) {
-    use bevy::gltf::extensions::{
-        ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers,
-    };
-    #[derive(Clone, Default)]
-    struct Slots {
-        usage: bevy::asset::RenderAssetUsages,
-        rotate: bool,
-    }
-    impl GltfExtensionHandler for Slots {
-        fn dyn_clone(&self) -> Box<dyn ErasedGltfExtensionHandler> {
-            Box::new(self.clone())
-        }
-
-        fn on_root(
-            &mut self,
-            _: &mut bevy::asset::LoadContext<'_>,
-            _: &bevy::gltf::gltf::Gltf,
-            settings: &bevy::gltf::GltfLoaderSettings,
-        ) {
-            self.usage = settings.load_meshes;
-            self.rotate = settings
-                .convert_coordinates
-                .unwrap_or_default()
-                .rotate_meshes;
-        }
-
-        async fn on_gltf_primitive(
-            &mut self,
-            _: &mut bevy::asset::LoadContext<'_>,
-            _: &bevy::gltf::gltf::Gltf,
-            _: &bevy::gltf::gltf::Mesh<'_>,
-            primitive: &bevy::gltf::gltf::Primitive<'_>,
-            buffers: &[Vec<u8>],
-            _: &bevy::platform::collections::HashMap<Box<str>, bevy::mesh::MeshVertexAttribute>,
-            skinned: bool,
-            _: bool,
-            mesh: &mut Option<Mesh>,
-        ) {
-            if mesh.is_none() {
-                *mesh = vertex::load(primitive, buffers, self.usage, self.rotate, skinned);
-            }
-        }
-
-        fn on_spawn_mesh_and_material(
-            &mut self,
-            _: &mut bevy::asset::LoadContext<'_>,
-            _: &bevy::gltf::gltf::Primitive,
-            mesh: &bevy::gltf::gltf::Mesh,
-            _: &bevy::gltf::gltf::Material,
-            entity: &mut EntityWorldMut,
-            _: &str,
-        ) {
-            entity.insert(MaterialSlot(mesh.index()));
-        }
-    }
     super::model_asset::install(app);
     super::gpu_prepare::install(app);
     app.register_type::<MaterialSlot>();
-    app.world_mut()
-        .resource_mut::<GltfExtensionHandlers>()
-        .0
-        .write_blocking()
-        .push(Box::new(Slots::default()));
 }
 
 #[derive(Asset, TypePath, Debug, Clone)]
@@ -174,7 +112,6 @@ pub fn install_surface_material(app: &mut App) {
     crate::native::init_material::<TitleSurface>(app);
     crate::native::init_material::<WorldSurface>(app);
     stream::install(app);
-    world_state::install(app);
     crate::native::install(app);
 }
 
@@ -198,6 +135,20 @@ impl SceneryLighting {
         }
     }
 }
+
+/// AssetMut publishes one modification on mutable dereference. Leave unchanged
+/// surfaces untouched so rendering can reuse the previous frame's GPU record.
+macro_rules! update_surface {
+    ($surface:ident, $($field:ident: $value:expr),+ $(,)?) => {{
+        $(
+            let value = $value;
+            if $surface.$field != value {
+                $surface.$field = value;
+            }
+        )+
+    }};
+}
+pub(super) use update_surface;
 
 /// Unlit scene surface with an optional second, independently mapped texture.
 #[derive(Asset, TypePath, Debug, Clone, PartialEq)]
@@ -292,6 +243,28 @@ impl Default for TitleSurface {
 }
 
 impl TitleSurface {
+    pub(crate) fn model(
+        scene: &resonance_content::ScenePart,
+        material: &resonance_content::SceneMaterial,
+        [color, multiply]: [Option<Handle<Image>>; 2],
+    ) -> Self {
+        let outline = scene.outline_color_for(material);
+        Self {
+            vertex_color: material.vertex_color,
+            additive_light: material.additive_light,
+            alpha_cutoff: material.alpha_cutoff,
+            multiply,
+            constant_color: outline.is_some(),
+            blend: scene_blend(material, false),
+            depth_write: material.depth_write,
+            cull: material.cull,
+            tint: outline.map_or(Vec4::ONE, |color| {
+                Vec4::from_array(color.map(|c| f32::from(c) / 255.))
+            }),
+            ..Self::textured(color)
+        }
+    }
+
     pub fn textured(color: Option<Handle<Image>>) -> Self {
         Self {
             sampling: color.clone(),

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::schema::{AssetSchema, Graph};
+use symphonia_script::vm::{Fault, Host, Memory, Vm};
 use symphonia_script_compiler::{Compilation, Diagnostic, compile_assets};
-use symphonia_script_vm::{Fault, Host, Memory, Vm};
 
 struct Pure;
 impl Host for Pure {}
@@ -233,9 +233,9 @@ fn patches_match_recursive_values_without_changing_the_wire_format() {
 
 #[test]
 fn dynamic_authored_assets_survive_calls_tasks_and_saved_state_without_bank_insertion() {
+    use symphonia_script::vm::{AuthoredBindings, NativeResult, NativeValue};
     use symphonia_script::{Program, authored::*};
     use symphonia_script_compiler::compile;
-    use symphonia_script_vm::{AuthoredBindings, NativeResult, NativeValue};
     const ASSET: Type = Type::Asset("game::Projectile");
     const CURRENT: NativeDeclaration = NativeDeclaration {
         name: "game::current",

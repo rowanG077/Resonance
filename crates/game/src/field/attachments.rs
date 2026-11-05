@@ -33,11 +33,7 @@ pub fn prepare(
         poses.skeleton = Some(skeleton.clone());
         // Following effects and scenario attachment queries can sample any live clip.
         for ((animation_resource, slot), motion) in inputs.clips {
-            use resonance_events::animation::AnimationSource;
-            let (source, resource) = animation_resource
-                .map_or((AnimationSource::Model, resource), |id| {
-                    (AnimationSource::Resource, id)
-                });
+            let (source, resource) = super::clip_source(resource, animation_resource);
             poses
                 .clips
                 .insert((source, resource, slot), AttachmentPose::from(motion));

@@ -71,8 +71,8 @@ impl NativeHost<'_> {
         )?;
         let command = match op {
             NativeCall::PlayMovieBlocking => {
-                *self.wait = Some(crate::operation::Wait::Complete(self.play_movie(&a[0])?));
-                return Ok(NativeResult::Suspend);
+                let operation = self.play_movie(&a[0])?;
+                return self.suspend(crate::wait::Wait::Complete(operation));
             }
             NativeCall::PlayVoice if a[0] == NativeValue::Scalar(VoiceControl::Stop.raw()) => {
                 self.world.voice = None;

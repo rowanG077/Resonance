@@ -4,9 +4,6 @@ use super::*;
 use crate::menu::techniques::{Context as TechContext, Edit};
 use crate::menu::unison::Page as UnisonPage;
 
-const CHOICES: Type =
-    record!("game::unison::Choices", count, assigned, arte, equipped, editable: Bool);
-
 fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Result<bool, String> {
     let page = h.unison_page()?;
     let Some(member) = page.editable_member_at(slot) else {
@@ -43,65 +40,52 @@ impl Host<'_> {
 }
 
 menu_reads! {
-    unison::choices(position, row) -> CHOICES => |h, a| {
+    unison::choices(position: usize, row) => |h| {
         let page = h.unison()?;
-        let slot = a[0] as usize;
-        let member = page.member_at(slot).ok_or("missing Unison member")?;
+        let member = page.member_at(position).ok_or("missing Unison member")?;
         let assigned = page.party.members[member].active_unison_arte();
         let equipped = assigned.map(|key| page.data.arte_ui_handle(key))
-            .transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+            .transpose().script()?.unwrap_or_default();
         let mut assigned_row = -1;
         // Arte handles are one-based. An absent row must fail
         // assignment instead of looking like an explicit clear.
         let mut arte = 0;
         let mut count = 0;
-        for row in page.rows(member) {
-            if assigned_row < 0 && Some(row.key) == assigned {
+        for choice in page.rows(member) {
+            if assigned_row < 0 && Some(choice.key) == assigned {
                 assigned_row = count;
             }
-            if count == a[1] {
-                arte = i32::from(row.id);
+            if count == row {
+                arte = i32::from(choice.id);
             }
             count += 1;
         }
-        Ok(NativeResult::Values(vec![
-            count, assigned_row, arte, equipped.into(), page.editable_member_at(slot).is_some().into(),
-        ]))
+    } -> Choices {
+        count, assigned = assigned_row, arte, equipped,
+        editable: Bool = page.editable_member_at(position).is_some(),
     };
 }
 
 menu_api! {
-    unison::assign(position, arte) -> Bool => |h, a| {
+    unison::assign(position: usize, arte) -> Bool => |h| {
         h.require_edit()?;
-        scalar(assign(h, a[0] as usize, a[1])?)
+        scalar(assign(h, position, arte)?)
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Checkpoint,
-        field::FieldCheckpoint,
-        menu::{Resources, unison::UNLOCK_STORY},
-    };
+    use crate::menu::unison::UNLOCK_STORY;
     use resonance_events::input::Button;
     use symphonia_constants::GlobalId;
     use symphonia_script::scenario::known_global_address;
 
     fn editor() -> Menu {
-        let (session, data, party) = crate::menu_fixture::fixture();
-        let mut checkpoint = FieldCheckpoint::fixture();
-        checkpoint.progress.party = party;
-        checkpoint.progress.script_globals
-            [usize::from(known_global_address(GlobalId::Story) / 4)] = UNLOCK_STORY;
-        let mut menu = Menu::new(Page::Unison, Some(Checkpoint::Field(checkpoint)), false);
-        menu.resources = Some(Arc::new(Resources {
-            session,
-            data: Arc::new(data),
-            files: Default::default(),
-            scripts: None,
-        }));
+        let mut menu = field_menu(Page::Unison, crate::menu_fixture::fixture(), None);
+        let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
+        progress.script_globals[usize::from(known_global_address(GlobalId::Story) / 4)] =
+            UNLOCK_STORY;
         menu
     }
 

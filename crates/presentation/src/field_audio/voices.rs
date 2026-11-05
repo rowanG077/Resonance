@@ -64,7 +64,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field_audio::named_tests::{fixture, flac, write};
+    use crate::field_audio::fixtures::{fixture, flac};
     use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
     const PATH: &str = "audio/speech/cache-test.flac";
 
@@ -90,12 +90,8 @@ mod tests {
     #[test]
     fn cached_speech_reuses_views_and_tracks_wave_and_clock_edits() -> Result<()> {
         let root = fixture()?;
-        write(
-            root.path(),
-            PATH,
-            &flac(&[1024, -1024, 2048, -2048], 32000)?,
-        )?;
-        let library = Library::open(root.path(), &[])?;
+        root.mono(PATH, &[1024, -1024, 2048, -2048], 32000)?;
+        let library = root.library()?;
         let mut cache = Cache::default();
         let (first, first_files) = prepare(&mut cache, &library, None)?;
         let (alias, alias_files) = prepare(&mut cache, &library, None)?;
@@ -109,11 +105,7 @@ mod tests {
         assert_eq!(clocked.rate, 24000);
         assert_eq!(first.rate, 32000);
         assert!(!Arc::ptr_eq(&first, &clocked));
-        write(
-            root.path(),
-            PATH,
-            &flac(&[-4096, 4096, -8192, 8192], 22050)?,
-        )?;
+        root.mono(PATH, &[-4096, 4096, -8192, 8192], 22050)?;
         let (edited, _) = prepare(&mut cache, &library, None)?;
         assert!(!Arc::ptr_eq(&first, &edited));
         assert_eq!(edited.rate, 22050);
@@ -132,14 +124,14 @@ mod tests {
             .collect();
         let replacement = flac(&noise, 32000)?;
         assert!(replacement.len() > previous_limit);
-        write(root.path(), PATH, &replacement)?;
+        root.write(PATH, &replacement)?;
         let (longer, _) = prepare(&mut cache, &library, None)?;
         assert_eq!(longer.sample_count(), noise.len());
         std::fs::remove_file(root.path().join(PATH))?;
         assert!(prepare(&mut cache, &library, None).is_err());
-        write(root.path(), PATH, b"invalid wave")?;
+        root.write(PATH, b"invalid wave")?;
         assert!(prepare(&mut cache, &library, None).is_err());
-        write(root.path(), PATH, &flac(&[1024, -1024], 32000)?)?;
+        root.mono(PATH, &[1024, -1024], 32000)?;
         assert!(prepare(&mut cache, &library, Some(0)).is_err());
         Ok(())
     }

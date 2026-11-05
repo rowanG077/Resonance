@@ -1,6 +1,6 @@
 //! Measure device-rate conversion against analytic passband tones.
 use anyhow::{Result, ensure};
-use resonance_playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
+use resonance_audio::playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
 use std::path::Path;
 
 fn write(path: &Path, rate: u32, samples: &[[f32; 2]]) -> Result<()> {

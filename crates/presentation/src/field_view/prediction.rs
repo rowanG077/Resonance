@@ -121,13 +121,11 @@ struct Cached {
 pub(super) struct Scene<'w, 's> {
     checkpoint: Option<Res<'w, super::Session>>,
     resident: Option<Res<'w, crate::loading::Resident>>,
-    art: Option<Res<'w, super::Art>>,
+    models: super::Models<'w, 's>,
     ui: Option<Res<'w, crate::field_ui::Artwork>>,
     images: Option<Res<'w, Assets<Image>>>,
     session: Option<Res<'w, crate::new_game::Session>>,
     controls: Option<Res<'w, super::Controls>>,
-    parts: Query<'w, 's, &'static super::ActorPart>,
-    particles: Query<'w, 's, &'static crate::field_model_particles::Part>,
 }
 
 pub(super) fn reset(
@@ -189,8 +187,7 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
     {
         return;
     }
-    let (Some(session), Some(art), Some(controls)) = (scene.session, scene.art, scene.controls)
-    else {
+    let (Some(session), Some(controls)) = (scene.session, scene.controls) else {
         return;
     };
     if !session.ready_for_field
@@ -200,23 +197,7 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
             !ui.menu_published(session.field())
                 || scene.images.as_ref().is_none_or(|images| !ui.ready(images))
         })
-        || !art.ready
-        || !art.belongs_to(&session)
-        || !art.has_actor_instances(&session.field().events.world)
-        || scene.parts.iter().any(|part| !part.prepared)
-        || scene
-            .particles
-            .iter()
-            .filter(|part| part.prepared())
-            .count()
-            != session
-                .field()
-                .events
-                .world
-                .model_particles
-                .values()
-                .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
-                .sum::<usize>()
+        || !scene.models.ready(&session)
     {
         return;
     }
@@ -735,7 +716,7 @@ mod tests {
         use bevy::ecs::change_detection::Tick;
         let mut prediction = Prediction::default();
         prediction.reserve().unwrap();
-        let calls = resonance_simulation_memory::system_calls();
+        let calls = resonance_game::simulation_memory::system_calls();
         for tick in 0..20 {
             let key = Key::Menu(Tick::new(tick), Default::default());
             prediction.predict(key.clone(), || {
@@ -770,7 +751,7 @@ mod tests {
             }
         }
         prediction.clear();
-        assert_eq!(resonance_simulation_memory::system_calls(), calls);
+        assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
     }
 
     #[test]

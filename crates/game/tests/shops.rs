@@ -1,6 +1,9 @@
 //! Scripted vendor screens submit orders to the field service that owns the trade.
 #[path = "common/action.rs"]
 mod action;
+#[macro_use]
+#[path = "common/steps.rs"]
+mod steps;
 mod common;
 #[path = "common/menu_fixture.rs"]
 mod fixture;
@@ -117,12 +120,12 @@ fn check_stock(resources: &Arc<Resources>) -> usize {
             .sum();
         fill_rows(&mut shop, party, Right);
         assert_eq!(shop.total(party), sale_total * 2);
-        press(&mut shop, party, [Accept, Cancel]);
-        assert!(party.items.is_empty());
-        assert_eq!(shop.total(party), sale_total * 2);
-        press(&mut shop, party, [Accept, Accept]);
-        assert_eq!(party.gald, 99_999_999 - sale_total * 2);
-        assert_eq!(party.spent_gald, sale_total * 2);
+        run_steps!(|key| press(&mut shop, party, [key]);
+            [Accept, Cancel] party.items.is_empty();
+            [] shop.total(party) => sale_total * 2;
+            [Accept, Accept] party.gald => 99_999_999 - sale_total * 2;
+            [] party.spent_gald => sale_total * 2;
+        );
         assert!(
             stock_items
                 .iter()
@@ -235,20 +238,18 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     press(&mut shop, party, [Accept]);
     assert_eq!(shop.rows[0].quantity, 0);
     party.gald = price * 3;
-    press(&mut shop, party, [Alternate, Right]);
-    assert_eq!(shop.rows[0].quantity, 3, "basket must respect total funds");
-    press(&mut shop, party, [Cancel, Accept]);
-    assert!(party.items.is_empty());
-    assert_eq!(shop.total(party), 0, "discard cancelled basket");
-
+    run_steps!(|key| press(&mut shop, party, [key]);
+        [Alternate, Right] shop.rows[0].quantity => 3, "basket must respect total funds";
+        [Cancel, Accept] party.items.is_empty();
+        [] shop.total(party) => 0, "discard cancelled basket";
+    );
     party.gald = 99_999_999;
     let cap = resources.session.items[&item].stack_limit;
     party.items.insert(item.clone(), cap - 1);
-    press(&mut shop, party, [Alternate]);
-    assert_eq!(shop.rows[0].quantity, 1, "owned items consume capacity");
-    press(&mut shop, party, [Accept, Down, Accept]);
-    assert_eq!(party.items[&item], cap - 1, "No cancels the sale");
-
+    run_steps!(|key| press(&mut shop, party, [key]);
+        [Alternate] shop.rows[0].quantity => 1, "owned items consume capacity";
+        [Accept, Down, Accept] party.items[&item] => cap - 1, "No cancels the sale";
+    );
     let regal = common::original::<resonance_content::characters::Entry>(8);
     party.formation.push(regal.clone());
     let index = party.member_index(&regal).unwrap();
@@ -347,12 +348,10 @@ fn check_crafting(resources: &Arc<Resources>) {
     assert_eq!(vendor.step(Accept.into(), party).unwrap(), Some(Error));
     vendor.step(Cancel.into(), party).unwrap();
     party.items = before.clone();
-    for input in [Accept, Down] {
-        vendor.step(input.into(), party).unwrap();
-    }
-    assert_eq!(vendor.step(Accept.into(), party).unwrap(), Some(Declined));
-    assert_eq!(party.items, before);
-    assert_eq!(vendor.step(Accept.into(), party).unwrap(), Some(Confirm));
+    run_steps!(|key: Action| vendor.step(key.input(), party).unwrap();
+        [Accept, Down, Accept => Some(Declined)] party.items => before;
+        [Accept => Some(Confirm)];
+    );
     party.items.remove(material);
     let missing = party.items.clone();
     assert_eq!(vendor.step(Accept.into(), party).unwrap(), Some(Error));
@@ -371,46 +370,36 @@ fn check_crafting(resources: &Arc<Resources>) {
 }
 
 fn vendor_resources(script: Option<&str>) -> Result<Arc<Resources>> {
-    use fixture::write;
     use resonance_content::{preparation, prepared::Files};
     use serde_json::json;
 
     let (_root, library) = fixture::library_with(|root| {
-        let add = |path: &str, data: serde_json::Value| write(root, path, &data);
-        for id in [8, 9] {
-            add(
-                &item(id).entry_path(),
-                json!({
-                    "category":"gel", "stack_limit":20, "price":50,
-                    "text":{"name":format!("Gel {id}"),"description":"","details":""}
-                }),
-            )?;
-        }
-        let stock = json!({(item(8).as_str()):8,(item(9).as_str()):9});
-        add("bindings/shops.jsonc", json!({"1":"shops/test"}))?;
-        add(
-            "shops/test/shop.jsonc",
-            json!({"name":"Shop","stock":stock}),
-        )?;
+        let gel = |id| {
+            json!({
+                "category":"gel", "stack_limit":20, "price":50,
+                "text":{"name":format!("Gel {id}"),"description":"","details":""}
+            })
+        };
         let vendor = "crafting/vendors/test";
         let recipe = "crafting/recipes/test";
-        add("bindings/crafting-vendors.jsonc", json!({"5":vendor}))?;
-        add(
-            &format!("{recipe}/recipe.jsonc"),
+        fixture::publish(
+            root,
             json!({
-                "result":item(2), "ingredients":{(item(8).as_str()):1,(item(9).as_str()):1}
-            }),
-        )?;
-        add(
-            &format!("{vendor}/vendor.jsonc"),
-            json!({
-                "name":"Forge","recipes":{(recipe):0}
+                (item(8).entry_path()):gel(8),
+                (item(9).entry_path()):gel(9),
+                "bindings/shops.jsonc":{"1":"shops/test"},
+                "shops/test/shop.jsonc":{"name":"Shop","stock":{(item(8).as_str()):8,(item(9).as_str()):9}},
+                "bindings/crafting-vendors.jsonc":{"5":vendor},
+                (format!("{recipe}/recipe.jsonc")):{
+                    "result":item(2), "ingredients":{(item(8).as_str()):1,(item(9).as_str()):1}
+                },
+                (format!("{vendor}/vendor.jsonc")):{"name":"Forge","recipes":{(recipe):0}}
             }),
         )?;
         if let Some(script) = script {
             for name in ["shop", "crafting"] {
                 let path = format!("menus/{name}/screen.jsonc");
-                add(&path, json!({"module":"vendor"}))?;
+                fixture::write(root, &path, &json!({"module":"vendor"}))?;
             }
             std::fs::create_dir_all(root.join("scripts"))?;
             std::fs::write(root.join("scripts/vendor.sym"), script)?;
@@ -484,13 +473,12 @@ fn shop_orders_span_child_push_and_return_but_never_cross_ticks() -> Result<()> 
     party.gald = 500;
     let (mut events, mut shop) = open(&resources, 1, party.clone());
     let customer = events.world.party.as_mut().unwrap();
-    assert!(shop.basket_empty(), "opening frame");
-    shop.step(Accept.input(), customer)?;
-    assert_eq!(shop.rows[0].quantity, 1, "parent pushes child");
-    shop.step(Idle.input(), customer)?;
-    assert_eq!(shop.rows[0].quantity, 2, "child returns");
-    shop.step(Idle.input(), customer)?;
-    assert!(shop.closed && customer.items.is_empty());
+    run_steps!(|key: Action| shop.step(key.input(), customer).unwrap();
+        [] shop.basket_empty(), "opening frame";
+        [Accept] shop.rows[0].quantity => 1, "parent pushes child";
+        [Idle] shop.rows[0].quantity => 2, "child returns";
+        [Idle] shop.closed && customer.items.is_empty();
+    );
     assert_resumed(&mut events);
 
     // Cancel makes the child submit immediately, in the parent's tick.

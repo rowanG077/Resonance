@@ -2,7 +2,17 @@ use super::navigation::WalkMesh;
 use resonance_content::field::{CollisionQuery, SLIDING_SURFACE};
 use resonance_events::{ACTOR_CONTACT_HEIGHT, Actor, ActorContact, GameWorld};
 
-pub(super) const SLIDING_SPEED: f32 = 8.;
+const SLIDING_SPEED: f32 = 8.;
+
+pub(super) fn camera_forward(world: &GameWorld) -> [f32; 2] {
+    world.field_camera.as_ref().map_or([0., 1.], |c| {
+        [c.target[0] - c.position[0], c.target[1] - c.position[1]]
+    })
+}
+
+pub(super) fn rotate_stick([x, y]: [f32; 2], [right, forward]: [f32; 2]) -> [f32; 2] {
+    [y * right + x * forward, -x * right + y * forward]
+}
 
 pub(super) fn obstacles(world: &GameWorld) -> Vec<(i32, [f32; 3], f32)> {
     world
@@ -15,7 +25,7 @@ pub(super) fn obstacles(world: &GameWorld) -> Vec<(i32, [f32; 3], f32)> {
         .collect()
 }
 
-fn grounded_step(actor: &Actor) -> bool {
+pub(super) fn grounded_step(actor: &Actor) -> bool {
     actor.grounded
         && actor.attachment.is_none()
         && !actor.interaction_anchor
@@ -173,18 +183,55 @@ impl PlayerMovement {
         actor.ground_attributes & SLIDING_SURFACE != 0 && self.velocity(actor) != [0.; 2]
     }
 
-    pub(super) fn delta(&self, actor: &Actor, input: [f32; 2], sliding: bool) -> [f32; 2] {
+    /// Camera-relative movement before collision, together with the walking pace.
+    pub(super) fn requested_step(
+        &self,
+        world: &GameWorld,
+        actor: &Actor,
+        input: super::FieldInput,
+        sliding: bool,
+    ) -> ([f32; 2], f32) {
+        let mut stick = input
+            .direction
+            .map(|v| if v.is_finite() { v.clamp(-1., 1.) } else { 0. });
+        let length = stick[0].hypot(stick[1]);
+        if length > 1. {
+            stick = stick.map(|v| v / length);
+        }
+        // The original field input rotates by a whole-degree camera yaw.
+        // Converting the normalized yaw to radians preserves its facing at 359°.
+        let [x, y] = camera_forward(world);
+        let yaw = -x.atan2(y).to_degrees();
+        let angle = ((yaw as i32).rem_euclid(360) as f32).to_radians();
+        let forward = [-angle.sin(), angle.cos()];
         if !sliding {
-            return input;
+            let scale = world.player_size.movement_scale();
+            let mobility = world
+                .party
+                .as_ref()
+                .map_or(1., |party| party.field_movement_multiplier());
+            let tilt = length.min(1.);
+            let mut pace = 12. * scale * mobility * tilt;
+            if !input.run {
+                pace = pace.min(resonance_events::stride::MAXIMUM_WALK_SPEED * scale);
+            }
+            let speed = if tilt > 0. { pace / tilt } else { 0. };
+            return (rotate_stick(forward, stick).map(|v| v * speed), pace);
         }
         let previous = self.velocity(actor);
-        let velocity = if previous == [0.; 2] { input } else { previous };
+        let velocity = if previous == [0.; 2] {
+            // Select pressed stick directions before rotating into the ice grid.
+            let pressed = stick.map(|v| f32::from(super::stick_axis(v)));
+            rotate_stick(forward, pressed).map(|v| v * SLIDING_SPEED)
+        } else {
+            previous
+        };
         let axis = usize::from(velocity[0].abs() <= velocity[1].abs());
         let mut delta = [0.; 2];
         if velocity[axis] != 0. {
             delta[axis] = velocity[axis].signum() * velocity[axis].abs().max(SLIDING_SPEED);
         }
-        delta
+        (delta, 0.)
     }
 
     pub(super) fn clear_contact_delay(&mut self) {
@@ -304,7 +351,10 @@ fn clip_cylinder(
 
 #[cfg(test)]
 mod tests {
-    use crate::field::{FieldInput, FieldSession, tests::empty_session};
+    use crate::field::{
+        FieldSession,
+        tests::{empty_session, run},
+    };
     use resonance_content::field::CollisionGroup;
     use resonance_events::Actor;
 
@@ -322,10 +372,8 @@ mod tests {
             triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 4]],
         }])
         .unwrap();
+        field.place_player(1, start);
         let world = &mut field.events.world;
-        world.input_enabled = true;
-        world.controlled_actor = 1;
-        world.insert_actor(1, Actor::new(1, start));
         for (index, &position) in obstacles.iter().enumerate() {
             let mut obstacle = Actor::new(2, position);
             obstacle.radius = 50.;
@@ -335,14 +383,8 @@ mod tests {
     }
 
     fn step(field: &mut FieldSession, motion: [f32; 2]) -> [f32; 3] {
-        field
-            .step(FieldInput {
-                direction: motion.map(|v| v / 12.),
-                run: true,
-                ..Default::default()
-            })
-            .unwrap();
-        field.events.world.actors[&1].position
+        field.step(run(motion.map(|v| v / 12.))).unwrap();
+        field.actor(1).position
     }
 
     fn start_move(field: &mut FieldSession, id: i32, body: &str) -> anyhow::Result<i32> {
@@ -412,7 +454,7 @@ mod tests {
         "#,
         )?;
         step(&mut field, [0.; 2]);
-        let held = |field: &FieldSession| field.events.world.actors[&1].appearance.fixed_heading;
+        let held = |field: &FieldSession| field.actor(1).appearance.fixed_heading;
         assert!(held(&field).is_none());
         assert_eq!(step(&mut field, [0.; 2]), [1., 0., 101.]);
         assert!(!field.events.is_active(task));
@@ -436,10 +478,10 @@ mod tests {
             "#,
             )?;
             step(&mut field, [0.; 2]);
-            let actor = &field.events.world.actors[&100];
+            let actor = field.actor(100);
             assert!(actor.appearance.fixed_heading.is_some());
             step(&mut field, [0.; 2]);
-            let actor = &field.events.world.actors[&100];
+            let actor = field.actor(100);
             assert_eq!(actor.position, start);
             assert!(actor.appearance.fixed_heading.is_none());
             assert!(!field.events.is_active(task));
@@ -483,7 +525,7 @@ mod tests {
             }
         }
         field.events.world.mapped_input_disabled = true;
-        field.events.world.actors.get_mut(&1).unwrap().motion = None;
+        field.actor_mut(1).motion = None;
         assert_eq!(step(&mut field, [0.; 2]), start);
         field.events.world.mapped_input_disabled = false;
         assert_eq!(step(&mut field, [-3., 0.]), [90., 0., 0.]);
@@ -495,7 +537,7 @@ mod tests {
 
         // A field update with player input locked interrupts the push.
         field.events.world.input_enabled = false;
-        field.events.world.actors.get_mut(&1).unwrap().motion = None;
+        field.actor_mut(1).motion = None;
         assert_eq!(step(&mut field, [3., 0.]), inside);
         field.events.world.input_enabled = true;
         for _ in 0..60 {

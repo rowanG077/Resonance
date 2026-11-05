@@ -377,7 +377,7 @@ pub(super) fn render(
     mut art: Option<ResMut<Art>>,
     camera: Query<&Transform, With<super::super::FieldCamera>>,
     mut meshes: ResMut<Assets<Mesh>>,
-    (mut materials, mut records): (ResMut<Assets<WorldSurface>>, ResMut<WorldRecords>),
+    (mut materials, mut records): (ResMut<Assets<WorldSurface>>, ResMut<SurfaceRecords>),
 ) {
     let Some(scene) = owner.get() else {
         return;
@@ -497,17 +497,20 @@ pub(super) fn render(
         }
         if art.particles.draws[i].is_none() {
             let color = i.checked_sub(1).map(|i| art.particles.images[i].clone());
-            let material = records.add(
-                WorldSurface {
-                    color,
-                    blend: Some(Blend::Alpha),
-                    world_fog: true,
-                    fog_color: scene.fog_color(),
-                    depth_test: true,
-                    depth_write: false,
-                    cull: resonance_content::CullFace::None,
-                    ..default()
-                },
+            let material = records.add_world(
+                WorldSurface::new(
+                    TitleSurface {
+                        color,
+                        blend: Some(Blend::Alpha),
+                        fog_color: scene.fog_color(),
+                        depth_test: true,
+                        depth_write: false,
+                        cull: resonance_content::CullFace::None,
+                        ..default()
+                    },
+                    false,
+                    true,
+                ),
                 &mut materials,
             );
             let mesh = meshes.add(batch.mesh());

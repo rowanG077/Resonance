@@ -1,6 +1,6 @@
 //! Helpers shared by presentation tests.
 use bevy::{
-    prelude::{App, Handle, Image, On, ResMut, Resource},
+    prelude::App,
     shader::{ShaderCacheError, ShaderCacheSource},
 };
 use resonance_battle::{Actor, PreparedBattle, Side};
@@ -34,11 +34,11 @@ impl PredictionMeasurements {
         &mut self,
         run: impl FnOnce(&mut resonance_game::field::PredictionBuffer) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let calls = resonance_simulation_memory::system_calls();
+        let calls = resonance_game::simulation_memory::system_calls();
         let start = std::time::Instant::now();
         let value = run(&mut self.storage)?;
         let ms = start.elapsed().as_secs_f64() * 1000.;
-        assert_eq!(resonance_simulation_memory::system_calls(), calls);
+        assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
         self.milliseconds.push(ms);
         self.peak_bytes = self
             .peak_bytes
@@ -266,10 +266,7 @@ pub(crate) fn image_plugins(app: &mut App) {
         .init_asset::<Image>();
 }
 
-/// Headless native renderer shared by GPU tests.
-pub(crate) fn render_plugins() -> bevy::app::PluginGroupBuilder {
-    render_plugins_with_features(wgpu::Features::empty())
-}
+pub(crate) mod gpu;
 
 /// Finish asynchronous plugin setup before a GPU test starts rendering.
 pub(crate) fn finish_app(app: &mut App) -> anyhow::Result<()> {
@@ -282,113 +279,4 @@ pub(crate) fn finish_app(app: &mut App) -> anyhow::Result<()> {
     app.finish();
     app.cleanup();
     Ok(())
-}
-
-pub(crate) fn render_until(
-    app: &mut App,
-    message: &str,
-    ready: impl Fn(&App) -> bool,
-) -> anyhow::Result<()> {
-    let began = std::time::Instant::now();
-    loop {
-        app.update();
-        crate::playthrough::check_exit(app)?;
-        if ready(app) {
-            return Ok(());
-        }
-        anyhow::ensure!(began.elapsed().as_secs() < 120, "{message}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
-/// Capture the real rendered image; each call waits for its own GPU readback.
-pub(crate) fn capture_image(app: &mut App, target: Handle<Image>) -> anyhow::Result<Image> {
-    use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
-    #[derive(Resource, Default)]
-    struct Captured(Option<Image>);
-
-    app.init_resource::<Captured>();
-    app.world_mut().spawn(Screenshot::image(target)).observe(
-        |shot: On<ScreenshotCaptured>, mut captured: ResMut<Captured>| {
-            captured.0 = Some(shot.image.clone());
-        },
-    );
-    render_until(app, "GPU readback timed out", |app| {
-        app.world().resource::<Captured>().0.is_some()
-    })?;
-    Ok(app.world_mut().resource_mut::<Captured>().0.take().unwrap())
-}
-
-/// The portable feature set plus `features`, so software adapters qualify.
-pub(crate) fn render_plugins_with_features(
-    features: wgpu::Features,
-) -> bevy::app::PluginGroupBuilder {
-    use bevy::{
-        prelude::*,
-        render::{
-            RenderPlugin,
-            settings::{Backends, WgpuSettings, WgpuSettingsPriority},
-        },
-    };
-    let backends = (if cfg!(target_os = "macos") {
-        Backends::METAL
-    } else if cfg!(target_os = "windows") {
-        Backends::DX12
-    } else {
-        Backends::VULKAN
-    })
-    .with_env();
-    crate::renderer::render_plugins(RenderPlugin {
-        render_creation: WgpuSettings {
-            backends: Some(backends),
-            features,
-            priority: WgpuSettingsPriority::WebGPU,
-            ..default()
-        }
-        .into(),
-        synchronous_pipeline_compilation: true,
-        ..default()
-    })
-    .set(WindowPlugin {
-        primary_window: None,
-        exit_condition: bevy::window::ExitCondition::DontExit,
-        ..default()
-    })
-    .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
-    .disable::<bevy::winit::WinitPlugin>()
-    .disable::<bevy::gilrs::GilrsPlugin>()
-}
-
-/// Install the native frame renderer and point it at `scene`: cameras drawing
-/// into that image are drawn as the game's scene. The framebuffer is a small
-/// image of its own that test cameras do not draw into. Call it before the app
-/// finishes building.
-pub(crate) fn native_scene(
-    app: &mut bevy::app::App,
-    scene: bevy::asset::Handle<bevy::image::Image>,
-) {
-    use bevy::{camera::RenderTarget, prelude::*, render::render_resource::TextureFormat};
-    if !app
-        .world()
-        .contains_resource::<crate::materials::SurfaceRecords>()
-    {
-        crate::materials::install_surface_material(app);
-    }
-    if !app.is_plugin_added::<crate::anti_aliasing::AntiAliasingPlugin>() {
-        app.add_plugins(crate::anti_aliasing::AntiAliasingPlugin);
-    }
-    let framebuffer =
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::new_target_texture(
-                1,
-                1,
-                TextureFormat::Bgra8UnormSrgb,
-                None,
-            ));
-    crate::set_display_targets(
-        app.world_mut(),
-        scene,
-        RenderTarget::Image(framebuffer.into()),
-    );
 }

@@ -13,6 +13,8 @@ pub(super) use prediction::{prepare as prepare_prediction, present};
 use resonance_events::{Animation, Wings};
 use std::collections::BTreeSet;
 
+type ClipKey = (resonance_events::animation::AnimationSource, u32, u16, u32);
+
 #[derive(Component)]
 pub(super) struct Rig {
     binding_key: std::sync::Arc<()>,
@@ -23,63 +25,56 @@ pub(super) struct Rig {
     secondary_bones: BTreeSet<usize>,
     from: Vec<Frame>,
     presented: Vec<Frame>,
-    clip: Option<(resonance_events::animation::AnimationSource, u32, u16, u32)>,
+    clip: Option<ClipKey>,
 }
 
 pub(super) fn bind(
-    mut commands: Commands,
-    state: State,
-    art: Res<Art>,
-    roots: Query<(Entity, &ActorPart, &crate::model_asset::Instance), Without<Rig>>,
+    commands: &mut Commands,
+    world: &resonance_events::GameWorld,
+    root: Entity,
+    part: &ActorPart,
+    artwork: &Part,
+    model: &crate::model_asset::Instance,
 ) {
-    for (root, part, model) in &roots {
-        if !part.prepared {
-            continue;
-        }
-        let artwork = &art.models[&part.resource][part.part];
-        let spec = &artwork.spec;
-        let mut rig = Rig::new(
-            model
-                .binding(spec.bone_names.len())
-                .expect("prepared animation skeleton must contain every bone")
-                .0,
-        );
-        rig.camera_facing = model.facing();
-        rig.secondary_bones.extend(
-            spec.secondary_motion
-                .prepare(&spec.bone_names)
-                .expect("prepared dynamics must reference existing bones")
-                .into_iter()
-                .flat_map(|chain| {
-                    chain
-                        .joints
-                        .into_iter()
-                        .map(|joint| usize::from(joint.node))
-                }),
-        );
-        if let Some(start) = state.get().events.world.field_model_start(part.actor) {
-            let sample = ActorSample {
-                part,
-                wings: start.wings.as_ref(),
-                tick: start.tick,
-                effect_tick: start.effect_tick,
-            };
-            let weight = sample.wing_weight(start.animation.as_ref()).unwrap_or(1.);
-            let echo = sample
-                .wings
-                .and_then(|w| w.layer(part.pass, sample.effect_tick).echo);
-            let clips = start
-                .animation
-                .iter()
-                .chain(&start.scenery_animations)
-                .filter_map(|animation| sample.clip(artwork, animation, echo));
-            let mut output = Sample::default();
-            rig.sample_layers(clips, spec.reset_pose, &rig.from, weight, &mut output);
-            rig.presented = output.poses;
-            rig.sampled = output.channels.iter().any(|&channels| channels != 0);
-        }
-        commands.entity(root).insert(rig);
+    let spec = &artwork.spec;
+    let mut rig = Rig::from_scene(model, spec.bone_names.len())
+        .expect("prepared animation skeleton must contain every bone");
+    let chains = spec
+        .secondary_motion
+        .prepare(&spec.bone_names)
+        .expect("prepared dynamics must reference existing bones");
+    rig.secondary_bones.extend(
+        chains
+            .iter()
+            .flat_map(|chain| chain.joints.iter().map(|joint| usize::from(joint.node))),
+    );
+    if let Some(dynamics) =
+        crate::secondary_motion::Rig::bind(root, spec, chains, |name| model.joint(name))
+    {
+        commands.entity(root).insert(dynamics);
     }
+    if let Some(start) = world.field_model_start(part.actor) {
+        let sample = ActorSample {
+            part,
+            wings: start.wings.as_ref(),
+            tick: start.tick,
+            effect_tick: start.effect_tick,
+        };
+        let weight = sample.wing_weight(start.animation.as_ref()).unwrap_or(1.);
+        let echo = sample
+            .wings
+            .and_then(|w| w.layer(part.pass, sample.effect_tick).echo);
+        let clips = start
+            .animation
+            .iter()
+            .chain(&start.scenery_animations)
+            .filter_map(|animation| sample.clip(artwork, animation, echo));
+        let mut output = Sample::default();
+        rig.sample_layers(clips, spec.reset_pose, &rig.from, weight, &mut output);
+        rig.presented = output.poses;
+        rig.sampled = output.animated;
+    }
+    commands.entity(root).insert(rig);
 }
 
 struct SampledClip<'a> {
@@ -212,7 +207,7 @@ impl<'a> ActorSample<'a> {
 #[derive(Default)]
 pub(super) struct Sample {
     poses: Vec<Frame>,
-    channels: Vec<u8>,
+    animated: bool,
 }
 
 /// Evaluate and blend in reusable storage, then publish each authored bone once.
@@ -233,7 +228,7 @@ pub(super) fn sample(
             .wings
             .as_ref()
             .and_then(|w| w.layer(part.pass, world.effect_tick).echo);
-        rig.sample_pose(part, model, actor, world, echo, &mut output, |clip| {
+        let key = rig.sample_pose(part, model, actor, world, echo, &mut output, |clip| {
             applied.ack(super::field_audit::Request::Animation {
                 actor: part.actor,
                 part: part.part,
@@ -241,9 +236,6 @@ pub(super) fn sample(
                 slot: clip.animation.slot,
             });
         });
-        let key = actor
-            .field_model_animation()
-            .map(|a| (a.source, a.resource, a.slot, a.start_tick));
         if key != rig.clip {
             rig.start_blend();
             rig.clip = key;
@@ -253,7 +245,7 @@ pub(super) fn sample(
         if !rig.sampled {
             rig.from.clone_from(&output.poses);
         }
-        rig.sampled |= output.channels.iter().any(|&channels| channels != 0);
+        rig.sampled |= output.animated;
         for (&(entity, rest), pose) in rig.bones.iter().zip(&output.poses) {
             if let Ok(mut transform) = nodes.get_mut(entity) {
                 // Affine keys retain the authored TRS fallback for absolute
@@ -267,21 +259,9 @@ pub(super) fn sample(
 }
 
 impl Rig {
-    #[cfg(test)]
-    fn from_scene(
-        root: Entity,
-        count: usize,
-        children: &Query<&Children>,
-        nodes: &Query<(&Transform, &bevy::gltf::GltfExtras)>,
-    ) -> anyhow::Result<Self> {
-        let bones = super::sparse_animation::Binding::new(root, count, children, nodes)?.0;
-        let mut rig = Self::new(bones);
-        for &(entity, _) in &rig.bones {
-            let extras: serde_json::Value = serde_json::from_str(&nodes.get(entity)?.1.value)?;
-            if extras["resonance_camera_facing"] == true {
-                rig.camera_facing.push(entity);
-            }
-        }
+    fn from_scene(model: &crate::model_asset::Instance, count: usize) -> anyhow::Result<Self> {
+        let mut rig = Self::new(model.binding(count)?.0);
+        rig.camera_facing = model.facing();
         Ok(rig)
     }
 
@@ -350,7 +330,7 @@ impl Rig {
         echo: Option<&resonance_events::WingEcho>,
         output: &mut Sample,
         sampled: impl FnMut(&SampledClip),
-    ) {
+    ) -> Option<ClipKey> {
         let key = actor
             .field_model_animation()
             .map(|a| (a.source, a.resource, a.slot, a.start_tick));
@@ -362,6 +342,7 @@ impl Rig {
         let weight = self.blend_weight(actor, part.pass, world.tick);
         let clips = sample_clips(model, actor, part, world, echo).inspect(sampled);
         self.sample_layers(clips, model.spec.reset_pose, source, weight, output);
+        key
     }
 
     fn sample_layers<'a>(
@@ -378,8 +359,7 @@ impl Rig {
                 .iter()
                 .map(|(_, rest)| Frame::sample((*rest).into(), 0)),
         );
-        output.channels.resize(self.bones.len(), 0);
-        output.channels.fill(0);
+        output.animated = false;
         for clip in clips {
             for track in &clip.motion.tracks {
                 let i = usize::from(track.bone);
@@ -390,10 +370,11 @@ impl Rig {
                     Pose::Trs(previous) if reset_pose => previous,
                     _ => rest,
                 };
-                output.channels[i] |= track.channels().0;
+                let authored = output.poses[i].authored | track.channels().0;
+                output.animated |= authored != 0;
                 let pose = super::sparse_animation::sample_track(track, clip.time, bind)
                     .expect("validated animation must evaluate");
-                let mut frame = Frame::sample(pose, output.channels[i]);
+                let mut frame = Frame::sample(pose, authored);
                 if let Some(weight) = clip.echo_weight {
                     frame = Frame::sample(rest.into(), 0).mix(frame, rest, weight);
                 }
@@ -404,10 +385,10 @@ impl Rig {
             // Match the authored channel mask after all overlapping controllers.
             *pose = self.blended_bone(
                 i,
-                Frame::sample(pose.pose, output.channels[i]),
+                Frame::sample(pose.pose, pose.authored),
                 source[i],
                 weight,
-                reset_pose || output.channels[i] != 0,
+                reset_pose || pose.authored != 0,
             );
         }
     }
@@ -437,22 +418,20 @@ impl Rig {
     }
 
     fn blend_weight(&self, actor: &resonance_events::Actor, pass: u8, tick: u32) -> f32 {
-        actor.field_model_animation().map_or(1., |animation| {
-            actor
-                .wings
-                .as_ref()
-                .and_then(|w| w.entrance(pass, tick.saturating_sub(animation.start_tick)))
-                .map_or_else(
-                    || {
-                        if self.sampled {
-                            animation.blend_weight(tick)
-                        } else {
-                            1.
-                        }
-                    },
-                    |entrance| entrance.weight,
-                )
-        })
+        let Some(animation) = actor.field_model_animation() else {
+            return 1.;
+        };
+        if let Some(entrance) = actor
+            .wings
+            .as_ref()
+            .and_then(|w| w.entrance(pass, tick.saturating_sub(animation.start_tick)))
+        {
+            entrance.weight
+        } else if self.sampled {
+            animation.blend_weight(tick)
+        } else {
+            1.
+        }
     }
 }
 

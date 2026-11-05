@@ -7,6 +7,9 @@ pub mod animation;
 mod attachments;
 pub mod authored;
 mod autonomy;
+#[cfg(test)]
+#[path = "../tests/common/bytecode.rs"]
+mod bytecode;
 mod emitter;
 pub mod emote;
 mod enemy_source;
@@ -22,15 +25,15 @@ pub mod battle_event;
 pub use autonomy::{Activity, Autonomy, Behavior};
 mod face;
 pub use face::EyeBlink;
-mod diagnostic;
 pub mod field_damage;
 mod field_exit;
 mod native;
 mod resources;
 mod scheduler;
 mod trigger;
+mod wait;
 mod wings;
-pub use diagnostic::{EventInstanceObservation, WaitObservation};
+pub use wait::{EventInstanceObservation, WaitObservation};
 pub use wings::{WingEcho, WingStyle, Wings};
 mod world;
 pub use animation::Animation;

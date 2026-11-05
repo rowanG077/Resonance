@@ -17,6 +17,7 @@ mod menu_fixture;
 pub mod overworld;
 pub mod replay;
 pub mod screen_resources;
+pub mod simulation_memory;
 pub mod skit;
 pub mod title_events;
 

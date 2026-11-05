@@ -953,15 +953,20 @@ mod tests {
     use crate::sparse_animation::Binding;
     use resonance_content::animation::{FRAME_HZ, Motion, Transform as Bind};
 
+    fn transform_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(crate::renderer::SerialTransformPlugin);
+        install(&mut app);
+        app
+    }
+
     #[derive(Resource)]
     struct Playback(Option<f32>);
 
     #[test]
     fn battle_holds_the_outgoing_pose_until_the_field_camera_is_hidden() {
-        let mut app = App::new();
-        app.add_plugins(crate::renderer::SerialTransformPlugin)
-            .init_resource::<crate::loading::Resident>();
-        install(&mut app);
+        let mut app = transform_app();
+        app.init_resource::<crate::loading::Resident>();
         let camera = app
             .world_mut()
             .spawn((crate::FieldCamera, Camera::default()))
@@ -994,9 +999,7 @@ mod tests {
 
     #[test]
     fn reset_restores_all_overrides_before_same_frame_actor_retirement() {
-        let mut app = App::new();
-        app.add_plugins(crate::renderer::SerialTransformPlugin);
-        install(&mut app);
+        let mut app = transform_app();
         let matrix_bone = app.world_mut().spawn(Transform::IDENTITY).id();
         let world_bone = app
             .world_mut()
@@ -1223,9 +1226,7 @@ mod tests {
     fn platform_and_child_effect_receive_independent_world_translations() {
         use bevy::ecs::system::SystemState;
         for scale in [Vec3::ONE, Vec3::new(0., 1., 1.)] {
-            let mut app = App::new();
-            app.add_plugins(crate::renderer::SerialTransformPlugin);
-            install(&mut app);
+            let mut app = transform_app();
             let world = app.world_mut();
             let root = world.spawn(Transform::from_scale(scale)).id();
             let mut spawn = |parent, z| {
@@ -1342,9 +1343,7 @@ mod tests {
             .map(|name| skeleton.bone(name).unwrap());
         assert_eq!(skeleton.bones[targets[1] as usize].parent, Some(targets[0]));
         assert_eq!(skeleton.bones[targets[2] as usize].parent, Some(targets[0]));
-        let mut app = App::new();
-        app.add_plugins(crate::renderer::SerialTransformPlugin);
-        install(&mut app);
+        let mut app = transform_app();
         let actor = app
             .world_mut()
             .spawn(
@@ -1417,9 +1416,7 @@ mod tests {
     #[test]
     fn world_pose_survives_collapsed_parent_and_restores_after_release() {
         use bevy::ecs::system::RunSystemOnce;
-        let mut app = App::new();
-        app.add_plugins(crate::renderer::SerialTransformPlugin);
-        install(&mut app);
+        let mut app = transform_app();
         let collapsed = Transform::from_scale(Vec3::new(0., 0., 3.));
         let root = app.world_mut().spawn(collapsed).id();
         let rest = Transform::from_xyz(1., 2., 3.);
@@ -1502,112 +1499,59 @@ mod tests {
     #[allow(clippy::type_complexity)] // Exercise the same separated read/write queries as attachments.
     fn matrix_keys_preserve_shear_through_hierarchy_and_attachment() {
         use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track};
+        fn stepped<const N: usize>(values: Vec<[f32; N]>) -> Option<Channel<N>> {
+            Some(Channel {
+                interpolation: Interpolation::Step,
+                times: (0..values.len()).map(|i| i as f32 / FRAME_HZ).collect(),
+                values,
+            })
+        }
+        let node = |translations: Vec<[f32; 3]>, rotations, scale| {
+            let count = translations.len();
+            std::sync::Arc::new(NodeTrack {
+                translation: stepped(translations),
+                rotation: stepped(rotations),
+                scale: stepped(vec![scale; count]),
+                ..NodeTrack::new(default())
+            })
+        };
         let motion = Motion {
-            duration_frames: 2.0,
+            duration_frames: 2.,
             tracks: vec![
                 Track {
                     bone: 0,
                     nodes: vec![
-                        std::sync::Arc::new(NodeTrack {
-                            visibility: None,
-                            bind: Default::default(),
-                            translation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.033_333_335],
-                                values: vec![[3.0, 4.0, 5.0], [6.0, 7.0, 8.0]],
-                            }),
-                            rotation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.033_333_335],
-                                values: vec![
-                                    [0.668_619, 0.230_105_71, 0.230_105_71, 0.668_619],
-                                    [0.668_619, -0.230_105_71, -0.230_105_71, 0.668_619],
-                                ],
-                            }),
-                            scale: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.033_333_335],
-                                values: vec![
-                                    [1.280_776_4, 1.0, 0.780_776_4],
-                                    [1.280_776_4, 1.0, 0.780_776_4],
-                                ],
-                            }),
-                        }),
-                        std::sync::Arc::new(NodeTrack {
-                            visibility: None,
-                            bind: Default::default(),
-                            translation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.033_333_335],
-                                values: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                            }),
-                            rotation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.033_333_335],
-                                values: vec![
-                                    [-0.635_494_35, -0.310_075_7, -0.310_075_7, 0.635_494_35],
-                                    [-0.635_494_35, 0.310_075_7, 0.310_075_7, 0.635_494_35],
-                                ],
-                            }),
-                            scale: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.033_333_335],
-                                values: vec![[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
-                            }),
-                        }),
+                        node(
+                            vec![[3., 4., 5.], [6., 7., 8.]],
+                            vec![
+                                [0.668_619, 0.230_105_71, 0.230_105_71, 0.668_619],
+                                [0.668_619, -0.230_105_71, -0.230_105_71, 0.668_619],
+                            ],
+                            [1.280_776_4, 1., 0.780_776_4],
+                        ),
+                        node(
+                            vec![[0.; 3]; 2],
+                            vec![
+                                [-0.635_494_35, -0.310_075_7, -0.310_075_7, 0.635_494_35],
+                                [-0.635_494_35, 0.310_075_7, 0.310_075_7, 0.635_494_35],
+                            ],
+                            [1.; 3],
+                        ),
                     ],
                 },
                 Track {
                     bone: 1,
                     nodes: vec![
-                        std::sync::Arc::new(NodeTrack {
-                            visibility: None,
-                            bind: Default::default(),
-                            translation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0],
-                                values: vec![[1.0, 2.0, 3.0]],
-                            }),
-                            rotation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0],
-                                values: vec![[
-                                    -0.286_790_28,
-                                    0.646_336_85,
-                                    0.646_336_85,
-                                    -0.286_790_28,
-                                ]],
-                            }),
-                            scale: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0],
-                                values: vec![[1.104_987_6, 1.0, 0.904_987_6]],
-                            }),
-                        }),
-                        std::sync::Arc::new(NodeTrack {
-                            visibility: None,
-                            bind: Default::default(),
-                            translation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0],
-                                values: vec![[0.0, 0.0, 0.0]],
-                            }),
-                            rotation: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0],
-                                values: vec![[
-                                    -0.254_237_8,
-                                    0.659_820_56,
-                                    0.659_820_56,
-                                    0.254_237_8,
-                                ]],
-                            }),
-                            scale: Some(Channel {
-                                interpolation: Interpolation::Step,
-                                times: vec![0.0],
-                                values: vec![[1.0, 1.0, 1.0]],
-                            }),
-                        }),
+                        node(
+                            vec![[1., 2., 3.]],
+                            vec![[-0.286_790_28, 0.646_336_85, 0.646_336_85, -0.286_790_28]],
+                            [1.104_987_6, 1., 0.904_987_6],
+                        ),
+                        node(
+                            vec![[0.; 3]],
+                            vec![[-0.254_237_8, 0.659_820_56, 0.659_820_56, 0.254_237_8]],
+                            [1.; 3],
+                        ),
                     ],
                 },
             ],
@@ -1621,9 +1565,7 @@ mod tests {
             bind: resonance_content::animation::Transform::default(),
         });
         let motion = Motion::decode(&motion.encode(&skeleton).unwrap()).unwrap();
-        let mut app = App::new();
-        app.add_plugins(crate::renderer::SerialTransformPlugin);
-        install(&mut app);
+        let mut app = transform_app();
         let parent_pose = Transform::from_xyz(10., 20., 30.)
             .with_scale(Vec3::new(2., 3., 4.))
             .with_rotation(Quat::from_rotation_z(0.4));
@@ -1642,7 +1584,7 @@ mod tests {
             .spawn((child_pose, ChildOf(attachment)))
             .id();
         let offset = Transform::from_xyz(4., 5., 6.);
-        let binding = Binding(vec![(bone, rest), (nested, Transform::IDENTITY)]);
+        let mut clip = Binding(vec![(bone, rest), (nested, Transform::IDENTITY)]).clip();
         let sampled = motion.clone();
         app.insert_resource(Playback(Some(0.125))).add_systems(
             Update,
@@ -1651,17 +1593,9 @@ mod tests {
                       mut transforms: Query<&mut Transform>,
                       mut affine: ResMut<Locals>| {
                     if let Some(frame) = frame.0 {
-                        let mut endpoints = Vec::new();
-                        binding
-                            .sample_endpoints(
-                                (&sampled, frame / FRAME_HZ),
-                                (&sampled, frame / FRAME_HZ),
-                                &mut endpoints,
-                            )
+                        clip.sample(frame, || [(&sampled, frame / FRAME_HZ); 2])
                             .unwrap();
-                        for endpoint in endpoints {
-                            endpoint.apply(0., &mut transforms, &mut affine);
-                        }
+                        clip.apply(0., &mut transforms, &mut affine);
                     }
                 },
                 move |mut poses: ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>| {

@@ -1,6 +1,5 @@
 //! Prepared texture banks and per-instance screen quads in native UI coordinates.
 use super::*;
-use crate::native::MeshMaterial2d;
 use anyhow::ensure;
 use bevy::image::ImageFilterMode;
 use resonance_content::{
@@ -161,17 +160,7 @@ impl Artwork {
                 let atlas = inputs.atlas.clone();
                 let image = inputs.image.clone();
                 loaded.push(image.clone());
-                input_surface = Some(materials.add(Surface {
-                    source: image.clone(),
-                    sampling: image.clone(),
-                    frame_mask: image.clone(),
-                    color_mask: image,
-                    coverage: Coverage::default(),
-                    interpolation: UiInterpolation::Center,
-                    additive: false,
-                    texture_effect: Default::default(),
-                    opaque: false,
-                }));
+                input_surface = Some(materials.add(Surface::plain(image)));
                 input_atlas = Some(atlas);
             }
             let art = OverlayArt::load(path, &read)?;
@@ -218,15 +207,8 @@ impl Artwork {
                 let source: Handle<Image> = server.load(texture.images[0].clone());
                 loaded.push(source.clone());
                 surfaces.push(Some(materials.add(Surface {
-                    source: source.clone(),
                     sampling,
-                    frame_mask: source.clone(),
-                    color_mask: source,
-                    coverage: Coverage::default(),
-                    interpolation: UiInterpolation::Center,
-                    additive: false,
-                    texture_effect: Default::default(),
-                    opaque: false,
+                    ..Surface::plain(source)
                 })));
             }
             banks.insert(
@@ -284,12 +266,7 @@ impl Artwork {
         device: crate::input_icons::PromptDevice,
     ) -> Result<(Vec<Draw>, Vec<i32>)> {
         ensure!(self.prepared, "field overlays were not prepared");
-        let defaults = resonance_content::input::Keymap::default();
-        let keymap = world
-            .party
-            .as_ref()
-            .map(|party| &party.settings.preferences.keymap)
-            .unwrap_or(&defaults);
+        let keymap = super::party_keymap(world);
         let mut draws = Vec::new();
         let mut handled = Vec::new();
         for (&id, overlay) in &world.overlays {
@@ -435,19 +412,13 @@ impl Artwork {
                 self.layers.push(allocate(surface.clone(), commands));
             }
             let layer = &mut self.layers[index];
-            if layer.material != surface {
-                commands
-                    .entity(layer.entity)
-                    .insert(MeshMaterial2d(surface.clone()));
-                layer.material = surface;
-            }
-            layer.update(draw.batch, [1, 1]);
+            layer.bind(&surface, commands);
+            layer.publish_ref(&draw.batch, [1, 1], commands);
             commands.entity(layer.entity).insert(Transform::from_xyz(
                 0.,
                 0.,
                 2. + index as f32 / (count + 1) as f32,
             ));
-            layer.show(true, commands);
         }
         for layer in &mut self.layers[count..] {
             layer.show(false, commands);

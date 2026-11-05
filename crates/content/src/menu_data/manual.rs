@@ -3,17 +3,17 @@ use super::*;
 pub const MANUAL_CHAPTERS: usize = 9;
 pub const MANUAL_TOPICS: usize = 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct TrainingManual {
     pub title: String,
     pub chapters: Vec<ManualChapter>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ManualChapter {
     pub name: String,
     pub topics: Vec<ManualTopic>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ManualTopic {
     pub name: String,
     pub learned_flag: u16,

@@ -474,6 +474,86 @@ pub(super) fn run(
             super::video::run(&video, &output.join("video-frames"), first_vi, &requested)?;
         }
     }
+    let FrameReport {
+        images: results,
+        states,
+        mut passed,
+    } = compare_frames(
+        &pair,
+        &output,
+        &dolphin_output,
+        &library,
+        &observed,
+        &capture,
+        &native_record,
+    )?;
+    let mut audio_results = Vec::new();
+    if !pair.audio.is_empty() {
+        let recordings = capture["audio"]["recordings"]
+            .as_array()
+            .context("missing Dolphin audio evidence")?;
+        let dsp: Vec<_> = recordings
+            .iter()
+            .filter(|r| {
+                r["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("_dspdump.wav"))
+            })
+            .collect();
+        ensure!(
+            dsp.len() == 1 && dsp[0]["finalized"] == true,
+            "expected one finalized DSP recording"
+        );
+        for window in &pair.audio {
+            let report = audio::compare(
+                &dolphin_output.join(dsp[0]["path"].as_str().unwrap()),
+                &output.join("native/audio.wav"),
+                None,
+                &window.window,
+            )?;
+            passed &= report.passed;
+            audio_results.push(
+                json!({"name":window.name,"registration":window.registration,"report":report}),
+            );
+        }
+    }
+    fs::write(
+        output.join("report.json"),
+        serde_json::to_vec_pretty(&json!({
+            "complete":true,"passed":passed,"case_sha256":sha256(&bytes),
+            "native_binary_sha256":native_hash,
+            "native_reference":native_reference,
+            "native_recording_sha256":file_hash(&output.join("native/recording.json"))?,
+            "reference":reference,
+            "reference_capture_sha256":file_hash(&dolphin_output.join("capture.json"))?,
+            "reference_memory_sha256":file_hash(&dolphin_output.join("memory.jsonl"))?,
+            "description":pair.description,"registration":pair.registration,"content_identity":native_record["identity"],
+            "images":results,"states":states,"audio":audio_results,"dolphin":capture,"native":native_record,
+        }))?,
+    )?;
+    ensure!(
+        passed,
+        "paired oracle gates failed; see {}",
+        output.join("report.json").display()
+    );
+    Ok(())
+}
+
+struct FrameReport {
+    images: Vec<Value>,
+    states: Vec<Value>,
+    passed: bool,
+}
+
+fn compare_frames(
+    pair: &Pair,
+    output: &Path,
+    dolphin_output: &Path,
+    library: &Library,
+    observed: &Value,
+    capture: &Value,
+    native_record: &Value,
+) -> Result<FrameReport> {
     let mut results = Vec::new();
     let mut popup_content = Value::Null;
     let memory: BTreeMap<u32, Value> = fs::read_to_string(dolphin_output.join("memory.jsonl"))?
@@ -533,7 +613,7 @@ pub(super) fn run(
             );
         }
         let source_field = original_value::<content_assets::field::document::Definition>(
-            &library,
+            library,
             observed_word(source_state, "map_id")?,
         )?;
         let location = json!({"native_field":native_state["field"],"dolphin_map":source_state["map_id"],
@@ -562,7 +642,7 @@ pub(super) fn run(
             .abs();
         let prompt = |enabled: bool, kind| {
             enabled
-                .then(|| field_prompt(kind, native_state, source_state, Some(&library)))
+                .then(|| field_prompt(kind, native_state, source_state, Some(library)))
                 .transpose()
         };
         let save = prompt(frame.save_prompt, Prompt::Save)?;
@@ -577,7 +657,7 @@ pub(super) fn run(
             Ok(json!({"expected":expected,"actual":actual,"passed":same_values(actual,&expected)}))
         }).transpose()?;
         let tech = (frame.tech_state || frame.tech_navigation_state)
-            .then(|| tech_state(native_state, source_state, frame.tech_state, &library))
+            .then(|| tech_state(native_state, source_state, frame.tech_state, library))
             .transpose()?;
         let paralysis = frame
             .paralysis_state
@@ -666,7 +746,7 @@ pub(super) fn run(
             ("cooking", frame.cooking_state, cooking_state),
         ] {
             gates[name] = enabled
-                .then(|| compare(native_state, source_state, &library))
+                .then(|| compare(native_state, source_state, library))
                 .transpose()?
                 .unwrap_or(Value::Null);
         }
@@ -754,56 +834,11 @@ pub(super) fn run(
                 }}));
         }
     }
-    let mut audio_results = Vec::new();
-    if !pair.audio.is_empty() {
-        let recordings = capture["audio"]["recordings"]
-            .as_array()
-            .context("missing Dolphin audio evidence")?;
-        let dsp: Vec<_> = recordings
-            .iter()
-            .filter(|r| {
-                r["path"]
-                    .as_str()
-                    .is_some_and(|p| p.ends_with("_dspdump.wav"))
-            })
-            .collect();
-        ensure!(
-            dsp.len() == 1 && dsp[0]["finalized"] == true,
-            "expected one finalized DSP recording"
-        );
-        for window in &pair.audio {
-            let report = audio::compare(
-                &dolphin_output.join(dsp[0]["path"].as_str().unwrap()),
-                &output.join("native/audio.wav"),
-                None,
-                &window.window,
-            )?;
-            passed &= report.passed;
-            audio_results.push(
-                json!({"name":window.name,"registration":window.registration,"report":report}),
-            );
-        }
-    }
-    fs::write(
-        output.join("report.json"),
-        serde_json::to_vec_pretty(&json!({
-            "complete":true,"passed":passed,"case_sha256":sha256(&bytes),
-            "native_binary_sha256":native_hash,
-            "native_reference":native_reference,
-            "native_recording_sha256":file_hash(&output.join("native/recording.json"))?,
-            "reference":reference,
-            "reference_capture_sha256":file_hash(&dolphin_output.join("capture.json"))?,
-            "reference_memory_sha256":file_hash(&dolphin_output.join("memory.jsonl"))?,
-            "description":pair.description,"registration":pair.registration,"content_identity":native_record["identity"],
-            "images":results,"states":states,"audio":audio_results,"dolphin":capture,"native":native_record,
-        }))?,
-    )?;
-    ensure!(
+    Ok(FrameReport {
+        images: results,
+        states,
         passed,
-        "paired oracle gates failed; see {}",
-        output.join("report.json").display()
-    );
-    Ok(())
+    })
 }
 // Fail before rendering when a reused recording lacks observations for these gates.
 fn verify_observations(pair: &Pair, path: &Path) -> Result<()> {

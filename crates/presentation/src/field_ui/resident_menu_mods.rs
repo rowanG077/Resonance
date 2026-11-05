@@ -1,63 +1,22 @@
 //! Exercise the real mod folders through the offscreen field renderer. A
 //! changing clock or cursor alone must not count as a moving character.
 use super::scenario::Scenario;
-use crate::new_game::Session;
 use anyhow::{Context, Result, ensure};
-use bevy::{
-    prelude::{Image, On, default},
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
-    time::TimeUpdateStrategy,
-};
+use bevy::prelude::Image;
 use resonance_events::input::Button;
-use resonance_game::{
-    clock::UPDATE_STEP,
-    field::FieldInput,
-    menu::{Menu, script::Draw},
-};
+use resonance_game::menu::{Menu, script::Draw};
 use std::{
     collections::VecDeque,
     fs::File,
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
-    time::{Duration, Instant},
+    sync::mpsc::Receiver,
+    time::Instant,
 };
 
-fn session(scenario: &Scenario) -> &Session {
-    scenario.app.world().resource()
-}
-
-fn session_mut(scenario: &mut Scenario) -> &mut Session {
-    scenario
-        .app
-        .world_mut()
-        .resource_mut::<Session>()
-        .into_inner()
-}
-
 fn menu(scenario: &Scenario) -> &Menu {
-    session(scenario).menu().expect("expected an open menu")
-}
-
-fn press(scenario: &mut Scenario, button: Button) -> Result<()> {
-    session_mut(scenario).field_mut().step(FieldInput {
-        pressed_buttons: [button].into(),
-        ..default()
-    })
-}
-
-fn tick(scenario: &mut Scenario, frames: usize) -> Result<()> {
-    scenario
-        .app
-        .insert_resource(TimeUpdateStrategy::ManualDuration(UPDATE_STEP));
-    for _ in 0..frames {
-        scenario.update()?;
-    }
-    scenario
-        .app
-        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-    Ok(())
+    scenario.session().menu().expect("expected an open menu")
 }
 
 // Hold the current pose while any incoming members and weapons load.
@@ -74,45 +33,13 @@ fn settle(scenario: &mut Scenario) -> Result<()> {
         );
     }
     // Let queued uploads and the offscreen camera reach the output pass.
-    for _ in 0..6 {
-        scenario.update()?;
-    }
-    Ok(())
-}
-
-fn request(scenario: &mut Scenario) -> Receiver<Image> {
-    let framebuffer = scenario
-        .app
-        .world()
-        .resource::<crate::Framebuffer>()
-        .0
-        .clone();
-    let (send, receive) = mpsc::channel();
-    scenario
-        .app
-        .world_mut()
-        .spawn(Screenshot(framebuffer))
-        .observe(move |event: On<ScreenshotCaptured>| {
-            send.send(event.image.clone()).unwrap();
-        });
-    receive
-}
-
-fn read(scenario: &mut Scenario, receive: Receiver<Image>) -> Result<Image> {
-    let start = Instant::now();
-    loop {
-        if let Ok(image) = receive.try_recv() {
-            return Ok(image);
-        }
-        ensure!(start.elapsed().as_secs() < 30, "menu capture timed out");
-        scenario.update()?;
-    }
+    scenario.advance(6)
 }
 
 fn capture(scenario: &mut Scenario, name: &str) -> Result<Vec<u8>> {
     settle(scenario)?;
-    let receive = request(scenario);
-    let image = read(scenario, receive)?;
+    let receive = scenario.request_screenshot();
+    let image = scenario.read_screenshot(receive)?;
     if let Some(dir) = std::env::var_os("RESONANCE_MENU_CAPTURE_DIR") {
         std::fs::create_dir_all(&dir)?;
         crate::screenshot::write(&image, &Path::new(&dir).join(name), None)?;
@@ -140,28 +67,16 @@ fn changed_pixels(
 }
 
 fn open(resolution: &str, layers: &[&str]) -> Result<Scenario> {
-    let root = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?);
-    let mut options = crate::test_support::run_options(root);
+    let mut options = Scenario::options()?;
     let mods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
     options
         .mods
         .extend(layers.iter().map(|name| mods.join(name)));
     let mut scenario = Scenario::boot_with_options(options, resolution.parse().unwrap(), |_| {})?;
-    scenario.wait("startup", |app| {
-        app.world().resource::<crate::timing::Ready>().0
-    })?;
-    scenario.enter(332)?;
-    scenario
-        .app
-        .insert_resource(TimeUpdateStrategy::ManualDuration(UPDATE_STEP));
-    scenario.wait("field input", |app| {
-        app.world()
-            .resource::<Session>()
-            .field()
-            .player_has_control()
-    })?;
+    scenario.wait_for_playback()?;
+    scenario.enter_playable_field()?;
     if layers.contains(&"journal") {
-        let world = &mut session_mut(&mut scenario).field_mut().events.world;
+        let world = &mut scenario.session_mut().field_mut().events.world;
         world.event_records.insert(
             0,
             resonance_events::EventRecord {
@@ -176,8 +91,8 @@ fn open(resolution: &str, layers: &[&str]) -> Result<Scenario> {
             .event_flags
             .insert(symphonia_constants::StoryFlag::FirstSwordDancerDefeated.raw());
     }
-    press(&mut scenario, Button::Menu)?;
-    tick(&mut scenario, 20)?;
+    scenario.press(Button::Menu)?;
+    scenario.tick(20)?;
     Ok(scenario)
 }
 
@@ -191,7 +106,7 @@ fn stock_tech_shortcuts_and_auto_grid_render_in_the_field() -> Result<()> {
     let mut scene = open("1920x1080", &[])?;
     // Give this temporary party enough learned artes to exercise both grids.
     {
-        let menu = session_mut(&mut scene).menu_mut().unwrap();
+        let menu = scene.session_mut().menu_mut().unwrap();
         let data = &menu.resources.as_ref().unwrap().session;
         let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
         party.settings.battle_controls[..2].copy_from_slice(&[1, 2]);
@@ -215,11 +130,11 @@ fn stock_tech_shortcuts_and_auto_grid_render_in_the_field() -> Result<()> {
         (NextPage, LIST, 2, "auto.png"),
     ] {
         for key in [Accept, button] {
-            press(&mut scene, key)?;
-            tick(&mut scene, 1)?;
+            scene.press(key)?;
+            scene.tick(1)?;
         }
         if focus == SHORTCUTS {
-            tick(&mut scene, 24)?;
+            scene.tick(24)?;
         }
         let menu = menu(&scene);
         assert_eq!(menu.page(), Page::Tech);
@@ -263,7 +178,8 @@ fn lineup(scenario: &Scenario, range: Range<usize>) -> Result<()> {
 }
 
 fn full_party(scenario: &mut Scenario) -> Result<()> {
-    let menu = session_mut(scenario)
+    let menu = scenario
+        .session_mut()
         .menu_mut()
         .context("missing player menu")?;
     assert_eq!(menu.script_key().unwrap().as_str(), "menus/main");
@@ -275,7 +191,7 @@ fn full_party(scenario: &mut Scenario) -> Result<()> {
         .take(8)
         .map(|m| m.character.clone())
         .collect();
-    tick(scenario, 3)?;
+    scenario.tick(3)?;
     lineup(scenario, 0..4)
 }
 
@@ -283,11 +199,11 @@ fn full_party(scenario: &mut Scenario) -> Result<()> {
 #[ignore = "requires imported assets and a native GPU; run serially"]
 fn animated_party_and_event_journal_share_a_live_field_menu() -> Result<()> {
     let mut scenario = open("1280x720", &["journal", "animated-party"])?;
-    let before = session(&scenario).field().events.tick();
+    let before = scenario.session().field().events.tick();
     lineup(&scenario, 0..3)?;
     let first = capture(&mut scenario, "party.png")?;
     assert_eq!(first.len(), 1280 * 720 * 3);
-    tick(&mut scenario, 37)?;
+    scenario.tick(37)?;
     let second = capture(&mut scenario, "party-idle.png")?;
     for actor in 0..3 {
         let start = 160 + actor * 320 + 45;
@@ -301,16 +217,16 @@ fn animated_party_and_event_journal_share_a_live_field_menu() -> Result<()> {
     use Button::{Accept, Cancel, Down, Right, Start};
     let visit = |scene: &mut Scenario, buttons: &[Button], ticks, key: &str| -> Result<()> {
         for &button in buttons {
-            press(scene, button)?;
+            scene.press(button)?;
         }
-        tick(scene, ticks)?;
+        scene.tick(ticks)?;
         assert_eq!(menu(scene).script_key().unwrap().as_str(), key);
-        assert_eq!(session(scene).field().events.tick(), before);
+        assert_eq!(scene.session().field().events.tick(), before);
         Ok(())
     };
     // Both destinations share Synopsis's original command in the first row.
     for _ in 0..4 {
-        press(&mut scenario, Right)?;
+        scenario.press(Right)?;
     }
     visit(&mut scenario, &[Accept], 3, "menus/journal")?;
     let chooser = capture(&mut scenario, "journal-index.png")?;
@@ -337,12 +253,12 @@ fn animated_party_and_event_journal_share_a_live_field_menu() -> Result<()> {
     visit(&mut scenario, &[Accept], 2, "menus/journal/sidequests")?;
     capture(&mut scenario, "journal-pinned.png")?;
     visit(&mut scenario, &[Cancel], 2, "menus/journal")?;
-    press(&mut scenario, Cancel)?;
-    tick(&mut scenario, 2)?;
+    scenario.press(Cancel)?;
+    scenario.tick(2)?;
     full_party(&mut scenario)?;
     capture(&mut scenario, "active.png")?;
-    press(&mut scenario, Button::NextPage)?;
-    tick(&mut scenario, 3)?;
+    scenario.press(Button::NextPage)?;
+    scenario.tick(3)?;
     lineup(&scenario, 4..8)?;
     capture(&mut scenario, "reserve.png")?;
     Ok(())
@@ -357,12 +273,12 @@ fn character_manager_renders_selected_member_from_main() -> Result<()> {
         .position(|(_, label)| label == "Characters")
         .context("missing Characters command")?;
     for _ in 0..index {
-        press(&mut scene, Button::Right)?;
-        tick(&mut scene, 1)?;
+        scene.press(Button::Right)?;
+        scene.tick(1)?;
     }
     let mut sheet = |button, name: &str| -> Result<_> {
-        press(&mut scene, button)?;
-        tick(&mut scene, 2)?;
+        scene.press(button)?;
+        scene.tick(2)?;
         let menu = menu(&scene);
         assert_eq!(
             menu.script_key().unwrap().as_str(),
@@ -394,7 +310,7 @@ fn demo_input(frame: usize) -> Option<Button> {
 }
 
 fn write_frame(scenario: &mut Scenario, receive: Receiver<Image>, file: &mut File) -> Result<()> {
-    let image = read(scenario, receive)?;
+    let image = scenario.read_screenshot(receive)?;
     assert_eq!((image.width(), image.height()), (1920, 1080));
     assert_eq!(
         image.texture_descriptor.format,
@@ -418,8 +334,8 @@ fn animated_party_1080p60() -> Result<()> {
         let previews = std::env::var_os("RESONANCE_MENU_CAPTURE_DIR").map(PathBuf::from);
         for (page, range) in [("active", 0..4), ("reserve", 4..8)] {
             if range.start != 0 {
-                press(&mut scenario, Button::NextPage)?;
-                tick(&mut scenario, 3)?;
+                scenario.press(Button::NextPage)?;
+                scenario.tick(3)?;
                 settle(&mut scenario)?;
             }
             lineup(&scenario, range)?;
@@ -451,16 +367,16 @@ fn animated_party_1080p60() -> Result<()> {
         let button = demo_input(frame);
         if button.is_some() || demo_input(frame.saturating_sub(1)).is_some() {
             if let Some(button) = button {
-                press(&mut scenario, button)?;
+                scenario.press(button)?;
             } else {
-                tick(&mut scenario, 1)?;
+                scenario.tick(1)?;
             }
             settle(&mut scenario)?;
-            pending.push_back(request(&mut scenario));
+            pending.push_back(scenario.request_screenshot());
             scenario.update()?;
         } else {
-            pending.push_back(request(&mut scenario));
-            tick(&mut scenario, 1)?;
+            pending.push_back(scenario.request_screenshot());
+            scenario.tick(1)?;
         }
         assert_eq!(snapshot(&scenario).0, initial.0 + frame as u32 + 1);
         match frame {

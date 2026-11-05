@@ -1,11 +1,10 @@
 //! The installed examples use normal acquisition, preparation, playback and save identities.
 #![cfg(feature = "test-support")]
 use anyhow::{Context, Result, ensure};
-use resonance_battle::{
-    ActionRequest, Activity, ActorId, Battle, BattleInput, BattlePhase, Cue, TechniqueId,
-};
+use resonance_battle::{Activity, ActorId, Battle, BattlePhase, Cue, TechniqueId};
 use resonance_content::{
-    characters, diagnostics::Diagnostics, items, library::Library, resources::Key,
+    arte::document as arte, characters, diagnostics::Diagnostics, items, library::Library,
+    resources::Key,
 };
 use resonance_events::{
     GameplayRandom,
@@ -40,9 +39,9 @@ const SHOPS: [(&str, &str); 4] = [
     ("unison-force", "marble-s"),
     ("unlock-limit", "belteon"),
 ];
-fn press() -> FieldInput {
+fn press(button: Button) -> FieldInput {
     FieldInput {
-        pressed_buttons: [Button::Accept].into(),
+        pressed_buttons: [button].into(),
         ..Default::default()
     }
 }
@@ -84,20 +83,14 @@ fn purchase(
     for _ in 0..16 {
         page.step(FieldInput::default(), staged)?;
     }
-    page.step(press(), staged)?;
+    page.step(press(Button::Accept), staged)?;
     let index = page
         .rows
         .iter()
         .position(|row| &row.id == item)
         .context("example absent from real shop rows")?;
     for _ in 0..index {
-        page.step(
-            FieldInput {
-                pressed_buttons: [Button::Down].into(),
-                ..Default::default()
-            },
-            staged,
-        )?;
+        page.step(press(Button::Down), staged)?;
         // Let any one-row scroll finish before the next button tap.
         for _ in 0..4 {
             page.step(FieldInput::default(), staged)?;
@@ -105,21 +98,14 @@ fn purchase(
     }
     let price = page.unit_price(item, staged);
     let before = staged.gald;
-    page.step(press(), staged)?;
-    page.step(press(), staged)?;
+    page.step(press(Button::Accept), staged)?;
+    page.step(press(Button::Accept), staged)?;
     ensure!(
         staged.items.get(item) == Some(&1) && staged.gald == before - price,
         "shop did not commit its displayed price"
     );
     *party = events.world.party.take().unwrap();
     Ok(())
-}
-fn updates(candidate: &mut Candidate, battle: &mut Battle, count: usize) -> Result<Vec<Cue>> {
-    let mut cues = Vec::new();
-    for _ in 0..count {
-        cues.extend(candidate.world_update(battle, BattleInput::default())?);
-    }
-    Ok(cues)
 }
 fn actor_state(battle: &Battle, actor: ActorId) -> String {
     let frame = battle.snapshot();
@@ -158,7 +144,7 @@ fn ready(candidate: &mut Candidate, battle: &mut Battle, actor: ActorId) -> Resu
         {
             return Ok(());
         }
-        updates(candidate, battle, 1)?;
+        candidate.world_update(battle, Default::default())?;
     }
     anyhow::bail!(
         "example actor {actor:?} did not finish entry/action/recovery: {}",
@@ -174,9 +160,7 @@ fn action(
     id: TechniqueId,
 ) -> Result<Vec<Cue>> {
     ready(candidate, battle, actor)?;
-    let arte = library
-        .catalogue::<resonance_content::arte::document::Entry>()?
-        .key(id.index())?;
+    let arte = library.catalogue::<arte::Entry>()?.key(id.index())?;
     let action = battle
         .prepared_technique(actor, id)
         .context("example technique has no prepared action")?
@@ -199,16 +183,9 @@ fn action(
         actor_state(battle, actor)
     );
     // Manual control retains a menu queue until an actual player/action callback.
-    let mut cues = candidate.world_update(
-        battle,
-        BattleInput::from(ActionRequest {
-            actor,
-            action,
-            target,
-        }),
-    )?;
+    let mut cues = candidate.world_update(battle, common::request(actor, action, target))?;
     for _ in 0..1200 {
-        cues.extend(updates(candidate, battle, 1)?);
+        cues.extend(candidate.world_update(battle, Default::default())?);
         if battle.activity(actor) == Activity::Idle
             && battle.pending_technique(actor).is_none()
             // Released spells keep their own clock after the caster recovers.
@@ -249,12 +226,7 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
         let layers: Vec<_> = selected.iter().map(|name| source.join(name)).collect();
         let library =
             Library::open_paths(&base, &layers).with_context(|| format!("admit {selected:?}"))?;
-        let resources = common::menu_resources(resonance_content::preparation::capture(
-            &library,
-            &[],
-            || false,
-            Diagnostics::new(true),
-        )?)?;
+        let resources = common::menu_resources(common::captured(&library, &[])?)?;
         let files = &resources.files;
         let session = &resources.session;
         let menus = &resources.data;
@@ -355,7 +327,7 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             if !selected.contains(&name) {
                 continue;
             }
-            let arte = resonance_content::arte::document::Key::new(format!("battle/artes/{name}"))?;
+            let arte = arte::Key::new(format!("battle/artes/{name}"))?;
             ensure!(
                 !party.member(owner).unwrap().techniques.contains(&arte),
                 "loading the mod granted an arte"
@@ -369,12 +341,12 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                 "normal level acquisition missed the arte"
             );
         }
-        let basic_key = library.native_key::<resonance_content::arte::document::Entry>(1)?;
+        let basic_key = library.native_key::<arte::Entry>(1)?;
         if selected.contains(&"martel-chamber") || selected.contains(&"echo-charm") {
             let index = party.member_index(&lloyd_key).map_err(anyhow::Error::msg)?;
             let level = u8::try_from(
                 library
-                    .catalogue::<resonance_content::arte::document::Entry>()?
+                    .catalogue::<arte::Entry>()?
                     .get(&basic_key)?
                     .rules
                     .required_level,
@@ -394,10 +366,6 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             );
         }
         let mut snapshot = library.snapshot_with(files)?;
-        let audio =
-            resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| {
-                false
-            })?;
         let assets = Assets::capture(
             &mut snapshot,
             menus,
@@ -415,7 +383,11 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                 story,
                 ..Default::default()
             },
-            |sound| audio.collect(&mut sounds, files.diagnostics(), sound),
+            |sound| {
+                assets
+                    .audio
+                    .collect(&mut sounds, files.diagnostics(), sound)
+            },
             |rows| {
                 for (index, (actor, setup)) in rows.iter_mut().enumerate() {
                     actor.position = [
@@ -450,44 +422,27 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             catalogue,
         )?;
         ready(&mut candidate, &mut core, lloyd)?;
-        let technique = |name: &str| -> Result<TechniqueId> {
-            Ok(TechniqueId(u16::try_from(
-                library
-                    .catalogue::<resonance_content::arte::document::Entry>()?
-                    .resolve(&Key::new(format!("battle/artes/{name}"))?)?,
-            )?))
+        let basic_arte = common::technique(&library, &basic_key)?;
+        let named = |name: &str| {
+            common::technique(&library, &arte::Key::new(format!("battle/artes/{name}"))?)
         };
-        let basic_arte = TechniqueId(u16::try_from(
-            library
-                .catalogue::<resonance_content::arte::document::Entry>()?
-                .resolve(&basic_key)?,
-        )?);
+        let mut cast = |core: &mut Battle, actor, target, arte| {
+            action(&mut candidate, core, &library, actor, target, arte)
+        };
+        let contacts = |cues: &[Cue]| {
+            cues.iter()
+                .filter(|cue| matches!(cue, Cue::Hit {owner,..} if *owner==lloyd))
+                .count()
+        };
         if selected.contains(&"ghost-wolf") {
-            let cues = action(
-                &mut candidate,
-                &mut core,
-                &library,
-                lloyd,
-                enemy,
-                technique("ghost-wolf")?,
-            )?;
+            let cues = cast(&mut core, lloyd, enemy, named("ghost-wolf")?)?;
             ensure!(
-                cues.iter()
-                    .filter(|cue| matches!(cue, Cue::Hit {owner, ..} if *owner == lloyd))
-                    .count()
-                    >= 2,
+                contacts(&cues) >= 2,
                 "Ghost Wolf did not resolve both real contacts"
             );
         }
         if selected.contains(&"haste") {
-            let cues = action(
-                &mut candidate,
-                &mut core,
-                &library,
-                raine,
-                lloyd,
-                technique("haste")?,
-            )?;
+            let cues = cast(&mut core, raine, lloyd, named("haste")?)?;
             ensure!(
                 core.actors()[lloyd.index()].haste.remaining() > 0,
                 "Haste did not affect its selected ally"
@@ -521,34 +476,17 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                         && curve.bonus_basis_points(51) == 1500),
                 "equipment combo policy did not reach the real actor"
             );
+            let cues = cast(&mut core, lloyd, enemy, basic_arte)?;
             ensure!(
-                action(
-                    &mut candidate,
-                    &mut core,
-                    &library,
-                    lloyd,
-                    enemy,
-                    basic_arte
-                )?
-                .iter()
-                .any(|cue| matches!(cue, Cue::Hit { owner, .. } if *owner == lloyd)),
+                contacts(&cues) > 0,
                 "equipped Momentum did not execute a real contact"
             );
         }
         if selected.contains(&"echo-charm") {
             let mut free = false;
             for _ in 0..32 {
-                if core.free_arte_pending(lloyd) {
-                    free = true;
-                }
-                action(
-                    &mut candidate,
-                    &mut core,
-                    &library,
-                    lloyd,
-                    enemy,
-                    basic_arte,
-                )?;
+                free = core.free_arte_pending(lloyd);
+                cast(&mut core, lloyd, enemy, basic_arte)?;
                 if free {
                     break;
                 }
@@ -569,7 +507,7 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             })?;
             let mut released = false;
             for _ in 0..300 {
-                let cues = updates(&mut candidate, &mut core, 1)?;
+                let cues = candidate.world_update(&mut core, Default::default())?;
                 if cues
                     .iter()
                     .any(|cue| matches!(cue, Cue::ItemReleased {user, ..} if *user == lloyd))
@@ -607,7 +545,9 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                 ),
                 _ => unreachable!(),
             }
-            updates(&mut candidate, &mut core, 125)?;
+            for _ in 0..125 {
+                candidate.world_update(&mut core, Default::default())?;
+            }
         }
         let bytes = serde_json::to_vec(candidate.persistent_party())?;
         // Play without any of the examples, save, then enable the same layers again.

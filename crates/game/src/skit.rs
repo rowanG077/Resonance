@@ -89,35 +89,20 @@ pub struct Input {
     pub skip: bool,
 }
 
+crate::field::scene_state! {
 pub struct Playback {
-    pub key: resonance_content::skit::document::Key,
-    pub title: String,
-    pub events: EventRuntime,
-    pub skippable: bool,
-    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer>,
-    choices: crate::choice::ChoicePlayer,
-    preview: bool,
-    completion: Option<Operation>,
-    finished: bool,
+    pub key: resonance_content::skit::document::Key => clone,
+    pub title: String => clone,
+    pub events: EventRuntime => fork,
+    pub skippable: bool => copy,
+    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer> => players,
+    choices: crate::choice::ChoicePlayer => clone,
+    preview: bool => copy,
+    completion: Option<Operation> => operation,
+    finished: bool => copy,
+}
 }
 impl Playback {
-    pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        Self {
-            key: self.key.clone(),
-            title: self.title.clone(),
-            events: self.events.fork_for_prediction(fork),
-            skippable: self.skippable,
-            dialogue: self
-                .dialogue
-                .iter()
-                .map(|(&slot, player)| (slot, player.fork_for_prediction(fork)))
-                .collect(),
-            choices: self.choices.clone(),
-            preview: self.preview,
-            completion: self.completion.as_ref().map(|op| fork.fork(op)),
-            finished: self.finished,
-        }
-    }
     pub fn start_pending(prepared: &Prepared, parent: &mut EventRuntime) -> Result<Self> {
         let request = parent
             .world
@@ -148,7 +133,7 @@ impl Playback {
         preview: bool,
         completion: Option<Operation>,
     ) -> Result<Self> {
-        let mut memory = symphonia_script_vm::Memory::default();
+        let mut memory = symphonia_script::vm::Memory::default();
         memory.copy_from(parent.memory(), EventRuntime::SKIT_MEMORY)?;
         let mut world = resonance_events::GameWorld::default();
         world.inherit_prediction_allocator(&parent.world);
@@ -212,13 +197,7 @@ impl Playback {
         }
         self.events.world.played_ticks = parent.world.played_ticks;
         self.events.step()?;
-        let choice_slot = self
-            .events
-            .world
-            .choices
-            .iter()
-            .find(|(_, choice)| choice.operation.is_pending())
-            .map(|(&slot, _)| slot);
+        let choice_slot = crate::choice::pending_slot(&self.events.world);
         crate::dialogue::step_requests(
             &mut self.events.world,
             &mut self.dialogue,
@@ -230,33 +209,18 @@ impl Playback {
                 .dialogue
                 .get_mut(&slot)
                 .context("skit choice has no dialogue")?;
-            let choice = self.events.world.choices.get_mut(&slot).unwrap();
-            let (reason, moved) = self.choices.step(
-                choice,
+            self.choices.step_dialogue(
+                crate::choice::Owner::Skit,
+                &mut self.events.world,
+                slot,
+                player,
                 crate::choice::ChoiceInput {
                     horizontal: 0,
                     direction: input.direction,
                     confirm: input.confirm,
                     cancel: input.cancel,
                 },
-                player.accepts_input() && player.fully_revealed(),
-            );
-            if moved {
-                self.events.world.audio_commands.push(AudioCommand::Sound {
-                    id: resonance_content::field_audio::ServiceCue::Navigate as i16,
-                    pan: 64,
-                    volume: 127,
-                    slot: None,
-                });
-            }
-            if let Some(reason) = reason {
-                choice.finish(reason).map_err(anyhow::Error::msg)?;
-                player.close();
-                self.events
-                    .world
-                    .audio_commands
-                    .push(AudioCommand::StopVoice);
-            }
+            )?;
         }
         parent
             .world
@@ -308,67 +272,78 @@ impl Playback {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::{
+        authored::{ScriptKind, compile_field, script_kind},
+        menu_fixture::{library_with, write},
+    };
+    use resonance_content::{
+        library::Library,
+        skit::document::{self, Key},
+    };
     use symphonia_script::{COMPILER_TRANSIENT_BYTE, Width};
+
+    pub(crate) fn write_script(root: &std::path::Path, path: &str, source: &str) -> Result<()> {
+        for (relative, text) in resonance_script_content::files() {
+            let path = root.join("scripts").join(relative);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, text)?;
+        }
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        Ok(std::fs::write(path, source)?)
+    }
+
+    const SHARED: &str = "skits/shared/scenario.sym";
+    pub(crate) fn load_selected(
+        library: &Library,
+        resources: &ResourceLibrary,
+        key: &Key,
+        field_source: Option<&str>,
+    ) -> Result<Prepared> {
+        let mut snapshot = library.snapshot();
+        let (catalog, program) = if let Some(source) = field_source {
+            snapshot.read(SHARED, resonance_content::preparation::JSON_LIMIT)?;
+            let sources = BTreeMap::from([("scene".into(), source.into())]);
+            (
+                document::capture_selected(&mut snapshot, key, &|| false)?,
+                compile_field("scene", &sources)?,
+            )
+        } else {
+            document::capture_scenario(&mut snapshot, key, &|| false)?
+        };
+        let files = Files::from_snapshot(
+            snapshot,
+            || false,
+            resonance_content::diagnostics::Diagnostics::new(true),
+        )?;
+        Prepared::load_one(Arc::new(catalog), &files, resources, key, program)
+    }
 
     fn prepare_skits(
         source: &str,
         resources: &ResourceLibrary,
     ) -> Result<(tempfile::TempDir, BTreeMap<u16, Prepared>)> {
-        use crate::authored::{ScriptKind, compile_field, script_kind};
-        use resonance_content::skit::document;
-        let root = tempfile::tempdir()?;
-        let write = |path: &str, bytes: &[u8]| -> Result<()> {
-            let path = root.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            Ok(std::fs::write(path, bytes)?)
-        };
-        for (relative, source) in resonance_script_content::files() {
-            write(&format!("scripts/{relative}"), source.as_bytes())?;
-        }
-        write("skits/shared/scenario.sym", source.as_bytes())?;
-        write(
-            resonance_content::library::DESCRIPTOR,
-            &serde_json::to_vec(&serde_json::json!({
-                "version":resonance_content::library::VERSION,"game":resonance_content::library::GAME
-            }))?,
-        )?;
-        for (id, allow_skip) in [(472, true), (450, false)] {
-            write(
-                &format!("skits/test-{id}/skit.jsonc"),
-                &serde_json::to_vec(&serde_json::json!({
-                    "script":"skits/shared/scenario.sym","allow_skip":allow_skip
-                }))?,
-            )?;
-        }
-        let library = resonance_content::library::Library::open(root.path(), &[])?;
-        let mut prepared = BTreeMap::new();
-        for id in [472, 450] {
-            let key = resonance_content::skit::document::Key::new(format!("skits/test-{id}"))?;
-            let mut snapshot = library.snapshot();
-            let (catalog, program) = if script_kind("scene", source)? == ScriptKind::Scenario {
-                document::capture_scenario(&mut snapshot, &key, &|| false)?
-            } else {
-                snapshot.read(
-                    "skits/shared/scenario.sym",
-                    resonance_content::preparation::JSON_LIMIT,
+        let requests = [(472, true), (450, false)];
+        let key = |id| Key::new(format!("skits/test-{id}"));
+        let (root, library) = library_with(|root| {
+            write_script(root, SHARED, source)?;
+            for (id, allow_skip) in requests {
+                write(
+                    root,
+                    &key(id)?.entry_path(),
+                    &serde_json::json!({
+                        "script": SHARED, "allow_skip": allow_skip
+                    }),
                 )?;
-                let sources = BTreeMap::from([("scene".into(), source.into())]);
-                (
-                    document::capture_selected(&mut snapshot, &key, &|| false)?,
-                    compile_field("scene", &sources)?,
-                )
-            };
-            let files = Files::from_snapshot(
-                snapshot,
-                || false,
-                resonance_content::diagnostics::Diagnostics::new(true),
-            )?;
-            prepared.insert(
-                id,
-                Prepared::load_one(Arc::new(catalog), &files, resources, &key, program)?,
-            );
+            }
+            Ok(())
+        })?;
+        let field = (script_kind("scene", source)? != ScriptKind::Scenario).then_some(source);
+        let mut prepared = BTreeMap::new();
+        for (id, _) in requests {
+            prepared.insert(id, load_selected(&library, resources, &key(id)?, field)?);
         }
         Ok((root, prepared))
     }

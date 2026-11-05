@@ -1,6 +1,6 @@
 //! The battle paint pass uses the HUD's four ordered atlas batches.
 use super::*;
-use resonance_content::{battle_ui::CommandArt, font::uses_proportional_advance};
+use resonance_content::battle_ui::CommandArt;
 use resonance_game::{
     battle::command::{FormationNotice, Frame, View},
     menu::script::{
@@ -69,11 +69,9 @@ impl Artwork {
             art: &self.art,
             font: &self.font,
         };
-        let batches = snapshot.draw(menu, &mut self.command_motion)?;
-        for (layer, batch) in self.ui.commands.iter_mut().zip(batches) {
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        let batches = self.ui.commands.each_mut().map(HudLayer::begin);
+        let batches = snapshot.paint(menu, &mut self.command_motion, batches)?;
+        layers::upload(&mut self.ui.commands, batches, commands)
     }
 }
 
@@ -89,7 +87,16 @@ struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    #[cfg(test)]
     fn draw(&self, menu: Option<&MenuFrame>, motion: &mut Motion) -> Result<[Batch; 4]> {
+        self.paint(menu, motion, default())
+    }
+    fn paint(
+        &self,
+        menu: Option<&MenuFrame>,
+        motion: &mut Motion,
+        batches: [Batch; 4],
+    ) -> Result<[Batch; 4]> {
         // Only a live frame can start a pass. Keep its program around for
         // the tail of an existing formation notice, never as a default UI.
         let program = match (self.state, self.formation) {
@@ -99,18 +106,17 @@ impl Snapshot<'_> {
         };
         let Some((program, ui)) = program else {
             *motion = Motion::default();
-            return Ok(Default::default());
+            return Ok(batches);
         };
         let mut canvas = Canvas {
             snapshot: self,
-            batches: Default::default(),
+            batches,
             strings: TextStore::with_limit(65_536),
             glyphs: 0,
         };
         program.run(&ui, &mut canvas)?;
-        motion.paint = (self.state.is_some()
-            || canvas.batches.iter().any(|b| !b.indices.is_empty()))
-        .then_some((program, ui));
+        motion.paint = (self.state.is_some() || canvas.batches.iter().any(|b| !b.is_empty()))
+            .then_some((program, ui));
         Ok(canvas.batches)
     }
 }
@@ -337,73 +343,25 @@ impl paint::Canvas for Canvas<'_> {
                 self.glyphs += value.chars().count();
                 ensure!(self.glyphs <= 16_384, "battle glyph budget exceeded");
                 let colors = [top, bottom].map(i32::to_be_bytes);
-                match paint::art::font(font)? {
-                    Font::Dialogue => label(
-                        &mut self.batches[2],
-                        self.snapshot.font,
-                        value,
-                        [x, y],
-                        [w, h],
-                        advance,
-                        skew,
-                        colors,
-                    )?,
-                    Font::Hud => text::italic(
-                        &mut self.batches[3],
-                        &self.snapshot.art.font,
-                        value,
-                        [x, y],
-                        [w, h],
-                        advance,
-                        skew,
-                        colors,
-                    )?,
-                }
+                let (layer, font, advance) = match paint::art::font(font)? {
+                    Font::Dialogue => (2, self.snapshot.font, text::Advance::Dialogue(advance)),
+                    Font::Hud => (3, &self.snapshot.art.font, text::Advance::Fixed(advance)),
+                };
+                text::italic(
+                    &mut self.batches[layer],
+                    font,
+                    value,
+                    [x, y],
+                    [w, h],
+                    advance,
+                    skew,
+                    colors,
+                )?;
                 Ok(0)
             }
             _ => anyhow::bail!("unsupported battle paint operation {op:?}"),
         }
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Glyph dimensions, spacing, slant, and color are independent drawing attributes."
-)]
-pub(super) fn label(
-    batch: &mut Batch,
-    font: &BitmapFont,
-    text: &str,
-    [mut x, y]: [f32; 2],
-    [width, height]: [f32; 2],
-    spacing: f32,
-    skew: f32,
-    [top, bottom]: [[u8; 4]; 2],
-) -> Result<()> {
-    for character in text.chars() {
-        if character == ' ' {
-            x += (spacing / 2.).trunc();
-            continue;
-        }
-        let glyph = font
-            .glyphs
-            .get(&character)
-            .context("missing battle command glyph")?;
-        let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-        party::slanted_quad(
-            batch,
-            [x, y, x + width, y + height],
-            [u, v, u + w, v + h],
-            skew,
-            [top, top, bottom, bottom],
-        );
-        x += if uses_proportional_advance(character) {
-            (glyph.advance as f32 * spacing / font.line_height as f32).trunc()
-        } else {
-            spacing
-        };
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -487,7 +445,7 @@ mod tests {
             assert_eq!(sprites.positions[i], [x, 120., 0.]);
             assert_eq!(sprites.positions[i + 2], [x + 64., 56., 0.]);
             assert_eq!(moved[1].positions[i], [x + 28., 120., 0.]);
-            assert!(!stock[2].indices.is_empty() && !stock[3].indices.is_empty());
+            assert!(!stock[2].is_empty() && !stock[3].is_empty());
         }
         Ok(())
     }
@@ -701,7 +659,7 @@ mod tests {
         }
         state.view = View::TechTarget { target: None };
         let hidden = snapshot(Some(&state), &art, &font).draw(menu, &mut motion)?;
-        assert!(hidden.iter().all(|b| b.indices.is_empty()));
+        assert!(fixtures::blank(&hidden));
         for reversed in [false, true] {
             let notice = Snapshot {
                 formation: Some(FormationNotice {
@@ -713,11 +671,11 @@ mod tests {
             }
             .draw(None, &mut motion)?;
             assert_eq!(notice[0].positions.len(), 12);
-            assert!(notice[1].indices.is_empty() && notice[2].indices.is_empty());
-            assert!(!notice[3].indices.is_empty());
+            assert!(notice[1].is_empty() && notice[2].is_empty());
+            assert!(!notice[3].is_empty());
         }
         let closed = snapshot(None, &art, &font).draw(None, &mut motion)?;
-        assert!(closed.iter().all(|b| b.indices.is_empty()));
+        assert!(fixtures::blank(&closed));
         assert!(motion.paint.is_none());
         Ok(())
     }

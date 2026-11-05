@@ -5,15 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-resonance-playback.workspace = true
 anyhow.workspace = true
 plmpeg = { path = "plmpeg" }
-resonance-audio.workspace = true
+resonance-audio = { workspace = true, features = ["playback"] }
 rubato = { version = "5.0.1", default-features = false }
 resonance-content.workspace = true
 
 [dev-dependencies]
-resonance-audio-device.workspace = true
+resonance-audio = { workspace = true, features = ["device"] }
 serde_json.workspace = true
 hound = "3.5"
 tempfile = "3"

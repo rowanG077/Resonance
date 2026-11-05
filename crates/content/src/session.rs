@@ -1,7 +1,6 @@
 //! Prepared gameplay rules; every owned reference keeps its resource identity.
 use crate::{arte::document as artes, characters, cooking, costumes, ex_skills, items, titles};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PARTY_RULES: &str = "game/party.jsonc";
@@ -15,8 +14,7 @@ pub const MAX_TECHNIQUE_BALANCE: i8 = 100;
 pub const MAX_COOKING_MASTERY: u8 = 8;
 pub const BASE_STAT_LIMITS: [u16; 7] = [9999, 999, 32767, 32767, 32767, 32767, 32767];
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct PartyRules {
     pub experience: Vec<u32>,
     pub initial: NewGameDefaults,
@@ -24,13 +22,11 @@ pub struct PartyRules {
     pub group_item_gate: Option<characters::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct NewGameDefaults {
     pub start_field: crate::field::document::Key,
     pub start_position: [f32; 3],
     pub start_heading: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_idle: Option<crate::field::ServiceMotionBinding>,
     pub new_game_plus_field: crate::field::document::Key,
     pub members: Vec<characters::Key>,
@@ -45,7 +41,7 @@ pub struct NewGameDefaults {
     pub recipes: BTreeSet<cooking::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct SessionData {
     #[serde(skip)]
     pub rules: Option<std::sync::Arc<crate::menu_data::MenuData>>,
@@ -57,7 +53,7 @@ pub struct SessionData {
     pub initial: NewGameDefaults,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct GameText {
     pub characters: BTreeMap<characters::Key, String>,
     pub items: BTreeMap<items::Key, String>,
@@ -91,7 +87,7 @@ impl GameText {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ItemDefinition {
     pub equipment_kind: Option<symphonia_constants::EquipmentClass>,
     pub allowed_characters: items::Characters,
@@ -122,7 +118,7 @@ pub const fn item_stack_limit(category: symphonia_constants::ItemCategory) -> u8
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct CharacterDefinition {
     pub costume: costumes::Key,
     pub title: titles::Key,
@@ -148,7 +144,7 @@ pub struct CharacterDefinition {
     pub growth: [StatGrowth; 7],
     pub level_techniques: BTreeMap<u8, Vec<artes::Key>>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct StatGrowth {
     pub base: u8,
     pub random: u8,

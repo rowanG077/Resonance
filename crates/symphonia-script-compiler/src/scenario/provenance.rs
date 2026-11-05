@@ -43,15 +43,15 @@ pub(super) struct CopyUse {
     pub value: i32,
     pub use_pc: u32,
     pub address: i32,
-    pub native: String,
-    pub parameter: String,
-    pub domain: String,
+    pub native: &'static str,
+    pub parameter: &'static str,
+    pub domain: &'static str,
 }
 
 #[derive(Clone, Copy)]
 enum Tracking<'a> {
     Snapshots {
-        globals: &'a BTreeSet<i32>,
+        globals: &'a BTreeMap<i32, &'static str>,
         roles: &'a BTreeMap<u32, &'static str>,
     },
     Copies,
@@ -92,7 +92,7 @@ impl State {
                 if let Tracking::Snapshots { globals, roles } = track {
                     if roles.contains_key(&i.pc) {
                         fact = None;
-                    } else if globals.contains(&i32::from(address)) {
+                    } else if globals.contains_key(&i32::from(address)) {
                         fact = Some(Fact::Snapshot(Origin::Global(i32::from(address))));
                         copied = false;
                     }
@@ -166,7 +166,9 @@ impl State {
                 Tracking::Snapshots { .. } => {
                     *self = Self::default();
                     // Battle waits return the outcome and update the shared result slot.
-                    if matches!(op, 0x0f | 0x37 | 0xcd) {
+                    if semantics::NativeProcedure::get(op).and_then(|native| native.result_type)
+                        == Some("battle::BattleOutcome")
+                    {
                         let fact = Fact::Snapshot(Origin::BattleOutcome);
                         self.memory.insert(0x24, fact);
                         self.values.push(Value {
@@ -199,9 +201,9 @@ impl State {
                                 value: number,
                                 use_pc: i.pc,
                                 address: i32::from(address),
-                                native: native.name.to_owned(),
-                                parameter: native.arguments[index].to_owned(),
-                                domain: domain.to_owned(),
+                                native: native.name,
+                                parameter: native.arguments[index],
+                                domain,
                             });
                         }
                     }
@@ -225,7 +227,7 @@ pub(super) fn analyze(
     analysis: &scenario::Analysis,
     labels: &BTreeMap<usize, String>,
     tasks: &BTreeSet<usize>,
-    globals: &BTreeSet<i32>,
+    globals: &BTreeMap<i32, &'static str>,
     roles: &BTreeMap<u32, &'static str>,
 ) -> (BTreeMap<u32, Origin>, Vec<CopyUse>) {
     // Byte-for-byte rendering includes disabled code and holes. Start a fresh
@@ -300,17 +302,16 @@ pub(super) fn analyze(
             literals.step(instruction, Tracking::Copies, &mut copies);
         }
     }
-    let mut domains = BTreeMap::<u32, BTreeSet<&str>>::new();
+    // A literal copied to unrelated parameter domains must remain numeric.
+    let mut domains = BTreeMap::new();
     for usage in &copies {
-        domains
+        let domain = domains
             .entry(usage.constant_pc)
-            .or_default()
-            .insert(&usage.domain);
+            .or_insert(Some(usage.domain));
+        if *domain != Some(usage.domain) {
+            *domain = None;
+        }
     }
-    let unambiguous: BTreeSet<_> = domains
-        .into_iter()
-        .filter_map(|(pc, domains)| (domains.len() == 1).then_some(pc))
-        .collect();
-    copies.retain(|usage| unambiguous.contains(&usage.constant_pc));
+    copies.retain(|usage| domains[&usage.constant_pc].is_some());
     (origins, copies)
 }

@@ -3,7 +3,6 @@ use super::*;
 use bevy::{
     camera::RenderTarget,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
-    window::ExitCondition,
 };
 use resonance_events::input::Button;
 use std::path::Path;
@@ -284,75 +283,54 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
     }
     let mut app = App::new();
     super::init_renderer_resources(&mut app);
-    crate::loading::install(&mut app, package.files.library());
-    *app.world()
-        .resource::<crate::loading::Resident>()
-        .files
-        .write()
-        .unwrap() = Some(package.files.clone());
+    let render_plugin = crate::renderer::plugin(&mut app, false);
+    crate::scene::capture_app(
+        &mut app,
+        &root,
+        &package.files,
+        probe.resolution,
+        crate::renderer::render_plugins(render_plugin),
+        resonance_game::clock::UPDATE_STEP,
+    );
     let skit_scope = skit_files.map(|files| {
         app.world()
             .resource::<crate::loading::Resident>()
             .scope(files)
     });
-    let render_plugin = crate::renderer::plugin(&mut app, false);
-    app.add_plugins(
-        crate::renderer::render_plugins(render_plugin)
-            .set(AssetPlugin {
-                file_path: root.to_string_lossy().into_owned(),
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            .disable::<bevy::winit::WinitPlugin>()
-            .disable::<bevy::gilrs::GilrsPlugin>(),
-    )
-    .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
-        resonance_game::clock::UPDATE_STEP,
-    ))
-    .add_plugins((
-        crate::materials::install_surface_material,
-        crate::materials::install_output_materials,
-    ))
-    .insert_resource(crate::display::Display(probe.resolution))
-    .init_resource::<crate::scene::SampledImages>()
-    .insert_resource(Scene(scene))
-    .insert_resource(crate::Clock(clock))
-    .insert_resource(Capture {
-        path: output.into(),
-        start: std::time::Instant::now(),
-        settled: 0,
-        requested: false,
-        transition_failure: probe.transition_failure,
-        simulation_ticks: probe.settle_simulation_ticks,
-        _skit_scope: skit_scope,
-    })
-    .insert_resource(ClearColor(Color::srgb(0.32, 0.52, 0.68)))
-    .add_systems(Startup, setup)
-    .add_systems(
-        Update,
-        (
-            load,
-            prepare,
-            instances,
-            bind,
-            pose,
-            super::residency::sync_hidden,
-            camera,
-            particles::render,
-            ui,
-            crate::skin_bounds,
-            capture,
+    app.insert_resource(Scene(scene))
+        .insert_resource(crate::Clock(clock))
+        .insert_resource(Capture {
+            path: output.into(),
+            start: std::time::Instant::now(),
+            settled: 0,
+            requested: false,
+            transition_failure: probe.transition_failure,
+            simulation_ticks: probe.settle_simulation_ticks,
+            _skit_scope: skit_scope,
+        })
+        .insert_resource(ClearColor(Color::srgb(0.32, 0.52, 0.68)))
+        .add_systems(Startup, setup)
+        .add_systems(
+            Update,
+            (
+                load,
+                prepare,
+                instances,
+                publish_ready,
+                pose,
+                super::residency::sync_hidden,
+                camera,
+                particles::render,
+                ui,
+                crate::skin_bounds,
+                capture,
+            )
+                .chain(),
         )
-            .chain(),
-    )
-    .add_systems(
-        PostUpdate,
-        animate.before(bevy::transform::TransformSystems::Propagate),
-    );
+        .add_systems(
+            PostUpdate,
+            animate.before(bevy::transform::TransformSystems::Propagate),
+        );
     app.add_systems(
         Update,
         crate::field_ui::transition_failure
@@ -424,7 +402,6 @@ fn capture(
         return;
     };
     if parts.is_empty()
-        || parts.iter().any(|(_, p, _)| !p.prepared)
         || !resident.active.load(Ordering::Acquire)
         || !ready.0.load(Ordering::Acquire)
     {
@@ -492,15 +469,18 @@ fn capture(
     let enemy_materials: Vec<_> = parts
         .iter()
         .filter_map(|(_, part, visibility)| {
-            part.enemy.map(|slot| {
+            let Placement::Enemy(slot) = part.placement else {
+                return None;
+            };
+            Some(
                 serde_json::json!({"slot": slot, "model": format!("{:?}", part.model),
                     "part": part.part, "visible": *visibility != Visibility::Hidden,
                     "surfaces": part.materials.iter()
                         .filter_map(|handle| surfaces.get(handle))
-                        .map(|surface| serde_json::json!({"tint": surface.tint.to_array(),
-                            "alpha_blend": surface.blend == Some(Blend::Alpha)}))
-                        .collect::<Vec<_>>()})
-            })
+                        .map(|surface| serde_json::json!({"tint": surface.uniform.tint.to_array(),
+                            "alpha_blend": surface.blend() == Some(Blend::Alpha)}))
+                        .collect::<Vec<_>>()}),
+            )
         })
         .collect();
     let state = serde_json::json!({"kind":"overworld-development-observer", "native_camera":native_camera, "presentation_tick": clock.0.tick(), "state": scene.0.session.travel.state(), "camera_angle":scene.0.session.camera.angle(), "cinematic":scene.0.session.cinematic.as_ref().map(|c| serde_json::json!({"key":c.key, "original":c.original, "ticks":c.ticks(), "camera":c.camera()})), "transition_failure": capture.transition_failure, "instances": parts.iter().count(), "hidden_geometry": hidden_geometry, "enemy_symbols": enemy_symbols, "enemy_materials": enemy_materials, "late_asset_reads": resident.unprepared_reads.load(Ordering::Acquire)});

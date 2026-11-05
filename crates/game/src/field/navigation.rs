@@ -883,15 +883,15 @@ fn barycentric([a, b, c]: [[f32; 3]; 3], p: [f32; 3]) -> Option<[f32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::tests::{flat_floor, trigger};
+    use resonance_events::TriggerShape;
+
     #[test]
     fn walking_ignores_block_only_planes_when_falling_and_landing() {
-        let mesh = WalkMesh::new(&[(0, 0.), ((1 << 19) | NO_BLOCK_SUPPORT, 150.)].map(
-            |(surface, z)| CollisionGroup {
-                surface,
-                vertices: vec![[0., 0., z], [100., 0., z], [100., 100., z], [0., 100., z]],
-                triangles: vec![[0, 1, 2], [0, 2, 3]],
-            },
-        ))
+        let mesh = WalkMesh::new(
+            &[(0, 0.), ((1 << 19) | NO_BLOCK_SUPPORT, 150.)]
+                .map(|(surface, z)| flat_floor(surface, [0., 100.], [0., 100.], z)),
+        )
         .unwrap();
         let mut position = [20., 20., 150.];
         assert_eq!(mesh.move_by(position, [4., 0.], 10., |_| false), position);
@@ -932,19 +932,15 @@ mod tests {
     }
     #[test]
     fn circular_trigger_uses_radius_and_vertical_span() {
-        let trigger = resonance_events::Trigger {
-            ring_barrier: false,
-            activations: 0,
-            key: 1,
-            automatic_event: false,
-            shape: resonance_events::TriggerShape::Circle {
+        let trigger = trigger(
+            1,
+            TriggerShape::Circle {
                 center: [0., 0., 10.],
                 radius: 20.,
             },
-            height: 40.,
-            transition: None,
-            touch_metadata: [0; 3],
-        };
+            40.,
+            None,
+        );
         assert!(touches_trigger(&trigger, [24., 0., 10.], 5.));
         assert!(!touches_trigger(&trigger, [20., 20., 10.], 5.));
         assert!(!touches_trigger(&trigger, [25., 0., 10.], 5.));
@@ -954,26 +950,18 @@ mod tests {
     }
     #[test]
     fn triangular_triggers_use_the_polygon_instead_of_its_bounding_box() {
-        let mut trigger = resonance_events::Trigger {
-            ring_barrier: false,
-            activations: 0,
-            key: 1,
-            automatic_event: false,
-            shape: resonance_events::TriggerShape::Triangle([
-                [0., 0., 10.],
-                [100., 0., 10.],
-                [0., 100., 10.],
-            ]),
-            height: 50.,
-            transition: Some([18, 0, 243]),
-            touch_metadata: [0; 3],
-        };
+        let mut trigger = trigger(
+            1,
+            TriggerShape::Triangle([[0., 0., 10.], [100., 0., 10.], [0., 100., 10.]]),
+            50.,
+            Some([18, 0, 243]),
+        );
         for _ in 0..2 {
             assert!(touches_trigger(&trigger, [20., 20., 10.], 5.));
             assert!(!touches_trigger(&trigger, [80., 80., 10.], 5.));
             assert!(!touches_trigger(&trigger, [20., 20., 61.], 5.));
             assert!(!touches_trigger(&trigger, [20., 20., 4.], 5.));
-            if let resonance_events::TriggerShape::Triangle(points) = &mut trigger.shape {
+            if let TriggerShape::Triangle(points) = &mut trigger.shape {
                 points.reverse();
             }
         }
@@ -992,16 +980,7 @@ mod tests {
     }
     #[test]
     fn walking_climbs_and_descends_a_ramp_above_an_overlapping_floor() {
-        let mut floor = CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [0., -100., 0.],
-                [200., -100., 0.],
-                [200., 300., 0.],
-                [0., 300., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        };
+        let mut floor = flat_floor(0, [0., 200.], [-100., 300.], 0.);
         let ramp = CollisionGroup {
             vertices: vec![
                 [0., 0., 0.],
@@ -1045,16 +1024,12 @@ mod tests {
     }
     #[test]
     fn doorway_height_does_not_expand_its_horizontal_reach() {
-        let trigger = resonance_events::Trigger {
-            ring_barrier: false,
-            activations: 0,
-            key: 3001,
-            automatic_event: false,
-            shape: resonance_events::TriggerShape::Line([[-540., -264., 0.], [-540., -380., 0.]]),
-            height: 200.,
-            transition: None,
-            touch_metadata: [0; 3],
-        };
+        let trigger = trigger(
+            3001,
+            TriggerShape::Line([[-540., -264., 0.], [-540., -380., 0.]]),
+            200.,
+            None,
+        );
         assert!(!touches_trigger(&trigger, [-440., -320., 0.], 42.));
         assert!(touches_trigger(&trigger, [-499., -320., 0.], 42.));
         assert!(!touches_trigger(&trigger, [-499., -440., 0.], 42.));
@@ -1069,23 +1044,14 @@ mod tests {
             [80., 60., 20.],
             [20., 60., 20.],
         ];
-        let mut trigger = resonance_events::Trigger {
-            ring_barrier: false,
-            activations: 0,
-            key: 2002,
-            automatic_event: false,
-            shape: resonance_events::TriggerShape::Quad(points),
-            height: 200.,
-            transition: None,
-            touch_metadata: [0; 3],
-        };
+        let mut trigger = trigger(2002, TriggerShape::Quad(points), 200., None);
         assert!(touches_trigger(&trigger, [50., 30., 0.], 42.));
         assert!(!touches_trigger(&trigger, [10., 59., 10.], 42.));
         assert!(!touches_trigger(&trigger, [50., 30., 221.], 42.));
         assert!(!touches_trigger(&trigger, [50., 30., -33.], 42.));
         let mut reversed = points;
         reversed.reverse();
-        trigger.shape = resonance_events::TriggerShape::Quad(reversed);
+        trigger.shape = TriggerShape::Quad(reversed);
         assert!(touches_trigger(&trigger, [50., 30., 10.], 42.));
     }
     fn square() -> WalkMesh {
@@ -1104,21 +1070,15 @@ mod tests {
     #[test]
     fn model_contact_distance_cull_keeps_800_boundary_attached_models_and_static_floor() {
         use resonance_events::{Actor, Attachment, GameWorld};
-        let floor = CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [-1000., -1000., 0.],
-                [1000., -1000., 0.],
-                [1000., 1000., 0.],
-                [-1000., 1000., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        let floor_at = |z| flat_floor(0, [-1000., 1000.], [-1000., 1000.], z);
+        let mesh = WalkMesh::new(&[floor_at(-10.)]).unwrap();
+        let floor = floor_at(0.);
+        let distant_height = |world: &GameWorld| {
+            mesh.with_world_actors(world)
+                .surface([801., 0., 0.], 1000.)
+                .unwrap()
+                .height
         };
-        let mut static_floor = floor.clone();
-        for point in &mut static_floor.vertices {
-            point[2] = -10.;
-        }
-        let mesh = WalkMesh::new(&[static_floor]).unwrap();
         let mut world = GameWorld::default();
         let mut actor = Actor::new(2, [0.; 3]);
         actor.model_collision = Some(Arc::new(resonance_content::field::ModelCollision {
@@ -1128,13 +1088,7 @@ mod tests {
         world.insert_actor(2, actor);
         // A deliberately large model surface proves origin culling rather than
         // relying on a distant triangle that would already fail the point test.
-        assert_eq!(
-            mesh.with_world_actors(&world)
-                .surface([801., 0., 0.], 1000.)
-                .unwrap()
-                .height,
-            0.
-        );
+        assert_eq!(distant_height(&world), 0.);
         world.model_contact_distance_cull = 1;
         let mut culled = mesh.with_world_actors(&world);
         assert_eq!(culled.surface([800., 0., 0.], 1000.).unwrap().height, 0.);
@@ -1154,35 +1108,14 @@ mod tests {
             actor: 1,
             bone: "root".into(),
         });
-        assert_eq!(
-            mesh.with_world_actors(&world)
-                .surface([801., 0., 0.], 1000.)
-                .unwrap()
-                .height,
-            0.
-        );
+        assert_eq!(distant_height(&world), 0.);
         world.actors.get_mut(&2).unwrap().attachment = None;
         world.model_contact_distance_cull = 0;
-        assert_eq!(
-            mesh.with_world_actors(&world)
-                .surface([801., 0., 0.], 1000.)
-                .unwrap()
-                .height,
-            0.
-        );
+        assert_eq!(distant_height(&world), 0.);
     }
     #[test]
     fn enemy_sight_respects_range_and_cone() {
-        let floor = |y: [f32; 2], surface| CollisionGroup {
-            surface,
-            vertices: vec![
-                [-700., y[0], 0.],
-                [700., y[0], 0.],
-                [700., y[1], 0.],
-                [-700., y[1], 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        };
+        let floor = |y, surface| flat_floor(surface, [-700., 700.], y, 0.);
         let mesh = WalkMesh::new(&[floor([-700., 700.], 0)]).unwrap();
         let sees = |point, rate| mesh.sees_player((0, [0.; 3]), 0., 90., 600., point, rate);
         assert!(sees([0., -300., 0.], 0));
@@ -1231,17 +1164,12 @@ mod tests {
                     ]
                 };
                 for gap in [0.2, 2., 3.5, 8.] {
-                    let floor = |low, high, z, surface| CollisionGroup {
-                        surface,
-                        vertices: [
-                            [-width, low, z],
-                            [width, low, z],
-                            [width, high, z],
-                            [-width, high, z],
-                        ]
-                        .map(rotate)
-                        .to_vec(),
-                        triangles: vec![[0, 1, 2], [0, 2, 3]],
+                    let floor = |low, high, z, surface| {
+                        let mut floor = flat_floor(surface, [-width, width], [low, high], z);
+                        for point in &mut floor.vertices {
+                            *point = rotate(*point);
+                        }
+                        floor
                     };
                     let a = floor(-200., -gap * 0.5, 0., 1);
                     let b = floor(gap * 0.5, 200., 0., 2);
@@ -1308,16 +1236,7 @@ mod tests {
                 }
             }
         }
-        let floor = CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [-100., -100., 0.],
-                [0., -100., 0.],
-                [0., 100., 0.],
-                [-100., 100., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        };
+        let floor = flat_floor(0, [-100., 0.], [-100., 100.], 0.);
         let line = CollisionGroup {
             surface: 0,
             vertices: vec![[3., -20., 0.], [3., 0., 0.], [3., 20., 0.]],

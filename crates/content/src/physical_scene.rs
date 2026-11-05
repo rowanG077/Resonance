@@ -9,8 +9,7 @@ mod texture;
 
 /// Start with vertex color and apply the operations in order, clamping to [0, 1].
 /// Inherited state is explicit; native GPU stage counts are not authoring data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, PartialEq, Eq)]
 pub enum MaterialRecipe {
     Inherit,
     #[serde(untagged)]
@@ -23,10 +22,7 @@ impl Default for MaterialRecipe {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum MaterialOperation {
     MultiplyTexture(u8),
     /// Interpolate RGB toward the texture using its alpha; preserve previous alpha.

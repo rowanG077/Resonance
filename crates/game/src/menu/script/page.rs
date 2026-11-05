@@ -22,7 +22,7 @@ impl Host<'_> {
 }
 
 menu_api! {
-    page::begin() -> Bool => |h, _| {
+    page::begin() -> Bool => |h| {
         // Scheduling is available to every controller. Privileged
         // operations independently require the admitted page.
         match h.pass {
@@ -38,7 +38,7 @@ menu_api! {
         h.frame.managed = true;
         scalar(h.pass == Pass::Update)
     };
-    page::paint() => |h, _| {
+    page::paint() => |h| {
         if h.pass == Pass::Update || h.frame.paint.is_some() {
             return Err("select paint once in the display pass".into());
         }

@@ -19,10 +19,7 @@ impl Sampler {
                 && clip.sample_count().is_multiple_of(clip.channels),
             "invalid battle stream dimensions"
         );
-        Ok(
-            ((clip.sample_count() / clip.channels) as u64 * u64::from(RATE))
-                .div_ceil(u64::from(clip.rate)),
-        )
+        Ok(clip.duration_frames())
     }
 
     pub(super) fn new(clip: Arc<Clip>) -> Result<Self> {

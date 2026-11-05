@@ -2,7 +2,6 @@
 //! their original order and absolute sample/particle references.
 use crate::battle_effect::{EffectOperation, ScheduledEvent};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
 const MAX_EVENTS: usize = 65_536;
 fn one() -> u32 {
@@ -15,15 +14,16 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
+#[derive(symphonia_script::TryMap)]
 pub(super) enum Entry<P = u8> {
     Group(Group<P>),
     Event(Event<P>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
+#[derive(symphonia_script::TryMap)]
 pub(super) struct Group<P = u8> {
     #[serde(default, skip_serializing_if = "is_zero")]
     at: u32,
@@ -33,7 +33,7 @@ pub(super) struct Group<P = u8> {
     events: Vec<Event<P>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(symphonia_script::TryMap)]
 pub(super) struct Event<P = u8> {
     #[serde(default, skip_serializing_if = "is_zero")]
     at: u32,
@@ -45,69 +45,47 @@ pub(super) struct Event<P = u8> {
     operation: EffectOperation<P>,
 }
 
-impl<P> Entry<P> {
-    fn map_particle<T>(self, map: &impl Fn(P) -> Result<T>) -> Result<Entry<T>> {
-        let event = |e: Event<P>| -> Result<Event<T>> {
-            Ok(Event {
-                at: e.at,
-                repeat: e.repeat,
-                every: e.every,
-                operation: e.operation.map_particle(map)?,
-            })
-        };
-        Ok(match self {
-            Self::Event(e) => Entry::Event(event(e)?),
-            Self::Group(g) => Entry::Group(Group {
-                at: g.at,
-                repeat: g.repeat,
-                every: g.every,
-                events: g.events.into_iter().map(event).collect::<Result<_>>()?,
-            }),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 #[serde(transparent)]
 pub(super) struct Programs(pub(super) Vec<Vec<Entry<String>>>);
 impl Programs {
     pub fn from_runtime(programs: &[Vec<ScheduledEvent>], names: &[String]) -> Result<Self> {
+        let name = |id: u8| {
+            names
+                .get(usize::from(id))
+                .cloned()
+                .context("effect birth has no template")
+        };
         let mut result = Vec::new();
         for program in programs {
             let events = localize(program)?;
             result.push(
                 compact(&events)
                     .into_iter()
-                    .map(|entry| {
-                        entry.map_particle(&|id: u8| {
-                            names
-                                .get(usize::from(id))
-                                .cloned()
-                                .context("effect birth has no template")
-                        })
-                    })
+                    .map(|entry| entry.try_map(name))
                     .collect::<Result<_>>()?,
             );
         }
         Ok(Self(result))
     }
+
     pub fn prepare(self, names: &[String]) -> Result<Vec<Vec<ScheduledEvent>>> {
+        // Definition unzips the authored BTreeMap into parallel, key-sorted arrays.
+        let index = |name: String| -> Result<u8> {
+            let slot = names
+                .binary_search(&name)
+                .map_err(|_| anyhow::anyhow!("unknown effect template {name}"))?;
+            Ok(u8::try_from(slot)?)
+        };
         self.0
             .into_iter()
             .map(|entries| {
-                let entries = entries
-                    .into_iter()
-                    .map(|e| {
-                        e.map_particle(&|name: String| {
-                            let index = names
-                                .iter()
-                                .position(|n| *n == name)
-                                .with_context(|| format!("unknown effect template {name}"))?;
-                            Ok(u8::try_from(index)?)
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                expand(entries)
+                expand(
+                    entries
+                        .into_iter()
+                        .map(|entry| entry.try_map(index))
+                        .collect::<Result<_>>()?,
+                )
             })
             .collect()
     }

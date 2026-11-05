@@ -2,15 +2,12 @@
 use super::*;
 use crate::model_preview::ModelPreview;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
     pub model: crate::model_preview::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_body: Option<Secondary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_variant: Option<crate::AtlasChannel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_models: Vec<AttachedModel>,
@@ -24,21 +21,17 @@ pub struct Definition {
     pub trails: BTreeMap<u8, TrailDefinition>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Secondary {
     pub model_slot: u8,
     pub motion_offset: u16,
     pub model: Model,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Variant {
     pub model: Model,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trail: Option<TrailDefinition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<AttachmentAnimation>,
 }
 

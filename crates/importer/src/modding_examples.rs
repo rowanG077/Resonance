@@ -41,7 +41,7 @@ pub fn install_ghost_wolf(library: &Path, output: &Path) -> Result<bool> {
     ] {
         crate::output::write(&staged.path().join(path), bytes)?;
     }
-    crate::check_publication(library, &[staged.path().to_owned()])
+    crate::publication::check_publication(library, &[staged.path().to_owned()])
         .context("check bundled Ghost Wolf mod")?;
     // Windows rename requires a vacant destination. remove_dir also guards
     // against files added while the bundled mod was being validated.

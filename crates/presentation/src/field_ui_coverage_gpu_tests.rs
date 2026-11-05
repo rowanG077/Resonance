@@ -1,31 +1,25 @@
 //! UI slices must join without holes or neighboring atlas pixels in every AA mode.
-use super::super::{Surface, TextureEffect, UiInterpolation};
+use super::super::{Surface, UiInterpolation};
 use super::*;
 use crate::anti_aliasing::{AntiAliasingCapabilities, AntiAliasingPlugin, AntiAliasingSettings};
 use crate::native::MeshMaterial2d;
+use crate::test_support::gpu;
+use anyhow::Result;
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    image::{ImageSampler, ToExtents},
+    prelude::*,
+    render::render_resource::{TextureDimension, TextureFormat},
 };
 use resonance_content::menu_data::AntiAliasing;
 
 #[test]
 #[ignore = "requires a GPU; checks dialogue masks and scaled atlas joins with SMAA and MSAA"]
 fn dialogue_slices_have_no_aa_seams() -> Result<()> {
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins())
-        .add_plugins(AntiAliasingPlugin);
+    let mut app = gpu::app(default());
+    app.add_plugins(AntiAliasingPlugin);
     super::super::install(&mut app);
-    let target = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            64,
-            48,
-            TextureFormat::Bgra8Unorm,
-            None,
-        ));
-    crate::test_support::native_scene(&mut app, target.clone());
+    let target = gpu::scene(&mut app, 64, 48);
     crate::gpu_prepare::install(&mut app);
     crate::test_support::finish_app(&mut app)?;
     app.update();
@@ -38,35 +32,17 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         modes.contains(&AntiAliasing::SmaaUltra),
         "SMAA must be covered"
     );
-    let white = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_fill(
-            Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            &[255; 4],
-            TextureFormat::Rgba8Unorm,
-            default(),
-        ));
-    let mut pattern = Image::new_fill(
-        Extent3d {
-            width: 2,
-            height: 2,
-            depth_or_array_layers: 1,
-        },
+    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
+    let mut pattern = Image::new(
+        UVec2::splat(2).to_extents(),
         TextureDimension::D2,
-        &[255; 4],
+        vec![
+            255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255,
+        ],
         TextureFormat::Rgba8Unorm,
         default(),
     );
-    pattern.data = Some(vec![
-        255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255,
-    ]);
-    pattern.sampler = bevy::image::ImageSampler::nearest();
+    pattern.sampler = ImageSampler::nearest();
     let pattern = app.world_mut().resource_mut::<Assets<Image>>().add(pattern);
     // Use the production scene -> SMAA -> UI order. SMAA deliberately does
     // not filter the UI; its one-sample atlas joins still have to be seamless.
@@ -107,21 +83,14 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
     let seam = [292., 220., 348., 224.75];
     let textured = [296.3, 230.2, 344.6, 252.7];
     let mask = Coverage {
-        count: UVec4::new(2, 0, 0, 0),
-        quads: {
-            let mut quads = [Quad::default(); LIMIT];
-            quads[0] = Quad {
-                rect: Vec4::from_array(seam),
-                uv: Vec4::new(0., 0., 1., 1.),
-                properties: Vec4::new(2., 1., 0., 0.),
-            };
-            quads[1] = Quad {
-                rect: Vec4::from_array(textured),
-                uv: Vec4::new(0., 0., 1., 1.),
-                properties: Vec4::new(0., 1., 0., 0.),
-            };
-            quads
-        },
+        count: 2,
+        quads: [(seam, 2.), (textured, 0.)]
+            .map(|(rect, atlas)| Quad {
+                rect,
+                uv: [0., 0., 1., 1.],
+                properties: [atlas, 1., 0., 0.],
+            })
+            .into(),
     };
     let mut layers = Vec::new();
     for (rect, coverage, source, size, interpolation) in [
@@ -161,17 +130,13 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
             .world_mut()
             .resource_mut::<Assets<Surface>>()
             .add(Surface {
-                source: source.clone(),
-                sampling: source,
                 frame_mask: pattern.clone(),
                 color_mask: white.clone(),
                 coverage,
                 interpolation,
-                opaque: false,
-                additive: false,
-                texture_effect: TextureEffect::Plain,
+                ..Surface::plain(source)
             });
-        layers.push((batch, geometry.clone(), size, material.clone()));
+        layers.push((batch, geometry, size, material));
     }
     // Nearest-filtered tiles must not read colored or transparent neighbors
     // when a subpixel join puts the pixel center outside the covered primitive.
@@ -182,7 +147,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         (
             [3, 1],
             [3, 1],
-            bevy::image::ImageSampler::nearest(),
+            ImageSampler::nearest(),
             [217., 219.],
             [292., 320.25, 348.],
             false,
@@ -190,7 +155,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         (
             [26, 1],
             [26, 1],
-            bevy::image::ImageSampler::linear(),
+            ImageSampler::linear(),
             [219., 220.],
             [292., 316., 340.],
             false,
@@ -198,7 +163,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         (
             [26, 4],
             [13, 2],
-            bevy::image::ImageSampler::linear(),
+            ImageSampler::linear(),
             [254., 256.],
             [292., 314., 336.],
             false,
@@ -206,7 +171,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         (
             [26, 4],
             [52, 8],
-            bevy::image::ImageSampler::linear(),
+            ImageSampler::linear(),
             [256., 258.],
             [292., 314., 336.],
             false,
@@ -215,18 +180,14 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         (
             [1, 4],
             [1, 4],
-            bevy::image::ImageSampler::linear(),
+            ImageSampler::linear(),
             [257., 261.],
             [288., 290., 292.],
             true,
         ),
     ] {
         let mut tile = Image::new_fill(
-            Extent3d {
-                width: physical[0],
-                height: physical[1],
-                depth_or_array_layers: 1,
-            },
+            UVec2::from_array(physical).to_extents(),
             TextureDimension::D2,
             &[255; 4],
             TextureFormat::Rgba8Unorm,
@@ -282,7 +243,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
             tiled.clip_vertical(4, 240. - (top + 1.25), 240. - bottom);
         }
         let geometry = tiled.geometry(coordinates);
-        layers.push((tiled, geometry.clone(), coordinates, material.clone()));
+        layers.push((tiled, geometry, coordinates, material));
     }
     // UI preparation has no Mesh asset. Warm every recipe before any draw
     // entity exists, then verify the pipelines selected by its actual draws.
@@ -303,12 +264,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         }
         report.armed = true;
     }
-    crate::test_support::render_until(&mut app, "UI recipes did not prewarm", |_| {
-        let report = preparation.0.lock().unwrap();
-        assert!(report.error.is_none(), "{:?}", report.error);
-        report.completed.load(std::sync::atomic::Ordering::Acquire)
-    })?;
-    let warmed = preparation.0.lock().unwrap().pipelines.clone();
+    let warmed = gpu::warm(&mut app, &preparation, "UI recipes did not prewarm")?;
     let entities: Vec<_> = layers
         .iter()
         .enumerate()
@@ -323,15 +279,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         })
         .collect();
     for size in [UVec2::new(64, 48), UVec2::new(96, 72), UVec2::new(160, 120)] {
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .get_mut(&target)
-            .unwrap()
-            .resize(Extent3d {
-                width: size.x,
-                height: size.y,
-                depth_or_array_layers: 1,
-            });
+        gpu::resize(&mut app, &target, size);
         for opacity in [1.0f32, 0.5] {
             for (batch, geometry, size, material) in &mut layers {
                 for color in &mut batch.colors {
@@ -340,54 +288,27 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
                 geometry.replace(batch.vertices(*size));
                 let mut materials = app.world_mut().resource_mut::<Assets<Surface>>();
                 let coverage = &mut materials.get_mut(material.id()).unwrap().coverage;
-                for quad in &mut coverage.quads[..coverage.count.x as usize] {
-                    quad.properties.y = opacity;
+                for quad in &mut Arc::make_mut(&mut coverage.quads)[..coverage.count] {
+                    quad.properties[1] = opacity;
                 }
             }
             let mut baseline = None;
             for &mode in &modes {
                 app.world_mut().resource_mut::<AntiAliasingSettings>().0 = mode;
-                crate::test_support::render_until(&mut app, "UI draws did not render", |app| {
-                    let drawn = app
-                        .sub_app(bevy::render::RenderApp)
-                        .world()
-                        .resource::<crate::native::Drawn>();
-                    entities.iter().all(|entity| {
-                        drawn.draws.iter().any(|(draw, pipeline)| {
-                            if *draw != (*entity).into() {
-                                return false;
-                            }
-                            assert!(
-                                warmed.contains(pipeline),
-                                "{mode:?}: UI first use compiled {pipeline:?}"
-                            );
-                            true
-                        })
-                    })
-                })?;
+                gpu::wait_for_draws(&mut app, &entities, Some(&warmed), &format!("{mode:?} UI"))?;
                 for camera in [scene, ui] {
                     anyhow::ensure!(
                         app.world().get::<Msaa>(camera).unwrap().samples() == mode.samples(),
                         "{mode:?}: camera did not use the requested sample count"
                     );
                 }
-                crate::test_support::render_until(
-                    &mut app,
-                    "SMAA render resources were not prepared",
-                    |app| crate::native::render::smaa_ready(app, mode, size),
-                )?;
-                let image = crate::test_support::capture_image(&mut app, target.clone())?
-                    .try_into_dynamic()?
-                    .to_rgba8();
+                gpu::wait_for_smaa(&mut app, mode, size)?;
+                let image = gpu::capture(&mut app, &target)?;
                 if size == UVec2::new(64, 48) && opacity == 1. && mode == AntiAliasing::Off {
                     for _ in 0..4 {
                         app.update();
                         crate::playthrough::check_exit(&app)?;
-                        let geometry = &app
-                            .sub_app(bevy::render::RenderApp)
-                            .world()
-                            .resource::<crate::native::Drawn>()
-                            .geometry;
+                        let geometry = &gpu::drawn(&app).geometry;
                         anyhow::ensure!(geometry.ui_vertices > 0, "no UI geometry was rendered");
                         anyhow::ensure!(
                             geometry.ui_copied_vertices == 0 && geometry.ui_upload_bytes == 0,
@@ -421,60 +342,49 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
                         "{mode:?}, {size:?}, opacity={opacity}: clipping changed atlas sampling at row {y}: {clipped:?}, reference {reference:?}"
                     );
                 }
-                for y in (6. * scale) as u32..(38. * scale) as u32 {
-                    for x in (6. * scale) as u32..(58. * scale) as u32 {
-                        let pixel = image.get_pixel(x, y).0;
-                        anyhow::ensure!(
-                            pixel[..3].iter().all(|v| v.abs_diff(expected) <= 1),
-                            "{mode:?}, {size:?}, opacity={opacity}: dialogue slice seam at {x},{y}: {pixel:?}, expected {expected}"
-                        );
-                    }
-                }
-                for y in (1.5 * scale).ceil() as u32..(3. * scale).floor() as u32 {
-                    for x in (6. * scale) as u32..(58. * scale) as u32 {
-                        let pixel = image.get_pixel(x, y).0;
-                        anyhow::ensure!(
-                            pixel[..3].iter().all(|v| v.abs_diff(expected) <= 1),
-                            "{mode:?}, {size:?}, opacity={opacity}: tiled HUD artifact at {x},{y}: {pixel:?}, expected {expected}"
-                        );
-                    }
-                }
-                for x in (6. * scale) as u32..(50. * scale) as u32 {
-                    let pixel = image.get_pixel(x, (3.5 * scale) as u32).0;
+                let px = |x: f32| (x * scale) as u32;
+                let check = |x, y, level: u8, case: &str| -> Result<()> {
+                    let pixel = image.get_pixel(x, y).0;
                     anyhow::ensure!(
-                        pixel[..3].iter().all(|v| v.abs_diff(expected) <= 1),
-                        "{mode:?}, opacity={opacity}: linear atlas bleed at {x} (scale {scale}): {pixel:?}, expected {expected}"
+                        pixel[..3].iter().all(|v| v.abs_diff(level) <= 1),
+                        "{mode:?}, {size:?}, opacity={opacity}: {case} at {x},{y}: {pixel:?}, expected {level}"
                     );
+                    Ok(())
+                };
+                for (case, rows, end) in [
+                    ("dialogue slice seam", px(6.)..px(38.), px(58.)),
+                    (
+                        "tiled HUD artifact",
+                        (1.5 * scale).ceil() as u32..px(3.),
+                        px(58.),
+                    ),
+                    ("linear atlas bleed", px(3.5)..px(3.5) + 1, px(50.)),
+                ] {
+                    for y in rows {
+                        for x in px(6.)..end {
+                            check(x, y, expected, case)?;
+                        }
+                    }
                 }
                 if opacity == 1. {
-                    // Half-resolution replacements need a larger normalized
-                    // guard. Both ordinary and flipped cells must stay white.
-                    for x in (4. * scale) as u32..(48. * scale) as u32 {
-                        let pixel = image.get_pixel(x, (39. * scale) as u32).0;
-                        anyhow::ensure!(
-                            pixel[..3].iter().all(|v| *v >= 254),
-                            "{mode:?}, {size:?}: half-resolution atlas bleed at {x}: {pixel:?}"
-                        );
+                    // Both ordinary and flipped half-resolution cells must stay white.
+                    for x in px(4.)..px(48.) {
+                        check(x, px(39.), 255, "half-resolution atlas bleed")?;
                     }
                     if size.x == 160 {
-                        // At 2.5x the first covered pixel lies before the
-                        // doubled image's first texel center, so it clamps to
-                        // the black edge texel, including with flipped UVs.
+                        // At 2.5x the doubled image must clamp to its black edge
+                        // texel before the first texel center, including with flipped UVs.
                         for x in [4., 26.] {
-                            let pixel = image.get_pixel((x * scale) as u32, (41. * scale) as u32).0;
-                            anyhow::ensure!(
-                                pixel[..3].iter().all(|v| *v <= 1),
-                                "{mode:?}: doubled atlas lost its edge texel at {x}: {pixel:?}"
-                            );
+                            check(px(x), px(41.), 0, "doubled atlas lost its edge texel")?;
                         }
                     }
                 }
                 if mode == AntiAliasing::Off {
-                    baseline = Some(image.clone());
+                    baseline = Some(image);
                 } else {
                     let reference = baseline.as_ref().unwrap();
-                    for y in (44. * scale) as u32 + 1..size.y - 1 {
-                        for x in (6. * scale) as u32..(58. * scale) as u32 {
+                    for y in px(44.) + 1..size.y - 1 {
+                        for x in px(6.)..px(58.) {
                             anyhow::ensure!(
                                 image.get_pixel(x, y) == reference.get_pixel(x, y),
                                 "{mode:?}: AA changed pixel-center text sampling at {x},{y}"

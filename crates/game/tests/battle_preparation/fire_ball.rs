@@ -4,7 +4,7 @@ use resonance_battle::{ContactSource, Cue};
 #[test]
 #[ignore = "requires current party, encounter and audio publications; CPU only"]
 fn prepared_genis_cast_pays_once_and_releases_a_damaging_volley() -> Result<()> {
-    let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     let mut party = fixture.party(&[1, 3, 2])?;
     party.settings.battle_controls = [1, 1, 1, 0];
     let (_, prepared) = fixture.prepare(&party)?;

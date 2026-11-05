@@ -8,8 +8,7 @@ pub const PATH: &str = "bindings/portraits.jsonc";
 pub const TRACKS: &str = "bindings/portrait-tracks.jsonc";
 pub type Key = crate::resources::Key<Document>;
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Document {
     /// Native timelines index these directly. Authored tracks use their names.
     pub images: Vec<Cutout>,
@@ -17,8 +16,7 @@ pub struct Document {
     pub tracks: BTreeMap<String, NamedTrack>,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Cutout {
     pub name: String,
     #[asset_schema(as = "crate::media::links::ImageFile")]
@@ -26,33 +24,27 @@ pub struct Cutout {
     pub size: [u32; 2],
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct NamedTrack {
     #[serde(default)]
     pub repeat: bool,
     pub frames: Vec<NamedFrame>,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct NamedFrame {
     pub duration_ticks: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<Layer>,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Layer {
     pub image: String,
     pub position: [i16; 2],
 }
 
 impl Resource for Document {
-    const FAMILY: &'static str = "portrait";
-    const ROOT: &'static str = "portraits";
-    const ENTRY: &'static str = "portrait.jsonc";
+    resource_paths!("portrait", "portraits");
     fn validate(&self) -> Result<()> {
         let base = self.images.first().context("portrait needs a base image")?;
         let mut images = BTreeMap::new();

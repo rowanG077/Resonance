@@ -7,39 +7,93 @@ use resonance_content::animation::{FRAME_HZ, Motion, Transform as PoseTransform}
 /// Indexed model bindings retain separate transforms for body, outline and instances.
 #[derive(Default)]
 pub(super) struct Binding(pub Vec<(Entity, Transform)>);
-impl Binding {
-    /// Sample each track once at each endpoint; retained storage is reused after warmup.
-    pub fn sample_endpoints(
-        &self,
-        from: (&Motion, f32),
-        to: (&Motion, f32),
-        output: &mut Vec<crate::sparse_animation::affine::PoseEndpoint>,
-    ) -> Result<()> {
+/// Retain local animation endpoints once per source revision. The binding is
+/// the sole owner of entity IDs; local clips need no world-space override tags.
+pub(super) struct Clip<K> {
+    pub binding: Binding,
+    pub key: Option<K>,
+    pairs: Vec<affine::PosePair>,
+}
+
+impl<K> Default for Clip<K> {
+    fn default() -> Self {
+        Self {
+            binding: default(),
+            key: None,
+            pairs: Vec::new(),
+        }
+    }
+}
+
+impl<K: PartialEq> Clip<K> {
+    pub fn sample<'a>(
+        &mut self,
+        key: K,
+        endpoints: impl FnOnce() -> [(&'a Motion, f32); 2],
+    ) -> Result<bool> {
+        if self.key.as_ref() == Some(&key) {
+            return Ok(false);
+        }
+        let [from, to] = endpoints();
         ensure!(
-            [from.1, to.1]
-                .into_iter()
-                .all(|seconds| seconds.is_finite() && seconds >= 0.),
+            [from.1, to.1].into_iter().all(|t| t.is_finite() && t >= 0.),
             "invalid animation endpoint time"
         );
-        output.clear();
-        output.extend(self.0.iter().map(|&(entity, rest)| affine::PoseEndpoint {
-            entity,
-            poses: affine::PosePair::new(rest.into(), rest.into()),
-            space: affine::PoseSpace::Local,
-        }));
-        for (next, (motion, seconds)) in [(false, from), (true, to)] {
-            self.sample_tracks(motion, seconds * FRAME_HZ, |index, pose| {
-                if next {
-                    output[index].poses.to = pose;
-                } else {
-                    output[index].poses.from = pose;
+        self.key = None;
+        self.pairs.clear();
+        self.pairs.extend(
+            self.binding
+                .0
+                .iter()
+                .map(|&(_, rest)| affine::PosePair::new(rest.into(), rest.into())),
+        );
+        let same = std::ptr::eq(from.0, to.0) && from.1 == to.1;
+        self.binding
+            .sample_tracks(from.0, from.1 * FRAME_HZ, |i, pose| {
+                self.pairs[i].from = pose;
+                if same {
+                    self.pairs[i].to = pose;
                 }
             })?;
+        if !same {
+            self.binding
+                .sample_tracks(to.0, to.1 * FRAME_HZ, |i, pose| self.pairs[i].to = pose)?;
+            for pair in &mut self.pairs {
+                *pair = affine::PosePair::new(pair.from, pair.to);
+            }
         }
-        for endpoint in output {
-            endpoint.poses = affine::PosePair::new(endpoint.poses.from, endpoint.poses.to);
+        self.key = Some(key);
+        Ok(true)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Entity, &affine::PosePair)> {
+        self.binding
+            .0
+            .iter()
+            .map(|&(entity, _)| entity)
+            .zip(&self.pairs)
+    }
+
+    pub fn apply(
+        &self,
+        alpha: f32,
+        nodes: &mut Query<&mut Transform>,
+        affine: &mut affine::Locals,
+    ) {
+        for (entity, pair) in self.iter() {
+            if let Ok(mut transform) = nodes.get_mut(entity) {
+                affine.replace_for_render(entity, &mut transform, pair.sample(alpha));
+            }
         }
-        Ok(())
+    }
+}
+
+impl Binding {
+    pub fn clip<K>(self) -> Clip<K> {
+        Clip {
+            binding: self,
+            ..default()
+        }
     }
 
     /// Start with the rest pose, then write each indexed track exactly once.
@@ -79,42 +133,6 @@ impl Binding {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    pub fn new(
-        root: Entity,
-        bone_count: usize,
-        children: &Query<&Children>,
-        nodes: &Query<(&Transform, &bevy::gltf::GltfExtras)>,
-    ) -> Result<Self> {
-        let mut bones = vec![None; bone_count];
-        for entity in children.iter_descendants(root) {
-            let Ok((rest, extras)) = nodes.get(entity) else {
-                continue;
-            };
-            let extras: serde_json::Value = serde_json::from_str(&extras.value)?;
-            let Some(index) = extras.get("resonance_bone") else {
-                continue;
-            };
-            let index = index.as_u64().context("invalid cooked bone index")? as usize;
-            let bone = bones
-                .get_mut(index)
-                .context("cooked bone index exceeds skeleton")?;
-            ensure!(
-                bone.replace((entity, *rest)).is_none(),
-                "duplicate cooked bone index"
-            );
-        }
-        Ok(Self(
-            bones
-                .into_iter()
-                .enumerate()
-                .map(|(index, bone)| {
-                    bone.with_context(|| format!("missing cooked animation bone {index}"))
-                })
-                .collect::<Result<_>>()?,
-        ))
-    }
 }
 
 pub(super) fn sample_track(
@@ -127,14 +145,13 @@ pub(super) fn sample_track(
         rotation: rest.rotation.to_array(),
         scale: rest.scale.to_array(),
     };
-    Ok(if track.is_affine() {
-        affine::Pose::Affine(bevy::math::Affine3A::from_mat4(Mat4::from_cols_array_2d(
-            &track.sample_matrix(frame, bind)?,
-        )))
+    use resonance_content::animation::pose::LocalPose;
+    let pose = if track.is_affine() {
+        LocalPose::Affine(track.sample_matrix(frame, bind)?)
     } else {
-        let pose = track.sample(frame, bind)?;
-        resonance_content::animation::pose::LocalPose::Trs(pose).into()
-    })
+        LocalPose::Trs(track.sample(frame, bind)?)
+    };
+    Ok(pose.into())
 }
 
 #[cfg(test)]
@@ -174,7 +191,7 @@ mod tests {
     #[test]
     fn indexed_binding_keeps_distinct_bones_with_repeated_names() {
         let mut world = World::new();
-        let root = world.spawn_empty().id();
+        let root = world.spawn(Transform::IDENTITY).id();
         let bones: Vec<_> = [1, 0]
             .into_iter()
             .map(|index| {
@@ -190,19 +207,14 @@ mod tests {
                     .id()
             })
             .collect();
-        let bound = world
-            .run_system_once(
-                move |children: Query<&Children>,
-                      nodes: Query<(&Transform, &bevy::gltf::GltfExtras)>| {
-                    Binding::new(root, 2, &children, &nodes)
-                        .unwrap()
-                        .0
-                        .into_iter()
-                        .map(|(entity, _)| entity)
-                        .collect::<Vec<_>>()
-                },
-            )
-            .unwrap();
+        let instance = crate::model_asset::Instance::skeleton(&world, root).unwrap();
+        let bound: Vec<_> = instance
+            .binding(2)
+            .unwrap()
+            .0
+            .iter()
+            .map(|&(e, _)| e)
+            .collect();
         assert_eq!(bound, [bones[1], bones[0]]);
     }
 
@@ -250,21 +262,12 @@ mod tests {
         let bone = world
             .spawn(Transform::from_xyz(99., 99., 99.).with_scale(Vec3::splat(5.)))
             .id();
-        let binding = Binding(vec![(bone, Transform::IDENTITY)]);
+        let mut clip = Binding(vec![(bone, Transform::IDENTITY)]).clip();
         world
             .run_system_once(move |mut nodes: Query<&mut Transform>| {
-                let mut endpoints = Vec::new();
-                binding
-                    .sample_endpoints(
-                        (&motion, 0.125 / FRAME_HZ),
-                        (&motion, 0.125 / FRAME_HZ),
-                        &mut endpoints,
-                    )
+                clip.sample((), || [(&motion, 0.125 / FRAME_HZ); 2])
                     .unwrap();
-                let mut affine = affine::Locals::default();
-                for endpoint in endpoints {
-                    endpoint.apply(0., &mut nodes, &mut affine);
-                }
+                clip.apply(0., &mut nodes, &mut affine::Locals::default());
             })
             .unwrap();
         let actual = world.get::<Transform>(bone).unwrap();

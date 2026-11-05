@@ -12,12 +12,10 @@ struct Trace {
 }
 
 fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
-    let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     let mut party = fixture.party(&[4, 1])?;
     party.settings.battle_controls = [1; 4];
-    let index = party
-        .member_index(&party.formation[0])
-        .map_err(anyhow::Error::msg)?;
+    let index = formation_index(&party, 0)?;
     // Learn First Aid up front so the first cast cannot turn into a free learning cast.
     party
         .raise_level(&fixture.session, index, 1, None, || 0)

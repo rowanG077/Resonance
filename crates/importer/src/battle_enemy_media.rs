@@ -1,5 +1,4 @@
 //! Enemy preview animation bindings.
-use crate::dol;
 use anyhow::{Result, ensure};
 use resonance_content::{
     TextureAnimation, model_behavior::ModelBehaviorBinding, model_preview::PreviewPart,
@@ -38,22 +37,7 @@ pub fn preview_behavior(id: MonsterId) -> Result<Option<ModelBehaviorBinding>> {
 }
 
 pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
-    let start = dol::u32(package, field)? as usize;
-    if start == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        start >= 0x1e8 && start < package.len(),
-        "invalid enemy member"
-    );
-    let mut end = package.len();
-    for at in (0x18..0x1e8).step_by(4) {
-        let other = dol::u32(package, at)? as usize;
-        if other > start && other < end {
-            end = other;
-        }
-    }
-    Ok(Some(&package[start..end]))
+    crate::native_archive::battle_member(package, field, 0x18..0x1e8, "invalid enemy member")
 }
 
 pub fn animate_enemy_textures(parts: &mut [PreviewPart], settings: &[u8; 8]) -> Result<()> {

@@ -1,7 +1,7 @@
 //! Page, text-reveal, and input behavior shared by live UI and silent records.
 use anyhow::{Result, ensure};
 use resonance_events::{
-    AudioCommand, Operation,
+    AudioCommand, GameWorld, Operation,
     dialogue::{Choice, Dialogue, DialogueStatus, ResolvedMessage, TextToken, flags},
 };
 use std::{
@@ -383,44 +383,56 @@ impl DialoguePlayer {
     }
 }
 
-/// Advance scene-owned notices through the ordinary text reveal and close rules.
-pub fn step_requests(
-    world: &mut resonance_events::GameWorld,
-    players: &mut std::collections::BTreeMap<u8, DialoguePlayer>,
-    confirm: bool,
-    accelerate: bool,
+// Only field playback waits for an opening actor and receives real voice timing.
+pub(crate) fn sync_requests(
+    world: &GameWorld,
+    players: &mut BTreeMap<u8, DialoguePlayer>,
+    field_feedback: Option<bool>,
 ) -> Result<()> {
-    players.retain(|slot, p| {
+    players.retain(|slot, player| {
         world
             .dialogue
             .get(slot)
-            .is_some_and(|d| d.operation.id() == p.operation.id())
+            .is_some_and(|request| request.operation.id() == player.operation.id())
     });
-    let mut focus = None;
+    let delay = world
+        .party
+        .as_ref()
+        .map_or(3, |p| u16::from(p.settings.preferences.message_speed));
     for (&slot, request) in &world.dialogue {
-        let pending = request.operation.is_pending();
-        if pending && !players.contains_key(&slot) {
-            players.insert(
-                slot,
-                DialoguePlayer::new(
-                    request,
-                    world
-                        .party
-                        .as_ref()
-                        .map_or(3, |p| u16::from(p.settings.preferences.message_speed)),
-                )?,
-            );
-        }
         if let Some(player) = players.get_mut(&slot) {
             player.sync_flags(request);
-            let waiting_for_timeout = request.flags & flags::TIMED != 0
-                && player.page + 1 == player.pages.len()
-                && player.fully_revealed();
-            if focus.is_none() && pending && !player.persistent && !waiting_for_timeout {
-                focus = Some(slot);
+        } else if request.operation.is_pending()
+            && (field_feedback.is_none() || request.opening_actor.is_none())
+        {
+            let mut player = DialoguePlayer::new(request, delay)?;
+            if let Some(feedback) = field_feedback {
+                player = player
+                    .with_voice_durations(world.voice_durations.clone())
+                    .with_voice_feedback(feedback);
             }
+            players.insert(slot, player);
         }
     }
+    Ok(())
+}
+
+/// Advance scene-owned notices through the ordinary text reveal and close rules.
+pub fn step_requests(
+    world: &mut GameWorld,
+    players: &mut BTreeMap<u8, DialoguePlayer>,
+    confirm: bool,
+    accelerate: bool,
+) -> Result<()> {
+    sync_requests(world, players, None)?;
+    let focus = players.iter().find_map(|(&slot, player)| {
+        let request = &world.dialogue[&slot];
+        let waiting_for_timeout = request.flags & flags::TIMED != 0
+            && player.page + 1 == player.pages.len()
+            && player.fully_revealed();
+        (request.operation.is_pending() && !player.persistent && !waiting_for_timeout)
+            .then_some(slot)
+    });
     for (&slot, player) in players.iter_mut() {
         world.audio_commands.extend(player.step_with_choice(
             confirm && focus == Some(slot),
@@ -435,7 +447,7 @@ pub fn step_requests(
 /// Instant notices created during a script update must be drawable that frame.
 /// Existing players keep their clocks; only newly replaced requests are stepped.
 pub(crate) fn refresh_instant_requests(
-    world: &mut resonance_events::GameWorld,
+    world: &mut GameWorld,
     players: &mut BTreeMap<u8, DialoguePlayer>,
     voice_feedback: bool,
 ) -> Result<()> {
@@ -467,7 +479,7 @@ pub(crate) fn refresh_instant_requests(
 }
 
 pub(crate) fn publish_field_audio(
-    world: &mut resonance_events::GameWorld,
+    world: &mut GameWorld,
     commands: impl IntoIterator<Item = AudioCommand>,
 ) {
     for command in commands {
@@ -477,7 +489,7 @@ pub(crate) fn publish_field_audio(
                 completion,
             } => {
                 world.voice = Some(resonance_events::VoicePlayback {
-                    resource: symphonia_script_vm::NativeValue::Scalar(*resource as i32),
+                    resource: symphonia_script::vm::NativeValue::Scalar(*resource as i32),
                     completion: completion.clone(),
                     end_tick: world
                         .voice_durations
@@ -600,7 +612,42 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu_fixture as source;
+    use crate::field::tests::timeline;
+
+    fn control(opcode: u8, value: i32) -> TextToken {
+        TextToken::Control { opcode, value }
+    }
+
+    fn text(value: &str) -> TextToken {
+        TextToken::Text { text: value.into() }
+    }
+
+    fn player(body: &str, flags: u16) -> (DialoguePlayer, GameWorld) {
+        let mut world = GameWorld::default();
+        let message = ResolvedMessage {
+            tokens: vec![control(9, 7), text(body)],
+        };
+        world.show_notice(message, flags).unwrap();
+        let player = DialoguePlayer::new(&world.dialogue[&0], 1).unwrap();
+        (player, world)
+    }
+
+    impl DialoguePlayer {
+        fn confirm_quietly(&mut self, accelerate: bool) -> Result<()> {
+            let sound = self.step(true, accelerate)?;
+            anyhow::ensure!(sound.is_empty(), "unexpected audio {sound:?}");
+            Ok(())
+        }
+
+        fn confirm_stops_voice(&mut self) -> Result<()> {
+            let sound = self.step(true, false)?;
+            anyhow::ensure!(
+                matches!(sound.as_slice(), [AudioCommand::StopVoice]),
+                "expected StopVoice, got {sound:?}"
+            );
+            Ok(())
+        }
+    }
 
     #[test]
     fn flashing_text_animates_as_a_run_and_respects_color_resets() {
@@ -622,97 +669,28 @@ mod tests {
         let first_color = player.current().glyphs[5].color;
         player.step(false, false).unwrap();
         assert_ne!(player.current().glyphs[5].color, first_color);
-        assert!(
-            player.current().glyphs[..5]
-                .iter()
-                .all(|g| g.color == [255; 3])
-        );
-        let title = &player.current().glyphs[5..];
+        let glyphs = &player.current().glyphs;
+        assert!(glyphs[..5].iter().all(|g| g.color == [255; 3]));
+        let title = &glyphs[5..];
         assert!(title.iter().all(|g| g.color == title[0].color));
         player.step(true, false).unwrap();
         assert_eq!(player.page, 1);
         player.step(false, false).unwrap();
-        let more = &player.current().glyphs[..4];
+        let glyphs = &player.current().glyphs;
+        let more = &glyphs[..4];
         assert!(more.iter().all(|g| g.flashing && g.color == more[0].color));
-        assert!(
-            player.current().glyphs[4..7]
-                .iter()
-                .all(|g| g.color == [255, 0, 0])
-        );
-        assert!(
-            player.current().glyphs[7..]
-                .iter()
-                .all(|g| g.color == [255; 3])
-        );
+        assert!(glyphs[4..7].iter().all(|g| g.color == [255, 0, 0]));
+        assert!(glyphs[7..].iter().all(|g| g.color == [255; 3]));
     }
 
     #[test]
     fn text_speed_controls_can_restore_the_default_or_disable_delay() {
         for (value, expected) in [(255, 2), (128, 0), (0, 0), (127, 127)] {
             let message = ResolvedMessage {
-                tokens: vec![
-                    TextToken::Control { opcode: 2, value },
-                    TextToken::Text { text: "A".into() },
-                ],
+                tokens: vec![control(2, value), text("A")],
             };
             assert_eq!(pages(&message, 2).unwrap()[0].glyphs[0].delay, expected);
         }
-    }
-    fn player(text: &str, flags: u16) -> (DialoguePlayer, resonance_events::EventRuntime) {
-        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
-            std::sync::OnceLock::new();
-        let library = SOURCE
-            .get_or_init(|| {
-                source::library_with(|root| {
-                    source::write(
-                        root,
-                        "movies/dialogue/movie.jsonc",
-                        &serde_json::json!({"file":"movies/dialogue/movie.m1v","audio":"movies/dialogue/audio.flac"}),
-                    )?;
-                    source::write(
-                        root,
-                        "bindings/movies.jsonc",
-                        &serde_json::json!({"1":"movies/dialogue"}),
-                    )
-                })
-                .unwrap()
-                .1
-            })
-            .clone();
-        let bytes = [4u16, 0, 0, 0, 1, 0x3000, 0x4000, 0x2054, 0x20ff]
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>();
-        let resources = resonance_events::ResourceLibrary {
-            library: Some(library),
-            ..Default::default()
-        };
-        let events = resonance_events::EventRuntime::new(
-            Arc::new(symphonia_script::Program::decode(&bytes).unwrap()),
-            Arc::new(resources),
-        )
-        .unwrap();
-        let dialogue = Dialogue {
-            operation: events.world.movie.as_ref().unwrap().operation.clone(),
-            status: DialogueStatus::Waiting,
-            speaker: ResolvedMessage { tokens: vec![] },
-            body: ResolvedMessage {
-                tokens: vec![
-                    TextToken::Control {
-                        opcode: 9,
-                        value: 7,
-                    },
-                    TextToken::Text { text: text.into() },
-                ],
-            },
-            anchor: resonance_events::dialogue::DialogueAnchor::Screen([0., 0.]),
-            speaker_actor: None,
-            opening_actor: None,
-            flags,
-            dimensions: None,
-            height_offset: 0,
-        };
-        (DialoguePlayer::new(&dialogue, 1).unwrap(), events)
     }
     #[test]
     fn staggered_customer_orders_close_on_separate_timers() {
@@ -746,12 +724,12 @@ mod tests {
     }
     #[test]
     fn timed_notice_releases_shared_focus_on_its_revealed_final_page() {
-        let mut world = resonance_events::GameWorld::default();
-        for (text, style) in [("A\u{c}B", flags::TIMED), ("C", 0)] {
+        let mut world = GameWorld::default();
+        for (body, style) in [("A\u{c}B", flags::TIMED), ("C", 0)] {
             world
                 .show_notice(
                     ResolvedMessage {
-                        tokens: vec![TextToken::Text { text: text.into() }],
+                        tokens: vec![text(body)],
                     },
                     flags::INSTANT | style,
                 )
@@ -784,67 +762,47 @@ mod tests {
         ));
         assert_eq!(player.visible, 1);
         assert!(player.is_talking());
-        player.step(false, false).unwrap();
-        for _ in 0..8 {
-            player.step(false, false).unwrap();
+        // The dismissal update draws the page, the operation completes four ticks later.
+        timeline! {
+            9, player.step(false, false);
+            1, player.confirm_stops_voice() => [player.window_visible(), !player.is_talking()];
+            3, player.step(true, false), each [
+                !player.window_visible(), !player.closed, player.operation.is_pending()
+            ];
+            1, player.step(false, false) => [player.closed, player.operation.progress().outcome.is_some()];
         }
-        assert!(matches!(
-            player.step(true, false).unwrap().as_slice(),
-            [AudioCommand::StopVoice]
-        ));
-        assert!(
-            player.window_visible(),
-            "dismissal update still draws the page"
-        );
-        assert!(!player.is_talking());
-        for _ in 0..3 {
-            player.step(true, false).unwrap();
-            assert!(!player.window_visible());
-            assert!(!player.closed);
-            assert!(player.operation.is_pending());
-        }
-        player.step(false, false).unwrap();
-        assert!(player.closed);
-        assert!(player.operation.progress().outcome.is_some());
     }
+
     #[test]
     fn final_glyph_accepts_confirm_on_its_last_fade_update() {
         let (mut player, _scope) = player("A", 0);
-        for _ in 0..6 {
-            player.step(false, false).unwrap();
+        timeline! {
+            6, player.step(false, false) => [
+                player.visible => 1, player.operation.progress().ready, player.glyph_alpha(0) => 0
+            ];
         }
-        assert_eq!(player.visible, 1);
-        assert!(player.operation.progress().ready);
-        assert_eq!(player.glyph_alpha(0), 0);
         for alpha in [32, 64, 96, 128, 160, 192] {
             player.step(true, false).unwrap();
             assert_eq!(player.glyph_alpha(0), alpha);
             assert!(player.window_visible());
             assert!(!player.accepts_input());
         }
-        assert!(matches!(
-            player.step(true, false).unwrap().as_slice(),
-            [AudioCommand::StopVoice]
-        ));
-        assert_eq!(player.glyph_alpha(0), 224);
-        assert!(player.window_visible());
-        assert!(!player.is_talking());
+        timeline! {
+            1, player.confirm_stops_voice() => [
+                player.glyph_alpha(0) => 224, player.window_visible(), !player.is_talking()
+            ];
+        }
     }
+
     #[test]
     fn speaker_moves_mouth_through_reveal_and_voice_then_stops() {
         let (player, _scope) = player("AB", flags::INSTANT);
         let mut player = player.with_voice_durations(Arc::new([(7, 10)].into()));
         assert!(player.is_talking());
-        for _ in 0..10 {
-            player.step(false, false).unwrap();
-            assert!(player.is_talking(), "voice outlasts text reveal");
+        timeline! {
+            10, player.step(false, false), each [player.is_talking()];
+            1, player.step(false, false) => [!player.is_talking(), !player.closed];
         }
-        player.step(false, false).unwrap();
-        assert!(!player.is_talking());
-        assert!(
-            !player.closed,
-            "mouth closes while the finished page stays open"
-        );
     }
 
     #[test]
@@ -854,84 +812,61 @@ mod tests {
         while !player.fully_revealed() {
             player.step(false, false).unwrap();
         }
-        for _ in 0..6 {
-            player.step(false, false).unwrap();
-            assert_eq!(player.page, 0);
+        timeline! {
+            6, player.step(false, false), each [player.page => 0] => [!player.operation.progress().ready];
+            1, player.step(false, false) => [player.page => 1, !player.operation.progress().ready];
+            2, player.step(false, false) => [
+                player.operation.progress().ready, player.is_talking(), !player.closed
+            ];
         }
-        assert!(!player.operation.progress().ready);
-        player.step(false, false).unwrap();
-        assert_eq!(player.page, 1);
-        assert!(!player.operation.progress().ready);
-        player.step(false, false).unwrap();
-        player.step(false, false).unwrap();
-        assert!(player.operation.progress().ready);
-        assert!(player.is_talking());
-        assert!(
-            !player.closed,
-            "persistent text remains until its script closes it"
-        );
     }
+
     #[test]
     fn confirm_waits_for_revealed_text_then_can_interrupt_an_unfinished_voice() {
         let (player, _scope) = player("ABCDE\u{c}F", 0);
         let mut player = player.with_voice_durations(Arc::new([(7, 100)].into()));
-        for _ in 0..6 {
-            player.step(false, false).unwrap();
+        timeline! {
+            6, player.step(false, false) => [player.visible => 1];
+            1, player.confirm_quietly(true) => [
+                (player.page, player.visible) => (0, 2), player.glyph_alpha(1) => 0
+            ];
         }
-        assert_eq!(player.visible, 1);
-        assert!(player.step(true, true).unwrap().is_empty());
-        assert_eq!((player.page, player.visible), (0, 2));
-        assert_eq!(player.glyph_alpha(1), 0);
         while !player.fully_revealed() {
             player.step(false, true).unwrap();
         }
         assert!(!player.operation.progress().ready);
-        for _ in 0..6 {
-            assert!(player.step(true, true).unwrap().is_empty());
-            assert_eq!(player.page, 0, "confirmation waits for glyph opacity");
+        // Confirmation waits for opaque glyphs. Holding it never changes the page.
+        timeline! {
+            6, player.confirm_quietly(true), each [player.page => 0] => [
+                !player.voice_finished(), player.is_talking()
+            ];
+            1, player.step(false, true) => [player.page => 0];
+            1, player.step(true, true) => [(player.page, player.visible) => (1, 0)];
+            1, player.step(true, false) => [player.visible => 1, !player.voice_finished()];
+            6, player.confirm_quietly(false), each [player.phase => WindowPhase::Text] => [
+                player.operation.progress().ready, !player.voice_finished()
+            ];
+            1, player.confirm_stops_voice() => [!player.is_talking()];
+            4, player.step(false, false) => [player.closed, player.operation.progress().outcome.is_some()];
         }
-        assert!(!player.voice_finished());
-        assert!(player.is_talking());
-        player.step(false, true).unwrap();
-        assert_eq!(player.page, 0, "holding confirm must not advance the page");
-        player.step(true, true).unwrap();
-        assert_eq!((player.page, player.visible), (1, 0));
-        player.step(true, false).unwrap();
-        assert_eq!(player.visible, 1);
-        assert!(!player.voice_finished());
-        for _ in 0..6 {
-            assert!(player.step(true, false).unwrap().is_empty());
-            assert_eq!(player.phase, WindowPhase::Text);
-        }
-        assert!(player.operation.progress().ready);
-        assert!(!player.voice_finished());
-        assert!(matches!(
-            player.step(true, false).unwrap().as_slice(),
-            [AudioCommand::StopVoice]
-        ));
-        assert!(!player.is_talking());
-        for _ in 0..4 {
-            player.step(false, false).unwrap();
-        }
-        assert!(player.closed);
-        assert!(player.operation.progress().outcome.is_some());
     }
+
     #[test]
     fn held_accept_accelerates_new_glyphs_without_skipping_a_pending_delay() {
         let (mut player, _scope) = player("ABCDE\u{c}F", flags::INSTANT);
         for glyph in &mut player.pages[0].glyphs {
             glyph.delay = 3;
         }
-        player.step(false, false).unwrap();
-        assert_eq!((player.visible, player.delay), (1, 2));
-        player.step(false, true).unwrap();
-        assert_eq!((player.visible, player.delay), (1, 1));
-        player.step(false, true).unwrap();
-        assert_eq!((player.visible, player.delay), (1, 0));
-        player.step(false, true).unwrap();
-        assert_eq!((player.visible, player.delay), (2, 0));
-        player.step(false, false).unwrap();
-        assert_eq!((player.visible, player.delay), (3, 2));
+        for (held, expected) in [
+            (false, (1, 2)),
+            (true, (1, 1)),
+            (true, (1, 0)),
+            (true, (2, 0)),
+            (false, (3, 2)),
+        ] {
+            player.step(false, held).unwrap();
+            assert_eq!((player.visible, player.delay), expected);
+        }
         while !player.fully_revealed() {
             player.step(false, true).unwrap();
         }
@@ -953,35 +888,14 @@ mod tests {
     fn page_breaks_preserve_voice_boundaries_color_and_speed() {
         let message = ResolvedMessage {
             tokens: vec![
-                TextToken::Control {
-                    opcode: 9,
-                    value: 0xa0000,
-                },
-                TextToken::Text {
-                    text: "Hello\nLloyd!\u{c}".into(),
-                },
-                TextToken::Control {
-                    opcode: 3,
-                    value: 2,
-                },
-                TextToken::Control {
-                    opcode: 2,
-                    value: 0,
-                },
-                TextToken::Control {
-                    opcode: 9,
-                    value: 0xa0001,
-                },
-                TextToken::Text {
-                    text: "Wake".into(),
-                },
-                TextToken::Control {
-                    opcode: 3,
-                    value: 2,
-                },
-                TextToken::Text {
-                    text: " up!".into(),
-                },
+                control(9, 0xa0000),
+                text("Hello\nLloyd!\u{c}"),
+                control(3, 2),
+                control(2, 0),
+                control(9, 0xa0001),
+                text("Wake"),
+                control(3, 2),
+                text(" up!"),
             ],
         };
         let pages = pages(&message, 2).unwrap();
@@ -1002,67 +916,47 @@ mod tests {
             kana.character = character;
             assert_eq!(kana.measured_character(Some('X')), measured);
         }
-        assert_eq!(
-            pages[0]
-                .glyphs
-                .iter()
-                .find(|g| g.character == '\n')
-                .unwrap()
-                .delay,
-            0
-        );
+        let newline = pages[0]
+            .glyphs
+            .iter()
+            .find(|g| g.character == '\n')
+            .unwrap();
+        assert_eq!(newline.delay, 0);
         let (mut player, _scope) = player("\nA\n\nB\n", 0);
         for glyph in &mut player.pages[0].glyphs {
             if glyph.character != '\n' {
                 glyph.delay = 3;
             }
         }
-        for _ in 0..6 {
-            player.step(false, false).unwrap();
+        // Line breaks reveal with the preceding glyph and preserve its remaining delay.
+        timeline! {
+            6, player.step(false, false) => [player.visible => 4];
+            2, player.step(false, false), each [player.visible => 4];
+            1, player.step(false, false) => [
+                player.fully_revealed(), player.glyph_alpha(4) => 0, player.glyph_alpha(5) => 255
+            ];
+            6, player.step(true, false), each [player.phase => WindowPhase::Text];
+            1, player.step(true, false) => [player.glyph_alpha(4) => 224, player.phase => WindowPhase::Closing(0)];
         }
-        assert_eq!(
-            player.visible, 4,
-            "line breaks parse with the preceding glyph"
-        );
-        for _ in 0..2 {
-            player.step(false, false).unwrap();
-            assert_eq!(
-                player.visible, 4,
-                "line breaks preserve the pending glyph delay"
-            );
-        }
-        player.step(false, false).unwrap();
-        assert!(player.fully_revealed());
-        assert_eq!(player.glyph_alpha(4), 0);
-        assert_eq!(player.glyph_alpha(5), 255);
-        for _ in 0..6 {
-            player.step(true, false).unwrap();
-            assert_eq!(player.phase, WindowPhase::Text);
-        }
-        player.step(true, false).unwrap();
-        assert_eq!(player.glyph_alpha(4), 224);
-        assert_eq!(player.phase, WindowPhase::Closing(0));
     }
+
     #[test]
     fn playback_acknowledgement_outlives_nominal_voice_duration() {
         let (player, _scope) = player("AB", flags::INSTANT);
         let mut player = player
             .with_voice_durations(Arc::new([(7, 2)].into()))
             .with_voice_feedback(true);
-        for _ in 0..100 {
-            player.step(false, false).unwrap();
+        timeline! {
+            100, player.step(false, false) => [
+                !player.voice_finished(), player.operation.progress().ready, player.is_talking()
+            ];
         }
-        assert!(!player.voice_finished());
-        assert!(player.operation.progress().ready);
-        assert!(player.is_talking());
-        player
-            .voice_completion
-            .as_ref()
-            .unwrap()
-            .store(true, Ordering::Release);
-        player.step(false, false).unwrap();
-        assert!(player.voice_finished());
-        assert!(player.operation.progress().ready);
-        assert!(!player.is_talking());
+        let completion = player.voice_completion.as_ref().unwrap();
+        completion.store(true, Ordering::Release);
+        timeline! {
+            1, player.step(false, false) => [
+                player.voice_finished(), player.operation.progress().ready, !player.is_talking()
+            ];
+        }
     }
 }

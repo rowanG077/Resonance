@@ -7,7 +7,7 @@ use crate::{
     diagnostics::Diagnostics,
     library::Snapshot,
     media::Reader,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
+    preparation::JSON_LIMIT,
 };
 
 pub const TECHNIQUES: &str = "bindings/scenes.jsonc";
@@ -146,23 +146,18 @@ pub fn capture(
     let result = prepare(definition, &path, diagnostics, snapshot.reader(cancelled));
     ensure!(!cancelled(), "battle scene preparation cancelled");
     let (scene, bank) = result?;
-    for texture in bank
+    let models = bank
         .iter()
         .flat_map(|bank| &bank.art)
         .flat_map(|art| art.models.values())
-        .flat_map(|model| &model.layers)
-        .chain(
-            scene
-                .weapon
-                .iter()
-                .flat_map(|weapon| weapon.parts.values())
-                .flat_map(|model| &model.layers),
-        )
-        .flat_map(|layer| &layer.scene.textures)
-    {
-        ensure!(!cancelled(), "battle scene preparation cancelled");
-        diagnostics.attempt(&path, snapshot.read(texture, ASSET_LIMIT))?;
-    }
-    ensure!(!cancelled(), "battle scene preparation cancelled");
+        .chain(scene.weapon.iter().flat_map(|weapon| weapon.parts.values()));
+    models::capture_textures(
+        snapshot,
+        &path,
+        models,
+        diagnostics,
+        cancelled,
+        "battle scene",
+    )?;
     Ok((scene, bank))
 }

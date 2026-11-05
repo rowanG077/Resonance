@@ -78,6 +78,13 @@ impl Prepared {
         })
     }
 
+    fn locations(&self) -> Result<Locations> {
+        Locations::new(
+            Arc::new(self.definition.landmarks.clone()),
+            self.story_rules.clone(),
+        )
+    }
+
     /// Validate the actual completion placement against its staged persistent state.
     pub fn validate_destination(
         &self,
@@ -110,17 +117,8 @@ impl Prepared {
                 .clone()
                 .context("world resume has no return position")?,
             resonance_events::SceneDestination::Landmark { key, direction } => {
-                let mut locations = Locations::new(
-                    Arc::new(self.definition.landmarks.clone()),
-                    self.story_rules.clone(),
-                )?;
-                locations.refresh(&Progress::new(
-                    &persistent.memory,
-                    party,
-                    &persistent.event_flags,
-                    &persistent.script_state,
-                    library,
-                ))?;
+                let mut locations = self.locations()?;
+                locations.refresh(&Progress::saved(persistent, party, library))?;
                 super::entry::resolve(
                     &locations,
                     &self.definition.movement,
@@ -143,18 +141,10 @@ impl Prepared {
         world: World,
         persistent: &PersistentState,
     ) -> Result<Vec<(TileCoordinate, &'a TileResources)>> {
-        let mut locations = Locations::new(
-            Arc::new(self.definition.landmarks.clone()),
-            self.story_rules.clone(),
-        )?;
+        let mut locations = self.locations()?;
         let party = persistent.party.as_ref().context("world party missing")?;
-        let progress = Progress::new(
-            &persistent.memory,
-            party,
-            &persistent.event_flags,
-            &persistent.script_state,
-            self.files.library().context("world namespace missing")?,
-        );
+        let library = self.files.library().context("world namespace missing")?;
+        let progress = Progress::saved(persistent, party, library);
         locations.refresh(&progress)?;
         let alternates = self
             .story_rules
@@ -264,17 +254,13 @@ pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::landmarks::tests::{Global, location};
+    use super::super::landmarks::tests::{Global, definitions, location};
     use super::*;
     use resonance_content::overworld::Interaction;
     #[test]
     fn destroyed_landmarks_and_story_select_only_authored_terrain_variants() {
         let selected = |world: World, story, ranch, blocked| {
-            let mut locations = Locations::new(
-                Arc::new(super::super::landmarks::tests::definitions()),
-                super::super::scripts::fixture(),
-            )
-            .unwrap();
+            let mut locations = Locations::from_test_data(definitions()).unwrap();
             if let Some(appearance) = locations.appearances.get_mut(&location(blocked)) {
                 appearance.interaction = Interaction::Blocked;
             }

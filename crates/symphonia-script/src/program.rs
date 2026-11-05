@@ -1,5 +1,12 @@
-use crate::{message::TextEncoding, scenario};
-use std::{collections::BTreeMap, sync::Arc};
+use crate::{
+    authored::{self, NativeCatalog, Type, ValueLayout},
+    message::TextEncoding,
+    scenario,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,9 +56,9 @@ pub enum Op {
     SpawnFunction(u16),
     JoinTask { results: u16 },
     ReturnValues(u16),
-    Unary(crate::authored::UnaryOp),
-    Binary(crate::authored::BinaryOp),
-    Convert(crate::authored::Conversion),
+    Unary(authored::UnaryOp),
+    Binary(authored::BinaryOp),
+    Convert(authored::Conversion),
 }
 
 /// Immutable, validated code shared by all instances of an event resource.
@@ -60,8 +67,8 @@ pub struct Program {
     entry: u32,
     events: BTreeMap<(u32, u32), u32>,
     code: Arc<BTreeMap<u32, scenario::Instruction>>,
-    authored: Option<crate::authored::Module>,
-    scenario_assets: Vec<crate::authored::AssetDeclaration>,
+    authored: Option<Arc<authored::Module>>,
+    scenario_assets: Vec<authored::AssetDeclaration>,
     messages: Arc<[crate::message::Message]>,
 }
 
@@ -157,7 +164,7 @@ impl Program {
     /// and dependency analysis. An index is local to this program, never a selector.
     pub fn link_scenario(
         bytes: &[u8],
-        assets: Vec<crate::authored::AssetDeclaration>,
+        assets: Vec<authored::AssetDeclaration>,
         offsets: &[usize],
     ) -> Result<(Self, scenario::Analysis), ProgramError> {
         Self::link_scenario_with_encoding(bytes, assets, offsets, TextEncoding::ShiftJis)
@@ -166,7 +173,7 @@ impl Program {
     /// Resolve a source table's encoding once, while linking its dialogue and assets.
     pub fn link_scenario_with_encoding(
         bytes: &[u8],
-        assets: Vec<crate::authored::AssetDeclaration>,
+        assets: Vec<authored::AssetDeclaration>,
         offsets: &[usize],
         encoding: TextEncoding,
     ) -> Result<(Self, scenario::Analysis), ProgramError> {
@@ -215,246 +222,62 @@ impl Program {
     }
 
     /// PCs in authored modules are instruction indices, independent of scenario byte offsets.
-    pub fn from_authored(module: crate::authored::Module) -> Result<Self, ProgramError> {
-        let invalid = |message: &str| ProgramError::Invalid(message.into());
-        if module.functions.is_empty() && !module.code.is_empty() {
-            return Err(invalid(
-                "authored module has instructions without functions",
-            ));
+    pub fn from_authored(module: authored::Module) -> Result<Self, ProgramError> {
+        Self::link_module(module, None)
+    }
+
+    /// The compiler supplies a checked host ABI. Register just the referenced
+    /// calls while checking the instruction stream. A raw module must instead
+    /// provide and validate its own declarations.
+    pub fn link_authored(
+        module: authored::Module,
+        host: &NativeCatalog<'_>,
+    ) -> Result<Self, ProgramError> {
+        Self::link_module(module, Some(host))
+    }
+
+    fn link_module(
+        mut module: authored::Module,
+        host: Option<&NativeCatalog<'_>>,
+    ) -> Result<Self, ProgramError> {
+        module.check_declarations()?;
+        let declared;
+        let catalog = match host {
+            Some(host) => host,
+            None => {
+                declared = NativeCatalog::new(&module.natives).map_err(ProgramError::Invalid)?;
+                &declared
+            }
+        };
+        let mut required = module.check_code(catalog)?;
+        if let Some(host) = host {
+            for ty in host.types().values() {
+                if let Type::Collection { count, get, .. } = ty {
+                    required.extend([
+                        host.get(count).unwrap().opcode,
+                        host.get(get).unwrap().opcode,
+                    ]);
+                }
+            }
+            module.natives = host
+                .declarations
+                .iter()
+                .copied()
+                .filter(|native| required.contains(&native.opcode))
+                .collect();
         }
         let entry = module.functions.first().map_or(0, |first| first.entry);
-        if let Some(managed) = &module.managed {
-            managed.graph.check().map_err(ProgramError::Invalid)?;
-            if !managed.graph.contains(managed.result) {
-                return Err(invalid("managed result references a missing type"));
-            }
-        }
-        if module.assets.iter().enumerate().any(|(index, asset)| {
-            asset.index as usize != index
-                || asset.kind.is_empty()
-                || asset.path.is_empty()
-                || asset.path.starts_with('/')
-                || asset
-                    .path
-                    .split('/')
-                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
-        }) {
-            return Err(invalid("invalid authored asset bank"));
-        }
-        if module.strings.len() > i32::MAX as usize
-            || module
-                .strings
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != module.strings.len()
-        {
-            return Err(invalid(
-                "authored strings must have unique, representable indices",
-            ));
-        }
-        let mut state_names = std::collections::BTreeSet::new();
-        let mut menu_slots = 0;
-        for state in &module.states {
-            if state.scope != crate::authored::StateScope::Persistent {
-                menu_slots += 1;
-                if menu_slots > crate::authored::VALUE_SLOT_LIMIT {
-                    return Err(invalid("too many menu state slots"));
-                }
-            }
-            if state.name.is_empty()
-                || !state_names.insert(&state.name)
-                || !state.accepts(state.initial)
-            {
-                return Err(invalid("invalid or duplicate state declaration"));
-            }
-            if let crate::authored::ValueLayout::Scalar(crate::authored::Type::Asset(kind)) =
-                state.layout
-                && !module
-                    .assets
-                    .get(state.initial as usize)
-                    .is_some_and(|asset| asset.kind == kind)
-            {
-                return Err(invalid(
-                    "persistent asset default is absent from the program bank",
-                ));
-            }
-        }
-        if let Some(screen) = &module.screen {
-            screen.validate().map_err(ProgramError::Invalid)?;
-            if !module.functions.first().is_some_and(|entry| {
-                entry.is_task
-                    && matches!(&entry.parameter_layout,
-                    crate::authored::ValueLayout::Sequence(args)
-                        if args.as_slice() == std::slice::from_ref(&screen.request.layout))
-                    && screen.result.layout.slots() == Some(usize::from(entry.results))
-            }) {
-                return Err(invalid("screen contract does not match the entry task"));
-            }
-        }
-        for (&index, interface) in &module.screen_assets {
-            if !module
-                .assets
-                .get(index as usize)
-                .is_some_and(|asset| asset.kind == crate::authored::SCREEN_KIND)
-            {
-                return Err(invalid("screen contract requires a screen asset"));
-            }
-            interface.validate().map_err(ProgramError::Invalid)?;
-        }
-        for interface in &module.screen_calls {
-            interface.validate().map_err(ProgramError::Invalid)?;
-        }
-        let valid_pc = |pc: u32| (pc as usize) < module.code.len();
-        let graph = module.managed.as_ref().map(|m| m.graph.as_ref());
-        let mut entries = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeSet::new();
-        for function in &module.functions {
-            let slots = function
-                .parameter_layout
-                .validated_slots(graph)
-                .map_err(ProgramError::Invalid)?;
-            if !valid_pc(function.entry)
-                || function.parameters > function.locals
-                || slots != Some(usize::from(function.parameters))
-                || usize::from(function.locals) > crate::authored::LOCAL_SLOT_LIMIT
-                || usize::from(function.results) > crate::authored::VALUE_SLOT_LIMIT
-                || function.parameters > 64
-                || !entries.insert(function.entry)
-                || !names.insert(&function.name)
-            {
-                return Err(invalid(
-                    "invalid, duplicate, or oversized authored function",
-                ));
-            }
-        }
-        crate::authored::validate_natives(&module.natives).map_err(ProgramError::Invalid)?;
-        let natives: std::collections::BTreeSet<_> =
-            module.natives.iter().map(|native| native.opcode).collect();
-        for (&index, template) in &module.templates {
-            use crate::authored::{MAX_MESSAGE_ARGUMENTS, MessagePart, Type};
-            let mut parameters = std::collections::BTreeSet::new();
-            if index as usize >= module.texts.len()
-                || template.parameters.len() > MAX_MESSAGE_ARGUMENTS
-                || template.parameters.iter().any(|parameter| {
-                    !matches!(parameter.ty, Type::I32 | Type::TextReference { .. })
-                        || !parameters.insert(&parameter.name)
-                })
-                || template.parts.iter().any(|part| matches!(part, MessagePart::Argument(index) if usize::from(*index) >= template.parameters.len()))
-            {
-                return Err(invalid("invalid authored message template"));
-            }
-        }
-        for (pc, op) in module.code.iter().enumerate() {
-            match *op {
-                Op::Asset(index) if (index as usize) >= module.assets.len() => {
-                    return Err(invalid("authored asset references a missing declaration"));
-                }
-                Op::Managed(op) => {
-                    use crate::managed::Instruction::*;
-                    let managed = module
-                        .managed
-                        .as_ref()
-                        .ok_or_else(|| invalid("managed instruction lacks its type graph"))?;
-                    let valid = match op {
-                        Literal(index) => (index as usize) < managed.literals.len(),
-                        Record(index) => (index as usize) < managed.records.len(),
-                        ReadPath { local, path } | WritePath { local, path } => {
-                            usize::from(local) < crate::authored::LOCAL_SLOT_LIMIT
-                                && managed.paths.get(path as usize).is_some_and(|path| {
-                                    use crate::managed::{PathStep, Selector};
-                                    path.iter().all(|step| match step {
-                                        PathStep::Project(ty) => managed.graph.contains(*ty),
-                                        PathStep::Member(Selector::Index(slot)) => {
-                                            usize::from(*slot) < crate::authored::LOCAL_SLOT_LIMIT
-                                        }
-                                        PathStep::Member(Selector::Field(_)) => true,
-                                    })
-                                })
-                        }
-                        NumericUnary { ty, .. }
-                        | NumericBinary { ty, .. }
-                        | Project(ty)
-                        | Construct(ty)
-                        | Check(ty)
-                        | Keys(ty)
-                        | VariantTag(ty) => managed.graph.contains(ty),
-                        _ => true,
-                    };
-                    if !valid {
-                        return Err(invalid("managed instruction references missing metadata"));
-                    }
-                }
-                Op::Jump(target) | Op::BranchFalseStack(target) if !valid_pc(target) => {
-                    return Err(invalid("authored jump targets missing instruction"));
-                }
-                Op::CallFunction(index) | Op::SpawnFunction(index)
-                    if usize::from(index) >= module.functions.len() =>
-                {
-                    return Err(invalid("authored call targets missing function"));
-                }
-                Op::SpawnFunction(index) if !module.functions[usize::from(index)].is_task => {
-                    return Err(invalid("spawn targets a synchronous function"));
-                }
-                Op::LoadState(index) | Op::StoreState(index)
-                    if usize::from(index) >= module.states.len() =>
-                {
-                    return Err(invalid("state instruction targets missing declaration"));
-                }
-                Op::LoadStateIndexed { base, len } | Op::StoreStateIndexed { base, len }
-                    if len == 0 || usize::from(base) + usize::from(len) > module.states.len() =>
-                {
-                    return Err(invalid("invalid indexed state range"));
-                }
-                Op::End if module.screen.is_some() => {
-                    return Err(invalid("typed screens must return a reply"));
-                }
-                Op::CallScreen { opcode, interface } => {
-                    if usize::from(interface) >= module.screen_calls.len()
-                        || !module
-                            .natives
-                            .iter()
-                            .any(|d| d.opcode == opcode && d.is_screen_call())
-                    {
-                        return Err(invalid(
-                            "screen call requires a valid interface and suspending screen native",
-                        ));
-                    }
-                }
-                Op::AuthoredNative(opcode) if !natives.contains(&opcode) => {
-                    return Err(invalid("authored native lacks declaration"));
-                }
-                Op::Native(_)
-                | Op::Load(..)
-                | Op::Argument
-                | Op::Calculate(_)
-                | Op::Call(_)
-                | Op::Return
-                | Op::BranchFalse(_) => {
-                    return Err(invalid("scenario instruction in authored module"));
-                }
-                _ => {}
-            }
-            if pc + 1 == module.code.len()
-                && !matches!(op, Op::End | Op::ReturnValues(_) | Op::Jump(_))
-            {
-                return Err(invalid("authored code falls past module end"));
-            }
-        }
-        if module.locations.keys().any(|pc| !valid_pc(*pc)) {
-            return Err(invalid("source location targets missing instruction"));
-        }
         Ok(Self {
             entry,
             events: BTreeMap::new(),
             code: Arc::default(),
-            authored: Some(module),
+            authored: Some(Arc::new(module)),
             scenario_assets: Vec::new(),
             messages: Arc::default(),
         })
     }
 
-    pub fn assets(&self) -> &[crate::authored::AssetDeclaration] {
+    pub fn assets(&self) -> &[authored::AssetDeclaration] {
         self.authored
             .as_ref()
             .map_or(&self.scenario_assets, |m| &m.assets)
@@ -477,8 +300,8 @@ impl Program {
             && self.messages.len() == other.messages.len()
     }
 
-    pub fn authored(&self) -> Option<&crate::authored::Module> {
-        self.authored.as_ref()
+    pub fn authored(&self) -> Option<&authored::Module> {
+        self.authored.as_deref()
     }
     pub fn entry(&self) -> u32 {
         self.entry
@@ -547,5 +370,216 @@ impl Program {
             [crate::message::Token::Text { text }] => Some(text.as_str().into()),
             _ => None,
         }
+    }
+}
+
+fn invalid(message: &str) -> ProgramError {
+    ProgramError::Invalid(message.to_owned())
+}
+
+impl authored::Module {
+    fn check_declarations(&self) -> Result<(), ProgramError> {
+        if self.functions.is_empty() && !self.code.is_empty() {
+            return Err(invalid(
+                "authored module has instructions without functions",
+            ));
+        }
+        if let Some(managed) = &self.managed {
+            managed.graph.check().map_err(ProgramError::Invalid)?;
+            if !managed.graph.contains(managed.result) {
+                return Err(invalid("managed result references a missing type"));
+            }
+        }
+        if self.assets.iter().enumerate().any(|(index, asset)| {
+            asset.index as usize != index
+                || asset.kind.is_empty()
+                || asset.path.is_empty()
+                || asset.path.starts_with('/')
+                || asset
+                    .path
+                    .split('/')
+                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
+        }) {
+            return Err(invalid("invalid authored asset bank"));
+        }
+        if self.strings.len() > i32::MAX as usize
+            || self.strings.iter().collect::<BTreeSet<_>>().len() != self.strings.len()
+        {
+            return Err(invalid(
+                "authored strings must have unique, representable indices",
+            ));
+        }
+        let mut state_names = BTreeSet::new();
+        let mut menu_slots = 0;
+        for state in &self.states {
+            if state.scope != authored::StateScope::Persistent {
+                menu_slots += 1;
+                if menu_slots > authored::VALUE_SLOT_LIMIT {
+                    return Err(invalid("too many menu state slots"));
+                }
+            }
+            if state.name.is_empty()
+                || !state_names.insert(&state.name)
+                || !state.accepts(state.initial)
+            {
+                return Err(invalid("invalid or duplicate state declaration"));
+            }
+            if let ValueLayout::Scalar(Type::Asset(kind)) = state.layout
+                && !self
+                    .assets
+                    .get(state.initial as usize)
+                    .is_some_and(|asset| asset.kind == kind)
+            {
+                return Err(invalid(
+                    "persistent asset default is absent from the program bank",
+                ));
+            }
+        }
+        if let Some(screen) = &self.screen {
+            screen.validate().map_err(ProgramError::Invalid)?;
+            if !self.functions.first().is_some_and(|entry| {
+                entry.is_task
+                    && matches!(&entry.parameter_layout,
+                    ValueLayout::Sequence(args)
+                        if args.as_slice() == std::slice::from_ref(&screen.request.layout))
+                    && screen.result.layout.slots() == Some(usize::from(entry.results))
+            }) {
+                return Err(invalid("screen contract does not match the entry task"));
+            }
+        }
+        for (&index, interface) in &self.screen_assets {
+            if !self
+                .assets
+                .get(index as usize)
+                .is_some_and(|asset| asset.kind == authored::SCREEN_KIND)
+            {
+                return Err(invalid("screen contract requires a screen asset"));
+            }
+            interface.validate().map_err(ProgramError::Invalid)?;
+        }
+        for interface in &self.screen_calls {
+            interface.validate().map_err(ProgramError::Invalid)?;
+        }
+        self.check_functions()
+    }
+
+    fn check_functions(&self) -> Result<(), ProgramError> {
+        let valid_pc = |pc: u32| (pc as usize) < self.code.len();
+        let graph = self.managed.as_ref().map(|m| m.graph.as_ref());
+        let mut entries = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for function in &self.functions {
+            let slots = function
+                .parameter_layout
+                .validated_slots(graph)
+                .map_err(ProgramError::Invalid)?;
+            if !valid_pc(function.entry)
+                || function.parameters > function.locals
+                || slots != Some(usize::from(function.parameters))
+                || usize::from(function.locals) > authored::LOCAL_SLOT_LIMIT
+                || usize::from(function.results) > authored::VALUE_SLOT_LIMIT
+                || function.parameters > 64
+                || !entries.insert(function.entry)
+                || !names.insert(&function.name)
+            {
+                return Err(invalid(
+                    "invalid, duplicate, or oversized authored function",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_code(&self, catalog: &NativeCatalog<'_>) -> Result<BTreeSet<u16>, ProgramError> {
+        use Op::*;
+        let valid_pc = |pc: u32| (pc as usize) < self.code.len();
+        let mut required = BTreeSet::new();
+        for (&index, template) in &self.templates {
+            use authored::{MAX_MESSAGE_ARGUMENTS, MessagePart};
+            let mut parameters = BTreeSet::new();
+            if index as usize >= self.texts.len()
+                || template.parameters.len() > MAX_MESSAGE_ARGUMENTS
+                || template.parameters.iter().any(|parameter| {
+                    !matches!(parameter.ty, Type::I32 | Type::TextReference { .. })
+                        || !parameters.insert(&parameter.name)
+                })
+                || template.parts.iter().any(|part| matches!(part, MessagePart::Argument(index) if usize::from(*index) >= template.parameters.len()))
+            {
+                return Err(invalid("invalid authored message template"));
+            }
+        }
+        for &op in &self.code {
+            match op {
+                Asset(index) if (index as usize) >= self.assets.len() => {
+                    return Err(invalid("authored asset references a missing declaration"));
+                }
+                Managed(op) => {
+                    let managed = self
+                        .managed
+                        .as_ref()
+                        .ok_or_else(|| invalid("managed instruction lacks its type graph"))?;
+                    if !managed.accepts(op) {
+                        return Err(invalid("managed instruction references missing metadata"));
+                    }
+                }
+                Jump(target) | BranchFalseStack(target) if !valid_pc(target) => {
+                    return Err(invalid("authored jump targets missing instruction"));
+                }
+                CallFunction(index) | SpawnFunction(index)
+                    if usize::from(index) >= self.functions.len() =>
+                {
+                    return Err(invalid("authored call targets missing function"));
+                }
+                SpawnFunction(index) if !self.functions[usize::from(index)].is_task => {
+                    return Err(invalid("spawn targets a synchronous function"));
+                }
+                LoadState(index) | StoreState(index) if usize::from(index) >= self.states.len() => {
+                    return Err(invalid("state instruction targets missing declaration"));
+                }
+                LoadStateIndexed { base, len } | StoreStateIndexed { base, len }
+                    if len == 0 || usize::from(base) + usize::from(len) > self.states.len() =>
+                {
+                    return Err(invalid("invalid indexed state range"));
+                }
+                End if self.screen.is_some() => {
+                    return Err(invalid("typed screens must return a reply"));
+                }
+                CallScreen { opcode, interface } => {
+                    if usize::from(interface) >= self.screen_calls.len()
+                        || !catalog
+                            .by_opcode
+                            .get(&opcode)
+                            .is_some_and(|d| d.is_screen_call())
+                    {
+                        return Err(invalid(
+                            "screen call requires a valid interface and suspending screen native",
+                        ));
+                    }
+                    required.insert(opcode);
+                }
+                AuthoredNative(opcode) => {
+                    if !catalog.by_opcode.contains_key(&opcode) {
+                        return Err(invalid("authored native lacks declaration"));
+                    }
+                    required.insert(opcode);
+                }
+                Native(_) | Load(..) | Argument | Calculate(_) | Call(_) | Return
+                | BranchFalse(_) => {
+                    return Err(invalid("scenario instruction in authored module"));
+                }
+                _ => {}
+            }
+        }
+        if self
+            .code
+            .last()
+            .is_some_and(|op| !matches!(op, End | ReturnValues(_) | Jump(_)))
+        {
+            return Err(invalid("authored code falls past module end"));
+        }
+        if self.locations.keys().any(|pc| !valid_pc(*pc)) {
+            return Err(invalid("source location targets missing instruction"));
+        }
+        Ok(required)
     }
 }

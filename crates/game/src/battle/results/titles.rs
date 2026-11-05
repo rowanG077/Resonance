@@ -232,15 +232,18 @@ pub(super) fn award(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::party::Character;
-    use resonance_battle::{ActorAvailability, PreparedBattle};
-    use resonance_content::{characters, session::SessionData, titles};
+    use crate::battle::{
+        party::Character::{self, *},
+        results::test_support::{native_battle, native_key, native_session as session},
+    };
+    use resonance_battle::ActorAvailability;
+    use resonance_content::{
+        menu_data::{ComboTitleAward, LevelTitleAward, TitleAwardRules},
+        titles,
+    };
 
-    fn session() -> &'static SessionData {
-        super::super::test_support::native_session()
-    }
     fn character(role: Character) -> CharacterKey {
-        super::super::test_support::native_key(session(), u32::from(role as u8)).unwrap()
+        native_key(session(), u32::from(role as u8)).unwrap()
     }
     fn title(role: Character, selector: u8) -> TitleKey {
         character(role)
@@ -251,47 +254,23 @@ mod tests {
             .unwrap()
             .clone()
     }
+    fn notice(role: Character, selector: u8) -> ResultNotice {
+        ResultNotice::Title {
+            character: character(role),
+            title: title(role, selector),
+        }
+    }
     fn item(selector: u16) -> resonance_content::items::Key {
-        super::super::test_support::native_key(session(), u32::from(selector)).unwrap()
+        native_key(session(), u32::from(selector)).unwrap()
     }
     fn equipment(ids: [u16; 6]) -> [Option<resonance_content::items::Key>; 6] {
         ids.map(|id| (id != 0).then(|| item(id)))
     }
-    fn award(
-        rules: &resonance_content::menu_data::TitleAwardRules,
-        party: &mut Party,
-        roster: &[(ActorId, Character)],
-        actors: &[Actor],
-        ledger: &Ledger,
-        encounter: u16,
-        level_difference: i8,
-    ) -> Vec<ResultNotice> {
-        let roster: Vec<_> = roster
-            .iter()
-            .map(|(id, role)| (*id, character(*role)))
-            .collect();
-        let hard_victories_at_entry = party.battles.hard_victories;
-        super::award(
-            rules,
-            party,
-            CompletedBattle {
-                roster: &roster,
-                actors,
-                ledger,
-                hard_victories_at_entry,
-            },
-            &super::super::test_support::native_key(session(), u32::from(encounter)).unwrap(),
-            level_difference,
-        )
-        .unwrap()
-    }
 
-    fn award_rules() -> resonance_content::menu_data::TitleAwardRules {
+    fn award_rules() -> TitleAwardRules {
         use BattleCheck::*;
-        use Character::*;
         use resonance_content::menu_data::{
-            BattleTitleAward, ComboTitleAward, EquipmentRequirement, EquipmentTitleAward,
-            TitleAwardRules,
+            BattleTitleAward, EquipmentRequirement, EquipmentTitleAward,
         };
         let composition = |roster: [Character; 4], minimum| PartyComposition {
             characters: roster.map(character).to_vec(),
@@ -363,8 +342,7 @@ mod tests {
                 order: selector.into(),
                 manual,
                 at_entry: matches!(check, PartyComposition { .. } | HardVictories { .. }),
-                formation: formation
-                    .map(|id| super::super::test_support::native_key(session(), id).unwrap()),
+                formation: formation.map(|id| native_key(session(), id).unwrap()),
                 check,
             }
         })
@@ -374,25 +352,23 @@ mod tests {
             priorities: Default::default(),
             levels: [(20, 15), (40, 16), (100, 17)]
                 .into_iter()
-                .map(
-                    |(minimum, selector)| resonance_content::menu_data::LevelTitleAward {
-                        character: character(Character::Lloyd),
-                        title: title(Character::Lloyd, selector),
-                        minimum,
-                    },
-                )
+                .map(|(minimum, selector)| LevelTitleAward {
+                    character: character(Lloyd),
+                    title: title(Lloyd, selector),
+                    minimum,
+                })
                 .collect(),
             combos: [(10, 18), (30, 19), (60, 20), (100, 21)]
                 .into_iter()
                 .map(|(minimum, selector)| ComboTitleAward {
-                    character: character(Character::Lloyd),
-                    title: title(Character::Lloyd, selector),
+                    character: character(Lloyd),
+                    title: title(Lloyd, selector),
                     minimum,
                 })
                 .collect(),
             equipment: vec![EquipmentTitleAward {
-                character: character(Character::Zelos),
-                title: title(Character::Zelos, 14),
+                character: character(Zelos),
+                title: title(Zelos, 14),
                 order: 14,
                 check_leader: false,
                 requirements: [
@@ -415,7 +391,19 @@ mod tests {
         }
     }
 
-    fn fixture(role: Character) -> (Party, Actor, Ledger) {
+    #[derive(Clone)]
+    struct Fixture {
+        rules: TitleAwardRules,
+        party: Party,
+        roster: Vec<(ActorId, CharacterKey)>,
+        actors: Vec<Actor>,
+        ledger: Ledger,
+        encounter: u16,
+        level_difference: i8,
+        reserve: bool,
+    }
+
+    fn fixture(role: Character) -> Fixture {
         let menus = session().rules.as_ref().unwrap();
         let mut party = Party::new(session(), Default::default()).unwrap();
         let owner = character(role);
@@ -426,171 +414,147 @@ mod tests {
         let loadout = crate::battle::party::loadout(menus, member, session()).unwrap();
         let actor =
             crate::battle::party::actor(&loadout, member, Control::Manual, [0.; 3], 0.).unwrap();
-        let ledger = PreparedBattle::new(
-            vec![(actor.clone(), Default::default())],
-            Default::default(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap()
-        .ledger()
-        .clone();
-        (party, actor, ledger)
+        let ledger = native_battle(vec![actor.clone()]).unwrap().ledger().clone();
+        Fixture {
+            rules: award_rules(),
+            party,
+            roster: vec![(ActorId::from_index(0).unwrap(), owner)],
+            actors: vec![actor],
+            ledger,
+            encounter: 0,
+            level_difference: 0,
+            reserve: false,
+        }
     }
 
-    fn awarded(
-        party: &mut Party,
-        actor: Option<&Actor>,
-        ledger: &Ledger,
-        encounter: u16,
-    ) -> Vec<u8> {
-        let role = session()
-            .catalogue::<characters::Entry>()
-            .unwrap()
-            .get(&party.formation[0])
-            .unwrap()
-            .native_role
-            .unwrap();
-        let roster: Vec<_> = actor
-            .into_iter()
-            .map(|_| (ActorId::from_index(0).unwrap(), role))
-            .collect();
-        let actors: Vec<_> = actor.into_iter().cloned().collect();
-        let mut titles: Vec<_> = award(
-            &award_rules(),
-            party,
-            &roster,
-            &actors,
-            ledger,
-            encounter,
-            0,
-        )
-        .into_iter()
-        .map(|notice| match notice {
-            ResultNotice::Title { title, .. } => u8::try_from(
-                character(role)
-                    .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
-                    .unwrap()
-                    .unwrap()
-                    .original(&title)
-                    .unwrap(),
+    impl Fixture {
+        // Keep the award recipient's saved formation independent of the live roster.
+        fn add_actors(&mut self, others: &[Character]) {
+            for &role in others {
+                let actor = ActorId::from_index(self.actors.len()).unwrap();
+                self.roster.push((actor, character(role)));
+                self.actors.push(self.actors[0].clone());
+            }
+        }
+
+        fn award(&mut self) -> Vec<ResultNotice> {
+            let battle = CompletedBattle {
+                roster: if self.reserve { &[] } else { &self.roster },
+                actors: if self.reserve { &[] } else { &self.actors },
+                ledger: &self.ledger,
+                hard_victories_at_entry: self.party.battles.hard_victories,
+            };
+            let encounter = native_key(session(), u32::from(self.encounter)).unwrap();
+            super::award(
+                &self.rules,
+                &mut self.party,
+                battle,
+                &encounter,
+                self.level_difference,
             )
-            .unwrap(),
-            _ => unreachable!(),
-        })
-        .collect();
-        titles.sort_unstable();
-        titles
+            .unwrap()
+        }
+
+        fn ids(&mut self) -> Vec<u8> {
+            let owner = self.party.formation[0].clone();
+            let bindings = owner
+                .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
+                .unwrap()
+                .unwrap();
+            let mut ids = self
+                .award()
+                .into_iter()
+                .map(|notice| match notice {
+                    ResultNotice::Title { title, .. } => {
+                        u8::try_from(bindings.original(&title).unwrap()).unwrap()
+                    }
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        }
     }
 
     #[test]
     fn level_awards_follow_prepared_thresholds_and_preserve_saved_eligibility() -> anyhow::Result<()>
     {
-        let (mut party, mut actor, ledger) = fixture(Character::Sheena);
-        let rules = resonance_content::menu_data::TitleAwardRules {
-            levels: vec![resonance_content::menu_data::LevelTitleAward {
-                character: character(Character::Sheena),
-                title: title(Character::Sheena, 11),
+        let mut f = fixture(Sheena);
+        f.rules = TitleAwardRules {
+            levels: vec![LevelTitleAward {
+                character: character(Sheena),
+                title: title(Sheena, 11),
                 minimum: 23,
             }],
             ..Default::default()
         };
-        let roster = [(ActorId::from_index(0)?, Character::Sheena)];
-        party.members[4].level = 22;
-        assert!(award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).is_empty());
-        party.members[4].level = 23;
-        actor.availability = ActorAvailability::Dead;
-        assert!(award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).is_empty());
-        actor.availability = ActorAvailability::Active;
-        assert!(matches!(
-            award(&rules, &mut party, &roster, &[actor], &ledger, 0, 0).as_slice(),
-            [ResultNotice::Title { character: owner, title: key }]
-                if owner == &character(Character::Sheena) && key == &title(Character::Sheena, 11)
-        ));
-        let mut restored: Party = serde_json::from_slice(&serde_json::to_vec(&party)?)?;
-        assert!(award(&rules, &mut restored, &[], &[], &ledger, 0, 0).is_empty());
-        restored.members[4].titles.clear();
-        restored.members[4].ailments.petrified = true;
-        assert!(award(&rules, &mut restored, &[], &[], &ledger, 0, 0).is_empty());
-        restored.members[4].ailments.petrified = false;
-        assert_eq!(
-            award(&rules, &mut restored, &[], &[], &ledger, 0, 0).len(),
-            1
-        );
+        f.party.members[4].level = 22;
+        assert!(f.award().is_empty());
+        f.party.members[4].level = 23;
+        f.actors[0].availability = ActorAvailability::Dead;
+        assert!(f.award().is_empty());
+        f.actors[0].availability = ActorAvailability::Active;
+        assert_eq!(f.award(), [notice(Sheena, 11)]);
+        f.party = serde_json::from_slice(&serde_json::to_vec(&f.party)?)?;
+        f.reserve = true;
+        assert!(f.award().is_empty());
+        f.party.members[4].titles.clear();
+        f.party.members[4].ailments.petrified = true;
+        assert!(f.award().is_empty());
+        f.party.members[4].ailments.petrified = false;
+        assert_eq!(f.award(), [notice(Sheena, 11)]);
         Ok(())
     }
 
     #[test]
-    fn combo_rules_use_declared_recipient_and_threshold_with_final_eligibility()
-    -> anyhow::Result<()> {
-        use resonance_content::menu_data::{ComboTitleAward, TitleAwardRules};
-        let (mut party, mut actor, mut ledger) = fixture(Character::Sheena);
-        let rules = TitleAwardRules {
+    fn combo_rules_use_declared_recipient_and_threshold_with_final_eligibility() {
+        let mut f = fixture(Sheena);
+        f.rules = TitleAwardRules {
             combos: vec![ComboTitleAward {
-                character: character(Character::Sheena),
-                title: title(Character::Sheena, 11),
+                character: character(Sheena),
+                title: title(Sheena, 11),
                 minimum: 23,
             }],
             ..Default::default()
         };
-        let roster = [(ActorId::from_index(0)?, Character::Sheena)];
-        ledger.maximum_combo = 22;
-        assert!(award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).is_empty());
-        ledger.maximum_combo = 23;
-        assert!(award(&rules, &mut party, &[], &[], &ledger, 0, 0).is_empty());
-        actor.availability = ActorAvailability::Dead;
-        assert!(award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).is_empty());
-        actor.availability = ActorAvailability::Active;
-        let mut ranked = rules.clone();
-        ranked.priorities.insert(title(Character::Sheena, 11), 20);
-        assert!(
-            award(
-                &ranked,
-                &mut party,
-                &roster,
-                &[actor.clone()],
-                &ledger,
-                0,
-                0
-            )
-            .is_empty()
-        );
-        assert!(matches!(
-            award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).as_slice(),
-            [ResultNotice::Title { character: owner, title: key }]
-                if owner == &character(Character::Sheena) && key == &title(Character::Sheena, 11)
-        ));
-        assert!(award(&rules, &mut party, &roster, &[actor], &ledger, 0, 0).is_empty());
-        Ok(())
+        f.ledger.maximum_combo = 22;
+        assert!(f.award().is_empty());
+        f.ledger.maximum_combo = 23;
+        f.reserve = true;
+        assert!(f.award().is_empty());
+        f.reserve = false;
+        f.actors[0].availability = ActorAvailability::Dead;
+        assert!(f.award().is_empty());
+        f.actors[0].availability = ActorAvailability::Active;
+        f.rules.priorities.insert(title(Sheena, 11), 20);
+        assert!(f.award().is_empty());
+        f.rules.priorities.clear();
+        assert_eq!(f.award(), [notice(Sheena, 11)]);
+        assert!(f.award().is_empty());
     }
 
     #[test]
     fn completed_battle_grants_all_eligible_titles_once() {
-        let (mut party, mut actor, mut ledger) = fixture(Character::Lloyd);
-        party.members[0].level = 100;
-        party.members[0].titles.insert(title(Character::Lloyd, 18));
-        ledger.maximum_combo = 100;
-        ledger.achievements[0].title_milestones = vec![(TitleMilestone::NormalChain(3), 0, true)];
-        ledger.achievements[0].assist_commands = 10;
-        actor.availability = ActorAvailability::Dead;
-        assert!(awarded(&mut party, Some(&actor), &ledger, 19).is_empty());
-        actor.availability = ActorAvailability::Active;
-        assert_eq!(
-            awarded(&mut party, Some(&actor), &ledger, 19),
-            [15, 16, 17, 19, 20, 21, 22, 25, 27]
-        );
-        assert!(awarded(&mut party, Some(&actor), &ledger, 19).is_empty());
-
-        party.members[0].titles.clear();
-        assert_eq!(awarded(&mut party, None, &ledger, 19), [15, 16, 17]);
+        let mut f = fixture(Lloyd);
+        f.encounter = 19;
+        f.party.members[0].level = 100;
+        f.party.members[0].titles.insert(title(Lloyd, 18));
+        f.ledger.maximum_combo = 100;
+        f.ledger.achievements[0].title_milestones = vec![(TitleMilestone::NormalChain(3), 0, true)];
+        f.ledger.achievements[0].assist_commands = 10;
+        f.actors[0].availability = ActorAvailability::Dead;
+        assert!(f.ids().is_empty());
+        f.actors[0].availability = ActorAvailability::Active;
+        assert_eq!(f.ids(), [15, 16, 17, 19, 20, 21, 22, 25, 27]);
+        assert!(f.ids().is_empty());
+        f.party.members[0].titles.clear();
+        f.reserve = true;
+        assert_eq!(f.ids(), [15, 16, 17]);
     }
 
     #[test]
     fn ranked_titles_skip_owned_awards_and_respect_combat_order_and_overrides() {
-        let (mut party, actor, mut ledger) = fixture(Character::Lloyd);
-        let mut rules = award_rules();
-        let lloyd = |id| title(Character::Lloyd, id);
+        let mut f = fixture(Lloyd);
         for (priority, ids) in [
             (0, &[27][..]),
             (10, &[28]),
@@ -599,439 +563,295 @@ mod tests {
             (60, &[15, 16, 17]),
         ] {
             for &id in ids {
-                rules.priorities.insert(lloyd(id), priority);
+                f.rules.priorities.insert(title(Lloyd, id), priority);
             }
         }
-        party.members[0].level = 100;
-        party.members[0].titles.insert(lloyd(18));
-        party.battles.hard_victories = 255;
-        ledger.achievements[0].title_combo = 100;
-        ledger.achievements[0].assist_commands = 10;
-        ledger.achievements[0].title_milestones = vec![
+        f.party.members[0].level = 100;
+        f.party.members[0].titles.insert(title(Lloyd, 18));
+        f.party.battles.hard_victories = 255;
+        let facts = &mut f.ledger.achievements[0];
+        facts.title_combo = 100;
+        facts.assist_commands = 10;
+        facts.title_milestones = vec![
             (TitleMilestone::SoleCommand, 20, true),
             (TitleMilestone::NormalChain(3), 50, true),
         ];
-        let roster = [(ActorId::from_index(0).unwrap(), Character::Lloyd)];
         // A revival can make Lloyd eligible for live checks after missing entry.
-        ledger.achievements[0].available_at_entry = false;
-        let revived = award(
-            &rules,
-            &mut party.clone(),
-            &roster,
-            std::slice::from_ref(&actor),
-            &ledger,
-            0,
-            0,
-        );
-        assert!(
-            matches!(revived.as_slice(), [ResultNotice::Title { title, .. }] if *title == lloyd(24))
-        );
-        ledger.achievements[0].available_at_entry = true;
+        facts.available_at_entry = false;
+        assert_eq!(f.clone().award(), [notice(Lloyd, 24)]);
+        f.ledger.achievements[0].available_at_entry = true;
+        f.encounter = 19;
         for id in [27, 28, 24, 19, 22, 20, 21, 25, 15, 16, 17] {
-            let (participants, actors) = if id == 16 {
-                (&[][..], &[][..])
-            } else {
-                (&roster[..], std::slice::from_ref(&actor))
-            };
-            let notices = award(&rules, &mut party, participants, actors, &ledger, 19, 0);
-            assert!(
-                matches!(notices.as_slice(), [ResultNotice::Title { title, .. }] if *title == lloyd(id))
-            );
+            f.reserve = id == 16;
+            assert_eq!(f.award(), [notice(Lloyd, id)]);
         }
     }
 
     #[test]
     fn item_title_uses_the_recipients_actor_slot() {
-        let (mut party, actor, mut ledger) = fixture(Character::Raine);
-        let roster = [(ActorId::from_index(1).unwrap(), Character::Raine)];
-        let actors = [actor.clone(), actor];
-        ledger.items = vec![5, 4];
-        ledger.deaths.resize(2, 0);
-        ledger.achievements.resize_with(2, Default::default);
-        assert!(award(&award_rules(), &mut party, &roster, &actors, &ledger, 0, 0).is_empty());
-        ledger.items[1] = 5;
-        assert!(
-            matches!(award(&award_rules(), &mut party, &roster, &actors, &ledger, 0, 0).as_slice(),
-            [ResultNotice::Title { character: owner, title: key }] if owner == &character(Character::Raine) && key == &title(Character::Raine, 14))
-        );
+        let mut f = fixture(Raine);
+        f.roster[0].0 = ActorId::from_index(1).unwrap();
+        f.actors.push(f.actors[0].clone());
+        f.ledger.items = vec![5, 4];
+        f.ledger.deaths.resize(2, 0);
+        f.ledger.achievements.resize_with(2, Default::default);
+        assert!(f.award().is_empty());
+        f.ledger.items[1] = 5;
+        assert_eq!(f.award(), [notice(Raine, 14)]);
     }
 
     #[test]
     fn escape_achievements_can_be_awarded_together() {
-        let (mut party, actor, mut ledger) = fixture(Character::Sheena);
-        ledger.damage_outside_unison = true;
-        ledger.escape_cancellations = 3;
-        party.battles.sheena_escapes = 50;
-        assert_eq!(awarded(&mut party, Some(&actor), &ledger, 0), [14, 15]);
+        let mut f = fixture(Sheena);
+        f.ledger.damage_outside_unison = true;
+        f.ledger.escape_cancellations = 3;
+        f.party.battles.sheena_escapes = 50;
+        assert_eq!(f.ids(), [14, 15]);
     }
 
     #[test]
     fn equipment_checks_use_the_recipient_unless_the_rule_selects_the_leader() {
-        let (mut party, mut actor, ledger) = fixture(Character::Zelos);
-        let equipment = equipment([238, 288, 330, 444, 0, 366]);
-        party.members[0].equipment = equipment.clone();
-        assert!(awarded(&mut party, Some(&actor), &ledger, 0).is_empty());
-        actor.control = Control::Auto;
-        let mut rules = award_rules();
-        rules.equipment[0].check_leader = true;
-        let roster = [
-            (ActorId::from_index(0).unwrap(), Character::Zelos),
-            (ActorId::from_index(1).unwrap(), Character::Lloyd),
-        ];
-        let mut actors = [actor.clone(), actor.clone()];
-        actors[1].control = Control::Manual;
-        assert_eq!(
-            award(&rules, &mut party.clone(), &roster, &actors, &ledger, 0, 0).len(),
-            1
-        );
-        party.members[0].equipment = Default::default();
-        party.members[Character::Zelos as usize - 1].equipment = equipment;
-        assert!(award(&rules, &mut party, &roster, &actors, &ledger, 0, 0).is_empty());
-        actors[1].control = Control::Auto;
-        assert_eq!(
-            award(&rules, &mut party.clone(), &roster, &actors, &ledger, 0, 0).len(),
-            1
-        );
-        assert_eq!(awarded(&mut party, Some(&actor), &ledger, 0), [14]);
+        let mut f = fixture(Zelos);
+        let gear = equipment([238, 288, 330, 444, 0, 366]);
+        f.party.members[0].equipment = gear.clone();
+        assert!(f.ids().is_empty());
+        f.actors[0].control = Control::Auto;
+        f.rules.equipment[0].check_leader = true;
+        f.add_actors(&[Lloyd]);
+        f.actors[1].control = Control::Manual;
+        assert_eq!(f.clone().award().len(), 1);
+        f.party.members[0].equipment = Default::default();
+        f.party.members[Zelos as usize - 1].equipment = gear;
+        assert!(f.award().is_empty());
+        f.actors[1].control = Control::Auto;
+        assert_eq!(f.clone().award().len(), 1);
+        f.rules.equipment[0].check_leader = false;
+        f.roster.truncate(1);
+        f.actors.truncate(1);
+        assert_eq!(f.ids(), [14]);
     }
 
     #[test]
-    fn equipment_rules_follow_declared_recipient_and_keep_shipped_notice_order()
-    -> anyhow::Result<()> {
-        let (mut party, actor, mut ledger) = fixture(Character::Zelos);
-        party.members[5].equipment = equipment([238, 288, 330, 0, 444, 375]);
-        ledger.achievements[0].title_milestones = vec![(TitleMilestone::NormalChain(3), 0, true)];
-        ledger.achievements[0].orders_as_leader = 4;
-        ledger.achievements[0].voices = 50;
-        let roster = [
-            Character::Zelos,
-            Character::Colette,
-            Character::Raine,
-            Character::Sheena,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, c)| Ok((ActorId::from_index(i)?, c)))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    fn equipment_rules_follow_declared_recipient_and_keep_shipped_notice_order() {
+        let mut f = fixture(Zelos);
+        f.party.members[5].equipment = equipment([238, 288, 330, 0, 444, 375]);
+        let facts = &mut f.ledger.achievements[0];
+        facts.title_milestones = vec![(TitleMilestone::NormalChain(3), 0, true)];
+        facts.orders_as_leader = 4;
+        facts.voices = 50;
+        f.add_actors(&[Colette, Raine, Sheena]);
         // A second equipment rule follows Gilgamesh despite its earlier menu position.
-        let mut rules = award_rules();
-        let mut extra = rules.equipment[0].clone();
-        extra.title = title(Character::Zelos, 11);
-        rules.equipment.push(extra);
-        let notices = award(&rules, &mut party, &roster, &vec![actor; 4], &ledger, 0, 0);
+        let mut extra = f.rules.equipment[0].clone();
+        extra.title = title(Zelos, 11);
+        f.rules.equipment.push(extra);
         assert_eq!(
-            notices
-                .iter()
-                .map(|notice| match notice {
-                    ResultNotice::Title { title: key, .. } => character(Character::Zelos)
-                        .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
-                        .unwrap()
-                        .unwrap()
-                        .original(key)
-                        .unwrap()
-                        as u8,
-                    _ => unreachable!(),
-                })
-                .collect::<Vec<_>>(),
-            [12, 13, 14, 11, 15, 16]
+            f.award(),
+            [12, 13, 14, 11, 15, 16].map(|id| notice(Zelos, id))
         );
 
-        let (mut party, mut actor, ledger) = fixture(Character::Sheena);
-        let mut rules = award_rules();
-        rules.equipment[0].character = character(Character::Sheena);
-        rules.equipment[0].title = title(Character::Sheena, 11);
-        rules.equipment[0].requirements[0].items = vec![item(239)];
-        let roster = [(ActorId::from_index(0)?, Character::Sheena)];
-        let mut ledger = ledger;
-        ledger.damage_outside_unison = true;
-        party.members[4].equipment = equipment([238, 288, 330, 444, 0, 366]);
-        assert!(award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).is_empty());
-        party.members[4].equipment[0] = Some(item(239));
-        assert!(award(&rules, &mut party, &[], &[], &ledger, 0, 0).is_empty());
-        actor.availability = ActorAvailability::Dead;
-        assert!(award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).is_empty());
-        actor.availability = ActorAvailability::Active;
-        assert!(matches!(
-            award(&rules, &mut party, &roster, &[actor.clone()], &ledger, 0, 0).as_slice(),
-            [ResultNotice::Title { character: owner, title: key }]
-                if owner == &character(Character::Sheena) && key == &title(Character::Sheena, 11)
-        ));
-        assert!(award(&rules, &mut party, &roster, &[actor], &ledger, 0, 0).is_empty());
-        Ok(())
+        let mut f = fixture(Sheena);
+        let rule = &mut f.rules.equipment[0];
+        rule.character = character(Sheena);
+        rule.title = title(Sheena, 11);
+        rule.requirements[0].items = vec![item(239)];
+        f.ledger.damage_outside_unison = true;
+        f.party.members[4].equipment = equipment([238, 288, 330, 444, 0, 366]);
+        assert!(f.award().is_empty());
+        f.party.members[4].equipment[0] = Some(item(239));
+        f.reserve = true;
+        assert!(f.award().is_empty());
+        f.reserve = false;
+        f.actors[0].availability = ActorAvailability::Dead;
+        assert!(f.award().is_empty());
+        f.actors[0].availability = ActorAvailability::Active;
+        assert_eq!(f.award(), [notice(Sheena, 11)]);
+        assert!(f.award().is_empty());
     }
 
     #[test]
     fn battle_title_thresholds_require_the_full_count_and_award_once() {
-        type Counter = fn(&mut Party, &mut Ledger, u16);
+        // A threshold row names the recipient, selector, required count and
+        // whether the player must control that recipient. A setter only edits
+        // the fact under test. Every row exercises below, at and after award.
+        type Counter = fn(&mut Fixture, u16);
+        macro_rules! counter {
+            ($field:ident) => {
+                |f, n| f.ledger.achievements[0].$field = n as u8
+            };
+        }
+        use TitleMilestone::{NormalChain, RepeatedTechnique, SoleCommand, Theft};
+        fn record(f: &mut Fixture, event: TitleMilestone, manual: bool) {
+            f.ledger.achievements[0].title_milestones = vec![(event, 0, manual)];
+        }
+        let chain: Counter = |f, n| record(f, NormalChain(n as u8), true);
         let cases: &[(Character, u8, u16, bool, Counter)] = &[
-            (Character::Lloyd, 24, 1, false, |_, l, n| {
-                l.achievements[0].title_milestones = if n == 0 {
-                    vec![]
-                } else {
-                    vec![(TitleMilestone::SoleCommand, 0, true)]
-                };
+            (Lloyd, 24, 1, false, |f, n| {
+                f.ledger.achievements[0].title_milestones.clear();
+                if n != 0 {
+                    record(f, SoleCommand, true)
+                }
             }),
-            (Character::Lloyd, 28, 255, false, |p, _, n| {
-                p.battles.hard_victories = n
+            (Lloyd, 28, 255, false, |f, n| {
+                f.party.battles.hard_victories = n
             }),
-            (Character::Colette, 16, 400, false, |_, l, n| {
-                l.achievements[0].title_milestones = vec![(TitleMilestone::Theft(n), 0, false)];
+            (Colette, 16, 400, false, |f, n| record(f, Theft(n), false)),
+            (Colette, 17, 1, false, |f, n| {
+                f.ledger.achievements[0].poisoned_at_entry = n != 0
             }),
-            (Character::Colette, 17, 1, false, |_, l, n| {
-                l.achievements[0].poisoned_at_entry = n != 0
+            (Colette, 18, 11, false, |f, n| {
+                record(f, RepeatedTechnique(n), true)
             }),
-            (Character::Colette, 18, 11, false, |_, l, n| {
-                l.achievements[0].title_milestones =
-                    vec![(TitleMilestone::RepeatedTechnique(n), 0, true)]
+            (Genis, 16, 5, false, counter!(weapon_changes)),
+            (Genis, 17, 15, false, counter!(nullified_contacts)),
+            (Genis, 19, 6, false, |f, n| {
+                f.ledger.achievements[0].released_elements = (1 << n) - 1
             }),
-            (Character::Genis, 16, 5, false, |_, l, n| {
-                l.achievements[0].weapon_changes = n as u8
+            (Raine, 16, 5, false, |f, n| f.ledger.deaths[0] = n as u8),
+            (Sheena, 16, 2, true, counter!(unison_starts)),
+            (Zelos, 12, 3, false, chain),
+            (Zelos, 15, 4, true, counter!(orders_as_leader)),
+            (Zelos, 16, 50, false, counter!(voices)),
+            (Presea, 12, 10, false, counter!(guard_breaks)),
+            (Presea, 15, 5, true, |f, n| {
+                f.party.battles.hunting_streak = n as u8
             }),
-            (Character::Genis, 17, 15, false, |_, l, n| {
-                l.achievements[0].nullified_contacts = n as u8
-            }),
-            (Character::Genis, 19, 6, false, |_, l, n| {
-                l.achievements[0].released_elements = (1 << n) - 1
-            }),
-            (Character::Raine, 16, 5, false, |_, l, n| {
-                l.deaths[0] = n as u8
-            }),
-            (Character::Sheena, 16, 2, true, |_, l, n| {
-                l.achievements[0].unison_starts = n as u8
-            }),
-            (Character::Zelos, 12, 3, false, |_, l, n| {
-                l.achievements[0].title_milestones =
-                    vec![(TitleMilestone::NormalChain(n as u8), 0, true)]
-            }),
-            (Character::Zelos, 15, 4, true, |_, l, n| {
-                l.achievements[0].orders_as_leader = n as u8
-            }),
-            (Character::Zelos, 16, 50, false, |_, l, n| {
-                l.achievements[0].voices = n as u8
-            }),
-            (Character::Presea, 12, 10, false, |_, l, n| {
-                l.achievements[0].guard_breaks = n as u8
-            }),
-            (Character::Presea, 15, 5, true, |p, _, n| {
-                p.battles.hunting_streak = n as u8
-            }),
-            (Character::Regal, 13, 5, false, |_, l, n| {
-                l.achievements[0].potions = n as u8
-            }),
-            (Character::Regal, 15, 3, false, |_, l, n| {
-                l.achievements[0].knockdowns = n as u8
-            }),
-            (Character::Kratos, 10, 3, false, |_, l, n| {
-                l.achievements[0].title_milestones =
-                    vec![(TitleMilestone::NormalChain(n as u8), 0, true)]
-            }),
+            (Regal, 13, 5, false, counter!(potions)),
+            (Regal, 15, 3, false, counter!(knockdowns)),
+            (Kratos, 10, 3, false, chain),
         ];
-        for &(character, title, threshold, needs_control, set) in cases {
-            let (mut party, mut actor, mut ledger) = fixture(character);
-            if character == Character::Colette && title == 17 {
-                actor.conditions = resonance_battle::conditions::Conditions::new(
+        for &(role, title, threshold, needs_control, set) in cases {
+            let mut f = fixture(role);
+            if role == Colette && title == 17 {
+                f.actors[0].conditions = resonance_battle::conditions::Conditions::new(
                     resonance_battle::conditions::Layers {
                         base: resonance_battle::conditions::POISON,
                         ..Default::default()
                     },
                 );
             }
-            set(&mut party, &mut ledger, threshold - 1);
-            assert!(
-                !awarded(&mut party, Some(&actor), &ledger, 0).contains(&title),
-                "{character:?}: {title}"
-            );
-            set(&mut party, &mut ledger, threshold);
-            actor.control = Control::Auto;
+            set(&mut f, threshold - 1);
+            assert!(!f.ids().contains(&title), "{role:?}: {title}");
+            set(&mut f, threshold);
+            f.actors[0].control = Control::Auto;
             assert_eq!(
-                awarded(&mut party, Some(&actor), &ledger, 0).contains(&title),
+                f.ids().contains(&title),
                 !needs_control,
-                "{character:?}: {title}"
+                "{role:?}: {title}"
             );
             if needs_control {
-                actor.control = Control::Manual;
-                assert!(
-                    awarded(&mut party, Some(&actor), &ledger, 0).contains(&title),
-                    "{character:?}: {title}"
-                );
+                f.actors[0].control = Control::Manual;
+                assert!(f.ids().contains(&title), "{role:?}: {title}");
             }
-            assert!(!awarded(&mut party, Some(&actor), &ledger, 0).contains(&title));
+            assert!(!f.ids().contains(&title));
         }
     }
 
     #[test]
     fn command_titles_check_party_assists_leader_orders_and_control() {
-        for (character, title) in [(Character::Lloyd, 25), (Character::Zelos, 15)] {
-            let (mut party, mut actor, mut ledger) = fixture(character);
-            let mut other = ledger.achievements[0].clone();
+        for (role, selector) in [(Lloyd, 25), (Zelos, 15)] {
+            let mut f = fixture(role);
+            let mut other = f.ledger.achievements[0].clone();
             other.assist_commands = 10;
             other.orders_as_leader = 4;
-            ledger.achievements.push(other.clone());
-            assert!(!awarded(&mut party, Some(&actor), &ledger, 0).contains(&title));
-            let mut rules = award_rules();
-            rules.priorities.insert(self::title(character, title), 30);
-            let roster = [
-                (ActorId::from_index(0).unwrap(), character),
-                (ActorId::from_index(1).unwrap(), Character::Raine),
-            ];
-            let checked = |actor: &Actor, ledger: &Ledger| {
-                !award(
-                    &rules,
-                    &mut party.clone(),
-                    &roster,
-                    &[actor.clone(), actor.clone()],
-                    ledger,
-                    0,
-                    0,
-                )
-                .is_empty()
-            };
-            assert_eq!(checked(&actor, &ledger), character == Character::Lloyd);
-            ledger.achievements[0] = other;
-            assert!(checked(&actor, &ledger));
-            actor.control = Control::Auto;
-            assert!(!checked(&actor, &ledger));
-            assert!(!awarded(&mut party, Some(&actor), &ledger, 0).contains(&title));
+            f.ledger.achievements.push(other.clone());
+            assert!(!f.ids().contains(&selector));
+            f.rules.priorities.insert(title(role, selector), 30);
+            f.add_actors(&[Raine]);
+            assert_eq!(!f.clone().award().is_empty(), role == Lloyd);
+            f.ledger.achievements[0] = other;
+            assert!(!f.clone().award().is_empty());
+            for actor in &mut f.actors {
+                actor.control = Control::Auto;
+            }
+            assert!(f.clone().award().is_empty());
+            f.rules.priorities.clear();
+            f.roster.truncate(1);
+            f.actors.truncate(1);
+            assert!(!f.ids().contains(&selector));
         }
     }
 
     #[test]
     fn restraint_titles_reject_disqualifying_actions() {
-        for (character, title) in [
-            (Character::Colette, 19),
-            (Character::Colette, 20),
-            (Character::Genis, 18),
-            (Character::Sheena, 17),
-        ] {
-            let (mut party, mut actor, mut ledger) = fixture(character);
-            ledger.achievements[0].unison_starts = 1;
-            match (character, title) {
-                (Character::Colette, 19) => ledger.achievements[0].used_arte = true,
-                (Character::Colette, _) => ledger.achievements[0].ran = true,
-                (Character::Genis, _) => ledger.achievements[0].attacked_or_hit = true,
-                _ => ledger.damage_outside_unison = true,
+        for (role, title) in [(Colette, 19), (Colette, 20), (Genis, 18), (Sheena, 17)] {
+            let mut f = fixture(role);
+            let facts = &mut f.ledger.achievements[0];
+            facts.unison_starts = 1;
+            match (role, title) {
+                (Colette, 19) => facts.used_arte = true,
+                (Colette, _) => facts.ran = true,
+                (Genis, _) => facts.attacked_or_hit = true,
+                _ => f.ledger.damage_outside_unison = true,
             }
-            assert!(!awarded(&mut party, Some(&actor), &ledger, 0).contains(&title));
-            ledger.achievements[0] = Default::default();
-            ledger.achievements[0].unison_starts = 1;
-            ledger.damage_outside_unison = false;
-            actor.control = Control::Auto;
-            assert!(!awarded(&mut party, Some(&actor), &ledger, 0).contains(&title));
-            actor.control = Control::Manual;
-            assert!(awarded(&mut party, Some(&actor), &ledger, 0).contains(&title));
+            assert!(!f.ids().contains(&title));
+            f.ledger.achievements[0] = Default::default();
+            f.ledger.achievements[0].unison_starts = 1;
+            f.ledger.damage_outside_unison = false;
+            f.actors[0].control = Control::Auto;
+            assert!(!f.ids().contains(&title));
+            f.actors[0].control = Control::Manual;
+            assert!(f.ids().contains(&title));
         }
     }
 
     #[test]
     fn composition_titles_use_active_members_not_reserves() {
-        for (character, title, formation) in [
-            (Character::Raine, 15, [4, 2, 5, 7]),
-            (Character::Zelos, 13, [6, 2, 4, 5]),
-            (Character::Presea, 13, [7, 1, 3, 8]),
-            (Character::Presea, 14, [7, 5, 6, 8]),
-            (Character::Regal, 12, [8, 1, 3, 9]),
+        for (role, id, companions) in [
+            (Raine, 15, [Colette, Sheena, Presea]),
+            (Zelos, 13, [Colette, Raine, Sheena]),
+            (Presea, 13, [Lloyd, Genis, Regal]),
+            (Presea, 14, [Sheena, Zelos, Regal]),
+            (Regal, 12, [Lloyd, Genis, Kratos]),
         ] {
-            let (mut party, actor, mut ledger) = fixture(character);
-            party.formation = formation
-                .map(|id| self::character(Character::try_from(id).unwrap()))
-                .to_vec();
-            let actors = vec![actor; 4];
-            let roster: Vec<_> = formation
-                .into_iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    (
-                        ActorId::from_index(i).unwrap(),
-                        Character::try_from(c).unwrap(),
-                    )
-                })
-                .collect();
-            ledger.achievements.resize_with(4, Default::default);
-            ledger.items.resize(4, 0);
-            ledger.deaths.resize(4, 0);
-            let granted = |notices: Vec<ResultNotice>| {
-                notices.iter().any(|notice| matches!(notice, ResultNotice::Title { character: c, title: t } if c == &self::character(character) && t == &self::title(character, title)))
-            };
-            assert!(!granted(award(
-                &award_rules(),
-                &mut party,
-                &roster[..3],
-                &actors,
-                &ledger,
-                0,
-                0
-            )));
-            let mut rules = award_rules();
-            rules.priorities.insert(self::title(character, title), 10);
-            ledger.achievements[0].available_at_entry = false;
-            assert!(!granted(award(
-                &rules, &mut party, &roster, &actors, &ledger, 0, 0
-            )));
-            ledger.achievements[0].available_at_entry = true;
-            assert!(granted(award(
-                &award_rules(),
-                &mut party,
-                &roster,
-                &actors,
-                &ledger,
-                0,
-                0
-            )));
+            let mut f = fixture(role);
+            f.add_actors(&companions);
+            f.party.formation = f.roster.iter().map(|(_, key)| key.clone()).collect();
+            f.ledger.achievements.resize_with(4, Default::default);
+            f.ledger.items.resize(4, 0);
+            f.ledger.deaths.resize(4, 0);
+            let expected = notice(role, id);
+            let reserve = f.roster.pop().unwrap();
+            assert!(!f.award().contains(&expected));
+            f.roster.push(reserve);
+            f.rules.priorities.insert(title(role, id), 10);
+            f.ledger.achievements[0].available_at_entry = false;
+            assert!(!f.award().contains(&expected));
+            f.ledger.achievements[0].available_at_entry = true;
+            f.rules.priorities.clear();
+            assert!(f.award().contains(&expected));
         }
     }
 
     #[test]
     fn survivor_and_level_difference_use_the_active_encounter() {
-        let (mut party, actor, mut ledger) = fixture(Character::Raine);
-        ledger.achievements.resize_with(2, Default::default);
-        let roster = [
-            (ActorId::from_index(0).unwrap(), Character::Raine),
-            (ActorId::from_index(1).unwrap(), Character::Lloyd),
-        ];
-        let mut actors = vec![actor.clone(), actor];
-        assert!(
-            !award(&award_rules(), &mut party, &roster, &actors, &ledger, 0, 0)
-                .iter()
-                .any(|n| matches!(n, ResultNotice::Title { title: key, .. } if key == &title(Character::Raine, 17)))
-        );
-        actors[1].availability = ActorAvailability::Dead;
-        assert!(
-            award(&award_rules(), &mut party, &roster, &actors, &ledger, 0, 0)
-                .iter()
-                .any(|n| matches!(n, ResultNotice::Title { title: key, .. } if key == &title(Character::Raine, 17)))
-        );
-        let (mut party, actor, ledger) = fixture(Character::Regal);
-        let roster = [(ActorId::from_index(0).unwrap(), Character::Regal)];
-        assert!(
-            award(
-                &award_rules(),
-                &mut party,
-                &roster,
-                std::slice::from_ref(&actor),
-                &ledger,
-                0,
-                7
-            )
-            .is_empty()
-        );
-        assert!(matches!(
-            award(&award_rules(), &mut party, &roster, &[actor], &ledger, 0, 8).as_slice(),
-            [ResultNotice::Title { title: key, .. }] if key == &title(Character::Regal, 14)
-        ));
+        let mut f = fixture(Raine);
+        f.add_actors(&[Lloyd]);
+        f.ledger.achievements.resize_with(2, Default::default);
+        let survivor = notice(Raine, 17);
+        assert!(!f.award().contains(&survivor));
+        f.actors[1].availability = ActorAvailability::Dead;
+        assert!(f.award().contains(&survivor));
+
+        let mut f = fixture(Regal);
+        f.level_difference = 7;
+        assert!(f.award().is_empty());
+        f.level_difference = 8;
+        assert_eq!(f.award(), [notice(Regal, 14)]);
     }
 
     #[test]
     fn story_challenges_include_deaths_in_the_winning_battle() {
-        let (mut party, actor, mut ledger) = fixture(Character::Colette);
-        ledger.deaths[0] = 1;
-        assert!(!awarded(&mut party, Some(&actor), &ledger, 15).contains(&21));
-        ledger.deaths[0] = 0;
-        party
+        let mut f = fixture(Colette);
+        f.encounter = 15;
+        f.ledger.deaths[0] = 1;
+        assert!(!f.ids().contains(&21));
+        f.ledger.deaths[0] = 0;
+        f.party
             .battles
-            .record_actor_result(&character(Character::Sheena), 0, 1, 0);
-        assert!(!awarded(&mut party, Some(&actor), &ledger, 15).contains(&21));
+            .record_actor_result(&character(Sheena), 0, 1, 0);
+        assert!(!f.ids().contains(&21));
         // A new run can retain lifetime deaths without losing title eligibility.
-        party.battles.death_this_run = false;
-        assert!(awarded(&mut party, Some(&actor), &ledger, 15).contains(&21));
+        f.party.battles.death_this_run = false;
+        assert!(f.ids().contains(&21));
     }
 }

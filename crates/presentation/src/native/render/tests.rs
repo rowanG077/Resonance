@@ -1,9 +1,10 @@
 use super::*;
+use crate::test_support::gpu;
 use crate::{menu_backdrop, native::MeshMaterial2d};
 use bevy::{asset::RenderAssetUsages, camera::RenderTarget};
 
 fn wait(app: &mut App, message: &str, ready: impl Fn(&App) -> bool) {
-    crate::test_support::render_until(app, message, ready).unwrap();
+    gpu::render_until(app, message, ready).unwrap();
 }
 
 fn renderer(app: &App) -> &Renderer {
@@ -14,25 +15,12 @@ fn frame_state(app: &App) -> &FrameState {
     app.sub_app(RenderApp).world().resource::<FrameState>()
 }
 
-pub(super) fn image(app: &mut App, size: u32) -> Handle<Image> {
-    app.world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            size,
-            size,
-            TextureFormat::Bgra8Unorm,
-            None,
-        ))
-}
-
 #[test]
 #[ignore = "requires a GPU; checks indexed strips and cached index-format variants"]
 fn strip_meshes_render_with_both_index_formats_and_without_indices() {
     use bevy::{camera::visibility::NoFrustumCulling, mesh::Indices};
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins());
-    let scene = image(&mut app, 64);
-    crate::test_support::native_scene(&mut app, scene.clone());
+    let mut app = gpu::app(default());
+    let scene = gpu::scene(&mut app, 64, 64);
     let material = app
         .world_mut()
         .resource_mut::<Assets<crate::TitleSurface>>()
@@ -41,10 +29,7 @@ fn strip_meshes_render_with_both_index_formats_and_without_indices() {
             constant_color: true,
             ..default()
         });
-    let mesh = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Rectangle::new(2., 2.));
+    let mesh = gpu::square(&mut app, 2.);
     app.world_mut().spawn((
         Mesh3d(mesh.clone()),
         crate::native::MeshMaterial3d(material),
@@ -119,11 +104,7 @@ fn strip_meshes_render_with_both_index_formats_and_without_indices() {
                         .is_some()
                 })
         });
-        let pixels = crate::test_support::capture_image(&mut app, scene.clone())
-            .unwrap()
-            .try_into_dynamic()
-            .unwrap()
-            .to_rgba8();
+        let pixels = gpu::capture(&mut app, &scene).unwrap();
         assert!(
             pixels
                 .pixels()
@@ -136,12 +117,10 @@ fn strip_meshes_render_with_both_index_formats_and_without_indices() {
 #[test]
 #[ignore = "requires a GPU; checks texture ownership across scene and display changes"]
 fn caches_release_retired_images_and_obsolete_attachments() {
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins());
+    let mut app = gpu::app(default());
     crate::native::init_material::<menu_backdrop::Material>(&mut app);
-    let scene = image(&mut app, 64);
-    let offscreen = image(&mut app, 32);
-    crate::test_support::native_scene(&mut app, scene.clone());
+    let scene = gpu::scene(&mut app, 64, 64);
+    let offscreen = gpu::target(&mut app, 32, 32);
     crate::test_support::finish_app(&mut app).unwrap();
     let camera = app
         .world_mut()
@@ -161,16 +140,13 @@ fn caches_release_retired_images_and_obsolete_attachments() {
             RenderTarget::Image(offscreen.into()),
         ))
         .id();
-    let source = image(&mut app, 16);
+    let source = gpu::target(&mut app, 16, 16);
     let old = source.id();
     let material = app
         .world_mut()
         .resource_mut::<Assets<menu_backdrop::Material>>()
         .add(menu_backdrop::Material::visible(source));
-    let mesh = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Rectangle::new(20., 20.));
+    let mesh = gpu::square(&mut app, 20.);
     let quad = app
         .world_mut()
         .spawn((Mesh2d(mesh), MeshMaterial2d(material.clone())))
@@ -231,15 +207,7 @@ fn caches_release_retired_images_and_obsolete_attachments() {
     // Resolution and sample-count changes replace only the obsolete attachment;
     // the concurrently used offscreen depth image keeps its identity.
     for (size, samples) in [(128, 4), (128, 1), (64, 4)] {
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .get_mut(&scene)
-            .unwrap()
-            .resize(Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: 1,
-            });
+        gpu::resize(&mut app, &scene, UVec2::splat(size));
         app.world_mut()
             .resource_mut::<crate::anti_aliasing::AntiAliasingSettings>()
             .0 = if samples == 4 {

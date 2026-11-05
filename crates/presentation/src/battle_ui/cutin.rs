@@ -38,15 +38,13 @@ impl Artwork {
             image: image.clone(),
             required,
         });
-        self.cutin.layers.insert(
-            portrait,
-            HudLayer::load(
-                LayerDefinition::new(image.clone(), [texture.width, texture.height], Depth::Cutin),
-                &image,
-                materials,
-                &self.windows.resident().unwrap_or_default(),
-            ),
+        let mut layer = HudLayer::texture(image.clone(), texture, Depth::Cutin);
+        layer.bind(
+            &image,
+            materials,
+            &self.windows.resident().unwrap_or_default(),
         );
+        self.cutin.layers.insert(portrait, layer);
     }
 
     pub(crate) fn load_cutins<'a>(
@@ -100,7 +98,7 @@ impl State {
                 else {
                     continue;
                 };
-                let [width, height] = layer.definition.size;
+                let [width, height] = layer.size;
                 // Tall artwork slides up on the side opposite the caster.
                 // Capture the side once, before the scene camera can move.
                 let vertical_x = (height > width).then(|| {
@@ -125,13 +123,13 @@ impl State {
 
     pub(super) fn render(&mut self, fraction: f32, commands: &mut Commands) -> Result<()> {
         for (&portrait, layer) in &mut self.layers {
-            let mut batch = Batch::default();
+            let mut batch = layer.begin();
             if let Some(active) = self
                 .active
                 .as_ref()
                 .filter(|active| active.portrait == portrait)
             {
-                let [width, height] = layer.definition.size;
+                let [width, height] = layer.size;
                 if let Some(x) = active.vertical_x {
                     // Native styles 3 and 4 use a 500 by 1200 quad in double
                     // HUD units, moving four units every two combat ticks.
@@ -171,7 +169,7 @@ impl State {
                 for x in [-offset, offset] {
                     batch.quad(
                         [x, PORTRAIT_TOP, x + VIEWPORT_WIDTH, PORTRAIT_TOP + height],
-                        [0., 0., width as f32, layer.definition.size[1] as f32],
+                        [0., 0., width as f32, layer.size[1] as f32],
                         [1., 1., 1., alpha],
                     );
                 }

@@ -1,5 +1,5 @@
 //! Finite observed starting choices; authored successors execute through ordinary chaining.
-use super::{Binding, Case, Trace, random_inputs::Pin};
+use super::{Binding, Case, Observation, Trace, Witness, random_inputs::Pin};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::EnemyChoiceId;
 use resonance_battle::{
@@ -75,23 +75,20 @@ impl Plan {
                 && proof.capture == source.setup["capture"],
             "enemy chain proof belongs to another capture"
         );
-        let owner = ActorId::from_index(super::field(&source.setup, "owner")?)?;
+        let owner = ActorId::from_index(source.setup.read("owner")?)?;
         ensure!(
             !proof.requests.is_empty() && proof.admissions.len() > proof.requests.len(),
             "enemy chain proof contains no predecessor and successor"
         );
-        let target: Vec<_> = proof
+        let target = proof
             .admissions
             .iter()
             .filter(|entry| entry.row == target_row)
-            .collect();
+            .only()
+            .context("missing or duplicate enemy chain target admission")?;
         ensure!(
-            target.len() == 1
-                && target[0].after_updates
-                    == super::field::<u32>(
-                        &source.setup["input"],
-                        "bound_admission_after_updates"
-                    )?,
+            target.after_updates
+                == source.setup["input"].read::<u32>("bound_admission_after_updates")?,
             "enemy chain target admission differs"
         );
         let mut previous = 0;
@@ -120,14 +117,8 @@ impl Plan {
                 !branch.values.is_empty() && branch.values.len() <= 128,
                 "unbounded chain RNG interval"
             );
-            let mut state = branch.before;
-            for value in &branch.values {
-                state = state.wrapping_mul(0x41c64e6d).wrapping_add(0x12d687);
-                ensure!(
-                    *value == (state >> 16) as u16,
-                    "chain RNG interval has a different draw"
-                );
-            }
+            let state = super::random_inputs::verified_state(branch.before, &branch.values)
+                .context("chain RNG interval has a different draw")?;
             ensure!(
                 state == branch.after
                     && branch

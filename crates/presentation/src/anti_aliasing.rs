@@ -231,9 +231,7 @@ mod tests {
     #[ignore = "requires current cooked assets and a GPU; renders the production field/refraction pipeline"]
     fn spatial_aa_renders_a_cooked_field_with_refraction_depth() -> anyhow::Result<()> {
         use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .expect("set RESONANCE_TEST_ASSETS");
+        let root = crate::test_support::installed_assets()?;
         let library = Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
         let diagnostics = Diagnostics::new(true);
@@ -257,50 +255,14 @@ mod tests {
             .transpose()?
             .unwrap_or(AntiAliasing::Msaa4);
         app.world_mut().resource_mut::<AntiAliasingSettings>().0 = selected;
-        // Software GPUs can spend more than the scenario recorder's 60-second
-        // budget compiling the full field. Use a bounded test-only warmup and
-        // the same production readiness/readback, without changing player limits.
-        let began = std::time::Instant::now();
-        crate::test_support::finish_app(&mut app)?;
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::ZERO,
-        ));
-        loop {
-            anyhow::ensure!(began.elapsed().as_secs() < 180, "AA field warmup timed out");
-            app.update();
-            crate::playthrough::check_exit(&app)?;
-            let field = app
-                .world()
-                .get_resource::<crate::new_game::Session>()
-                .is_some_and(|s| s.is_field() && s.ready_for_field);
-            if field
-                && app
-                    .world()
-                    .resource::<crate::loading::Resident>()
-                    .active
-                    .load(std::sync::atomic::Ordering::Acquire)
-                && crate::new_game::scene_ready(app.world_mut())
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        crate::test_support::gpu::warm_field(&mut app, 1)?;
         anyhow::ensure!(
             app.world()
                 .resource::<AntiAliasingCapabilities>()
                 .supports(selected),
             "requested AA mode {selected:?} is not supported by the selected adapter"
         );
-        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let written = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        crate::new_game_capture::screenshot_held(
-            &mut app,
-            output.clone(),
-            failed.clone(),
-            written.clone(),
-        )?;
-        assert!(!failed.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(written.load(std::sync::atomic::Ordering::Acquire), 1);
+        crate::test_support::gpu::capture_held(&mut app, &output)?;
         assert!(output.is_file());
         Ok(())
     }

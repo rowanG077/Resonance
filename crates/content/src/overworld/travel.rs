@@ -1,23 +1,11 @@
 use super::{Position, World};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 
 pub use symphonia_constants::MountId as Mount;
 
 /// World HUD display modes, in the original Start-button cycle order.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum MapDisplay {
     #[default]
     Small,
@@ -42,8 +30,7 @@ impl MapDisplay {
 }
 
 /// Stable travel data retained while a field, battle or save owns the session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct TravelState {
     pub world: World,
     pub position: Position,

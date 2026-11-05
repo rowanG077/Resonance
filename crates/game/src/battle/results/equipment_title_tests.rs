@@ -1,23 +1,20 @@
-use super::item_tests::{
-    Display, PreparedFixture, close_equipment, enter_battle, native_item,
+use super::test_support::{
+    Display, Scenario, close_equipment, enter_battle, give_item, native_item,
     prepared_fixture_with_party,
 };
 use super::*;
 use crate::menu::Page;
 use resonance_content::diagnostics::Diagnostics;
 
-fn wooden_blade_fixture() -> Result<PreparedFixture> {
+fn wooden_blade_fixture() -> Result<Scenario> {
     prepared_fixture_with_party(&[1, 2], 2, &[], |party, session, _| {
         party.members[0].equipment[0] = Some(native_item(session, 135)?);
-        party
-            .change_item(session, &native_item(session, 136)?, 1)
-            .map_err(anyhow::Error::msg)?;
-        Ok(())
+        give_item(party, session, 136, 1)
     })
 }
 
-fn change_weapons(f: &mut PreparedFixture, weapons: &[u16]) -> Result<()> {
-    f.candidate.open_editor(&f.battle, Page::Equip, 0)?;
+fn change_weapons(f: &mut Scenario, weapons: &[u16]) -> Result<()> {
+    f.open(Page::Equip, 0)?;
     for &weapon in weapons {
         equip(&mut f.candidate, weapon)?;
     }
@@ -94,7 +91,7 @@ fn zelos_entry_award_takes_priority_over_completed_equipment_set() -> Result<()>
 fn wooden_blade_equip_history_commits_only_final_changed_weapon_and_survives_return() -> Result<()>
 {
     let mut fixture = wooden_blade_fixture()?;
-    enter_battle(&mut fixture.candidate, &mut fixture.battle)?;
+    fixture.enter()?;
     let random = fixture.battle.random_state();
     change_weapons(&mut fixture, &[136, 135])?;
     assert!(!fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
@@ -118,7 +115,7 @@ fn wooden_blade_equip_history_commits_only_final_changed_weapon_and_survives_ret
 fn rejected_equipment_keeps_party_actors_and_title_history_under_both_error_policies() -> Result<()>
 {
     for paranoid in [false, true] {
-        let PreparedFixture {
+        let Scenario {
             mut candidate,
             mut battle,
             field,

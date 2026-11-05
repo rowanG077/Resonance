@@ -1,7 +1,7 @@
 //! Field animation banks declare a motion or alias another bank by ID.
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged, deny_unknown_fields)]
 pub enum AnimationTarget {
     Shared {
@@ -45,12 +45,10 @@ impl<'de> Deserialize<'de> for AnimationMappings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct AnimationJoint {
     pub id: u16,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub animated: bool,

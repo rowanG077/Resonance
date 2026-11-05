@@ -3,7 +3,7 @@
 use super::{
     FieldInput, Key, Menu, Page, ServiceCue,
     catalog::Caller,
-    catalog::tests::{library, prepare},
+    catalog::tests::{library, main_screen, prepare},
     press,
 };
 use anyhow::Result;
@@ -14,13 +14,10 @@ fn state_menu(declarations: &str, body: &str) -> Result<Menu> {
     let source = format!(
         "script menu; use game::ui; use game::ui::Action; {declarations} pub task run() {{ {body} }}"
     );
-    let files = library(&[
+    main_screen(&[
         ("menus/main/screen.jsonc", r#"{"module":"main"}"#),
         ("scripts/main.sym", &source),
-    ])?;
-    let mut menu = Menu::new(Page::Main, None, false);
-    menu.install_scripts(Arc::new(prepare(&files)?))?;
-    Ok(menu)
+    ])
 }
 
 #[track_caller]

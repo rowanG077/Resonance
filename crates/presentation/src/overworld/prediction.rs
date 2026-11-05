@@ -7,7 +7,6 @@ pub(super) fn update(
     controls: Res<Controls>,
     menu_controls: Res<crate::field_view::Controls>,
     resident: Res<crate::loading::Resident>,
-    parts: Query<&Instance>,
     mut prediction: ResMut<crate::field_view::Prediction>,
 ) {
     if prediction.alpha <= 0.
@@ -17,7 +16,6 @@ pub(super) fn update(
         || owner.live.as_ref().is_some_and(|s| s.audio.is_some())
         || !resident.active.load(Ordering::Acquire)
         || art.is_none_or(|a| !a.ready || !a.spawned)
-        || parts.iter().any(|part| !part.prepared)
     {
         return;
     }

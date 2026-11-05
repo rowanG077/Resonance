@@ -28,6 +28,43 @@ pub(crate) struct FogEffect {
 }
 
 impl crate::GameWorld {
+    /// Follow the pose presented by the preceding actor update. Camera paths
+    /// take precedence over a playing track, including its playback clock.
+    pub(crate) fn step_camera(&mut self, resources: &crate::ResourceLibrary) -> anyhow::Result<()> {
+        let Some(camera) = &self.field_camera else {
+            return Ok(());
+        };
+        let id = camera.tracked_actor();
+        let position = match self.actors.get(&id) {
+            Some(actor) if actor.attachment.is_some() => {
+                Some(self.attached_position(resources, id)?)
+            }
+            actor => actor.map(|actor| actor.position),
+        };
+        let camera = self.field_camera.as_mut().unwrap();
+        camera.step_position(position);
+        camera.shake.step(&mut self.random_state);
+        if camera.motion.is_none()
+            && let Some(playback) = &mut self.camera
+            && let Some(track) = resources.camera_tracks.get(&playback.resource)
+        {
+            let key = playback.visit(track)?;
+            let target = match playback.target_actor {
+                0 => None,
+                crate::CONTROLLED_ACTOR => self.actors.get(&self.controlled_actor),
+                id => self.actors.get(&id),
+            };
+            camera.position = key.position;
+            camera.up = key.up();
+            camera.orientation = target.is_none().then_some(key.orientation);
+            camera.target = target.map_or(key.target, |actor| {
+                std::array::from_fn(|i| actor.position[i] + playback.target_offset[i])
+            });
+            playback.advance(track.duration_frames());
+        }
+        Ok(())
+    }
+
     /// The newest live override takes precedence over the scene camera's fog.
     pub fn fog(&self) -> Option<&Fog> {
         self.fog_effects
@@ -378,11 +415,21 @@ impl CameraRig {
         self.position_settled = false;
         self.target_settled = false;
     }
-    pub fn step(&mut self, actors: &BTreeMap<i32, Actor>) {
-        self.step_positions(|id| actors.get(&id).map(|actor| actor.position));
+    fn tracked_actor(&self) -> i32 {
+        self.motion
+            .as_ref()
+            .map_or_else(|| self.cameras[self.selected].actor, |motion| motion.actor)
     }
 
-    pub(crate) fn step_positions(&mut self, position: impl Fn(i32) -> Option<[f32; 3]>) {
+    pub fn step(&mut self, actors: &BTreeMap<i32, Actor>) {
+        self.step_position(
+            actors
+                .get(&self.tracked_actor())
+                .map(|actor| actor.position),
+        );
+    }
+
+    fn step_position(&mut self, position: Option<[f32; 3]>) {
         self.up = [0., 0., 1.];
         self.orientation = None;
         if let Some(motion) = &mut self.motion {
@@ -392,7 +439,7 @@ impl CameraRig {
         (self.angles, self.distance) = self.next_orbit();
         let camera = &mut self.cameras[self.selected];
         if camera.follow
-            && let Some(position) = position(camera.actor)
+            && let Some(position) = position
         {
             camera.target = std::array::from_fn(|i| position[i] + camera.offset[i]);
             camera.look_offset = std::array::from_fn(|i| camera.target[i] - camera.position[i]);

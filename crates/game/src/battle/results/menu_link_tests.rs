@@ -1,9 +1,6 @@
 //! A linked screen owns its VM while the admitting pad and combat stay suspended.
 use super::{
-    item_tests::native_item,
-    menu_trace_tests::fixture_with_effect,
-    tech_connections_tests::fixture_technique,
-    test_support::{PreparedFixture, command_visit, native_session},
+    test_support::{Scenario, fixture_technique, fixture_with_effect, native_item, native_session},
     *,
 };
 use crate::{
@@ -16,7 +13,7 @@ use crate::{
 };
 use resonance_battle::{ControllerPort, TechniqueTarget, item::Effect};
 
-fn fixture(catalog: Catalog, enabled: u8) -> Result<PreparedFixture> {
+fn fixture(catalog: Catalog, enabled: u8) -> Result<Scenario> {
     let mut f = fixture_with_effect(Effect::Scan, enabled, |setup, actions| {
         setup
             .techniques
@@ -31,9 +28,8 @@ fn fixture(catalog: Catalog, enabled: u8) -> Result<PreparedFixture> {
         .items
         .insert(native_item(native_session(), 2)?, 1);
     f.candidate.set_menu_scripts(Arc::new(catalog));
-    command_visit(&mut f, Input::open())?;
-    f.press(Down)?;
-    f.press(Confirm)?;
+    f.command(Input::open())?;
+    f.press_all(&[Down, Confirm])?;
     Ok(f)
 }
 
@@ -70,20 +66,19 @@ fn character_manager_combines_three_battle_services_on_one_strip_link() -> Resul
     // The second controller cannot dismiss the first controller's overlay.
     let mut cancel = Input::shared(Cancel);
     cancel.controller = ControllerPort::Two;
-    command_visit(&mut f, cancel)?;
+    f.command(cancel)?;
     assert!(f.candidate.editor_frame().is_some());
 
     let weapon = native_item(native_session(), 2)?;
     let arte = crate::menu_fixture::arte(2);
-    let actor = f.candidate.setup.actors[0].0;
+    let actor = f.leader();
     let action = f
         .battle
         .prepared_technique(actor, f.candidate.technique_handle(&arte)?)
         .context("missing prepared technique")?
         .action;
-    let before = f.battle.actors()[actor.index()].equipment.clone();
-    f.press(Confirm)?;
-    f.press(Confirm)?;
+    let before = f.actor(actor).equipment.clone();
+    f.press_all(&[Confirm, Confirm])?;
     assert_eq!(
         f.candidate.menu_party().members[0].equipped(0),
         Some(&weapon)
@@ -96,16 +91,14 @@ fn character_manager_combines_three_battle_services_on_one_strip_link() -> Resul
             .iter()
             .any(|draw| matches!(draw, Draw::Text { text, .. } if text == "Draft"))
     );
-    for action in [Right, Confirm, Right, Confirm, Down, Confirm] {
-        f.press(action)?;
-    }
+    f.press_all(&[Right, Confirm, Right, Confirm, Down, Confirm])?;
     assert!(!f.battle.technique_enabled(actor, action));
     let saved = f.candidate.persistent_party();
     assert_eq!(saved.members[0].strategy, [1, 0, 0]);
     assert!(saved.members[0].disabled_techniques.contains(&arte));
     assert_eq!(saved.members[0].equipped(0), None);
     assert_eq!(saved.items[&weapon], 1);
-    assert_eq!(f.battle.actors()[actor.index()].equipment, before);
+    assert_eq!(f.actor(actor).equipment, before);
 
     // A draw failure releases the same strip, dropping only the loadout.
     let mut lifecycle = f.lifecycle.fork_for_prediction(&mut Default::default());
@@ -120,19 +113,18 @@ fn character_manager_combines_three_battle_services_on_one_strip_link() -> Resul
     assert!(!battle.technique_enabled(actor, action));
     assert_eq!(battle.companion_choices(actor), Some([1, 0, 0]));
 
-    f.press(Cancel)?;
-    assert_eq!(f.view(), View::Strip);
-    assert!(f.candidate.editor_frame().is_none());
-    assert!(f.candidate.command_script().unwrap().themed());
-    let saved = f.candidate.persistent_party();
-    assert_eq!(saved.members[0].equipped(0), Some(&weapon));
-    assert_eq!(
-        f.battle.actors()[actor.index()].equipment.weapon.as_ref(),
-        Some(&weapon)
-    );
-    assert!(!saved.items.contains_key(&weapon));
-    assert!(saved.members[0].disabled_techniques.contains(&arte));
-    assert_eq!(f.battle.companion_choices(actor), Some([1, 0, 0]));
+    super::test_support::trace! {
+        f.press(Cancel) => {
+            f.view() => View::Strip,
+            f.candidate.editor_frame().is_none() => true,
+            f.candidate.command_script().unwrap().themed() => true,
+            f.candidate.persistent_party().members[0].equipped(0) => Some(&weapon),
+            f.actor(actor).equipment.weapon.as_ref() => Some(&weapon),
+            f.candidate.persistent_party().items.contains_key(&weapon) => false,
+            f.candidate.persistent_party().members[0].disabled_techniques.contains(&arte) => true,
+            f.battle.companion_choices(actor) => Some([1, 0, 0]),
+        }
+    }
     Ok(())
 }
 
@@ -208,27 +200,24 @@ fn awaited_editor_replies_on_close_but_restarts_the_strip_on_interruption() -> R
     );
     f.press(Cancel)?;
     f.press(Alternate)?; // Resume Tech after the suspended push.
-    let check = |f: &PreparedFixture, starts, reply| {
+    let check = |f: &Scenario, starts, reply| {
         assert!(f.candidate.editor_frame().is_none() && f.candidate.menu_party.is_none());
         let frame = f.candidate.command_script().unwrap();
         assert_eq!(frame.value("menu::battle::starts"), Some(starts));
         assert_eq!(frame.ui.get("menu::battle::reply", -2), reply);
     };
-    f.press(Cancel)?;
-    f.press(Alternate)?;
+    f.press_all(&[Cancel, Alternate])?;
     check(&f, 1, 1);
     // The third member is in the formation but has no actor in this encounter.
     let reserve = super::test_support::native_key(native_session(), 3)?;
     f.candidate.party.formation.push(reserve);
     for action in [Right, Left] {
-        f.press(action)?;
-        f.press(Alternate)?;
+        f.press_all(&[action, Alternate])?;
         check(&f, 1, -1);
     }
 
     // Interrupted calls must discard the waiting VM and its previous reply.
-    f.press(Confirm)?;
-    f.press(Confirm)?;
+    f.press_all(&[Confirm, Confirm])?;
     assert!(matches!(f.view(), View::TechTarget { target: Some(_) }));
     check(&f, 2, -2);
     f.press(Cancel)?;
@@ -241,11 +230,9 @@ fn awaited_editor_replies_on_close_but_restarts_the_strip_on_interruption() -> R
     );
     check(&f, 3, -2);
     f.press(Confirm)?;
-    f.lifecycle
-        .recover_command_page(&mut f.battle, &mut f.candidate)?;
+    f.recover_page()?;
     check(&f, 4, -2);
-    f.press(Confirm)?;
-    f.press(Confirm)?;
+    f.press_all(&[Confirm, Confirm])?;
     assert!(matches!(f.view(), View::TechTarget { .. }));
     let error = f.press(Details).unwrap_err();
     assert!(format!("{error:#}").contains("battle strip"), "{error:#}");
@@ -331,8 +318,7 @@ fn linked_screen_reads_committed_battle_gear_and_projected_draft() -> Result<()>
 fn linked_screen_cannot_open_another_battle_editor() -> Result<()> {
     let mut f = fixture(link()?, u8::MAX)?;
     let child = f.candidate.linked_menu().unwrap().script_instance();
-    f.press(Left)?;
-    f.press(Alternate)?;
+    f.press_all(&[Left, Alternate])?;
     assert_eq!(f.candidate.linked_menu().unwrap().script_instance(), child);
     let frame = f.candidate.editor_frame().unwrap();
     assert_eq!(frame.instance_value("tools::denied"), Some(1));
@@ -342,7 +328,7 @@ fn linked_screen_cannot_open_another_battle_editor() -> Result<()> {
 #[test]
 fn linked_tech_cast_returns_to_the_command_target_picker() -> Result<()> {
     let mut f = fixture(link()?, Command::Tech.mask())?;
-    let actor = f.candidate.setup.actors[0].0;
+    let actor = f.leader();
     f.press(Menu)?;
     // Holding the opener through the next poll must not cancel the recording.
     let opener = resonance_content::input::PhysicalInput::Key("Tab".into());
@@ -359,7 +345,7 @@ fn linked_tech_cast_returns_to_the_command_target_picker() -> Result<()> {
     assert!(matches!(f.view(), View::TechTarget { target: Some(_) }));
     assert!(f.candidate.editor_frame().is_none());
     assert_eq!(f.battle.pending_technique(actor), None);
-    command_visit(&mut f, Input::cancel())?;
+    f.command(Input::cancel())?;
     assert_eq!(f.view(), View::Strip);
     assert_eq!(f.battle.pending_technique(actor), None);
     // ui::activate expects no reply, so the strip retained its focused link.
@@ -377,16 +363,13 @@ fn strip_link_cannot_bypass_equipment_lock_or_combine_transactions() -> Result<(
     ] {
         let mut f = fixture(catalog.clone(), enabled)?;
         assert!(f.candidate.editor_frame().is_some());
-        let before = serde_json::to_value(f.candidate.persistent_party())?;
+        let before = f.party_value()?;
         let error = f.press(Right).unwrap_err();
         assert!(format!("{error:#}").contains(message), "{error:#}");
         assert_eq!(f.view(), View::Strip);
         assert!(f.candidate.editor_frame().is_none());
         assert!(f.candidate.menu_party.is_none());
-        assert_eq!(
-            serde_json::to_value(f.candidate.persistent_party())?,
-            before
-        );
+        assert_eq!(f.party_value()?, before);
         assert_eq!(f.battle.actors()[0].control, Control::Manual);
         f.press(Cancel)?;
         assert!(f.candidate.command_script().unwrap().themed());

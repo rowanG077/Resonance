@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct WeightedFormation<F = u16> {
     pub formation: F,
     pub weight: u16,

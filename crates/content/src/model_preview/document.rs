@@ -6,18 +6,41 @@ use std::sync::Arc;
 
 pub const TOON_RAMP: &str = "effects/field/textures/toon-ramp.ktx2";
 
+/// Capture catalogue metadata without cloning the records or loading their models.
+pub(crate) fn capture_catalogue<T: crate::resources::Resource>(
+    snapshot: &mut crate::library::Snapshot,
+    labels: &str,
+    preview: fn(&T) -> &super::Key,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    snapshot.read(labels, crate::preparation::JSON_LIMIT)?;
+    let entries = snapshot.catalogue::<T>()?.clone();
+    for (key, entry) in entries.iter() {
+        anyhow::ensure!(!cancelled(), "{} catalogue capture cancelled", T::FAMILY);
+        snapshot.resource(key)?;
+        snapshot.resource(preview(entry))?;
+    }
+    Ok(())
+}
+
 pub fn read(path: &str, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Result<ModelPreview> {
     crate::library::validate_path(path)?;
     crate::library::decode(&read(path)?).with_context(|| format!("decode model document {path}"))
 }
 
+impl super::PreviewPart {
+    pub(crate) fn prepare_mesh(&mut self, mut read: impl crate::media::Reader) -> Result<()> {
+        self.scene.validate_textures(&mut read)?;
+        self.scene
+            .prepare_bones(&read.read(&self.scene.mesh)?)
+            .with_context(|| self.scene.mesh.clone())
+    }
+}
+
 /// Current motion data supplies duration; bone/cloth relationships remain explicit.
 pub fn prepare(model: &mut ModelPreview, mut read: impl crate::media::Reader) -> Result<()> {
     for part in &mut model.parts {
-        part.scene.validate_textures(&mut read)?;
-        part.scene
-            .prepare_bones(&read.read(&part.scene.mesh)?)
-            .with_context(|| part.scene.mesh.clone())?;
+        part.prepare_mesh(&mut read)?;
         for texture in &part.scene.textures {
             read.read(texture)?;
         }

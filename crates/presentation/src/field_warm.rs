@@ -185,11 +185,7 @@ impl Preparation {
         profile_span!("field pipeline requests");
         let mut groups = HashMap::new();
         for part in models {
-            report.draws.images.extend(
-                part.materials
-                    .iter()
-                    .flat_map(|material| material.sampled.iter().flatten().map(Handle::id)),
-            );
+            report.draws.images.extend(part.sampled_images());
             for draw in part
                 .layout
                 .as_ref()
@@ -734,25 +730,13 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; verifies admission cannot omit unresolved visible materials"]
     fn opening_frame_waits_for_visible_materials_before_admission() -> anyhow::Result<()> {
-        use bevy::{
-            camera::{
-                RenderTarget, ScalingMode,
-                visibility::{NoFrustumCulling, RenderLayers},
-            },
-            render::RenderApp,
+        use crate::test_support::gpu as rendering;
+        use bevy::camera::{
+            RenderTarget,
+            visibility::{NoFrustumCulling, RenderLayers},
         };
-        let mut app = App::new();
-        app.add_plugins(crate::test_support::render_plugins());
-        let target =
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::new_target_texture(
-                    32,
-                    32,
-                    crate::renderer::SCENE_COLOR_FORMAT,
-                    None,
-                ));
-        crate::test_support::native_scene(&mut app, target.clone());
+        let mut app = rendering::app(default());
+        let target = rendering::scene(&mut app, 32, 32);
         gpu::install(&mut app);
         let shared = gpu::Shared::new(app.world());
         app.insert_resource(shared.clone()).add_systems(
@@ -767,10 +751,7 @@ mod tests {
             })
             .after(crate::native::Compile),
         );
-        let mesh = app
-            .world_mut()
-            .resource_mut::<Assets<Mesh>>()
-            .add(Rectangle::new(1., 1.));
+        let mesh = rendering::square(&mut app, 1.);
         let ready = app
             .world_mut()
             .resource_mut::<Assets<TitleSurface>>()
@@ -823,22 +804,8 @@ mod tests {
                 NoFrustumCulling,
             ))
             .id();
-        app.world_mut().spawn((
-            Camera3d::default(),
-            Camera {
-                clear_color: Color::BLACK.into(),
-                ..default()
-            },
-            Projection::Orthographic(OrthographicProjection {
-                scaling_mode: ScalingMode::Fixed {
-                    width: 2.,
-                    height: 2.,
-                },
-                ..OrthographicProjection::default_3d()
-            }),
-            RenderTarget::Image(target.clone().into()),
-            Transform::from_xyz(0., 0., 4.).looking_at(Vec3::ZERO, Vec3::Y),
-        ));
+        app.world_mut()
+            .spawn((Camera3d::default(), rendering::unit_view(&target, true)));
         app.world_mut().spawn((
             Camera2d,
             Camera {
@@ -849,20 +816,7 @@ mod tests {
             RenderTarget::Image(target.clone().into()),
         ));
         crate::test_support::finish_app(&mut app)?;
-        crate::test_support::render_until(&mut app, "healthy draw did not render", |app| {
-            let world = app.sub_app(RenderApp).world();
-            world
-                .resource::<crate::native::Drawn>()
-                .draws
-                .iter()
-                .any(|(entity, pipeline)| {
-                    *entity == healthy.into()
-                        && world
-                            .resource::<bevy::render::render_resource::PipelineCache>()
-                            .get_render_pipeline(*pipeline)
-                            .is_some()
-                })
-        })?;
+        rendering::wait_for_draws(&mut app, &[healthy], None, "healthy field material")?;
         for _ in 0..4 {
             app.update();
         }
@@ -889,14 +843,10 @@ mod tests {
                     ..default()
                 },
             )?;
-        crate::test_support::render_until(
-            &mut app,
-            "ready opening frame did not complete",
-            |_| shared.0.lock().unwrap().completed.load(Ordering::Acquire),
-        )?;
-        let pixels = crate::test_support::capture_image(&mut app, target)?
-            .try_into_dynamic()?
-            .to_rgba8();
+        rendering::render_until(&mut app, "ready opening frame did not complete", |_| {
+            shared.0.lock().unwrap().completed.load(Ordering::Acquire)
+        })?;
+        let pixels = rendering::capture(&mut app, &target)?;
         assert_eq!(pixels.get_pixel(8, 16).0, [0, 0, 255, 255]);
         assert_eq!(pixels.get_pixel(24, 16).0, [255, 0, 0, 255]);
         Ok(())

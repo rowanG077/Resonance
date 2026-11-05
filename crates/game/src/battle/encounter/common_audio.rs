@@ -70,12 +70,9 @@ impl Common {
         for key in elements.iter().chain(party.weapon_contact_sounds.values()) {
             self.audio.select_key(&mut selected, key, Role::Effect)?;
         }
-        let actions = self
-            .files
-            .catalogue::<resonance_content::action::Definition>()?;
-        for key in &self.actions {
+        for action in self.actions.values() {
             use resonance_content::action::Execution;
-            match &actions.get(key)?.execution {
+            match &action.execution {
                 Execution::Normal { track } => sounds.extend(event_sounds(&track.events)),
                 Execution::Opener { track } => sounds.extend(event_sounds(&track.events)),
                 Execution::Technique {

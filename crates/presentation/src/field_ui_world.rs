@@ -30,10 +30,17 @@ impl Artwork {
             resident,
         )?;
         common.prepare(commands, materials);
-        common.images.extend(common.menu.prepare_world_maps()?);
+        common
+            .dialogue
+            .images
+            .extend(common.menu.prepare_world_maps()?);
         let graphics = match resident.0.lock().unwrap().world.clone() {
             Some(graphics) => graphics,
-            None => Graphics::prepare(&common.menu, &common.surfaces[FONT_ATLAS], commands)?,
+            None => Graphics::prepare(
+                &common.menu,
+                &common.dialogue.surfaces[FONT_ATLAS],
+                commands,
+            )?,
         };
         Ok(Self {
             common,
@@ -192,15 +199,10 @@ impl Artwork {
         };
         self.common
             .render_world_notifications(session, prediction.as_deref_mut(), commands)?;
-        if !batch.indices.is_empty() {
-            self.graphics.layer.update(
-                batch.clone(),
-                [self.common.font.width, self.common.font.height],
-            );
-        }
+        let font = &self.common.font;
         self.graphics
             .layer
-            .show(!batch.indices.is_empty(), commands);
+            .publish_ref(&batch, [font.width, font.height], commands);
         self.common.resolution = resolution;
         if !self.common.skits.render(
             session.active_skit.as_ref(),
@@ -240,10 +242,8 @@ impl Artwork {
             commands,
             materials,
         )?;
-        self.common.menu.render(
+        self.common.menu.render_scene(
             menu::Source::World(session, prompt.as_deref()),
-            &self.common.font,
-            &self.common.spec,
             session
                 .menu
                 .as_ref()

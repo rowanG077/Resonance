@@ -28,7 +28,7 @@ const HOURGLASS_FLASH_DURATION: u8 = 2 * HOURGLASS_FLASH_RISE + HOURGLASS_FLASH_
 
 #[path = "battle_ui/layers.rs"]
 mod layers;
-use layers::{Depth, HudLayer, LayerDefinition, Palette, UiLayers};
+use layers::{Depth, HudLayer, Palette, UiLayers};
 
 pub(super) fn game_over_depth() -> f32 {
     Depth::GameOver.value()
@@ -110,10 +110,6 @@ impl EnemyIcon {
             notice_uv: [x, y, x + dx, y + dy],
         })
     }
-
-    fn layer(&self, image: Handle<Image>, depth: Depth) -> LayerDefinition {
-        LayerDefinition::new(image, [self.texture.width, self.texture.height], depth).nearest()
-    }
 }
 
 fn enemy_group_count(enemies: &[EnemyHud]) -> usize {
@@ -150,7 +146,7 @@ pub(super) struct GraphicsKey(
     UiInterpolation,
 );
 impl GraphicsKey {
-    fn of(d: &LayerDefinition) -> Self {
+    fn of(d: &HudLayer) -> Self {
         Self(
             d.image.id(),
             d.size,
@@ -303,127 +299,22 @@ impl Artwork {
             pending.required |= required;
             pending.image.clone()
         };
-        let atlas = load_image(art.font.texture.clone(), false, true);
-        let main_font = load_image(font.texture.clone(), false, true);
-        let palette = Palette {
-            solid: LayerDefinition::new(white, [1, 1], Depth::Background),
-            font: LayerDefinition::new(atlas, [art.font.width, art.font.height], Depth::Background)
-                .pixel_center(),
-            main_font: LayerDefinition::new(
-                main_font,
-                [font.width, font.height],
-                Depth::Background,
-            )
-            .pixel_center(),
-            nearest,
-            resident: resident.clone(),
+        let mut font_layer = |font: &BitmapFont| {
+            let image = load_image(font.texture.clone(), false, true);
+            HudLayer::new(image, [font.width, font.height], Depth::Background).pixel_center()
         };
-        let solid = |depth| palette.solid.clone().at(depth);
-        let text = |depth| palette.font.clone().at(depth).offset_depth(1.);
-        let main_text = |depth| palette.main_font.clone().at(depth).offset_depth(1.);
-        let input_atlas = &inputs.atlas;
-        let prompt_image = inputs.image.clone();
-        let mut load = |texture: &resonance_content::font::UiTexture, repeat, required| {
-            load_image(texture.path.clone(), repeat, required)
+        let mut palette = Palette {
+            solid: HudLayer::new(white, [1; 2], Depth::Background),
+            font: font_layer(&art.font),
+            main_font: font_layer(&font),
+            prompt: HudLayer::new(inputs.image.clone(), inputs.atlas.size, Depth::Vitals),
+            load: &mut load_image,
         };
-        let mut portraits = Vec::new();
-        for portrait in &art.portraits {
-            let layer = if let Some(texture) = portrait {
-                let image = load(texture, true, false);
-                LayerDefinition::new(image, [texture.width, texture.height], Depth::Party)
-                    .offset_depth(1.)
-            } else {
-                solid(Depth::Party)
-            };
-            portraits.push(layer);
+        let mut ui = UiLayers::load(&mut palette, &art, enemies);
+        let mut combat = combat::Hud::load(&art, enemies, stack_enemies, &mut palette)?;
+        for layer in ui.iter_mut().chain(&mut combat.layers) {
+            layer.bind(&nearest, materials, resident);
         }
-        let stat_icons = art
-            .stat_icons
-            .iter()
-            .enumerate()
-            .map(|(index, texture)| {
-                let image = load(&texture.texture, false, true);
-                let definition = LayerDefinition::hud(image, texture, Depth::Vitals);
-                if index == party::StatusIcon::UpArrow as usize
-                    || index == party::StatusIcon::DownArrow as usize
-                {
-                    definition.offset_depth(1.)
-                } else {
-                    definition
-                }
-            })
-            .collect::<Vec<_>>();
-        let rhythm_prompt =
-            LayerDefinition::new(prompt_image.clone(), input_atlas.size, Depth::Vitals);
-        let notice = notice::layers(&art, enemies, &palette, materials, &mut load);
-        let unison = unison::layers(
-            prompt_image.clone(),
-            input_atlas.size,
-            &palette,
-            &notice,
-            materials,
-        );
-        let scan = items::layers(&art, &palette, materials, &mut load);
-        let command_texture = load(&art.commands.texture, false, true);
-        let petrified_portraits = portraits
-            .iter()
-            .cloned()
-            .map(|layer| layer.effect(TextureEffect::RedChannel))
-            .collect();
-        let mut make = |definition| palette.layer(definition, materials);
-        let ui = UiLayers {
-            notice,
-            labels: [make(solid(Depth::Labels)), make(text(Depth::Labels))],
-            gauges: make(solid(Depth::Vitals)),
-            font: make(text(Depth::Vitals)),
-            patterned_vitals: make(
-                text(Depth::Vitals)
-                    .offset_depth(1.)
-                    .effect(TextureEffect::GlyphPattern),
-            ),
-            reserved_commands: make(text(Depth::Vitals).offset_depth(2.)),
-            // Above the unison frame and escape art, which also sit at
-            // `Meters + 1`; an equal depth left the order to the renderer.
-            floating: make(text(Depth::Meters).offset_depth(0.5)),
-            recovery: make(text(Depth::Recovery)),
-            scan,
-            transition: make(solid(Depth::Transition)),
-            commands: [
-                make(solid(Depth::Commands)),
-                make(
-                    LayerDefinition::new(
-                        command_texture,
-                        [art.commands.texture.width, art.commands.texture.height],
-                        Depth::Commands,
-                    )
-                    .offset_depth(1.),
-                ),
-                make(main_text(Depth::Commands).offset_depth(1.)),
-                make(text(Depth::Commands).offset_depth(1.)),
-            ],
-            ribbons: [
-                make(solid(Depth::Commands)),
-                make(main_text(Depth::Commands)),
-                make(text(Depth::Commands)),
-            ],
-            results: [
-                make(solid(Depth::Results)),
-                make(main_text(Depth::Results)),
-                make(text(Depth::Results)),
-                make(
-                    LayerDefinition::new(prompt_image, input_atlas.size, Depth::Results)
-                        .offset_depth(2.),
-                ),
-                make(solid(Depth::Results).offset_depth(2.)),
-            ],
-            portraits: palette.layers(portraits, materials),
-            petrified_portraits: palette.layers(petrified_portraits, materials),
-            stat_icons: palette.layers(stat_icons, materials),
-            rhythm_prompt: palette.layer(rhythm_prompt, materials),
-            unison,
-        };
-        let combat =
-            combat::Hud::load(&art, enemies, stack_enemies, &palette, materials, &mut load)?;
         let mut pending_images: Vec<_> = textures.into_values().collect();
         pending_images.push(PendingImage {
             image: inputs.image.clone(),
@@ -437,8 +328,8 @@ impl Artwork {
             menu::MenuAssets {
                 server,
                 materials,
-                font: (&ui.results[1].material, [font.width, font.height]),
-                cursor: &dialogue.cursor,
+                font: (&ui.results[1].material, &font),
+                dialogue: &dialogue,
                 inputs,
                 resident,
             },
@@ -498,21 +389,21 @@ impl Artwork {
             // encounter still requires its selected portrait.
             self.cutin
                 .layers
-                .retain(|_, layer| !omitted.contains(&layer.definition.image));
+                .retain(|_, layer| !omitted.contains(&layer.image));
             for (portrait, layer) in self.art.portraits.iter_mut().zip(&self.ui.portraits) {
-                if omitted.contains(&layer.definition.image) {
+                if omitted.contains(&layer.image) {
                     *portrait = None;
                 }
             }
             self.combat.omit_images(&omitted);
             // Omitted layers emit no geometry. Reuse the resident solid texture
             // so their preparation draws still have a valid material binding.
-            let fallback = self.ui.gauges.definition.image.clone();
+            let fallback = self.ui.gauges.image.clone();
             for layer in self
                 .layers_mut()
-                .filter(|layer| omitted.contains(&layer.definition.image))
+                .filter(|layer| omitted.contains(&layer.image))
             {
-                let original = std::mem::replace(&mut layer.definition.image, fallback.clone());
+                let original = std::mem::replace(&mut layer.image, fallback.clone());
                 let mut surface = materials
                     .get_mut(&layer.material)
                     .context("battle HUD surface unavailable")?;
@@ -539,7 +430,7 @@ impl Artwork {
             let inventory = resident.0.lock().unwrap();
             let mut used = std::collections::HashMap::new();
             for layer in self.layers_mut() {
-                let key = GraphicsKey::of(&layer.definition);
+                let key = GraphicsKey::of(layer);
                 let index = used.entry(key).or_insert(0usize);
                 if let Some(common) = inventory
                     .hud
@@ -548,10 +439,13 @@ impl Artwork {
                     .filter(|_| layer.rendered.is_none())
                 {
                     let mut rendered = common.clone();
-                    rendered.uploaded = None;
+                    #[cfg(test)]
+                    {
+                        rendered.uploaded = None;
+                    }
                     rendered.visible = false;
                     layer.material = rendered.material.clone();
-                    let transform = Transform::from_xyz(0., 0., layer.definition.depth);
+                    let transform = Transform::from_xyz(0., 0., layer.depth);
                     commands
                         .entity(rendered.entity)
                         .insert((transform, GlobalTransform::from(transform)));
@@ -572,7 +466,7 @@ impl Artwork {
             if let Some(rendered) = &layer.rendered {
                 inventory
                     .hud
-                    .entry(GraphicsKey::of(&layer.definition))
+                    .entry(GraphicsKey::of(layer))
                     .or_default()
                     .push(rendered.clone());
             }
@@ -662,14 +556,8 @@ impl Artwork {
         time: HudTime,
         commands: &mut Commands,
     ) -> Result<()> {
-        self.windows.render_script(
-            Some(frame),
-            &self.font,
-            &self.dialogue,
-            Some(&self.settings),
-            time.tick,
-            commands,
-        )
+        self.windows
+            .render_commands(Some(frame), Some(&self.settings), time.tick, commands)
     }
 
     pub(crate) fn render_command_page(
@@ -718,8 +606,6 @@ impl Artwork {
         self.windows.render_battle_page_with_script(
             current?.context("missing shared battle page")?,
             next?.map(|p| (p, time.visit)),
-            &self.font,
-            &self.dialogue,
             &self.settings,
             time.tick,
             menu::BattleScripts {
@@ -739,13 +625,14 @@ impl Artwork {
         preset_name: Option<&str>,
         commands: &mut Commands,
     ) -> Result<()> {
+        let batches = self.ui.ribbons.each_mut().map(HudLayer::begin);
         let batches = if frame.summon.as_ref().is_some_and(|summon| summon.hide_hud)
             || frame
                 .enemy_presentation
                 .as_ref()
                 .is_some_and(|scene| scene.hide_hud)
         {
-            std::array::from_fn(|_| Batch::default())
+            batches
         } else {
             self.ribbon_motion.draw(
                 input,
@@ -754,12 +641,10 @@ impl Artwork {
                 frame,
                 preset_name.unwrap_or(&self.art.captions.cancel_orders),
                 self.resolution.ui_rect(),
+                batches,
             )?
         };
-        for (layer, batch) in self.ui.ribbons.iter_mut().zip(batches) {
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        layers::upload(&mut self.ui.ribbons, batches, commands)
     }
 
     pub(crate) fn load_event_dialogue(
@@ -816,10 +701,7 @@ impl Artwork {
             attached_positions: &BTreeMap::new(),
             font: &self.font,
             spec: &self.dialogue,
-            images: &overlay.images,
-            layers: &mut overlay.layers,
-            head_heights: &mut overlay.head_heights,
-            choice_trail: &mut overlay.choice_trail,
+            overlay,
             ui: DialogueUi::Menu(&self.windows),
         }
         .render(
@@ -849,6 +731,15 @@ impl Artwork {
         self.windows.set_prompt_device(device)
     }
 
+    fn next_flash_age(&self, remaining: u16) -> Option<u8> {
+        if remaining > self.hourglass_remaining {
+            return Some(0);
+        }
+        self.hourglass_flash_age
+            .map(|age| age + 1)
+            .filter(|&age| age < HOURGLASS_FLASH_DURATION)
+    }
+
     pub fn render_transition(
         &mut self,
         frame: Option<&resonance_battle::TransitionFrame>,
@@ -874,36 +765,18 @@ impl Artwork {
         let flash = self.hourglass_flash_age.map(flash_at);
         // Event, summon and departure fades retain ownership of the screen.
         let frame = frame.or(flash.as_ref());
-        let mut cover = frame.map(|frame| {
-            Vec4::new(
-                frame.color[0] as f32,
-                frame.color[1] as f32,
-                frame.color[2] as f32,
-                frame.alpha as f32,
-            ) / 255.
-        });
+        let rgba = |frame: &resonance_battle::TransitionFrame| {
+            let [r, g, b] = frame.color;
+            Vec4::from_array([r, g, b, frame.alpha].map(f32::from)) / 255.
+        };
+        let mut cover = frame.map(rgba);
         let mut letterbox = f32::from(letterbox);
         if let Some(next) = prediction {
-            let age = if next.hourglass_remaining > self.hourglass_remaining {
-                Some(0)
-            } else {
-                self.hourglass_flash_age
-                    .map(|age| age + 1)
-                    .filter(|&age| age < HOURGLASS_FLASH_DURATION)
-            };
-            let flash = age.map(flash_at);
+            let flash = self.next_flash_age(next.hourglass_remaining).map(flash_at);
             let future = next.cover.or(flash.as_ref());
             let same_color = frame.zip(future).is_none_or(|(a, b)| a.color == b.color);
             if same_color {
-                let future = future.map(|frame| {
-                    Vec4::new(
-                        frame.color[0] as f32,
-                        frame.color[1] as f32,
-                        frame.color[2] as f32,
-                        frame.alpha as f32,
-                    ) / 255.
-                });
-                cover = match (cover, future) {
+                cover = match (cover, future.map(rgba)) {
                     (Some(a), Some(b)) => Some(a.lerp(b, next.alpha)),
                     (Some(mut a), None) => {
                         a.w *= 1. - next.alpha;
@@ -926,7 +799,7 @@ impl Artwork {
             Depth::Transition
         };
         layer.set_depth(depth.value(), commands);
-        let mut batch = Batch::default();
+        let mut batch = layer.begin();
         if letterbox != 0. {
             let [left, top, right, bottom] = self.resolution.ui_rect();
             let height = letterbox.min((bottom - top) * 0.5);
@@ -989,13 +862,7 @@ impl Artwork {
     /// Consume a completed update once. Drawing never ages feedback.
     pub fn advance(&mut self, frame: &BattleFrame, paused: bool) -> Result<()> {
         // The screen flash keeps running during command/target holds and after time stop ends.
-        self.hourglass_flash_age = if frame.hourglass_remaining > self.hourglass_remaining {
-            Some(0)
-        } else {
-            self.hourglass_flash_age
-                .map(|age| age + 1)
-                .filter(|&age| age < HOURGLASS_FLASH_DURATION)
-        };
+        self.hourglass_flash_age = self.next_flash_age(frame.hourglass_remaining);
         self.hourglass_remaining = frame.hourglass_remaining;
         let elapsed = u32::from(!paused);
         self.cutin.advance(frame)?;
@@ -1006,92 +873,7 @@ impl Artwork {
         self.notices.advance(frame, elapsed);
         self.advance_labels(frame.clock, elapsed);
         overlays::advance_tp_warnings(&mut self.tp_warnings, frame, elapsed)?;
-        // Apply this update's notifications after advancing existing labels.
-        for cue in &frame.cues {
-            match cue {
-                resonance_battle::Cue::CombatRetired => self.labels.clear(),
-                resonance_battle::Cue::Hit { actor, result, .. }
-                    if result.guard == resonance_battle::GuardResult::Broken =>
-                {
-                    let target = frame
-                        .actors
-                        .get(actor.index())
-                        .context("unknown Guard Break label actor")?;
-                    let position = target.condition_label_origin();
-                    overlays::request_at(
-                        &mut self.labels,
-                        &self.art.captions,
-                        *actor,
-                        overlays::LabelKind::GuardBreak,
-                        position,
-                    );
-                }
-                resonance_battle::Cue::ConditionLabel {
-                    actor,
-                    kind,
-                    position,
-                } => {
-                    ensure!(
-                        actor.index() < frame.actors.len(),
-                        "unknown condition label actor"
-                    );
-                    overlays::condition(
-                        &mut self.labels,
-                        &self.art.captions,
-                        *actor,
-                        *kind,
-                        *position,
-                    );
-                }
-                resonance_battle::Cue::OverLimitEntered { actor, position } => {
-                    ensure!(
-                        actor.index() < frame.actors.len(),
-                        "unknown Over Limit label actor"
-                    );
-                    overlays::request_at(
-                        &mut self.labels,
-                        &self.art.captions,
-                        *actor,
-                        overlays::LabelKind::OverLimit,
-                        *position,
-                    );
-                }
-                resonance_battle::Cue::ExSkillLabel { actor, position } => {
-                    ensure!(
-                        actor.index() < frame.actors.len(),
-                        "unknown EX skill label actor"
-                    );
-                    overlays::request_at(
-                        &mut self.labels,
-                        &self.art.captions,
-                        *actor,
-                        overlays::LabelKind::ExSkill,
-                        *position,
-                    );
-                }
-                resonance_battle::Cue::CustomLabel {
-                    actor,
-                    position,
-                    left,
-                    right,
-                    duration,
-                } => {
-                    ensure!(
-                        actor.index() < frame.actors.len(),
-                        "unknown custom label actor"
-                    );
-                    overlays::request_custom(
-                        &mut self.labels,
-                        *actor,
-                        [left.clone(), right.clone()],
-                        *position,
-                        *duration,
-                    );
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        overlays::apply_labels(&mut self.labels, &self.art.captions, frame)
     }
 
     pub fn overlay_request(
@@ -1118,8 +900,7 @@ impl Artwork {
         time: HudTime,
         commands: &mut Commands,
     ) -> Result<()> {
-        let mut panel = Batch::default();
-        let mut text = Batch::default();
+        let [mut panel, mut text] = self.ui.labels.each_mut().map(HudLayer::begin);
         let next = time.next.map(|n| (&n.frame, time.visit));
         for (&owner, label) in &self.labels {
             let Some(projected) = overlays::project_anchor(frames, next, |_| Some(label.position))
@@ -1149,22 +930,15 @@ impl Artwork {
             };
             warning.draw(&self.art.font, &self.art.captions.tp, projected, &mut text)?;
         }
-        for (layer, batch) in self.ui.labels.iter_mut().zip([panel, text]) {
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        layers::upload(&mut self.ui.labels, [panel, text], commands)
     }
 }
 
 #[cfg(test)]
 pub(super) fn test_tiled_surface(image: Handle<Image>, size: [u32; 2]) -> Surface {
     let mut materials = Assets::default();
-    let layer = HudLayer::load(
-        LayerDefinition::new(image.clone(), size, Depth::Notice),
-        &image,
-        &mut materials,
-        &Resident::default(),
-    );
+    let mut layer = HudLayer::new(image.clone(), size, Depth::Notice);
+    layer.bind(&image, &mut materials, &Resident::default());
     materials.get(&layer.material).unwrap().clone()
 }
 
@@ -1268,43 +1042,22 @@ fn test_artwork_with(
 fn required_fonts_decode_before_hud_activation() -> Result<()> {
     let root = fixtures::asset_root();
     let read = |path: &str| Ok(std::fs::read(root.join(path))?);
+    let decode = |font: &BitmapFont, read: &dyn Fn(&str) -> Result<Vec<u8>>| {
+        ui_image(
+            &font.texture,
+            [font.width, font.height],
+            false,
+            bevy::image::CompressedImageFormats::NONE,
+            &read,
+        )
+    };
     for mut font in [fixtures::battle_font()?, fixtures::dialogue_font()?] {
-        ui_image(
-            &font.texture,
-            [font.width, font.height],
-            false,
-            bevy::image::CompressedImageFormats::NONE,
-            &read,
-        )?;
-        assert!(
-            ui_image(
-                &font.texture,
-                [font.width, font.height],
-                false,
-                bevy::image::CompressedImageFormats::NONE,
-                &|_| anyhow::bail!("missing font")
-            )
-            .is_err()
-        );
-        assert!(
-            ui_image(
-                &font.texture,
-                [font.width, font.height],
-                false,
-                bevy::image::CompressedImageFormats::NONE,
-                &|_| Ok(b"invalid image".to_vec())
-            )
-            .is_err()
-        );
+        decode(&font, &read)?;
+        assert!(decode(&font, &|_| anyhow::bail!("missing font")).is_err());
+        assert!(decode(&font, &|_| Ok(b"invalid image".to_vec())).is_err());
+        // Authored coordinates may differ from stored image resolution.
         font.width += 1;
-        // Authored coordinates may differ from the stored image resolution.
-        ui_image(
-            &font.texture,
-            [font.width, font.height],
-            false,
-            bevy::image::CompressedImageFormats::NONE,
-            &read,
-        )?;
+        decode(&font, &read)?;
     }
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     assert!(

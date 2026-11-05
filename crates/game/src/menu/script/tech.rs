@@ -5,10 +5,6 @@ use crate::menu::techniques::{ArteRow, Cast, Edit, EditResult, Page as TechPage,
 use resonance_content::arte::{TechniqueTarget, document::Key as ArteKey};
 use resonance_events::party::TechniqueShortcut;
 
-const ROSTER: Type = record! {
-    "game::tech::Roster",
-    members, member, formation, mode, shortcut_count, count,
-};
 const CAST: Type = variants! {
     "game::tech::Cast",
     Cast, Unavailable, Ally, Party, Immediate,
@@ -26,13 +22,6 @@ menu_enum!(
         Conflict
     }
 );
-const ARTE: Type = record! {
-    "game::tech::Arte",
-    id, learned: Bool, can_forget: Bool, cast: CAST, rank, disabled: Bool, ready: Bool, available: Bool, target: TARGET,
-};
-const ASSIGNMENT: Type = record!("game::tech::Assignment", member, arte, row);
-const DETAILS: Type = record!("game::tech::Details", element, cost, uses, doll: Bool);
-const ARTE_TEXT: Type = record!("game::tech::ArteText", name: TEXT, description: TEXT);
 const RECORDING: Type = variants!(
     "game::tech::Recording",
     Idle = 0,
@@ -81,8 +70,7 @@ fn update<'a>(h: &'a mut Host<'_>) -> Result<TechPage<'a>, String> {
 }
 
 fn member(page: TechPage<'_>, slot: i32) -> Result<usize, String> {
-    page.member_index(slot as usize)
-        .map_err(|error| error.to_string())
+    page.member_index(slot as usize).script()
 }
 
 pub(super) fn stage_edit(h: &mut Host<'_>, edit: Edit) -> Result<Option<EditResult>, String> {
@@ -125,33 +113,31 @@ fn commit(h: &mut Host<'_>, edit: Edit) -> Reply {
     scalar(stage_edit(h, edit)?.is_some())
 }
 
-fn shortcut(h: &mut Host<'_>, args: &[i32]) -> Reply {
+fn shortcut(h: &mut Host<'_>, owner: i32, slot: usize, caster: i32, arte: i32) -> Reply {
     let page = update(h)?;
-    let owner = args[0] as usize;
-    let index = member(page, args[0])?;
-    let slot = args[1] as usize;
-    if slot >= page.shortcut_count(owner) {
+    let index = member(page, owner)?;
+    if slot >= page.shortcut_count(owner as usize) {
         return scalar(false);
     }
     // Zero denotes a missing arte. Only an explicit -1 can clear a slot.
-    let selected = if args[3] == -1 {
+    let selected = if arte == -1 {
         if page.party.members[index].shortcut_ref(slot).is_none() {
             return scalar(false);
         }
         None
     } else {
-        let caster = member(page, args[2])?;
-        if (slot < 4 && caster != index) || (slot >= 4 && args[2] >= 4) {
+        let caster_index = member(page, caster)?;
+        if (slot < 4 && caster_index != index) || (slot >= 4 && caster >= 4) {
             return scalar(false);
         }
         let Some(row) = page
-            .active_arte(caster, args[3])
-            .filter(|row| page.available(caster, row.id))
+            .active_arte(caster_index, arte)
+            .filter(|row| page.available(caster_index, row.id))
         else {
             return scalar(false);
         };
         Some(TechniqueShortcut {
-            character: page.party.members[caster].character.clone(),
+            character: page.party.members[caster_index].character.clone(),
             technique: row.key.clone(),
         })
     };
@@ -165,17 +151,15 @@ fn shortcut(h: &mut Host<'_>, args: &[i32]) -> Reply {
     )
 }
 
-fn cast(h: &mut Host<'_>, args: &[i32]) -> Reply {
+fn cast(h: &mut Host<'_>, caster: i32, arte: i32, target: i32) -> Reply {
     let page = update(h)?;
-    let member = member(page, args[0])?;
-    let Some(row) = page.active_arte(member, args[1]) else {
+    let member = member(page, caster)?;
+    let Some(row) = page.active_arte(member, arte) else {
         return scalar(ServiceCue::Error.raw());
     };
     let target = match page.cast(member, &row) {
-        Cast::Ally | Cast::Party if (args[2] as usize) < page.party_count() => {
-            Some(args[2] as usize)
-        }
-        Cast::Immediate if args[2] == -1 => None,
+        Cast::Ally | Cast::Party if (target as usize) < page.party_count() => Some(target as usize),
+        Cast::Immediate if target == -1 => None,
         _ => return scalar(ServiceCue::Error.raw()),
     };
     let technique = row.key.clone();
@@ -195,7 +179,7 @@ fn cast(h: &mut Host<'_>, args: &[i32]) -> Reply {
         technique,
         target: page
             .member_index(target.ok_or("missing field target")?)
-            .map_err(|error| error.to_string())?,
+            .script()?,
         at_save_point: page.at_save_point(),
     };
     scalar(
@@ -207,51 +191,55 @@ fn cast(h: &mut Host<'_>, args: &[i32]) -> Reply {
 }
 
 menu_reads! {
-    tech::arte_text(arte) -> ARTE_TEXT => |h, a, t| {
-        let id = u16::try_from(a[0]).map_err(|_| "invalid arte UI handle")?;
-        let text = h.text_data()?.arte_ui_text(id).map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![t.insert(&text.name)?, t.insert(&text.description)?]))
+    tech::arte_text(arte) => |h, t| {
+        let id = u16::try_from(arte).map_err(|_| "invalid arte UI handle")?;
+        let text = h.text_data()?.arte_ui_text(id).script()?;
+    } -> ArteText {
+        name: TEXT = t.insert(&text.name)?,
+        description: TEXT = t.insert(&text.description)?,
     };
-    tech::roster(position) -> ROSTER => |h, a| {
+    tech::roster(position) => |h| {
         let (page, cache) = h.tech()?;
-        let slot = a[0] as usize;
-        let index = member(page, a[0])?;
+        let slot = position as usize;
+        let index = member(page, position)?;
         // Battle actor order may differ from field formation order.
         let id = &page.party.members[index].character;
         let formation = page.party.formation.iter().position(|key| key == id)
             .ok_or("missing Tech portrait")?;
-        Ok(NativeResult::Values(vec![
-            page.party_count() as i32, index as i32, formation as i32,
-            page.control_mode_at(slot).into(), page.shortcut_count(slot) as i32,
-            rows(page, index, cache).len() as i32,
-        ]))
+    } -> Roster {
+        members = page.party_count() as i32,
+        member = index as i32, formation = formation as i32,
+        mode = page.control_mode_at(slot),
+        shortcut_count = page.shortcut_count(slot) as i32,
+        count = rows(page, index, cache).len() as i32,
     };
-    tech::arte(position, row) -> ARTE => |h, a| {
+    tech::arte(position, row: usize) => |h| {
         let (page, cache) = h.tech()?;
-        let index = member(page, a[0])?;
-        let Some(&id) = rows(page, index, cache).get(a[1] as usize) else {
+        let index = member(page, position)?;
+        let Some(&id) = rows(page, index, cache).get(row) else {
             // Missing rows carry handle zero and Cast::Unavailable.
-            return Ok(NativeResult::Values(vec![0; ARTE.slots()]));
+            return values(Arte::default());
         };
         let key = arte_key(page, id.into())?;
         let row = ArteRow { id, key, tech: &page.data.techniques[key] };
         let actor = &page.party.members[index];
-        Ok(NativeResult::Values(vec![
-            id.into(), actor.active_arte(key).into(), (!page.battle() && actor.can_forget_technique(key, row.tech)).into(),
-            page.cast(index, &row) as i32, row.tech.rank.into(),
-            actor.disabled_techniques.contains(key).into(), page.ready(index, id).into(),
-            page.available(index, id).into(), row.tech.target as i32,
-        ]))
+    } -> Arte {
+        id, learned: Bool = actor.active_arte(key),
+        can_forget: Bool = !page.battle() && actor.can_forget_technique(key, row.tech),
+        cast: CAST = page.cast(index, &row) as i32, rank = row.tech.rank,
+        disabled: Bool = actor.disabled_techniques.contains(key),
+        ready: Bool = page.ready(index, id),
+        available: Bool = page.available(index, id),
+        target: TARGET = row.tech.target as i32,
     };
-    tech::binding(owner, caster, arte) -> BINDING => |h, a| {
+    tech::binding(owner, caster: usize, arte) -> BINDING => |h| {
         let page = h.roster()?;
-        let id = a[2].try_into().map_err(|_| "invalid binding arte")?;
+        let id = arte.try_into().map_err(|_| "invalid binding arte")?;
         if id == 0 {
             return scalar(Binding::Empty as i32);
         }
-        let chord = page.recorded_chord(a[0] as usize, a[1] as usize, id)
-            .map_err(|error| error.to_string())?;
-        let owner = &page.party.members[member(page, a[0])?];
+        let chord = page.recorded_chord(owner as usize, caster, id).script()?;
+        let owner = &page.party.members[member(page, owner)?];
         let map = &page.party.settings.preferences.keymap;
         scalar(match chord {
             None => Binding::Empty,
@@ -259,51 +247,54 @@ menu_reads! {
             Some(_) => Binding::Conflict,
         } as i32)
     };
-    tech::assignment(owner, slot) -> ASSIGNMENT => |h, a| {
+    tech::assignment(owner, slot: usize) => |h| {
         let (page, cache) = h.tech()?;
-        let index = member(page, a[0])?;
-        let Some((caster, key)) = page.party.members[index].shortcut_ref(a[1] as usize) else {
-            return Ok(NativeResult::Values(vec![-1, 0, -1]));
+        let index = member(page, owner)?;
+        let Some((caster, key)) = page.party.members[index].shortcut_ref(slot) else {
+            let missing: Assignment = [-1, 0, -1];
+            return values(missing);
         };
         // An assist can belong to a party member outside the battle roster.
         let member = page.party.member_index(caster)?;
-        let id = page.data.arte_ui_handle(key).map_err(|e| e.to_string())?;
+        let id = page.data.arte_ui_handle(key).script()?;
         let row = rows(page, member, cache).iter().position(|&n| n == id);
-        Ok(NativeResult::Values(vec![member as i32, id.into(), row.map_or(-1, |n| n as i32)]))
+    } -> Assignment {
+        member = member as i32, arte = id,
+        row = row.map_or(-1, |n| n as i32),
     };
-    tech::details(member, arte) -> DETAILS => |h, a| {
+    tech::details(member: usize, arte) => |h| {
         let page = h.roster()?;
-        let index = a[0] as usize;
-        let actor = page.party.members.get(index).ok_or("invalid Tech caster")?;
-        let key = arte_key(page, a[1])?;
+        let actor = page.party.members.get(member).ok_or("invalid Tech caster")?;
+        let key = arte_key(page, arte)?;
         let uses = actor.doll_progress.as_ref().map_or(&actor.technique_uses, |d| &d.uses);
-        Ok(NativeResult::Values(vec![
-            page.data.techniques[key].element.into(), page.arte_cost(index, key).map_or(-1, |n| n as i32),
-            uses.get(key).copied().unwrap_or(0) as i32, actor.doll_progress.is_some().into(),
-        ]))
+    } -> Details {
+        element = page.data.techniques[key].element,
+        cost = page.arte_cost(member, key).map_or(-1, |n| n as i32),
+        uses = uses.get(key).copied().unwrap_or(0) as i32,
+        doll: Bool = actor.doll_progress.is_some(),
     };
-    tech::related(position, arte, row) -> I32 => |h, a| {
+    tech::related(position, arte, row: usize) -> I32 => |h| {
         let (page, cache) = h.tech()?;
-        let rows = rows(page, member(page, a[0])?, cache);
-        let key = arte_key(page, a[1])?;
+        let rows = rows(page, member(page, position)?, cache);
+        let key = arte_key(page, arte)?;
         let mut related = page.data.techniques[key].alternatives.iter()
             .filter_map(|id| page.data.arte_ui_handle(id).ok()).filter(|id| rows.contains(id));
-        scalar(related.nth(a[2] as usize).unwrap_or_default())
+        scalar(related.nth(row).unwrap_or_default())
     };
-    tech::recording() -> RECORDING => |h, _, t| {
+    tech::recording() -> RECORDING => |h, t| {
         let page = h.roster()?;
-        let values = match page.binding {
+        let recording = match page.binding {
             Recording::Idle => [0, 0, 0],
             Recording::Capturing { .. } => [1, 0, 0],
             Recording::Recorded => [2, 0, 0],
             Recording::Conflict(pending) => [
                 3,
                 page.party.member_index(&pending.previous.character)? as i32,
-                page.data.arte_ui_handle(&pending.previous.technique).map_err(|e| e.to_string())?.into(),
+                page.data.arte_ui_handle(&pending.previous.technique).script()?.into(),
             ],
             Recording::Rejected(message) => [4, t.insert(message)?, 0],
         };
-        Ok(NativeResult::Values(values.into()))
+        values(recording)
     };
 }
 
@@ -330,12 +321,8 @@ fn edit_arte(h: &mut Host<'_>, position: i32, id: i32, op: i32, owner: i32) -> R
         .filter(|row| op != 2 || page.available(caster, row.id))
     else {
         if op == 2 {
-            h.menu.drafts_mut().arte_binding = Recording::Rejected(
-                page.data
-                    .label("tech_combo_learn")
-                    .map_err(|e| e.to_string())?
-                    .to_owned(),
-            );
+            h.menu.drafts_mut().arte_binding =
+                Recording::Rejected(page.data.label("tech_combo_learn").script()?.to_owned());
         }
         return scalar(false);
     };
@@ -378,27 +365,26 @@ fn edit_arte(h: &mut Host<'_>, position: i32, id: i32, op: i32, owner: i32) -> R
 }
 
 menu_api! {
-    tech::control(position, mode) -> Bool => |h, a| {
+    tech::control(position: usize, mode) -> Bool => |h| {
         let page = update(h)?;
-        let slot = a[0] as usize;
-        if slot >= page.party_count().min(4) || !(0..3).contains(&a[1]) {
+        if position >= page.party_count().min(4) || !(0..3).contains(&mode) {
             return Err("invalid Tech control mode".into());
         }
         commit(
             h,
             Edit::Control {
-                slot,
-                value: a[1] as u8,
+                slot: position,
+                value: mode as u8,
             },
         )
     };
-    tech::shortcut(owner, slot, caster, arte) -> Bool => |h, a| shortcut(h, a);
-    tech::edit(caster, arte, operation: OP) -> Bool => |h, a| edit_arte(h, a[0], a[1], a[2], a[3]);
-    tech::cast(caster, arte, target) -> I32 => |h, a| cast(h, a);
-    tech::finish_binding(transfer: Bool) -> Bool => |h, a| {
+    tech::shortcut(owner, slot: usize, caster, arte) -> Bool => |h| { shortcut(h, owner, slot, caster, arte) };
+    tech::edit(caster, arte, operation: [OP]) -> Bool => |h| { edit_arte(h, caster, arte, operation[0], operation[1]) };
+    tech::cast(caster, arte, target) -> I32 => |h| { cast(h, caster, arte, target) };
+    tech::finish_binding(transfer: Bool) -> Bool => |h| {
         update(h)?;
         let binding = std::mem::take(&mut h.menu.drafts_mut().arte_binding);
-        if a[0] == 0 {
+        if !transfer {
             return scalar(true);
         }
         let Recording::Conflict(pending) = binding else {
@@ -440,7 +426,7 @@ mod tests {
         let catalog = if bindings {
             Catalog::arte_bindings_demo()?
         } else {
-            super::super::catalog::tests::controller("tech", "", "")?
+            test_controller("tech", "", "")?
         };
         page_with(catalog)
     }
@@ -487,7 +473,7 @@ mod tests {
 
     #[test]
     fn transactions_validate_owners_casters_handles_and_targets() -> anyhow::Result<()> {
-        let catalog = super::super::catalog::tests::controller(
+        let catalog = test_controller(
             "tech",
             "update(ui::action());",
             r#"
@@ -524,7 +510,7 @@ mod tests {
     fn field_cast_from_an_assist_list_uses_the_caster_then_returns_to_the_owner()
     -> anyhow::Result<()> {
         let mut menu = scripted_page(false)?;
-        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        let party = menu.party_mut();
         party.settings.battle_controls[1] = 1;
         party.members[0].hp = 10;
         party.members[1].hp = 100;
@@ -542,7 +528,7 @@ mod tests {
             Some(ServiceCue::Error.raw())
         );
         assert_eq!(menu.tech_focus(), Focus::AssistList);
-        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        let party = menu.party_mut();
         party.members[1].ailments.curse = false;
         let before = [party.members[0].tp, party.members[1].tp];
         let expected = menu.selected_technique().unwrap();
@@ -604,7 +590,7 @@ mod tests {
         let mut menu = scripted_page(true)?;
         let selected = menu.selected_technique().unwrap().technique;
         let slots = [Some(selected.clone()), Some(selected), None, None];
-        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        let party = menu.party_mut();
         for owner in &mut party.members[..2] {
             owner.set_active_shortcuts(slots.clone());
         }

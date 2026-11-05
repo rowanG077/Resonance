@@ -317,23 +317,11 @@ impl Party {
                 let maximum = member.maximum_vitals()[0];
                 recover(&mut member.hp, maximum, hp.into())
             }
-            TechniqueUse::Cure { .. } if member.has_curable_ailment() => {
-                member.ailments = Default::default();
-                true
-            }
+            TechniqueUse::Cure { .. } => member.cure(),
             TechniqueUse::Revive { hp } => member.revive(hp.into()),
             _ => false,
         };
-        let changed = if action.targets_all() {
-            let mut changed = false;
-            for id in &self.formation {
-                let index = self.member_index(id)?;
-                changed |= apply(&mut self.members[index]);
-            }
-            changed
-        } else {
-            apply(&mut self.members[target])
-        };
+        let changed = self.apply_to_targets(target, action.targets_all(), apply)?;
         if changed {
             self.members[caster].tp -= cost;
         }
@@ -349,134 +337,96 @@ impl Party {
 
 #[cfg(test)]
 mod binding_tests {
-    use super::super::native_test_source::{arte, character, fixture};
     use super::*;
-    use resonance_content::input::{InputChord, PhysicalInput, StandardAction};
+    use crate::{
+        menu_fixture::{arte, character, fixture},
+        party::tests::{keys, round_trip, snapshot, target},
+    };
+    use resonance_content::input::{AxisDirection::*, InputChord, PhysicalInput, StandardAction};
+
     #[test]
-    fn one_combo_per_arte_replaces_roundtrips_and_is_cleared_when_forgotten() {
+    fn one_combo_per_arte_replaces_roundtrips_and_is_cleared_when_forgotten() -> Result<(), String>
+    {
         let (data, _, mut party) = fixture();
         party.members[0].techniques.insert(arte(10));
         let map = party.settings.preferences.keymap.clone();
+        let other = |n| PhysicalInput::Button(format!("Other({n})"));
         for action in StandardAction::ALL {
             for input in map.get(action) {
-                let result =
-                    party.assign_arte_binding(0, arte(10), InputChord(vec![input.clone()]));
-                assert_eq!(result.is_err(), action.combat_action().is_some());
+                let chord = InputChord(vec![input.clone()]);
+                let result = party.assign_arte_binding(0, arte(10), chord);
+                assert_eq!(
+                    result.is_err(),
+                    action.combat_action().is_some(),
+                    "{action:?}"
+                );
             }
         }
         for n in 0..32 {
+            let chord = InputChord(vec![other(n)]);
             assert!(
-                party
-                    .assign_arte_binding(
-                        0,
-                        arte(10),
-                        InputChord(vec![PhysicalInput::Button(format!("Other({n})"))])
-                    )
-                    .unwrap()
+                party.assign_arte_binding(0, arte(10), chord)?,
+                "replacement {n}"
             );
         }
-        assert_eq!(party.members[0].arte_bindings.len(), 1);
-        let mut restored: Party =
-            serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
-        assert_eq!(
-            restored.members[0].arte_bindings,
-            party.members[0].arte_bindings
-        );
+        let bindings = &party.members[0].arte_bindings;
+        assert_eq!(bindings.len(), 1);
+        let mut restored = round_trip(&party);
+        assert_eq!(&restored.members[0].arte_bindings, bindings);
         assert_eq!(party.settings.preferences.keymap, map);
-        // Remapping a free input onto a combat action protects that action immediately.
-        restored.settings.preferences.keymap.assign(
-            StandardAction::Confirm,
-            PhysicalInput::Button("Other(31)".into()),
-        );
-        assert!(
-            restored.members[0].arte_bindings[0]
-                .chord
-                .validate(&restored.settings.preferences.keymap)
-                .is_err()
-        );
-        restored.members[0].unison_arte = Some(arte(10));
+        // Remapping a free input onto a combat action protects it immediately.
+        let map = &mut restored.settings.preferences.keymap;
+        map.assign(StandardAction::Confirm, other(31));
+        let member = &mut restored.members[0];
+        assert!(member.arte_bindings[0].chord.validate(map).is_err());
+        member.unison_arte = Some(arte(10));
         restored.remove_technique(0, &arte(10));
         assert_eq!(restored.members[0].unison_arte, None);
         assert!(restored.members[0].arte_bindings.is_empty());
 
         // The default movement keys are ordinary keys after rebinding.
-        let key = |name: &str| PhysicalInput::Key(name.into());
         let map = &mut party.settings.preferences.keymap;
-        map.assign(StandardAction::MoveLeft, key("KeyJ"));
-        map.assign(StandardAction::MoveUp, key("KeyI"));
-        let chord = InputChord(vec![key("KeyA"), key("KeyW")]);
-        party
-            .assign_arte_binding(0, arte(10), chord.clone())
-            .unwrap();
-        let mut loaded: Party =
-            serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
+        for (action, key) in [
+            (StandardAction::MoveLeft, "KeyJ"),
+            (StandardAction::MoveUp, "KeyI"),
+        ] {
+            map.assign(action, PhysicalInput::Key(key.into()));
+        }
+        let chord = keys(["KeyA", "KeyW"]);
+        party.assign_arte_binding(0, arte(10), chord.clone())?;
+        let mut loaded = round_trip(&party);
         loaded.recover(&data).unwrap();
         assert_eq!(loaded.members[0].arte_bindings[0].chord, chord);
+        Ok(())
     }
-    #[test]
-    fn recording_and_replacement_are_local_to_the_owner_and_caster() {
-        let (data, _, mut party) = fixture();
-        let chord = InputChord(vec![
-            PhysicalInput::Key("Enter".into()),
-            PhysicalInput::Key("KeyW".into()),
-        ]);
-        let reverse = InputChord(chord.0.iter().cloned().rev().collect());
-        let other = InputChord(vec![PhysicalInput::Key("F11".into())]);
-        let own = TechniqueShortcut {
-            character: character(1),
-            technique: arte(10),
-        };
-        let ally = TechniqueShortcut {
-            character: character(3),
-            technique: arte(10),
-        };
 
-        party
-            .assign_arte_binding(0, arte(10), chord.clone())
-            .unwrap();
-        assert!(
-            !party
-                .assign_arte_binding(0, arte(10), reverse.clone())
-                .unwrap()
-        );
-        party
-            .assign_arte_binding(2, arte(10), reverse.clone())
-            .unwrap();
-        party
-            .record_arte_binding(0, ally.clone(), other.clone(), None)
-            .unwrap();
-        let before = serde_json::to_value(&party).unwrap();
+    #[test]
+    fn recording_and_replacement_are_local_to_the_owner_and_caster() -> Result<(), String> {
+        let (data, _, mut party) = fixture();
+        let chord = keys(["Enter", "KeyW"]);
+        let reverse = keys(["KeyW", "Enter"]);
+        let other = keys(["F11"]);
+        let own = target(1, 10);
+        let ally = target(3, 10);
+        party.assign_arte_binding(0, arte(10), chord.clone())?;
+        assert!(!party.assign_arte_binding(0, arte(10), reverse.clone())?);
+        party.assign_arte_binding(2, arte(10), reverse.clone())?;
+        party.record_arte_binding(0, ally.clone(), other.clone(), None)?;
+        let before = snapshot(&party);
         let mut party: Party = serde_json::from_value(before.clone()).unwrap();
         party.recover(&data).unwrap();
         assert_eq!(party.arte_binding_target(0, &chord), Some(own.clone()));
         assert_eq!(party.arte_binding_target(0, &other), Some(ally.clone()));
 
-        let unknown = TechniqueShortcut {
-            character: character(3),
-            technique: arte(999),
-        };
-        assert!(
-            party
-                .record_arte_binding(0, ally.clone(), reverse.clone(), None)
-                .is_err()
-        );
-        assert!(
-            party
-                .record_arte_binding(0, unknown, reverse.clone(), Some(own.clone()))
-                .is_err()
-        );
-        assert_eq!(serde_json::to_value(&party).unwrap(), before);
-        assert!(
-            party
-                .record_arte_binding(0, ally.clone(), reverse, Some(own.clone()))
-                .unwrap()
-        );
+        let replace =
+            |p: &mut Party, next, prior| p.record_arte_binding(0, next, reverse.clone(), prior);
+        assert!(replace(&mut party, ally.clone(), None).is_err());
+        assert!(replace(&mut party, target(3, 999), Some(own.clone())).is_err());
+        assert_eq!(snapshot(&party), before);
+        assert!(replace(&mut party, ally.clone(), Some(own.clone()))?);
         assert_eq!(party.arte_binding_target(0, &other), None);
-        assert!(
-            party
-                .record_arte_binding(0, own.clone(), chord.clone(), Some(own))
-                .is_err()
-        );
+        let stale = party.record_arte_binding(0, own.clone(), chord.clone(), Some(own));
+        assert!(stale.is_err());
 
         party.remove_technique(0, &arte(10));
         for owner in [0, 2] {
@@ -486,83 +436,55 @@ mod binding_tests {
         for owner in [0, 2] {
             assert!(party.members[owner].arte_bindings.is_empty());
         }
+        Ok(())
     }
+
     #[test]
-    fn either_horizontal_sign_claims_the_same_arte_slot() {
-        use resonance_content::input::AxisDirection;
+    fn either_horizontal_sign_claims_the_same_arte_slot() -> Result<(), String> {
+        use PhysicalInput::{Axis, Button};
         let (_, _, mut party) = fixture();
         party.members[0].techniques.extend([arte(10), arte(11)]);
-        let chord = |axis| {
-            InputChord(vec![
-                PhysicalInput::Button("East".into()),
-                PhysicalInput::Axis(axis),
-            ])
-        };
-        party
-            .assign_arte_binding(0, arte(10), chord(AxisDirection::LeftLeft))
-            .unwrap();
-        assert_eq!(
-            party.members[0].arte_bindings[0].chord,
-            chord(AxisDirection::LeftHorizontal).normalized(&party.settings.preferences.keymap)
-        );
-        let previous = party
-            .arte_binding_target(0, &chord(AxisDirection::LeftRight))
-            .unwrap();
+        let chord = |axis| InputChord(vec![Button("East".into()), Axis(axis)]);
+        party.assign_arte_binding(0, arte(10), chord(LeftLeft))?;
+        let expected = chord(LeftHorizontal).normalized(&party.settings.preferences.keymap);
+        assert_eq!(party.members[0].arte_bindings[0].chord, expected);
+        let right = chord(LeftRight);
+        let previous = party.arte_binding_target(0, &right).unwrap();
         assert_eq!(previous.technique, arte(10));
         assert!(
             party
-                .assign_arte_binding(0, arte(11), chord(AxisDirection::LeftRight))
+                .assign_arte_binding(0, arte(11), right.clone())
                 .is_err()
         );
-        party
-            .record_arte_binding(
-                0,
-                TechniqueShortcut {
-                    character: character(1),
-                    technique: arte(11),
-                },
-                chord(AxisDirection::LeftRight),
-                Some(previous),
-            )
-            .unwrap();
+        party.record_arte_binding(0, target(1, 11), right, Some(previous))?;
         assert_eq!(party.members[0].arte_bindings.len(), 1);
         assert_eq!(party.members[0].arte_bindings[0].technique, arte(11));
+        Ok(())
     }
+
     #[test]
     fn saved_recordings_require_distinct_targets_and_chords_per_owner() {
         use resonance_content::input::ArteBinding;
         let (data, _, mut party) = fixture();
-        party.members[0].techniques.insert(arte(10));
-        party.members[1].techniques.insert(arte(10));
-        let chord = InputChord(vec![
-            PhysicalInput::Key("Enter".into()),
-            PhysicalInput::Key("ArrowUp".into()),
-        ]);
-        party
-            .assign_arte_binding(0, arte(10), chord.clone())
-            .unwrap();
+        for m in &mut party.members[..2] {
+            m.techniques.insert(arte(10));
+        }
+        let chord = keys(["Enter", "ArrowUp"]);
+        party.assign_arte_binding(0, arte(10), chord).unwrap();
         party.validate(&data).unwrap();
-        party.members[0].arte_bindings.push(ArteBinding {
-            caster: None,
+        let extra = |caster, chord| ArteBinding {
+            caster,
+            chord,
             technique: arte(10),
-            chord: InputChord(vec![PhysicalInput::Key("F11".into())]),
-        });
-        assert!(
-            party
-                .validate(&data)
-                .unwrap_err()
-                .to_string()
-                .contains("arte assignment")
-        );
-        party.members[0].arte_bindings.pop();
-        party.members[0].arte_bindings.push(ArteBinding {
-            caster: Some(character(2)),
-            technique: arte(10),
-            chord: InputChord(chord.0.into_iter().rev().collect()),
-        });
+        };
+        party.members[0]
+            .arte_bindings
+            .push(extra(None, keys(["F11"])));
+        let error = party.validate(&data).unwrap_err();
+        assert!(error.to_string().contains("arte assignment"), "{error:#}");
+        party.members[0].arte_bindings[1] = extra(Some(character(2)), keys(["ArrowUp", "Enter"]));
         assert!(party.validate(&data).is_err());
-        party.members[0].arte_bindings[1].chord =
-            InputChord(vec![PhysicalInput::Key("F11".into())]);
+        party.members[0].arte_bindings[1].chord = keys(["F11"]);
         party.validate(&data).unwrap();
         party.members[1].techniques.remove(&arte(10));
         assert!(party.validate(&data).is_err());

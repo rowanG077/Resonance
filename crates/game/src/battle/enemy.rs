@@ -367,6 +367,43 @@ impl super::encounter::resources::Resources<'_> {
         }
         Ok(key)
     }
+    fn physical_opening(
+        &mut self,
+        common: &battle_enemy::Physical,
+        bank: Option<&super::EffectResource>,
+        events: &mut Vec<(u16, resonance_battle::AttackEvent)>,
+    ) -> Result<()> {
+        use resonance_battle::AttackEvent as Event;
+        const ARTE_BRAKING: f32 = 0.55;
+        events.push((0, Event::Braking(ARTE_BRAKING)));
+        if let Some(member) = common.effect {
+            let appearance = self
+                .prepared
+                .effect_member(bank.unwrap_or(&self.techniques), member)?;
+            let origin = resonance_battle::AttackOrigin::ActorRoot;
+            events.push((
+                0,
+                if bank.is_some() {
+                    Event::InitializedActionEffect { appearance, origin }
+                } else {
+                    Event::ActionEffect { appearance, origin }
+                },
+            ));
+        }
+        if let Some(seal) = common.seal {
+            self.seal_events(&common.launches, &common.callback_hits, seal, events)?;
+        }
+        if let Some(burst) = &common.contact_burst {
+            let launch = common
+                .launches
+                .first()
+                .context("missing physical arte release")?;
+            events.push((launch.at, self.contact_burst(burst)?));
+        }
+        self.shockwaves(&common.shockwaves, events)?;
+        Ok(())
+    }
+
     fn enemy_track(
         &mut self,
         EnemyAction {
@@ -407,32 +444,7 @@ impl super::encounter::resources::Resources<'_> {
             physical: common, ..
         } = execution
         {
-            const ARTE_BRAKING: f32 = 0.55;
-            events.push((0, Event::Braking(ARTE_BRAKING)));
-            if let Some(member) = common.effect {
-                let bank = attack_bank.as_ref().unwrap_or(&self.techniques);
-                let appearance = self.prepared.effect_member(bank, member)?;
-                let origin = resonance_battle::AttackOrigin::ActorRoot;
-                events.push((
-                    0,
-                    if attack_bank.is_some() {
-                        Event::InitializedActionEffect { appearance, origin }
-                    } else {
-                        Event::ActionEffect { appearance, origin }
-                    },
-                ));
-            }
-            if let Some(seal) = common.seal {
-                self.seal_events(&common.launches, &common.callback_hits, seal, &mut events)?;
-            }
-            if let Some(burst) = &common.contact_burst {
-                let launch = common
-                    .launches
-                    .first()
-                    .context("missing physical arte release")?;
-                events.push((launch.at, self.contact_burst(burst)?));
-            }
-            self.shockwaves(&common.shockwaves, &mut events)?;
+            self.physical_opening(common, attack_bank.as_ref(), &mut events)?;
         }
         let weapons =
             if let Some(resonance_content::battle_action::EnemyBehavior::ActionWeapons {

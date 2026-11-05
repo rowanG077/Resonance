@@ -51,7 +51,7 @@ field_api! {
     clock::set_field_countdown(duration: Ticks) => SetFieldCountdown;
     clock::played_ticks() -> Ticks => |h, _, _| {
         let ticks = i32::try_from(h.world.played_ticks).map_err(|_| "play time exceeds script range")?;
-        Ok(NativeResult::Continue(Some(ticks)))
+        answer(ticks)
     };
 
     field::random_below(limit: I32) -> I32 => |h, a, m| {
@@ -65,7 +65,7 @@ field_api! {
         let NativeResult::Resource(current) = h.scenario(NativeCall::GetCurrentField, &[], m)? else {
             return Err("invalid current field result".into());
         };
-        Ok(NativeResult::Continue(Some(i32::from(current == a[0]))))
+        answer(current == a[0])
     };
     #[suspends]
     field::change(map: FIELD, x: I32, y: I32, z: I32, heading: I32) => ChangeField;
@@ -89,7 +89,7 @@ field_api! {
         let NativeResult::Continue(Some(previous)) = h.scenario(NativeCall::FieldSystem, &[command, a[0].clone()], m)? else {
             return Err("missing skit prompt status".into());
         };
-        Ok(NativeResult::Continue(Some(i32::from(previous != 0))))
+        answer(previous != 0)
     };
     skits::replay_count() -> I32 => |h, _, m| {
         h.scenario(NativeCall::GetReplaySkit, &[(-1).into()], m)

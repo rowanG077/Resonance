@@ -5,13 +5,16 @@ use super::{
     landmarks::{Contact, Locations, Progress},
     travel::{self, Mount, Travel},
 };
-use crate::field::menu_sound;
+use crate::field::{menu_sound, play_sound, service, skit, stick_axis};
 use crate::menu::script::{Catalog, UiState};
 use crate::menu::{Menu, Resources};
 use anyhow::{Context, Result, ensure};
 use resonance_content::overworld::{Landmarks, MovementParameters};
 use resonance_content::prepared::Files;
-use resonance_events::{EventRuntime, PersistentState, ResourceLibrary, SavedProgress};
+use resonance_events::{
+    EventRuntime, GameWorld, PersistentState, ResourceLibrary, SavedProgress, party::Party,
+    script_global,
+};
 use std::sync::Arc;
 use symphonia_constants::{GlobalId, MusicBankId};
 use symphonia_script::scenario::known_global_address;
@@ -31,6 +34,65 @@ pub struct Assets {
     pub resources: Arc<ResourceLibrary>,
     pub menu_scripts: Option<Arc<Catalog>>,
     pub rheairds_item: Option<resonance_content::items::Key>,
+}
+
+impl Assets {
+    pub(crate) fn travel_audio(&self, events: &mut EventRuntime, mount: Mount) -> Result<()> {
+        use resonance_events::AudioCommand;
+        let bank = script_global(events.memory(), GlobalId::WorldMusicBank.into())?;
+        let music = self.story_rules.music(mount, bank, &self.resources)?;
+        let audio = &mut events.world.audio_commands;
+        audio.push(AudioCommand::Named(
+            resonance_events::NamedAudioCommand::Music {
+                music,
+                mode: resonance_events::MusicMode::Background,
+            },
+        ));
+        audio.push(AudioCommand::StopSound(15));
+        let sound = match mount {
+            Mount::Ship => Some(25),
+            Mount::Rheairds => Some(24),
+            _ => None,
+        };
+        if let Some(id) = sound {
+            audio.push(AudioCommand::RepeatSound {
+                id,
+                pan: 64,
+                volume: 64,
+                slot: 15,
+            });
+        }
+        Ok(())
+    }
+
+    fn install_sources(&mut self, prepared: &super::Prepared) {
+        self.files = prepared.files.clone();
+        self.resources = prepared.resources.clone();
+        self.menu_scripts = prepared.menu_scripts.clone();
+    }
+
+    fn travel_context<'a>(&self, world: &'a GameWorld) -> Option<travel::Context<'a>> {
+        let party = world.party.as_ref()?;
+        Some(travel::Context {
+            event_flags: &world.event_flags,
+            rheairds_owned: self
+                .rheairds_item
+                .as_ref()
+                .is_some_and(|item| party.items.get(item).copied().unwrap_or(0) > 0),
+            landing_clear: true,
+        })
+    }
+}
+
+fn party_mut(party: &mut Option<Party>) -> Result<&mut Party> {
+    party.as_mut().context("world party is missing")
+}
+
+fn session_data(resources: &ResourceLibrary) -> Result<&resonance_content::session::SessionData> {
+    resources
+        .session_data
+        .as_deref()
+        .context("world session definitions are missing")
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -61,14 +123,18 @@ pub enum Prompt {
         name: String,
     },
 }
+crate::field::scene_state! {
 struct PendingBattle {
-    request: resonance_events::battle::Request,
-    reward: Option<resonance_content::overworld::landmarks::LocationBattle>,
+    request: resonance_events::battle::Request => fork,
+    reward: Option<resonance_content::overworld::landmarks::LocationBattle> => clone,
+}
 }
 
+crate::field::scene_state! {
 struct FieldDeparture {
-    destination: Option<resonance_events::FieldTransition>,
-    ticks: u8,
+    destination: Option<resonance_events::FieldTransition> => transition,
+    ticks: u8 => copy,
+}
 }
 
 const FIELD_FADE_STEP: u8 = 8;
@@ -99,10 +165,7 @@ impl Checkpoint {
         resources: &ResourceLibrary,
         prepare: impl FnOnce(super::World, &PersistentState) -> Result<Arc<Assets>>,
     ) -> Result<Session> {
-        let data = resources
-            .session_data
-            .as_ref()
-            .context("world session definitions are missing")?;
+        let data = session_data(resources)?;
         let state = self.state()?.clone();
         let persistent = self.progress.into_state(data)?;
         let assets = prepare(state.world, &persistent)?;
@@ -117,27 +180,35 @@ impl Checkpoint {
     }
 }
 
+crate::field::scene_state! {
 pub struct Session {
-    pub events: EventRuntime,
-    pub travel: Travel,
-    pub camera: super::camera::Camera,
-    pub enemies: super::enemies::Symbols,
-    pub locations: Locations,
-    pub play_time: crate::clock::PlayTime,
-    pub active_skit: Option<crate::skit::Playback>,
-    pub menu: Option<Menu>,
-    menu_caller: Option<resonance_events::menu::Request>,
-    menu_memory: UiState,
-    skits: crate::field::skit::Skits,
-    pub(super) assets: Arc<Assets>,
-    pub cinematic: Option<super::cinematic::Playback>,
-    prompt: Option<Prompt>,
-    discovery: Option<(resonance_content::overworld::landmarks::Key, u32)>,
-    battle: Option<PendingBattle>,
-    portal: Option<super::Portal>,
-    portal_contact: bool,
-    landing_requested: bool,
-    field_departure: Option<FieldDeparture>,
+    pub events: EventRuntime = events => fork,
+    pub travel: Travel = travel => clone,
+    pub camera: super::camera::Camera => clone,
+    pub enemies: super::enemies::Symbols => clone,
+    pub locations: Locations = locations => clone,
+    pub play_time: crate::clock::PlayTime = play_time => copy,
+    pub active_skit: Option<crate::skit::Playback> => optional,
+    pub menu: Option<Menu> => clone,
+    menus: service::Menus => fork,
+    skits: crate::field::skit::Skits = crate::field::skit::Skits::new(assets.resources.skits.clone()) => clone,
+    pub(super) assets: Arc<Assets> = assets => clone,
+    pub cinematic: Option<super::cinematic::Playback> => clone,
+    prompt: Option<Prompt> => clone,
+    discovery: Option<(resonance_content::overworld::landmarks::Key, u32)> => clone,
+    battle: Option<PendingBattle> => optional,
+    portal: Option<super::Portal> => copy,
+    portal_contact: bool => copy,
+    landing_requested: bool => copy,
+    field_departure: Option<FieldDeparture> => optional,
+}
+fn from_events(
+    events: EventRuntime,
+    travel: Travel,
+    locations: Locations,
+    play_time: crate::clock::PlayTime,
+    assets: Arc<Assets>,
+)
 }
 
 fn menu_resources(
@@ -166,9 +237,7 @@ impl Session {
         self.events
             .change_language(prepared.program.clone(), resources.clone())?;
         let assets = Arc::make_mut(&mut self.assets);
-        assets.files = prepared.files.clone();
-        assets.resources = resources.clone();
-        assets.menu_scripts = prepared.menu_scripts.clone();
+        assets.install_sources(prepared);
         assets.program = prepared.program.clone();
         assets.story_rules = prepared.story_rules.clone();
         assets.landmarks = Arc::new(prepared.definition.landmarks.clone());
@@ -181,53 +250,6 @@ impl Session {
         Ok(())
     }
 
-    pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        Self {
-            events: self.events.fork_for_prediction(fork),
-            travel: self.travel.clone(),
-            camera: self.camera.clone(),
-            enemies: self.enemies.clone(),
-            locations: self.locations.clone(),
-            play_time: self.play_time,
-            active_skit: self
-                .active_skit
-                .as_ref()
-                .map(|s| s.fork_for_prediction(fork)),
-            menu: self.menu.clone(),
-            menu_caller: self
-                .menu_caller
-                .as_ref()
-                .map(|request| request.fork_for_prediction(fork)),
-            menu_memory: self.menu_memory.clone(),
-            skits: self.skits.clone(),
-            assets: self.assets.clone(),
-            cinematic: self.cinematic.clone(),
-            prompt: self.prompt.clone(),
-            discovery: self.discovery.clone(),
-            battle: self.battle.as_ref().map(|b| {
-                let request = b.request.fork_for_prediction(fork);
-                PendingBattle {
-                    request,
-                    reward: b.reward.clone(),
-                }
-            }),
-            portal: self.portal,
-            portal_contact: self.portal_contact,
-            landing_requested: self.landing_requested,
-            field_departure: self
-                .field_departure
-                .as_ref()
-                .map(|departure| FieldDeparture {
-                    destination: departure.destination.as_ref().map(|destination| {
-                        resonance_events::FieldTransition {
-                            operation: fork.fork(&destination.operation),
-                            ..destination.clone()
-                        }
-                    }),
-                    ticks: departure.ticks,
-                }),
-        }
-    }
     /// Retire the previous capture after selected artwork changes in this live world.
     pub fn install_prepared_sources(&mut self, prepared: &super::Prepared) -> Result<()> {
         anyhow::ensure!(
@@ -243,10 +265,7 @@ impl Session {
                 ),
             "world sources changed namespace"
         );
-        let assets = Arc::make_mut(&mut self.assets);
-        assets.files = prepared.files.clone();
-        assets.resources = prepared.resources.clone();
-        assets.menu_scripts = prepared.menu_scripts.clone();
+        Arc::make_mut(&mut self.assets).install_sources(prepared);
         Ok(())
     }
 
@@ -275,11 +294,7 @@ impl Session {
         cinematic: bool,
     ) -> Result<Self> {
         ensure!(state.world == assets.world, "wrong prepared world terrain");
-        let data = assets
-            .resources
-            .session_data
-            .as_ref()
-            .context("world session definitions are missing")?;
+        let data = session_data(&assets.resources)?;
         persistent
             .party
             .as_ref()
@@ -294,47 +309,24 @@ impl Session {
         // Entry camera commands configure the next field while world presentation
         // observes Travel's camera. No field actor needs to exist on the world.
         world.field_camera = Some(Default::default());
-        let events = if cinematic {
-            EventRuntime::suspended(
-                assets.program.clone(),
-                assets.resources.clone(),
-                world,
-                memory,
-            )?
+        let start = if cinematic {
+            EventRuntime::suspended
         } else {
-            EventRuntime::with_state(
-                assets.program.clone(),
-                assets.resources.clone(),
-                world,
-                memory,
-            )?
+            EventRuntime::with_state
         };
-        let mut session = Self {
-            events,
-            travel,
-            camera: Default::default(),
-            enemies: Default::default(),
-            locations,
-            skits: crate::field::skit::Skits::new(assets.resources.skits.clone()),
-            active_skit: None,
-            cinematic: None,
-            menu: None,
-            menu_caller: None,
-            menu_memory: UiState::default(),
-            assets,
-            play_time,
-            prompt: None,
-            discovery: None,
-            battle: None,
-            portal: None,
-            landing_requested: false,
-            field_departure: None,
-            portal_contact: false,
-        };
+        let events = start(
+            assets.program.clone(),
+            assets.resources.clone(),
+            world,
+            memory,
+        )?;
+        let mut session = Self::from_events(events, travel, locations, play_time, assets);
         session.refresh_locations()?;
         if !cinematic {
             session.clear_flight_obstacles()?;
-            session.travel_audio(session.travel.state().mount)?;
+            session
+                .assets
+                .travel_audio(&mut session.events, session.travel.state().mount)?;
         }
         Ok(session)
     }
@@ -430,13 +422,8 @@ impl Session {
             .party
             .as_ref()
             .context("world return party is missing")?;
-        locations.refresh(&Progress::new(
-            &persistent.memory,
-            party,
-            &persistent.event_flags,
-            &persistent.script_state,
-            assets.resources.namespace().map_err(anyhow::Error::msg)?,
-        ))?;
+        let library = assets.resources.namespace().map_err(anyhow::Error::msg)?;
+        locations.refresh(&Progress::saved(&persistent, party, library))?;
         let mut state = match target {
             resonance_events::WorldTarget::Resume => party
                 .travel
@@ -459,10 +446,8 @@ impl Session {
         // Tethe'alla bank when returning from a field.
         let bank = if state.world == super::World::Sylvarant {
             MusicBankId::Sylvarant
-        } else if resonance_events::script_global(
-            &persistent.memory,
-            GlobalId::WorldMusicBank.into(),
-        )? == i32::from(MusicBankId::TetheAllaLate)
+        } else if script_global(&persistent.memory, GlobalId::WorldMusicBank.into())?
+            == i32::from(MusicBankId::TetheAllaLate)
         {
             MusicBankId::TetheAllaLate
         } else {
@@ -510,41 +495,21 @@ impl Session {
         {
             return Ok(false);
         }
-        let Some(encounter) = self.assets.rules.lookup(
-            self.travel.state().world,
-            position,
-            self.travel.surface(),
-            variant,
-            self.events
-                .memory()
-                .read(known_global_address(GlobalId::Story), Width::S32)?,
-        ) else {
+        let state = self.travel.state();
+        let story = script_global(self.events.memory(), GlobalId::Story.into())?;
+        let lookup = |position, variant| {
+            self.assets
+                .rules
+                .lookup(state.world, position, self.travel.surface(), variant, story)
+        };
+        let Some(encounter) = lookup(position, variant) else {
             return Ok(false);
         };
         let mut additional = Vec::new();
-        if self
-            .events
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .settings
-            .preferences
-            .combined_battles
-        {
-            for (position, variant) in
-                self.enemies
-                    .neighbors(self.travel.state().position, position, variant)
-            {
-                if let Some(neighbor) = self.assets.rules.lookup(
-                    self.travel.state().world,
-                    position,
-                    self.travel.surface(),
-                    variant,
-                    self.events
-                        .memory()
-                        .read(known_global_address(GlobalId::Story), Width::S32)?,
-                ) {
+        let party = self.events.world.party.as_ref().unwrap();
+        if party.settings.preferences.combined_battles {
+            for (position, variant) in self.enemies.neighbors(state.position, position, variant) {
+                if let Some(neighbor) = lookup(position, variant) {
                     additional.push(resonance_events::battle::Encounter::Pool(neighbor.group));
                 }
             }
@@ -591,18 +556,8 @@ impl Session {
             && let Some(reward) = &battle.reward
         {
             if let Some(item) = &reward.reward {
-                let data = self
-                    .assets
-                    .resources
-                    .session_data
-                    .as_ref()
-                    .context("world session definitions are missing")?;
-                let received = self
-                    .events
-                    .world
-                    .party
-                    .as_mut()
-                    .context("world party is missing")?
+                let data = session_data(&self.assets.resources)?;
+                let received = party_mut(&mut self.events.world.party)?
                     .change_item(data, item, 1)
                     .map_err(anyhow::Error::msg)?;
                 self.prompt = Some(Prompt::Item {
@@ -624,7 +579,8 @@ impl Session {
         self.battle = None;
         self.enemies = Default::default();
         self.refresh_locations()?;
-        self.travel_audio(self.travel.state().mount)
+        self.assets
+            .travel_audio(&mut self.events, self.travel.state().mount)
     }
     pub fn world_destination(&self) -> Option<super::World> {
         self.portal.as_ref().and_then(super::Portal::destination)
@@ -664,12 +620,7 @@ impl Session {
             Width::S32,
             i32::from(destination),
         )?;
-        persistent
-            .party
-            .as_mut()
-            .context("world party is missing")?
-            .travel
-            .overworld = Some(state.clone());
+        party_mut(&mut persistent.party)?.travel.overworld = Some(state.clone());
         let mut session = Self::enter(assets, state, persistent, self.play_time)?;
         session.portal_contact = true;
         session.portal = Some(super::Portal::Arrival { ticks: 0 });
@@ -700,20 +651,9 @@ impl Session {
         if !self.player_has_control() {
             return None;
         }
-        let party = self.events.world.party.as_ref()?;
+        let context = self.assets.travel_context(&self.events.world)?;
         self.travel
-            .ship_action(
-                &travel::Context {
-                    event_flags: &self.events.world.event_flags,
-                    rheairds_owned: self
-                        .assets
-                        .rheairds_item
-                        .as_ref()
-                        .is_some_and(|item| party.items.get(item).copied().unwrap_or(0) > 0),
-                    landing_clear: true,
-                },
-                &self.assets.rules,
-            )
+            .ship_action(&context, &self.assets.rules)
             .map(|(action, _)| action)
     }
 
@@ -738,12 +678,12 @@ impl Session {
     }
     pub fn set_menu_memory(&mut self, memory: UiState) {
         if self.menu.is_none() {
-            self.menu_memory = memory;
+            self.menus.memory = memory;
         }
     }
 
     pub fn menu_memory(&self) -> &UiState {
-        &self.menu_memory
+        &self.menus.memory
     }
 
     fn new_menu(&self, checkpoint: Checkpoint, can_save: bool) -> Result<Menu> {
@@ -755,7 +695,7 @@ impl Session {
             can_save,
         );
         menu.resources = Some(resources);
-        menu.ui = self.menu_memory.clone();
+        menu.ui = self.menus.memory.clone();
         menu.set_play_time(self.play_time);
         menu.begin_opening();
         Ok(menu)
@@ -792,29 +732,6 @@ impl Session {
             .push(resonance_events::AudioCommand::StopSound(15));
     }
 
-    fn step_menu(&mut self, input: crate::field::FieldInput) -> Result<()> {
-        let menu = self.menu.as_mut().unwrap();
-        menu.set_play_time(self.play_time);
-        let cue = menu.step_with_caller(input, self.menu_caller.as_ref())?;
-        self.menu_memory = menu.ui.retained();
-        if let Some((party, random)) = menu.take_party_changes() {
-            self.events.world.party = Some(party);
-            self.events.world.gameplay_random = random;
-        }
-        if menu.closed {
-            let menu = self.menu.take().unwrap();
-            self.events.finish_script_scene()?;
-            self.travel_audio(self.travel.state().mount)?;
-            if let Some(request) = &self.menu_caller {
-                menu.finish_caller(&mut self.events, request)?;
-                self.menu_caller = None;
-            } else {
-                self.events.world.input_enabled = true;
-            }
-        }
-        menu_sound(&mut self.events, cue)
-    }
-
     /// Destination preparation receives a copy. It can fail without retiring the
     /// source VM, consuming its operation, or losing the saved world position.
     pub fn field_entry(&self) -> Result<crate::field::FieldEntry> {
@@ -836,21 +753,17 @@ impl Session {
                 return_state.mount = Mount::Foot;
                 return_state.altitude = return_state.position.map()[2];
             }
-            persistent
-                .party
-                .as_mut()
-                .context("world party is missing")?
-                .travel
-                .overworld = Some(return_state);
+            party_mut(&mut persistent.party)?.travel.overworld = Some(return_state);
         }
+        let resources = &self.assets.resources;
         Ok(crate::field::FieldEntry {
             persistent,
             play_time: self.play_time,
-            data: self.assets.resources.session_data.clone(),
-            menu_data: self.assets.resources.menu_data.clone(),
-            skits: self.assets.resources.skits.clone(),
-            text: self.assets.resources.text.clone(),
-            available_fields: self.assets.resources.fields.clone(),
+            data: resources.session_data.clone(),
+            menu_data: resources.menu_data.clone(),
+            skits: resources.skits.clone(),
+            text: resources.text.clone(),
+            available_fields: resources.fields.clone(),
             position: request.position,
             heading: request.heading,
             // The overworld VM has no field actor (its controlled ID is zero).
@@ -864,15 +777,7 @@ impl Session {
     }
     pub fn step(&mut self, input: Input) -> Result<Vec<travel::Cue>> {
         input.travel.validate()?;
-        if self
-            .events
-            .world
-            .skit_request
-            .as_ref()
-            .is_some_and(|request| !request.operation.is_pending())
-        {
-            self.events.world.skit_request = None;
-        }
+        skit::clear_finished_request(&mut self.events.world);
         if self.pending_skit().is_some() {
             return Ok(Vec::new());
         }
@@ -932,19 +837,20 @@ impl Session {
                     .event_menu(&request.target)
                     .inspect_err(|_| self.events.cancel_screen(&request.operation))?;
                 self.show_menu(menu);
-                self.menu_caller = Some(request);
+                self.menus.caller = Some(request);
             } else {
                 self.events.cancel_screen(&request.operation);
             }
             return Ok(Vec::new());
         }
         if self.menu.is_some() {
-            self.step_menu(input.menu).inspect_err(|_| {
-                if let Some(request) = self.menu_caller.take() {
-                    self.events.cancel_screen(&request.operation);
-                    self.menu = None;
-                }
-            })?;
+            self.menus.step(
+                &mut self.menu,
+                &mut self.events,
+                self.play_time,
+                input.menu,
+                service::ReturnTo::World(&self.assets, self.travel.state().mount),
+            )?;
             return Ok(Vec::new());
         }
         if input.menu.pressed(resonance_events::input::Button::Menu) && self.player_has_control() {
@@ -957,13 +863,7 @@ impl Session {
                 crate::skit::Input {
                     confirm: input.confirm,
                     cancel: input.cancel,
-                    direction: if input.travel.stick[1] > 0.5 {
-                        -1
-                    } else if input.travel.stick[1] < -0.5 {
-                        1
-                    } else {
-                        0
-                    },
+                    direction: -stick_axis(input.travel.stick[1]),
                     accelerate: input.accelerate_dialogue,
                     skip_dialogue: false,
                     skip: input.skip_skit,
@@ -1026,13 +926,9 @@ impl Session {
                                 &mut self.events,
                                 Some(resonance_content::field_audio::ServiceCue::Confirm as i16),
                             )?;
-                            self.events.world.audio_commands.push(
-                                resonance_events::AudioCommand::Sound {
-                                    id: PORTAL_DEPARTURE_SOUND,
-                                    pan: 64,
-                                    volume: 127,
-                                    slot: None,
-                                },
+                            play_sound(
+                                &mut self.events.world.audio_commands,
+                                PORTAL_DEPARTURE_SOUND,
                             );
                         }
                         _ => {}
@@ -1116,19 +1012,16 @@ impl Session {
                 travel::Cue::Started {
                     to: Mount::Rheairds | Mount::Ship,
                     ..
-                } => self.travel_audio(self.travel.state().mount)?,
-                travel::Cue::Finished(Mount::Foot) => self.travel_audio(Mount::Foot)?,
-                travel::Cue::Denied => {
-                    self.events
-                        .world
-                        .audio_commands
-                        .push(resonance_events::AudioCommand::Sound {
-                            id: resonance_content::field_audio::ServiceCue::Error as i16,
-                            pan: 64,
-                            volume: 127,
-                            slot: None,
-                        })
+                } => self
+                    .assets
+                    .travel_audio(&mut self.events, self.travel.state().mount)?,
+                travel::Cue::Finished(Mount::Foot) => {
+                    self.assets.travel_audio(&mut self.events, Mount::Foot)?
                 }
+                travel::Cue::Denied => play_sound(
+                    &mut self.events.world.audio_commands,
+                    resonance_content::field_audio::ServiceCue::Error as i16,
+                ),
                 _ => {}
             }
         }
@@ -1163,21 +1056,10 @@ impl Session {
         Ok(cues)
     }
     fn step_travel(&mut self, input: travel::Input) -> Result<Vec<travel::Cue>> {
-        let party = self
-            .events
-            .world
-            .party
-            .as_ref()
+        let context = self
+            .assets
+            .travel_context(&self.events.world)
             .context("world party is missing")?;
-        let context = travel::Context {
-            event_flags: &self.events.world.event_flags,
-            rheairds_owned: self
-                .assets
-                .rheairds_item
-                .as_ref()
-                .is_some_and(|item| party.items.get(item).copied().unwrap_or(0) > 0),
-            landing_clear: true,
-        };
         self.travel
             .step(input, &context, &self.assets.terrain, &self.assets.rules)
     }
@@ -1190,15 +1072,8 @@ impl Session {
         if !self.player_has_control() {
             return Ok(());
         }
-        let rate = self
-            .events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .encounter_modifier
-            .as_ref()
-            .map_or(0, |m| m.rate);
+        let party = self.events.world.party.as_mut().unwrap();
+        let rate = party.encounter_modifier.as_ref().map_or(0, |m| m.rate);
         self.enemies.step(
             super::enemies::Context {
                 world: state.world,
@@ -1213,12 +1088,7 @@ impl Session {
             &mut self.events.world.random_state,
         )?;
         if self.travel.speed() != 0. {
-            self.events
-                .world
-                .party
-                .as_mut()
-                .unwrap()
-                .step_encounter_modifier(self.events.world.tick);
+            party.step_encounter_modifier(self.events.world.tick);
         }
         if let Some((position, variant)) = self.enemies.contact(self.travel.state().position) {
             self.encounter_symbol(position, variant)?;
@@ -1264,54 +1134,8 @@ impl Session {
         }
         Ok(())
     }
-    fn travel_audio(&mut self, mount: Mount) -> Result<()> {
-        use resonance_events::AudioCommand;
-        let bank = self
-            .events
-            .memory()
-            .read(known_global_address(GlobalId::WorldMusicBank), Width::S32)?;
-        let music = self
-            .assets
-            .story_rules
-            .music(mount, bank, &self.assets.resources)?;
-        self.events.world.audio_commands.push(AudioCommand::Named(
-            resonance_events::NamedAudioCommand::Music {
-                music,
-                mode: resonance_events::MusicMode::Background,
-            },
-        ));
-        self.events
-            .world
-            .audio_commands
-            .push(AudioCommand::StopSound(15));
-        let sound = match mount {
-            Mount::Ship => Some(25),
-            Mount::Rheairds => Some(24),
-            _ => None,
-        };
-        if let Some(id) = sound {
-            self.events
-                .world
-                .audio_commands
-                .push(AudioCommand::RepeatSound {
-                    id,
-                    pan: 64,
-                    volume: 64,
-                    slot: 15,
-                });
-        }
-        Ok(())
-    }
-
     pub fn skit_prompt(&self) -> Option<crate::field::SkitPrompt<'_>> {
-        let mut prompt = self.skits.prompt()?;
-        prompt.title_visible = self
-            .events
-            .world
-            .party
-            .as_ref()
-            .is_none_or(|p| p.settings.preferences.skit_notifications);
-        Some(prompt)
+        self.skits.prompt_for(&self.events.world)
     }
     pub fn pending_skit(&self) -> Option<&resonance_events::skit::Request> {
         self.events
@@ -1361,23 +1185,17 @@ impl Session {
     }
     fn contact(&mut self, contact: Contact, airborne: bool) -> Result<()> {
         self.travel.stop();
+        if !airborne && contact.blocked {
+            return Ok(());
+        }
+        let definition = self
+            .locations
+            .definition(&contact.key)
+            .context("unknown contacted landmark")?;
         if !airborne {
-            if contact.blocked {
-                return Ok(());
-            }
-            if let Some(item) = self.locations.reward(&contact.key) {
-                let party = self
-                    .events
-                    .world
-                    .party
-                    .as_mut()
-                    .context("world party is missing")?;
-                let data = self
-                    .assets
-                    .resources
-                    .session_data
-                    .as_ref()
-                    .context("world session definitions are missing")?;
+            if let Some(item) = &definition.reward_item {
+                let party = party_mut(&mut self.events.world.party)?;
+                let data = session_data(&self.assets.resources)?;
                 let received = party
                     .change_item(data, item, 1)
                     .map_err(anyhow::Error::msg)?;
@@ -1392,27 +1210,16 @@ impl Session {
                 self.refresh_locations()?;
                 return Ok(());
             }
-            if let Some(battle) = self
-                .locations
-                .definition(&contact.key)
-                .and_then(|location| location.battle.clone())
-            {
+            if let Some(battle) = definition.battle.clone() {
                 self.begin_battle(
                     resonance_events::battle::Encounter::Formation(battle.formation.clone()),
                     battle.arena.clone(),
                     Some(battle),
                 )?;
-                self.events
-                    .world
-                    .party
-                    .as_mut()
-                    .context("world party is missing")?
-                    .travel
-                    .visited_locations
-                    .insert(contact.key);
+                self.record_visit(contact.key)?;
                 return Ok(());
             }
-            if let Some(post) = self.locations.guidepost(&contact.key)
+            if let Some(post) = &definition.guidepost
                 && !self
                     .events
                     .world
@@ -1427,10 +1234,6 @@ impl Session {
                 return Ok(());
             }
         }
-        let definition = self
-            .locations
-            .definition(&contact.key)
-            .context("unknown contacted landmark")?;
         if definition.automatic {
             self.start_event(contact)?;
         } else if !airborne {
@@ -1442,6 +1245,12 @@ impl Session {
         }
         Ok(())
     }
+    fn record_visit(&mut self, key: resonance_content::overworld::landmarks::Key) -> Result<()> {
+        let party = party_mut(&mut self.events.world.party)?;
+        party.travel.visited_locations.insert(key);
+        Ok(())
+    }
+
     fn start_event(&mut self, contact: Contact) -> Result<()> {
         ensure!(
             self.events
@@ -1455,14 +1264,7 @@ impl Session {
                 .namespace()
                 .map_err(anyhow::Error::msg)?,
         )? {
-            self.events
-                .world
-                .party
-                .as_mut()
-                .context("world party is missing")?
-                .travel
-                .visited_locations
-                .insert(contact.key);
+            self.record_visit(contact.key)?;
         }
         Ok(())
     }

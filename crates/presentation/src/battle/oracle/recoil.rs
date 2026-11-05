@@ -1,6 +1,6 @@
 //! Compare a single grounded travel recoil in the independently observed shot basis.
 //! Unsupported or unproved inputs retain ordinary world-position comparison.
-use super::{Trace, exactly_one, projectile_random};
+use super::{Observation, Trace, Witness, projectile_random};
 use anyhow::{Context as ContextExt, Result};
 use resonance_content::{
     battle_action::ActionHit,
@@ -60,12 +60,10 @@ fn qualify(
     if source.frames.len() != native.frames.len() || source.frames.is_empty() {
         return decline();
     }
-    let Some(source_hit) = exactly_one(source.events.iter().filter(|event| event["kind"] == "hit"))
-    else {
+    let Some(source_hit) = source.events_of("hit").only() else {
         return decline();
     };
-    let Some(native_hit) = exactly_one(native.events.iter().filter(|event| event["kind"] == "hit"))
-    else {
+    let Some(native_hit) = native.events_of("hit").only() else {
         return decline();
     };
     if [
@@ -83,23 +81,16 @@ fn qualify(
     {
         return decline();
     }
-    let id = source_hit["projectile"]
-        .as_u64()
-        .context("missing recoil projectile")?;
-    let target = source_hit["target"]
-        .as_u64()
-        .context("missing recoil recipient")?;
+    let id = source_hit.uint("projectile")?;
+    let target = source_hit.uint("target")?;
     if !projectiles.ids.contains(&id)
         || projectiles.ricochets.contains(&id)
         || source.setup["recipient_input"].is_object()
     {
         return decline();
     }
-    let launches = source.setup["projectile_launches"]
-        .as_array()
-        .context("missing launches")?;
-    let Some(launch) = exactly_one(launches.iter().filter(|launch| launch["projectile"] == id))
-    else {
+    let launches = source.setup.rows("projectile_launches")?;
+    let Some(launch) = select!(launches, projectile = id).only() else {
         return decline();
     };
     if source.setup["catalogue"] != native.setup["catalogue"] {
@@ -135,26 +126,24 @@ fn qualify(
         return decline();
     }
     let amount = f64::from(amount);
-    let stun = native.setup["contact_stun"]
-        .as_array()
-        .context("missing native reaction witness")?;
-    if !stun.iter().any(|entry| {
-        entry["clock"] == source_hit["clock"]
-            && entry["target"] == target
-            && entry["stunned"] == false
-    }) || stun
+    let stun = native.setup.rows("contact_stun")?;
+    if !stun
         .iter()
-        .any(|entry| entry["target"] == target && entry["stunned"] != false)
+        .any(|entry| observes!(entry, clock = source_hit["clock"], target, stunned = false))
+        || stun
+            .iter()
+            .any(|entry| entry["target"] == target && entry["stunned"] != false)
     {
         return decline();
     }
     let common = "2c72d54fcdf809b93f10d0c9213790710b4f0144a4f55253ebab415f4e69a48b";
     for trace in [source, native] {
-        for event in trace.events.iter().filter(|event| {
-            event["kind"] == "declaration_started"
-                && event["owner"] == target
-                && event["bank"] == common
-        }) {
+        for event in select!(
+            trace.events,
+            kind = "declaration_started",
+            owner = target,
+            bank = common
+        ) {
             let Ok(member) = super::content_evidence::template_member(trace, common, 19) else {
                 return decline();
             };
@@ -164,18 +153,14 @@ fn qualify(
         }
     }
 
-    let clock = source_hit["presentation_clock"]
-        .as_u64()
-        .context("missing contact clock")?;
+    let clock = source_hit.uint("presentation_clock")?;
     let mut result = QualifiedRecoil {
         actor: Some(target),
         ..Default::default()
     };
     let mut residuals = [[0.; 3]; 2];
     for (side, trace) in [source, native].into_iter().enumerate() {
-        let start = trace.frames[0]["presentation_tick"]
-            .as_u64()
-            .context("missing presentation clock")?;
+        let start = trace.frames[0].uint("presentation_tick")?;
         let contact = trace
             .frames
             .iter()
@@ -187,7 +172,7 @@ fn qualify(
         result.first = contact + 1;
         let shot = trace.frames[contact]["projectiles"]
             .as_array()
-            .and_then(|shots| shots.iter().find(|shot| shot["id"] == id))
+            .and_then(|shots| select!(shots, id).next())
             .context("unobserved contact velocity")?;
         let velocity = vector(&shot["velocity"]).context("invalid contact velocity")?;
         let length = velocity[0].hypot(velocity[2]);

@@ -12,9 +12,7 @@ pub type Key = crate::resources::Key<Monster>;
 
 /// Additional awards have no fixed Monster Book discovery slot.
 pub type BonusDrops = BTreeMap<items::Key, BonusDrop>;
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 pub struct BonusDrop {
     pub chance: u8,
     pub count: u8,
@@ -22,15 +20,12 @@ pub struct BonusDrop {
 }
 
 impl crate::resources::Resource for Monster {
-    const FAMILY: &'static str = "monster";
-    const ROOT: &'static str = "monsters";
-    const ENTRY: &'static str = "monster.jsonc";
+    resource_paths!("monster", "monsters");
     fn validate(&self) -> Result<()> {
         self.data.validate()
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Labels {
     pub labels: BTreeMap<String, String>,
 }
@@ -39,8 +34,7 @@ pub struct MonsterBook {
     pub records: BTreeMap<Key, Monster>,
     pub labels: BTreeMap<String, String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Monster<P = PreviewKey> {
     #[serde(flatten)]
     pub data: Data,
@@ -57,8 +51,7 @@ impl<P> DerefMut for Monster<P> {
         &mut self.data
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Data {
     /// Display ordinal; native selectors are resolved only through bindings.
     pub number: u16,
@@ -82,7 +75,7 @@ pub struct Data {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resistances: Vec<Element>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct MonsterStats {
     pub hp: u32,
     pub tp: u16,
@@ -170,15 +163,10 @@ pub fn capture(
     snapshot: &mut crate::library::Snapshot,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
-    snapshot.read(
+    crate::model_preview::document::capture_catalogue::<Monster>(
+        snapshot,
         crate::menu_data::MONSTER_BOOK_PATH,
-        crate::preparation::JSON_LIMIT,
-    )?;
-    let entries = snapshot.catalogue::<Monster>()?.clone();
-    for (key, entry) in entries.iter() {
-        ensure!(!cancelled(), "monster catalogue capture cancelled");
-        snapshot.capture_resource(key)?;
-        snapshot.capture_resource(&entry.preview)?;
-    }
-    Ok(())
+        |entry| &entry.preview,
+        cancelled,
+    )
 }

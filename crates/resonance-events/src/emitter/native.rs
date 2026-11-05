@@ -1,5 +1,5 @@
 //! Translate scenario constructors and properties into the live effect settings.
-use super::{Emitter, Kind, PHASE_PROPERTY, ProjectileColor, stream};
+use super::{Emitter, Kind, Moving, PHASE_PROPERTY, ProjectileColor, stream};
 use crate::effect::{BILLBOARD_LIMIT, BillboardEffect, Fade, SpriteOrientation};
 use symphonia_constants::{ActorProperty, EmitterRecipe};
 
@@ -119,24 +119,26 @@ impl Emitter {
                 radius: 0.,
                 spread: 0.,
             },
-            EmitterRecipe::TravelWithAfterimages | EmitterRecipe::Travel => Kind::Travel {
-                flight: None,
-                texture: impact_texture,
-                palette: 33,
-                size: 0,
-                burst_size: 0,
-                fade: -10,
-                target: [0.; 3],
-                afterimages: recipe == EmitterRecipe::TravelWithAfterimages,
-            },
-            EmitterRecipe::Charge => Kind::Charge {
+            EmitterRecipe::TravelWithAfterimages | EmitterRecipe::Travel => {
+                Kind::Moving(Moving::Travel {
+                    flight: None,
+                    texture: impact_texture,
+                    palette: 33,
+                    size: 0,
+                    burst_size: 0,
+                    fade: -10,
+                    target: [0.; 3],
+                    afterimages: recipe == EmitterRecipe::TravelWithAfterimages,
+                })
+            }
+            EmitterRecipe::Charge => Kind::Moving(Moving::Charge {
                 velocity: None,
                 palette: 0,
                 radius: 0,
                 updates: 1,
                 target: [0.; 3],
                 travelling: false,
-            },
+            }),
             EmitterRecipe::Quake => Kind::Quake,
             EmitterRecipe::Shafts => Kind::Shafts(Default::default()),
             EmitterRecipe::Convergence => Kind::Convergence(Default::default()),
@@ -151,12 +153,12 @@ impl Emitter {
                 },
                 radius: 0.,
             },
-            EmitterRecipe::Ray => Kind::Ray {
+            EmitterRecipe::Ray => Kind::Moving(Moving::Ray {
                 palette: 0,
                 size: 0.,
                 target: [0.; 3],
                 velocity: None,
-            },
+            }),
             EmitterRecipe::Bloom => Kind::Bloom(Default::default()),
             EmitterRecipe::TwinGlow => Kind::TwinGlow {
                 size: 0,
@@ -175,33 +177,33 @@ impl Emitter {
                 blend: 0,
             },
             EmitterRecipe::Rising => Kind::Rising(Default::default()),
-            EmitterRecipe::Fireball => Kind::Fireball {
+            EmitterRecipe::Fireball => Kind::Moving(Moving::Fireball {
                 velocity: None,
                 size: 0.,
                 updates: 1,
                 target: [0.; 3],
-            },
+            }),
             EmitterRecipe::AttachedTrail => Kind::AttachedTrail {
                 sprite: super::particle([0.; 3], 0, 0, 1),
                 offset: 0.,
                 interval: 1,
             },
-            EmitterRecipe::ModelTrail => Kind::ModelTrail {
+            EmitterRecipe::ModelTrail => Kind::Moving(Moving::ModelTrail {
                 remaining: 1,
                 target: [0.; 3],
                 velocity: None,
-            },
-            EmitterRecipe::ChargedTrail => Kind::ChargedTrail {
+            }),
+            EmitterRecipe::ChargedTrail => Kind::Moving(Moving::ChargedTrail {
                 size: 0.,
                 fade: 0.,
                 target: [0.; 3],
                 flight: None,
-            },
+            }),
             EmitterRecipe::SparkFlash | EmitterRecipe::Flash => Kind::Flash {
                 sparks: recipe == EmitterRecipe::SparkFlash,
                 lifetime: 11,
             },
-            EmitterRecipe::LinearTrail => Kind::LinearTrail {
+            EmitterRecipe::LinearTrail => Kind::Moving(Moving::LinearTrail {
                 sprite: BillboardEffect {
                     size_delta: -0.75,
                     fade: Fade::Linear(0.),
@@ -210,7 +212,7 @@ impl Emitter {
                 remaining: 1,
                 target: [0.; 3],
                 velocity: None,
-            },
+            }),
             EmitterRecipe::Cardinal => Kind::Cardinal {
                 angle: 0.,
                 count: 0,
@@ -219,31 +221,33 @@ impl Emitter {
             | EmitterRecipe::PaletteProjectile
             | EmitterRecipe::WhiteProjectile
             | EmitterRecipe::ColorChangingProjectile
-            | EmitterRecipe::ColorChangingProjectileWithImpact => Kind::Projectile {
-                completed_phase: match recipe {
-                    EmitterRecipe::PaletteProjectile => None,
-                    EmitterRecipe::ColorChangingProjectileWithImpact => Some(3),
-                    _ => Some(2),
-                },
-                color: match recipe {
-                    EmitterRecipe::WhiteProjectile => ProjectileColor::White,
-                    EmitterRecipe::VioletProjectile => ProjectileColor::Violet,
-                    EmitterRecipe::PaletteProjectile => ProjectileColor::Selected(0),
-                    _ => ProjectileColor::Changing { fade: 0. },
-                },
-                path: None,
-                launch: [0.; 3],
-                curvature: 0,
-                size: 0.,
-                target: [0.; 3],
-                texture: match recipe {
-                    EmitterRecipe::WhiteProjectile => {
-                        Some(impact_texture.ok_or("projectile impact texture is not bound")?)
-                    }
-                    EmitterRecipe::ColorChangingProjectileWithImpact => impact_texture,
-                    _ => None,
-                },
-            },
+            | EmitterRecipe::ColorChangingProjectileWithImpact => {
+                Kind::Moving(Moving::Projectile {
+                    completed_phase: match recipe {
+                        EmitterRecipe::PaletteProjectile => None,
+                        EmitterRecipe::ColorChangingProjectileWithImpact => Some(3),
+                        _ => Some(2),
+                    },
+                    color: match recipe {
+                        EmitterRecipe::WhiteProjectile => ProjectileColor::White,
+                        EmitterRecipe::VioletProjectile => ProjectileColor::Violet,
+                        EmitterRecipe::PaletteProjectile => ProjectileColor::Selected(0),
+                        _ => ProjectileColor::Changing { fade: 0. },
+                    },
+                    path: None,
+                    launch: [0.; 3],
+                    curvature: 0,
+                    size: 0.,
+                    target: [0.; 3],
+                    texture: match recipe {
+                        EmitterRecipe::WhiteProjectile => {
+                            Some(impact_texture.ok_or("projectile impact texture is not bound")?)
+                        }
+                        EmitterRecipe::ColorChangingProjectileWithImpact => impact_texture,
+                        _ => None,
+                    },
+                })
+            }
         };
         let mut emitter = Self {
             kind,
@@ -261,110 +265,7 @@ impl Emitter {
 
     pub fn property(&mut self, property: i32, value: Option<i32>) -> Result<i32, String> {
         if property == PHASE_PROPERTY {
-            let previous = match &mut self.kind {
-                Kind::Awakening { size } => {
-                    if value == Some(1) {
-                        *size = 0.;
-                    }
-                    setting!(self.phase, value, |v| bounded(v, 0, 4))
-                }
-                Kind::Mote(mote) => {
-                    let previous = i32::from(mote.script_phase);
-                    if let Some(value) = value {
-                        mote.script_phase = bounded(value, 0, 4)? as u8;
-                    }
-                    Ok(previous)
-                }
-                Kind::Gathering {
-                    delay,
-                    state: gathering,
-                } => {
-                    use super::gathering::Phase;
-                    let previous = match gathering.phase {
-                        Phase::Gathering => 0,
-                        Phase::Charging(_) => 1,
-                        Phase::Release => 2,
-                        Phase::Done => 3,
-                    };
-                    if let Some(value) = value {
-                        gathering.phase = match value {
-                            0 => Phase::Gathering,
-                            1 => Phase::Charging(*delay),
-                            2 => Phase::Release,
-                            3 => Phase::Done,
-                            _ => return Err("invalid gathering phase".into()),
-                        };
-                    }
-                    Ok(previous)
-                }
-                Kind::Seal(seal) => {
-                    use super::seal::Phase;
-                    let previous = seal.phase as i32;
-                    if let Some(value) = value {
-                        seal.phase = match value {
-                            0 => Phase::Idle,
-                            1 => Phase::Release,
-                            2 => Phase::Pulsing,
-                            3 => Phase::Collapse,
-                            4 => Phase::Done,
-                            _ => return Err("invalid seal phase".into()),
-                        };
-                    }
-                    Ok(previous)
-                }
-                Kind::Column(column) => {
-                    use super::column::Phase;
-                    let previous = match column.phase {
-                        Phase::Stacked => 0,
-                        Phase::Releasing(_) => 1,
-                        Phase::Done => 2,
-                    };
-                    if let Some(value) = value {
-                        column.phase = match value {
-                            0 => Phase::Stacked,
-                            1 => Phase::Releasing(0),
-                            2 => Phase::Done,
-                            _ => return Err("invalid column phase".into()),
-                        };
-                    }
-                    Ok(previous)
-                }
-                Kind::Contract(contract) => {
-                    use super::contract::Phase;
-                    let previous = contract.phase as i32;
-                    if let Some(value) = value {
-                        contract.set_phase(match value {
-                            0 => Phase::Contracting,
-                            1 => Phase::Waiting,
-                            2 => Phase::Release,
-                            3 => Phase::Done,
-                            _ => return Err("invalid contraction phase".into()),
-                        });
-                    }
-                    Ok(previous)
-                }
-                _ => setting!(self.phase, value, |v| bounded(v, 0, 4)),
-            }?;
-            if let Some(value) = value {
-                self.age = 0;
-                if value == 0 {
-                    match &mut self.kind {
-                        Kind::Travel { flight, .. } | Kind::ChargedTrail { flight, .. } => {
-                            *flight = None
-                        }
-                        Kind::Projectile { path, .. } => *path = None,
-                        Kind::Charge { velocity, .. }
-                        | Kind::Fireball { velocity, .. }
-                        | Kind::LinearTrail { velocity, .. }
-                        | Kind::ModelTrail { velocity, .. } => *velocity = None,
-                        Kind::Ray { velocity, .. } => *velocity = None,
-                        Kind::Mote(mote) => mote.path = None,
-                        Kind::Stream(stream::Stream::Smoke { emitted, .. }) => *emitted = 0,
-                        _ => {}
-                    }
-                }
-            }
-            return Ok(previous);
+            return self.phase_property(value);
         }
         const FIRST_PARAMETER: i32 = ActorProperty::EmitterParameter0.raw() as i32;
         let Some(slot @ 0..10) = property
@@ -374,6 +275,7 @@ impl Emitter {
             return Ok(0);
         };
         match &mut self.kind {
+            Kind::Moving(motion) => motion.property(slot, value),
             Kind::SoftBurst(burst) => match slot {
                 0 => setting!(burst.count, value, count),
                 1 => duration(&mut burst.lifetime, value),
@@ -443,55 +345,6 @@ impl Emitter {
                     Ok(0)
                 }
             }
-            Kind::ModelTrail {
-                remaining,
-                target,
-                velocity,
-            } => match slot {
-                1 => setting!(*remaining, value, nonnegative),
-                4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
-                _ => Ok(0),
-            },
-            Kind::ChargedTrail {
-                size,
-                fade,
-                target,
-                flight,
-            } => match slot {
-                1 => setting!(*size, value),
-                3 => setting!(*fade, value),
-                4..=6 => displacement(
-                    target,
-                    flight.as_mut().map(|f| &mut f.velocity),
-                    slot - 4,
-                    value,
-                ),
-                _ => Ok(0),
-            },
-            Kind::Ray {
-                palette: color,
-                size,
-                target,
-                velocity,
-            } => match slot {
-                0 => setting!(*color, value, palette_index),
-                1 => setting!(*size, value),
-                4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
-                _ => Ok(0),
-            },
-            Kind::LinearTrail {
-                sprite,
-                remaining,
-                target,
-                ..
-            } => match slot {
-                0 => color(sprite, value, palette_index),
-                1 => diameter(sprite, value),
-                2 => setting!(*remaining, value, nonnegative),
-                3 => linear_fade(sprite, value, 1.),
-                4..=6 => setting!(target[slot - 4], value),
-                _ => Ok(0),
-            },
             Kind::Burst(burst) => match slot {
                 3 => setting!(burst.radius, value),
                 4 => setting!(burst.spread, value, positive),
@@ -687,21 +540,6 @@ impl Emitter {
                 9 => flag(alpha_blend, value),
                 _ => Ok(0),
             },
-            Kind::Charge {
-                palette: color,
-                radius,
-                updates,
-                target,
-                travelling,
-                velocity,
-            } => match slot {
-                0 => setting!(*color, value, palette_index),
-                1 => setting!(*updates, value, positive),
-                2 => flag(travelling, value),
-                3 => setting!(*radius, value),
-                4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
-                _ => Ok(0),
-            },
             Kind::Cloud(s) => match slot {
                 0 => setting!(s.palette, value, palette_group),
                 1..=2 => setting!(s.size[slot - 1], value),
@@ -737,27 +575,6 @@ impl Emitter {
                 5..=6 => duration(&mut s.lifetime[slot - 5], value),
                 _ => Ok(0),
             },
-            Kind::Travel {
-                palette: color,
-                size,
-                burst_size,
-                fade,
-                target,
-                flight,
-                ..
-            } => match slot {
-                0 => setting!(*color, value, palette_index),
-                1 => setting!(*size, value),
-                2 => setting!(*burst_size, value),
-                3 => setting!(*fade, value),
-                4..=6 => displacement(
-                    target,
-                    flight.as_mut().map(|f| &mut f.velocity),
-                    slot - 4,
-                    value,
-                ),
-                _ => Ok(0),
-            },
             Kind::Inward {
                 palette: color,
                 radius,
@@ -783,7 +600,232 @@ impl Emitter {
                 9 => setting!(*blend, value),
                 _ => Ok(0),
             },
-            Kind::Projectile {
+            Kind::Rising(s) => match slot {
+                0 => setting!(s.palette, value, palette_index),
+                1 => setting!(s.radius, value, nonnegative),
+                2 => setting!(s.size[0], value),
+                3 => setting!(s.variation[0], value, at_least_one),
+                4 => setting!(s.size[1], value),
+                5 => setting!(s.variation[1], value, at_least_one),
+                6 => setting!(s.alpha, value, |v| bounded(v, 0, 255)),
+                7 => setting!(s.rise, value, at_least_one),
+                8 => {
+                    let old = s.interval as i32;
+                    if let Some(v) = value {
+                        s.interval = v.unsigned_abs();
+                    }
+                    Ok(old)
+                }
+                9 => duration(&mut s.lifetime, value),
+                _ => Ok(0),
+            },
+            Kind::Cardinal { count, .. } => match slot {
+                0 => setting!(*count, value, |v| bounded(v, 0, 4)),
+                _ => Ok(0),
+            },
+            Kind::Quake => Ok(0),
+        }
+    }
+
+    fn phase_property(&mut self, value: Option<i32>) -> Result<i32, String> {
+        let previous = match &mut self.kind {
+            Kind::Awakening { size } => {
+                if value == Some(1) {
+                    *size = 0.;
+                }
+                setting!(self.phase, value, |v| bounded(v, 0, 4))
+            }
+            Kind::Mote(mote) => {
+                let previous = i32::from(mote.script_phase);
+                if let Some(value) = value {
+                    mote.script_phase = bounded(value, 0, 4)? as u8;
+                }
+                Ok(previous)
+            }
+            Kind::Gathering {
+                delay,
+                state: gathering,
+            } => {
+                use super::gathering::Phase;
+                let previous = match gathering.phase {
+                    Phase::Gathering => 0,
+                    Phase::Charging(_) => 1,
+                    Phase::Release => 2,
+                    Phase::Done => 3,
+                };
+                if let Some(value) = value {
+                    gathering.phase = match value {
+                        0 => Phase::Gathering,
+                        1 => Phase::Charging(*delay),
+                        2 => Phase::Release,
+                        3 => Phase::Done,
+                        _ => return Err("invalid gathering phase".into()),
+                    };
+                }
+                Ok(previous)
+            }
+            Kind::Seal(seal) => {
+                use super::seal::Phase;
+                let previous = seal.phase as i32;
+                if let Some(value) = value {
+                    seal.phase = match value {
+                        0 => Phase::Idle,
+                        1 => Phase::Release,
+                        2 => Phase::Pulsing,
+                        3 => Phase::Collapse,
+                        4 => Phase::Done,
+                        _ => return Err("invalid seal phase".into()),
+                    };
+                }
+                Ok(previous)
+            }
+            Kind::Column(column) => {
+                use super::column::Phase;
+                let previous = match column.phase {
+                    Phase::Stacked => 0,
+                    Phase::Releasing(_) => 1,
+                    Phase::Done => 2,
+                };
+                if let Some(value) = value {
+                    column.phase = match value {
+                        0 => Phase::Stacked,
+                        1 => Phase::Releasing(0),
+                        2 => Phase::Done,
+                        _ => return Err("invalid column phase".into()),
+                    };
+                }
+                Ok(previous)
+            }
+            Kind::Contract(contract) => {
+                use super::contract::Phase;
+                let previous = contract.phase as i32;
+                if let Some(value) = value {
+                    contract.set_phase(match value {
+                        0 => Phase::Contracting,
+                        1 => Phase::Waiting,
+                        2 => Phase::Release,
+                        3 => Phase::Done,
+                        _ => return Err("invalid contraction phase".into()),
+                    });
+                }
+                Ok(previous)
+            }
+            _ => setting!(self.phase, value, |v| bounded(v, 0, 4)),
+        }?;
+        if let Some(value) = value {
+            self.age = 0;
+            if value == 0 {
+                match &mut self.kind {
+                    Kind::Moving(motion) => match motion {
+                        Moving::Travel { flight, .. } | Moving::ChargedTrail { flight, .. } => {
+                            *flight = None
+                        }
+                        Moving::Projectile { path, .. } => *path = None,
+                        Moving::Charge { velocity, .. }
+                        | Moving::Fireball { velocity, .. }
+                        | Moving::LinearTrail { velocity, .. }
+                        | Moving::ModelTrail { velocity, .. } => *velocity = None,
+                        Moving::Ray { velocity, .. } => *velocity = None,
+                    },
+                    Kind::Mote(mote) => mote.path = None,
+                    Kind::Stream(stream::Stream::Smoke { emitted, .. }) => *emitted = 0,
+                    _ => {}
+                }
+            }
+        }
+        Ok(previous)
+    }
+}
+
+impl Moving {
+    fn property(&mut self, slot: usize, value: Option<i32>) -> Result<i32, String> {
+        match self {
+            Moving::ModelTrail {
+                remaining,
+                target,
+                velocity,
+            } => match slot {
+                1 => setting!(*remaining, value, nonnegative),
+                4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
+                _ => Ok(0),
+            },
+            Moving::ChargedTrail {
+                size,
+                fade,
+                target,
+                flight,
+            } => match slot {
+                1 => setting!(*size, value),
+                3 => setting!(*fade, value),
+                4..=6 => displacement(
+                    target,
+                    flight.as_mut().map(|f| &mut f.velocity),
+                    slot - 4,
+                    value,
+                ),
+                _ => Ok(0),
+            },
+            Moving::Ray {
+                palette: color,
+                size,
+                target,
+                velocity,
+            } => match slot {
+                0 => setting!(*color, value, palette_index),
+                1 => setting!(*size, value),
+                4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
+                _ => Ok(0),
+            },
+            Moving::LinearTrail {
+                sprite,
+                remaining,
+                target,
+                ..
+            } => match slot {
+                0 => color(sprite, value, palette_index),
+                1 => diameter(sprite, value),
+                2 => setting!(*remaining, value, nonnegative),
+                3 => linear_fade(sprite, value, 1.),
+                4..=6 => setting!(target[slot - 4], value),
+                _ => Ok(0),
+            },
+            Moving::Charge {
+                palette: color,
+                radius,
+                updates,
+                target,
+                travelling,
+                velocity,
+            } => match slot {
+                0 => setting!(*color, value, palette_index),
+                1 => setting!(*updates, value, positive),
+                2 => flag(travelling, value),
+                3 => setting!(*radius, value),
+                4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
+                _ => Ok(0),
+            },
+            Moving::Travel {
+                palette: color,
+                size,
+                burst_size,
+                fade,
+                target,
+                flight,
+                ..
+            } => match slot {
+                0 => setting!(*color, value, palette_index),
+                1 => setting!(*size, value),
+                2 => setting!(*burst_size, value),
+                3 => setting!(*fade, value),
+                4..=6 => displacement(
+                    target,
+                    flight.as_mut().map(|f| &mut f.velocity),
+                    slot - 4,
+                    value,
+                ),
+                _ => Ok(0),
+            },
+            Moving::Projectile {
                 color,
                 curvature,
                 size,
@@ -810,26 +852,7 @@ impl Emitter {
                 7..=9 => setting!(launch[slot - 7], value),
                 _ => Ok(0),
             },
-            Kind::Rising(s) => match slot {
-                0 => setting!(s.palette, value, palette_index),
-                1 => setting!(s.radius, value, nonnegative),
-                2 => setting!(s.size[0], value),
-                3 => setting!(s.variation[0], value, at_least_one),
-                4 => setting!(s.size[1], value),
-                5 => setting!(s.variation[1], value, at_least_one),
-                6 => setting!(s.alpha, value, |v| bounded(v, 0, 255)),
-                7 => setting!(s.rise, value, at_least_one),
-                8 => {
-                    let old = s.interval as i32;
-                    if let Some(v) = value {
-                        s.interval = v.unsigned_abs();
-                    }
-                    Ok(old)
-                }
-                9 => duration(&mut s.lifetime, value),
-                _ => Ok(0),
-            },
-            Kind::Fireball {
+            Moving::Fireball {
                 size,
                 updates,
                 target,
@@ -841,11 +864,6 @@ impl Emitter {
                 4..=6 => displacement(target, velocity.as_mut(), slot - 4, value),
                 _ => Ok(0),
             },
-            Kind::Cardinal { count, .. } => match slot {
-                0 => setting!(*count, value, |v| bounded(v, 0, 4)),
-                _ => Ok(0),
-            },
-            Kind::Quake => Ok(0),
         }
     }
 }

@@ -6,75 +6,19 @@ mod lifecycle;
 #[test]
 #[ignore = "requires a full current cook at RESONANCE_TEST_ASSETS; CPU only"]
 fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Result<()> {
-    use crate::battle::encounter::PrepareOptions;
-    use resonance_content::session::SessionData;
-    use resonance_events::{
-        battle::{DefeatPolicy, Encounter, Setup},
-        party::Party,
-    };
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
-        });
-
-    let files = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let session = SessionData::load(&files)?;
-    let menus = session.rules.as_deref().unwrap();
-    let party = Party::new(&session, Default::default())?;
-    let library = files.library().context("named library required")?;
-    let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
-    let formation = library.native_key::<resonance_content::battle_rules::Formation>(43)?;
-    let arena = library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
-    let options = || PrepareOptions {
-        field: Some(field.clone()),
-        story: 2500,
-        random_seed: 0x2345,
-        event_flags: Default::default(),
-        hunting_symbol: None,
-        devils_arms_unlocked: false,
-        world_music: 0,
-        colette_state: 0,
-        victory_story_flags: [false; 2],
-        overlimit_boost: false,
-    };
-    let (assets, prepared) = {
-        let mut snapshot = files
-            .library()
-            .context("named library is required")?
-            .snapshot();
-        let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut snapshot,
-            &(|| false),
-        )?;
-        let inputs = crate::battle::encounter::Assets::capture(
-            &mut snapshot,
-            menus,
-            &session,
-            &party,
-            Setup {
-                route: [0; 5],
-                encounter: Encounter::Formation(formation.clone()),
-                arena: arena.clone(),
-                music: None,
-                defeat: DefeatPolicy::ResumeEvent,
-            },
-            files.diagnostics().clone(),
-            &(|| false),
-        )?;
-        let (assets, prepared, _) = inputs.prepare_named(menus, options(), &catalogue)?;
-        Ok::<_, anyhow::Error>((assets, prepared))
-    }?;
-    let content = resonance_content::battle_rules::defense(&files)?;
-    let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-        &mut library.snapshot(),
-        &|| false,
-    )?;
+    use crate::battle::results::test_support::{Source, asset_root, fixture_options};
+    use resonance_content::{diagnostics::Diagnostics, library::Library};
+    use resonance_events::party::Party;
+    let library = Library::open(&asset_root("cooked"), &[])?;
+    let source = Source::load(&library, &Diagnostics::new(true))?;
+    let menus = source.menus.as_ref();
+    let party = Party::new(&source.session, Default::default())?;
+    let options = || fixture_options(&library, 0x2345);
+    let (assets, prepared, _) = source
+        .capture(&party, 43)?
+        .prepare_named(menus, options()?)?;
+    let content = resonance_content::battle_rules::defense(&source.files)?;
+    let catalogue = assets.audio.clone();
     let bound = content.clone().try_map(Ok, |key| {
         catalogue.bind(&key, resonance_content::sound::Role::Effect)
     })?;
@@ -201,18 +145,10 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         recipe.core.heading = -75.;
         recipe.camera_yaw_limits = [145., 190.];
         assets.defense_system = recipe.clone();
-        let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut assets
-                .files
-                .library()
-                .context("named library required")?
-                .snapshot(),
-            &|| false,
-        )?;
         let mut selected = resonance_content::battle_audio::Selection::default();
         let mut live = assets.prepare_fixture(
             menus,
-            options(),
+            options()?,
             |sound| catalogue.collect(&mut selected, assets.files.diagnostics(), sound),
             |actors| {
                 actors[core.index()].0.hp = actors[core.index()].0.equipment.max_hp / 2;
@@ -311,7 +247,7 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         assert!(!assets.files.diagnostics().has_errors() && !live.core.is_diagnostic());
         assets.defense_system.repair_cycle.self_ticks = 60;
         assets.defense_system.repair_cycle.repeat_ticks = 20;
-        lifecycle::check_repeated_contact_deaths(&assets, menus, options, &native)?;
+        lifecycle::check_repeated_contact_deaths(&assets, &source, options, &native)?;
     }
     Ok(())
 }

@@ -38,44 +38,10 @@ pub const NUMBER_COLORS: &[&str] = &[
     "shadow",
 ];
 pub const BARS: &[&str] = &["hp", "tp", "shadow"];
-const BUTTONS: &[&str] = &[
-    "stick_neutral",
-    "stick_up",
-    "stick_down",
-    "stick_right",
-    "stick_left",
-    "a_raised",
-    "a_pressed",
-    "b_raised",
-    "b_pressed",
-    "x_side",
-    "x_front",
-    "y_side",
-    "y_front",
-    "l_raised",
-    "l_pressed",
-    "r_raised",
-    "r_pressed",
-    "round_button_raised",
-    "round_button_pressed",
-    "window_left",
-    "window_middle",
-    "window_right",
-    "z_raised",
-    "z_pressed",
-    "c_stick_neutral",
-    "c_stick_up",
-    "c_stick_down",
-    "d_pad_neutral",
-    "d_pad_up",
-    "d_pad_down",
-    "d_pad_right",
-    "d_pad_left",
-];
 
 pub fn roles(group: Sprite) -> Vec<String> {
     let names = match group {
-        Sprite::Buttons => BUTTONS,
+        Sprite::Buttons => &crate::input_prompts::BUTTON_SPRITES,
         Sprite::Portraits | Sprite::PetrifiedPortraits | Sprite::StrategyCharacters => {
             ui_art::characters::NAMES
         }
@@ -163,7 +129,7 @@ pub fn roles(group: Sprite) -> Vec<String> {
     names.iter().map(|name| (*name).into()).collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum Gradient {
     Solid([u8; 4]),
@@ -196,14 +162,14 @@ struct Source {
 }
 
 /// One atlas rectangle or a set of named sprites whose slots depend on the group.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum Rectangles {
     Single([u32; 4]),
     Named(BTreeMap<String, [u32; 4]>),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpriteDocument {
     pub rects: BTreeMap<Sprite, Rectangles>,

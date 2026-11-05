@@ -1,5 +1,6 @@
 [package]
 name = "resonance-importer"
+default-run = "resonance-import"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,12 +8,15 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 cab = "0.6"
+clap.workspace = true
 encoding_rs = "0.8"
 glam.workspace = true
+image.workspace = true
+flate2 = "1"
+sha2.workspace = true
 nod = "=2.0.0-alpha.9"
-resonance-formats = { workspace = true, features = ["encode"] }
-resonance-audio.workspace = true
-resonance-audio-cook.workspace = true
+resonance-formats = { workspace = true, features = ["encode", "saves"] }
+resonance-audio = { workspace = true, features = ["cook"] }
 resonance-content.workspace = true
 resonance-script-content.workspace = true
 same-file = "1"
@@ -22,3 +26,6 @@ symphonia-constants.workspace = true
 symphonia-script.workspace = true
 symphonia-script-compiler.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+resonance-events.workspace = true

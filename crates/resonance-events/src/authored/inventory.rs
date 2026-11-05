@@ -47,7 +47,7 @@ fn change_equipment(
     let (slot, item) = match &change {
         EquipmentChange::Equip(key) => {
             let Some(kind) = data.items.get(key).ok_or("unknown item")?.equipment_kind else {
-                return Ok(NativeResult::Continue(Some(0)));
+                return answer(0);
             };
             let slot = party.members[member].preferred_equipment_slot(kind);
             (slot, Some(key))
@@ -59,7 +59,7 @@ fn change_equipment(
         Err(error) if error.is::<EquipmentInventoryFull>() => false,
         Err(error) => return Err(error.to_string()),
     };
-    Ok(NativeResult::Continue(Some(changed.into())))
+    answer(changed)
 }
 
 fn title_args(host: &NativeHost<'_>, title: &NativeValue) -> Result<[NativeValue; 2], String> {
@@ -98,7 +98,7 @@ fn transfer_item(
         stock
     };
     if count > i32::from(available) {
-        return Ok(NativeResult::Continue(Some(0)));
+        return answer(0);
     }
     let delta = if give { count } else { -count };
     host.scenario(
@@ -112,12 +112,12 @@ field_api! {
     party::item_count(item: ITEM) -> I32 => GetItemCount;
     party::item_stack_limit(item: ITEM) -> I32 => |h, a, _| {
         let limit = item_limit(h, &h.resources.item(&a[0])?)?;
-        Ok(NativeResult::Continue(Some(limit.into())))
+        answer(limit)
     };
     party::give_item(item: ITEM, count: I32) -> Bool => |h, a, m| transfer_item(h, a, m, true);
     party::take_item(item: ITEM, count: I32) -> Bool => |h, a, m| transfer_item(h, a, m, false);
     party::gald() -> I32 => |h, _a, _m| {
-        Ok(NativeResult::Continue(Some(h.active_party()?.gald as i32)))
+        answer(h.active_party()?.gald as i32)
     };
     party::spend_gald(amount: I32) -> Bool => |h, a, m| {
         let amount = a[0].as_scalar()?;
@@ -125,10 +125,10 @@ field_api! {
             return Err("gald amount must be positive".into());
         }
         if h.active_party()?.gald < amount as u32 {
-            return Ok(NativeResult::Continue(Some(0)));
+            return answer(0);
         }
         h.scenario(NativeCall::AddGald, &[(-amount).into()], m)?;
-        Ok(NativeResult::Continue(Some(1)))
+        answer(1)
     };
 
     party::equip_item(character: CHARACTER, item: ITEM) -> Bool => |h, a, _| {

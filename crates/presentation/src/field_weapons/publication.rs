@@ -9,21 +9,15 @@ pub(crate) fn publish(
     mut visibility: Query<&mut Visibility, Without<Instance>>,
 ) {
     let world = &state.get().events.world;
-    let layers: Vec<_> = roots.iter().map(|(root, _)| root.state()).collect();
+    let layers: Vec<_> = roots.iter().map(|(root, _)| root).collect();
     let mut selected = BTreeMap::new();
     for (owner, part) in &actors {
-        if part.part != 0 || part.pass != 0 || part.disabled {
-            continue;
-        }
-        let Some((binding, item)) = world
-            .field_model_actor(part.actor)
-            .and_then(|actor| selection(actor, world, &cache.props))
-        else {
+        let Some((binding, item)) = request(part, world, &cache) else {
             continue;
         };
         // Once the prop breaks, its independently animated fragments own the
         // draw again. Keep the replacement ready in case the script resets it.
-        if roots.iter().any(|(root, _)| {
+        if layers.iter().any(|root| {
             root.owner == owner && root.choreography.as_ref().is_some_and(|map| map.broken)
         }) {
             continue;
@@ -41,10 +35,10 @@ pub(crate) fn publish(
             // Active layers were committed together in an earlier frame.
             let mut previous = layers
                 .iter()
-                .filter(|layer| layer.key.0 == owner && layer.active)
+                .filter(|layer| layer.owner == owner && layer.active)
                 .peekable();
-            let item = previous.peek().map(|layer| layer.key.1.clone());
-            item.filter(|_| previous.all(|layer| layer.ready))
+            let item = previous.peek().map(|layer| layer.item.clone());
+            item.filter(|_| previous.all(|layer| layer.prepared))
         };
         let visible = visibility
             .get(owner)

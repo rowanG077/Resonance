@@ -4,7 +4,7 @@ This optional mod restores Resonance's combo recorder in the field and battle
 Tech menus. Without it, Tech uses the GameCube directional and assist shortcuts.
 
 Run from the repository root with a
-[current Steam import](../../crates/steam-importer/README.md#rebuild-the-library).
+[current Steam import](../../crates/importer/README.md#rebuild-the-library).
 
 ```sh
 target/debug/resonance --assets local/steam-assets --no-default-mods --mod mods/arte-bindings

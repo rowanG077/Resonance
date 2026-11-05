@@ -46,10 +46,7 @@ pub struct PortraitAsset {
     pub images: Vec<document::portraits::Cutout>,
     pub tracks: BTreeMap<String, document::portraits::NamedTrack>,
 }
-#[derive(
-    symphonia_script::AssetSchema, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default, PartialEq, Eq)]
 pub struct PortraitRecipe {
     pub tracks: [Vec<PortraitFrame>; 3],
     pub repeat: [bool; 3],
@@ -58,8 +55,7 @@ impl PortraitRecipe {
     /// The native compositor copies the body, eyes and mouth in this order.
     pub const COPY_ORDER: [usize; 3] = [2, 0, 1];
 }
-#[derive(symphonia_script::AssetSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct PortraitFrame {
     pub ticks: i16,
     pub image: Option<u16>,
@@ -78,10 +74,7 @@ pub struct SkitMedia {
     pub sample_rate: u32,
 }
 
-#[derive(
-    symphonia_script::AssetSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum SkitTrigger {
     Entry,
     Exploration,

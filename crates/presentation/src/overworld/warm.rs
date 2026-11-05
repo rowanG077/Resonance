@@ -160,10 +160,6 @@ fn draw(world: &mut World) {
     if world
         .get_resource::<Art>()
         .is_none_or(|art| !art.ready || !art.spawned)
-        || world
-            .query::<&Instance>()
-            .iter(world)
-            .any(|instance| !instance.prepared)
     {
         return;
     }

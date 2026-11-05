@@ -31,7 +31,7 @@ impl<const SAMPLE: bool> symphonia_script::schema::AssetSchema for RecordingRefe
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 pub struct Loaded {
     resources: Resources,

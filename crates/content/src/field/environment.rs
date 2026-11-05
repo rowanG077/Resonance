@@ -130,10 +130,7 @@ impl FieldEnvironment {
     }
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, PartialEq)]
 pub enum EnvironmentGate {
     #[default]
     Always,
@@ -298,8 +295,7 @@ atmosphere_effect!(SceneryLighting, LightingOverrides {
     #[serde(default = "primary_scenery")]
     target: RenderValue, ambient: [u8; 3], color: [u8; 3], attenuation: [f32; 3], lights: Vec<SceneryLight>,
 });
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct SceneryLight {
     pub actor: RenderValue,
     pub height: f32,

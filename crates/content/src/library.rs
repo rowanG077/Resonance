@@ -227,8 +227,47 @@ fn ensure_regular(kind: fs::FileType, directory: bool, layer: &str, path: &str) 
 struct IndexedFile {
     layer: Option<usize>,
     overrides: Option<OverrideChain>,
-    /// Composed documents are resolved once at startup, shared by preparations.
-    resolved: Option<Box<metadata::Document>>,
+    /// Only composed files need extra state. Physical files keep a single
+    /// empty pointer, and replacement drops the previous script edits.
+    resolved: Option<Box<Resolved>>,
+}
+
+#[derive(Debug)]
+enum Resolved {
+    Document(metadata::Document),
+    Script(TextEdits),
+}
+
+impl IndexedFile {
+    fn document(&self) -> Option<&metadata::Document> {
+        match self.resolved.as_deref()? {
+            Resolved::Document(document) => Some(document),
+            Resolved::Script(_) => None,
+        }
+    }
+
+    fn edits(&self) -> Option<&TextEdits> {
+        match self.resolved.as_deref()? {
+            Resolved::Script(edits) => Some(edits),
+            Resolved::Document(_) => None,
+        }
+    }
+
+    fn record_override(&mut self, path: &str, previous: &Layer, replacement: &Layer) {
+        Arc::make_mut(self.overrides.get_or_insert_with(Default::default)).push(Override {
+            path: path.into(),
+            previous: previous.name.clone(),
+            replacement: replacement.name.clone(),
+        });
+    }
+
+    fn open(&self, layers: &[Layer], path: &str) -> Result<Opened> {
+        let layer = &layers[self.layer.context("selected file has no source layer")?];
+        let source = self.edits().map_or(path, |edits| edits.source.as_str());
+        layer
+            .open(source)?
+            .with_context(|| format!("selected content resource disappeared: {source}"))
+    }
 }
 
 /// Record paths as well as layers. A translation can inherit the English
@@ -258,13 +297,12 @@ struct Index {
     layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
     directories: HashSet<String>,
-    script_patches: BTreeMap<String, TextEdits>,
     metadata: metadata::Metadata,
 }
 
 impl Index {
     fn document(&self, path: &str) -> Option<&metadata::Document> {
-        self.files.get(path)?.resolved.as_deref()
+        self.files.get(path)?.document()
     }
 
     fn select(&mut self, path: &str, ordinal: usize, layers: &[Layer]) {
@@ -275,16 +313,12 @@ impl Index {
         }
         if let Some(previous) = selected.layer {
             // A full script replaces the patched source, including its last edit.
-            let previous = self
-                .script_patches
-                .remove(path)
-                .and_then(|mut edits| edits.patches.pop().map(|(ordinal, _)| ordinal))
-                .unwrap_or(previous);
-            Arc::make_mut(selected.overrides.get_or_insert_with(Default::default)).push(Override {
-                path: path.to_owned(),
-                previous: layers[previous].name.clone(),
-                replacement: layers[ordinal].name.clone(),
-            });
+            let previous = selected
+                .edits()
+                .and_then(|edits| edits.patches.last())
+                .map_or(previous, |&(ordinal, _)| ordinal);
+            selected.resolved = None;
+            selected.record_override(path, &layers[previous], &layers[ordinal]);
         }
         selected.layer = Some(ordinal);
     }
@@ -316,39 +350,37 @@ impl Index {
                 .message_table(target)
                 .with_context(|| format!("{}: {target}.patch needs a message table", layer.name))?;
             // Keep only the selection. Reopen the files lazily for each preparation.
-            let inherited = self
-                .script_patches
-                .get(english)
+            let base = &self.files[english];
+            let edits = base
+                .edits()
                 .cloned()
                 .unwrap_or_else(|| TextEdits::new(english));
-            let base = &self.files[english];
-            let (source, overrides) = (base.layer, base.overrides.clone());
-            let file = self.files.entry(target.into()).or_default();
-            file.layer = source;
-            file.overrides = overrides;
-            self.script_patches.insert(target.into(), inherited);
+            let inherited = IndexedFile {
+                layer: base.layer,
+                overrides: base.overrides.clone(),
+                resolved: Some(Box::new(Resolved::Script(edits))),
+            };
+            self.files.insert(target.into(), inherited);
         }
         let file = self
             .files
             .get_mut(target)
             .with_context(|| format!("{}: {target}.patch needs an inherited script", layer.name))?;
         let base = file.layer.context("script has no base layer")?;
-        let edits = self
-            .script_patches
-            .entry(target.into())
-            .or_insert_with(|| TextEdits::new(target));
+        let content = file
+            .resolved
+            .get_or_insert_with(|| Box::new(Resolved::Script(TextEdits::new(target))));
+        let Resolved::Script(edits) = content.as_mut() else {
+            anyhow::bail!("cannot apply a text diff to metadata: {target}");
+        };
         ensure!(
             base != ordinal || edits.source != target,
             "{} supplies both {target} and {target}.patch",
             layer.name
         );
         let previous = edits.patches.last().map_or(base, |(ordinal, _)| *ordinal);
-        Arc::make_mut(file.overrides.get_or_insert_with(Default::default)).push(Override {
-            path: target.into(),
-            previous: layers[previous].name.clone(),
-            replacement: layer.name.clone(),
-        });
         edits.patches.push((ordinal, target.into()));
+        file.record_override(target, &layers[previous], layer);
         Ok(())
     }
 
@@ -510,7 +542,6 @@ impl Inputs {
             layers: Vec::new(),
             files: BTreeMap::new(),
             directories: HashSet::new(),
-            script_patches: BTreeMap::new(),
             metadata: metadata::Metadata::new(registry),
         };
         if languages.is_some() {
@@ -683,20 +714,7 @@ impl Library {
     }
 
     pub fn provenance(&self, path: &str, property: &str) -> Option<Contribution> {
-        if let Some(source) = self
-            .index
-            .metadata
-            .provenance(path, property, &self.index.layers)
-        {
-            return Some(source);
-        }
-        let selected = self.index.files.get(path)?;
-        if let Some(edits) = self.index.script_patches.get(path) {
-            let (layer, target) = edits.patches.last()?;
-            return Some(self.index.layers[*layer].contribution(&format!("{target}.patch")));
-        }
-        let layer = &self.index.layers[selected.layer?];
-        (selected.resolved.is_none() || property.starts_with('$')).then(|| layer.contribution(path))
+        self.index.provenance(path, property, &self.index.layers)
     }
 
     pub(crate) fn attribute(&self, document: &str, error: anyhow::Error) -> anyhow::Error {
@@ -1202,11 +1220,7 @@ impl Snapshot {
         }
         if !self.streams.contains_key(path) {
             ensure!(
-                self.library
-                    .index
-                    .files
-                    .get(path.as_str())
-                    .is_none_or(|file| file.resolved.is_none()),
+                self.library.index.document(path.as_str()).is_none(),
                 "resolved metadata is not a media stream: {path}"
             );
             let already_captured = self.captured.get_key(path).is_some();
@@ -1269,19 +1283,6 @@ struct Script<'a> {
 }
 
 impl Index {
-    fn selected_file(&self, layers: &[Layer], path: &str) -> Result<Opened> {
-        let layer = &layers[self.files[path]
-            .layer
-            .context("selected file has no source layer")?];
-        let source = self
-            .script_patches
-            .get(path)
-            .map_or(path, |edits| edits.source.as_str());
-        layer
-            .open(source)?
-            .with_context(|| format!("selected content resource disappeared: {source}"))
-    }
-
     /// Asset patches and scene snapshots read the same selected source. Join
     /// the selected, patched message table before applying script diffs.
     fn read_script(
@@ -1292,7 +1293,8 @@ impl Index {
         language: &str,
         limit: usize,
     ) -> Result<Script<'_>> {
-        let mut bytes = self.selected_file(layers, path)?.read(limit)?;
+        let selected = &self.files[path];
+        let mut bytes = selected.open(layers, path)?.read(limit)?;
         let mut messages = None;
         if let Some(stem) = path.strip_suffix(".sym")
             && let Some(separator) = symphonia_script_compiler::message_separator(&bytes)
@@ -1308,7 +1310,7 @@ impl Index {
                 .into();
             messages = Some((name, table));
         }
-        if let Some(edits) = self.script_patches.get(path) {
+        if let Some(edits) = selected.edits() {
             for (ordinal, target) in &edits.patches {
                 bytes = apply_text_patch(&layers[*ordinal], target, &bytes, limit)?;
             }
@@ -1324,7 +1326,7 @@ impl Index {
         limit: usize,
     ) -> Result<(Opened, Option<&OverrideChain>)> {
         if !script_input(path) {
-            return Ok((self.selected_file(layers, path)?, None));
+            return Ok((self.files[path].open(layers, path)?, None));
         }
         // Release the map before waiting for a single table or doing I/O.
         // Only a script can request another file here, never a table.
@@ -1375,8 +1377,9 @@ impl Library {
         use symphonia_script_compiler::message_separator;
 
         let index = &self.index;
-        if !index.script_patches.contains_key(path) {
-            return index.selected_file(&index.layers, path)?.read(JSON_LIMIT);
+        let selected = &index.files[path];
+        if selected.edits().is_none() {
+            return selected.open(&index.layers, path)?.read(JSON_LIMIT);
         }
         let Script { bytes, messages } = index.read_script(
             &index.layers,

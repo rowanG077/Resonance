@@ -117,18 +117,15 @@ impl Artwork {
         {
             p[1] = 240. - (240. - p[1]) * 480. / 448.;
         }
-        let show_map = !map.indices.is_empty();
-        if show_map {
-            self.maps[world].update(map, map_size);
-        }
         for (index, layer) in self.maps.iter_mut().enumerate() {
-            layer.show(index == world && show_map, commands);
+            if index == world {
+                layer.publish_ref(&map, map_size, commands);
+            } else {
+                layer.show(false, commands);
+            }
         }
-        let shown = !decoration.indices.is_empty();
-        if shown {
-            self.decorations.update(decoration, atlas_size);
-        }
-        self.decorations.show(shown, commands);
+        self.decorations
+            .publish_ref(&decoration, atlas_size, commands);
         Ok(())
     }
 }
@@ -270,12 +267,11 @@ impl Layout {
 // The viewing cone fades away from the player.
 fn draw_direction(batch: &mut Batch, center: [f32; 2], yaw: f32, opacity: f32) {
     let (s, c) = yaw.sin_cos();
-    let start = batch.positions.len() as u32;
     for ([x, y], [r, g, b, a]) in [
         ([0., 16.], [240., 32., 32., 160.]),
-        ([-24., -32.], [32., 0., 0., 32.]),
-        ([0., -32.], [8., 0., 0., 8.]),
         ([24., -32.], [32., 0., 0., 32.]),
+        ([0., -32.], [8., 0., 0., 8.]),
+        ([-24., -32.], [32., 0., 0., 32.]),
     ] {
         let [x, y] = [center[0] + c * x - s * y, center[1] + s * x + c * y];
         batch.positions.push([x - 320., 240. - y, 0.]);
@@ -284,9 +280,6 @@ fn draw_direction(batch: &mut Batch, center: [f32; 2], yaw: f32, opacity: f32) {
             .colors
             .push([r / 255., g / 255., b / 255., opacity * a / 256.]);
     }
-    batch
-        .indices
-        .extend([start, start + 1, start + 2, start, start + 2, start + 3]);
     batch.quad(
         [
             center[0] - 1.5,

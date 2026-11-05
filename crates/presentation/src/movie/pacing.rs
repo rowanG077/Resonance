@@ -1,7 +1,7 @@
 //! Fullscreen movies request the next frame deadline. Input/window events wake
 //! Winit immediately; gameplay restores the existing uncapped update policy.
 use super::*;
-use bevy::winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
+use bevy_winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
 use std::sync::{Condvar, Mutex};
 
 pub(crate) fn update(

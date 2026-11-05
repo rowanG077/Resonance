@@ -53,7 +53,7 @@ impl FieldSession {
             menu,
             "menus/casino",
             ServiceView::Casino(&casino),
-            self.menu_memory.clone(),
+            self.menus.memory.clone(),
         )?);
         Ok(casino)
     }
@@ -64,7 +64,7 @@ impl FieldSession {
         // leave a field event waiting for a screen that can no longer run.
         if result.is_err()
             && self.casino.is_some()
-            && let Some(caller) = &self.menu_caller
+            && let Some(caller) = &self.menus.caller
         {
             caller.operation.cancel();
             self.close_casino()?;
@@ -75,7 +75,8 @@ impl FieldSession {
     fn advance_casino(&mut self, input: FieldInput) -> Result<()> {
         let casino = self.casino.as_mut().unwrap();
         let operation = &self
-            .menu_caller
+            .menus
+            .caller
             .as_ref()
             .context("missing casino caller")?
             .operation;
@@ -84,7 +85,7 @@ impl FieldSession {
         }
         let mut scripts = casino.scripts.take().context("missing casino script")?;
         let (step, request) = scripts.advance_service(input, ServiceView::Casino(casino))?;
-        self.menu_memory = scripts.ui().retained();
+        self.menus.memory = scripts.ui().retained();
         if step.closed {
             if let Some(chips) = casino.settled_chips() {
                 self.finish_casino(chips)?;
@@ -99,7 +100,7 @@ impl FieldSession {
                     menu,
                     "menus/casino",
                     ServiceView::Casino(casino),
-                    self.menu_memory.clone(),
+                    self.menus.memory.clone(),
                 )?;
                 ensure!(
                     !next.closed(),
@@ -138,7 +139,7 @@ impl FieldSession {
 
     fn finish_casino(&mut self, chips: u32) -> Result<()> {
         let casino = self.casino.take().context("no casino game")?;
-        let caller = self.menu_caller.take().context("missing casino caller")?;
+        let caller = self.menus.caller.take().context("missing casino caller")?;
         if matches!(&casino.game, Game::Slots(machine) if machine.phase == SlotPhase::Spin) {
             self.events
                 .world

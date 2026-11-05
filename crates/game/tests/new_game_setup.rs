@@ -5,7 +5,7 @@ use resonance_events::{
     Actor, EventRuntime, GameWorld, camera::CameraRig, dialogue::ChoiceExit, party::Party,
 };
 use std::sync::Arc;
-use symphonia_script_vm::Memory;
+use symphonia_script::vm::Memory;
 
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]

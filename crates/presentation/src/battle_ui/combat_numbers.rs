@@ -285,8 +285,8 @@ impl super::Artwork {
         time: super::HudTime,
         commands: &mut super::Commands,
     ) -> Result<()> {
-        let mut floating = Batch::default();
-        let mut recovered = Batch::default();
+        let mut floating = self.ui.floating.begin();
+        let mut recovered = self.ui.recovery.begin();
         let projection = crate::battle::ScreenProjection::new(frame);
         for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
             for hit in &numbers.floating {
@@ -385,9 +385,8 @@ mod tests {
             NumberStyle::Recovery(RecoveryKind::Tp)
         ));
 
-        let mut actor = super::super::fixtures::actor(Default::default());
-        actor.tp = 100;
-        let mut frame = super::super::fixtures::frame(actor);
+        let mut frame = super::super::fixtures::frame(1, 0);
+        frame.actors[0].tp = 100;
         let mut numbers = Numbers::default();
         numbers.advance(&frame, 1);
         assert_eq!(numbers.actors[0].vitals, Some([800, 100]));

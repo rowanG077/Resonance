@@ -4,17 +4,125 @@ use crate::battle::{
     command::{self, Command, Event, Input, View},
     encounter::{Assets, PrepareOptions},
     lifecycle,
-    voice::Sound,
 };
 use crate::menu::{
     MenuAction, Page,
     script::{External, UiState},
 };
-use resonance_battle::{BattleFrame, BattleInput, ButtonInput};
-use resonance_content::{diagnostics::Diagnostics, library::Library};
+use resonance_battle::{BattleFrame, BattleInput, ButtonInput, item::Release};
+use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
 use resonance_events::battle::DefeatPolicy;
 
+mod commands;
+pub(super) use commands::*;
+mod native;
+pub(in crate::battle) use native::*;
+
+/// Run a sequence of typed operations, checking the listed observations after
+/// each. Inputs use the real menu, lifecycle or combat channel named by the
+/// case. Keep operation names in failed checks even in a long replay.
+macro_rules! trace {
+    ($( $step:expr => $(|$capture:pat_param|)? { $( $actual:expr => $expected:expr ),+ $(,)? } )+) => {
+        $({
+            $(let $capture =)? $step.with_context(|| stringify!($step))?;
+            $(assert_eq!($actual, $expected, "{} after {}", stringify!($actual), stringify!($step));)+
+        })+
+    };
+}
+pub(super) use trace;
+
+/// Checks around a rejected operation need to compare the very same values.
+/// Own the readings so neither a live draft nor a later edit can alias them.
+macro_rules! preserves {
+    ($operation:expr; $($value:expr),+ $(,)?) => {{
+        let before = ($(($value).to_owned(),)+);
+        let outcome = $operation;
+        assert_eq!(($(($value).to_owned(),)+), before,
+            "changed during {}: {}", stringify!($operation), stringify!($($value),+));
+        outcome
+    }};
+}
+pub(super) use preserves;
+
+pub(super) fn commit_once(
+    field: Party,
+    session: &SessionData,
+    completed: Completed,
+) -> Result<Party> {
+    let library = session
+        .namespace
+        .clone()
+        .context("fixture namespace is missing")?;
+    let mut world = resonance_events::GameWorld::default();
+    world.party = Some(field);
+    let mut events = field_call(world, library)?;
+    let world = &mut events.world;
+    let request = world
+        .battle_request
+        .take()
+        .context("missing suspended field caller")?;
+    let duplicate = Completed {
+        party: completed.party.clone(),
+        gameplay_random: completed.gameplay_random,
+        result: completed.result,
+    };
+    completed.commit(world, &request)?;
+    let saved = serde_json::to_vec(world.party.as_ref().unwrap())?;
+    assert!(duplicate.commit(world, &request).is_err());
+    assert_eq!(serde_json::to_vec(world.party.as_ref().unwrap())?, saved);
+
+    Ok(serde_json::from_slice(&saved)?)
+}
+
+pub(super) fn field_call(
+    world: resonance_events::GameWorld,
+    library: Library,
+) -> Result<resonance_events::EventRuntime> {
+    use resonance_events::{EventRuntime, ResourceLibrary};
+    use symphonia_script::{NativeCall, Program};
+    // The same suspended native caller as the existing once-only return tests.
+    let mut words = vec![4u16, 0, 0, 0];
+    for arg in [1u16, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+        words.extend([0x0200, arg, 0, 0x3000, 0x4000]);
+    }
+    words.extend([0x2000 | NativeCall::StartBattle as u16, 0x3000, 0x20ff]);
+    let bytes = words
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect::<Vec<_>>();
+    EventRuntime::with_state(
+        Arc::new(Program::decode(&bytes)?),
+        Arc::new(ResourceLibrary {
+            library: Some(library),
+            ..Default::default()
+        }),
+        world,
+        Default::default(),
+    )
+}
+
 impl Candidate {
+    /// Commit through the same candidate boundary as a normal escape, then reload
+    /// the serialized party. The suspended field remains available for comparison.
+    pub(super) fn escape_save(mut self, battle: &mut Battle) -> Result<Party> {
+        let outcome = escape(&mut self, battle)?;
+        let completed = self.finish(battle, &outcome)?;
+        Ok(serde_json::from_slice(&serde_json::to_vec(
+            &completed.party,
+        )?)?)
+    }
+
+    pub(super) fn select_leader(&mut self, pose: Option<u8>) {
+        let (actor, character) = self.setup.actors[0].clone();
+        self.selection = Some(Selection {
+            actor,
+            character,
+            pose,
+            group: None,
+            voice: None,
+        });
+    }
+
     pub(super) fn begin_editor(&mut self, page: Page, battle: &Battle, ui: UiState) -> Result<()> {
         let mut frame = command::test_frame(View::Strip);
         frame.actor = self.setup.actors[0].0;
@@ -99,6 +207,138 @@ pub(crate) fn native_handle<T: resonance_content::resources::Resource>(
     )?)
 }
 
+pub(in crate::battle) fn technique(data: &SessionData, original: u32) -> Result<TechniqueId> {
+    Ok(TechniqueId(native_handle::<ArteEntry>(data, original)?))
+}
+
+pub(in crate::battle) fn native_member(
+    party: &Party,
+    data: &SessionData,
+    owner: u32,
+) -> Result<usize> {
+    party
+        .member_index(&native_key(data, owner)?)
+        .map_err(anyhow::Error::msg)
+}
+
+pub(in crate::battle) fn fixture_party(session: &SessionData, formation: &[u8]) -> Result<Party> {
+    let mut party = Party::new(session, Default::default())?;
+    party.formation = formation_keys(session, formation)?;
+    party.field_leader = party.formation.first().cloned();
+    Ok(party)
+}
+
+pub(crate) fn native_item(session: &SessionData, original: u16) -> Result<ItemKey> {
+    native_key::<resonance_content::items::Entry>(session, u32::from(original))
+}
+
+pub(crate) fn native_item_id(session: &SessionData, original: u16) -> Result<u16> {
+    Ok(native_item_with_id(session, original)?.1)
+}
+
+pub(in crate::battle) fn native_item_with_id(
+    session: &SessionData,
+    original: u16,
+) -> Result<(ItemKey, u16)> {
+    let key = native_item(session, original)?;
+    let handle = session
+        .rules
+        .as_ref()
+        .context("missing menu rules")?
+        .item_ui_handle(&key)?;
+    Ok((key, handle))
+}
+
+pub(super) fn close_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
+    for _ in 0..12 {
+        candidate.update_editor(battle, Default::default())?;
+    }
+    for _ in 0..20 {
+        if candidate
+            .update_editor(battle, Some(MenuAction::Cancel))?
+            .closed
+        {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("equipment page did not close")
+}
+
+pub(super) fn refresh_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
+    candidate.open_editor(battle, crate::menu::Page::Equip, 0)?;
+    close_equipment(candidate, battle)
+}
+
+pub(in crate::battle) fn use_on_self(user: ActorId, item: u16) -> Release {
+    Release {
+        user,
+        target: user,
+        item,
+    }
+}
+
+pub(in crate::battle) fn release(
+    candidate: &mut Candidate,
+    battle: &mut Battle,
+    request: Release,
+) -> Result<()> {
+    battle.queue_item(request)?;
+    finish_release(candidate, battle, 300)
+}
+
+pub(super) fn finish_release(
+    candidate: &mut Candidate,
+    battle: &mut Battle,
+    limit: u16,
+) -> Result<()> {
+    for _ in 0..limit {
+        step(candidate, battle)?;
+        if battle.pending_item().is_none() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("queued item did not complete")
+}
+
+pub(super) fn give_item(
+    party: &mut Party,
+    session: &SessionData,
+    id: u16,
+    count: i32,
+) -> Result<()> {
+    party
+        .change_item(session, &native_item(session, id)?, count)
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+pub(super) fn stock_items(
+    party: &mut Party,
+    session: &SessionData,
+    menus: &mut MenuData,
+    items: &[(u16, u8)],
+) -> Result<()> {
+    party.items.clear();
+    for &(id, count) in items {
+        let key = native_item(session, id)?;
+        menus.items.get_mut(&key).unwrap().battle_usable = true;
+        party.items.insert(key, count);
+    }
+    Ok(())
+}
+
+pub(super) fn duplicate_enemy(
+    actors: &mut Vec<resonance_battle::Actor>,
+    setup: &mut Setup,
+) -> Result<()> {
+    let mut enemy = setup.enemies[0].clone();
+    let actor = actors[enemy.actor.index()].clone();
+    enemy.actor = ActorId::from_index(actors.len())?;
+    setup.enemies.push(enemy);
+    actors.push(actor);
+    Ok(())
+}
+
 pub(crate) fn formation_keys(session: &SessionData, selectors: &[u8]) -> Result<Vec<CharacterKey>> {
     selectors
         .iter()
@@ -106,7 +346,7 @@ pub(crate) fn formation_keys(session: &SessionData, selectors: &[u8]) -> Result<
         .collect()
 }
 
-pub(super) fn edge() -> ButtonInput {
+pub(in crate::battle) fn edge() -> ButtonInput {
     ButtonInput {
         held: true,
         pressed: true,
@@ -158,25 +398,145 @@ impl Presentation for Display {
     }
 }
 
-pub(crate) fn fixture(formation: &[u8], encounter: u16) -> Result<(Candidate, Battle, Party)> {
-    let PreparedFixture {
-        mut candidate,
-        mut battle,
-        field,
-        ..
-    } = prepared_fixture(formation, encounter, &[])?;
-    enter_battle(&mut candidate, &mut battle)?;
-    Ok((candidate, battle, field))
-}
-
-pub(crate) struct PreparedFixture {
+/// The field is the suspended caller. Only the candidate and battle may
+/// change during a visit. Every scenario has both menu and simulation input.
+pub(crate) struct Scenario {
     pub candidate: Candidate,
     pub battle: Battle,
     pub field: Party,
     pub lifecycle: crate::battle::lifecycle::Lifecycle,
 }
 
-impl PreparedFixture {
+impl lifecycle::Input {
+    pub(in crate::battle) fn with_pause(paused: bool) -> Self {
+        Self {
+            battle: BattleInput {
+                paused,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::battle) fn with_confirm(confirm: bool) -> Self {
+        Self {
+            confirm,
+            ..Default::default()
+        }
+    }
+}
+
+impl Scenario {
+    pub(super) fn member_index(&self, id: u32) -> Result<usize> {
+        native_member(&self.candidate.party, &self.candidate.session, id)
+    }
+
+    pub(in crate::battle) fn item(&self, id: u16) -> Result<(ItemKey, u16)> {
+        native_item_with_id(&self.candidate.session, id)
+    }
+
+    pub(super) fn arte(&self, id: u32) -> Result<(ArteKey, TechniqueId, u16)> {
+        let key = native_key(&self.candidate.session, id)?;
+        let core = self.candidate.technique_handle(&key)?;
+        let ui = self.candidate.menus.arte_ui_handle(&key)?;
+        Ok((key, core, ui))
+    }
+
+    pub(in crate::battle) fn enter(&mut self) -> Result<()> {
+        enter_battle(&mut self.candidate, &mut self.battle)
+    }
+
+    pub(in crate::battle) fn victory(&mut self) -> Result<()> {
+        assert_eq!(self.battle.recognize_result(), Some(BattleResult::Victory));
+        self.battle.retire_combat()?;
+        Ok(())
+    }
+
+    pub(super) fn award(&mut self) -> Result<()> {
+        self.candidate.select_leader(Some(0));
+        self.candidate.construct_rewards(&mut self.battle)
+    }
+
+    pub(in crate::battle) fn actor(&self, id: ActorId) -> &resonance_battle::Actor {
+        &self.battle.actors()[id.index()]
+    }
+
+    pub(super) fn leader(&self) -> ActorId {
+        self.candidate.setup.actors[0].0
+    }
+
+    pub(super) fn open(&mut self, page: Page, character: i32) -> Result<()> {
+        self.candidate.open_editor(&self.battle, page, character)
+    }
+
+    pub(super) fn press_all(&mut self, actions: &[MenuAction]) -> Result<()> {
+        for &action in actions {
+            self.press(action)
+                .with_context(|| format!("menu action {action:?}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reject_edit(&mut self, action: MenuAction) -> Result<()> {
+        let rejected = self.edit(action)?;
+        assert_eq!(
+            rejected.cue,
+            Some(symphonia_constants::ServiceCue::Error),
+            "{action:?}"
+        );
+        assert!(!rejected.changed && !rejected.closed, "{action:?}");
+        Ok(())
+    }
+
+    pub(super) fn edit_all(&mut self, actions: &[MenuAction]) -> Result<()> {
+        for &action in actions {
+            self.edit(action)
+                .with_context(|| format!("editor action {action:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Consume real combat ticks, stopping as soon as the requested state is visible.
+    #[track_caller]
+    pub(super) fn advance_until(
+        &mut self,
+        limit: u16,
+        ready: impl Fn(&Self) -> Result<bool>,
+    ) -> Result<()> {
+        for _ in 0..limit {
+            if ready(self)? {
+                return Ok(());
+            }
+            step(&mut self.candidate, &mut self.battle)?;
+        }
+        assert!(
+            ready(self)?,
+            "condition not met within {limit} combat updates"
+        );
+        Ok(())
+    }
+
+    pub(super) fn idle(&mut self, ticks: usize) -> Result<()> {
+        for _ in 0..ticks {
+            self.command(Input::default())?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::battle) fn world(&mut self, input: BattleInput) -> Result<BattleFrame> {
+        let cues = self.candidate.world_update(&mut self.battle, input)?;
+        Ok(self.battle.publish(cues))
+    }
+
+    pub(in crate::battle) fn visit(
+        &mut self,
+        input: lifecycle::Input,
+        display: &mut impl Presentation,
+    ) -> Result<BattleFrame> {
+        self.lifecycle
+            .step(&mut self.battle, input, &mut self.candidate, display)
+    }
+
     pub(super) fn enable_commands(&mut self, enabled: u8) -> Result<()> {
         let actors = self
             .candidate
@@ -198,17 +558,17 @@ impl PreparedFixture {
     }
 
     pub(super) fn open_command(&mut self, command: Command) -> Result<Vec<Event>> {
-        let (_, events) = command_visit(self, Input::open())?;
+        let (_, events) = self.command(Input::open())?;
         assert!(events.contains(&Event::VoiceStreamsPaused(true)));
         assert_eq!(self.view(), View::Strip);
         for _ in 0..command.index() {
-            command_visit(self, Input::step(1))?;
+            self.command(Input::step(1))?;
         }
-        Ok(command_visit(self, Input::confirm())?.1)
+        Ok(self.command(Input::confirm())?.1)
     }
 
     pub(super) fn press(&mut self, action: MenuAction) -> Result<()> {
-        let (frame, _) = command_visit(self, Input::shared(action))?;
+        let (frame, _) = self.command(Input::shared(action))?;
         if let Some(error) = self.lifecycle.take_menu_failure() {
             return Err(error);
         }
@@ -221,265 +581,75 @@ impl PreparedFixture {
     }
 }
 
-pub(super) fn command_visit(
-    f: &mut PreparedFixture,
-    command: Input,
-) -> Result<(BattleFrame, Vec<Event>)> {
-    let frame = f.lifecycle.step(
-        &mut f.battle,
-        lifecycle::Input {
-            command,
-            ..Default::default()
-        },
-        &mut f.candidate,
-        &mut Display,
-    )?;
-    Ok((frame, f.lifecycle.take_command_events()))
-}
+impl Scenario {
+    pub(in crate::battle) fn active(formation: &[u8], encounter: u16) -> Result<Self> {
+        let mut scene = prepared_fixture(formation, encounter, &[])?;
+        scene.enter()?;
+        Ok(scene)
+    }
 
-pub(crate) fn native_battle(actors: Vec<resonance_battle::Actor>) -> Result<Battle> {
-    resonance_battle::PreparedBattle::new(
-        actors
-            .into_iter()
-            .map(|actor| (actor, Default::default()))
-            .collect(),
-        Default::default(),
-        1,
-    )?
-    .finish()
-}
-
-use crate::menu_fixture as native_source;
-
-pub(crate) fn native_library() -> &'static resonance_content::library::Library {
-    static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
-        std::sync::OnceLock::new();
-    SOURCE.get_or_init(|| native_source::library_with(|root| {
-        crate::battle::party::projection_tests::extend_ex_source(root)?;
-        use native_source::{arte, character, item, write};
-        use serde_json::json;
-        let party_path = root.join(resonance_content::session::PARTY_RULES);
-        let mut rules: serde_json::Value = serde_json::from_slice(&std::fs::read(&party_path)?)?;
-        rules["experience"] = json!([0,0,10,30]);
-        write(root, resonance_content::session::PARTY_RULES, &rules)?;
-        for id in 1..=9 {
-            let path=character(id).entry_path();
-            let mut row: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
-            row["native_role"] = serde_json::to_value(Character::try_from(id)?)?;
-            row["initial"]["stats"] = json!({"hp":100,"tp":20,"strength":3,"defense":4,"intelligence":5,"evasion":6,"accuracy":7});
-            row["initial"]["experience"]=json!(8);
-            row["initial"]["luck"]=json!(10);
-            row["initial"]["equipment"]=json!({});
-            row["initial"]["techniques"]=json!([]);
-            row["growth"]=json!({"hp":[1,2],"tp":[1,2],"strength":[0.1,0.2],"defense":[0.1,0.2],"intelligence":[0.1,0.2],"evasion":[0.1,0.2],"accuracy":[0.1,0.2]});
-            write(root,&path,&row)?;
-            write(root,&format!("{}/learning.jsonc",character(id)),&json!({(arte(2).to_string()):0,(arte(1).to_string()):1}))?;
-        }
-        use resonance_content::menu_data::ex_effect as ex;
-        use crate::battle::party::projection_tests::{effect,skill};
-        for (capability, owners, required) in [
-            (ex::HP_GROWTH,vec![1],vec![1,2]), (ex::TP_GROWTH,vec![1],vec![1,6]),
-            (ex::ITEM_FINDER,vec![2],vec![1,2]), (ex::GALD_FINDER,vec![2],vec![1,6]),
-            (ex::SPIRIT_HEALER,vec![5],vec![1,2]), (ex::INCREASE_EXPERIENCE,vec![6,9],vec![1,2]),
-            (ex::TOUGH_EXPERIENCE,vec![7],vec![1,2]),
-        ] {
-            let key=effect(capability);
-            write(root,&key.entry_path(),&json!({"text":{"name":key.as_str(),"description":""},"effects":[capability],"combinations":[{"characters":owners.iter().map(|&id|character(id)).collect::<Vec<_>>(),"requires":required.into_iter().map(skill).collect::<Vec<_>>()}]}))?;
-            for owner in owners { let path=character(owner).entry_path(); let mut row:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join(&path))?)?; row["ex"]["compounds"].as_array_mut().unwrap().push(json!(key)); write(root,&path,&row)?; }
-        }
-        write(root,&effect(ex::HAPPINESS).entry_path(),&json!({"text":{"name":"Happiness","description":""},"effects":[ex::HAPPINESS]}))?;
-        write(root,"costumes/reward-inactive-alt/costume.jsonc",&json!({"character":character(4)}))?;
-        let path=character(4).entry_path();
-        let mut row:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
-        row["ex"]["levels"]["4"][3]=json!(effect(ex::HAPPINESS));
-        write(root,&path,&row)?;
-        for owner in 1..=9 {
-            let mut bindings = BTreeMap::new();
-            for id in 0..=28 {
-                let key = if id == 0 { format!("titles/test-{owner}") } else { format!("titles/test-{owner}-{id:02}") };
-                write(root, &format!("{key}/title.jsonc"), &json!({"character":character(owner),"text":{"name":format!("Title {id}"),"description":""}}))?;
-                bindings.insert(id, key);
-            }
-            let path = root.join("bindings/titles.jsonc");
-            let mut owners: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&std::fs::read(path)?)?;
-            owners.insert(character(owner).as_str().into(), serde_json::to_value(bindings)?);
-            write(root, "bindings/titles.jsonc", &owners)?;
-        }
-        for id in (1..=50).chain([238,239,288,330,366,375,444]) {
-            let entry = item(id).entry_path();
-            let mut value: serde_json::Value = if root.join(&entry).is_file() {
-                serde_json::from_slice(&std::fs::read(root.join(&entry))?)?
-            } else { json!({"category":"article","characters":"all","stack_limit":20,"text":{"name":format!("Item {id}"),"description":""}}) };
-            use resonance_content::items::{BattlePolicy, BattleUse};
-            let effect = match id {
-                1 => Some(BattleUse::Recover {hp:30,tp:0,party:false}),
-                13 => Some(BattleUse::AntiMagic), 14 => Some(BattleUse::Flare),
-                18 => Some(BattleUse::PhysicalAilmentGuard), 37 => Some(BattleUse::Scan),
-                38 => Some(BattleUse::AllDivide), 39 => Some(BattleUse::Hourglass),
-                44 => Some(BattleUse::Quartz {element:resonance_content::menu_data::Element::Water}),
-                _ => None,
-            };
-            value["battle_use"] = serde_json::to_value(effect.map(|effect| BattlePolicy {
-                effect,
-                records_gel_use: id == 1,
-                records_potion_use: matches!(id, 14 | 18),
-            }))?;
-            write(root,&entry,&value)?;
-        }
-        for (id,category) in [(1,"charm"),(2,"ring"),(3,"dual_blades"),(4,"armor"),(5,"helmet"),(6,"shield")] {
-            write(root,&format!("items/reward-{id}/item.jsonc"),&json!({"category":category,"characters":"all","stack_limit":20,"text":{"name":format!("Reward gear {id}"),"description":"","details":""}}))?;
-        }
-        write(root,"bindings/items.jsonc",&(1..=50).chain([238,239,288,330,366,375,444]).map(|id|(id.to_string(),item(id))).collect::<BTreeMap<_,_>>())?;
-        for id in [1,2,223,224] {
-            let rules = resonance_content::arte::Definition {
-                required_level: if id <= 2 { 2 } else { 1 },
-                learn_on_level_up: id == 1,
-                ..Default::default()
-            };
-            write(root,&arte(id).entry_path(),&json!({"action":"battle/artes/test","rules":rules,"text":{"name":format!("Technique {id}"),"description":""}}))?;
-        }
-        write(root,"bindings/artes.jsonc",&(1..=12).chain([223,224]).map(|id|(id.to_string(),arte(id))).collect::<BTreeMap<_,_>>())?;
-        for id in [0,1,15,19] {
-            write(root,&format!("battle/formations/test-{id}/formation.jsonc"),&json!({"actors":[]}))?;
-        }
-        write(root,"battle/arenas/test/arena.jsonc",&json!({"light_position":[0,1,0],"layers":[{"name":"fixture","model":{"mesh":"fixture/arena.glb"}}]}))?;
-        write(root,"bindings/arenas.jsonc",&json!({"13":"battle/arenas/test"}))?;
-        write(root,"bindings/formations.jsonc",&[0,1,15,19].into_iter().map(|id|(id.to_string(),format!("battle/formations/test-{id}"))).collect::<BTreeMap<_,_>>())?;
-        write(root,"cooking/recipes/test-0/recipe.jsonc",&json!({"order":0,"text":{"name":"Meal","description":""},
-            "effects":resonance_content::menu_data::MealEffect::ALL,"required":[item(1)],
-            "cooks":(1..=9).map(|id|(character(id),json!({"stars":1,"recovery":[40,40,40]}))).collect::<BTreeMap<_,_>>()
-        }))?;
-        write(root,"models/previews/test/model.jsonc",&json!({"parts":[{"mesh":"models/previews/test/model.glb"}]}))?;
-        write(root,"monsters/test-0/monster.jsonc",&json!({
-            "number":1,"name":"Enemy","location":"","category":"","unseen_count_group":0,
-            "statistics":[{"hp":1,"tp":0,"initial_hp":0,"initial_tp":0,"attack":0,"thrust":0,"defense":0,"intelligence":0,"accuracy":0,"evasion":0,"luck":0,"level":1,"experience":0,"gald":0}],
-            "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,"steal_chance":0,"attack_element":null,"preview":"models/previews/test"
-        }))?;
-        write(root,"bindings/monsters.jsonc",&json!({"0":"monsters/test-0"}))?;
-        Ok(())
-    }).unwrap().1)
-}
-
-pub(crate) fn native_session() -> &'static SessionData {
-    static SESSION: std::sync::OnceLock<SessionData> = std::sync::OnceLock::new();
-    SESSION.get_or_init(|| {
-        SessionData::load(&native_source::files(native_library()).unwrap()).unwrap()
-    })
-}
-
-/// Small native encounter shared by result arithmetic and lifecycle boundary tests.
-pub(crate) fn native_fixture(
-    formation: &[u8],
-    configure: impl FnOnce(&mut Party, &SessionData, &mut MenuData) -> Result<()>,
-    prepare: impl FnOnce(Vec<resonance_battle::Actor>, &mut Setup) -> Result<Battle>,
-) -> Result<PreparedFixture> {
-    use crate::battle::{lifecycle::Lifecycle, party, rewards};
-    use resonance_battle::{Control, Side};
-    let files = native_source::files(native_library())?;
-    let mut session = native_session().clone();
-    let catalogue = Catalogue::load(&files)?;
-    let mut menus = session
-        .rules
-        .clone()
-        .context("missing fixture menu rules")?;
-    let mut field = Party::new(&session, Default::default())?;
-    field.formation = formation
-        .iter()
-        .map(|id| native_key::<CharacterEntry>(&session, u32::from(*id)))
-        .collect::<Result<_>>()?;
-    field.field_leader = field.formation.first().cloned();
-    configure(&mut field, &session, Arc::make_mut(&mut menus))?;
-    session.rules = Some(menus.clone());
-    field.bind_rules(&session);
-    let roster = field
-        .formation
-        .iter()
-        .take(4)
-        .enumerate()
-        .map(|(slot, character)| Ok((ActorId::from_index(slot)?, character.clone())))
-        .collect::<Result<Vec<_>>>()?;
-    let mut actors = roster
-        .iter()
-        .map(|(_, character)| {
-            let member = field
-                .member(character)
-                .context("fixture member is missing")?;
-            party::actor(
-                &party::loadout(&menus, member, &session)?,
-                member,
-                Control::Manual,
-                [0.; 3],
-                0.,
-            )
+    pub(super) fn reload(formation: &[u8], encounter: u16, saved: Party) -> Result<Self> {
+        prepared_fixture_with_party(formation, encounter, &[], |party, _, _| {
+            *party = saved;
+            Ok(())
         })
-        .collect::<Result<Vec<_>>>()?;
-    let enemy_id = ActorId::from_index(actors.len())?;
-    let mut enemy = actors[0].clone();
-    enemy.side = Side::Enemy;
-    enemy.control = Control::Enemy;
-    actors.push(enemy);
-    let mut setup = Setup {
-        devils_arms_unlocked: false,
-        species_history: field.battles.species_history,
-        enemies: vec![PreparedEnemy {
-            actor: enemy_id,
-            level: 1,
-            grade: 0,
-            steal: None,
-            steal_chance: 0,
-            reward: rewards::EnemyReward {
-                monster: native_key::<resonance_content::monster::Monster>(&session, 0)?,
-                experience: 0,
-                gald: 0,
-                drops: [None, None],
-                drop_chances: [0; 2],
-                bonus_drops: Default::default(),
+    }
+
+    pub(super) fn command(&mut self, command: Input) -> Result<(BattleFrame, Vec<Event>)> {
+        let frame = self.visit(
+            lifecycle::Input {
+                command,
+                ..Default::default()
             },
-        }],
-        level_difference: 0,
-        actors: roster,
-        formation: native_key::<resonance_content::battle_rules::Formation>(&session, 1)?,
-        formation_count: 1,
-        formation_drops: Vec::new(),
-        hunting_symbol: None,
-        lineups: None,
-        fixed_result_view: false,
-        style: ResultStyle {
-            play_music: false,
-            celebrate: false,
-            victory_performance: true,
-        },
-        story: 0,
-        colette_state: ColetteState::Normal,
-        victory_story_flags: [false; 2],
-        groups: vec![],
-        performances: vec![],
-        postures: vec![],
-        victory_voices: Default::default(),
-    };
-    let battle = prepare(actors, &mut setup)?;
-    let candidate = Candidate::new(
-        setup,
-        battle.actors(),
-        field.clone(),
-        Default::default(),
-        Arc::new(session),
-        menus,
-        Arc::new(catalogue),
-    )?;
-    Ok(PreparedFixture {
-        candidate,
-        battle,
-        field,
-        lifecycle: Lifecycle::new(None),
-    })
+            &mut Display,
+        )?;
+        Ok((frame, self.lifecycle.take_command_events()))
+    }
+
+    /// Each row drives an operation and compares its result, with the input
+    /// and one-based row retained in failures. No expected values are inferred.
+    #[track_caller]
+    pub(in crate::battle) fn check_steps<I: std::fmt::Debug, O: std::fmt::Debug + PartialEq>(
+        &mut self,
+        rows: impl IntoIterator<Item = (I, O)>,
+        mut play: impl FnMut(&mut Self, I) -> Result<O>,
+    ) -> Result<()> {
+        for (row, (input, expected)) in (1..).zip(rows) {
+            let context = format!("step {row}, input {input:?}");
+            let actual = play(self, input).with_context(|| context.clone())?;
+            assert_eq!(actual, expected, "{context}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn recover_page(&mut self) -> Result<()> {
+        self.lifecycle
+            .recover_command_page(&mut self.battle, &mut self.candidate)
+    }
+
+    pub(super) fn party_value(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.candidate.persistent_party())?)
+    }
+
+    pub(super) fn ui(&self) -> &UiState {
+        &self.candidate.editor().unwrap().ui
+    }
+
+    pub(super) fn ui_value(&self, key: &str) -> i32 {
+        self.candidate.editor_value(key)
+    }
+
+    pub(in crate::battle) fn use_item(&mut self, user: ActorId, item: u16) -> Result<()> {
+        let request = use_on_self(user, item);
+        release(&mut self.candidate, &mut self.battle, request)
+    }
 }
 
 pub(crate) fn prepared_fixture(
     formation: &[u8],
     encounter: u16,
     techniques: &[(u8, u16)],
-) -> Result<PreparedFixture> {
+) -> Result<Scenario> {
     prepared_fixture_with_party(formation, encounter, techniques, |_, _, _| Ok(()))
 }
 
@@ -488,7 +658,7 @@ pub(crate) fn prepared_fixture_with_party(
     encounter: u16,
     techniques: &[(u8, u16)],
     configure: impl FnOnce(&mut Party, &SessionData, &MenuData) -> Result<()>,
-) -> Result<PreparedFixture> {
+) -> Result<Scenario> {
     prepared_fixture_with_story(formation, encounter, techniques, 2500, configure)
 }
 
@@ -498,7 +668,7 @@ pub(crate) fn prepared_fixture_with_story(
     techniques: &[(u8, u16)],
     story: i32,
     configure: impl FnOnce(&mut Party, &SessionData, &MenuData) -> Result<()>,
-) -> Result<PreparedFixture> {
+) -> Result<Scenario> {
     load_fixture(
         formation,
         encounter,
@@ -506,25 +676,38 @@ pub(crate) fn prepared_fixture_with_story(
         Diagnostics::default(),
         |party, session, menus, _, _| configure(party, session, menus),
     )?
-    .prepare(story, |sound| Ok(Some(sound)))
+    .prepare(story)
 }
 
 pub(crate) struct LoadedFixture {
     pub inputs: Assets,
-    pub(super) modification: tempfile::TempDir,
-    pub(super) party: Party,
+    // Keep an overlay alive through preparation, including lazy file reads.
+    _modification: tempfile::TempDir,
+    party: Party,
     pub(in crate::battle) session: Arc<SessionData>,
-    pub(super) menus: Arc<MenuData>,
-    pub(super) scripts: Arc<crate::menu::script::Catalog>,
-    pub(super) catalogue: Arc<Catalogue>,
+    pub(in crate::battle) menus: Arc<MenuData>,
+    scripts: Arc<crate::menu::script::Catalog>,
+}
+
+/// Installed-scene tests require the caller's exact asset set. Cases with a
+/// conventional local cook use asset_root instead.
+pub(in crate::battle) fn installed_assets() -> Result<Library> {
+    let path = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
+    Library::open(std::path::Path::new(&path), &[])
+}
+
+pub(in crate::battle) fn asset_root(default: &str) -> std::path::PathBuf {
+    std::env::var_os("RESONANCE_TEST_ASSETS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../local")
+                .join(default)
+        })
 }
 
 pub(in crate::battle) fn fixture_base() -> Result<(std::path::PathBuf, Library)> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
-        });
+    let root = asset_root("steam-assets");
     // Share only the immutable stock index. Each encounter captures a fresh
     // snapshot and any fixture edits open a separate layered library below.
     static STOCK: std::sync::OnceLock<Result<Library>> = std::sync::OnceLock::new();
@@ -536,49 +719,69 @@ pub(in crate::battle) fn fixture_base() -> Result<(std::path::PathBuf, Library)>
     Ok((root, library))
 }
 
-type FixtureSession = (
-    Arc<SessionData>,
-    Arc<MenuData>,
-    Arc<crate::menu::script::Catalog>,
-);
-
-pub(in crate::battle) fn fixture_session(
-    library: &Library,
-    diagnostics: &Diagnostics,
-) -> Result<FixtureSession> {
-    let files =
-        resonance_content::preparation::capture(library, &[], || false, diagnostics.clone())?;
-    let session = Arc::new(SessionData::load(&files)?);
-    let menus = session
-        .rules
-        .clone()
-        .context("missing fixture menu rules")?;
-    let scripts = Arc::new(crate::menu::script::Catalog::prepare(&files)?);
-    Ok((session, menus, scripts))
+/// One namespace ties the fixture's party, menu handles and captured assets together.
+/// Script loading stays optional for tests that exercise the simulation directly.
+pub(in crate::battle) struct Source {
+    pub files: Files,
+    pub session: Arc<SessionData>,
+    pub menus: Arc<MenuData>,
 }
 
-pub(in crate::battle) fn capture_fixture(
+impl Source {
+    pub fn load(library: &Library, diagnostics: &Diagnostics) -> Result<Self> {
+        let files =
+            resonance_content::preparation::capture(library, &[], || false, diagnostics.clone())?;
+        let session = Arc::new(SessionData::load(&files)?);
+        let menus = session
+            .rules
+            .clone()
+            .context("missing fixture menu rules")?;
+        Ok(Self {
+            files,
+            session,
+            menus,
+        })
+    }
+
+    pub fn party(&self, formation: &[u8]) -> Result<Party> {
+        fixture_party(&self.session, formation)
+    }
+
+    pub fn capture(&self, party: &Party, encounter: u16) -> Result<Assets> {
+        let library = self.files.library().context("missing fixture namespace")?;
+        Assets::capture(
+            &mut library.snapshot(),
+            &self.menus,
+            &self.session,
+            party,
+            crate::battle::encounter::fixtures::native_formation(
+                library,
+                u32::from(encounter),
+                13,
+                DefeatPolicy::ResumeEvent,
+            )?,
+            self.files.diagnostics().clone(),
+            &|| false,
+        )
+    }
+
+    pub fn scripts(&self) -> Result<Arc<crate::menu::script::Catalog>> {
+        Ok(Arc::new(crate::menu::script::Catalog::prepare(
+            &self.files,
+        )?))
+    }
+}
+
+pub(in crate::battle) fn fixture_options(
     library: &Library,
-    menus: &MenuData,
-    session: &SessionData,
-    party: &Party,
-    encounter: u16,
-    diagnostics: Diagnostics,
-) -> Result<Assets> {
-    Assets::capture(
-        &mut library.snapshot(),
-        menus,
-        session,
-        party,
-        crate::battle::encounter::fixtures::native_formation(
-            library,
-            u32::from(encounter),
-            13,
-            DefeatPolicy::ResumeEvent,
-        )?,
-        diagnostics,
-        &|| false,
-    )
+    random_seed: u64,
+) -> Result<PrepareOptions> {
+    Ok(PrepareOptions {
+        random_seed,
+        field: Some(library.native_key(332)?),
+        story: 2500,
+        ..Default::default()
+    })
 }
 
 pub(crate) fn load_fixture(
@@ -595,15 +798,15 @@ pub(crate) fn load_fixture(
     ) -> Result<()>,
 ) -> Result<LoadedFixture> {
     let (root, mut library) = fixture_base()?;
-    let (mut session, mut menus, mut scripts) = fixture_session(&library, &diagnostics)?;
-    let mut party = Party::new(&session, Default::default())?;
-    party.formation = formation_keys(&session, formation)?;
-    party.field_leader = party.formation.first().cloned();
+    let mut source = Source::load(&library, &diagnostics)?;
+    let mut scripts = source.scripts()?;
+    let session = source.session.as_ref();
+    let mut party = source.party(formation)?;
     party.settings.battle_controls = [0; 4];
     for character in party.formation.clone() {
         let index = party.member_index(&character).map_err(anyhow::Error::msg)?;
         party
-            .raise_level(&session, index, 30, None, || 7)
+            .raise_level(session, index, 30, None, || 7)
             .map_err(anyhow::Error::msg)?;
     }
     for member in &mut party.members {
@@ -614,24 +817,20 @@ pub(crate) fn load_fixture(
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();
     }
-    party
-        .change_item(&session, &native_key(&session, 1)?, 2)
-        .map_err(anyhow::Error::msg)?;
-    party
-        .change_item(&session, &native_key(&session, 37)?, 4)
-        .map_err(anyhow::Error::msg)?;
+    for (id, count) in [(1, 2), (37, 4)] {
+        give_item(&mut party, session, id, count)?;
+    }
     for &(character, technique) in techniques {
-        let owner = native_key::<CharacterEntry>(&session, u32::from(character))?;
-        let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+        let index = native_member(&party, session, u32::from(character))?;
         party.members[index]
             .techniques
-            .insert(native_key(&session, u32::from(technique))?);
+            .insert(native_key(session, u32::from(technique))?);
     }
     let modification = tempfile::tempdir()?;
     configure(
         &mut party,
-        &session,
-        &menus,
+        session,
+        &source.menus,
         &mut library.snapshot(),
         modification.path(),
     )?;
@@ -649,70 +848,71 @@ pub(crate) fn load_fixture(
                 root: modification.path().into(),
             }],
         )?;
-        (session, menus, scripts) = fixture_session(&library, &diagnostics)?;
+        source = Source::load(&library, &diagnostics)?;
+        scripts = source.scripts()?;
     }
-    party.bind_rules(&session);
-    party.validate(&session)?;
-    let inputs = capture_fixture(&library, &menus, &session, &party, encounter, diagnostics)?;
-    let catalogue = inputs.catalogue.clone();
+    party.bind_rules(&source.session);
+    party.validate(&source.session)?;
     Ok(LoadedFixture {
-        inputs,
-        modification,
+        inputs: source.capture(&party, encounter)?,
+        _modification: modification,
         party,
-        session,
-        menus,
+        session: source.session,
+        menus: source.menus,
         scripts,
-        catalogue,
     })
 }
 
 impl LoadedFixture {
-    pub fn prepare(
+    fn options(&self, story: i32) -> Result<PrepareOptions> {
+        Ok(PrepareOptions {
+            random_seed: 0x2345,
+            field: Some(native_key(&self.session, 332)?),
+            story,
+            victory_story_flags: [true; 2],
+            ..Default::default()
+        })
+    }
+
+    pub fn prepare(self, story: i32) -> Result<Scenario> {
+        let prepared = self
+            .inputs
+            .prepare(&self.menus, self.options(story)?, |sound| Ok(Some(sound)))?;
+        self.activate(prepared)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn with_actors(
         self,
-        story: i32,
-        sound: impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
-    ) -> Result<PreparedFixture> {
-        let Self {
-            inputs,
-            modification: _modification,
-            party,
-            session,
-            menus,
-            scripts,
-            catalogue,
-        } = self;
-        let prepared = inputs.prepare(
-            &menus,
-            PrepareOptions {
-                hunting_symbol: None,
-                event_flags: Default::default(),
-                random_seed: 0x2345,
-                field: Some(native_key(&session, 332)?),
-                world_music: 0,
-                story,
-                colette_state: 0,
-                devils_arms_unlocked: false,
-                victory_story_flags: [true; 2],
-                overlimit_boost: false,
-            },
-            sound,
+        configure: impl FnOnce(
+            &mut [(resonance_battle::Actor, resonance_battle::ActorSetup)],
+        ) -> Result<()>,
+    ) -> Result<Scenario> {
+        let prepared = self.inputs.prepare_fixture(
+            &self.menus,
+            self.options(2500)?,
+            |sound| Ok(Some(sound)),
+            configure,
         )?;
-        let lifecycle = prepared.lifecycle;
+        self.activate(prepared)
+    }
+
+    fn activate(self, prepared: crate::battle::encounter::Prepared) -> Result<Scenario> {
         let mut candidate = Candidate::new(
             prepared.results,
             prepared.core.actors(),
-            party.clone(),
+            self.party.clone(),
             Default::default(),
-            session,
-            menus,
-            catalogue,
+            self.session,
+            self.menus,
+            self.inputs.catalogue,
         )?;
-        candidate.set_menu_scripts(scripts);
-        Ok(PreparedFixture {
+        candidate.set_menu_scripts(self.scripts);
+        Ok(Scenario {
             candidate,
             battle: prepared.core,
-            field: party,
-            lifecycle,
+            field: self.party,
+            lifecycle: prepared.lifecycle,
         })
     }
 }

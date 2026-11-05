@@ -17,14 +17,10 @@ fn wave(
 
 #[test]
 fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() -> Result<()> {
-    let (root, _) = crate::package::tests::fixture();
+    let root = crate::fixtures::TestDir::new();
     let path = root.0.join("music.flac");
-    wave(
-        &path,
-        32000,
-        &[[0, 0], [100, 200], [200, 400], [300, 600], [999, 999]],
-        Some(1..4),
-    )?;
+    let frames = [[0, 0], [100, 200], [200, 400], [300, 600], [999, 999]];
+    wave(&path, 32000, &frames, Some(1..4))?;
     let track = Prepared::new(File::open(&path)?)?;
     let memory = Prepared::from_source(StreamReader::from_bytes(fs::read(&path)?.into()))?;
     assert_eq!(memory.repeat(), track.repeat());
@@ -59,21 +55,10 @@ fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() ->
     player.pause(false);
     assert!(player.next_frame()?.unwrap()[0] > 0.);
     let once_path = root.0.join("once.flac");
-    wave(
-        &once_path,
-        32000,
-        &[[0, 0], [100, 200], [200, 400], [300, 600], [999, 999]],
-        None,
-    )?;
+    wave(&once_path, 32000, &frames, None)?;
     let mut once = Prepared::new(File::open(&once_path)?)?.start(32000)?;
-    for frame in [
-        [0., 0.],
-        [100., 200.],
-        [200., 400.],
-        [300., 600.],
-        [999., 999.],
-    ] {
-        assert_eq!(once.next_frame()?, Some(frame));
+    for frame in frames {
+        assert_eq!(once.next_frame()?, Some(frame.map(f32::from)));
     }
     assert_eq!(once.next_frame()?, None);
     assert_eq!(once.next_frame()?, None);
@@ -82,7 +67,7 @@ fn recordings_preserve_intro_fractional_loops_pause_and_independent_cursors() ->
 
 #[test]
 fn music_seeks_handle_large_final_packets_and_exact_block_boundaries() -> Result<()> {
-    let (root, _) = crate::package::tests::fixture();
+    let root = crate::fixtures::TestDir::new();
     let path = root.0.join("music.flac");
     // Independent full-range channels make the final FLAC packet larger
     // than the whole quiet intro. A binary seek can land inside that packet.
@@ -121,7 +106,7 @@ fn music_seeks_handle_large_final_packets_and_exact_block_boundaries() -> Result
 
 #[test]
 fn recordings_pin_replaced_files_validate_current_bounds_and_use_bounded_pages() -> Result<()> {
-    let (root, _) = crate::package::tests::fixture();
+    let root = crate::fixtures::TestDir::new();
     let path = root.0.join("music.flac");
     let frames: Vec<_> = (0..PAGE_FRAMES * 5)
         .map(|index| [index as i16, -(index as i16)])

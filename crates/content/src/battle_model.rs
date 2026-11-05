@@ -70,7 +70,7 @@ pub struct Enemy {
     pub body: Rig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct AttachedModel {
     pub model_slot: u8,
     pub motion_slot: Option<u8>,
@@ -82,10 +82,7 @@ pub struct AttachedModel {
     pub transform: crate::animation::Transform,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum AttachmentPlacement {
     Bone(u8),
     Independent,

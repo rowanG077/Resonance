@@ -147,9 +147,6 @@ impl Host<'_> {
     }
 }
 
-const CAPABILITIES: Type =
-    record!("game::ui::Capabilities", equip: Bool, tech: Bool, strategy: Bool, unison: Bool);
-
 const CONTEXT: Type = record! {
     "game::ui::Context",
     tick, character, battle: Bool, notice: Bool, at_save_point: Bool,
@@ -266,46 +263,47 @@ impl PaintContext {
 }
 
 menu_reads! {
-    ui::context() -> CONTEXT => |h, _| Ok(NativeResult::Values(h.context().into()));
-    ui::link(index) -> controls::LINK => |h, a, t| h.link(false, a[0], t);
-    ui::root_link(index) -> controls::LINK => |h, a, t| h.link(true, a[0], t);
+    ui::context() -> CONTEXT => |h| { values(h.context()) };
+    ui::link(index) -> controls::LINK => |h, t| { h.link(false, index, t) };
+    ui::root_link(index) -> controls::LINK => |h, t| { h.link(true, index, t) };
 }
 
 menu_api! {
-    ui::dismiss() => |h, _| {
+    ui::dismiss() => |h| {
         h.require_writable()?;
         h.menu.notice = None;
         Ok(DONE)
     };
-    ui::capabilities() -> CAPABILITIES => |h, _| {
-        let services = [Service::Equip, Service::Tech, Service::Strategy, Service::Unison];
-        Ok(NativeResult::Values(services.map(|s| h.service_available(s).into()).into()))
+    ui::capabilities() => |h| {} -> Capabilities {
+        equip: Bool = h.service_available(Service::Equip),
+        tech: Bool = h.service_available(Service::Tech),
+        strategy: Bool = h.service_available(Service::Strategy),
+        unison: Bool = h.service_available(Service::Unison),
     };
-    ui::select_character(position) => |h, a| {
+    ui::select_character(position: usize) => |h| {
         h.require_page(true)?;
-        let index = a[0] as usize;
-        if index >= h.live_party()?.formation.len() {
+        if position >= h.live_party()?.formation.len() {
             return Err("unknown party member".into());
         }
-        h.menu.character = index;
+        h.menu.character = position;
         Ok(DONE)
     };
-    page::motion(foreground, background, settled: Bool) => |h, a| {
-        h.frame.foreground = a[0].try_into().map_err(|_| "invalid foreground fade")?;
-        h.frame.background = a[1].try_into().map_err(|_| "invalid background fade")?;
-        h.frame.animating = a[2] == 0;
+    page::motion(foreground, background, settled: Bool) => |h| {
+        h.frame.foreground = foreground.try_into().map_err(|_| "invalid foreground fade")?;
+        h.frame.background = background.try_into().map_err(|_| "invalid background fade")?;
+        h.frame.animating = !settled;
         Ok(DONE)
     };
-    page::default_keymap(enabled: Bool) => |h, a| {
-        h.frame.default_keymap = a[0] != 0;
+    page::default_keymap(enabled: Bool) => |h| {
+        h.frame.default_keymap = enabled;
         Ok(DONE)
     };
-    page::defer_repeat() => |h, _| {
+    page::defer_repeat() => |h| {
         h.require_update()?;
         h.menu.scripts.defer_repeat = true;
         Ok(DONE)
     };
-    page::leave() => |h, _| {
+    page::leave() => |h| {
         h.require_plain_screen()?;
         h.require_update()?;
         if matches!(h.access, Some(Page::Slots(_))) {

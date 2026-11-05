@@ -1,7 +1,9 @@
 //! Render-world half of the native frame renderer: one upload per data table,
 //! one pass per target, state changes only where consecutive draws differ.
-use super::{Draw, DrawRecord, Frame, Material, Pass, Phase, Source, Target as FrameTarget};
-use crate::materials::SURFACE_CHANNELS;
+use super::{
+    Draw, DrawRecord, Frame, Material, Pass, Phase, Prepare, Source, Target as FrameTarget,
+};
+use crate::{field_dissolve::NativeScene, materials::SURFACE_CHANNELS};
 use bevy::{
     mesh::{MeshVertexBufferLayoutRef, PrimitiveTopology, VertexBufferLayout},
     platform::collections::{HashMap, HashSet},
@@ -32,7 +34,7 @@ mod scene_sample_tests;
 mod tests;
 
 /// Encoded size of `field_ui::coverage::Coverage`: a count and 64 quads.
-pub(super) const COVERAGE_BYTES: usize = 16 + 64 * 48;
+pub(super) const COVERAGE_BYTES: usize = crate::field_ui::Surface::COVERAGE_BYTES;
 /// Uniform slots are padded to the largest offset alignment devices require.
 const SLOT: u64 = 256;
 const VIEW_SLOTS: u64 = 32;
@@ -51,7 +53,7 @@ const STREAM_STRIDE: u64 = 64;
 struct PipelineKey {
     mesh: Option<MeshKey>,
     target: TargetKey,
-    material: MaterialKey,
+    material: Prepare,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -59,6 +61,10 @@ struct MeshKey {
     layout: MeshVertexBufferLayoutRef,
     topology: PrimitiveTopology,
     strip_index_format: Option<IndexFormat>,
+    // Only surface draws specialize the shader with these inputs.
+    skinned: bool,
+    streamed: bool,
+    fog: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,40 +74,22 @@ struct TargetKey {
     depth: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum MaterialKey {
-    Surface {
-        key: crate::materials::SurfaceKey,
-        skinned: bool,
-        streamed: bool,
-        fog: bool,
-    },
-    Ui(crate::field_ui::SurfaceKey),
-    Output,
-    /// The model preview's image: premultiplied, as `Composite`'s pipeline.
-    Composite,
-    /// The title glow: added over the scene with its depth test, as
-    /// `GlowMaterial`'s pipeline. It only draws in scene passes.
-    Glow,
-    /// Ymir's water: alpha-blended over the scene, writing depth, as the
-    /// water material's pipeline. It only draws in scene passes.
-    Water,
-    /// The menu backdrop: alpha-blended.
-    Backdrop,
-    /// Title text: premultiplied alpha. It draws in scene passes, which have
-    /// depth, and in output passes.
-    Text,
-    /// Copies the kept scene image under the overlay pass.
-    Blit,
-    /// The performance panel, alpha-blended into a window's output pass.
-    Panel,
-    Refraction {
-        ripple: bool,
-    },
-    SceneSample {
-        masked: bool,
-        depth_test: bool,
-    },
+impl TargetKey {
+    fn for_pass(pass: &Pass, format: TextureFormat) -> Self {
+        Self {
+            samples: pass.samples,
+            format,
+            depth: pass.depth,
+        }
+    }
+
+    fn image(self, material: Prepare) -> PipelineKey {
+        PipelineKey {
+            mesh: None,
+            target: self,
+            material,
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -378,11 +366,26 @@ impl Material {
     }
 }
 
-struct OffscreenImages {
-    size: Extent3d,
-    format: TextureFormat,
-    scene: Option<crate::field_dissolve::NativeScene>,
-    scratch: Option<crate::field_dissolve::NativeScene>,
+/// Keep the last four distinct image configurations in insertion order.
+/// A lookup reuses the binding and preserves the original eviction order.
+type Recent<K, V> = Vec<(K, V)>;
+
+fn cached<K: PartialEq, V>(
+    entries: &mut Recent<K, V>,
+    key: K,
+    create: impl FnOnce() -> V,
+) -> &mut V {
+    let index = entries
+        .iter()
+        .position(|(id, _)| *id == key)
+        .unwrap_or_else(|| {
+            if entries.len() >= 4 {
+                entries.remove(0);
+            }
+            entries.push((key, create()));
+            entries.len() - 1
+        });
+    &mut entries[index].1
 }
 
 #[derive(Resource, Default)]
@@ -404,20 +407,17 @@ struct Renderer {
     materials: HashMap<Material, Prepared>,
     pipelines: HashMap<PipelineKey, CachedRenderPipelineId>,
     targets: HashMap<(u32, u32, u32, TextureFormat, bool), Target>,
-    /// Single-sample scene image, exchanged with the dissolve history.
-    scene: Option<crate::field_dissolve::NativeScene>,
-    /// The other image of the pair, drawn into by a pass that reads `scene`.
-    scratch: Option<crate::field_dissolve::NativeScene>,
-    /// The same pair for each offscreen image size and format; their images
-    /// (model preview, Ymir's reflection) need not match the scene's.
-    offscreen_images: Vec<OffscreenImages>,
+    /// Scene and scratch swap after a pass that reads and redraws the scene.
+    scene: Option<[NativeScene; 2]>,
+    /// Offscreen cameras can use other sizes and formats.
+    offscreen_images: Recent<(Extent3d, TextureFormat), [NativeScene; 2]>,
     smaa: crate::anti_aliasing::NativeSmaa,
-    scene_groups: Vec<((TextureViewId, TextureViewId), BindGroup, BindGroup)>,
+    scene_groups: Recent<(TextureViewId, TextureViewId), (BindGroup, BindGroup)>,
     linear: Option<Sampler>,
     repeating: Option<Sampler>,
-    blits: Vec<(TextureViewId, BindGroup)>,
+    blits: Recent<TextureViewId, BindGroup>,
     /// Panel bindings, for their current textures.
-    panels: Vec<(TextureViewId, BindGroup)>,
+    panels: Recent<TextureViewId, BindGroup>,
     nearest: Option<Sampler>,
     uniforms: Vec<u8>,
     /// Whether surface draws pass their material record row as an immediate;
@@ -520,66 +520,31 @@ fn prepare_samples(
     shaders: Res<Shaders>,
     cache: Res<PipelineCache>,
 ) {
+    let mut prepare = |samples, material| {
+        let target = TargetKey {
+            samples,
+            format: crate::renderer::SCENE_COLOR_FORMAT,
+            depth: false,
+        };
+        renderer
+            .pipeline(target.image(material), &shaders, &cache)
+            .unwrap()
+    };
     let mut ids = Vec::new();
     for samples in [1, 2] {
         for depth_test in [false, true] {
-            ids.push(
-                renderer
-                    .pipeline(
-                        PipelineKey {
-                            mesh: None,
-                            target: TargetKey {
-                                samples,
-                                format: crate::renderer::SCENE_COLOR_FORMAT,
-                                depth: false,
-                            },
-                            material: MaterialKey::SceneSample {
-                                masked: true,
-                                depth_test,
-                            },
-                        },
-                        &shaders,
-                        &cache,
-                    )
-                    .unwrap(),
-            );
+            ids.push(prepare(
+                samples,
+                Prepare::SceneSample {
+                    masked: true,
+                    depth_test,
+                },
+            ));
         }
     }
-    ids.push(
-        renderer
-            .pipeline(
-                PipelineKey {
-                    mesh: None,
-                    target: TargetKey {
-                        samples: 1,
-                        format: crate::renderer::SCENE_COLOR_FORMAT,
-                        depth: false,
-                    },
-                    material: MaterialKey::Blit,
-                },
-                &shaders,
-                &cache,
-            )
-            .unwrap(),
-    );
+    ids.push(prepare(1, Prepare::Blit));
     let refraction = [1, 2].map(|samples| {
-        [false, true].map(|ripple| {
-            renderer
-                .pipeline(
-                    PipelineKey {
-                        mesh: None,
-                        target: TargetKey {
-                            samples,
-                            format: crate::renderer::SCENE_COLOR_FORMAT,
-                            depth: false,
-                        },
-                        material: MaterialKey::Refraction { ripple },
-                    },
-                    &shaders,
-                    &cache,
-                )
-                .unwrap()
-        })
+        [false, true].map(|ripple| prepare(samples, Prepare::Refraction { ripple }))
     });
     commands.insert_resource(SamplePipelines {
         battle: ids,
@@ -797,7 +762,7 @@ impl Renderer {
         let fragment = descriptor.fragment.as_mut().unwrap();
         let blend;
         match &key.material {
-            MaterialKey::Refraction { ripple } => {
+            Prepare::Refraction { ripple } => {
                 let mut names = vec!["NATIVE_SCENE"];
                 if samples > 1 {
                     names.push("MULTISAMPLED_DEPTH");
@@ -819,7 +784,7 @@ impl Renderer {
                 descriptor.multisample.count = 1;
                 blend = ripple.then_some(BlendState::ALPHA_BLENDING);
             }
-            MaterialKey::SceneSample { masked, depth_test } => {
+            Prepare::SceneSample { masked, depth_test } => {
                 let mut names = vec!["NATIVE_SCENE"];
                 if *masked {
                     names.push("MASKED_SCENE");
@@ -862,13 +827,14 @@ impl Renderer {
                 descriptor.multisample.count = 1;
                 blend = Some(BlendState::ALPHA_BLENDING);
             }
-            MaterialKey::Surface {
-                key: material,
-                skinned,
-                streamed,
-                fog,
-            } => {
-                let layout = &key.mesh.as_ref()?.layout;
+            Prepare::Surface(material) => {
+                let MeshKey {
+                    layout,
+                    skinned,
+                    streamed,
+                    fog,
+                    ..
+                } = key.mesh.as_ref()?;
                 let state = material.native_state();
                 let mut names = state.defs;
                 let mut attributes = vec![Mesh::ATTRIBUTE_POSITION.at_shader_location(0)];
@@ -919,7 +885,7 @@ impl Renderer {
                 descriptor.depth_stencil =
                     Some(depth_state(state.depth_write, state.depth_compare));
             }
-            MaterialKey::Ui(material) => {
+            Prepare::Ui(material) => {
                 let state = material.native_state(samples);
                 descriptor.label = Some("resonance/native-ui".into());
                 descriptor.layout[1] = self.layouts.ui.clone();
@@ -932,8 +898,8 @@ impl Renderer {
                 // Ordered overlay art must not be clipped by the scene's depth.
                 descriptor.depth_stencil = Some(depth_state(false, CompareFunction::Always));
             }
-            MaterialKey::Blit | MaterialKey::Panel => {
-                let panel = key.material == MaterialKey::Panel;
+            Prepare::Blit | Prepare::Panel => {
+                let panel = key.material == Prepare::Panel;
                 descriptor.label = Some(
                     if panel {
                         "resonance/native-panel"
@@ -948,20 +914,20 @@ impl Renderer {
                 descriptor.depth_stencil =
                     depth.then(|| depth_state(false, CompareFunction::Always));
             }
-            MaterialKey::Output
-            | MaterialKey::Text
-            | MaterialKey::Backdrop
-            | MaterialKey::Composite
-            | MaterialKey::Glow
-            | MaterialKey::Water => {
+            Prepare::Output
+            | Prepare::Text
+            | Prepare::Backdrop
+            | Prepare::Composite
+            | Prepare::Glow
+            | Prepare::Water => {
                 let layout = &key.mesh.as_ref()?.layout;
                 let (entry, blending) = match key.material {
-                    MaterialKey::Text => ("text", Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
-                    MaterialKey::Backdrop => ("backdrop", Some(BlendState::ALPHA_BLENDING)),
-                    MaterialKey::Composite => {
+                    Prepare::Text => ("text", Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING)),
+                    Prepare::Backdrop => ("backdrop", Some(BlendState::ALPHA_BLENDING)),
+                    Prepare::Composite => {
                         ("composite", Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING))
                     }
-                    MaterialKey::Glow => (
+                    Prepare::Glow => (
                         "glow",
                         Some(BlendState {
                             color: BlendComponent {
@@ -972,11 +938,11 @@ impl Renderer {
                             alpha: BlendComponent::OVER,
                         }),
                     ),
-                    MaterialKey::Water => ("water", Some(BlendState::ALPHA_BLENDING)),
+                    Prepare::Water => ("water", Some(BlendState::ALPHA_BLENDING)),
                     _ => ("output", None),
                 };
                 descriptor.label = Some(format!("resonance/native-{entry}").into());
-                if matches!(key.material, MaterialKey::Output | MaterialKey::Composite) {
+                if matches!(key.material, Prepare::Output | Prepare::Composite) {
                     descriptor.layout[1] = self.layouts.output.clone();
                 }
                 descriptor.vertex.shader_defs = flat_defs(layout);
@@ -986,19 +952,19 @@ impl Renderer {
                 blend = blending;
                 descriptor.primitive = primitive;
                 descriptor.depth_stencil = match key.material {
-                    MaterialKey::Glow | MaterialKey::Water => Some(depth_state(
-                        key.material == MaterialKey::Water,
+                    Prepare::Glow | Prepare::Water => Some(depth_state(
+                        key.material == Prepare::Water,
                         CompareFunction::Greater,
                     )),
                     // Ordered by the display list, like the overlay art.
-                    MaterialKey::Text | MaterialKey::Backdrop | MaterialKey::Composite if depth => {
+                    Prepare::Text | Prepare::Backdrop | Prepare::Composite if depth => {
                         Some(depth_state(false, CompareFunction::Always))
                     }
                     _ => None,
                 };
             }
         }
-        fragment.shader_defs = if key.material == MaterialKey::Output {
+        fragment.shader_defs = if key.material == Prepare::Output {
             defs(&[])
         } else {
             descriptor.vertex.shader_defs.clone()
@@ -1007,6 +973,30 @@ impl Renderer {
         let id = cache.queue_render_pipeline(descriptor);
         self.pipelines.insert(key, id);
         Some(id)
+    }
+
+    fn image_group(
+        &mut self,
+        resources: &Resources,
+        view: &TextureView,
+        panel: bool,
+    ) -> &BindGroup {
+        let (entries, label) = if panel {
+            (&mut self.panels, "resonance/native-panel")
+        } else {
+            (&mut self.blits, "resonance/native-blit")
+        };
+        let device = &resources.device;
+        cached(entries, view.id(), || {
+            let nearest = self
+                .nearest
+                .get_or_insert_with(|| device.create_sampler(&SamplerDescriptor::default()));
+            device.create_bind_group(
+                label,
+                &resources.cache.get_bind_group_layout(&self.layouts.flat),
+                &BindGroupEntries::sequential((view, &*nearest)),
+            )
+        })
     }
 
     /// The material's textures as a bind group, rebuilt when a view changes.
@@ -1322,7 +1312,7 @@ fn retire_targets(renderer: &mut Renderer, frame: &Frame, resources: &Resources)
                     )
             })
         });
-    renderer.scene_groups.retain(|((_, depth), _, _)| {
+    renderer.scene_groups.retain(|((_, depth), _)| {
         renderer.targets.values().any(|target| {
             target
                 .depth
@@ -1535,11 +1525,7 @@ fn prepare_draws(
         let Some((_, _, format)) = pass_target(pass.target, images, windows) else {
             continue;
         };
-        let target = TargetKey {
-            samples: pass.samples,
-            depth: pass.depth,
-            format,
-        };
+        let target = TargetKey::for_pass(pass, format);
         for view in &frame.views[pass.views.start as usize..pass.views.end as usize] {
             for index in view.draws.clone() {
                 let draw = &frame.draws[index as usize];
@@ -1764,54 +1750,26 @@ fn draw_pass(
         }
         return;
     }
-    let copy = renderer.pipeline(
-        PipelineKey {
-            mesh: None,
-            target: TargetKey {
-                samples: 1,
-                format: *format,
-                depth: false,
-            },
-            material: MaterialKey::Blit,
-        },
-        &resources.shaders,
-        cache,
-    );
-    // Scene first, into an image of its own that an effect reads or keeps.
-    let (scene_image, scratch_image) = if pass.offscreen {
-        let index = renderer
-            .offscreen_images
-            .iter()
-            .position(|images| images.size == *size && images.format == *format)
-            .unwrap_or_else(|| {
-                // Keep a few sizes; an older one is rebuilt if it returns.
-                if renderer.offscreen_images.len() >= 4 {
-                    renderer.offscreen_images.remove(0);
-                }
-                renderer.offscreen_images.push(OffscreenImages {
-                    size: *size,
-                    format: *format,
-                    scene: None,
-                    scratch: None,
-                });
-                renderer.offscreen_images.len() - 1
-            });
-        let images = &mut renderer.offscreen_images[index];
-        (&mut images.scene, &mut images.scratch)
-    } else {
-        (&mut renderer.scene, &mut renderer.scratch)
+    let target_key = TargetKey {
+        samples: 1,
+        format: *format,
+        depth: false,
     };
-    for image in [&mut *scene_image, &mut *scratch_image] {
-        if image
-            .as_ref()
-            .is_none_or(|image| image.texture.size() != *size || image.texture.format() != *format)
-        {
-            *image = Some(crate::field_dissolve::NativeScene::new(
-                device, *size, *format,
-            ));
+    let copy = renderer.pipeline(target_key.image(Prepare::Blit), &resources.shaders, cache);
+    // Scene first, into an image of its own that an effect reads or keeps.
+    let pair = || std::array::from_fn(|_| NativeScene::new(device, *size, *format));
+    let [scene, scratch] = if pass.offscreen {
+        cached(&mut renderer.offscreen_images, (*size, *format), pair)
+    } else {
+        if renderer.scene.as_ref().is_some_and(|images| {
+            images
+                .iter()
+                .any(|image| image.texture.size() != *size || image.texture.format() != *format)
+        }) {
+            renderer.scene = None;
         }
-    }
-    let scene = scene_image.as_mut().unwrap();
+        renderer.scene.get_or_insert_with(pair)
+    };
     // SMAA S2x draws the scene part into a readable two-sample image and
     // reconstructs both samples into the scene image, before the
     // post-processing below. Until S2x is ready the frame draws plain MSAA.
@@ -1872,38 +1830,27 @@ fn draw_pass(
             continue;
         }
         let identity = (scene.view.id(), depth.id());
-        let index = renderer
-            .scene_groups
-            .iter()
-            .position(|(key, _, _)| *key == identity)
-            .unwrap_or_else(|| {
-                let sampler = renderer.linear.get_or_insert_with(|| {
-                    device.create_sampler(&SamplerDescriptor {
-                        mag_filter: FilterMode::Linear,
-                        min_filter: FilterMode::Linear,
-                        ..default()
-                    })
-                });
-                let scene_group = device.create_bind_group(
-                    "resonance/native-scene-sample",
-                    &cache.get_bind_group_layout(
-                        &renderer.layouts.scene[usize::from(pass.samples > 1)],
-                    ),
-                    &BindGroupEntries::with_indices(((0, &scene.view), (1, &*sampler), (4, depth))),
-                );
-                let flat = device.create_bind_group(
-                    "resonance/native-scene-copy",
-                    &cache.get_bind_group_layout(&renderer.layouts.flat),
-                    &BindGroupEntries::sequential((&scene.view, &*sampler)),
-                );
-                if renderer.scene_groups.len() >= 4 {
-                    renderer.scene_groups.remove(0);
-                }
-                renderer.scene_groups.push((identity, scene_group, flat));
-                renderer.scene_groups.len() - 1
+        let (group, flat) = &*cached(&mut renderer.scene_groups, identity, || {
+            let sampler = renderer.linear.get_or_insert_with(|| {
+                device.create_sampler(&SamplerDescriptor {
+                    mag_filter: FilterMode::Linear,
+                    min_filter: FilterMode::Linear,
+                    ..default()
+                })
             });
-        let (_, group, flat) = &renderer.scene_groups[index];
-        let scratch = scratch_image.as_mut().unwrap();
+            let scene_group = device.create_bind_group(
+                "resonance/native-scene-sample",
+                &cache
+                    .get_bind_group_layout(&renderer.layouts.scene[usize::from(pass.samples > 1)]),
+                &BindGroupEntries::with_indices(((0, &scene.view), (1, &*sampler), (4, depth))),
+            );
+            let flat = device.create_bind_group(
+                "resonance/native-scene-copy",
+                &cache.get_bind_group_layout(&renderer.layouts.flat),
+                &BindGroupEntries::sequential((&scene.view, &*sampler)),
+            );
+            (scene_group, flat)
+        });
         {
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("resonance/native-scene-effects"),
@@ -1948,18 +1895,17 @@ fn draw_pass(
         }
         std::mem::swap(scene, scratch);
     }
-    if let (Some(mask), Some(pipeline)) = (flashback, dissolve.as_deref()) {
-        let scratch = scratch_image.as_mut().unwrap();
-        if pipeline.apply_flashback(
+    if let (Some(mask), Some(pipeline)) = (flashback, dissolve.as_deref())
+        && pipeline.apply_flashback(
             cache,
             device,
             encoder,
             &scene.view,
             &mask.texture_view,
             &scratch.view,
-        ) {
-            std::mem::swap(scene, scratch);
-        }
+        )
+    {
+        std::mem::swap(scene, scratch);
     }
     // Scripts may retire actors under a fade before requesting battle;
     // the shatter keeps the last visible scene.
@@ -2000,7 +1946,6 @@ fn draw_pass(
     // Then SMAA, after the dissolve.
     let current = match pass.smaa {
         Some(mode) => {
-            let scratch = scratch_image.as_mut().unwrap();
             if renderer.smaa.encode(
                 smaa,
                 mode,
@@ -2039,54 +1984,22 @@ fn draw_panels(
     frame_group: &BindGroup,
     render_pass: &mut wgpu::RenderPass<'_>,
 ) {
-    let Resources {
-        device,
-        cache,
-        images,
-        shaders,
-        ..
-    } = resources;
+    if frame.panels.is_empty() {
+        return;
+    }
     let PassTarget { size, format, .. } = target;
+    let key = TargetKey::for_pass(pass, *format).image(Prepare::Panel);
+    let Some(ready) = renderer
+        .pipeline(key, &resources.shaders, &resources.cache)
+        .and_then(|id| resources.cache.get_render_pipeline(id))
+    else {
+        return;
+    };
     for panel in &frame.panels {
-        let pipeline = renderer.pipeline(
-            PipelineKey {
-                mesh: None,
-                target: TargetKey {
-                    samples: pass.samples,
-                    format: *format,
-                    depth: pass.depth,
-                },
-                material: MaterialKey::Panel,
-            },
-            shaders,
-            cache,
-        );
-        let view = images
-            .get(panel.image)
-            .map(|image| image.texture_view.clone());
-        let (Some(ready), Some(view)) =
-            (pipeline.and_then(|id| cache.get_render_pipeline(id)), view)
-        else {
+        let Some(image) = resources.images.get(panel.image) else {
             continue;
         };
-        let index = match renderer.panels.iter().position(|(id, _)| *id == view.id()) {
-            Some(index) => index,
-            None => {
-                let nearest = renderer
-                    .nearest
-                    .get_or_insert_with(|| device.create_sampler(&SamplerDescriptor::default()));
-                let group = device.create_bind_group(
-                    "resonance/native-panel",
-                    &cache.get_bind_group_layout(&renderer.layouts.flat),
-                    &BindGroupEntries::sequential((&view, &*nearest)),
-                );
-                if renderer.panels.len() >= 4 {
-                    renderer.panels.remove(0);
-                }
-                renderer.panels.push((view.id(), group));
-                renderer.panels.len() - 1
-            }
-        };
+        let group = renderer.image_group(resources, &image.texture_view, true);
         let [x, y, width, height] = panel.rect;
         let (right, bottom) = (size.width as f32, size.height as f32);
         let (x, y) = (x.min(right), y.min(bottom));
@@ -2094,7 +2007,7 @@ fn draw_panels(
         if width > 0. && height > 0. {
             render_pass.set_pipeline(ready);
             render_pass.set_bind_group(0, frame_group, &[0, SLOT as u32]);
-            render_pass.set_bind_group(1, &renderer.panels[index].1, &[]);
+            render_pass.set_bind_group(1, group, &[]);
             render_pass.set_viewport(x, y, width, height, 0., 1.);
             render_pass.draw(0..3, 0..1);
         }
@@ -2110,12 +2023,7 @@ fn draw_overlay(
     current: &TextureView,
     encoder: &mut CommandEncoder,
 ) {
-    let Resources {
-        device,
-        cache,
-        shaders,
-        ..
-    } = resources;
+    let cache = &resources.cache;
     let PassTarget {
         color,
         depth,
@@ -2126,37 +2034,9 @@ fn draw_overlay(
     let frame_group = renderer.frame_group.as_ref().unwrap().1.clone();
     let immediate = renderer.immediate_slot == Some(true);
     // Then the kept image and the overlay views into the shared target.
-    let blit = renderer.pipeline(
-        PipelineKey {
-            mesh: None,
-            target: TargetKey {
-                samples: pass.samples,
-                format: *format,
-                depth: pass.depth,
-            },
-            material: MaterialKey::Blit,
-        },
-        shaders,
-        cache,
-    );
-    let group = match renderer.blits.iter().find(|(id, _)| *id == current.id()) {
-        Some((_, group)) => group.clone(),
-        None => {
-            let nearest = renderer
-                .nearest
-                .get_or_insert_with(|| device.create_sampler(&SamplerDescriptor::default()));
-            let group = device.create_bind_group(
-                "resonance/native-blit",
-                &cache.get_bind_group_layout(&renderer.layouts.flat),
-                &BindGroupEntries::sequential((current, &*nearest)),
-            );
-            if renderer.blits.len() >= 4 {
-                renderer.blits.remove(0);
-            }
-            renderer.blits.push((current.id(), group.clone()));
-            group
-        }
-    };
+    let key = TargetKey::for_pass(pass, *format).image(Prepare::Blit);
+    let blit = renderer.pipeline(key, &resources.shaders, cache);
+    let group = renderer.image_group(resources, current, false);
     let (color_attachment, depth_attachment) =
         pass_attachments(color, depth, output, wgpu::Color::BLACK, false);
     let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -2168,7 +2048,7 @@ fn draw_overlay(
     if let Some(blit) = blit.and_then(|id| cache.get_render_pipeline(id)) {
         render_pass.set_pipeline(blit);
         render_pass.set_bind_group(0, &frame_group, &[0, SLOT as u32]);
-        render_pass.set_bind_group(1, &group, &[]);
+        render_pass.set_bind_group(1, group, &[]);
         render_pass.draw(0..3, 0..1);
     }
     encode(
@@ -2408,49 +2288,31 @@ fn encode(
     }
 }
 
-/// The pipeline a draw of `prepare` with this mesh uses in a pass.
+/// The pipeline a draw of `material` with this mesh uses in a pass.
 fn pipeline_key(
-    prepare: super::Prepare,
+    material: Prepare,
     mesh: Option<&RenderMesh>,
     skinned: bool,
     streamed: bool,
     fog: bool,
     target: TargetKey,
 ) -> PipelineKey {
-    use super::Prepare;
-
-    let material = match prepare {
-        Prepare::Surface(key) => MaterialKey::Surface {
-            key,
-            skinned: skinned
-                && !streamed
-                && mesh.is_some_and(|mesh| {
-                    mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-                        && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT)
-                }),
-            streamed,
-            fog,
-        },
-        Prepare::Ui(key) => MaterialKey::Ui(key),
-        Prepare::Output => MaterialKey::Output,
-        Prepare::Text => MaterialKey::Text,
-        Prepare::Backdrop => MaterialKey::Backdrop,
-        Prepare::Composite => MaterialKey::Composite,
-        Prepare::Glow => MaterialKey::Glow,
-        Prepare::Water => MaterialKey::Water,
-        Prepare::Refraction => MaterialKey::Refraction { ripple: false },
-        Prepare::SceneSample { masked, depth_test } => {
-            MaterialKey::SceneSample { masked, depth_test }
-        }
-    };
-    let sampled = matches!(material, MaterialKey::SceneSample { .. });
+    let surface = matches!(material, Prepare::Surface(_));
+    let sampled = matches!(material, Prepare::SceneSample { .. });
     PipelineKey {
-        mesh: if matches!(material, MaterialKey::Ui(_)) || (sampled && streamed) {
+        mesh: if matches!(material, Prepare::Ui(_)) || (sampled && streamed) {
             None
         } else {
             mesh.map(|mesh| MeshKey {
                 layout: mesh.layout.clone(),
                 topology: mesh.primitive_topology(),
+                skinned: surface
+                    && skinned
+                    && !streamed
+                    && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+                    && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+                streamed: surface && streamed,
+                fog: surface && fog,
                 strip_index_format: match mesh.primitive_topology() {
                     PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip => {
                         mesh.index_format()

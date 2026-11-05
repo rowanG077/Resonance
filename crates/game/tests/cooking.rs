@@ -19,25 +19,16 @@ fn named_recipe_group_and_starting_mastery_mods_are_used_without_recooking() -> 
     let lloyd = common::original::<resonance_content::characters::Entry>(1);
     let beef = Key::<resonance_content::items::Entry>::new("items/beef")?;
     let lemon = Key::<resonance_content::items::Entry>::new("items/lemon")?;
-    let mut character = retained
-        .catalogue::<resonance_content::characters::Entry>()?
-        .get(&lloyd)?
-        .clone();
+    let mut character = retained.catalogue()?.get(&lloyd)?.clone();
     character
         .initial
         .as_mut()
         .unwrap()
         .cooking
         .insert(sandwich.clone(), 6);
-    let mut group = retained
-        .catalogue::<resonance_content::cooking::Group>()?
-        .get(&bread)?
-        .clone();
+    let mut group = retained.catalogue()?.get(&bread)?.clone();
     group.items = vec![beef.clone()];
-    let mut recipe = retained
-        .catalogue::<resonance_content::cooking::Recipe>()?
-        .get(&sandwich)?
-        .clone();
+    let mut recipe = retained.catalogue()?.get(&sandwich)?.clone();
     recipe.text["name"] = "Modded Sandwich".into();
     recipe.effects = vec![MealEffect::TpRecovery];
     let cook = recipe.cooks.get_mut(&lloyd).unwrap();
@@ -67,12 +58,7 @@ fn named_recipe_group_and_starting_mastery_mods_are_used_without_recooking() -> 
     assert_eq!(meal.ingredients, [beef, lemon]);
     assert_eq!(meal.effects[&MealEffect::TpRecovery], 33);
     assert_eq!(meal.effects[&MealEffect::HpRecovery], 8);
-    let mut saved: Party = serde_json::from_slice(&serde_json::to_vec(&Party::new(
-        &original,
-        Default::default(),
-    )?)?)?;
-    saved.bind_rules(&data);
-    saved.validate(&data)?;
+    let saved = common::existing_save(&original, &data)?;
     assert_eq!(saved.cooking.recipe, Some(sandwich.clone()));
     assert_eq!(
         saved.members[0]

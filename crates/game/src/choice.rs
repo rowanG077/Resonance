@@ -1,5 +1,24 @@
 //! Choice input owns confirm/cancel edges and repeats on gameplay updates.
-use resonance_events::dialogue::{Choice, ChoiceExit, Selection};
+use crate::dialogue::DialoguePlayer;
+use anyhow::{Result, ensure};
+use resonance_content::field_audio::ServiceCue;
+use resonance_events::{
+    AudioCommand, GameWorld,
+    dialogue::{Choice, ChoiceExit, Selection},
+};
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Owner {
+    Field,
+    Skit,
+}
+
+pub(crate) fn pending_slot(world: &GameWorld) -> Option<u8> {
+    world
+        .choices
+        .iter()
+        .find_map(|(&slot, choice)| choice.operation.is_pending().then_some(slot))
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ChoiceInput {
@@ -20,6 +39,70 @@ pub struct ChoicePlayer {
 }
 
 impl ChoicePlayer {
+    /// Field choices wait for the final page. Skit choices use the currently visible page.
+    pub(crate) fn step_dialogue(
+        &mut self,
+        owner: Owner,
+        world: &mut GameWorld,
+        slot: u8,
+        player: &mut DialoguePlayer,
+        input: ChoiceInput,
+    ) -> Result<()> {
+        let choice = world.choices.get_mut(&slot).unwrap();
+        let final_page = player.page + 1 == player.pages.len();
+        if owner == Owner::Field && final_page {
+            let page = player.current();
+            match &choice.selection {
+                Selection::Lines(lines) => {
+                    let breaks = page.glyphs.iter().filter(|g| g.character == '\n').count();
+                    ensure!(
+                        usize::from(lines.last_line) <= breaks,
+                        "choice extends beyond dialogue lines"
+                    );
+                }
+                Selection::Number(number) => ensure!(
+                    page.number
+                        .as_ref()
+                        .is_some_and(|range| range.len() == usize::from(number.digits)),
+                    "number input is missing from the final dialogue page"
+                ),
+            }
+        }
+        let ready = (owner == Owner::Skit || final_page)
+            && player.accepts_input()
+            && player.fully_revealed();
+        let (reason, moved) = self.step(choice, input, ready);
+        if owner == Owner::Field
+            && let Selection::Number(number) = &choice.selection
+        {
+            player.pages[player.page].set_number(number.value)?;
+        }
+        let audio = &mut world.audio_commands;
+        if moved {
+            crate::field::play_sound(audio, ServiceCue::Navigate as i16);
+        }
+        if let Some(reason) = reason {
+            choice.finish(reason).map_err(anyhow::Error::msg)?;
+            player.close();
+            if owner == Owner::Field {
+                world.voice = None;
+            }
+            audio.push(AudioCommand::StopVoice);
+            if owner == Owner::Field {
+                match reason {
+                    ChoiceExit::Confirm => {
+                        crate::field::play_sound(audio, ServiceCue::Confirm as i16)
+                    }
+                    ChoiceExit::Cancel => {
+                        crate::field::play_sound(audio, ServiceCue::Cancel as i16)
+                    }
+                    ChoiceExit::Timeout => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a completion reason and whether the cursor moved. Text must be
     /// fully revealed before choices accept input or count down their timeout.
     pub fn step(

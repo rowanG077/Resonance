@@ -1,11 +1,9 @@
 //! Original fatal-defeat artwork and text; behavior belongs to the game controller.
 use crate::font::UiTexture;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
 pub mod document;
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Art {
     pub background: UiTexture,
     pub font: String,

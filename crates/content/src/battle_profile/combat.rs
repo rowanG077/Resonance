@@ -1,10 +1,7 @@
 //! Party combat rules applied before equipment and EX skills.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Combat {
     /// Base number of normal attacks, before extra hits from EX skills.
@@ -47,17 +44,7 @@ impl Combat {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WeaponAttachment {
     /// Each model part uses the matching attachment slot.

@@ -1,29 +1,18 @@
 //! Equipment customization recipes and vendor labels.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub mod document;
-pub type RecipeKey = crate::resources::Key<Recipe>;
-pub type VendorKey = crate::resources::Key<Vendor>;
-impl crate::resources::Resource for Recipe {
-    const FAMILY: &'static str = "crafting-recipe";
-    const ROOT: &'static str = "crafting/recipes";
-    const ENTRY: &'static str = "recipe.jsonc";
-}
-impl crate::resources::Resource for Vendor {
-    const FAMILY: &'static str = "crafting-vendor";
-    const ROOT: &'static str = "crafting/vendors";
-    const ENTRY: &'static str = "vendor.jsonc";
-}
+resource_paths!(Recipe as RecipeKey; "crafting-recipe", "crafting/recipes", "recipe.jsonc");
+resource_paths!(Vendor as VendorKey; "crafting-vendor", "crafting/vendors", "vendor.jsonc");
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct Data {
     pub recipes: BTreeMap<RecipeKey, Recipe>,
     pub vendors: BTreeMap<VendorKey, Vendor>,
     pub labels: Labels,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct Labels {
     pub heading: String,
     pub confirmation: String,
@@ -47,13 +36,13 @@ impl Labels {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Recipe {
     pub result: crate::items::Key,
     pub ingredients: BTreeMap<crate::items::Key, u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Vendor {
     pub name: String,
     pub recipes: BTreeMap<RecipeKey, i32>,

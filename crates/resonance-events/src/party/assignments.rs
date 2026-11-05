@@ -53,6 +53,36 @@ fn write(
 }
 
 impl Member {
+    pub(super) fn validate_bindings(
+        &self,
+        data: &super::SessionData,
+        roster: &BTreeMap<&CharacterKey, &Member>,
+    ) -> anyhow::Result<()> {
+        let mut recorded = std::collections::BTreeSet::new();
+        let mut chords = std::collections::BTreeSet::new();
+        for binding in &self.arte_bindings {
+            let key = &binding.technique;
+            let caster = binding.caster.as_ref().unwrap_or(&self.character);
+            let learned = match binding.chord.shortcut_slot() {
+                Some(0..4) => self.techniques.contains(key),
+                _ => roster
+                    .get(caster)
+                    .is_some_and(|m| m.can_bind_arte(data, key)),
+            };
+            let chord = &binding.chord;
+            anyhow::ensure!(
+                valid_shape(binding)
+                    && learned
+                    && (chord.is_logical() || recorded.insert((caster, key)))
+                    && chord
+                        .stored_inputs()
+                        .is_some_and(|inputs| chords.insert(inputs)),
+                "invalid saved arte assignment"
+            );
+        }
+        Ok(())
+    }
+
     /// A doll carries its own directional assignments. The wearer's other
     /// bindings keep their controller and can become usable again on unequip.
     pub fn active_bindings(&self) -> impl Iterator<Item = &ArteBinding> {
@@ -323,27 +353,25 @@ mod tests {
     use super::*;
     use crate::{
         menu_fixture::{arte, character, fixture},
-        party::DollProgress,
+        party::{
+            DollProgress,
+            tests::{keys, snapshot, target},
+        },
     };
     use resonance_content::input::PhysicalInput;
     use serde_json::json;
 
-    fn physical() -> InputChord {
-        InputChord(vec![PhysicalInput::Key("F11".into())])
-    }
-
     #[test]
     fn directional_assist_and_recorded_bindings_round_trip_together() {
         let (data, _, mut party) = fixture();
-        party.assign_arte_binding(0, arte(3), physical()).unwrap();
-        let assist = TechniqueShortcut {
-            character: character(2),
-            technique: arte(4),
-        };
+        party
+            .assign_arte_binding(0, arte(3), keys(["F11"]))
+            .unwrap();
+        let assist = target(2, 4);
         let slots = [Some(arte(3)), None, Some(arte(3)), None];
         party.members[0].set_active_shortcuts(slots.clone());
         party.assign_technique(0, 5, Some(assist.clone())).unwrap();
-        let saved = serde_json::to_value(&party).unwrap();
+        let saved = snapshot(&party);
         let mut loaded: Party = serde_json::from_value(saved.clone()).unwrap();
         loaded.recover(&data).unwrap();
         let member = &loaded.members[0];
@@ -351,7 +379,10 @@ mod tests {
         assert_eq!(member.arte_bindings, party.members[0].arte_bindings);
         assert_eq!(member.active_shortcuts(), slots);
         assert_eq!(member.assist_shortcuts(), [None, Some(assist.clone())]);
-        assert_eq!(member.recorded_bindings().next().unwrap().chord, physical());
+        assert_eq!(
+            member.recorded_bindings().next().unwrap().chord,
+            keys(["F11"])
+        );
 
         for (field, array) in [
             ("shortcuts", json!([arte(3), null, null, null])),
@@ -367,17 +398,16 @@ mod tests {
     fn edits_by_slot_and_by_chord_address_the_same_assignment() {
         let (data, _, mut party) = fixture();
         let up = InputChord::shortcut(1).unwrap();
-        let target = TechniqueShortcut {
-            character: character(1),
-            technique: arte(3),
-        };
+        let target = target(1, 3);
         assert!(party.assign_arte_binding(0, arte(3), up.clone()).unwrap());
         assert!(!party.assign_technique(0, 1, Some(target.clone())).unwrap());
         assert_eq!(party.members[0].shortcut(1), Some(target));
         // A second controller may use the same named chord. A recorded
         // alternative may also target the same arte without clearing Up.
         party.assign_arte_binding(1, arte(3), up).unwrap();
-        party.assign_arte_binding(0, arte(3), physical()).unwrap();
+        party
+            .assign_arte_binding(0, arte(3), keys(["F11"]))
+            .unwrap();
         party.validate(&data).unwrap();
         assert_eq!(party.members[0].active_bindings().count(), 2);
         assert!(party.members[0].remove_recorded_binding(&character(1), &arte(3)));
@@ -391,22 +421,18 @@ mod tests {
     fn remapped_recordings_must_be_disambiguated_before_replacement() -> Result<(), String> {
         use resonance_content::input::StandardAction;
         let (data, _, mut party) = fixture();
-        let key = |name: &str| PhysicalInput::Key(name.into());
-        let chord = |name| InputChord(vec![key(name), key("KeyK")]);
+        let chord = |name| keys([name, "KeyK"]);
         party.assign_arte_binding(0, arte(1), chord("KeyJ"))?;
         party.assign_arte_binding(0, arte(2), chord("KeyW"))?;
         let input = chord("KeyJ");
         let previous = party.arte_binding_target(0, &input).unwrap();
         let map = &mut party.settings.preferences.keymap;
-        map.assign(StandardAction::MoveUp, key("KeyJ"));
+        map.assign(StandardAction::MoveUp, PhysicalInput::Key("KeyJ".into()));
         let owner = &party.members[0];
         for binding in owner.recorded_bindings() {
             assert!(owner.recording_for_chord(&binding.chord, map).is_err());
         }
-        let target = TechniqueShortcut {
-            character: character(1),
-            technique: arte(3),
-        };
+        let target = target(1, 3);
         let replace =
             |p: &mut Party, old| p.record_arte_binding(0, target.clone(), input.clone(), old);
         assert!(replace(&mut party, None).is_err());
@@ -441,12 +467,10 @@ mod tests {
     #[test]
     fn doll_bindings_replace_only_the_wearers_directional_chords() {
         let (_, _, mut party) = fixture();
-        party
-            .assign_arte_binding(0, arte(1), InputChord::shortcut(1).unwrap())
-            .unwrap();
-        party
-            .assign_arte_binding(0, arte(2), InputChord::shortcut(5).unwrap())
-            .unwrap();
+        for (arte_id, slot) in [(1, 1), (2, 5)] {
+            let input = InputChord::shortcut(slot).unwrap();
+            party.assign_arte_binding(0, arte(arte_id), input).unwrap();
+        }
         party.members[0].doll_progress = Some(DollProgress::default());
         party.members[0].set_active_shortcuts([None, Some(arte(4)), None, None]);
         assert_eq!(party.members[0].active_shortcuts()[1], Some(arte(4)));

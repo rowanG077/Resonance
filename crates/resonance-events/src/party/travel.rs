@@ -31,6 +31,16 @@ pub struct Travel {
 }
 
 impl Travel {
+    pub(crate) fn step(&mut self, input_enabled: bool) {
+        let advance = |tick: u32| tick.saturating_add(1).min(u32::MAX - 15);
+        self.scenario_ticks = advance(self.scenario_ticks);
+        self.field_countdown = self.field_countdown.saturating_sub(1);
+        if input_enabled {
+            self.field_ticks = advance(self.field_ticks);
+            self.ring_timer = self.ring_timer.saturating_sub(1);
+        }
+    }
+
     pub fn enter_field(
         &mut self,
         data: &WorldMapData,

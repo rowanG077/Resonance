@@ -2,8 +2,7 @@
 //! to named characters, using the ordinary party mapping.
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Recoil {
     pub impulses: BTreeMap<u8, Impulse>,
     pub suppression_distance: f32,
@@ -13,8 +12,7 @@ pub struct Recoil {
     pub guard_recovery: recoil::GuardRecovery,
     pub default_guard_recovery_bonuses: BTreeMap<crate::characters::Key, u8>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Impulse {
     pub horizontal: f32,
     pub vertical: f32,

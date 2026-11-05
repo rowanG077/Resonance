@@ -22,7 +22,7 @@ pub mod flags {
 pub const DIALOGUE_SLOTS: u8 = 3;
 use std::collections::BTreeMap;
 use symphonia_script::message::Message;
-use symphonia_script_vm::Memory;
+use symphonia_script::vm::Memory;
 
 #[cfg(test)]
 use crate::menu_fixture as source;
@@ -66,7 +66,7 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
         ..Default::default()
     };
     let mut evaluate = |expression: &_, memory: &mut Memory| {
-        symphonia_script_vm::message::evaluate_value(expression, memory)
+        symphonia_script::vm::message::evaluate_value(expression, memory)
             .map_err(|error| error.to_string())
     };
     let resolved = resolve(message, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
@@ -231,10 +231,10 @@ pub(crate) fn resolve(
     evaluate: &mut impl FnMut(
         &symphonia_script::message::Expression,
         &mut Memory,
-    ) -> Result<symphonia_script_vm::NativeValue, String>,
+    ) -> Result<symphonia_script::vm::NativeValue, String>,
 ) -> Result<ResolvedMessage, String> {
     use symphonia_script::message::Token;
-    use symphonia_script_vm::{NativeAssetResolver, NativeValue};
+    use symphonia_script::vm::{NativeAssetResolver, NativeValue};
     let number = |value: &NativeValue| match value {
         NativeValue::Scalar(number) => Ok(*number),
         NativeValue::Asset(asset) => resources.project_native(asset),

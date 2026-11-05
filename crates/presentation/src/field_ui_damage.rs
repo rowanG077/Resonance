@@ -6,20 +6,9 @@ const DIGIT_WIDTH: f32 = 16.;
 const DIGIT_HEIGHT: f32 = 24.;
 const ATLAS_TOP: f32 = 32.;
 const LOWER_EDGE_SKEW: f32 = 10.;
-const DEPTH: f32 = 90.;
+pub(super) const DEPTH: f32 = 90.;
 
 impl Artwork {
-    pub(super) fn prepare_damage(&mut self, commands: &mut Commands) {
-        if self.damage_layer.is_some() {
-            return;
-        }
-        self.damage_layer = Some(Layer::new(
-            self.prompt_layers[0].material.clone(),
-            DEPTH,
-            commands,
-        ));
-    }
-
     fn sample_damage(
         &self,
         session: &FieldSession,
@@ -127,14 +116,8 @@ impl Artwork {
             return;
         }
         let batch = self.sample_damage(session, prediction);
-        let visible = !batch.positions.is_empty();
-        let layer = self.damage_layer.as_mut().expect("prepared damage layer");
-        if visible {
-            layer.update(
-                batch,
-                [self.spec.textures[0].width, self.spec.textures[0].height],
-            );
-        }
-        layer.show(visible, commands);
+        let texture = &self.spec.textures[0];
+        let layer = &mut self.hud.as_mut().expect("prepared damage layer").damage;
+        layer.publish_ref(&batch, [texture.width, texture.height], commands);
     }
 }

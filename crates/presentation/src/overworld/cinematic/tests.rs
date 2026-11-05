@@ -96,16 +96,16 @@ fn prepared_actor_tracks_control_layers_materials_opacity_and_uv_clocks() -> Res
             heading: 0.,
         },
     )?;
-    assert!(!uv_scrolls(&playback, 1, 0));
-    assert!(uv_scrolls(&playback, 2, 0));
-    assert_eq!(uv(&playback, 2, 0, 7), Vec2::new(0.5, 0.));
-    assert_eq!(uv(&playback, 2, 1, 7), Vec2::ZERO);
+    assert!(!uv(&playback, 1, 0, 7).1);
+    assert!(uv(&playback, 2, 0, 7).1);
+    assert_eq!(uv(&playback, 2, 0, 7).0, Vec2::new(0.5, 0.));
+    assert_eq!(uv(&playback, 2, 1, 7).0, Vec2::ZERO);
     let mut audio = vec![];
     playback.step(&mut audio)?;
     playback.step(&mut audio)?;
     assert_eq!(opacity(&playback, 2), 85. / 255.);
-    assert_eq!(uv(&playback, 2, 0, 7), Vec2::new(0.5, 0.));
-    assert_eq!(uv(&playback, 2, 0, 8), Vec2::ZERO);
+    assert_eq!(uv(&playback, 2, 0, 7).0, Vec2::new(0.5, 0.));
+    assert_eq!(uv(&playback, 2, 0, 8).0, Vec2::ZERO);
     playback.step(&mut audio)?;
     playback.step(&mut audio)?;
     assert_eq!(opacity(&playback, 2), 0.);

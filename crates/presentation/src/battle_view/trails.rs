@@ -1,6 +1,5 @@
 //! Weapon ribbons own their short pose history; drawing never advances it.
 use super::*;
-use crate::native::MeshMaterial3d;
 use crate::weapon_geometry::Vertices;
 use resonance_battle::WeaponSlot;
 use resonance_battle::{ActorId, Cue, ResourceId, WeaponFrame};
@@ -40,17 +39,13 @@ struct Ribbon {
     bones: Vec<u16>,
     material: TrailMaterial,
     textures: Vec<Option<(Handle<Image>, EffectImage, Sampler)>>,
-    draws: Vec<Draw>,
-}
-struct Draw {
-    entity: Entity,
-    geometry: crate::materials::GeometryData,
+    draws: Vec<StreamDraw>,
 }
 pub(super) struct Trails {
     diagnostics: Diagnostics,
     ribbons: BTreeMap<ResourceId, Ribbon>,
     history: BTreeMap<(ActorId, WeaponSlot), Trail>,
-    ropes: Vec<Draw>,
+    ropes: Vec<StreamDraw>,
     ready: bool,
 }
 impl Trails {
@@ -187,7 +182,7 @@ impl Trails {
                     cull: resonance_content::CullFace::None,
                     ..TitleSurface::textured(color)
                 });
-                ribbon.draws.push(Draw::prepare(
+                ribbon.draws.push(StreamDraw::prepare(
                     commands,
                     &assets.geometry_mesh.0,
                     surface,
@@ -206,7 +201,7 @@ impl Trails {
         });
         // Eight native actors, each with at most two ordinary weapon slots.
         for _ in 0..16 {
-            self.ropes.push(Draw::prepare(
+            self.ropes.push(StreamDraw::prepare(
                 commands,
                 &assets.geometry_mesh.0,
                 surface.clone(),
@@ -351,7 +346,7 @@ impl Trails {
         }
     }
 }
-impl Draw {
+impl StreamDraw {
     fn prepare(
         commands: &mut Commands,
         mesh: &Handle<Mesh>,
@@ -359,7 +354,6 @@ impl Draw {
         surfaces: &Assets<TitleSurface>,
         report: &mut gpu::Report,
     ) -> Self {
-        let geometry = crate::materials::GeometryData::default();
         report.prepare(
             gpu::View::Battle,
             mesh.id(),
@@ -367,22 +361,10 @@ impl Draw {
             true,
             None,
         );
-        let entity = commands
-            .spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material),
-                geometry.clone(),
-                Transform::default(),
-                Visibility::Hidden,
-                NoFrustumCulling,
-                RenderLayers::layer(LAYER),
-                DrawOrder(Layer::Effects, 0, 0),
-            ))
-            .id();
-        Self { entity, geometry }
+        Self::spawn(commands, mesh.clone(), material, LAYER)
     }
     fn apply(&self, vertices: Vertices, order: DrawOrder, commands: &mut Commands) {
-        self.geometry.replace(vertices.packed());
+        self.data.replace(vertices.packed());
         commands
             .entity(self.entity)
             .insert((Visibility::Inherited, order));
@@ -966,7 +948,7 @@ fn ribbon_vertices<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{BattleResult, ModelMaterial, Side};
+    use resonance_battle::{BattleResult, Side};
     use std::sync::Arc;
 
     #[test]
@@ -1038,26 +1020,15 @@ mod tests {
             ready: false,
         };
         frame.weapons.push(WeaponFrame {
-            normal_draw_override: None,
-            attachment: None,
-            texture: None,
-            owner: actor,
-            slot: Some(WeaponSlot(0)),
-            visible: true,
             tint: [255; 4],
-            material: ModelMaterial::Normal,
             resource: ResourceId(7),
-            clip: None,
-            frame: 0.,
             world: Mat4::from_translation(Vec3::new(10., 20., 30.)).to_cols_array_2d(),
-            bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![
-                    Mat4::IDENTITY.to_cols_array_2d(),
-                    Mat4::from_translation(Vec3::new(2., 0., 0.)).to_cols_array_2d(),
-                    Mat4::from_translation(Vec3::new(0., 2., 0.)).to_cols_array_2d(),
-                ],
-            )),
-            links: vec![],
+            bones: crate::battle_view::fixtures::bones([
+                Mat4::IDENTITY,
+                Mat4::from_translation(Vec3::X * 2.),
+                Mat4::from_translation(Vec3::Y * 2.),
+            ]),
+            ..crate::battle::fixtures::weapon(actor)
         });
         use resonance_battle::WeaponTrailDuration::{AtLeast, RefreshAfterCountdown, Set};
         let cue = |duration| Cue::WeaponTrail {

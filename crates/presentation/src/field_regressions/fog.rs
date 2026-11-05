@@ -1,18 +1,17 @@
 //! Fog updates the camera without invalidating scene materials.
 use super::fixtures::*;
-use super::{configured, enter, mission, skip_battle};
+use super::{mission, set_mission, skip_battle};
 use crate::native::DistanceFog;
 use crate::{field_view, materials::TitleSurface};
 use anyhow::Result;
 use bevy::{asset::AssetPlugin, prelude::*};
 use resonance_events::input::{Button, Buttons};
-use resonance_game::field::{FieldInput, FieldSession};
+use resonance_game::field::FieldInput;
 
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn radar_updates_camera_fog_and_restores_the_room_without_material_changes() -> Result<()> {
-    let mut field = enter(PALMACOSTA_RANCH, 201, None)?;
-    field.advance_until(FieldSession::player_has_control)?;
+    let mut field = PALMACOSTA_RANCH.playable(201)?;
     field.party_mut().travel.sorcerers_ring = resonance_events::ring::SorcerersRing::Radar;
     let original = field.events.world.fog().cloned();
     let mut app = App::new();
@@ -72,11 +71,8 @@ fn radar_updates_camera_fog_and_restores_the_room_without_material_changes() -> 
 #[test]
 #[ignore = "requires locally cooked Mana seal; no devices"]
 fn mana_seal_finishes_and_pushes_its_fog_into_the_distance() -> Result<()> {
-    let mut field = configured(MANA_START, 369, |entry| {
-        entry
-            .persistent
-            .memory
-            .write(0xcc, symphonia_script::Width::S32, 13_600)?;
+    let mut field = MANA_START.configured(369, |entry| {
+        set_mission(entry, 0xcc, 13_600)?;
         entry.position = [0.; 3];
         entry.heading = 180.;
         Ok(())
@@ -96,6 +92,6 @@ fn mana_seal_finishes_and_pushes_its_fog_into_the_distance() -> Result<()> {
             color: [0; 3],
         })
     );
-    assert!(field.events.world.event_flags.contains(&203));
+    assert!(field.flag(203));
     Ok(())
 }

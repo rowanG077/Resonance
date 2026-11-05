@@ -1,10 +1,11 @@
 use super::SorcerersRing as Ability;
 use super::*;
+use crate::bytecode::{decode, scenario, script};
 use crate::{Actor, Animation, AnimationClip, EventRuntime, ModelResource, ResourceLibrary};
 use resonance_content::field::ServiceMotion;
 use resonance_content::test_support::solid_box;
 use std::sync::Arc;
-use symphonia_script::{NativeCall, Program, scenario};
+use symphonia_script::NativeCall::*;
 
 use crate::menu_fixture as source;
 
@@ -42,37 +43,13 @@ fn data() -> Arc<resonance_content::session::SessionData> {
         .clone()
 }
 
-fn field(ability: Ability, callback: Option<(u32, &str)>) -> EventRuntime {
-    field_registry(
-        ability,
-        &callback
-            .into_iter()
-            .map(|(key, body)| (0, key, body))
-            .collect::<Vec<_>>(),
-    )
+fn field(ability: Ability, callback: Option<(u32, &[u16])>) -> EventRuntime {
+    let entry = callback.map(|(key, code)| (0, key, code));
+    field_registry(ability, entry.as_slice())
 }
-fn field_registry(ability: Ability, registry: &[(u32, u32, &str)]) -> EventRuntime {
-    let base = 4 + registry.len() * 6;
-    let mut header = format!(
-        ".code_base {base}\n.word {base}\n.word 0\n.word 0\n.word {}\n",
-        registry.len()
-    );
-    let mut body = "end\n".to_string();
-    let mut pc = 1;
-    for &(kind, key, code) in registry {
-        header += &format!(
-            ".word 0\n.word {kind}\n.word {}\n.word {}\n.word 0\n.word {pc}\n",
-            key >> 16,
-            key & 65535
-        );
-        let encoded = scenario::assemble(&format!(
-            ".scenario\n.code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\n{code}"
-        ))
-        .unwrap();
-        pc += encoded.len() / 2 - 4;
-        body += code;
-    }
-    let source = scenario::assemble(&format!(".scenario\n{header}{body}")).unwrap();
+
+fn field_registry(ability: Ability, registry: &[(u16, u32, &[u16])]) -> EventRuntime {
+    let program = decode(scenario(&script(&[]), registry)).unwrap();
     let clip = || AnimationClip {
         duration_ticks: 30,
         attachments: None,
@@ -139,11 +116,7 @@ fn field_registry(ability: Ability, registry: &[(u32, u32, &str)]) -> EventRunti
         (crate::ResourceKind::Model, leader),
     );
     resources.animations.insert(77, [(9, clip())].into());
-    let mut events = EventRuntime::new(
-        Arc::new(Program::decode(&source).unwrap()),
-        Arc::new(resources),
-    )
-    .unwrap();
+    let mut events = EventRuntime::new(program, Arc::new(resources)).unwrap();
     events.world.ring_scenery = if ability == Ability::Bomb {
         resonance_content::field::RingScenery::Bomb
     } else {
@@ -181,6 +154,13 @@ fn sliding_surface_prevents_ring_activation_even_at_rest() {
     events.activate_ring(true).unwrap();
     assert!(!events.player_has_control());
 }
+fn native_result(events: &EventRuntime) -> i32 {
+    events
+        .memory()
+        .read(0x20, symphonia_script::Width::S32)
+        .unwrap()
+}
+
 fn steps(events: &mut EventRuntime, count: u32) {
     for _ in 0..count {
         events.step().unwrap();
@@ -193,22 +173,7 @@ fn enemy(position: [f32; 3]) -> Actor {
         0.,
         position,
     ));
-    actor.enemy = Some(crate::Enemy {
-        event: 0,
-        behavior: 0,
-        normal_speed: 0.,
-        alert_speed: 0.,
-        random_turns: 0,
-        alert_response: 0,
-        sight_angle: 0.,
-        sight_distance: 0.,
-        alerted: false,
-        event_parameters: Default::default(),
-        pause_ticks: 0,
-        pause_outside_view: false,
-        script_flag: false,
-        reaction: crate::effect::StunEffect::None,
-    });
+    actor.enemy = Some(crate::Enemy::default());
     actor
 }
 fn wall(events: &mut EventRuntime, front: f32) {
@@ -255,10 +220,7 @@ fn delayed_casts_keep_the_shared_particle_pulse_phase() {
 
 #[test]
 fn darkness_keeps_a_visible_cloud_when_it_hits_something_immediately() {
-    let callback = format!(
-        "push.s16 321\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8
-    );
+    let callback = script(&[(SetEventBit, &[321])]);
     for barrier in [false, true] {
         let mut events = field(Ability::Darkness, Some((CALLBACK, &callback)));
         if barrier {
@@ -344,15 +306,11 @@ fn orb_pause_freezes_movement_interactions_and_expiry_together() {
 fn activated_orbs_keep_animating_while_the_power_source_pauses_input() {
     for kind in [ElectricOrbKind::Sylvarant, ElectricOrbKind::Tethealla] {
         for delay in [0, 1] {
-            let wait = if delay == 0 {
-                String::new()
+            let callback = if delay == 0 {
+                script(&[(DisableMappedInput, &[])])
             } else {
-                format!(
-                    "push.s8 0\ncalc 0\narg\npush.s8 {delay}\ncalc 0\narg\nproc {}\n",
-                    NativeCall::YieldCommand as u8,
-                )
+                script(&[(YieldCommand, &[0, delay]), (DisableMappedInput, &[])])
             };
-            let callback = format!("{wait}proc {}\nend\n", NativeCall::DisableMappedInput as u8);
             let mut events = field(Ability::ElectricOrb(kind), Some((CALLBACK, &callback)));
             events.world.insert_actor(2, Actor::new(1, [0., -180., 0.]));
             events.activate_ring(true).unwrap();
@@ -411,10 +369,7 @@ fn model_barriers_follow_live_transforms_and_the_ring_contact_mask() {
         (200, 200., false, false),
         (200, 0., true, false),
     ] {
-        let callback = format!(
-            "push.s16 321\ncalc 0\narg\nproc {}\nend\n",
-            NativeCall::SetEventBit as u8
-        );
+        let callback = script(&[(SetEventBit, &[321])]);
         let mut events = field(Ability::Fire, Some((CALLBACK, &callback)));
         events
             .world
@@ -524,11 +479,7 @@ fn enemy_pause_retains_the_current_clip_and_resumes_its_decision() {
 }
 #[test]
 fn sunlight_callbacks_fire_once_per_cast() {
-    let callback = format!(
-        "push.s16 321\ncalc 0\narg\nproc {}\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8,
-        NativeCall::GetEventActor as u8
-    );
+    let callback = script(&[(SetEventBit, &[321]), (GetEventActor, &[])]);
     for (key, exposure) in [(CALLBACK, 1), (SECONDARY_CALLBACK, 240)] {
         let mut events = field(Ability::Sunlight, Some((key, &callback)));
         events.world.input.held = [crate::input::Button::Ring].into_iter().collect();
@@ -550,13 +501,7 @@ fn sunlight_callbacks_fire_once_per_cast() {
         events.world.insert_actor(16, target);
         steps(&mut events, exposure + 1);
         assert!(events.world.event_flags.contains(&321));
-        assert_eq!(
-            events
-                .memory()
-                .read(0x20, symphonia_script::Width::S32)
-                .unwrap(),
-            16
-        );
+        assert_eq!(native_result(&events), 16);
         events.world.event_flags.remove(&321);
         let target = events.world.actors.remove(&16).unwrap();
         steps(&mut events, 2);
@@ -573,10 +518,7 @@ fn sunlight_callbacks_fire_once_per_cast() {
 
 #[test]
 fn sunlight_shares_exposure_between_an_obstacles_contact_markers() {
-    let callback = format!(
-        "push.s16 321\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8,
-    );
+    let callback = script(&[(SetEventBit, &[321])]);
     let mut events = field(Ability::Sunlight, Some((SECONDARY_CALLBACK, &callback)));
     events.world.input.held = [crate::input::Button::Ring].into_iter().collect();
     events.activate_ring(true).unwrap();
@@ -611,11 +553,7 @@ fn sunlight_shares_exposure_between_an_obstacles_contact_markers() {
 }
 #[test]
 fn ring_hit_uses_nearest_target_and_keeps_control_until_callback_finishes() {
-    let callback = format!(
-        "proc {}\npush.s8 0\ncalc 0\narg\npush.s8 60\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::GetEventActor as u8,
-        NativeCall::YieldCommand as u8
-    );
+    let callback = script(&[(GetEventActor, &[]), (YieldCommand, &[0, 60])]);
     for order in [[2, 3], [3, 2]] {
         let mut events = field(Ability::Fire, Some((CALLBACK, &callback)));
         for id in order {
@@ -625,13 +563,7 @@ fn ring_hit_uses_nearest_target_and_keeps_control_until_callback_finishes() {
         }
         events.activate_ring(true).unwrap();
         steps(&mut events, 40);
-        assert_eq!(
-            events
-                .memory()
-                .read(0x20, symphonia_script::Width::S32)
-                .unwrap(),
-            3
-        );
+        assert_eq!(native_result(&events), 3);
         assert!(!events.player_has_control());
         steps(&mut events, 60);
         assert!(events.player_has_control());
@@ -640,16 +572,12 @@ fn ring_hit_uses_nearest_target_and_keeps_control_until_callback_finishes() {
 
 #[test]
 fn foreground_interactions_end_radar_from_its_current_strength_without_deferred_callbacks() {
-    let callback = format!(
-        "push.s8 42\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8
-    );
-    let interaction = format!(
-        "proc {}\npush.s8 0\ncalc 0\narg\npush.s8 90\ncalc 0\narg\nproc {}\nproc {}\nend\n",
-        NativeCall::DisableMappedInput as u8,
-        NativeCall::YieldCommand as u8,
-        NativeCall::EnableMappedInput as u8
-    );
+    let callback = script(&[(SetEventBit, &[42])]);
+    let interaction = script(&[
+        (DisableMappedInput, &[]),
+        (YieldCommand, &[0, 90]),
+        (EnableMappedInput, &[]),
+    ]);
     for interrupted_at in [25, 80, 595, 618] {
         let mut events = field_registry(
             Ability::Radar,
@@ -687,28 +615,15 @@ fn foreground_interactions_end_radar_from_its_current_strength_without_deferred_
 
 #[test]
 fn radar_expiry_waits_for_a_pending_field_control_handoff() {
-    let spawn_handoff = format!(
-        "push.s8 77\ncalc 0\narg\nproc {}\n",
-        NativeCall::SpawnEvent as u8
-    );
-    let spawn_pause = format!(
-        "push.s8 78\ncalc 0\narg\nproc {}\n",
-        NativeCall::SpawnEvent as u8
-    );
-    let pause = format!("proc {}\nend\n", NativeCall::DisableMappedInput as u8);
-    let handoff = format!(
-        "push.s8 0\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::ReturnFieldControl as u8
-    );
-    let callback = format!(
-        "push.s8 42\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8
-    );
+    let pause = script(&[(DisableMappedInput, &[])]);
+    let handoff = script(&[(ReturnFieldControl, &[0])]);
+    let callback = script(&[(SetEventBit, &[42])]);
     for (fading, background_pause) in [(false, false), (true, false), (true, true)] {
-        let interaction = format!(
-            "{spawn_handoff}{}end\n",
-            if background_pause { &spawn_pause } else { "" }
-        );
+        let interaction = if background_pause {
+            script(&[(SpawnEvent, &[77]), (SpawnEvent, &[78])])
+        } else {
+            script(&[(SpawnEvent, &[77])])
+        };
         let mut events = field_registry(
             Ability::Radar,
             &[
@@ -742,21 +657,14 @@ fn radar_expiry_waits_for_a_pending_field_control_handoff() {
 
 #[test]
 fn background_control_ends_radar_and_admits_its_callback_while_input_stays_disabled() {
-    let start = format!(
-        "push.s8 77\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SpawnEvent as u8
-    );
-    let background = format!(
-        "push.s8 0\ncalc 0\narg\npush.s8 60\ncalc 0\narg\nproc {}\nproc {}\npush.s8 0\ncalc 0\narg\npush.s8 90\ncalc 0\narg\nproc {}\nproc {}\nend\n",
-        NativeCall::YieldCommand as u8,
-        NativeCall::DisableMappedInput as u8,
-        NativeCall::YieldCommand as u8,
-        NativeCall::EnableMappedInput as u8
-    );
-    let callback = format!(
-        "push.s8 42\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8
-    );
+    let start = script(&[(SpawnEvent, &[77])]);
+    let background = script(&[
+        (YieldCommand, &[0, 60]),
+        (DisableMappedInput, &[]),
+        (YieldCommand, &[0, 90]),
+        (EnableMappedInput, &[]),
+    ]);
+    let callback = script(&[(SetEventBit, &[42])]);
     let mut events = field_registry(
         Ability::Radar,
         &[
@@ -850,10 +758,7 @@ fn area_and_transformation_powers_finish_without_leaving_control_or_visuals() {
 }
 #[test]
 fn bubble_callback_can_keep_the_player_floating_before_release() {
-    let callback = format!(
-        "push.s8 19\ncalc 0\narg\npush.s8 1\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::ConfigureSorcerersRing as u8
-    );
+    let callback = script(&[(ConfigureSorcerersRing, &[19, 1])]);
     let mut events = field(
         Ability::Bubble(BubblePhase::Release),
         Some((CALLBACK, &callback)),
@@ -880,10 +785,7 @@ fn bubble_callback_can_keep_the_player_floating_before_release() {
 
 #[test]
 fn insufficient_mana_calls_only_the_secondary_callback_without_spending_tp() {
-    let callback = format!(
-        "push.s8 42\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::SetEventBit as u8
-    );
+    let callback = script(&[(SetEventBit, &[42])]);
     let mut events = field(Ability::Mana, Some((SECONDARY_CALLBACK, &callback)));
     events.world.party.as_mut().unwrap().members[0].tp = 9;
     events.activate_ring(true).unwrap();
@@ -895,7 +797,8 @@ fn insufficient_mana_calls_only_the_secondary_callback_without_spending_tp() {
 }
 #[test]
 fn callback_errors_retire_particles_and_restore_the_pose() {
-    let mut events = field(Ability::Fire, Some((CALLBACK, "proc 118\nend\n")));
+    let invalid = script(&[(AdjustOverlimit, &[])]); // Missing both arguments.
+    let mut events = field(Ability::Fire, Some((CALLBACK, &invalid)));
     events.world.insert_actor(2, Actor::new(1, [0., -60., 0.]));
     events.activate_ring(true).unwrap();
     let error = (0..100)
@@ -910,23 +813,14 @@ fn callback_errors_retire_particles_and_restore_the_pose() {
 
 #[test]
 fn bomb_callback_measures_the_placed_bomb_after_it_becomes_hidden() {
-    let callback = format!(
-        "push.s8 1\ncalc 0\narg\npush.s32 {SCRIPT_ACTOR}\ncalc 0\narg\npush.s8 2\ncalc 0\narg\nproc {}\nend\n",
-        NativeCall::MeasureActorGeometry as u8
-    );
+    let callback = script(&[(MeasureActorGeometry, &[1, SCRIPT_ACTOR, 2])]);
     let mut events = field(Ability::Bomb, Some((CALLBACK, &callback)));
     events.world.insert_actor(2, Actor::new(1, [500., 0., 0.]));
     events.activate_ring(true).unwrap();
     steps(&mut events, 10);
     events.world.actors.get_mut(&1).unwrap().position[0] = 1000.;
     steps(&mut events, 190);
-    assert_eq!(
-        events
-            .memory()
-            .read(0x20, symphonia_script::Width::S32)
-            .unwrap(),
-        500
-    );
+    assert_eq!(native_result(&events), 500);
     assert!(events.world.actors.values().any(|a| {
         a.resource
             == Some(

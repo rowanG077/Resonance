@@ -1,12 +1,7 @@
 //! Named battle effect banks. Programs and particle declarations are editable
 //! semantic data; artwork is reached through explicit model and image references.
 use super::{Art, EffectTexture, SourceBank};
-use crate::{
-    diagnostics::Diagnostics,
-    library::Snapshot,
-    media::Reader,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
+use crate::{diagnostics::Diagnostics, library::Snapshot, media::Reader, preparation::JSON_LIMIT};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -80,8 +75,7 @@ impl<Child> TryFrom<Authored<programs::Programs, Child>> for Definition<Child> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Artwork {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(with = "super::labels::atlas::bindings")]
@@ -163,18 +157,14 @@ fn capture_definition(
     let result = prepare(definition, path, diagnostics, snapshot.reader(cancelled));
     ensure!(!cancelled(), "battle effect preparation cancelled");
     let bank = result?;
-    if let Some(art) = &bank.art {
-        for texture in art
-            .models
-            .values()
-            .flat_map(|model| &model.layers)
-            .flat_map(|layer| &layer.scene.textures)
-        {
-            ensure!(!cancelled(), "battle effect preparation cancelled");
-            diagnostics.attempt(path, snapshot.read(texture, ASSET_LIMIT))?;
-        }
-    }
-    ensure!(!cancelled(), "battle effect preparation cancelled");
+    crate::battle_model::document::capture_textures(
+        snapshot,
+        path,
+        bank.art.iter().flat_map(|art| art.models.values()),
+        diagnostics,
+        cancelled,
+        "battle effect",
+    )?;
     Ok(bank)
 }
 

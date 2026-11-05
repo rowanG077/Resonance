@@ -4,7 +4,7 @@ use resonance_content::{
     skit::document::{Condition, Value},
 };
 use resonance_events::{EventRuntime, party::Party};
-use symphonia_constants::EquipmentSlot;
+use symphonia_constants::{EquipmentSlot, GlobalId};
 
 pub(super) struct Context<'a> {
     pub events: &'a EventRuntime,
@@ -58,19 +58,12 @@ impl Context<'_> {
     fn value(&self, value: &Value) -> Result<Option<i64>> {
         use Value::*;
         let member = |key| self.party.member(key);
+        let global =
+            |index| resonance_events::script_global(self.events.memory(), index).map(i64::from);
         Ok(match value {
-            StoryProgress => Some(i64::from(resonance_events::script_global(
-                self.events.memory(),
-                0,
-            )?)),
-            WorldSide => Some(i64::from(resonance_events::script_global(
-                self.events.memory(),
-                4,
-            )?)),
-            Global(index) => Some(i64::from(resonance_events::script_global(
-                self.events.memory(),
-                i32::from(*index),
-            )?)),
+            StoryProgress => Some(global(GlobalId::Story.into())?),
+            WorldSide => Some(global(GlobalId::WorldMusicBank.into())?),
+            Global(index) => Some(global(i32::from(*index))?),
             Gald => Some(i64::from(self.party.gald)),
             AffinityRank { character, among } => {
                 let candidate_order = among

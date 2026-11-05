@@ -396,7 +396,7 @@ fn urgent(
 pub(super) mod tests {
     use super::super::{Owner, test_frame as frame, tests::battle};
     use super::*;
-    use crate::battle::results::item_tests::{self, native_item, native_key, native_session};
+    use crate::battle::results::test_support::{self, native_item, native_key, native_session};
     use crate::menu::{
         MenuAction::*,
         script::{External, UiState},
@@ -705,16 +705,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "requires current prepared battle assets; CPU only"]
     fn lens_picker_returns_to_inventory_when_its_last_target_becomes_ineligible() -> Result<()> {
-        let loaded =
-            item_tests::load_fixture(&[4], 2, &[], Default::default(), |_, _, _, _, _| Ok(()))?;
-        let lens = item_tests::native_item_id(&loaded.session, 37)?;
-        let item_tests::PreparedFixture {
-            mut candidate,
-            mut battle,
-            ..
-        } = loaded.prepare(2500, |sound| Ok(Some(sound)))?;
-        item_tests::enter_battle(&mut candidate, &mut battle)?;
-        let inventory = candidate.items();
+        let mut f = test_support::Scenario::active(&[4], 2)?;
+        let (_, lens) = f.item(37)?;
+        let inventory = f.candidate.items();
+        let battle = &mut f.battle;
         let stock = inventory.party.items.clone();
         let user = inventory.roster[0].0;
         let target = battle
@@ -726,7 +720,7 @@ pub(super) mod tests {
             target,
         };
         assert!(matches!(owner.view(), View::Enemy { target: id } if id == target));
-        assert!(owner.targets(&battle)?.contains(&target));
+        assert!(owner.targets(battle)?.contains(&target));
         assert!(battle.pending_item().is_none());
 
         // Cleanup invalidates every enemy while the picker still holds its prior target.
@@ -734,7 +728,7 @@ pub(super) mod tests {
         assert!(battle.recognize_result().is_some());
         battle.retire_combat()?;
         battle.hide_result_enemies()?;
-        assert!(owner.targets(&battle)?.is_empty());
+        assert!(owner.targets(battle)?.is_empty());
         let mut events = vec![];
         let Transition::Open(Page::Items(owner @ Picker::Inventory { .. })) = owner.step(
             MenuOrder::Items {
@@ -743,7 +737,7 @@ pub(super) mod tests {
             },
             user,
             &inventory,
-            &mut battle,
+            battle,
             &mut events,
         )?
         else {
@@ -752,10 +746,10 @@ pub(super) mod tests {
         assert_eq!(events, [Event::Cue(4)]);
         assert!(battle.pending_item().is_none());
         let mut task = open(owner.view(), UiState::default());
-        cancel_inventory(&mut task, owner, &inventory, &mut battle)?;
+        cancel_inventory(&mut task, owner, &inventory, battle)?;
         assert!(battle.pending_item().is_none());
-        item_tests::step(&mut candidate, &mut battle)?;
-        assert_eq!(candidate.items().party.items, stock);
+        test_support::step(&mut f.candidate, battle)?;
+        assert_eq!(f.candidate.items().party.items, stock);
         assert!(battle.pending_item().is_none());
         assert!(!battle.enemy_scanned(target)?);
         Ok(())

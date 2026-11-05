@@ -49,12 +49,12 @@ fn membership(status: NativeResult) -> Result<NativeResult, String> {
     let NativeResult::Continue(Some(code)) = status else {
         return Err("missing party status".into());
     };
-    Ok(NativeResult::Continue(Some(i32::from(code == 0))))
+    answer(code == 0)
 }
 
 field_api! {
     field::release_control() => |h, _, _| {
-        h.tasks.release_control(h.handle);
+        h.release_control();
         Ok(NativeResult::Continue(None))
     };
     #[suspends]
@@ -114,7 +114,7 @@ field_api! {
     };
     party::remove_member(character: CHARACTER) -> Bool => |h, a, m| {
         if h.active_party()?.formation.len() <= 1 {
-            return Ok(NativeResult::Continue(Some(0)));
+            return answer(0);
         }
         membership(h.scenario(NativeCall::RemovePartyMember, a, m)?)
     };
@@ -127,19 +127,19 @@ field_api! {
         let party = h.party_mut()?;
         let allowed = party.can_lead(&key);
         if allowed { party.field_leader = Some(key); }
-        Ok(NativeResult::Continue(Some(i32::from(allowed))))
+        answer(allowed)
     };
     party::can_lead(character: CHARACTER) -> Bool => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.active_party()?.can_lead(&h.character(&a[0])?).into())))
+        answer(h.active_party()?.can_lead(&h.character(&a[0])?))
     };
     party::level(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.level.into())))
+        answer(h.member(&a[0])?.level)
     };
     party::hp(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.hp.into())))
+        answer(h.member(&a[0])?.hp)
     };
     party::tp(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.tp.into())))
+        answer(h.member(&a[0])?.tp)
     };
     party::adjust_vitals(mode: VITALS) => AdjustPartyVitals;
     party::recover(character: CHARACTER) => |h, a, _| {
@@ -150,7 +150,7 @@ field_api! {
         Ok(NativeResult::Continue(None))
     };
     party::affinity(character: CHARACTER) -> I32 => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.affinity)))
+        answer(h.member(&a[0])?.affinity)
     };
     party::adjust_affinity(character: CHARACTER, delta: I32) -> I32 => AdjustCharacterAffinity;
     party::raise_level(character: CHARACTER, level: I32) => |h, a, m| {
@@ -169,7 +169,7 @@ field_api! {
         h.scenario(NativeCall::SetSynopsisRecord, a, m)
     };
     story::flag(index: I32) -> Bool => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.world.event_flags.contains(&flag(a[0].as_scalar()?)?).into())))
+        answer(h.world.event_flags.contains(&flag(a[0].as_scalar()?)?))
     };
     story::set_flag(index: I32, enabled: Bool) => |h, a, _| {
         let key = flag(a[0].as_scalar()?)?;
@@ -178,11 +178,11 @@ field_api! {
     };
     story::global(index: I32) -> I32 => |_, a, m| {
         let address = symphonia_script::scenario::global_address(i64::from(a[0].as_scalar()?)).ok_or("invalid story global index")?;
-        Ok(NativeResult::Continue(Some(m.read(address, symphonia_script::Width::S32).map_err(|e| e.to_string())?)))
+        answer(m.read(address, symphonia_script::Width::S32).map_err(|e| e.to_string())?)
     };
     story::named_flag(name: Type::String) -> Bool => |h, a, _| {
         let name = h.script_string(a[0].as_scalar()?)?;
-        Ok(NativeResult::Continue(Some(h.active_party()?.travel.named_flags.contains(name).into())))
+        answer(h.active_party()?.travel.named_flags.contains(name))
     };
     story::set_named_flag(name: Type::String, enabled: Bool) => |h, a, _| {
         let name = h.script_string(a[0].as_scalar()?)?;

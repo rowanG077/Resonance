@@ -32,7 +32,7 @@ pub(crate) fn update(world: &mut World) {
             )?;
         }
         let geometry = batch.geometry([art.font.width, art.font.height]);
-        let material = art.surfaces[FONT_ATLAS].clone();
+        let material = art.dialogue.surfaces[FONT_ATLAS].clone();
         Ok((
             geometry,
             MeshMaterial2d(material),

@@ -42,12 +42,6 @@ impl Rename {
 }
 
 impl Menu {
-    pub fn rename_data(&self) -> anyhow::Result<&menu_data::RenameData> {
-        self.rename_data
-            .as_deref()
-            .context("name editor page has not been prepared")
-    }
-
     pub fn character_name(&self, member: usize) -> &str {
         self.party().members[member]
             .display_name(&self.resources.as_ref().unwrap().data)

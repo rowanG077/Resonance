@@ -7,7 +7,7 @@ mod texture;
 pub use texture::EffectImage;
 pub mod timeline;
 pub mod visual;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 pub use timeline::*;
 
@@ -15,7 +15,7 @@ pub const TINTS_PATH: &str = "battle/effects/tints.jsonc";
 
 /// Effect palettes, element colors and actor tint requests. Effect
 /// emission uses RGB; actor requests copy all four color bytes.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Tints {
     pub palettes: [u8; 10],
     pub colors: [[u8; 4]; 10],
@@ -28,7 +28,7 @@ pub struct Tints {
     pub admission_colors: AdmissionColors,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ActorColors {
     pub recovery: [u8; 4],
     pub buff: [u8; 4],
@@ -36,7 +36,7 @@ pub struct ActorColors {
     pub debuff: [u8; 4],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct AdmissionColors {
     pub basic: [u8; 4],
     pub advanced: [u8; 4],
@@ -89,7 +89,7 @@ pub struct Art {
     pub models: BTreeMap<u8, crate::battle_model::ModelPart>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(try_from = "texture::Definition", into = "texture::Definition")]
 pub struct EffectTexture {
     pub images: Vec<EffectImage>,
@@ -112,13 +112,12 @@ impl EffectTexture {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UvAnimation {
     Frames {
         frames: Vec<UvFrame>,
         /// Repeat from this frame, or hold the final frame when absent.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         loop_start: Option<usize>,
     },
     Scroll {
@@ -130,17 +129,13 @@ pub enum UvAnimation {
     },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 pub struct UvFrame {
     pub duration: u32,
     pub change: UvChange,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UvChange {
     Rectangle { rect: [i16; 4] },
@@ -148,29 +143,20 @@ pub enum UvChange {
 }
 
 /// Each model particle owns its playback.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, PartialEq, Eq)]
 pub struct ModelBinding {
     pub slot: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<u16>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub repeat: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverse_at: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub program_animation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<ModelAttachment>,
 }
 
 /// Follow a joint on an earlier retained model in the same effect program.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct ModelAttachment {
     pub retained: u8,
     pub joint: u8,
@@ -178,7 +164,7 @@ pub struct ModelAttachment {
 
 use anyhow::{Context, Result, ensure};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub enum ParticleGeometry {
     /// Sprites sampled along an orbit. Segment steps affect drawing, not time.
     BillboardTrail {
@@ -238,7 +224,7 @@ pub enum ParticleGeometry {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct ParticleState {
     /// Birth overrides for the authored per-segment displacement.
     #[serde(default, skip_serializing_if = "segment_offset_unset")]
@@ -285,43 +271,22 @@ fn segment_offset_unset(value: &[Option<f32>; 3]) -> bool {
 }
 
 /// Detached child emission driven by the parent particle's ordinary age.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, symphonia_script::TryMap)]
 pub struct PeriodicEffect<Child = u16> {
     pub member: Child,
     pub interval: u8,
 }
 
 /// Particle motion parameters; rendering resources are bound at loading.
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(omit_none, PartialEq, symphonia_script::TryMap)]
 pub struct ParticleTemplate<Child = u16> {
     /// Advance while a cinematic holds ordinary battle effects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub during_pause: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u32>,
     /// Integrate and draw in the current pose of this owner bone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_bone: Option<u8>,
     /// Follow this bone's world position while retaining independent particle motion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_bone: Option<u8>,
     /// Refresh the origin from the effect's attachment on each particle visit.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -336,7 +301,6 @@ pub struct ParticleTemplate<Child = u16> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub origin_motion: bool,
     /// Add this declaration value to the model's world Y coordinate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_elevation: Option<f32>,
     /// Model height is local to the ground rather than the emission origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -346,7 +310,6 @@ pub struct ParticleTemplate<Child = u16> {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_after_target: bool,
     /// Reflect vertical velocity at the floor after integration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ground_restitution: Option<f32>,
     /// Keep the particle above the floor without changing its downward motion.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -371,7 +334,6 @@ pub struct ParticleTemplate<Child = u16> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear_orbit: bool,
     /// None keeps geometry acceleration active for the full lifetime.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry_acceleration_until: Option<u32>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub gradient: bool,
@@ -383,7 +345,6 @@ pub struct ParticleTemplate<Child = u16> {
     pub fade: [u8; 4],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub fade_from: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_animation: Option<UvAnimation>,
 }
 

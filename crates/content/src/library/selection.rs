@@ -365,6 +365,7 @@ impl Selection {
         }
     }
 
+    #[cfg(feature = "media-export")]
     pub(super) fn document(&self, path: &str) -> Option<&str> {
         self.files.get(path).map(String::as_str)
     }

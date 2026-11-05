@@ -1,15 +1,14 @@
 //! Prepared presentation tracks use the world scene's 60 Hz clock.
 use crate::{ScenePart, TextureAnimation};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicPresentation<A = crate::sound::Key> {
     /// Override the selected sky's horizon color for this scene.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog_color: Option<[u8; 3]>,
     pub fade: CinematicFade,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -26,20 +25,17 @@ pub struct CinematicPresentation<A = crate::sound::Key> {
 fn no_actor_overrides(actors: &BTreeMap<u8, CinematicActor>) -> bool {
     actors.values().all(CinematicActor::is_empty)
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct CinematicFade {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub white: bool,
     pub end_rate: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intro_rate: Option<u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flashes: Vec<CinematicFlash>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CinematicFlash {
     pub start: u32,
     pub white: bool,
@@ -94,8 +90,7 @@ impl CinematicFade {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicAudioEvent<A = crate::sound::Key> {
     pub tick: u32,
@@ -104,7 +99,7 @@ pub struct CinematicAudioEvent<A = crate::sound::Key> {
     pub action: CinematicAudio<A>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[derive(symphonia_script::TryMap)]
 pub enum CinematicAudio<A = crate::sound::Key> {
@@ -159,7 +154,7 @@ impl<A> CinematicAudio<A> {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct CinematicActor {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -188,16 +183,14 @@ impl CinematicActor {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum CinematicClock {
     Scene,
     /// Original scrolling controllers sample VI's continuous retrace counter.
     Presentation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CinematicUv {
     pub clock: CinematicClock,
     #[serde(flatten)]
@@ -214,15 +207,13 @@ impl CinematicUv {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum CinematicBlend {
     Alpha,
     Additive,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct CinematicOpacity {
     pub begin: u32,
     pub end: u32,

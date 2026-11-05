@@ -1,28 +1,15 @@
 //! Recipes and ingredient groups keep their own filesystem resource identities.
 use crate::{diagnostics::Diagnostics, menu_data as runtime};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const PATH: &str = "game/cooking.jsonc";
-pub type Key = crate::resources::Key<Recipe>;
-pub type GroupKey = crate::resources::Key<Group>;
-impl crate::resources::Resource for Recipe {
-    const FAMILY: &'static str = "recipe";
-    const ROOT: &'static str = "cooking/recipes";
-    const ENTRY: &'static str = "recipe.jsonc";
-}
-impl crate::resources::Resource for Group {
-    const FAMILY: &'static str = "ingredient-group";
-    const ROOT: &'static str = "cooking/groups";
-    const ENTRY: &'static str = "group.jsonc";
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+resource_paths!(Recipe as Key; "recipe", "cooking/recipes");
+resource_paths!(Group as GroupKey; "ingredient-group", "cooking/groups", "group.jsonc");
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Recipe {
     pub order: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<crate::items::Icon>,
     #[serde(default)]
     pub text: Value,
@@ -30,26 +17,22 @@ pub struct Recipe {
     pub required: Vec<Ingredient>,
     pub cooks: BTreeMap<crate::characters::Key, Cook>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Cook {
     pub stars: u8,
     pub recovery: [u8; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<Ingredient>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum Ingredient {
     Item(crate::items::Key),
     Selection(Selection),
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Selection {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<crate::items::Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub any: Option<GroupKey>,
     #[serde(default, skip_serializing_if = "zero")]
     pub from_mastery: u8,
@@ -65,24 +48,21 @@ fn eight() -> u8 {
 fn is_eight(value: &u8) -> bool {
     *value == 8
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Group {
     #[serde(default)]
     pub name: Value,
     pub icon: Icon,
     pub items: Vec<crate::items::Key>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct Preferences {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub likes: Vec<crate::items::Key>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dislikes: Vec<crate::items::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Configuration {
     pub preferences: BTreeMap<crate::characters::Key, Preferences>,
     pub bonus_skill: Option<crate::ex_skills::Key>,
@@ -92,40 +72,25 @@ pub struct Configuration {
     #[serde(default)]
     pub effect_names: BTreeMap<runtime::MealEffect, Value>,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Icon {
-    Meat,
-    Fish,
-    Vegetable,
-    Fruit,
-    Carbs,
-    MiscellaneousFood,
-    Greens,
+asset_choices! {
+    mapped index -> u8;
+    #[serde(rename_all = "snake_case")]
+    pub enum Icon {
+        Meat => 7,
+        Fish => 8,
+        Vegetable => 9,
+        Fruit => 10,
+        Carbs => 11,
+        MiscellaneousFood => 12,
+        Greens => 49,
+    }
 }
 impl Icon {
     pub fn from_index(index: u8) -> Result<Self> {
-        Ok(match index {
-            7 => Self::Meat,
-            8 => Self::Fish,
-            9 => Self::Vegetable,
-            10 => Self::Fruit,
-            11 => Self::Carbs,
-            12 => Self::MiscellaneousFood,
-            49 => Self::Greens,
-            _ => anyhow::bail!("unsupported cooking icon {index}"),
-        })
-    }
-    pub fn index(self) -> u8 {
-        match self {
-            Self::Meat => 7,
-            Self::Fish => 8,
-            Self::Vegetable => 9,
-            Self::Fruit => 10,
-            Self::Carbs => 11,
-            Self::MiscellaneousFood => 12,
-            Self::Greens => 49,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|icon| icon.index() == index)
+            .with_context(|| format!("unsupported cooking icon {index}"))
     }
 }
 

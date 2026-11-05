@@ -20,11 +20,7 @@ fn ktx_replacements_and_mips_stay_with_the_preparation() -> Result<()> {
         fixture.open(&[])?.snapshot().read(path, 4096)?.as_ref(),
         original
     );
-    let files = crate::prepared::Files::from_snapshot(
-        retained,
-        || false,
-        crate::diagnostics::Diagnostics::new(true),
-    )?;
+    let files = prepare(retained, true)?;
     fs::remove_file(fixture.0.path().join(format!("mod/{path}")))?;
     fs::remove_file(fixture.0.path().join(format!("base/{path}")))?;
     assert_eq!(files.read(path)?.as_ref(), replacement);
@@ -34,19 +30,16 @@ fn ktx_replacements_and_mips_stay_with_the_preparation() -> Result<()> {
         let path = "base/media/sign/wood.ktx2";
         // Admission stays lazy, but export must reject a valid header with incomplete mips.
         fixture.write(path, &original[..original.len() - 1]);
-        let asset = editable::Asset::open(&fixture.0.path().join("base"), &[], "sign#wood")?;
+        let asset = editable::Asset::open(&fixture.path("base"), &[], "sign#wood")?;
         assert!(asset.reader().is_err());
         fixture.write(path, &original);
-        let mut exported = Vec::new();
-        asset.reader()?.read_to_end(&mut exported)?;
-        assert_eq!(exported, original);
+        assert_eq!(read_all(asset.reader()?)?, original);
     }
     Ok(())
 }
 
 #[test]
 fn shared_filenames_are_private_to_the_layer_that_published_each_member() -> Result<()> {
-    use serde_json::json;
     let fixture = Fixture::new();
     let sheet = "_packed/pages.ktx2";
     fixture.write("base/_packed/pages.ktx2", b"original");
@@ -70,17 +63,18 @@ fn shared_filenames_are_private_to_the_layer_that_published_each_member() -> Res
     fixture.write("green/media/sparks/green.ktx2", b"loose");
     #[cfg(feature = "media-export")]
     {
-        let base = fixture.0.path().join("base");
-        let target = fixture.0.path().join("blue");
-        init_mod(&target)?;
-        let blue = editable::Asset::open(&base, &[], "sparks#blue")?;
-        let error = blue.destination(&target).unwrap_err();
-        assert!(error.to_string().contains("sprites.collection.jsonc"));
-        let red = editable::Asset::open(&base, &[], "sparks#red")?;
-        assert_eq!(
-            red.destination(&target)?,
-            target.join("media/sparks/red.ktx2")
-        );
+        use Destination::*;
+        let [target] = fixture.packages(["blue"])?;
+        fixture.destinations(
+            &[],
+            "sparks#blue",
+            &[Conflict(&target, "sprites.collection.jsonc")],
+        )?;
+        fixture.destinations(
+            &[],
+            "sparks#red",
+            &[Write(&target, "media/sparks/red.ktx2")],
+        )?;
     }
     for order in [["green", "blue"], ["blue", "green"]] {
         let library = fixture.open(&order)?;
@@ -93,11 +87,7 @@ fn shared_filenames_are_private_to_the_layer_that_published_each_member() -> Res
         for (name, expected) in members {
             assert_eq!(&*capture.view().read(name, 64)?, expected.as_bytes());
         }
-        let files = crate::prepared::Files::from_snapshot(
-            capture.finish()?,
-            || false,
-            crate::diagnostics::Diagnostics::new(true),
-        )?;
+        let files = prepare(capture.finish()?, true)?;
         assert_eq!(files.bindings().count(), members.len());
         let mut scene = library.snapshot_with(&files)?;
         let detached = files.without_library();
@@ -145,7 +135,7 @@ fn language_selection_tracks_members_even_in_the_same_collection() -> Result<()>
     fixture.publish(
         "base",
         "atlas.collection.jsonc",
-        serde_json::json!({
+        json!({
             "icons#menu": {"source":"_packed/common.ktx2"},
             "icons#first": {"source":"_packed/common.ktx2"},
             "icons#second": {"source":"_packed/common.ktx2"},
@@ -158,18 +148,14 @@ fn language_selection_tracks_members_even_in_the_same_collection() -> Result<()>
     fixture.publish(
         "dub",
         "atlas.collection.jsonc",
-        serde_json::json!({"icons#mod":{"source":"_packed/common.ktx2"}}),
+        json!({"icons#mod":{"source":"_packed/common.ktx2"}}),
     );
     fixture.write("dub/localization/japanese/media/takes/welcome.flac", b"ja");
     fixture.write("base/media/takes/welcome.flac", b"en");
-    init_mod(&fixture.0.path().join("dub"))?;
+    let mods = fixture.packages(["dub"])?;
     let english = fixture.open(&["dub"])?;
-    let translated = Library::open_paths_with_languages(
-        &fixture.0.path().join("base"),
-        &[fixture.0.path().join("dub")],
-        "french",
-        "japanese",
-    )?;
+    let translated =
+        Library::open_paths_with_languages(&fixture.path("base"), &mods, "french", "japanese")?;
     for library in [&english, &translated] {
         let names = [
             "icons#menu",
@@ -192,15 +178,15 @@ fn language_selection_tracks_members_even_in_the_same_collection() -> Result<()>
     );
     #[cfg(feature = "media-export")]
     {
-        let root = fixture.0.path();
-        let destination = root.join("paint");
-        init_mod(&destination)?;
+        let [destination] = fixture.packages(["paint"])?;
         let path = "localization/english/media/icons/menu.ktx2";
         fixture.write(&format!("paint/{path}"), b"override");
         for mods in [vec![], vec![destination.clone()]] {
-            let asset = editable::Asset::open(&root.join("base"), &mods, "icons#menu")?;
-            let error = asset.destination(&destination).unwrap_err();
-            assert!(error.to_string().contains(path), "{error}");
+            fixture.destinations(
+                &mods,
+                "icons#menu",
+                &[Destination::Conflict(&destination, path)],
+            )?;
         }
     }
     Ok(())

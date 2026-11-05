@@ -1,10 +1,8 @@
 //! Expression channels keep their artwork, poses and blink settings together.
 use super::ProfileBody;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct Expression {
     pub texture: ExpressionTexture,
     /// Number of vertically stacked frames in the texture.
@@ -16,7 +14,6 @@ pub struct Expression {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rescue: u8,
     /// Half-closed and closed frames; omission disables blinking on this channel.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<[u8; 2]>,
     #[serde(
         default = "blink_exclude",
@@ -34,19 +31,14 @@ fn ordinary_blink_exclude(value: &[u8]) -> bool {
 
 /// Named costume roles or an explicit palette slot, shared across the body's parts.
 /// Distinct slots may deliberately reference the same image.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ExpressionTexture {
     Role(FacialTexture),
     Slot(usize),
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum FacialTexture {
     Eyes,
     Mouth,

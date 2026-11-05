@@ -12,11 +12,9 @@ use resonance_content::{
 use resonance_events::{
     SavedProgress,
     input::Button::{self, *},
-    party::Party,
 };
 use resonance_game::{
-    Checkpoint,
-    field::{FieldCheckpoint, FieldInput},
+    field::FieldInput,
     menu::{Menu as GameMenu, Page, VISIBLE_PARTY, script::Draw},
 };
 use std::path::{Path, PathBuf};
@@ -25,26 +23,8 @@ use symphonia_script::scenario::known_global_address;
 
 fn open(files: Files, page: Page) -> Result<GameMenu> {
     let resources = common::menu_resources(files)?;
-    let mut party = Party::new(&resources.session, Default::default())?;
-    party.formation = party
-        .members
-        .iter()
-        .take(MAX_FORMATION_SIZE)
-        .map(|member| member.character.clone())
-        .collect();
-    let checkpoint = Checkpoint::Field(FieldCheckpoint {
-        allow_incomplete_scripts: false,
-        new_game_plus: false,
-        field: resources.session.initial.start_field.clone(),
-        position: [0.; 3],
-        heading: 0.,
-        camera: None,
-        played_ticks: 0,
-        progress: SavedProgress::new(party),
-    });
-    let mut menu = GameMenu::new(page, Some(checkpoint), true);
-    menu.resources = Some(resources);
-    menu.begin_opening();
+    let party = common::menu_party(&resources, MAX_FORMATION_SIZE)?;
+    let mut menu = common::opening_menu(resources, page, SavedProgress::new(party));
     menu.prime_page()?;
     wait(&mut menu, 12);
     Ok(menu)

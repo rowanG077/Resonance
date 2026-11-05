@@ -375,32 +375,6 @@ pub(super) fn effect_model(
     files.diagnostics().attempt("battle effect model", prepared)
 }
 
-/// Stored spells and physical skills share the same prepared model/effect bank.
-pub(super) fn scene_bank(
-    files: &resonance_content::prepared::Files,
-    bank: &Arc<SourceBank>,
-    resource: ResourceId,
-    mut next_resource: impl FnMut() -> ResourceId,
-    models: &mut Vec<RenderModel>,
-    cache: &crate::battle::model::EffectModels,
-) -> Result<crate::battle::EffectResource> {
-    let mut prepared = BTreeMap::new();
-    for (&slot, part) in bank.art.iter().flat_map(|art| &art.models) {
-        if let Some((model, mut render)) = effect_model(files, part, next_resource(), false, cache)?
-        {
-            render.suppressed_nodes = suppressed_body_nodes(&part.rig.skeleton, false);
-            prepared.insert(slot, model);
-            models.push(render);
-        }
-    }
-    Ok(crate::battle::EffectResource {
-        bank: Some(Arc::clone(bank)),
-        resource,
-        members: Vec::new(),
-        models: prepared,
-    })
-}
-
 /// Suppress body attachments unless the profile retains them; keep their transforms available.
 pub(super) fn suppressed_body_nodes(
     skeleton: &Skeleton,
@@ -647,37 +621,17 @@ mod tests {
             "uv_offsets": [[0.125, 0., 0.25, 0.5]]
         }))?;
         let parts = [part.clone(), part];
-        let channel = Some(AtlasChannel {
-            texture: 1,
-            frames: 4,
-        });
-        let selected = enemy_body_parts(&parts, channel, 1)?;
+        let channel = |texture, frames| Some(AtlasChannel { texture, frames });
+        let selected = enemy_body_parts(&parts, channel(1, 4), 1)?;
         assert_eq!(selected[0].uv_offsets, [[0.125, 0.25, 0.25, 0.5]]);
         assert_eq!(selected[1].uv_offsets, parts[1].uv_offsets);
         assert_eq!(parts[0].uv_offsets, [[0.125, 0., 0.25, 0.5]]);
-        assert!(enemy_body_parts(&parts, channel, 4).is_err());
-        assert!(
-            enemy_body_parts(
-                &parts,
-                Some(AtlasChannel {
-                    texture: 1,
-                    frames: 0
-                }),
-                0
-            )
-            .is_err()
-        );
-        assert!(
-            enemy_body_parts(
-                &parts,
-                Some(AtlasChannel {
-                    texture: 2,
-                    frames: 4
-                }),
-                1
-            )
-            .is_err()
-        );
+        for (texture, frames, row) in [(1, 4, 4), (1, 0, 0), (2, 4, 1)] {
+            assert!(
+                enemy_body_parts(&parts, channel(texture, frames), row).is_err(),
+                "texture {texture}, frames {frames}, row {row}"
+            );
+        }
         assert!(enemy_body_parts(&parts, None, 1).is_err());
         Ok(())
     }
@@ -685,48 +639,20 @@ mod tests {
     #[test]
     fn invalid_effect_models_leave_other_resources_usable() -> Result<()> {
         use resonance_content::{
-            animation::{Bone, Transform},
+            animation::Transform,
             battle_model::{ModelPart, Rig},
             prepared::Files,
         };
+        let mut layer: PreviewPart =
+            serde_json::from_value(serde_json::json!({"mesh":"effect.glb"}))?;
+        layer.scene.bone_names.push("root".into());
         let mut part = ModelPart {
             rig: Rig {
-                skeleton: Skeleton {
-                    bones: vec![Bone {
-                        name: "root".into(),
-                        parent: None,
-                        parent_transform: None,
-                        shadow_bounds: true,
-                        bind: Transform::default(),
-                    }],
-                },
+                skeleton: Skeleton::single("root"),
                 attachments: BTreeMap::new(),
             },
             layer_skeletons: BTreeMap::new(),
-            layers: vec![PreviewPart {
-                scene: resonance_content::ScenePart {
-                    resource: 0,
-                    mesh: "effect.glb".into(),
-                    textures: vec![],
-                    materials: vec![],
-                    appearance: None,
-                    translation: [0.; 3],
-                    clips: vec![],
-                    autoplay: false,
-                    reset_pose: false,
-                    texture_animations: vec![],
-                    prepared_motions: None,
-                    prepared_geometry: None,
-                    bone_names: vec!["root".into()],
-                    material_nodes: vec![],
-                    outline_color: None,
-                    secondary_motion: Default::default(),
-                },
-                animation: None,
-                attached_to: None,
-                additive: false,
-                uv_offsets: vec![],
-            }],
+            layers: vec![layer],
         };
         let mut files = Files::new(Diagnostics::default());
         let mut node = serde_json::to_value(Transform::default())?;

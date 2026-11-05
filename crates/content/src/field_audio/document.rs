@@ -2,15 +2,13 @@
 use super::mix::{Environment, Mix};
 use crate::{library::Snapshot, music, resources::NativeBindings, sound};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MUSIC: &str = "bindings/music.jsonc";
 pub const EFFECTS: &str = "bindings/sounds.jsonc";
 pub const SPEECH: &str = "bindings/voices.jsonc";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub music: BTreeSet<music::Key>,
@@ -29,11 +27,9 @@ pub struct Definition {
     pub reverbs: Option<[[f32; 5]; 2]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct Speech {
     pub ids: BTreeSet<sound::Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
 }
 impl Speech {

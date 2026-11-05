@@ -1,8 +1,7 @@
 //! Ordinary casting gestures with only actor-specific differences in JSON.
 use crate::battle_action::ActionPose;
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
     /// Chant duration before technique adjustments and explicit enemy overrides.

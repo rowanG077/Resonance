@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn markers_clip_at_the_same_depths_as_the_battle_scene() {
         use crate::battle_view::{FAR, NEAR};
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(1, 0);
         let camera = frame.camera.as_mut().unwrap();
         camera.eye = [0.; 3];
         camera.focus = [0., 0., -1.];
@@ -263,29 +263,23 @@ mod tests {
 
     #[test]
     fn markers_follow_target_selection_and_dismiss_with_results() -> Result<()> {
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(4, 2);
         frame.camera = Some(resonance_battle::CameraPose {
             eye: [0., 150., 2000.],
             focus: [0., 40., 0.],
             radius: 2000.,
             ..frame.camera.unwrap()
         });
-        frame.actors = (0..6)
-            .map(|index| {
-                let mut actor = fixtures::actor(Default::default());
-                actor.side = if index < 4 { Side::Party } else { Side::Enemy };
-                actor.control = if index < 4 {
-                    Control::Manual
-                } else {
-                    Control::Enemy
-                };
-                actor.control_slot = resonance_battle::ControllerPort::ALL[index % 4];
-                actor.position = [index as f32 * 40. - 100., 0., 0.];
-                actor.activity = Activity::Stunned;
-                actor
-            })
-            .collect();
-        frame.targets = vec![None; 6];
+        for (index, actor) in frame.actors.iter_mut().enumerate() {
+            actor.control = if index < 4 {
+                Control::Manual
+            } else {
+                Control::Enemy
+            };
+            actor.control_slot = resonance_battle::ControllerPort::ALL[index % 4];
+            actor.position = [index as f32 * 40. - 100., 0., 0.];
+            actor.activity = Activity::Stunned;
+        }
         frame.targets[..4].fill(Some(ActorId::from_index(4)?));
         let anchors: Vec<_> = frame
             .actors
@@ -302,17 +296,11 @@ mod tests {
             hide_combat_indicators: true,
             ..Default::default()
         });
-        assert!(
-            draw(&frame, None, &anchors)?
-                .iter()
-                .all(|batch| batch.indices.is_empty())
-        );
+        assert!(fixtures::blank(&draw(&frame, None, &anchors)?));
         frame.enemy_presentation = Some(Default::default());
         let all = draw(&frame, None, &anchors)?;
         assert!(
-            draw(&frame, None, &[])?
-                .iter()
-                .all(|batch| batch.indices.is_empty()),
+            fixtures::blank(&draw(&frame, None, &[])?),
             "missing posed anchors do not invent marker positions"
         );
         assert_eq!(all[0].positions.len(), 16, "four target owners");
@@ -382,31 +370,25 @@ mod tests {
             "inspection retains all target owners"
         );
         frame.actors[0].control = Control::Auto;
-        assert!(draw(&frame, None, &anchors)?[1].indices.is_empty());
+        assert!(draw(&frame, None, &anchors)?[1].is_empty());
         frame.actors[1..4]
             .iter_mut()
             .for_each(|actor| actor.control = Control::Auto);
         frame.actors[0].control = Control::Manual;
         assert!(
-            draw(&frame, None, &anchors)?[LABELS].indices.is_empty(),
+            draw(&frame, None, &anchors)?[LABELS].is_empty(),
             "one controller does not need player labels"
         );
         frame.actors[5].hp = 0;
-        assert!(draw(&frame, None, &anchors)?[1].indices.is_empty());
+        assert!(draw(&frame, None, &anchors)?[1].is_empty());
         frame.targets.fill(None);
         frame.target_selector = None;
         assert!(
-            draw(&frame, None, &anchors)?
-                .iter()
-                .all(|batch| batch.indices.is_empty()),
+            fixtures::blank(&draw(&frame, None, &anchors)?),
             "stun is represented by scene birds, without a lightning HUD marker"
         );
         frame.recognized_result = Some(BattleResult::Victory);
-        assert!(
-            draw(&frame, None, &anchors)?
-                .iter()
-                .all(|batch| batch.indices.is_empty())
-        );
+        assert!(fixtures::blank(&draw(&frame, None, &anchors)?));
         Ok(())
     }
 }

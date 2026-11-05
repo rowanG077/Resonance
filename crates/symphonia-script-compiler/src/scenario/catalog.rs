@@ -17,6 +17,7 @@ pub(super) enum Spelling {
 #[derive(Default)]
 pub struct Definitions {
     pub(super) asset_roots: BTreeMap<&'static str, &'static str>,
+    pub(super) global_domains: BTreeMap<i32, &'static str>,
     symbols: BTreeMap<Arc<str>, i32>,
     domains: BTreeMap<String, BTreeMap<i32, Arc<str>>>,
 }
@@ -28,10 +29,11 @@ impl Definitions {
     }
 
     pub fn from_sources(sources: &impl SourceResolver) -> Result<Self, Diagnostic> {
-        Self::read(|module| sources.source(module))
+        Self::from_resolver(|module| sources.source(module))
     }
 
-    pub(crate) fn read<'a>(
+    /// Borrow the standard modules directly from an archive or a set of files.
+    pub fn from_resolver<'a>(
         mut resolve: impl FnMut(&str) -> Option<&'a str>,
     ) -> Result<Self, Diagnostic> {
         let mut result = Self::default();
@@ -86,6 +88,11 @@ impl Definitions {
                     }
                     if members.insert(value, symbol).is_some() {
                         return Err(enumeration.at.error("duplicate enum discriminant"));
+                    }
+                    if domain == "story::GlobalId"
+                        && let Some((address, domain)) = global_domain(value)
+                    {
+                        result.global_domains.insert(address, domain);
                     }
                     next = i64::from(value) + 1;
                 }
@@ -261,4 +268,42 @@ pub(super) fn number(source: &str) -> Option<i64> {
         source.parse().ok()?
     };
     if negative { n.checked_neg() } else { Some(n) }
+}
+
+/// Bind quest words once for all scripts and messages using these definitions.
+/// New counters remain ordinary scalars until their meaning has been reviewed.
+fn global_domain(index: i32) -> Option<(i32, &'static str)> {
+    use symphonia_constants::GlobalId::{self, *};
+    let word = GlobalId::try_from(index).ok()?;
+    let domain = match word {
+        Story => "story::StoryStage",
+        ColetteAngelProgress => "story::ColetteAngelStage",
+        WorldMusicBank => "world::MusicBankId",
+        PalmacostaRanchAssaultRoute => "story::PalmacostaRanchAssaultStage",
+        PalmacostaRanchDorrRoute => "story::PalmacostaRanchDorrStage",
+        FireSealProgress => "story::FireSealStage",
+        WaterSealProgress => "story::WaterSealStage",
+        WindSealProgress => "story::WindSealStage",
+        LightSealProgress => "story::LightSealStage",
+        BoltzmansBookRouteA => "story::BoltzmanTowerKeyStage",
+        BoltzmansBookRouteB => "story::PietroInfiltrationStage",
+        AsgardRanchFirstPartRouteA => "story::AsgardRanchEarlyRouteStage",
+        AsgardRanchFirstPartRouteB => "story::AsgardRanchLaterRouteStage",
+        AsgardRanch => "story::AsgardRanchStage",
+        BookOfRegeneration => "story::BookOfRegenerationStage",
+        CelsiusPactRoute => "story::CelsiusPactStage",
+        GnomePactRoute => "story::GnomePactStage",
+        ShadowPactRoute => "story::ShadowPactStage",
+        LuinRebuilding => "story::LuinRebuildingStage",
+        FlanoirCompanion => "characters::CharacterId",
+        KateRescueRoute => "story::KateRescueStage",
+        ManaLeafHerbRoute => "story::ManaLeafHerbStage",
+        LinkiteTree => "story::LinkiteTreeStage",
+        SideEvent => "story::SideEventState",
+        _ => return None,
+    };
+    Some((
+        i32::from(symphonia_script::scenario::known_global_address(word)),
+        domain,
+    ))
 }

@@ -1,101 +1,67 @@
 //! Composite the field fade before drawing dialogue.
 use super::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
 #[cfg(test)]
 #[path = "field_ui_fade_gpu_tests.rs"]
 mod gpu_tests;
 
-// Ordinary overlays occupy 2..3, action hints 3..3.01, dialogue starts at10.
-const DEPTH: f32 = 4.;
+// Ordinary overlays occupy 2..3, action hints 3..3.03, dialogue starts at 10.
+pub(super) const DEPTH: f32 = 4.;
 
-pub(super) fn surface(
-    materials: &mut Assets<Surface>,
-    images: &mut Assets<Image>,
-) -> (Handle<Image>, Handle<Surface>) {
-    // Reuse the UI's ordinary alpha blend with the same solid image as the HUD.
-    let image = images.add(Image::new(
-        Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        vec![255; 4],
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-    ));
-    let material = materials.add(Surface {
-        source: image.clone(),
-        sampling: image.clone(),
-        frame_mask: image.clone(),
-        color_mask: image.clone(),
-        coverage: Coverage::default(),
-        interpolation: UiInterpolation::Center,
-        opaque: false,
-        additive: false,
-        texture_effect: Default::default(),
-    });
-    (image, material)
+fn fade(world: &resonance_events::GameWorld) -> [f32; 2] {
+    world.fade.as_ref().map_or([0., 1.], |fade| {
+        [
+            if fade.white { 1. } else { 0. },
+            f32::from(fade.alpha(world.tick) as u8) / 255.,
+        ]
+    })
 }
 
-fn batch(world: &resonance_events::GameWorld, resolution: super::super::Resolution) -> Batch {
-    let mut batch = Batch::default();
-    let (alpha, white) = world.fade.as_ref().map_or((255, false), |fade| {
-        (fade.alpha(world.tick) as u8, fade.white)
-    });
-    if alpha != 0 {
-        let color = if white { 1. } else { 0. };
-        batch.quad(
-            resolution.ui_rect(),
-            [0., 0., 1., 1.],
-            [color, color, color, f32::from(alpha) / 255.],
-        );
+fn batch(
+    world: &resonance_events::GameWorld,
+    resolution: crate::Resolution,
+    next: Option<(&resonance_events::GameWorld, f32)>,
+) -> Batch {
+    let [mut shade, mut alpha] = fade(world);
+    let mut draw = Batch::default();
+    if let Some((next, fraction)) = next {
+        let [target, opacity] = fade(next);
+        if alpha == 0. && opacity == 0. {
+            return draw;
+        }
+        // A transparent endpoint inherits the opposite color, retaining the
+        // quad through fade completion without tinting the scene.
+        if alpha == 0. {
+            shade = target;
+        } else if opacity != 0. {
+            shade += (target - shade) * fraction;
+        }
+        alpha += (opacity - alpha) * fraction;
+    } else if alpha == 0. {
+        return draw;
     }
-    batch
+    draw.quad(
+        resolution.ui_rect(),
+        [0., 0., 1., 1.],
+        [shade, shade, shade, alpha],
+    );
+    draw
 }
 
 impl Artwork {
-    pub(super) fn prepare_fade(&mut self, commands: &mut Commands) {
-        if self.fade_layer.is_some() {
-            return;
-        }
-        self.fade_layer = Some(Layer::new(self.fade_surface.clone(), DEPTH, commands));
-    }
-
     pub(super) fn render_fade(
         &mut self,
         world: &resonance_events::GameWorld,
         prediction: Option<&crate::field_view::Prediction>,
         commands: &mut Commands,
     ) -> Result<()> {
-        let layer = self
-            .fade_layer
+        let next = prediction.and_then(|p| Some((&p.field()?.events.world, p.alpha)));
+        let draw = batch(world, self.resolution, next);
+        self.hud
             .as_mut()
-            .context("field fade was not prepared")?;
-        let mut draw = batch(world, self.resolution);
-        if let Some((next, alpha)) =
-            prediction.and_then(|p| p.field().map(|f| (&f.events.world, p.alpha)))
-        {
-            let next = batch(next, self.resolution);
-            // Keep a quad at a zero-alpha endpoint so fade completion stays continuous.
-            if draw.positions.is_empty() && !next.positions.is_empty() {
-                draw = next.clone();
-                for color in &mut draw.colors {
-                    color[3] = 0.;
-                }
-            }
-            let mut next = next;
-            if next.positions.is_empty() && !draw.positions.is_empty() {
-                next = draw.clone();
-                for color in &mut next.colors {
-                    color[3] = 0.;
-                }
-            }
-            draw.interpolate(&next, alpha);
-        }
-        layer.update(draw, [1, 1]);
-        layer.show(true, commands);
+            .context("field fade was not prepared")?
+            .fade
+            .publish_ref(&draw, [1, 1], commands);
         Ok(())
     }
 }
@@ -118,7 +84,7 @@ mod tests {
         // Sample the fade on three consecutive return updates.
         for (tick, alpha) in [(20440, 242_u8), (20441, 229), (20442, 216)] {
             world.tick = tick;
-            let drawn = batch(&world, resolution);
+            let drawn = batch(&world, resolution, None);
             assert_eq!(drawn.colors, vec![[0., 0., 0., f32::from(alpha) / 255.]; 4]);
             // The circle's additive passes have already saturated in the scene
             // target. Applying this layer preserves neutral saturated white.
@@ -127,15 +93,24 @@ mod tests {
             assert_eq!(composed, [1. - f32::from(alpha) / 255.; 3]);
         }
         world.tick = 20482;
-        assert!(batch(&world, resolution).indices.is_empty());
+        assert!(batch(&world, resolution, None).is_empty());
+        let transparent = std::mem::take(&mut world);
+        world.fade = transparent.fade.clone();
         world.fade.as_mut().unwrap().white = true;
         world.tick = 20441;
         assert_eq!(
-            batch(&world, resolution).colors,
+            batch(&world, resolution, None).colors,
             vec![[1., 1., 1., 229. / 255.]; 4]
         );
+        for (from, to) in [(&world, &transparent), (&transparent, &world)] {
+            let draw = batch(from, resolution, Some((to, 0.5)));
+            assert_eq!(draw.colors, [[1., 1., 1., 229. / 510.]; 4]);
+        }
         world.fade = None;
-        assert_eq!(batch(&world, resolution).colors, vec![[0., 0., 0., 1.]; 4]);
+        assert_eq!(
+            batch(&world, resolution, None).colors,
+            vec![[0., 0., 0., 1.]; 4]
+        );
         // Existing UI ownership: scene overlays precede the fade; dialogue follows.
         assert!((3.01..10.).contains(&DEPTH));
     }

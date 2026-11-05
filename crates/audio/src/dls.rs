@@ -1,8 +1,8 @@
 //! DLS volume envelopes using cooked logarithmic conversion tables.
-use crate::volume::{Ramp, frames_from_millis};
+use crate::{envelope::Generator, volume::frames_from_millis};
 use anyhow::{Result, ensure};
 
-const LOG_MAXIMUM: i32 = 193 << 16;
+pub(crate) const LOG_MAXIMUM: i32 = 193 << 16;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
 pub struct Tables {
@@ -19,7 +19,7 @@ impl Tables {
         Ok(())
     }
 
-    fn level(&self, logarithmic: i32) -> i32 {
+    pub(crate) fn level(&self, logarithmic: i32) -> i32 {
         let position = LOG_MAXIMUM - logarithmic.clamp(0, LOG_MAXIMUM);
         let index = (position >> 16) as usize;
         let initial = i32::from(self.attenuation[index]);
@@ -32,7 +32,7 @@ impl Tables {
         (initial << 16) + (target - initial) * (position & 65535)
     }
 
-    fn logarithmic(&self, value: i32) -> i32 {
+    pub(crate) fn logarithmic(&self, value: i32) -> i32 {
         for (index, pair) in self.attenuation.windows(2).enumerate() {
             let initial = i32::from(pair[0]) << 16;
             let target = i32::from(pair[1]) << 16;
@@ -60,6 +60,7 @@ pub struct Parameters {
 }
 
 /// Typed instrument envelope, before note-dependent time scaling.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(
     Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
 )]
@@ -70,6 +71,7 @@ pub struct Definition {
     pub sustain: u16,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(
     Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
 )]
@@ -130,105 +132,20 @@ impl Timing {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Attack,
-    Decay,
-    Sustain,
-    Release,
-    Done,
-}
-
-pub struct Envelope<'a> {
-    tables: &'a Tables,
-    parameters: Parameters,
-    phase: Phase,
-    ramp: Ramp,
-    value: i32,
-}
-
-fn scaled_duration(frames: u64, distance: i32) -> u64 {
-    (u128::from(frames) * distance as u128).div_ceil(LOG_MAXIMUM as u128) as u64
-}
+pub struct Envelope<'a>(Generator<'a>);
 
 impl<'a> Envelope<'a> {
-    const MAXIMUM: i32 = 32767 << 16;
-
     pub fn new(parameters: Parameters, tables: &'a Tables) -> Result<Self> {
-        ensure!(parameters.sustain <= 193, "invalid DLS logarithmic sustain");
-        let mut envelope = Self {
-            tables,
-            parameters,
-            phase: Phase::Attack,
-            ramp: Ramp::new(0, Self::MAXIMUM, parameters.attack_frames),
-            value: 0,
-        };
-        envelope.settle();
-        Ok(envelope)
+        Generator::logarithmic(parameters, tables).map(Self)
     }
-
-    fn settle(&mut self) {
-        while self.ramp.finished() {
-            match self.phase {
-                Phase::Attack => {
-                    self.phase = Phase::Decay;
-                    let target = i32::from(self.parameters.sustain) << 16;
-                    self.ramp = Ramp::new(
-                        LOG_MAXIMUM,
-                        target,
-                        scaled_duration(self.parameters.decay_frames, LOG_MAXIMUM - target),
-                    );
-                    self.value = Self::MAXIMUM;
-                }
-                Phase::Decay => {
-                    self.phase = if self.parameters.sustain == 0 {
-                        Phase::Done
-                    } else {
-                        Phase::Sustain
-                    };
-                    self.value = if self.parameters.sustain == 0 {
-                        0
-                    } else {
-                        self.tables.level(self.ramp.value())
-                    };
-                }
-                Phase::Release => {
-                    self.phase = Phase::Done;
-                    self.value = 0;
-                }
-                Phase::Sustain | Phase::Done => break,
-            }
-        }
-    }
-
     pub fn release(&mut self) {
-        if matches!(self.phase, Phase::Release | Phase::Done) {
-            return;
-        }
-        let logarithmic = self.tables.logarithmic(self.value);
-        self.phase = Phase::Release;
-        self.ramp = Ramp::new(
-            logarithmic,
-            0,
-            scaled_duration(self.parameters.release_frames, logarithmic),
-        );
-        self.settle();
+        self.0.release();
     }
-
     pub fn is_done(&self) -> bool {
-        self.phase == Phase::Done
+        self.0.is_done()
     }
-
     pub fn next_gain(&mut self) -> u16 {
-        let gain = (self.value >> 16) as u16;
-        self.ramp.advance(1);
-        self.value = match self.phase {
-            Phase::Attack => self.ramp.value(),
-            Phase::Decay | Phase::Release => self.tables.level(self.ramp.value()),
-            Phase::Sustain | Phase::Done => self.value,
-        };
-        self.settle();
-        gain
+        self.0.next_gain()
     }
 }
 
@@ -338,20 +255,8 @@ mod tests {
                 &tables,
             )
             .unwrap();
-            for _ in 0..elapsed {
-                env.next_gain();
-            }
-            let current = (env.value >> 16) as u16;
-            env.release();
-            assert_eq!(env.next_gain(), current);
-            let mut previous = current;
-            for _ in 1..frames_from_millis(8).unwrap() {
-                let gain = env.next_gain();
-                assert!(gain <= previous);
-                previous = gain;
-            }
-            assert!(env.is_done());
-            assert_eq!(env.next_gain(), 0);
+            env.0
+                .expect_release(elapsed, frames_from_millis(8).unwrap());
         }
     }
 }

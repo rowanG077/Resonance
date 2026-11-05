@@ -170,17 +170,14 @@ impl MotionCamera {
             _ => false,
         }
     }
-    pub(super) fn step(
-        &mut self,
-        actor_position: impl Fn(i32) -> Option<[f32; 3]>,
-    ) -> ([f32; 3], [f32; 3]) {
+    pub(super) fn step(&mut self, actor_position: Option<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
         self.position.step();
         self.offset.step();
         self.angles.step();
         self.fov.step();
         let position = self.position.value.map(|v| v as f32);
         if self.mode == 0 {
-            if let Some(actor) = actor_position(self.actor) {
+            if let Some(actor) = actor_position {
                 self.target = std::array::from_fn(|i| actor[i] + self.offset.value[i] as f32);
             }
         } else {
@@ -228,7 +225,7 @@ mod tests {
             fov: FovTween::new(23.),
             target: [0.; 3],
         };
-        let (_, target) = camera.step(|_| None);
+        let (_, target) = camera.step(None);
         for (a, b) in target.into_iter().zip([388.47153, -1197.9476, 138.]) {
             assert!((a - b).abs() < 0.001);
         }

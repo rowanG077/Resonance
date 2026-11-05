@@ -6,22 +6,14 @@ fn death_feedback_uses_affinity_and_configured_pairs() -> Result<()> {
     use battle::{model::ModelSource, voice::Sound};
     use resonance_content::battle_voice;
     let (files, mut table) = voice::snapshot(true)?;
-    for (index, id) in [1, 2, 3].into_iter().enumerate() {
-        let record = &mut table
-            .members
-            .get_mut(&voice::character(id))
-            .unwrap()
-            .profile;
-        *record = profile::profile();
-        record.voices = Some(battle_voice::Voices {
-            ally_defeated: match index {
-                0 => [Some(voice::sound(531)), Some(voice::sound(532))],
-                1 => [Some(voice::sound(50)), Some(voice::sound(51))],
-                _ => [Some(voice::sound(571)), Some(voice::sound(572))],
-            },
+    for (id, lines, gain) in [(1, [531, 532], 15), (2, [50, 51], 11), (3, [571, 572], 12)] {
+        let member = table.members.get_mut(&voice::character(id)).unwrap();
+        member.profile = profile::profile();
+        member.profile.voices = Some(battle_voice::Voices {
+            ally_defeated: lines.map(|line| Some(voice::sound(line))),
             ..Default::default()
         });
-        record.overlimit_gain = [15, 11, 12][index];
+        member.profile.overlimit_gain = gain;
     }
     table.common.death_voice_pairs = [[1, 2], [1, 3], [2, 3]]
         .map(|ids| ids.map(voice::character))
@@ -50,40 +42,19 @@ fn death_feedback_uses_affinity_and_configured_pairs() -> Result<()> {
         (ResourceId(3), 14)
     );
     assert_eq!(feedback.sound, resolve(Sound::Cue(73))?);
-    let selected: Vec<_> = feedback
-        .allies
-        .iter()
-        .map(|r| (r.victim.index(), r.recipient.index(), r.voices))
-        .collect();
-    assert_eq!(
-        selected,
-        vec![
-            (
-                0,
-                1,
-                [
-                    Some(voice::selected(&files, 50)?),
-                    Some(voice::selected(&files, 51)?)
-                ]
-            ),
-            (
-                1,
-                0,
-                [
-                    Some(voice::selected(&files, 531)?),
-                    Some(voice::selected(&files, 532)?)
-                ]
-            ),
-            (
-                1,
-                2,
-                [
-                    Some(voice::selected(&files, 571)?),
-                    Some(voice::selected(&files, 572)?)
-                ]
-            ),
-        ]
-    );
+    let expected = [(0, 1, [50, 51]), (1, 0, [531, 532]), (1, 2, [571, 572])];
+    assert_eq!(feedback.allies.len(), expected.len());
+    for (row, (victim, recipient, [first, second])) in feedback.allies.iter().zip(expected) {
+        assert_eq!(
+            (row.victim.index(), row.recipient.index()),
+            (victim, recipient)
+        );
+        let voices = [
+            Some(voice::selected(&files, first)?),
+            Some(voice::selected(&files, second)?),
+        ];
+        assert_eq!(row.voices, voices, "victim {victim}, recipient {recipient}");
+    }
     let raine = party
         .member_index(&voice::character(4))
         .map_err(anyhow::Error::msg)?;

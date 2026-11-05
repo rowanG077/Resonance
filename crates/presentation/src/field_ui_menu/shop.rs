@@ -25,13 +25,13 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     data.items.get_mut(&shop.items()[1]).unwrap().price = u32::MAX;
     fixture.party.gald = 99_999_999;
     fixture.party.items.clear();
-    let art = fixture.artwork(&mut World::new())?;
+    let art = fixture.stage()?.art;
     let mut field = script_external::service(&fixture, Target::Shop(id))?;
     let paint = |field: &mut FieldSession, keys: &[Button], wait, anchor| -> Result<DrawBatches> {
         for input in test_support::inputs(keys, wait) {
             field.step(input)?;
         }
-        let batches = fixture.field_draw(&art, field, 0)?;
+        let batches = art.field_draw(field, 0)?;
         let scripts = field.shop.as_ref().unwrap().scripts.as_ref().unwrap();
         let fade = scripts
             .frame()
@@ -59,9 +59,9 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     }
     equip.step(test_support::tap(NextPage))?;
     assert_eq!(equip.menu.as_ref().unwrap().character, 1);
-    let from_shop = fixture.field_draw(&art, &equip, 0)?;
+    let from_shop = art.field_draw(&equip, 0)?;
     equip.shop.take().unwrap();
-    assert!(from_shop == fixture.field_draw(&art, &equip, 0)?);
+    assert!(from_shop == art.field_draw(&equip, 0)?);
     // The merchant owns this return. Never mount or run a mod's Main.
     let child = equip.menu.as_mut().unwrap();
     for input in test_support::inputs(&[Cancel, Cancel], 24) {

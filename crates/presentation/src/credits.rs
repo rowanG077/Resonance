@@ -1,6 +1,7 @@
 //! Prepared credit pages scroll against the music clock while the field waits.
 use super::*;
 use crate::audio_output::{Player, Sink};
+use resonance_audio::playback::{ChannelCount, Decodable, SOURCE_RATE, SampleRate, Source};
 use resonance_content::{
     HEIGHT, WIDTH,
     credits::{Manifest, Operation},
@@ -9,7 +10,6 @@ use resonance_content::{
 use resonance_events::session_screen::{Request, Target};
 use resonance_game::clock::UPDATE_HZ;
 use resonance_media::{Mpeg1, VideoFrame, VideoStream};
-use resonance_playback::{ChannelCount, Decodable, SOURCE_RATE, SampleRate, Source};
 use std::{collections::VecDeque, sync::Arc};
 
 const UI_DEPTH: f32 = 500.;
@@ -143,11 +143,11 @@ impl Prepared {
                 },
                 material: match i {
                     0 => black.clone(),
-                    1 => field.surfaces[FONT_ATLAS].clone(),
+                    1 => field.dialogue.surfaces[FONT_ATLAS].clone(),
                     _ => surfaces[i - 2].clone(),
                 },
             })
-            .filter(|draw| !draw.batch.indices.is_empty())
+            .filter(|draw| !draw.batch.is_empty())
             .collect();
         Artwork {
             manifest,

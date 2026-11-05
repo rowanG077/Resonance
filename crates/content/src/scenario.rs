@@ -36,9 +36,7 @@ fn compile(
     );
     let mut definitions = Definitions::from_sources(sources)?;
     for descriptor in &crate::resources::registry()?.0.descriptors {
-        if let (Some(family), crate::resources::Pattern::Resource { root, .. }) =
-            (descriptor.family, &descriptor.pattern)
-        {
+        if let crate::resources::Pattern::Resource { family, root, .. } = descriptor.pattern {
             definitions.register_asset_root(family, root);
         }
     }

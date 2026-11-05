@@ -1,18 +1,5 @@
-use serde::{Deserialize, Serialize};
-
 /// Actor category matched by species-specific weapon bonuses.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum Species {
     #[default]
     Unknown,
@@ -31,20 +18,7 @@ pub enum Species {
 }
 
 /// Size affects formation spacing, Cyclone resistance and encounter framing.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Size {
     Small,
     #[default]
@@ -69,18 +43,7 @@ impl Size {
 }
 
 /// Vertical hit response, separate from the actor's visual size or body mass.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum RecoilWeight {
     #[default]
     Normal,

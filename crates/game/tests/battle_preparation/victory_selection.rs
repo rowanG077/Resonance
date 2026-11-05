@@ -1,9 +1,7 @@
 use super::*;
 use resonance_battle::{ActorAvailability, ActorSet, BattleResult, Cue};
 use resonance_content::{arte, diagnostics::Diagnostics};
-use resonance_events::{battle::DefeatPolicy, party::Party};
 use resonance_game::battle::{
-    encounter::PrepareOptions,
     lifecycle::{self, victory_selection},
     party::Character,
     results,
@@ -24,39 +22,23 @@ impl results::Presentation for Display {
 #[test]
 #[ignore = "requires prepared battle and audio assets; no devices"]
 fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()> {
-    let (retained, data, menus) = super::installed_session()?;
-    let data = Arc::new(data);
-    let catalogue: Arc<arte::Catalogue> = Arc::new(arte::Catalogue::load(&retained)?);
-    let mut party = Party::new(&data, Default::default())?;
-    let raine_key =
-        native_key::<resonance_content::characters::Entry>(&retained, Character::Raine as u32)?;
-    party.formation = vec![
-        raine_key.clone(),
-        native_key::<resonance_content::characters::Entry>(&retained, Character::Sheena as u32)?,
-    ];
-    party.field_leader = Some(raine_key.clone());
+    let fixture = ColdEncounter::load()?;
+    let catalogue = Arc::new(arte::Catalogue::load(&fixture.files)?);
+    let mut party = fixture.party(&[Character::Raine.raw(), Character::Sheena.raw()])?;
     party.settings.battle_controls = [2; 4];
     for member in &mut party.members {
         member.disabled_techniques = member.techniques.clone();
     }
-    let raine = party
-        .members
-        .iter()
-        .position(|member| member.character == raine_key)
-        .context("missing Raine")?;
+    let raine = formation_index(&party, 0)?;
     party.members[raine].hp = 0;
-    party.validate(&data)?;
-    let (_assets, prepared) = prepare_encounter(
-        &retained,
-        &menus,
-        &data,
-        &party,
-        opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
-        PrepareOptions {
-            victory_story_flags: [true, true],
-            ..opening_options(&retained, 4)?
-        },
-    )?;
+    party.validate(&fixture.session)?;
+    let options = PrepareOptions {
+        victory_story_flags: [true, true],
+        ..opening_options(&fixture.files, 4)?
+    };
+    let (_, prepared) = fixture.prepare_with(&party, 1, DefeatPolicy::GameOver, options)?;
+    let data = Arc::new(fixture.session);
+    let menus = fixture.menus;
 
     let group = victory_selection::VictoryGroupId(2); // Raine's fallen-companion dialogue.
     let expected = prepared
@@ -79,15 +61,7 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
             actor.hp = 0;
         }
     }
-    let mut live = resonance_battle::PreparedBattle::new(
-        (actors)
-            .into_iter()
-            .map(|actor| (actor, Default::default()))
-            .collect(),
-        Default::default(),
-        1,
-    )?
-    .finish()?;
+    let mut live = stage(actors)?.finish()?;
     let diagnostics = Diagnostics::new(true);
     live.set_diagnostics(diagnostics.clone());
     assert_eq!(live.recognize_result(), Some(BattleResult::Victory));
@@ -105,7 +79,7 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
         context
             .party
             .iter()
-            .any(|member| member.character == raine_key && member.dead)
+            .any(|member| member.character == party.formation[0] && member.dead)
     );
     let mut draws = [0, 1].into_iter();
     let selection = victory_selection::select(&context, || draws.next().unwrap());

@@ -16,8 +16,7 @@ pub const ACTORS: &str = "bindings/world-actors.jsonc";
 pub const MARKERS: &str = "bindings/world-markers.jsonc";
 pub const LOCATIONS: &str = "bindings/world-locations.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
@@ -33,58 +32,40 @@ pub struct Definition {
     pub dust: [String; 4],
     pub skies: [ModelKey; 2],
     pub sky_fog_colors: [[u8; 3]; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rheairds_item: Option<crate::items::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Continent {
     /// Row-major positions retain their native travel/collision identity.
     pub terrain: Vec<Tile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Tile {
     pub column: u8,
     pub row: u8,
     pub base: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Terrain {
     #[asset_schema(as = "crate::media::links::MeshFile")]
     pub collision: String,
     pub parts: Vec<crate::ScenePart>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Model {
     pub parts: Vec<crate::ScenePart>,
     /// A selected body may declare a separate seated flight pose and rig.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rider: Option<ModelKey>,
     #[serde(default, skip_serializing_if = "MarkerPresentation::is_plain")]
     pub marker_presentation: MarkerPresentation,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum MarkerPresentation {
     #[default]
     Plain,
@@ -100,9 +81,7 @@ impl MarkerPresentation {
 pub type ModelKey = crate::resources::Key<Model>;
 
 impl crate::resources::Resource for Model {
-    const FAMILY: &'static str = "world_model";
-    const ROOT: &'static str = "world/models";
-    const ENTRY: &'static str = "model.jsonc";
+    resource_paths!("world_model", "world/models", "model.jsonc");
 
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -158,9 +137,7 @@ impl Definition {
 }
 
 impl crate::resources::Resource for Definition {
-    const FAMILY: &'static str = "world";
-    const ROOT: &'static str = "world";
-    const ENTRY: &'static str = "world.jsonc";
+    resource_paths!("world", "world");
     fn validate(&self) -> Result<()> {
         self.validate()
     }

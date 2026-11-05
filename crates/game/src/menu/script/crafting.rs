@@ -13,9 +13,6 @@ menu_enum!(
         InventoryFull
     }
 );
-const RECIPE: Type = record!("game::crafting::Recipe", result, ingredients, status: RESULT);
-
-const INGREDIENT: Type = record!("game::crafting::Ingredient", id, required);
 
 impl<'a> ServiceView<'a> {
     fn crafting_recipe(
@@ -38,29 +35,33 @@ impl<'a> ServiceView<'a> {
 }
 
 menu_reads! {
-    crafting::recipe(row) -> RECIPE => |h, a| {
-        let (resources, recipe, status) = h.service_view()?.crafting_recipe(a[0])?;
-        let item = resources.data.item_ui_handle(&recipe.result).map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![item.into(), number(recipe.ingredients.len())?, status as i32]))
+    crafting::recipe(row) => |h| {
+        let (resources, recipe, status) = h.service_view()?.crafting_recipe(row)?;
+        let item = resources.data.item_ui_handle(&recipe.result).script()?;
+    } -> Recipe {
+        result = item,
+        ingredients = number(recipe.ingredients.len())?,
+        status: RESULT = status as i32,
     };
-    crafting::ingredient(row, index) -> INGREDIENT => |h, a| {
-        let (resources, recipe, _) = h.service_view()?.crafting_recipe(a[0])?;
-        let (key, &count) = recipe.ingredients.iter().nth(a[1] as usize)
+    crafting::ingredient(row, index: usize) => |h| {
+        let (resources, recipe, _) = h.service_view()?.crafting_recipe(row)?;
+        let (key, &count) = recipe.ingredients.iter().nth(index)
             .ok_or("unknown crafting ingredient")?;
-        let id = resources.data.item_ui_handle(key).map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![id.into(), count.into()]))
+        let id = resources.data.item_ui_handle(key).script()?;
+    } -> Ingredient {
+        id, required = count,
     };
 }
 
 menu_api! {
-    crafting::craft(row) -> RESULT => |h, a| {
+    crafting::craft(row) -> RESULT => |h| {
         h.require_writable()?;
-        let (_, _, status) = h.service_view()?.crafting_recipe(a[0])?;
+        let (_, _, status) = h.service_view()?.crafting_recipe(row)?;
         if matches!(h.menu.scripts.field_request, Request::Craft(_)) {
             return Err("multiple crafting requests in one tick".into());
         }
         if status == Check::Ready {
-            h.menu.scripts.field_request = Request::Craft(a[0] as usize);
+            h.menu.scripts.field_request = Request::Craft(row as usize);
         }
         scalar(status as i32)
     };

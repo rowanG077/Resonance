@@ -7,8 +7,7 @@ use crate::{
 
 pub const PATH: &str = "fields/settings.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Settings {
     pub effects: FieldEffects,
     pub blink: BlinkCycle,
@@ -22,10 +21,7 @@ pub struct Settings {
     pub environment: EnvironmentDefaults,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default, PartialEq, Eq)]
 pub struct SavePointText {
     pub tutorial: SystemText,
     pub unlock: SystemText,

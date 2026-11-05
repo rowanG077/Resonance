@@ -1,18 +1,15 @@
 //! Converted catalogue models shared by item viewers.
 use crate::ScenePart;
-use serde::{Deserialize, Serialize};
 
 pub type Key = crate::resources::Key<ModelPreview>;
 impl crate::resources::Resource for ModelPreview {
-    const FAMILY: &'static str = "preview_model";
-    const ROOT: &'static str = "models/previews";
-    const ENTRY: &'static str = "model.jsonc";
+    resource_paths!("preview_model", "models/previews", "model.jsonc");
     fn validate(&self) -> anyhow::Result<()> {
         self.validate_definition()
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct ModelPreview {
     #[serde(
         default = "crate::defaults::unit",
@@ -26,7 +23,6 @@ pub struct ModelPreview {
     /// Hide geometry on attachment anchors without hiding their children.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_geometry: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behavior: Option<crate::model_behavior::ModelBehaviorBinding>,
 }
 
@@ -34,15 +30,13 @@ pub mod document;
 #[cfg(test)]
 mod metadata_tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct PreviewPart {
     #[serde(flatten)]
     pub scene: ScenePart,
     /// Animation resource slot to preview; None preserves the model's bind pose.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<u16>,
     /// None shares the root transform; otherwise follows this primary-model bone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_to: Option<String>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub additive: bool,
@@ -112,7 +106,7 @@ impl ModelPreview {
         self.validate_definition()?;
         let bones = &self.parts[0].scene.bone_names;
         for part in &self.parts {
-            part.scene.validate(|_| true)?;
+            part.scene.validate_bindings()?;
             anyhow::ensure!(
                 part.attached_to
                     .as_ref()

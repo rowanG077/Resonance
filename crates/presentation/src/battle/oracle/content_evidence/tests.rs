@@ -168,9 +168,9 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
         serde_json::to_value(&expected.definition)?
     );
     assert_eq!(actual.actions.len(), expected.actions.len());
-    for (key, action) in &expected.actions {
+    for (key, action) in expected.actions.iter() {
         assert_eq!(
-            serde_json::to_value(&actual.actions[key])?,
+            serde_json::to_value(actual.actions.get(key)?)?,
             serde_json::to_value(action)?
         );
     }
@@ -179,7 +179,9 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
             .execution
             .as_ref()
             .and_then(|choice| choice.action())
-            .and_then(|key| expected.actions[key].enemy());
+            .map(|key| expected.actions.get(key))
+            .transpose()?
+            .and_then(action::Definition::enemy);
         assert_eq!(
             serde_json::to_value(actual.track(index)?)?,
             serde_json::to_value(track)?

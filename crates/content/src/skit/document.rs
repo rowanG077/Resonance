@@ -15,8 +15,7 @@ pub mod portraits;
 #[cfg(test)]
 mod tests;
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
@@ -26,19 +25,15 @@ pub struct Definition {
     pub allow_skip: bool,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub order: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_order: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification: Option<Availability>,
     #[serde(default, skip_serializing_if = "Media::is_empty")]
     pub media: Media,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Availability {
     pub trigger: SkitTrigger,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story: Option<[i32; 2]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub party: Vec<crate::characters::Key>,
@@ -48,8 +43,7 @@ pub struct Availability {
     pub condition: Condition,
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default)]
 pub enum Location {
     #[default]
     Anywhere,
@@ -68,7 +62,7 @@ impl Location {
     }
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Default, Serialize, Deserialize)]
+#[symphonia_script::asset(omit_none, Default)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
     #[default]
@@ -93,14 +87,12 @@ pub enum Condition {
     Terrain(crate::overworld::Terrain),
     Range {
         value: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         min: Option<i64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<i64>,
     },
 }
 
-#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
+#[symphonia_script::asset]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Value {
     StoryProgress,
@@ -161,9 +153,7 @@ impl Condition {
 }
 
 impl Resource for Definition {
-    const FAMILY: &'static str = "skit";
-    const ROOT: &'static str = "skits";
-    const ENTRY: &'static str = "skit.jsonc";
+    resource_paths!("skit", "skits");
     fn validate(&self) -> Result<()> {
         crate::validate_asset_path(&self.script)?;
         ensure!(
@@ -202,8 +192,7 @@ impl Resource for Definition {
     }
 }
 
-#[derive(symphonia_script::AssetSchema, Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Media {
     #[serde(default = "normal_speed", skip_serializing_if = "is_normal_speed")]
     pub speed: f64,

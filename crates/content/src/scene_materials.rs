@@ -3,47 +3,90 @@
 use crate::SceneMaterial;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub(crate) struct Binding {
-    meshes: Vec<u32>,
-    /// Omitted when draw order equals the corresponding mesh index.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    draw_order: Vec<u32>,
-    #[serde(flatten)]
-    surface: SceneMaterial,
+// Keep each concrete Binding in its original module: its qualified name is
+// part of the asset script API, as are the two distinct mesh field types.
+macro_rules! material_binding {
+    ($mesh:ty, $field:ident: $surface:ty) => {
+        #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+        pub(super) struct Binding {
+            meshes: Vec<$mesh>,
+            /// Omitted when draw order equals the corresponding mesh index.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            draw_order: Vec<u32>,
+            #[serde(flatten)]
+            $field: $surface,
+        }
+
+        impl Binding {
+            /// Preserve the first occurrence of each surface. An authored empty
+            /// draw has no implicit order, even when the other draws use theirs.
+            fn group(
+                draws: impl Iterator<Item = ($mesh, u32, $surface)>,
+                implicit: impl Fn(u32) -> $mesh,
+            ) -> Vec<Self> {
+                let mut groups = Vec::<Self>::new();
+                for (mesh, order, surface) in draws {
+                    let group = match groups.iter().position(|row| row.$field == surface) {
+                        Some(index) => &mut groups[index],
+                        None => groups.push_mut(Self {
+                            meshes: Vec::new(),
+                            draw_order: Vec::new(),
+                            $field: surface,
+                        }),
+                    };
+                    group.meshes.push(mesh);
+                    group.draw_order.push(order);
+                }
+                for group in &mut groups {
+                    if group
+                        .draw_order
+                        .iter()
+                        .copied()
+                        .map(&implicit)
+                        .eq(group.meshes.iter().copied())
+                    {
+                        group.draw_order.clear();
+                    }
+                }
+                groups
+            }
+
+            fn assignments<E: Error>(
+                &self,
+                unit: &str,
+            ) -> Result<impl Iterator<Item = ($mesh, Option<u32>, &$surface)>, E> {
+                if self.meshes.is_empty()
+                    || (!self.draw_order.is_empty() && self.draw_order.len() != self.meshes.len())
+                {
+                    return Err(E::custom(format!(
+                        "material needs meshes and one draw order per {unit}"
+                    )));
+                }
+                Ok(self
+                    .meshes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &mesh)| (mesh, self.draw_order.get(i).copied(), &self.$field)))
+            }
+        }
+    };
 }
+pub(crate) use material_binding;
+material_binding!(u32, surface: SceneMaterial);
 
 pub fn serialize<S: Serializer>(
     materials: &[SceneMaterial],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let mut bindings = Wire::new();
-    for (mesh, material) in materials.iter().enumerate() {
-        let surface = material.clone().with_draw_order(0);
-        let index = bindings
-            .iter()
-            .position(|binding| binding.surface == surface);
-        let binding = if let Some(index) = index {
-            &mut bindings[index]
-        } else {
-            bindings.push(Binding {
-                meshes: Vec::new(),
-                draw_order: Vec::new(),
-                surface,
-            });
-            bindings.last_mut().unwrap()
-        };
-        binding
-            .meshes
-            .push(u32::try_from(mesh).map_err(serde::ser::Error::custom)?);
-        binding.draw_order.push(material.draw_order);
-    }
-    for binding in &mut bindings {
-        if binding.draw_order == binding.meshes {
-            binding.draw_order.clear();
-        }
-    }
-    bindings.serialize(serializer)
+    u32::try_from(materials.len().saturating_sub(1)).map_err(serde::ser::Error::custom)?;
+    let draws = materials.iter().enumerate().map(|(mesh, material)| {
+        (
+            mesh as u32,
+            material.draw_order,
+            material.clone().with_draw_order(0),
+        )
+    });
+    Binding::group(draws, std::convert::identity).serialize(serializer)
 }
 
 pub fn deserialize<'de, D: Deserializer<'de>>(
@@ -55,14 +98,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(
     let count = bindings.iter().map(|binding| binding.meshes.len()).sum();
     let mut materials = vec![None; count];
     for binding in bindings {
-        if binding.meshes.is_empty()
-            || (!binding.draw_order.is_empty() && binding.draw_order.len() != binding.meshes.len())
-        {
-            return Err(D::Error::custom(
-                "material needs meshes and one draw order per mesh",
-            ));
-        }
-        for (index, mesh) in binding.meshes.into_iter().enumerate() {
+        for (mesh, order, surface) in binding.assignments::<D::Error>("mesh")? {
             let target = materials.get_mut(mesh as usize).ok_or_else(|| {
                 D::Error::custom("material mesh assignments must cover 0..mesh_count")
             })?;
@@ -71,12 +107,7 @@ pub fn deserialize<'de, D: Deserializer<'de>>(
                     "mesh has more than one material assignment",
                 ));
             }
-            *target = Some(
-                binding
-                    .surface
-                    .clone()
-                    .with_draw_order(binding.draw_order.get(index).copied().unwrap_or(mesh)),
-            );
+            *target = Some(surface.clone().with_draw_order(order.unwrap_or(mesh)));
         }
     }
     materials

@@ -10,11 +10,10 @@ preparation-trace = []
 
 [dependencies]
 resonance-battle.workspace = true
-resonance-simulation-memory.workspace = true
-resonance-model-behavior.workspace = true
-resonance-playback.workspace = true
-resonance-audio-device.workspace = true
 bevy.workspace = true
+# Request Wayland on the window backend alone. Bevy's umbrella feature
+# also resolves the optional clipboard stack.
+bevy_winit = { version = "=0.20.1", default-features = false, features = ["wayland"] }
 # Enable the native graphics backends; discovery uses wgpu directly.
 wgpu = { version = "=30.0.1", default-features = false, features = ["dx12", "metal", "vulkan"] }
 raw-window-handle.workspace = true
@@ -30,7 +29,7 @@ time = { workspace = true, features = ["local-offset"] }
 resonance-events.workspace = true
 sha2.workspace = true
 resonance-media.workspace = true
-resonance-audio.workspace = true
+resonance-audio = { workspace = true, features = ["device"] }
 hound = "3.5"
 image.workspace = true
 base64 = "0.23"

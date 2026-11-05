@@ -265,10 +265,9 @@ mod tests {
     #[test]
     #[ignore = "requires a graphics adapter with encoder timestamps; no window or audio"]
     fn headless_timestamp_queries_complete() {
-        let mut app = App::new();
-        app.add_plugins(crate::test_support::render_plugins_with_features(
+        let mut app = crate::test_support::gpu::app(
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
-        ));
+        );
         // Exercise query submission and asynchronous readback without a scene.
         install(&mut app);
         crate::test_support::finish_app(&mut app).unwrap();

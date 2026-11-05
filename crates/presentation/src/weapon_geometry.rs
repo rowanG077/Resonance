@@ -1,16 +1,22 @@
-//! Shared triangle ribbons for weapon trails and kendama strings.
+//! Shared triangles for battle particles, weapon trails and kendama strings.
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology, prelude::*};
 
 #[derive(Default)]
 pub(crate) struct Vertices {
-    positions: Vec<[f32; 3]>,
-    normals: Vec<[f32; 3]>,
-    colors: Vec<[f32; 4]>,
-    uv: Vec<[f32; 2]>,
+    pub(crate) positions: Vec<[f32; 3]>,
+    pub(crate) normals: Vec<[f32; 3]>,
+    pub(crate) colors: Vec<[f32; 4]>,
+    pub(crate) uv: Vec<[f32; 2]>,
 }
 impl Vertices {
     pub(crate) fn is_empty(&self) -> bool {
         self.positions.is_empty()
+    }
+    pub(crate) fn clear(&mut self) {
+        self.positions.clear();
+        self.normals.clear();
+        self.colors.clear();
+        self.uv.clear();
     }
     pub(crate) fn quad(&mut self, positions: [Vec3; 4], uv: [[f32; 2]; 4], colors: [[f32; 4]; 4]) {
         // Two triangles form one ribbon segment.

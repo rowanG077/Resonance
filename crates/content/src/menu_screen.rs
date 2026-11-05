@@ -71,9 +71,7 @@ impl std::borrow::Borrow<str> for Key {
 }
 
 impl Resource for Screen {
-    const FAMILY: &'static str = "menu-screen";
-    const ROOT: &'static str = "menus";
-    const ENTRY: &'static str = "screen.jsonc";
+    resource_paths!("menu-screen", "menus", "screen.jsonc");
 
     fn validate(&self) -> Result<()> {
         let valid_label = |text: &str, limit| {

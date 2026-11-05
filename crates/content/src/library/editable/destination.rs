@@ -155,120 +155,83 @@ fn check_order(asset: &Asset, start: usize) -> Result<()> {
 
 #[test]
 fn composed_exports_must_load_after_their_edits() -> Result<()> {
-    use crate::library::tests::Fixture;
+    use crate::library::tests::{Destination::*, Fixture};
     use serde_json::json;
 
     let f = Fixture::new();
-    let root = f.0.path();
-    let base = root.join("base");
-    let directory = root.join("mods");
-    for name in ["000100-early", "000200-fee", "000300-late"] {
-        init_mod(&directory.join(name))?;
-    }
+    let directory = f.path("mods");
+    let fee = "mods/000200-fee";
+    let late = "mods/000300-late";
+    let [early, middle, last] = f.packages(["mods/000100-early", fee, late])?;
     let apple = "items/apple/item.jsonc";
     let berry = "items/berry/item.jsonc";
     let pear = "items/pear/item.jsonc";
-    for path in [apple, berry, pear] {
-        f.publish(
-            "base",
-            path,
-            json!({"category":"gel","price":50,"text":{"name":"Fruit"}}),
-        );
-    }
-    f.write(
-        "mods/000200-fee/overlay.sym",
-        br#"script assets; use assets::Library;
-        pub fn patch(original: Library) -> Library {
-            let mut library = original;
-            library.items["items/apple"].price = original.items["items/apple"].price + 10;
-            library.items["items/berry"].price = library.items["items/apple"].price;
-            return library;
-        }"#,
-    );
     let french = format!("localization/french/{apple}");
-    f.publish("base", &french, json!({"/text/name":"Pomme"}));
-    f.publish(
-        "mods/000200-fee",
-        "items/lime/item.jsonc",
-        json!({"category":"gel","price":20,"text":{"name":"Lime"}}),
-    );
     let lime = "localization/french/items/lime/item.jsonc";
-    f.publish("mods/000200-fee", lime, json!({"/text/name":"Citron"}));
-    let mods = discover_mods(&directory)?;
-    let item = Asset::open(&base, &mods, apple)?;
-    assert!(item.destination(&directory).is_err());
-    let nested = mods[0].join("custom");
-    fs::create_dir(&nested)?;
-    assert!(item.destination(&nested).is_err());
-    let late_owner = Asset::open(&base, &mods, lime)?;
-    assert!(late_owner.destination(&mods[0]).is_err());
-    late_owner.destination(&mods[2])?;
-    // The sparse translation contains only the name and is safe before the fee.
-    let translated = Asset::open(&base, &mods, &french)?;
-    assert_eq!(translated.destination(&mods[0])?, mods[0].join(&french));
-    for target in &mods[..2] {
-        let error = item.destination(target).unwrap_err();
-        assert!(error.to_string().contains("overlay.sym"), "{error}");
+    let fruit = |price| json!({"category":"gel","price":price,"text":{"name":"Fruit"}});
+    for path in [apple, berry, pear] {
+        f.publish("base", path, fruit(50));
     }
-    assert_eq!(item.destination(&mods[2])?, mods[2].join(apple));
-    init_mod(&root.join("new"))?;
-    assert_eq!(
-        item.destination(&root.join("new"))?,
-        root.join("new").join(apple)
+    f.publish("base", &french, json!({"/text/name":"Pomme"}));
+    f.documents(
+        fee,
+        json!({
+            "items/lime/item.jsonc": {"category":"gel","price":20,"text":{"name":"Lime"}},
+            (lime): {"/text/name":"Citron"}
+        }),
     );
-    let other = Asset::open(&base, &mods, pear)?;
-    assert_eq!(other.destination(&mods[1])?, mods[1].join(pear));
+    f.overlay(
+        fee,
+        r#"
+        library.items["items/apple"].price = original.items["items/apple"].price + 10;
+        library.items["items/berry"].price = library.items["items/apple"].price;
+    "#,
+    );
+    let mods = discover_mods(&directory)?;
+    let nested = early.join("custom");
+    fs::create_dir(&nested)?;
+    let [new] = f.packages(["new"])?;
+    f.destinations(
+        &mods,
+        apple,
+        &[
+            Reject(&directory),
+            Reject(&nested),
+            Conflict(&early, "overlay.sym"),
+            Conflict(&middle, "overlay.sym"),
+            Write(&last, apple),
+            Write(&new, apple),
+        ],
+    )?;
+    f.destinations(&mods, lime, &[Reject(&early), Write(&last, lime)])?;
+    // The sparse translation contains only the name and is safe before the fee.
+    f.destinations(&mods, &french, &[Write(&early, &french)])?;
+    f.destinations(&mods, pear, &[Write(&middle, pear)])?;
 
     // Exporting Apple's final price before the fee would raise Berry to 110.
     f.publish(
-        "mods/000300-late",
+        late,
         &format!("localization/english/{apple}"),
         json!({"/price":100}),
     );
-    let localized = Asset::open(&base, &mods, apple)?;
-    let error = localized.destination(&mods[0]).unwrap_err();
-    assert!(
-        error.to_string().contains("localization/english"),
-        "{error}"
+    let localized = [Conflict(&early, "localization/english")];
+    f.destinations(&mods, apple, &localized)?;
+    // The same constraint applies to a property the overlay only reads.
+    f.overlay(
+        fee,
+        r#"library.items["items/berry"].price = original.items["items/apple"].price;"#,
     );
-    // Overlays can also read a property without ever writing it.
-    f.write(
-        "mods/000200-fee/overlay.sym",
-        br#"script assets; use assets::Library;
-        pub fn patch(original: Library) -> Library {
-            let mut library = original;
-            library.items["items/berry"].price = original.items["items/apple"].price;
-            return library;
-        }"#,
-    );
-    let localized = Asset::open(&base, &mods, apple)?;
-    let error = localized.destination(&mods[0]).unwrap_err();
-    assert!(
-        error.to_string().contains("localization/english"),
-        "{error}"
-    );
+    f.destinations(&mods, apple, &localized)?;
 
-    f.write(
-        "mods/000300-late/items/berry/item.patch.sym",
-        br#"script assets; use assets::Item;
-        pub fn patch(original: Item) -> Item {
-            let mut item = original;
-            item.price = original.price + 10;
-            return item;
-        }"#,
+    f.patch(
+        late,
+        "items/berry/item.patch.sym",
+        "Item",
+        "let mut item = original; item.price = original.price + 10; return item;",
     );
-    let patched = Asset::open(&base, &mods, berry)?;
-    let error = patched.destination(&mods[1]).unwrap_err();
-    assert!(error.to_string().contains("item.patch.sym"), "{error}");
-
-    f.publish(
-        "mods/000300-late",
-        apple,
-        json!({"category":"gel","price":100,"text":{"name":"Fruit"}}),
-    );
-    let replaced = Asset::open(&base, &mods, apple)?;
-    let error = replaced.destination(&mods[0]).unwrap_err();
-    assert!(error.to_string().contains("mod late"), "{error}");
-    assert!(!mods[0].join(apple).exists());
+    f.destinations(&mods, berry, &[Conflict(&middle, "item.patch.sym")])?;
+    f.publish(late, apple, fruit(100));
+    f.destinations(&mods, apple, &[Conflict(&early, "mod late")])?;
+    assert!(!early.join(apple).exists());
     Ok(())
 }

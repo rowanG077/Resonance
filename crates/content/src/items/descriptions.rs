@@ -1,16 +1,16 @@
 use super::*;
+use serde::Deserialize;
 
 /// Most descriptions are plain strings; only a description that suppresses
 /// another needs an object. Text stays independently diagnosable.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum Description {
     Suppressing(SuppressingDescription),
     Text(Value),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct SuppressingDescription {
     pub text: Value,
     pub suppresses: Vec<DescriptionKey>,

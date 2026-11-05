@@ -6,12 +6,10 @@ use resonance_battle::BattleClock;
 fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
     use std::collections::BTreeSet;
 
-    let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     let mut party = fixture.party_without_skills(&[1, 2, 3], [1, 1, 1, 0])?;
     for (slot, item) in [(0, 155), (1, 171), (2, 175)] {
-        let index = party
-            .member_index(&party.formation[slot])
-            .map_err(anyhow::Error::msg)?;
+        let index = formation_index(&party, slot)?;
         party.members[index].equipment = native_slots(&fixture.files, [item, 0, 0, 0, 0, 0])?;
     }
     party

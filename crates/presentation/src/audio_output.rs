@@ -2,8 +2,10 @@
 //! one worker. Bevy's audio-device plugin is never installed.
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
-use resonance_playback::Decodable;
-use resonance_playback::{Control, Handle as PlaybackHandle, Mixer, Output, Suspended, Worker};
+use resonance_audio::playback::Decodable;
+use resonance_audio::playback::{
+    Control, Handle as PlaybackHandle, Mixer, Output, Suspended, Worker,
+};
 use std::{
     sync::{
         Arc,
@@ -52,11 +54,11 @@ impl Drop for Sink {
 }
 // CPAL's platform stream need not be Sync. It belongs to Bevy's main thread.
 pub(super) struct Device {
-    stream: Option<resonance_audio_device::Stream>,
+    stream: Option<resonance_audio::playback::device::Stream>,
     clocked_sink: Option<ClockedSink>,
     worker: Option<Worker>,
     suspended: Option<Suspended>,
-    pending_device: Option<resonance_audio_device::Device>,
+    pending_device: Option<resonance_audio::playback::device::Device>,
     retry: Instant,
     resume_game: bool,
     recovering: bool,
@@ -87,7 +89,7 @@ pub(super) fn install_preview(app: &mut App) -> Result<Control> {
 
 fn open_device(silent: bool) -> Result<Device> {
     info!("Opening default audio output; silent={silent}");
-    let device = resonance_audio_device::Device::default_output()
+    let device = resonance_audio::playback::device::Device::default_output()
         .context("selecting default audio device")?;
     info!("Selected audio device: {:?}", device.description);
     let output = device.output();
@@ -128,7 +130,10 @@ fn open_device(silent: bool) -> Result<Device> {
 pub(super) fn install_offscreen(app: &mut App) -> Result<()> {
     const RATE: u32 = 48_000;
     const PERIOD: usize = 512;
-    let output = Output::new(Arc::new(resonance_playback::Clock::new(RATE)), PERIOD);
+    let output = Output::new(
+        Arc::new(resonance_audio::playback::Clock::new(RATE)),
+        PERIOD,
+    );
     let (control, mixer) = Mixer::new(output.clock.clone());
     let converter = resonance_media::output::Resampler::new(RATE)?;
     let worker = Worker::start(mixer, Box::new(converter), output.clone())?;
@@ -172,7 +177,7 @@ impl ClockedSink {
         let thread = std::thread::Builder::new()
             .name("resonance-muted-clock".into())
             .spawn(move || {
-                let mut callback = resonance_playback::Callback::new(output, true);
+                let mut callback = resonance_audio::playback::Callback::new(output, true);
                 let mut samples = vec![0_f32; period * 2];
                 let start = Instant::now();
                 let mut frames = 0_u64;
@@ -216,10 +221,10 @@ pub(super) fn attach<T: Asset + Decodable + Clone>(
             .context("audio source asset missing")?
             .clone();
         let handle = control.play(paused, move || {
-            use resonance_playback::Source;
+            use resonance_audio::playback::Source;
             let source = asset.decoder();
             ensure!(
-                source.sample_rate().get() == resonance_playback::SOURCE_RATE
+                source.sample_rate().get() == resonance_audio::playback::SOURCE_RATE
                     && source.channels().get() == 2,
                 "source must be cooked to the native stereo mix rate"
             );
@@ -256,7 +261,7 @@ impl Device {
         if self.recovering {
             if self.suspended.is_some() && self.retry.elapsed() >= Duration::from_secs(1) {
                 self.retry = Instant::now();
-                if let Ok(device) = resonance_audio_device::Device::default_output() {
+                if let Ok(device) = resonance_audio::playback::device::Device::default_output() {
                     let converter =
                         resonance_media::output::Resampler::new(device.description.rate)?;
                     let (worker, output) = self.suspended.take().unwrap().resume(
@@ -347,12 +352,13 @@ mod tests {
             Some(0.5)
         }
     }
-    impl resonance_playback::Source for Constant {
-        fn channels(&self) -> resonance_playback::ChannelCount {
-            resonance_playback::ChannelCount::new(2).unwrap()
+    impl resonance_audio::playback::Source for Constant {
+        fn channels(&self) -> resonance_audio::playback::ChannelCount {
+            resonance_audio::playback::ChannelCount::new(2).unwrap()
         }
-        fn sample_rate(&self) -> resonance_playback::SampleRate {
-            resonance_playback::SampleRate::new(resonance_playback::SOURCE_RATE).unwrap()
+        fn sample_rate(&self) -> resonance_audio::playback::SampleRate {
+            resonance_audio::playback::SampleRate::new(resonance_audio::playback::SOURCE_RATE)
+                .unwrap()
         }
     }
 

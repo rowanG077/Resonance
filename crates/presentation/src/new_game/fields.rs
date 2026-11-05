@@ -303,9 +303,11 @@ impl FieldPackage {
         Ok((field, restored))
     }
 
-    pub fn transition(&self, previous: &FieldSession) -> Result<FieldSession> {
-        let request = previous
-            .events
+    pub(super) fn destination<'a>(
+        &self,
+        events: &'a resonance_events::EventRuntime,
+    ) -> Result<&'a resonance_events::FieldTransition> {
+        let request = events
             .world
             .field_transition
             .as_ref()
@@ -314,6 +316,11 @@ impl FieldPackage {
             self.assets.key == request.map,
             "prepared field differs from the requested destination"
         );
+        Ok(request)
+    }
+
+    pub fn transition(&self, previous: &FieldSession) -> Result<FieldSession> {
+        let request = self.destination(&previous.events)?;
         let resources = previous.events.resources();
         let mut field = self.enter(FieldEntry {
             allow_incomplete_scripts: previous.allow_incomplete_scripts,
@@ -352,23 +359,25 @@ impl FieldPackage {
 }
 
 pub(crate) struct ScriptResources<'a, R> {
-    namespace: resonance_content::library::Library,
+    namespace: &'a resonance_content::library::Library,
     text: Option<&'a GameText>,
     pub(crate) assets: Vec<symphonia_script::authored::AssetReference>,
     read: R,
-    font: Option<resonance_content::font::BitmapFont>,
+    font: Option<&'a resonance_content::font::BitmapFont>,
+    checked_substitutions: Vec<symphonia_script::authored::Type>,
 }
 impl<'a, R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<'a, R> {
     pub(crate) fn new(
-        namespace: &resonance_content::library::Library,
+        namespace: &'a resonance_content::library::Library,
         text: Option<&'a GameText>,
         read: R,
     ) -> Self {
         Self {
-            namespace: namespace.clone(),
+            namespace,
             text,
             read,
             font: None,
+            checked_substitutions: Vec::new(),
             assets: Vec::new(),
         }
     }
@@ -382,19 +391,21 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
         path: &str,
     ) -> Result<symphonia_script::authored::AssetReference> {
         let reference = self.namespace.asset_reference(kind, path)?;
-        let path = self
-            .namespace
-            .resource_entry(&reference.family, &reference.key)?;
-        (self.read)(&path)?;
         if !self.assets.contains(&reference) {
+            let entry = self
+                .namespace
+                .resource_entry(&reference.family, &reference.key)?;
+            (self.read)(&entry)?;
             self.assets.push(reference.clone());
         }
         Ok(reference)
     }
     fn message(&mut self, text: &str) -> Result<()> {
-        if self.font.is_none() {
+        let font = if let Some(font) = self.font {
+            font
+        } else {
             let (_, font) =
-                resonance_content::font::DialogueArt::select(&self.namespace, &mut self.read)?;
+                resonance_content::font::DialogueArt::select(self.namespace, &mut self.read)?;
             // The font grid uses logical coordinates even for a higher-resolution atlas.
             crate::texture::decode(
                 &font.texture,
@@ -402,42 +413,46 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
                 bevy::image::CompressedImageFormats::all(),
                 (self.read)(&font.texture)?.to_vec(),
             )?;
-            self.font = Some(font.clone());
-        }
-        self.font
-            .as_ref()
-            .unwrap()
-            .validate_message(text, resonance_content::font::Spacing::Font)
+            self.font = Some(font);
+            font
+        };
+        font.validate_message(text, resonance_content::font::Spacing::Font)
     }
     fn substitution(&mut self, ty: symphonia_script::authored::Type) -> Result<()> {
         use symphonia_script::authored::{TextReferenceKind, Type};
+        // The text and font are immutable throughout a capture. Validate every
+        // possible label once per type, even when many scripts reference it.
+        if self.checked_substitutions.contains(&ty) {
+            return Ok(());
+        }
         if ty == Type::I32 {
-            return self.message("0123456789-");
-        }
-        let text = self
-            .text
-            .context("message substitution requires game text")?;
-        match ty {
-            Type::TextReference {
-                kind: TextReferenceKind::Character,
-                ..
-            } => {
-                // Validate authored defaults here. ResourceLibrary::names
-                // resolves saved overrides with the currently selected font.
-                for name in text.characters.values() {
-                    self.message(name)?;
+            self.message("0123456789-")?;
+        } else {
+            let text = self
+                .text
+                .context("message substitution requires game text")?;
+            // ResourceLibrary::names resolves saved overrides at runtime.
+            match ty {
+                Type::TextReference {
+                    kind: TextReferenceKind::Character,
+                    ..
+                } => {
+                    for name in text.characters.values() {
+                        self.message(name)?;
+                    }
                 }
-            }
-            Type::TextReference {
-                kind: TextReferenceKind::Item,
-                ..
-            } => {
-                for name in text.items.values() {
-                    self.message(name)?;
+                Type::TextReference {
+                    kind: TextReferenceKind::Item,
+                    ..
+                } => {
+                    for name in text.items.values() {
+                        self.message(name)?;
+                    }
                 }
+                _ => anyhow::bail!("unsupported message substitution type {ty:?}"),
             }
-            _ => anyhow::bail!("unsupported message substitution type {ty:?}"),
         }
+        self.checked_substitutions.push(ty);
         Ok(())
     }
 }

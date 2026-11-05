@@ -29,17 +29,14 @@ pub(crate) fn render(
                 continue;
             }
             let layer = &cache.equipment[&root.item].layers[root.layer];
-            if layer.preview.scene.outline_color.is_some() {
+            if layer.art.spec.outline_color.is_some() {
                 continue;
             }
             let names = &layer.art.spec.bone_names;
             if !names.iter().any(|n| n == "SP_himo01") {
                 continue;
             }
-            let Some(binding) = &root.binding else {
-                continue;
-            };
-            let Some(chain) = binding.0.get(..10) else {
+            let Some(chain) = root.playback.binding.0.get(..10) else {
                 continue;
             };
             let mut data = Vertices::default();

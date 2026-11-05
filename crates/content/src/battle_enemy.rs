@@ -1,6 +1,6 @@
 //! Enemy gameplay inputs, available independently of body and attachment artwork.
 use crate::battle_martial::{ContactBurst, Landing, Launch, Seal, Shockwave};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
 pub mod document;
@@ -8,12 +8,10 @@ pub mod rules;
 
 /// Extra effects and releases for an enemy's physical arte. The attack itself
 /// owns the enemy's poses, contacts, captions and recovery.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Physical {
     /// Also supplies the default artwork for callback projectiles and presentation.
     pub arte: crate::arte::document::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
     /// Use this arte's skill artwork for the opening effect and melee hits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -27,13 +25,10 @@ pub struct Physical {
     pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launches: Vec<Launch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shockwaves: Vec<Shockwave>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_burst: Option<ContactBurst>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<Seal>,
 }
 
@@ -47,10 +42,7 @@ impl Physical {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum EntryRow {
     Random,
     Front,
@@ -58,8 +50,7 @@ pub enum EntryRow {
     Back,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum WeaponVisibility {
     Hidden,
     /// Hidden on even formation slots, visible on odd slots (starting at zero).
@@ -76,7 +67,7 @@ impl WeaponVisibility {
 }
 
 /// Optional opening shot and the final enemy's defeat hold.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Presentation<C = u8, A = crate::battle_voice::Sound, E = u16> {
@@ -88,7 +79,7 @@ pub struct Presentation<C = u8, A = crate::battle_voice::Sound, E = u16> {
 
 /// A one-time exchange after crossing a health threshold. The first branch
 /// whose required party members are present supplies the speaking order.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct HealthConversation<C = u8, A = crate::battle_voice::Sound> {
@@ -98,18 +89,7 @@ pub struct HealthConversation<C = u8, A = crate::battle_voice::Sound> {
     pub branches: Vec<ConversationBranch<C, A>>,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum ConversationTiming {
     /// Each line ducks other actors' voices and leaves a thirty-update pause.
     #[default]
@@ -118,7 +98,7 @@ pub enum ConversationTiming {
     Continuous,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct ConversationBranch<C = u8, A = crate::battle_voice::Sound> {
@@ -126,7 +106,7 @@ pub struct ConversationBranch<C = u8, A = crate::battle_voice::Sound> {
     pub lines: Vec<ConversationLine<C, A>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct ConversationLine<C = u8, A = crate::battle_voice::Sound> {
@@ -136,8 +116,7 @@ pub struct ConversationLine<C = u8, A = crate::battle_voice::Sound> {
 }
 
 /// An opening either holds for a voice or plays an authored entrance.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case)]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub enum Opening<C = u8, A = crate::battle_voice::Sound, E = u16> {
@@ -145,7 +124,7 @@ pub enum Opening<C = u8, A = crate::battle_voice::Sound, E = u16> {
     Entrance(Entrance<C, A, E>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
@@ -175,7 +154,7 @@ pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
     pub staging: Option<EntranceStaging<C, A>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct EntranceStaging<C = u8, A = crate::battle_voice::Sound> {
@@ -193,7 +172,7 @@ pub struct EntranceStaging<C = u8, A = crate::battle_voice::Sound> {
     pub shots: Vec<(u16, EntranceShot)>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct EntranceShot {
     pub party: bool,
     pub camera: EntranceCamera,
@@ -205,7 +184,7 @@ pub struct EntranceShot {
     pub vertical_step: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct EntranceFlash {
     pub tick: u16,
     pub color: [u8; 3],
@@ -213,7 +192,7 @@ pub struct EntranceFlash {
     pub hold: u8,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, Copy)]
 pub struct EntranceCamera {
     pub radius: f32,
     pub height_radius: f32,
@@ -222,15 +201,13 @@ pub struct EntranceCamera {
     pub focus_height_step: f32,
     pub yaw: f32,
     pub yaw_step: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximum_yaw: Option<f32>,
     pub elevation: f32,
     pub elevation_step: f32,
     pub minimum_elevation: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 #[derive(symphonia_script::TryMap)]
 pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16> {
     Height(f32),
@@ -291,7 +268,7 @@ pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16> {
 }
 
 /// An enemy projectile recipe and its contact response.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Projectile {
     pub definition: crate::battle_projectile::Projectile,
     pub recoil: u8,

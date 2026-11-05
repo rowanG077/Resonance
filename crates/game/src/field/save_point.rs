@@ -246,53 +246,63 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::tests::service_runtime;
+    use crate::field::tests::{empty_program, service_runtime, timeline};
     use resonance_events::{Actor, Animation, SavePoint, animation::slot};
-    use std::sync::Arc;
 
-    fn step(points: &mut SavePoints, events: &mut EventRuntime, control: bool, tick: u32) {
-        points.step(events, control).unwrap();
+    fn circle(player_x: f32, actor: i32, unlock_flag: Option<u16>) -> GameWorld {
+        let mut world = GameWorld::default();
+        world.controlled_actor = 1;
+        world.input_enabled = true;
+        world.actors.insert(1, Actor::new(0, [player_x, 0., 0.]));
+        world.save_points.push(SavePoint {
+            actor,
+            position: [0.; 3],
+            resource: 0,
+            born: 0,
+            active: unlock_flag.is_none(),
+            unlock_flag,
+            glow_scale: if unlock_flag.is_none() { 1. } else { 0.08 },
+        });
+        world
+    }
+
+    fn step(
+        points: &mut SavePoints,
+        events: &mut EventRuntime,
+        control: bool,
+        tick: u32,
+    ) -> Result<()> {
+        points.step(events, control)?;
         // Run a queued dialogue task; visual-only checks retain their explicit simulation clock.
         if points.busy(events) {
-            events.step().unwrap();
+            events.step()?;
         }
-        points.step_effects(events, tick).unwrap();
+        points.step_effects(events, tick)
     }
 
     #[test]
     fn circle_decelerates_on_departure_even_at_a_loop_boundary() {
-        let mut world = GameWorld::default();
+        let mut world = circle(81., 0, None);
         world.tick = 10;
-        world.controlled_actor = 1;
-        world.input_enabled = true;
         world.event_flags.insert(TUTORIAL_SEEN);
-        world.actors.insert(1, Actor::new(0, [81., 0., 0.]));
         let mut circle = Actor::new(0, [0.; 3]);
         let mut animation = Animation::new(0, slot::IDLE, 120, world.tick);
         animation.start_frame = 119.9;
         animation.rate = 0.22;
         circle.animation = Some(animation);
         world.actors.insert(0, circle);
-        world.save_points.push(SavePoint {
-            actor: 0,
-            position: [0.; 3],
-            resource: 0,
-            born: 0,
-            active: true,
-            unlock_flag: None,
-            glow_scale: 1.,
-        });
         let mut points = SavePoints::default();
-        let program = Arc::new(
-            symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap(),
-        );
-        let mut events =
-            EventRuntime::with_state(program, Default::default(), world, Default::default())
-                .unwrap();
+        let mut events = EventRuntime::with_state(
+            empty_program(),
+            Default::default(),
+            world,
+            Default::default(),
+        )
+        .unwrap();
         for expected in [0.08, 0.22, 0.32, 0.38] {
             events.world.tick += 1;
             let tick = events.world.tick;
-            step(&mut points, &mut events, true, tick);
+            step(&mut points, &mut events, true, tick).unwrap();
             let animation = events.world.actors[&0].animation.as_ref().unwrap();
             assert!((animation.sample(events.world.tick, 0, 120.) - expected).abs() < 0.00001);
         }
@@ -301,68 +311,51 @@ mod tests {
 
     #[test]
     fn sealed_circle_needs_its_unlock_flag_before_tutorial_and_recovery() {
-        let mut world = GameWorld::default();
-        world.controlled_actor = 1;
-        world.input_enabled = true;
-        world.actors.insert(1, Actor::new(0, [79., 0., 0.]));
-        world.save_points.push(SavePoint {
-            actor: i32::MIN,
-            position: [0.; 3],
-            resource: 0,
-            born: 0,
-            active: false,
-            unlock_flag: Some(851),
-            glow_scale: 0.08,
-        });
+        let world = circle(79., i32::MIN, Some(851));
         let (services, mut events) = service_runtime(world);
         let mut points = SavePoints::new(Some(services));
-        step(&mut points, &mut events, true, 0);
+        step(&mut points, &mut events, true, 0).unwrap();
         assert!(events.world.dialogue.is_empty());
         assert!(!events.world.save_points[0].active);
         assert!(events.world.refractions.is_empty());
         events.world.event_flags.insert(851);
-        step(&mut points, &mut events, false, 0);
+        step(&mut points, &mut events, false, 0).unwrap();
         assert!(events.world.dialogue.is_empty());
-        step(&mut points, &mut events, true, 0);
+        step(&mut points, &mut events, true, 0).unwrap();
         assert!(!events.world.input_enabled);
         assert!(!events.world.event_flags.contains(&TUTORIAL_SEEN));
         let pages = crate::dialogue::pages(&events.world.dialogue[&0].body, 0).unwrap();
         assert_eq!(pages[0].glyphs[6].input_glyph, Some(6));
         let operation = events.world.dialogue[&0].operation.clone();
-        step(&mut points, &mut events, true, 0);
+        step(&mut points, &mut events, true, 0).unwrap();
         assert_eq!(events.world.dialogue[&0].operation.id(), operation.id());
         operation.complete(None).unwrap();
         events.step().unwrap();
         assert!(events.world.input_enabled);
         assert!(events.world.event_flags.contains(&TUTORIAL_SEEN));
         events.world.tick = 1;
-        step(&mut points, &mut events, true, 132);
+        step(&mut points, &mut events, true, 132).unwrap();
         assert!(!points.busy(&events));
         assert_eq!(events.world.dialogue[&0].operation.id(), operation.id());
         assert!(events.world.save_points[0].active);
         assert_eq!(events.world.refractions.len(), 1);
         assert_eq!(events.world.billboards.len(), 1);
         assert_eq!(events.world.audio_commands.len(), 1);
-        events.world.tick = 4;
-        step(&mut points, &mut events, true, 135);
-        assert_eq!(events.world.billboards.len(), 1);
-        events.world.tick = 5;
-        step(&mut points, &mut events, true, 136);
-        assert_eq!(events.world.billboards.len(), 2);
-        assert_eq!(events.world.audio_commands.len(), 1);
-        events.world.actors.get_mut(&1).unwrap().position = [81., 0., 0.];
-        events.world.tick += 1;
-        step(&mut points, &mut events, true, 137);
-        assert!(!events.world.save_points[0].active);
-        events.world.actors.get_mut(&1).unwrap().position = [79., 0., 0.];
-        events.world.tick += 1;
-        step(&mut points, &mut events, true, 138);
-        assert_eq!(events.world.refractions.len(), 2);
-        assert_eq!(events.world.audio_commands.len(), 2);
-        for _ in 0..61 {
-            events.step().unwrap();
+        let update = |events: &mut EventRuntime, points: &mut SavePoints, tick, x| -> Result<()> {
+            events.world.tick = tick;
+            events.world.actors.get_mut(&1).unwrap().position = [x, 0., 0.];
+            step(points, events, true, tick + 131)
+        };
+        timeline! {
+            1, update(&mut events, &mut points, 4, 79.) => [events.world.billboards.len() => 1];
+            1, update(&mut events, &mut points, 5, 79.) => [
+                events.world.billboards.len() => 2, events.world.audio_commands.len() => 1
+            ];
+            1, update(&mut events, &mut points, 6, 81.) => [!events.world.save_points[0].active];
+            1, update(&mut events, &mut points, 7, 79.) => [
+                events.world.refractions.len() => 2, events.world.audio_commands.len() => 2
+            ];
+            61, events.step() => [events.world.billboards.is_empty(), events.world.refractions.is_empty()];
         }
-        assert!(events.world.billboards.is_empty());
-        assert!(events.world.refractions.is_empty());
     }
 }

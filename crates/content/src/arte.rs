@@ -9,9 +9,7 @@ pub mod elemental;
 
 pub const MAX_USES: u16 = 999;
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Definition {
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
@@ -41,7 +39,7 @@ pub struct Definition {
 
 /// Requirements evaluated when a technique is used. Every prerequisite group must
 /// contain a currently learned technique with the requested usage count.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(
     default,
     deny_unknown_fields,
@@ -66,17 +64,13 @@ pub struct LearningRules<I = u16> {
     pub minimum_angel_progress: u32,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum LearningRoute {
     Technical,
     Strike,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct LearningPrerequisite<I = u16> {
     pub any_of: Vec<I>,
     pub minimum_uses: u16,
@@ -122,10 +116,7 @@ impl LearningRules<document::Key> {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ArteFamily {
     Basic,
     Advanced,
@@ -133,28 +124,14 @@ pub enum ArteFamily {
     Finisher,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum RegalArteFamily {
     Ground,
     AntiAir,
     Aerial,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum TechniqueTarget {
     Unavailable,
     #[default]
@@ -164,18 +141,7 @@ pub enum TechniqueTarget {
 }
 
 /// Autonomous admission scope, independent of a spell's eventual effect area.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum AiTargetScope {
     #[default]
     Single,
@@ -192,17 +158,7 @@ impl AiTargetScope {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TechniqueCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,19 +229,14 @@ impl TechniqueCapabilities {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum AdmissionFlash {
     Basic,
     Advanced,
     Arcane,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
     /// Preserve the authored cast duration despite equipment or Over Limit.
@@ -298,18 +249,7 @@ pub struct Casting {
     pub effects: CastingEffects,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum CastingEffects {
     #[default]
     Standard,

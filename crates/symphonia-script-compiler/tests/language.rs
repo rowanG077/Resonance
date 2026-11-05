@@ -1,12 +1,14 @@
+mod support;
 use std::{collections::BTreeMap, sync::Arc};
+use support::{compile_main, native, run, start};
 use symphonia_script::authored::{
     MessagePart, NativeDeclaration, State, StateScope, TextReferenceKind, Type, VALUE_SLOT_LIMIT,
 };
+use symphonia_script::vm::{
+    AuthoredBindings, Fault, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
+};
 use symphonia_script_compiler::{
     Compilation, ScriptKind, compile, compile_menu_painter, format, script_kind,
-};
-use symphonia_script_vm::{
-    AuthoredBindings, Fault, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
 };
 
 const WAIT: NativeDeclaration = NativeDeclaration {
@@ -16,27 +18,9 @@ const WAIT: NativeDeclaration = NativeDeclaration {
     result: None,
     suspends: true,
 };
-const RECORD: NativeDeclaration = NativeDeclaration {
-    name: "game::record",
-    opcode: 2,
-    parameters: &[Type::I32],
-    result: None,
-    suspends: false,
-};
-const TEXT: NativeDeclaration = NativeDeclaration {
-    name: "game::text",
-    opcode: 3,
-    parameters: &[Type::Message],
-    result: None,
-    suspends: false,
-};
-const ASSET: NativeDeclaration = NativeDeclaration {
-    name: "game::emit",
-    opcode: 4,
-    parameters: &[Type::Asset("game::Projectile")],
-    result: None,
-    suspends: false,
-};
+const RECORD: NativeDeclaration = native("game::record", 2, &[Type::I32], None);
+const TEXT: NativeDeclaration = native("game::text", 3, &[Type::Message], None);
+const ASSET: NativeDeclaration = native("game::emit", 4, &[Type::Asset("game::Projectile")], None);
 
 #[derive(Default)]
 struct TestHost {
@@ -45,6 +29,11 @@ struct TestHost {
     state: symphonia_script::authored::ScriptState,
     menu: BTreeMap<(StateScope, String), i32>,
 }
+fn record(host: &mut TestHost, args: &[i32], _: &mut Memory) -> Result<NativeResult, String> {
+    host.records.push(args[0]);
+    Ok(NativeResult::Continue(None))
+}
+
 impl Host for TestHost {
     fn load_menu_state(&self, slot: &State) -> Result<Option<i32>, String> {
         Ok(self.menu.get(&(slot.scope, slot.name.clone())).copied())
@@ -65,32 +54,43 @@ impl Host for TestHost {
             host.waits.push(args[0]);
             Ok(NativeResult::Suspend)
         })
-        .register_typed(RECORD, |host, args, _| {
-            host.records.push(args[0]);
-            Ok(NativeResult::Continue(None))
-        })
-        .register_typed(TEXT, |host, args, _| {
-            host.records.push(args[0]);
-            Ok(NativeResult::Continue(None))
-        })
-        .register_typed(ASSET, |host, args, _| {
-            host.records.push(args[0]);
-            Ok(NativeResult::Continue(None))
-        });
+        .register_typed(RECORD, record)
+        .register_typed(TEXT, record)
+        .register_typed(ASSET, record);
 }
+// Each row pairs the diagnostic substring with the complete rejected source.
+#[track_caller]
+fn reject_cases(cases: &str, natives: &[NativeDeclaration]) {
+    assert!(!cases.is_empty());
+    for line in cases.lines() {
+        let (expected, source) = line.split_once('\t').expect("diagnostic and source");
+        let error = compile_main(source, natives).unwrap_err();
+        assert!(error.message.contains(expected), "{source}: {error}");
+        assert_eq!(error.location.file, "main", "{source}");
+        assert!(
+            error.location.line > 0 && error.location.column > 0,
+            "{source}"
+        );
+    }
+}
+
 fn build(source: &str) -> Compilation {
-    compile(
-        "main",
-        &BTreeMap::from([("main".into(), source.into())]),
-        &TestHost::AUTHORED_NATIVES
-            .declarations()
-            .collect::<Vec<_>>(),
-    )
-    .unwrap()
+    support::compile_for::<TestHost>(source)
 }
+fn script(source: &str) -> Arc<symphonia_script::Program> {
+    Arc::new(build(source).program)
+}
+
+#[track_caller]
+fn formatted(name: &str, source: &str) -> String {
+    let output = format(name, source).unwrap();
+    assert_eq!(format(name, &output).unwrap(), output);
+    output
+}
+
 fn execute(source: &str) -> (TestHost, Vec<i32>) {
-    let program = Arc::new(build(source).program);
-    let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
+    let program = script(source);
+    let mut vm = start(&program);
     let mut host = TestHost::default();
     let mut memory = Memory::default();
     loop {
@@ -131,17 +131,14 @@ fn readable_task_keeps_its_call_frames_and_locals_across_native_waits() {
 
 #[test]
 fn external_arguments_are_checked_before_script_execution_including_aggregate_domains() {
-    let program = Arc::new(
-        build(
-            r#"
+    let program = script(
+        r#"
         script field;
         pub task main(enabled: bool, delay: Ticks, factor: f32) -> i32 {
             if enabled { return i32(delay) + i32(factor); }
             return 0;
         }
     "#,
-        )
-        .program,
     );
     let finite = 3.5f32.to_bits() as i32;
     for (arguments, expected) in [
@@ -151,35 +148,26 @@ fn external_arguments_are_checked_before_script_execution_including_aggregate_do
         ([1, 2, f32::INFINITY.to_bits() as i32], Type::F32),
         ([1, 2, f32::NEG_INFINITY.to_bits() as i32], Type::F32),
     ] {
-        assert_eq!(
-            Vm::validate_arguments(&program, program.entry(), &arguments)
-                .unwrap_err()
-                .fault,
-            Fault::Type(expected)
-        );
-        assert_eq!(
-            Vm::with_arguments(program.clone(), program.entry(), &arguments)
-                .err()
-                .unwrap()
-                .fault,
-            Fault::Type(expected)
-        );
+        let entry = program.entry();
+        for error in [
+            Vm::validate_arguments(&program, entry, &arguments).err(),
+            Vm::with_arguments(program.clone(), entry, &arguments).err(),
+        ] {
+            assert_eq!(error.unwrap().fault, Fault::Type(expected), "{arguments:?}");
+        }
     }
     let mut vm = Vm::with_arguments(program.clone(), program.entry(), &[1, 2, finite]).unwrap();
     vm.run(&mut TestHost::default(), &mut Memory::default(), 100)
         .unwrap();
     assert_eq!(vm.result(), Some(vec![5]));
 
-    let aggregate = Arc::new(
-        build(
-            r#"
+    let aggregate = script(
+        r#"
         script field;
         enum Choice { Flag(bool), Float(f32), Nothing }
         struct Settings { flags: [bool; 2], delay: Ticks, choice: Option<Choice> }
         pub task main(settings: Settings) {}
     "#,
-        )
-        .program,
     );
     for arguments in [
         [1, 0, 2, 1, 1, (-2.0f32).to_bits() as i32],
@@ -206,18 +194,19 @@ fn external_arguments_are_checked_before_script_execution_including_aggregate_do
 
 #[test]
 fn duration_conversion_and_arithmetic_fault_before_invalid_values_escape() {
+    let invalid_ticks = Fault::Type(Type::Ticks);
     for (body, fault) in [
         (
             "let delay = ticks(-1); return delay < 0ticks;",
-            Fault::Type(Type::Ticks),
+            invalid_ticks.clone(),
         ),
         (
             "let delay = 2ticks - 3ticks; return delay < 0ticks;",
-            Fault::Type(Type::Ticks),
+            invalid_ticks.clone(),
         ),
         (
             "let mut delay = 2ticks; delay -= 3ticks; return delay < 0ticks;",
-            Fault::Type(Type::Ticks),
+            invalid_ticks,
         ),
         (
             "let delay = 2147483647ticks + 1ticks; return delay == 0ticks;",
@@ -228,14 +217,10 @@ fn duration_conversion_and_arithmetic_fault_before_invalid_values_escape() {
             Fault::DivisionByZero,
         ),
     ] {
-        let program =
-            Arc::new(build(&format!("script field; pub fn main() -> bool {{ {body} }}")).program);
-        let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
+        let program = script(&format!("script field; pub fn main() -> bool {{ {body} }}"));
         assert_eq!(
-            vm.run(&mut TestHost::default(), &mut Memory::default(), 100)
-                .unwrap_err()
-                .fault,
-            fault,
+            run(&program, &mut TestHost::default(), 100),
+            Err(fault),
             "{body}"
         );
     }
@@ -335,12 +320,8 @@ fn imports_are_transitive_checked_and_recorded() {
             "script library; pub fn twice(x: i32) -> i32 { return x * 2; }".into(),
         ),
     ]);
-    let compiled = compile("main", &sources, &[]).unwrap();
-    let program = Arc::new(compiled.program);
-    let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
-    vm.run(&mut TestHost::default(), &mut Memory::default(), 100)
-        .unwrap();
-    assert_eq!(vm.result(), Some(vec![12]));
+    let program = Arc::new(compile("main", &sources, &[]).unwrap().program);
+    assert_eq!(run(&program, &mut TestHost::default(), 100).unwrap(), [12]);
 }
 
 #[test]
@@ -367,49 +348,7 @@ fn short_circuiting_loop_control_and_explicit_float_conversions() {
 
 #[test]
 fn diagnostics_reject_unimplemented_or_unsafe_semantics() {
-    for (source, expected) in [
-        (
-            "script field; use game; task main() { game::wait(1ticks); }",
-            "requires await",
-        ),
-        (
-            "script field; use game; fn main() { await game::wait(1ticks); }",
-            "inside a task",
-        ),
-        (
-            "script field; fn main() { let value = 1; value = 2; }",
-            "mutable local",
-        ),
-        ("script field; fn main() { let x: f32 = 1; }", "expected"),
-        (
-            "script field; fn main() { let x = true + false; }",
-            "operator",
-        ),
-        ("script field; fn main() { main(); }", "recursive"),
-        (
-            "script field; fn main() -> i32 { if true { return 1; } }",
-            "every path",
-        ),
-        (
-            "script field; enum E { A, B } fn main() { match E::A { E::A => {}, } }",
-            "exhaustive",
-        ),
-        (
-            "script field; fn main() { spawn child(); } task child() {}",
-            "inside a task",
-        ),
-        ("script field; fn main() { let 日本 = 1; }", "ASCII"),
-    ] {
-        let result = compile(
-            "main",
-            &BTreeMap::from([("main".into(), source.into())]),
-            &[WAIT],
-        );
-        let error = result.unwrap_err();
-        assert!(error.message.contains(expected), "{source}: {error}");
-        assert_eq!(error.location.file, "main");
-        assert!(error.location.line > 0 && error.location.column > 0);
-    }
+    reject_cases(include_str!("diagnostics/semantics.tsv"), &[WAIT]);
 }
 
 #[test]
@@ -443,14 +382,9 @@ fn spawned_tasks_join_through_host_hooks_with_typed_aggregate_results() {
         task work(pair: Pair) -> Pair { return Pair { x: pair.x * 2, y: pair.y }; }
         task done() {}
     "#;
-    let compilation = compile(
-        "main",
-        &BTreeMap::from([("main".into(), source.into())]),
-        &[],
-    )
-    .unwrap();
+    let compilation = compile_main(source, &[]).unwrap();
     let program = Arc::new(compilation.program);
-    let mut parent = Vm::new(program.clone(), program.entry()).unwrap();
+    let mut parent = start(&program);
     let mut host = TaskHost::default();
     let mut memory = Memory::default();
     assert_eq!(
@@ -479,43 +413,7 @@ fn spawned_tasks_join_through_host_hooks_with_typed_aggregate_results() {
 
 #[test]
 fn task_handles_remain_typed_and_local_to_the_owning_task() {
-    for (source, expected) in [
-        (
-            "script field; task main() { spawn helper(); } fn helper() {}",
-            "requires a task",
-        ),
-        ("script field; task main() { await 3; }", "task handle"),
-        (
-            "script field; task main() { let child: Task<bool> = spawn work(); } task work() -> i32 { return 1; }",
-            "expected",
-        ),
-        ("script field; task main(child: Task) {}", "task-local"),
-        (
-            "script field; task main() -> Task { return spawn work(); } task work() {}",
-            "task-local",
-        ),
-        (
-            "script field; struct State { child: Task } task main() {}",
-            "task-local",
-        ),
-        (
-            "script field; task main() { let children = [spawn work()]; } task work() {}",
-            "task-local",
-        ),
-        (
-            "script field; task main() { let child = Some(spawn work()); } task work() {}",
-            "task-local",
-        ),
-        ("script field; task main() { spawn main(); }", "recursive"),
-    ] {
-        let error = compile(
-            "main",
-            &BTreeMap::from([("main".into(), source.into())]),
-            &[],
-        )
-        .unwrap_err();
-        assert!(error.message.contains(expected), "{source}: {error}");
-    }
+    reject_cases(include_str!("diagnostics/task_handles.tsv"), &[]);
 }
 
 #[test]
@@ -558,40 +456,7 @@ fn defer_unwinds_lexical_scopes_in_reverse_order_on_every_orderly_exit() {
 
 #[test]
 fn cleanup_cannot_suspend_spawn_escape_or_capture_later_bindings() {
-    for (source, expected) in [
-        (
-            "script field; use game; task main() { defer { await game::wait(1ticks); } }",
-            "cleanup cannot suspend",
-        ),
-        (
-            "script field; task main() { defer { spawn child(); } } task child() {}",
-            "cleanup cannot spawn",
-        ),
-        (
-            "script field; fn main() { defer { return; } }",
-            "cleanup cannot return",
-        ),
-        (
-            "script field; fn main() { for i in 0..2 { defer { break; } } }",
-            "cleanup cannot exit",
-        ),
-        (
-            "script field; fn main() { while true { defer { continue; } break; } }",
-            "cleanup cannot exit",
-        ),
-        (
-            "script field; use game; fn main() { defer { game::record(later); } let later = 3; }",
-            "unknown value",
-        ),
-    ] {
-        let error = compile(
-            "main",
-            &BTreeMap::from([("main".into(), source.into())]),
-            &[WAIT, RECORD],
-        )
-        .unwrap_err();
-        assert!(error.message.contains(expected), "{source}: {error}");
-    }
+    reject_cases(include_str!("diagnostics/cleanup.tsv"), &[WAIT, RECORD]);
     let (host, _) = execute(
         r#"
         script field;
@@ -619,27 +484,19 @@ const ITEM_TYPE: Type = Type::TextReference {
     name: "game::text::Item",
     kind: TextReferenceKind::Item,
 };
-const CHARACTER: NativeDeclaration = NativeDeclaration {
-    name: "game::text::character",
-    opcode: 1,
-    parameters: &[Type::I32],
-    result: Some(CHARACTER_TYPE),
-    suspends: false,
-};
-const ITEM: NativeDeclaration = NativeDeclaration {
-    name: "game::text::item",
-    opcode: 2,
-    parameters: &[Type::I32],
-    result: Some(ITEM_TYPE),
-    suspends: false,
-};
-const REPORT: NativeDeclaration = NativeDeclaration {
-    name: "game::report",
-    opcode: 3,
-    parameters: &[Type::I32, Type::Message, Type::I32],
-    result: None,
-    suspends: false,
-};
+const CHARACTER: NativeDeclaration = native(
+    "game::text::character",
+    1,
+    &[Type::I32],
+    Some(CHARACTER_TYPE),
+);
+const ITEM: NativeDeclaration = native("game::text::item", 2, &[Type::I32], Some(ITEM_TYPE));
+const REPORT: NativeDeclaration = native(
+    "game::report",
+    3,
+    &[Type::I32, Type::Message, Type::I32],
+    None,
+);
 
 #[test]
 fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_native_boundaries() {
@@ -697,9 +554,8 @@ fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_na
             MessagePart::Text(".\n世界".into()),
         ]
     );
-    let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
     let mut host = Messages::default();
-    vm.run(&mut host, &mut Memory::default(), 500).unwrap();
+    run(&program, &mut host, 500).unwrap();
     assert_eq!(
         host.0,
         [
@@ -707,74 +563,20 @@ fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_na
             vec![11, 2, 0, 0, 0, 0, 0, 0, 0, 0, 13]
         ]
     );
-    assert_eq!(
-        format(
-            "messages",
-            &format("messages", &sources["messages"]).unwrap()
-        )
-        .unwrap(),
-        format("messages", &sources["messages"]).unwrap()
-    );
+    formatted("messages", &sources["messages"]);
 }
 
 #[test]
 fn template_placeholders_types_and_bounds_fail_before_activation() {
-    for (source, expected) in [
-        (
-            "script field; message m(n: i32) = \"{missing}\"; fn main() {}",
-            "unknown message placeholder",
-        ),
-        (
-            "script field; message m(n: i32) = \"{n\"; fn main() {}",
-            "unclosed message",
-        ),
-        (
-            "script field; message m() = \"}\"; fn main() {}",
-            "unmatched message",
-        ),
-        (
-            "script field; message m(n: bool) = \"{n}\"; fn main() {}",
-            "substitutions require",
-        ),
-        (
-            "script field; message m(n: i32, n: i32) = \"{n}\"; fn main() {}",
-            "duplicate message parameter",
-        ),
-        (
-            "script field; message m(n: i32) = \"{n}\"; fn main() { m(); }",
-            "expects 1 arguments",
-        ),
-        (
-            "script field; message m(n: i32) = \"{n}\"; fn main() { m(true); }",
-            "expected",
-        ),
-        (
-            "script field; use game::text; message m(who: text::Character) = \"{who}\"; fn main() { m(text::item(1)); }",
-            "expected",
-        ),
-        (
-            "script field; message m(a:i32,b:i32,c:i32,d:i32,e:i32,f:i32,g:i32,h:i32,i:i32) = \"{a}\"; fn main() {}",
-            "at most 8",
-        ),
-    ] {
-        let error = compile(
-            "main",
-            &BTreeMap::from([("main".into(), source.into())]),
-            &[CHARACTER, ITEM],
-        )
-        .unwrap_err();
-        assert!(error.message.contains(expected), "{source}: {error}");
-    }
+    reject_cases(
+        include_str!("diagnostics/templates.tsv"),
+        &[CHARACTER, ITEM],
+    );
     let invalid = NativeDeclaration {
         result: Some(Type::Message),
         ..REPORT
     };
-    let error = compile(
-        "main",
-        &BTreeMap::from([("main".into(), "script field; fn main() {}".into())]),
-        &[invalid],
-    )
-    .unwrap_err();
+    let error = compile_main("script field; fn main() {}", &[invalid]).unwrap_err();
     assert!(error.message.contains("cannot return a Message"));
 }
 
@@ -784,27 +586,9 @@ const VIEW: Type = Type::Collection {
     count: "view::count",
     get: "view::get",
 };
-const VIEW_ALL: NativeDeclaration = NativeDeclaration {
-    name: "view::all",
-    opcode: 5,
-    parameters: &[],
-    result: Some(VIEW),
-    suspends: false,
-};
-const VIEW_COUNT: NativeDeclaration = NativeDeclaration {
-    name: "view::count",
-    opcode: 0x306,
-    parameters: &[VIEW],
-    result: Some(Type::I32),
-    suspends: false,
-};
-const VIEW_GET: NativeDeclaration = NativeDeclaration {
-    name: "view::get",
-    opcode: 0x307,
-    parameters: &[VIEW, Type::I32],
-    result: Some(Type::I32),
-    suspends: false,
-};
+const VIEW_ALL: NativeDeclaration = native("view::all", 5, &[], Some(VIEW));
+const VIEW_COUNT: NativeDeclaration = native("view::count", 0x306, &[VIEW], Some(Type::I32));
+const VIEW_GET: NativeDeclaration = native("view::get", 0x307, &[VIEW, Type::I32], Some(Type::I32));
 
 #[test]
 fn host_collection_iteration_retains_one_view_and_propagates_lifetime_and_bounds_errors() {
@@ -863,15 +647,10 @@ fn host_collection_iteration_retains_one_view_and_propagates_lifetime_and_bounds
             return sum;
         }
     "#;
-    let compiled = compile(
-        "main",
-        &BTreeMap::from([("main".into(), source.into())]),
-        &[VIEW_ALL, VIEW_COUNT, VIEW_GET, WAIT],
-    )
-    .unwrap();
+    let compiled = support::compile_for::<ViewHost>(source);
     let program = Arc::new(compiled.program);
     for failure in [None, Some("stale view"), Some("view index out of range")] {
-        let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
+        let mut vm = start(&program);
         let mut host = ViewHost {
             values: vec![1, 2, 3, 4, 5],
             valid: true,
@@ -908,61 +687,36 @@ fn host_collection_iteration_retains_one_view_and_propagates_lifetime_and_bounds
 
 #[test]
 fn collection_descriptors_are_checked_before_lowering() {
-    let source = BTreeMap::from([("main".into(), "script field; fn main() {}".into())]);
+    let bad_view = |element, get| NativeDeclaration {
+        result: Some(Type::Collection {
+            name: "view::Bad",
+            element,
+            count: "view::count",
+            get,
+        }),
+        ..VIEW_ALL
+    };
+    let suspended = NativeDeclaration {
+        suspends: true,
+        ..VIEW_GET
+    };
+    let boolean_count = NativeDeclaration {
+        result: Some(Type::Bool),
+        ..VIEW_COUNT
+    };
+    let missing_index = NativeDeclaration {
+        parameters: &[VIEW],
+        ..VIEW_GET
+    };
     for declarations in [
         vec![VIEW_ALL, VIEW_COUNT],
-        vec![
-            VIEW_ALL,
-            VIEW_COUNT,
-            NativeDeclaration {
-                suspends: true,
-                ..VIEW_GET
-            },
-        ],
-        vec![
-            VIEW_ALL,
-            NativeDeclaration {
-                result: Some(Type::Bool),
-                ..VIEW_COUNT
-            },
-            VIEW_GET,
-        ],
-        vec![
-            VIEW_ALL,
-            VIEW_COUNT,
-            NativeDeclaration {
-                parameters: &[VIEW],
-                ..VIEW_GET
-            },
-        ],
-        vec![
-            NativeDeclaration {
-                result: Some(Type::Collection {
-                    name: "view::Bad",
-                    element: &Type::I32,
-                    count: "view::count",
-                    get: "view::count",
-                }),
-                ..VIEW_ALL
-            },
-            VIEW_COUNT,
-            VIEW_GET,
-        ],
-        vec![
-            NativeDeclaration {
-                result: Some(Type::Collection {
-                    name: "view::Bad",
-                    element: &Type::Message,
-                    count: "view::count",
-                    get: "view::get",
-                }),
-                ..VIEW_ALL
-            },
-            VIEW_COUNT,
-            VIEW_GET,
-        ],
+        vec![VIEW_ALL, VIEW_COUNT, suspended],
+        vec![VIEW_ALL, boolean_count, VIEW_GET],
+        vec![VIEW_ALL, VIEW_COUNT, missing_index],
+        vec![bad_view(&Type::I32, "view::count"), VIEW_COUNT, VIEW_GET],
+        vec![bad_view(&Type::Message, "view::get"), VIEW_COUNT, VIEW_GET],
     ] {
-        let error = compile("main", &source, &declarations).unwrap_err();
+        let error = compile_main("script field; fn main() {}", &declarations).unwrap_err();
         assert!(error.message.contains("collection"), "{error}");
     }
 }
@@ -970,11 +724,10 @@ fn collection_descriptors_are_checked_before_lowering() {
 #[test]
 fn formatting_preserves_comments_and_utf8_and_is_idempotent() {
     let source = "// café\nscript field;\nuse game;pub task main(){/* keep 日本 */ await game::wait(1ticks);game::text(\"hello\\n世界\");}";
-    let formatted = format("main", source).unwrap();
+    let formatted = formatted("main", source);
     assert!(formatted.contains("// café"));
     assert!(formatted.contains("/* keep 日本 */"));
     assert!(formatted.contains("世界"));
-    assert_eq!(format("main", &formatted).unwrap(), formatted);
     build(&formatted);
 }
 
@@ -990,19 +743,9 @@ fn script_headers_are_required_unambiguous_and_preserved_by_formatting() {
     for kind in AUTHORED_KINDS {
         let source = format!("// Host declaration\nscript {kind};pub task run(){{}}");
         assert_eq!(script_kind("main", &source).unwrap(), kind);
-        assert_eq!(
-            compile(
-                "main",
-                &BTreeMap::from([("main".into(), source.clone())]),
-                &[]
-            )
-            .unwrap()
-            .kind,
-            kind
-        );
-        let formatted = format("main", &source).unwrap();
+        assert_eq!(compile_main(&source, &[]).unwrap().kind, kind);
+        let formatted = formatted("main", &source);
         assert!(formatted.starts_with(&format!("// Host declaration\nscript {kind};\n")));
-        assert_eq!(format("main", &formatted).unwrap(), formatted);
     }
     for (source, expected) in [
         ("pub fn main() {}", "expected 'script field;'"),
@@ -1020,14 +763,7 @@ fn script_headers_are_required_unambiguous_and_preserved_by_formatting() {
     ] {
         let error = script_kind("main", source).unwrap_err();
         assert!(error.message.contains(expected), "{error}");
-        assert!(
-            compile(
-                "main",
-                &BTreeMap::from([("main".into(), source.into())]),
-                &[]
-            )
-            .is_err()
-        );
+        assert!(compile_main(source, &[]).is_err());
         assert!(format("main", source).is_err());
     }
 }
@@ -1146,11 +882,8 @@ fn controller_and_painter_share_typed_slots_by_scope_and_qualified_name() {
     let control = Arc::new(compile("control", &sources, &[WAIT]).unwrap().program);
     let paint = compile_menu_painter("paint", &sources, &[RECORD]).unwrap();
     let paint = Arc::new(paint.program);
-    let redraw = |host: &mut TestHost| {
-        let mut vm = Vm::new(paint.clone(), paint.entry()).unwrap();
-        vm.run(host, &mut Memory::default(), 1000)
-    };
-    let mut vm = Vm::new(control.clone(), control.entry()).unwrap();
+    let redraw = |host: &mut TestHost| run(&paint, host, 1000);
+    let mut vm = start(&control);
     let mut host = TestHost::default();
     let mut memory = Memory::default();
     redraw(&mut host).unwrap();
@@ -1182,10 +915,7 @@ fn controller_and_painter_share_typed_slots_by_scope_and_qualified_name() {
     ] {
         let key = (scope, name.to_owned());
         let previous = host.menu.insert(key.clone(), 2).unwrap();
-        assert_eq!(
-            redraw(&mut host).unwrap_err().fault,
-            Fault::State(name.into())
-        );
+        assert_eq!(redraw(&mut host).unwrap_err(), Fault::State(name.into()));
         host.menu.insert(key, previous);
     }
 }
@@ -1201,7 +931,7 @@ fn indexed_menu_write_checks_the_whole_row_before_storing() {
             return rows[index].value;
         }
     "#;
-    let program = Arc::new(build(source).program);
+    let program = script(source);
     let mut host = TestHost::default();
     let run = |index, host: &mut TestHost| {
         let mut vm = Vm::with_arguments(program.clone(), 0, &[index]).unwrap();
@@ -1226,8 +956,7 @@ fn menu_scopes_share_the_slot_limit_and_exclude_persistent_state() {
         VALUE_SLOT_LIMIT - 3
     );
     build(&source);
-    let sources = BTreeMap::from([("main".into(), source + "visit extra: bool = false;")]);
-    let err = compile("main", &sources, &[]).unwrap_err();
+    let err = compile_main(&(source + "visit extra: bool = false;"), &[]).unwrap_err();
     assert!(err.message.contains("slots"), "{err}");
 }
 
@@ -1304,7 +1033,7 @@ fn enum_discriminants_preserve_types_matching_and_checked_entry_arguments() {
             }
         }
     "#;
-    let program = Arc::new(build(source).program);
+    let program = script(source);
     for (tag, expected) in [(-1, -1), (11, 12), (12, 90), (90, 0)] {
         let mut vm = Vm::with_arguments(program.clone(), program.entry(), &[tag]).unwrap();
         vm.run(&mut TestHost::default(), &mut Memory::default(), 1000)
@@ -1314,8 +1043,7 @@ fn enum_discriminants_preserve_types_matching_and_checked_entry_arguments() {
     for tag in [0, 1, 10, 13, 91] {
         assert!(Vm::with_arguments(program.clone(), program.entry(), &[tag]).is_err());
     }
-    let formatted = format("main", source).unwrap();
-    assert_eq!(format("main", &formatted).unwrap(), formatted);
+    let formatted = formatted("main", source);
     build(&formatted);
 }
 
@@ -1333,12 +1061,7 @@ fn enum_discriminants_reject_ambiguous_values_and_unsafe_conversions() {
         "enum Id { A = 7 } enum Other { A = 7 } pub fn main() -> Id { return Other::A; }",
     ] {
         assert!(
-            compile(
-                "main",
-                &BTreeMap::from([("main".into(), format!("script field; {source}"))]),
-                &[]
-            )
-            .is_err(),
+            compile_main(&format!("script field; {source}"), &[]).is_err(),
             "{source}"
         );
     }
@@ -1369,18 +1092,13 @@ fn typed_state_is_shared_by_declaring_module_across_programs_and_validated_on_re
             "script field; use counter; pub fn main() -> i32 { return counter::enter(); }".into(),
         );
         let program = Arc::new(compile(module, &sources, &[]).unwrap().program);
-        let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
-        vm.run(&mut host, &mut Memory::default(), 1000).unwrap();
-        assert_eq!(vm.result(), Some(vec![expected]));
+        assert_eq!(run(&program, &mut host, 1000).unwrap(), [expected]);
     }
     let program = Arc::new(compile("world", &sources, &[]).unwrap().program);
     host.state.insert("counter::stop".into(), 999.into());
-    let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
     assert_eq!(
-        vm.run(&mut host, &mut Memory::default(), 1000)
-            .unwrap_err()
-            .fault,
-        Fault::State("counter::stop".into())
+        run(&program, &mut host, 1000),
+        Err(Fault::State("counter::stop".into()))
     );
 }
 
@@ -1395,12 +1113,7 @@ fn persistent_state_rejects_wrong_domains_constants_and_ephemeral_values() {
         "state count: i32 = 0; fn change() { count = true; }",
     ] {
         assert!(
-            compile(
-                "main",
-                &BTreeMap::from([("main".into(), format!("script library; {source}"))]),
-                &[]
-            )
-            .is_err(),
+            compile_main(&format!("script library; {source}"), &[]).is_err(),
             "{source}"
         );
     }

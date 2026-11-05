@@ -17,53 +17,28 @@ fn named_fields_and_saved_progress_control_actual_prompts() -> Result<()> {
             definition,
         )]))
     };
+    const HOUSE: &str = "fields/house-of-salvation";
+    const PORT: &str = "fields/palma-costa";
     let mut events = tests::events();
-    events.set_global(16, 100)?;
-    events.set_global(20, 1)?;
-    for (name, map, expected) in [
-        (
-            "fields/house-of-salvation",
-            "fields/house-of-salvation",
-            Some("skits/conversation"),
-        ),
-        ("fields/palma-costa", "fields/house-of-salvation", None),
-        (
-            "fields/palma-costa",
-            "fields/palma-costa",
-            Some("skits/conversation"),
-        ),
-    ] {
-        let mut prompts = Skits::new(Some(Arc::new(make(name)?)));
-        prompts.step(
-            &events,
-            Some(&resonance_content::field::document::Key::new(map)?),
-            true,
-            None,
-        )?;
-        assert_eq!(
-            tests::open(&mut prompts).as_ref().map(Key::as_str),
-            expected
-        );
-    }
-    for (story, side, expected) in [
-        (99, 1, false),
-        (100, 1, true),
-        (200, 1, true),
-        (201, 1, false),
-        (100, 0, false),
+    for (name, map, story, side, expected) in [
+        (HOUSE, HOUSE, 100, 1, true),
+        (PORT, HOUSE, 100, 1, false),
+        (PORT, PORT, 100, 1, true),
+        (HOUSE, HOUSE, 99, 1, false),
+        (HOUSE, HOUSE, 200, 1, true),
+        (HOUSE, HOUSE, 201, 1, false),
+        (HOUSE, HOUSE, 100, 0, false),
     ] {
         events.set_global(16, story)?;
         events.set_global(20, side)?;
-        let mut prompts = Skits::new(Some(Arc::new(make("fields/house-of-salvation")?)));
-        prompts.step(
-            &events,
-            Some(&resonance_content::field::document::Key::new(
-                "fields/house-of-salvation",
-            )?),
-            true,
-            None,
-        )?;
-        assert_eq!(tests::open(&mut prompts).is_some(), expected);
+        let mut prompts = Skits::new(Some(Arc::new(make(name)?)));
+        let field = resonance_content::field::document::Key::new(map)?;
+        prompts.step(&events, Some(&field), true, None)?;
+        assert_eq!(
+            tests::open(&mut prompts).as_ref().map(Key::as_str),
+            expected.then_some("skits/conversation"),
+            "field={map}, required={name}, story={story}, side={side}"
+        );
     }
     assert!(
         format!("{:#}", make("missing-place").unwrap_err()).contains("key must be under fields")

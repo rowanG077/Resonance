@@ -39,8 +39,7 @@ pub const EDGES: [&str; 11] = [
     "bottom_left_flourish",
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct Image {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
@@ -62,22 +61,16 @@ impl From<Image> for MenuTexture {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Window {
     pub fill: Image,
     /// Normally all styles use the shared background choices.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patterns: Option<[Image; 5]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<BTreeMap<String, Image>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<Image>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Image>,
     pub cursor_motion: [f32; 2],
     /// Opacity at the cursor end of the trail, before fading over eight steps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_trail_alpha: Option<u8>,
     pub outset: u8,
     /// Distance from the upper-left corner to the ornament's origin.
@@ -94,8 +87,7 @@ pub struct Window {
     pub left_strip: [u8; 2],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Definition {
     pub fill: [u8; 4],
     pub popup_fill: [u8; 4],

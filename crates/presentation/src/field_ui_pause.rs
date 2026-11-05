@@ -59,22 +59,14 @@ pub(crate) fn setup(
 pub(crate) fn prepare(world: &mut World, field: &super::Artwork) {
     let resident = world.resource::<Resident>().clone();
     let white = resident.images(&mut world.resource_mut::<Assets<Image>>())[0].clone();
-    let background = world.resource_mut::<Assets<Surface>>().add(Surface {
-        source: white.clone(),
-        sampling: white.clone(),
-        frame_mask: white.clone(),
-        color_mask: white,
-        coverage: Coverage::default(),
-        interpolation: UiInterpolation::Center,
-        opaque: false,
-        additive: false,
-        texture_effect: Default::default(),
-    });
+    let background = world
+        .resource_mut::<Assets<Surface>>()
+        .add(Surface::plain(white));
     let mut index = 0;
     let layers = [
         background,
         field.menu.input_material(),
-        field.surfaces[FONT_ATLAS].clone(),
+        field.dialogue.surfaces[FONT_ATLAS].clone(),
     ]
     .map(|material| {
         let layer = Layer::new(material, index as f32, &mut world.commands());
@@ -130,8 +122,7 @@ pub(crate) fn update(
                 [panel.font.width, panel.font.height],
             ];
             for ((layer, batch), size) in panel.layers.iter_mut().zip(batches).zip(sizes) {
-                layer.update(batch, size);
-                layer.show(true, &mut commands);
+                layer.publish_ref(&batch, size, &mut commands);
             }
         }
         Err(error) => error!("Pause overlay: {error:#}"),

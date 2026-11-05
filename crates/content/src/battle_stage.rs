@@ -1,7 +1,6 @@
 //! Cooked battle scenery and its presentation dependencies.
 use crate::model_preview::PreviewPart;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub mod document;
@@ -9,7 +8,7 @@ pub mod document;
 /// An arena with each layer's attachment bound to its primary model.
 pub type Stage = document::Definition<document::Layer<u16>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Fog {
     pub color: [u8; 4],
     /// Depth beyond the camera's horizontal distance from its target.
@@ -17,7 +16,7 @@ pub struct Fog {
     pub end: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct TextureAnimation {
     /// Per-model image selector. Authored channels may have no material consumer.
     pub texture: usize,
@@ -25,7 +24,7 @@ pub struct TextureAnimation {
     pub motion: TextureMotion,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureMotion {
     Scroll { velocity: [f32; 2] },

@@ -15,6 +15,7 @@ fn gems_stats_compounds_and_save_restore() {
     let item = |id| common::original::<resonance_content::items::Entry>(id);
     let owner = party.members[0].character.clone();
     let compound = resonance_content::ex_skills::Key::new("ex-skills/ex-attack").unwrap();
+    let active = |party: &Party| party.members[0].active_compound_ex(&menu.ex_skills);
     let baseline = serde_json::to_value(&party).unwrap();
     assert!(!party.set_ex_gem(&data, 0, 0, 1).unwrap());
     assert_eq!(serde_json::to_value(&party).unwrap(), baseline);
@@ -54,19 +55,12 @@ fn gems_stats_compounds_and_save_restore() {
     assert!(party.set_ex_gem(&data, 0, 4, 1).is_err());
     assert_eq!(serde_json::to_value(&party).unwrap(), before);
     assert!(party.set_ex_skill(&data, 0, 1, &skill(2)).unwrap());
-    assert!(
-        party.members[0]
-            .active_compound_ex(&menu.ex_skills)
-            .is_empty()
-    );
+    assert!(active(&party).is_empty());
     party.members[0].compound_ex_skills.insert(compound.clone());
     party.members[0]
         .recent_compound_ex_skills
         .insert(compound.clone());
-    assert_eq!(
-        party.members[0].active_compound_ex(&menu.ex_skills),
-        std::slice::from_ref(&compound)
-    );
+    assert_eq!(active(&party), std::slice::from_ref(&compound));
 
     assert!(party.set_ex_gem(&data, 0, 0, 2).unwrap());
     assert_eq!(
@@ -77,11 +71,7 @@ fn gems_stats_compounds_and_save_restore() {
     assert_eq!(party.items[&item(41)], 1);
     assert_eq!(party.members[0].ex_skills[0], None);
     assert_eq!(party.members[0].stats(&menu).strength, 44);
-    assert!(
-        party.members[0]
-            .active_compound_ex(&menu.ex_skills)
-            .is_empty()
-    );
+    assert!(active(&party).is_empty());
     assert!(party.set_ex_gem(&data, 0, 0, 5).unwrap());
     assert!(!party.items.contains_key(&item(496)));
     assert!(party.set_ex_skill(&data, 0, 0, &skill(7)).unwrap());
@@ -92,17 +82,8 @@ fn gems_stats_compounds_and_save_restore() {
     party.members[0].tp = 27;
     party.validate(&data).unwrap();
 
-    let progress = SavedProgress {
-        script_assets: Default::default(),
-        script_state: Default::default(),
-        script_globals: vec![0; 256],
-        party,
-        event_flags: Default::default(),
-        event_records: Default::default(),
-        random_state: 42,
-        gameplay_random: Default::default(),
-        tick: 0,
-    };
+    let mut progress = SavedProgress::new(party);
+    progress.random_state = 42;
     let json = serde_json::to_value(&progress).unwrap();
     assert!(json["party"]["members"][0].get("rules").is_none());
     let restored: SavedProgress = serde_json::from_value(json).unwrap();
@@ -115,10 +96,7 @@ fn gems_stats_compounds_and_save_restore() {
     assert!(party.set_ex_skill(&data, 0, 0, &skill(1)).unwrap());
     assert!(party.set_ex_gem(&data, 0, 2, 4).unwrap());
     assert_eq!([party.members[0].hp, party.members[0].tp], [200, 26]);
-    assert_eq!(
-        party.members[0].active_compound_ex(&menu.ex_skills),
-        std::slice::from_ref(&compound)
-    );
+    assert_eq!(active(&party), std::slice::from_ref(&compound));
     party.validate(&data).unwrap();
     party.members[0].ex_skills[2] = Some(skill(1));
     assert!(
@@ -137,21 +115,10 @@ fn gems_stats_compounds_and_save_restore() {
         .compounds
         .clear();
     rules.ex_skills.validate_rules(&menu.items).unwrap();
-    let edits = tempfile::tempdir().unwrap();
-    resonance_content::library::init_mod(edits.path()).unwrap();
+    let edits = common::temporary_mod().unwrap();
     let library = common::library();
-    let mut character = library
-        .catalogue::<resonance_content::characters::Entry>()
-        .unwrap()
-        .get(&owner)
-        .unwrap()
-        .clone();
-    let mut definition = library
-        .catalogue::<resonance_content::ex_skills::Skill>()
-        .unwrap()
-        .get(&compound)
-        .unwrap()
-        .clone();
+    let mut character = library.catalogue().unwrap().get(&owner).unwrap().clone();
+    let mut definition = library.catalogue().unwrap().get(&compound).unwrap().clone();
     let keys: Vec<_> = (0..257)
         .map(|i| {
             resonance_content::ex_skills::Key::new(format!("ex-skills/expanded-{i:03}")).unwrap()
@@ -172,30 +139,9 @@ fn gems_stats_compounds_and_save_restore() {
     let initial = character.initial.as_mut().unwrap();
     initial.compound_ex_skills = vec![keys[255].clone()];
     initial.recent_compound_ex_skills = vec![keys[255].clone()];
-    initial.ex_gems = [
-        (
-            1,
-            resonance_content::characters::Gem {
-                level: 1,
-                skill: Some(skill(1)),
-            },
-        ),
-        (
-            2,
-            resonance_content::characters::Gem {
-                level: 1,
-                skill: Some(skill(2)),
-            },
-        ),
-    ]
-    .into();
+    initial.ex_gems = common::starting_gems(1, [skill(1), skill(2)]).into();
     common::write_mod(edits.path(), &owner.entry_path(), &character).unwrap();
-    let mut strong = library
-        .catalogue::<resonance_content::ex_skills::Skill>()
-        .unwrap()
-        .get(&skill(1))
-        .unwrap()
-        .clone();
+    let mut strong = library.catalogue().unwrap().get(&skill(1)).unwrap().clone();
     strong.stat_bonuses = vec![
         resonance_content::menu_data::ExStatBonus {
             stat: resonance_content::menu_data::ExStat::Strength,

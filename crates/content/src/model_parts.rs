@@ -7,35 +7,56 @@ use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
 const SETTINGS: [&str; 3] = ["textures", "clips", "secondary_motion"];
 
-pub fn serialize<S: serde::Serializer, P: Serialize>(
-    parts: &[P],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serialize_named(parts, "parts", serializer)
+type Object = Map<String, Value>;
+
+// The wire key is part of the schema. Serde must see a typed record for
+// each spelling so flattening consumes only this model's own fields.
+macro_rules! parts_codec {
+    ($module:ident, $record:ident, $field:ident) => {
+        #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+        struct $record<P> {
+            #[serde(default, skip_serializing_if = "Map::is_empty")]
+            #[asset_schema(as = "Shared")]
+            shared: Object,
+            #[asset_schema(as = "Vec<Part<P>>")]
+            $field: Vec<P>,
+        }
+
+        pub mod $module {
+            use super::*;
+
+            pub struct Wire;
+            impl<P: AssetSchema + Serialize> symphonia_script::schema::Wire<Vec<P>> for Wire {
+                fn register(graph: &mut Graph) -> TypeId {
+                    graph.register::<$record<P>>()
+                }
+            }
+
+            pub fn serialize<S: serde::Serializer, P: Serialize>(
+                parts: &[P],
+                serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                let (shared, parts) = grouped(parts).map_err(serde::ser::Error::custom)?;
+                $record {
+                    shared,
+                    $field: parts,
+                }
+                .serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
+                deserializer: D,
+            ) -> Result<Vec<P>, D::Error> {
+                let record = $record::<Object>::deserialize(deserializer)?;
+                expand(record.shared, record.$field)
+            }
+        }
+    };
 }
 
-pub fn deserialize<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
-    deserializer: D,
-) -> Result<Vec<P>, D::Error> {
-    deserialize_named(deserializer, "parts")
-}
-
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-struct Parts<P> {
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    #[asset_schema(as = "Shared")]
-    shared: Map<String, Value>,
-    #[asset_schema(as = "Vec<Part<P>>")]
-    parts: Vec<P>,
-}
-#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-struct Layers<P> {
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    #[asset_schema(as = "Shared")]
-    shared: Map<String, Value>,
-    #[asset_schema(as = "Vec<Part<P>>")]
-    layers: Vec<P>,
-}
+parts_codec!(parts, Parts, parts);
+parts_codec!(layers, Layers, layers);
+pub use parts::{Wire, deserialize, serialize};
 
 struct Part<P>(std::marker::PhantomData<P>);
 
@@ -69,22 +90,9 @@ impl AssetSchema for Shared {
     }
 }
 
-pub struct Wire;
-impl<P: AssetSchema + Serialize> symphonia_script::schema::Wire<Vec<P>> for Wire {
-    fn register(graph: &mut Graph) -> TypeId {
-        graph.register::<Parts<P>>()
-    }
-}
-
-fn serialize_named<S: serde::Serializer, P: Serialize>(
-    parts: &[P],
-    name: &str,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+fn grouped<P: Serialize>(parts: &[P]) -> serde_json::Result<(Object, Vec<Object>)> {
     // Preserve f32's short decimal spelling when building the shared document.
-    let bytes = serde_json::to_vec(parts).map_err(serde::ser::Error::custom)?;
-    let mut parts: Value = serde_json::from_slice(&bytes).map_err(serde::ser::Error::custom)?;
-    let parts = parts.as_array_mut().expect("serialized part list");
+    let mut parts: Vec<Object> = serde_json::from_slice(&serde_json::to_vec(parts)?)?;
     let mut shared = Map::new();
     if parts.len() > 1 {
         for key in SETTINGS {
@@ -95,44 +103,19 @@ fn serialize_named<S: serde::Serializer, P: Serialize>(
                 && parts.iter().all(|part| part.get(key) == Some(value))
             {
                 shared.insert(key.into(), value.clone());
-                for part in &mut *parts {
-                    part.as_object_mut().expect("model part").remove(key);
+                for part in &mut parts {
+                    part.remove(key);
                 }
             }
         }
     }
-    let parts = std::mem::take(parts)
-        .into_iter()
-        .map(|part| {
-            let Value::Object(part) = part else {
-                unreachable!("serialized model part")
-            };
-            part
-        })
-        .collect();
-    if name == "parts" {
-        Parts { shared, parts }.serialize(serializer)
-    } else {
-        Layers {
-            shared,
-            layers: parts,
-        }
-        .serialize(serializer)
-    }
+    Ok((shared, parts))
 }
 
-fn deserialize_named<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
-    deserializer: D,
-    name: &str,
-) -> Result<Vec<P>, D::Error> {
-    // Typed fields let Serde's flattened struct consume exactly these wire keys.
-    let (shared, parts) = if name == "parts" {
-        let value = Parts::<Map<String, Value>>::deserialize(deserializer)?;
-        (value.shared, value.parts)
-    } else {
-        let value = Layers::<Map<String, Value>>::deserialize(deserializer)?;
-        (value.shared, value.layers)
-    };
+fn expand<P: DeserializeOwned, E: serde::de::Error>(
+    shared: Object,
+    parts: Vec<Object>,
+) -> Result<Vec<P>, E> {
     for key in shared.keys() {
         if !SETTINGS.contains(&key.as_str()) {
             return Err(serde::de::Error::custom(format!(
@@ -149,29 +132,6 @@ fn deserialize_named<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
             serde_json::from_value(Value::Object(part)).map_err(serde::de::Error::custom)
         })
         .collect()
-}
-
-/// Battle attachments call the same ordered parts `layers`.
-pub mod layers {
-    use super::*;
-    pub struct Wire;
-    impl<P: AssetSchema + Serialize> symphonia_script::schema::Wire<Vec<P>> for Wire {
-        fn register(graph: &mut Graph) -> TypeId {
-            graph.register::<Layers<P>>()
-        }
-    }
-
-    pub fn serialize<S: serde::Serializer, P: Serialize>(
-        parts: &[P],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serialize_named(parts, "layers", serializer)
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
-        deserializer: D,
-    ) -> Result<Vec<P>, D::Error> {
-        deserialize_named(deserializer, "layers")
-    }
 }
 
 #[cfg(test)]

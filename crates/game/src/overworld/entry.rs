@@ -110,7 +110,6 @@ mod tests {
         landmarks::tests::{definitions, location},
         travel::tests::{parameters, state},
     };
-    use std::sync::Arc;
 
     fn entry_definitions() -> resonance_content::overworld::Landmarks {
         let mut data = definitions();
@@ -153,7 +152,7 @@ mod tests {
         data.worlds[0][0].position = [1000., 2000.];
         data.worlds[0][0].radius = 400.;
         data.worlds[0][0].interaction = Interaction::Active;
-        let locations = Locations::new(Arc::new(data), crate::overworld::scripts::fixture())?;
+        let locations = Locations::from_test_data(data)?;
         let previous = state(Mount::Noishe);
         for (direction, expected) in [
             (0, [1500., 2000., 0.]),
@@ -181,10 +180,7 @@ mod tests {
 
     #[test]
     fn authored_special_exits_keep_their_positions_and_mount_modes() -> Result<()> {
-        let locations = Locations::new(
-            Arc::new(entry_definitions()),
-            crate::overworld::scripts::fixture(),
-        )?;
+        let locations = Locations::from_test_data(entry_definitions())?;
         let p = parameters();
         let iselia = resolve(&locations, &p, None, &location(2), 6)?;
         assert_eq!(iselia.position.map(), [9770., 24160., 0.]);
@@ -213,8 +209,7 @@ mod tests {
         };
         rule.mount = Some(Mount::Noishe);
         data.worlds[0][0].entry_overrides.push(rule.clone());
-        let locations =
-            Locations::new(Arc::new(data.clone()), crate::overworld::scripts::fixture())?;
+        let locations = Locations::from_test_data(data.clone())?;
         let previous = state(Mount::Foot);
         let next = resolve(&locations, &parameters(), Some(&previous), &location(1), 6)?;
         assert_eq!(next.position.map(), [1111., 2222., 7.]);
@@ -227,13 +222,11 @@ mod tests {
         assert_eq!(retained.position, previous.position);
         assert_eq!(retained.mount, previous.mount);
         data.worlds[0][0].entry_overrides.push(rule);
-        assert!(
-            Locations::new(Arc::new(data.clone()), crate::overworld::scripts::fixture()).is_err()
-        );
+        assert!(Locations::from_test_data(data.clone()).is_err());
         data.worlds[0][0].entry_overrides.truncate(1);
         data.worlds[0][0].entry_overrides[0].placement =
             EntryPlacement::LandmarkCenter { height: f32::NAN };
-        assert!(Locations::new(Arc::new(data), crate::overworld::scripts::fixture()).is_err());
+        assert!(Locations::from_test_data(data).is_err());
         Ok(())
     }
 }

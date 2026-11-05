@@ -1,57 +1,71 @@
 //! Ring visual presets, independent of targeting and casting choreography.
 use super::{
-    BillboardEffect, Fade, RefractionImage, RefractionPulse, SpriteOrientation, emission::sprite,
+    BillboardEffect, DrawSlots, Fade, RefractionImage, RefractionPulse, SpriteOrientation,
+    emission::sprite,
 };
 use crate::{
     GameWorld, Operation,
     ring::{LightningColor, SorcerersRing},
 };
 
-fn variation(random: &mut u32, choices: u32) -> f32 {
-    (crate::world::random(random) % choices) as f32
-}
-
 const PROJECTILE_GLOW_UV: [f32; 4] = [0., 64. / 256., 64. / 256., 128. / 256.];
 const PULSE_INTERVAL: u32 = 4;
 const MIN_DARKNESS_IMPACT_SIZE: f32 = 64.;
 
-enum Visual {
-    Sprite(BillboardEffect),
-    Ripple(RefractionPulse),
+/// The particles in a burst share the same birth tick and slot scan.
+/// Continue sampling the recipe after the first error so it consumes the same
+/// random inputs as a successful burst, but publish no further particles.
+pub(crate) struct Visuals<'a> {
+    shot: &'a crate::projectile::Shot,
+    operation: &'a Operation,
+    world: &'a mut GameWorld,
+    slots: DrawSlots,
+    error: Option<String>,
 }
 
-pub(crate) struct Visuals {
-    position: [f32; 3],
-    velocity: [f32; 3],
-    operation: Operation,
-    tick: u32,
-    clock: u32,
-    effects: Vec<Visual>,
-}
-impl Visuals {
-    pub fn new(shot: &crate::projectile::Shot, operation: &Operation, world: &GameWorld) -> Self {
-        Self {
-            position: shot.position,
-            velocity: shot.velocity,
-            operation: operation.clone(),
-            tick: world.tick,
-            clock: world.effect_tick,
-            effects: Vec::new(),
-        }
+impl Visuals<'_> {
+    pub fn emit(
+        shot: &crate::projectile::Shot,
+        operation: &Operation,
+        world: &mut GameWorld,
+        recipe: impl FnOnce(&mut Visuals<'_>),
+    ) -> Result<(), String> {
+        let mut visuals = Visuals {
+            shot,
+            operation,
+            slots: world.effect_slots(|_| world.tick),
+            world,
+            error: None,
+        };
+        recipe(&mut visuals);
+        visuals.error.map_or(Ok(()), Err)
+    }
+
+    fn variation(&mut self, choices: u32) -> f32 {
+        (self.world.random() % choices) as f32
     }
     fn spin(&self) -> f32 {
-        if self.clock & 1 == 0 { -3. } else { 3. }
+        if self.world.effect_tick & 1 == 0 {
+            -3.
+        } else {
+            3.
+        }
     }
     fn add(&mut self, mut particle: BillboardEffect) {
-        particle.position = std::array::from_fn(|i| self.position[i] + particle.position[i]);
+        particle.position = std::array::from_fn(|i| self.shot.position[i] + particle.position[i]);
         particle.operation = Some(self.operation.clone());
-        particle.born = self.tick;
-        self.effects.push(Visual::Sprite(particle));
+        particle.born = self.world.tick;
+        if self.error.is_none() {
+            self.error = self
+                .world
+                .emit_billboard_in(particle, &mut self.slots)
+                .err();
+        }
     }
-    pub fn shot(&mut self, kind: SorcerersRing, age: i32, impact: bool, random: &mut u32) {
+    pub fn shot(&mut self, kind: SorcerersRing, age: i32, impact: bool) {
         use SorcerersRing::*;
         match kind {
-            Fire | Water | LongRangeFire | Ice => self.projectile(kind, age, impact, random),
+            Fire | Water | LongRangeFire | Ice => self.projectile(kind, age, impact),
             Lightning(color) if !impact && age == 1 => {
                 let color = match color {
                     LightningColor::Blue => [32, 32, 255],
@@ -70,15 +84,17 @@ impl Visuals {
                     self.add(bolt);
                 }
             }
-            Wind if !impact => self.wind(age, random),
-            Mana | Darkness => self.mist(kind == Darkness, age, impact, random),
+            Wind if !impact => self.wind(age),
+            Mana | Darkness => self.mist(kind == Darkness, age, impact),
             _ => {}
         }
     }
     fn heading(&self) -> f32 {
-        self.velocity[0].atan2(-self.velocity[1]).to_degrees()
+        self.shot.velocity[0]
+            .atan2(-self.shot.velocity[1])
+            .to_degrees()
     }
-    fn projectile(&mut self, kind: SorcerersRing, age: i32, impact: bool, random: &mut u32) {
+    fn projectile(&mut self, kind: SorcerersRing, age: i32, impact: bool) {
         let water = kind == SorcerersRing::Water;
         let ice = kind == SorcerersRing::Ice;
         let large = ice || kind == SorcerersRing::LongRangeFire;
@@ -97,12 +113,12 @@ impl Visuals {
             [255, 255, 10]
         };
         if impact && ice {
-            self.ice_burst(random);
+            self.ice_burst();
             return;
         }
         if !impact {
             if large {
-                self.helix(ice, age, random);
+                self.helix(ice, age);
             }
             let sizes = if large {
                 [(68., 9, -6., outer), (38., 5, -5., inner)]
@@ -110,11 +126,11 @@ impl Visuals {
                 [(30., 9, -3., outer), (15., 5, -2., inner)]
             };
             for (size, lifetime, shrink, rgb) in sizes {
-                let mut glow = sprite(super::GLOW_SPRITE, size + variation(random, 16), lifetime);
+                let mut glow = sprite(super::GLOW_SPRITE, size + self.variation(16), lifetime);
                 glow.uv = Some(PROJECTILE_GLOW_UV);
                 glow.rgba = [rgb[0], rgb[1], rgb[2], 255];
                 glow.blend = Some(crate::effect::Blend::Additive);
-                glow.rotation[2] = variation(random, 256);
+                glow.rotation[2] = self.variation(256);
                 glow.angular_velocity[2] = self.spin();
                 glow.size_delta = shrink;
                 self.add(glow);
@@ -130,7 +146,7 @@ impl Visuals {
             };
             let mut spark = sprite(
                 super::GLOW_SPRITE,
-                size + variation(random, 4),
+                size + self.variation(4),
                 if impact { 21 } else { 31 },
             );
             spark.rgba = [inner[0], inner[1], inner[2], 255];
@@ -144,13 +160,13 @@ impl Visuals {
                         16.
                     };
                     let bias = if water { -1. / 6. } else { 0.5 };
-                    (variation(random, 64) - 31.) / divisor + self.velocity[i] * bias
+                    (self.variation(64) - 31.) / divisor + self.shot.velocity[i] * bias
                 })
             } else {
                 [
-                    (variation(random, 32) - 7.) / 32.,
-                    (variation(random, 32) - 7.) / 32.,
-                    -1. - variation(random, 16) / 32.,
+                    (self.variation(32) - 7.) / 32.,
+                    (self.variation(32) - 7.) / 32.,
+                    -1. - self.variation(16) / 32.,
                 ]
             };
             self.add(spark);
@@ -162,17 +178,17 @@ impl Visuals {
             self.add(star);
         }
     }
-    fn helix(&mut self, ice: bool, age: i32, random: &mut u32) {
+    fn helix(&mut self, ice: bool, age: i32) {
         const SAMPLES: i32 = 8;
         const RADIUS: f32 = 25.;
         const TURN_PER_SAMPLE: f32 = 8.;
         for sample in 0..SAMPLES {
             let angle = -(((age - 1) * SAMPLES + sample + 1) as f32 * TURN_PER_SAMPLE).to_radians();
-            let mut dot = sprite(super::GLOW_SPRITE, 8. + variation(random, 16), 16);
+            let mut dot = sprite(super::GLOW_SPRITE, 8. + self.variation(16), 16);
             dot.uv = Some(PROJECTILE_GLOW_UV);
             dot.blend = Some(crate::effect::Blend::Additive);
             dot.position =
-                std::array::from_fn(|i| self.velocity[i] * sample as f32 / SAMPLES as f32);
+                std::array::from_fn(|i| self.shot.velocity[i] * sample as f32 / SAMPLES as f32);
             dot.position[0] += RADIUS * angle.cos();
             dot.position[2] += RADIUS * angle.sin();
             dot.rgba = if ice {
@@ -181,17 +197,17 @@ impl Visuals {
                 [252, 20, 20, 255]
             };
             dot.fade = Fade::Linear(-17.);
-            dot.rotation[2] = variation(random, 256);
+            dot.rotation[2] = self.variation(256);
             dot.angular_velocity[2] = self.spin();
             self.add(dot);
         }
     }
-    fn ice_burst(&mut self, random: &mut u32) {
+    fn ice_burst(&mut self) {
         for index in 0..16 {
-            let position = std::array::from_fn(|_| variation(random, 64) - 31.);
-            let phase = variation(random, 256);
-            let spin = if variation(random, 2) == 1. { 3. } else { -3. };
-            let mut star = sprite(super::STAR_SPRITE, 16. + variation(random, 4), 61);
+            let position = std::array::from_fn(|_| self.variation(64) - 31.);
+            let phase = self.variation(256);
+            let spin = if self.variation(2) == 1. { 3. } else { -3. };
+            let mut star = sprite(super::STAR_SPRITE, 16. + self.variation(4), 61);
             star.position = position;
             star.velocity[2] = -phase / 128.;
             star.rgba = if index % 2 == 0 {
@@ -208,8 +224,8 @@ impl Visuals {
         orb.fade = Fade::Linear(-255. / 60.);
         self.add(orb);
     }
-    fn mist(&mut self, dark: bool, age: i32, impact: bool, random: &mut u32) {
-        if !self.clock.is_multiple_of(PULSE_INTERVAL) && !impact {
+    fn mist(&mut self, dark: bool, age: i32, impact: bool) {
+        if !self.world.effect_tick.is_multiple_of(PULSE_INTERVAL) && !impact {
             return;
         }
         let lifetime = match (dark, impact) {
@@ -225,18 +241,18 @@ impl Visuals {
         for _ in 0..4 {
             let mut dot = sprite(super::GLOW_SPRITE, size, lifetime + 1);
             dot.blend = Some(crate::effect::Blend::Alpha);
-            dot.position = std::array::from_fn(|_| variation(random, 32) - 15.);
-            dot.angular_velocity[2] = (variation(random, 16) - 7.) / 8.;
+            dot.position = std::array::from_fn(|_| self.variation(32) - 15.);
+            dot.angular_velocity[2] = (self.variation(16) - 7.) / 8.;
             if !impact {
-                dot.velocity[2] = -0.2 - variation(random, 16) / 32.;
+                dot.velocity[2] = -0.2 - self.variation(16) / 32.;
             }
             dot.rgba = if dark {
                 [0, 0, 0, 255]
             } else {
                 [
-                    22 + variation(random, 64) as u8,
-                    22 + variation(random, 64) as u8,
-                    22 + variation(random, 64) as u8,
+                    22 + self.variation(64) as u8,
+                    22 + self.variation(64) as u8,
+                    22 + self.variation(64) as u8,
                     128,
                 ]
             };
@@ -250,17 +266,16 @@ impl Visuals {
         }
         if !dark {
             for _ in 0..4 {
-                let position =
-                    std::array::from_fn(|_| variation(random, age as u32 * 2) - age as f32);
+                let position = std::array::from_fn(|_| self.variation(age as u32 * 2) - age as f32);
                 let fall = if impact {
-                    -0.2 - variation(random, 16) / 32.
+                    -0.2 - self.variation(16) / 32.
                 } else {
                     0.
                 };
-                let rotation = variation(random, 16) - 7.;
+                let rotation = self.variation(16) - 7.;
                 let mut star = sprite(
                     super::STAR_SPRITE,
-                    4. + variation(random, 16),
+                    4. + self.variation(16),
                     if impact { 61 } else { 21 },
                 );
                 star.position = position;
@@ -271,30 +286,12 @@ impl Visuals {
             }
         }
     }
-    fn wind(&mut self, age: i32, random: &mut u32) {
-        if self.clock.is_multiple_of(PULSE_INTERVAL) {
-            self.effects.push(Visual::Ripple(RefractionPulse {
-                draw_order: 0,
-                operation: Some(self.operation.clone()),
-                owner: None,
-                image: RefractionImage::Air,
-                palette: 0,
-                tint: [None; 3],
-                orientation: SpriteOrientation::Camera,
-                angular_velocity: [0.; 3],
-                rotation: [0., 0., 90.],
-                rotation_order: Default::default(),
-                position: self.position,
-                velocity: [0.; 3],
-                speed: 0.,
-                normalize_velocity: false,
-                born: self.tick,
-                lifetime: 16,
-                size: 96.,
-                growth: 0.,
-                alpha: 128.,
-                fade: Fade::Linear(-8.),
-            }));
+    fn wind(&mut self, age: i32) {
+        if self.world.effect_tick.is_multiple_of(PULSE_INTERVAL) {
+            let mut pulse = self.ripple(16, 96., 0.);
+            pulse.image = RefractionImage::Air;
+            pulse.fade = Fade::Linear(-8.);
+            self.refract(pulse);
         }
         if age == 5 {
             for rgba in [[64, 64, 64, 32], [64, 255, 64, 64]] {
@@ -314,14 +311,14 @@ impl Visuals {
             streak.rgba = [64, 64, 64, 64];
             streak.fade = Fade::Linear(-64. / 15.);
             streak.rotation[2] = 90. + self.heading();
-            streak.position = std::array::from_fn(|_| variation(random, 64) - 31.);
-            streak.velocity = self.velocity.map(|v| -v * 0.5);
+            streak.position = std::array::from_fn(|_| self.variation(64) - 31.);
+            streak.velocity = self.shot.velocity.map(|v| -v * 0.5);
             self.add(streak);
         }
         // Each gust also advances the shared visual random stream.
-        crate::world::random(random);
+        self.world.random();
     }
-    pub fn electric(&mut self, flying: bool, age: u32, random: &mut u32) {
+    pub fn electric(&mut self, flying: bool, age: u32) {
         let neutral = [64, 64, 64];
         let blue = [1, 1, 63];
         let layers: &[_] = if flying {
@@ -342,7 +339,7 @@ impl Visuals {
             // Activation scripts pause the orb lifetime, but its light keeps moving.
             &[
                 (
-                    self.clock.is_multiple_of(PULSE_INTERVAL),
+                    self.world.effect_tick.is_multiple_of(PULSE_INTERVAL),
                     super::ORB_SPRITE,
                     80.,
                     16,
@@ -351,7 +348,7 @@ impl Visuals {
                     224,
                 ),
                 (
-                    self.clock.is_multiple_of(2),
+                    self.world.effect_tick.is_multiple_of(2),
                     super::ELECTRIC_ARC_SPRITE,
                     100.,
                     32,
@@ -365,10 +362,10 @@ impl Visuals {
             if !emit {
                 continue;
             }
-            let mut particle = sprite(recipe, size + variation(random, jitter), lifetime);
+            let mut particle = sprite(recipe, size + self.variation(jitter), lifetime);
             particle.rgba = [rgb[0], rgb[1], rgb[2], alpha];
             particle.size_delta = -3.;
-            particle.rotation[2] = variation(random, 256);
+            particle.rotation[2] = self.variation(256);
             particle.angular_velocity[2] = if flying && recipe == super::ORB_SPRITE && rgb == blue {
                 0.
             } else {
@@ -378,23 +375,23 @@ impl Visuals {
         }
     }
 
-    pub fn bomb(&mut self, burst: bool, random: &mut u32) {
+    pub fn bomb(&mut self, burst: bool) {
         const GRAVITY: f32 = -0.98;
         const HEIGHT: f32 = 30.;
         const FLAME_TICKS: u32 = 71;
         if burst {
             for _ in 0..128 {
                 let mut flame = sprite(super::FLAME_SPRITE, 50., FLAME_TICKS);
-                flame.palette = Some(24 + variation(random, 7) as u16);
+                flame.palette = Some(24 + self.variation(7) as u16);
                 flame.rgba[3] = 192;
                 flame.velocity = [
-                    (variation(random, 64) - 31.) / 4.,
-                    (variation(random, 64) - 31.) / 4.,
-                    10. + variation(random, 64) / 4.,
+                    (self.variation(64) - 31.) / 4.,
+                    (self.variation(64) - 31.) / 4.,
+                    10. + self.variation(64) / 4.,
                 ];
                 flame.position[2] = HEIGHT;
                 flame.gravity = GRAVITY;
-                flame.angular_velocity[2] = variation(random, 16) - 7.;
+                flame.angular_velocity[2] = self.variation(16) - 7.;
                 self.add(flame);
             }
             for rgba in [[64, 64, 64, 192], [63, 1, 1, 128]] {
@@ -411,17 +408,13 @@ impl Visuals {
             (200., 64, [255, 40, 40], true),
             (40., 32, [255, 255, 40], false),
         ] {
-            let lifetime = 2 + variation(random, 16) as u32;
+            let lifetime = 2 + self.variation(16) as u32;
             let (growth, spin) = if flickers {
-                (variation(random, 8), variation(random, 8) - 3.)
+                (self.variation(8), self.variation(8) - 3.)
             } else {
                 (6., 0.)
             };
-            let mut glow = sprite(
-                super::GLOW_SPRITE,
-                size + variation(random, spread),
-                lifetime,
-            );
+            let mut glow = sprite(super::GLOW_SPRITE, size + self.variation(spread), lifetime);
             glow.blend = Some(crate::effect::Blend::Additive);
             glow.position[2] = HEIGHT;
             glow.rgba = [rgb[0], rgb[1], rgb[2], 192];
@@ -431,7 +424,7 @@ impl Visuals {
         }
     }
     pub fn pulse(&mut self, color: Option<[u8; 3]>) {
-        self.sound_ripple();
+        self.refract(self.ripple(61, 1., 10.));
         for (image, rgb) in [
             (super::ORB_SPRITE, color.unwrap_or([255, 64, 64])),
             (super::WORLD_GLOW_SPRITE, color.unwrap_or([255; 3])),
@@ -455,61 +448,26 @@ impl Visuals {
         self.add(ring);
     }
     pub fn ground_ripple(&mut self) {
-        self.effects.push(Visual::Ripple(RefractionPulse {
-            draw_order: 0,
-            operation: Some(self.operation.clone()),
-            owner: None,
-            image: RefractionImage::Ripple,
-            palette: 0,
-            tint: [None; 3],
-            orientation: SpriteOrientation::World,
-            angular_velocity: [0.; 3],
-            rotation: [0., 0., 90.],
-            rotation_order: Default::default(),
-            position: [self.position[0], self.position[1], 4.],
-            velocity: [0.; 3],
-            speed: 0.,
-            normalize_velocity: false,
-            born: self.tick,
-            lifetime: 41,
-            size: 30.,
-            growth: 20.,
-            alpha: 192.,
-            fade: Fade::tail(41),
-        }));
+        let mut pulse = self.ripple(41, 30., 20.);
+        pulse.orientation = SpriteOrientation::World;
+        pulse.position[2] = 4.;
+        pulse.alpha = 192.;
+        self.refract(pulse);
     }
-    fn sound_ripple(&mut self) {
-        const LIFETIME: u32 = 61;
-        self.effects.push(Visual::Ripple(RefractionPulse {
-            draw_order: 0,
+    fn ripple(&self, lifetime: u32, size: f32, growth: f32) -> RefractionPulse {
+        RefractionPulse {
             operation: Some(self.operation.clone()),
-            owner: None,
-            image: RefractionImage::Ripple,
-            palette: 0,
-            tint: [None; 3],
             orientation: SpriteOrientation::Camera,
-            angular_velocity: [0.; 3],
             rotation: [0., 0., 90.],
-            rotation_order: Default::default(),
-            position: self.position,
-            velocity: [0.; 3],
-            speed: 0.,
-            normalize_velocity: false,
-            born: self.tick,
-            lifetime: LIFETIME,
-            size: 1.,
-            growth: 10.,
+            size,
+            growth,
             alpha: 128.,
-            fade: Fade::tail(LIFETIME),
-        }));
-    }
-    pub fn publish(self, world: &mut GameWorld) -> Result<(), String> {
-        for effect in self.effects {
-            match effect {
-                Visual::Sprite(particle) => world.emit_billboard(particle)?,
-                Visual::Ripple(ripple) => world.emit_refraction(ripple)?,
-            };
+            ..RefractionPulse::ripple(self.shot.position, self.world.tick, lifetime)
         }
-        Ok(())
+    }
+    fn refract(&mut self, pulse: RefractionPulse) {
+        if self.error.is_none() {
+            self.error = self.world.emit_refraction_in(pulse, &mut self.slots).err();
+        }
     }
 }

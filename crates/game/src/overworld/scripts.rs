@@ -13,10 +13,13 @@ use resonance_content::{
     },
     resources::{Key, NativeBindings as ResourceBindings, Resource},
 };
-use resonance_events::PersistentState;
+use resonance_events::{PersistentState, ResourceLibrary};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+};
+use symphonia_script::vm::{
+    AuthoredBindings, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
 };
 use symphonia_script::{
     Program,
@@ -26,28 +29,38 @@ use symphonia_script::{
     },
 };
 use symphonia_script_compiler::SourceResolver;
-use symphonia_script_vm::{
-    AuthoredBindings, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
-};
 
 const LOCATION: Type = Type::Asset("game::world::Location");
 const MODEL: Type = Type::Asset("game::world::Model");
 const ITEM: Type = Type::Asset("game::items::Item");
 const MUSIC: Type = Type::Asset("game::audio::Music");
 
-const fn native(
-    opcode: u16,
-    name: &'static str,
-    parameters: &'static [Type],
-    result: Option<Type>,
-) -> NativeDeclaration {
-    NativeDeclaration {
-        name,
-        opcode,
-        parameters,
-        result,
-        suspends: false,
-    }
+// The VM and the compiler share these declarations. Every world argument
+// occupies one slot, so a handler can destructure the validated slice by name.
+macro_rules! world_natives {
+    (@result) => { None };
+    (@result $result:ident) => { Some($result) };
+    ($(
+        $opcode:literal $name:literal($($arg:ident: $kind:ident),*) $(-> $result:ident)?
+            => |$host:ident| { $($body:tt)* };
+    )+) => {
+        AuthoredBindings::<Self>::new()
+        $(.register_typed_values(
+            NativeDeclaration {
+                opcode: $opcode,
+                name: $name,
+                parameters: &[$($kind),*],
+                result: world_natives!(@result $($result)?),
+                suspends: false,
+            },
+            |$host, args, _| {
+                let [$($arg),*] = args else {
+                    return Err(concat!($name, " argument count mismatch").into());
+                };
+                $($body)*
+            },
+        ))+
+    };
 }
 
 enum RuleHost<'a> {
@@ -168,209 +181,109 @@ impl Host for RuleHost<'_> {
             .validate_asset_type(kind, reference)
             .map_err(|e| e.to_string())
     }
-    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
-        .register_typed_values(
-            native(64, "game::native::world::global", &[I32], Some(I32)),
-            |h, a, _| {
-                value(
-                    resonance_events::script_global(h.progress()?.memory, a[0].as_scalar()?)
-                        .map_err(|e| e.to_string())?,
-                )
-            },
-        )
-        .register_typed_values(
-            native(65, "game::native::world::flag", &[I32], Some(Bool)),
-            |h, a, _| value(h.progress()?.event_flags.contains(&id(a[0].as_scalar()?)?)),
-        )
-        .register_typed_values(
-            native(66, "game::world::item_count", &[ITEM], Some(I32)),
-            |h, a, _| {
-                value(
-                    h.progress()?
-                        .items
-                        .get(&h.key::<resonance_content::items::Entry>(&a[0])?)
-                        .copied()
-                        .unwrap_or(0),
-                )
-            },
-        )
-        .register_typed_values(
-            native(67, "game::world::visited", &[LOCATION], Some(Bool)),
-            |h, a, _| value(h.progress()?.visited.contains(&h.key::<Landmark>(&a[0])?)),
-        )
-        .register_typed_values(
-            native(68, "game::world::party_available", &[LOCATION], Some(Bool)),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                let landmark = h
-                    .locations()?
-                    .definition(&key)
-                    .ok_or("unknown world location")?;
-                value(h.progress()?.party_available(landmark))
-            },
-        )
-        .register_typed_values(
-            native(69, "game::world::guidepost_count", &[], Some(I32)),
-            |h, _, _| {
-                value(
-                    i32::try_from(h.locations()?.guideposts.len())
-                        .map_err(|_| "guidepost count exceeds range")?,
-                )
-            },
-        )
-        .register_typed_values(
-            native(
-                70,
-                "game::world::guidepost_location",
-                &[I32],
-                Some(LOCATION),
-            ),
-            |h, a, _| {
-                let key = h
-                    .locations()?
-                    .guideposts
-                    .get(a[0].as_scalar()? as usize)
-                    .ok_or("invalid guidepost index")?;
-                Ok(NativeResult::Resource(
-                    resonance_events::ResourceLibrary::asset(key),
-                ))
-            },
-        )
-        .register_typed_values(
-            native(71, "game::world::guidepost_known", &[I32], Some(Bool)),
-            |h, a, _| {
-                let locations = h.locations()?;
-                let key = locations
-                    .guideposts
-                    .get(a[0].as_scalar()? as usize)
-                    .ok_or("invalid guidepost index")?;
-                let post = locations.guidepost(key).ok_or("missing guidepost")?;
-                value(
-                    h.progress()?
-                        .event_flags
-                        .contains(&post.discovery_flag.get()),
-                )
-            },
-        )
-        .register_typed_values(
-            native(72, "game::world::set_interaction", &[LOCATION, I32], None),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                let raw =
-                    u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid landmark interaction")?;
-                let interaction = Interaction::try_from(raw).map_err(|e| e.to_string())?;
-                h.set(&key, |a| a.interaction = interaction)
-            },
-        )
-        .register_typed_values(
-            native(73, "game::world::hide_marker", &[LOCATION], None),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                h.set(&key, |a| a.marker = Marker::None)
-            },
-        )
-        .register_typed_values(
-            native(74, "game::world::set_model", &[LOCATION, MODEL], None),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                let model = h.key::<WorldModel>(&a[1])?;
-                h.set(&key, |appearance| appearance.marker = Marker::Model(model))
-            },
-        )
-        .register_typed_values(
-            native(75, "game::world::unmodeled_marker", &[LOCATION], None),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                h.set(&key, |a| a.marker = Marker::Unmodeled)
-            },
-        )
-        .register_typed_values(
-            native(76, "game::world::blocked", &[LOCATION], Some(Bool)),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                let appearance = match h {
-                    RuleHost::Refresh { appearances, .. } => appearances.get(&key).cloned(),
-                    _ => h.locations()?.appearance(&key),
-                };
-                value(appearance.is_some_and(|a| a.interaction == Interaction::Blocked))
-            },
-        )
-        .register_typed_values(
-            native(77, "game::world::alternate_tile", &[I32, I32], None),
-            |h, a, _| {
-                let RuleHost::Terrain { alternates, .. } = h else {
-                    return Err("terrain writes require terrain selection".into());
-                };
-                let column =
-                    u8::try_from(a[0].as_scalar()?).map_err(|_| "invalid terrain column")?;
-                let row = u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid terrain row")?;
-                alternates.insert(TileCoordinate::new(column, row).map_err(|e| e.to_string())?);
-                Ok(NativeResult::Continue(None))
-            },
-        )
-        .register_typed_values(
-            native(78, "game::native::world::location", &[I32], Some(LOCATION)),
-            |h, a, _| h.native_asset::<Landmark>(&a[0]),
-        )
-        .register_typed_values(
-            native(79, "game::native::world::item", &[I32], Some(ITEM)),
-            |h, a, _| h.native_asset::<resonance_content::items::Entry>(&a[0]),
-        )
-        .register_typed_values(
-            native(
-                80,
-                "game::native::world::marker_model",
-                &[I32, I32],
-                Some(MODEL),
-            ),
-            |h, a, _| {
-                let world = a[0].as_scalar()?;
-                let model = a[1].as_scalar()?;
-                if !(0..2).contains(&world) || !(0..256).contains(&model) {
-                    return Err("invalid native marker selector".into());
-                }
-                let library = h.library()?;
-                let key = library
-                    .document::<ResourceBindings<WorldModel>>("bindings/world-markers.jsonc")
-                    .and_then(|b| b.target((world * 256 + model) as u32))
-                    .map_err(|e| e.to_string())?;
-                library
-                    .catalogue::<WorldModel>()
-                    .and_then(|c| c.get(key))
-                    .map_err(|e| e.to_string())?;
-                Ok(NativeResult::Resource(
-                    resonance_events::ResourceLibrary::asset(key),
-                ))
-            },
-        )
-        .register_typed_values(
-            native(
-                81,
-                "game::native::world::location_in_range",
-                &[LOCATION, I32, I32],
-                Some(Bool),
-            ),
-            |h, a, _| {
-                let key = h.key::<Landmark>(&a[0])?;
-                let first = u32::from(id(a[1].as_scalar()?)?);
-                let last = u32::from(id(a[2].as_scalar()?)?);
-                let bindings = h
-                    .library()?
-                    .document::<ResourceBindings<Landmark>>(
-                        resonance_content::overworld::document::LOCATIONS,
-                    )
-                    .map_err(|e| e.to_string())?;
-                value(
-                    bindings
-                        .iter()
-                        .any(|(id, target)| (first..=last).contains(&id) && target == &key),
-                )
-            },
-        )
-        .register_typed_values(
-            native(82, "game::native::world::music", &[I32], Some(MUSIC)),
-            |h, a, _| h.native_asset::<resonance_content::music::Definition>(&a[0]),
-        );
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = world_natives! {
+        64 "game::native::world::global"(index: I32) -> I32 => |h| {
+            let word = resonance_events::script_global(h.progress()?.memory, index.as_scalar()?);
+            value(word.map_err(|e| e.to_string())?)
+        };
+        65 "game::native::world::flag"(flag: I32) -> Bool => |h| {
+            value(h.progress()?.event_flags.contains(&id(flag.as_scalar()?)?))
+        };
+        66 "game::world::item_count"(item: ITEM) -> I32 => |h| {
+            let items = h.progress()?.items;
+            let key = h.key::<resonance_content::items::Entry>(item)?;
+            value(items.get(&key).copied().unwrap_or(0))
+        };
+        67 "game::world::visited"(location: LOCATION) -> Bool => |h| {
+            value(h.progress()?.visited.contains(&h.key::<Landmark>(location)?))
+        };
+        68 "game::world::party_available"(location: LOCATION) -> Bool => |h| {
+            let key = h.key::<Landmark>(location)?;
+            let landmark = h.locations()?.definition(&key).ok_or("unknown world location")?;
+            value(h.progress()?.party_available(landmark))
+        };
+        69 "game::world::guidepost_count"() -> I32 => |h| {
+            let count = h.locations()?.guideposts.len();
+            value(i32::try_from(count).map_err(|_| "guidepost count exceeds range")?)
+        };
+        70 "game::world::guidepost_location"(index: I32) -> LOCATION => |h| {
+            let key = h.locations()?.guidepost_key(index.as_scalar()?)?;
+            Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+        };
+        71 "game::world::guidepost_known"(index: I32) -> Bool => |h| {
+            let locations = h.locations()?;
+            let key = locations.guidepost_key(index.as_scalar()?)?;
+            let post = locations.guidepost(key).ok_or("missing guidepost")?;
+            value(h.progress()?.event_flags.contains(&post.discovery_flag.get()))
+        };
+        72 "game::world::set_interaction"(location: LOCATION, mode: I32) => |h| {
+            let key = h.key::<Landmark>(location)?;
+            let raw = u8::try_from(mode.as_scalar()?).map_err(|_| "invalid landmark interaction")?;
+            let interaction = Interaction::try_from(raw).map_err(|e| e.to_string())?;
+            h.set(&key, |a| a.interaction = interaction)
+        };
+        73 "game::world::hide_marker"(location: LOCATION) => |h| {
+            let key = h.key::<Landmark>(location)?;
+            h.set(&key, |a| a.marker = Marker::None)
+        };
+        74 "game::world::set_model"(location: LOCATION, model: MODEL) => |h| {
+            let key = h.key::<Landmark>(location)?;
+            let model = h.key::<WorldModel>(model)?;
+            h.set(&key, |a| a.marker = Marker::Model(model))
+        };
+        75 "game::world::unmodeled_marker"(location: LOCATION) => |h| {
+            let key = h.key::<Landmark>(location)?;
+            h.set(&key, |a| a.marker = Marker::Unmodeled)
+        };
+        76 "game::world::blocked"(location: LOCATION) -> Bool => |h| {
+            let key = h.key::<Landmark>(location)?;
+            let appearance = match h {
+                RuleHost::Refresh { appearances, .. } => appearances.get(&key).cloned(),
+                _ => h.locations()?.appearance(&key),
+            };
+            value(appearance.is_some_and(|a| a.interaction == Interaction::Blocked))
+        };
+        77 "game::world::alternate_tile"(column: I32, row: I32) => |h| {
+            let RuleHost::Terrain { alternates, .. } = h else {
+                return Err("terrain writes require terrain selection".into());
+            };
+            let column = u8::try_from(column.as_scalar()?).map_err(|_| "invalid terrain column")?;
+            let row = u8::try_from(row.as_scalar()?).map_err(|_| "invalid terrain row")?;
+            alternates.insert(TileCoordinate::new(column, row).map_err(|e| e.to_string())?);
+            Ok(NativeResult::Continue(None))
+        };
+        78 "game::native::world::location"(selector: I32) -> LOCATION => |h| {
+            h.native_asset::<Landmark>(selector)
+        };
+        79 "game::native::world::item"(selector: I32) -> ITEM => |h| {
+            h.native_asset::<resonance_content::items::Entry>(selector)
+        };
+        80 "game::native::world::marker_model"(world: I32, model: I32) -> MODEL => |h| {
+            let world = world.as_scalar()?;
+            let model = model.as_scalar()?;
+            if !(0..2).contains(&world) || !(0..256).contains(&model) {
+                return Err("invalid native marker selector".into());
+            }
+            let library = h.library()?;
+            let key = library.document::<ResourceBindings<WorldModel>>(
+                resonance_content::overworld::document::MARKERS,
+            ).and_then(|b| b.target((world * 256 + model) as u32)).map_err(|e| e.to_string())?;
+            library.catalogue::<WorldModel>().and_then(|c| c.get(key)).map_err(|e| e.to_string())?;
+            Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
+        };
+        81 "game::native::world::location_in_range"(location: LOCATION, first: I32, last: I32) -> Bool => |h| {
+            let key = h.key::<Landmark>(location)?;
+            let first = u32::from(id(first.as_scalar()?)?);
+            let last = u32::from(id(last.as_scalar()?)?);
+            let bindings = h.library()?.document::<ResourceBindings<Landmark>>(
+                resonance_content::overworld::document::LOCATIONS,
+            ).map_err(|e| e.to_string())?;
+            value(bindings.iter().any(|(id, target)| (first..=last).contains(&id) && target == &key))
+        };
+        82 "game::native::world::music"(selector: I32) -> MUSIC => |h| {
+            h.native_asset::<resonance_content::music::Definition>(selector)
+        };
+    };
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
@@ -526,16 +439,11 @@ impl Rules {
         persistent: &mut PersistentState,
         library: &Library,
     ) -> Result<()> {
-        let progress = Progress::new(
-            &persistent.memory,
-            persistent
-                .party
-                .as_ref()
-                .context("world party is missing")?,
-            &persistent.event_flags,
-            &persistent.script_state,
-            library,
-        );
+        let party = persistent
+            .party
+            .as_ref()
+            .context("world party is missing")?;
+        let progress = Progress::saved(persistent, party, library);
         let mut state = persistent.script_state.clone();
         self.run::<0>(
             Rule::OnEnter,
@@ -551,7 +459,7 @@ impl Rules {
     pub(super) fn records_visit(&self, location: &LocationKey, library: &Library) -> Result<bool> {
         let [value] = self.run(
             Rule::RecordsVisit,
-            &[resonance_events::ResourceLibrary::asset(location)],
+            &[ResourceLibrary::asset(location)],
             &mut RuleHost::Pure(library),
         )?;
         Ok(value.as_scalar().map_err(anyhow::Error::msg)? != 0)
@@ -560,7 +468,7 @@ impl Rules {
         &self,
         mount: Mount,
         bank: i32,
-        resources: &resonance_events::ResourceLibrary,
+        resources: &ResourceLibrary,
     ) -> Result<resonance_content::music::Key> {
         let [value] = self.run(
             Rule::Music,

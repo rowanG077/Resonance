@@ -6,7 +6,7 @@ use resonance_game::menu::techniques::Page as TechPage;
 impl<'b> Canvas<'_, 'b> {
     pub(super) fn roster(&self, service: Option<Service>) -> Result<TechPage<'b>> {
         let menu = self.menu()?;
-        let roster = if let Some(BattlePage::Editor(_, roster)) = self.battle {
+        let roster = if let Owner::Battle(BattlePage::Editor(_, roster)) = self.owner {
             roster
         } else {
             anyhow::ensure!(

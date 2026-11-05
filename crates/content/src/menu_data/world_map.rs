@@ -2,8 +2,7 @@ use super::*;
 use crate::overworld::{Landmark, landmarks::Key as LocationKey};
 pub mod document;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct WorldMapData {
     /// Prepared from the shared landmark document; never written into menu data.
     #[serde(skip)]
@@ -12,15 +11,9 @@ pub struct WorldMapData {
     pub shops: BTreeMap<ShopKey, Shop>,
 }
 
-pub type ShopKey = crate::resources::Key<Shop>;
-impl crate::resources::Resource for Shop {
-    const FAMILY: &'static str = "shop";
-    const ROOT: &'static str = "shops";
-    const ENTRY: &'static str = "shop.jsonc";
-}
+resource_paths!(Shop as ShopKey; "shop", "shops");
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Shop {
     pub name: String,
     pub stock: BTreeMap<crate::items::Key, i32>,
@@ -40,10 +33,7 @@ impl Shop {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ShopTrade {
     Buy,
     Sell,

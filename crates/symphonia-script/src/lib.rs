@@ -3,7 +3,7 @@
 extern crate self as symphonia_script;
 pub mod authored;
 pub mod schema;
-pub use asset_schema_derive::{AssetSchema, TryMap};
+pub use asset_schema_derive::{AssetSchema, TryMap, asset};
 pub mod message;
 mod native;
 pub use native::NativeCall;
@@ -22,3 +22,4 @@ pub const COMPILER_TRANSIENT_BYTE: u16 = u16::MAX;
 pub mod value;
 
 pub mod managed;
+pub mod vm;

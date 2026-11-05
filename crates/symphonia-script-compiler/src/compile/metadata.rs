@@ -1,9 +1,5 @@
 //! Managed storage/type adapters for the existing authored compiler walk.
 use super::*;
-use std::{
-    cell::{Ref, RefCell},
-    sync::Arc,
-};
 use symphonia_script::{
     managed::{self, Instruction as M, PathStep, Selector},
     schema::{Field, Graph, Shape, Tag, TypeId, Variant as Case},
@@ -14,7 +10,7 @@ pub(super) fn profile(
     graph: &Graph,
     root: TypeId,
     at: &Location,
-) -> Result<RefCell<managed::Module>, Diagnostic> {
+) -> Result<managed::Module, Diagnostic> {
     graph.check().map_err(|error| at.error(error))?;
     if !graph.contains(root) {
         return Err(at.error("unknown asset root type"));
@@ -22,13 +18,13 @@ pub(super) fn profile(
     let mut graph = graph.clone();
     macro_rules! primitives {($($name:literal=>$ty:ty),* $(,)?)=>{$(let id=graph.register::<$ty>();graph.alias($name,id).map_err(|error|at.error(error))?;)*};}
     primitives!("i8"=>i8,"i16"=>i16,"i32"=>i32,"i64"=>i64,"u8"=>u8,"u16"=>u16,"u32"=>u32,"u64"=>u64,"f32"=>f32,"f64"=>f64,"bool"=>bool,"string"=>String,"()"=>());
-    Ok(RefCell::new(managed::Module {
+    Ok(managed::Module {
         graph: Arc::new(graph),
         result: root,
         literals: vec![],
         records: vec![],
         paths: vec![],
-    }))
+    })
 }
 pub(super) fn external(graph: Option<&Graph>, import: &str) -> bool {
     graph.is_some_and(|graph| {
@@ -41,30 +37,29 @@ pub(super) fn external(graph: Option<&Graph>, import: &str) -> bool {
 }
 impl Compiler<'_> {
     pub(super) fn metadata_external(&self, import: &str) -> bool {
-        self.managed
+        self.output
+            .managed
             .as_ref()
-            .is_some_and(|m| external(Some(&m.borrow().graph), import))
+            .is_some_and(|m| external(Some(&m.graph), import))
     }
     pub(super) fn metadata_named(&self, name: &str) -> TypeId {
         self.metadata_graph().exports()[name]
     }
-    pub(super) fn metadata_shape(&self, name: String, shape: Shape) -> TypeId {
-        let mut module = self.managed.as_ref().unwrap().borrow_mut();
+    pub(super) fn metadata_shape(&mut self, name: String, shape: Shape) -> TypeId {
+        let module = self.output.managed.as_mut().unwrap();
         let graph = Arc::make_mut(&mut module.graph);
         let id = graph.reserve(name);
         graph.define(id, shape);
         id
     }
-    pub(super) fn metadata_list(&self, element: TypeId) -> TypeId {
+    pub(super) fn metadata_list(&mut self, element: TypeId) -> TypeId {
         self.metadata_shape(
             format!("list:{}", element.0),
             Shape::List { element, len: None },
         )
     }
-    pub(super) fn metadata_graph(&self) -> Ref<'_, Graph> {
-        Ref::map(self.managed.as_ref().unwrap().borrow(), |module| {
-            module.graph.as_ref()
-        })
+    pub(super) fn metadata_graph(&self) -> &Graph {
+        &self.output.managed.as_ref().unwrap().graph
     }
 
     pub(super) fn metadata_get(&self, id: TypeId) -> Shape {
@@ -72,11 +67,11 @@ impl Compiler<'_> {
         graph.get(graph.resolve_alias(id)).shape.clone()
     }
     pub(super) fn define_record(&mut self, name: String, fields: Vec<(String, Ty)>) {
-        let Some(module) = &mut self.managed else {
+        let Some(module) = &mut self.output.managed else {
             self.records.insert(name, fields);
             return;
         };
-        let graph = Arc::make_mut(&mut module.get_mut().graph);
+        let graph = Arc::make_mut(&mut module.graph);
         let id = graph.exports()[&name];
         graph.define(
             id,
@@ -99,11 +94,11 @@ impl Compiler<'_> {
     }
 
     pub(super) fn define_enum(&mut self, qualified: String, variants: Vec<Variant>) {
-        let Some(module) = &mut self.managed else {
+        let Some(module) = &mut self.output.managed else {
             self.enums.insert(qualified, variants);
             return;
         };
-        let graph = Arc::make_mut(&mut module.get_mut().graph);
+        let graph = Arc::make_mut(&mut module.graph);
         let unit = graph.exports()["()"];
         let id = graph.exports()[&qualified];
         let variants = variants
@@ -148,7 +143,7 @@ impl Compiler<'_> {
         signatures: &mut BTreeMap<String, Function<'_>>,
         at: &Location,
     ) -> Result<(), Diagnostic> {
-        let Some(module) = &self.managed else {
+        let Some(module) = &self.output.managed else {
             return Ok(());
         };
         if self.modules[root].kind != ScriptKind::Assets {
@@ -158,7 +153,7 @@ impl Compiler<'_> {
         let function = signatures
             .get(&name)
             .ok_or_else(|| at.error("asset entry must export patch(original:T)->T"))?;
-        let expected = Ty::Managed(module.borrow().result);
+        let expected = Ty::Managed(module.result);
         if !function.ast.public
             || function.parameters != [expected.clone()]
             || function.result != expected
@@ -168,11 +163,7 @@ impl Compiler<'_> {
             );
         }
         select_entry(signatures, &name);
-        module
-            .borrow()
-            .graph
-            .check()
-            .map_err(|error| at.error(error))
+        module.graph.check().map_err(|error| at.error(error))
     }
     pub(super) fn same(&self, expected: &Ty, actual: &Ty, at: &Location) -> Result<(), Diagnostic> {
         if let (Ty::Managed(a), Ty::Managed(b)) = (expected, actual) {
@@ -210,21 +201,21 @@ impl Compiler<'_> {
                     _ => false,
                 }
             }
-            if fits(&self.metadata_graph(), *a, *b, &mut BTreeSet::new()) {
+            if fits(self.metadata_graph(), *a, *b, &mut BTreeSet::new()) {
                 return Ok(());
             }
         }
         same(expected, actual, at)
     }
     pub(super) fn boolean(&self) -> Ty {
-        if self.managed.is_some() {
+        if self.output.managed.is_some() {
             Ty::Managed(self.metadata_named("bool"))
         } else {
             BOOL
         }
     }
     pub(super) fn integer(&self) -> Ty {
-        if self.managed.is_some() {
+        if self.output.managed.is_some() {
             Ty::Managed(self.metadata_named("i64"))
         } else {
             INT
@@ -241,21 +232,18 @@ impl Body<'_, '_> {
         ty: TypeId,
         at: &Location,
     ) -> Result<Ty, Diagnostic> {
-        let index = {
-            let mut module = self.compiler.managed.as_ref().unwrap().borrow_mut();
-            let value = module
-                .graph
-                .normalize(ty, value)
-                .map_err(|error| at.error(error))?;
-            let index = module.literals.len();
-            module.literals.push(Value::from(value));
-            index
-        };
+        let module = self.compiler.output.managed.as_mut().unwrap();
+        let value = module
+            .graph
+            .normalize(ty, value)
+            .map_err(|error| at.error(error))?;
+        let index = module.literals.len();
+        module.literals.push(Value::from(value));
         self.metadata_emit(M::Literal(index as u32), at);
         Ok(Ty::Managed(ty))
     }
     pub(super) fn integer_literal(&mut self, value: i32, at: &Location) -> Result<(), Diagnostic> {
-        if self.compiler.managed.is_some() {
+        if self.compiler.output.managed.is_some() {
             self.metadata_literal(value.into(), self.compiler.metadata_named("i64"), at)?;
         } else {
             self.emit(Op::Push(value), at);
@@ -504,7 +492,7 @@ impl Body<'_, '_> {
         let (load, store) = if selectors.is_empty() {
             (Op::LoadLocal(local), Op::StoreLocal(local))
         } else {
-            let mut module = self.compiler.managed.as_ref().unwrap().borrow_mut();
+            let module = self.compiler.output.managed.as_mut().unwrap();
             let path = module.paths.len() as u32;
             module.paths.push(selectors);
             (
@@ -522,7 +510,7 @@ impl Body<'_, '_> {
     ) -> Result<Ty, Diagnostic> {
         let ty = self
             .compiler
-            .ty(self.source_module, &TypeRef::Named(name.into()), at)?;
+            .require_named_type(self.source_module, name, at)?;
         let id = Self::metadata_id(&ty, at)?;
         let declared = self.compiler.metadata_graph().fields(id);
         let mut seen = BTreeSet::new();
@@ -541,13 +529,9 @@ impl Body<'_, '_> {
         }) {
             return Err(at.error(format!("missing field {:?}", field.name)));
         }
-        let layout = {
-            let mut m = self.compiler.managed.as_ref().unwrap().borrow_mut();
-            let n = m.records.len();
-            m.records
-                .push(fields.iter().map(|(name, _)| name.clone()).collect());
-            n as u32
-        };
+        let records = &mut self.compiler.output.managed.as_mut().unwrap().records;
+        let layout = records.len() as u32;
+        records.push(fields.iter().map(|(name, _)| name.clone()).collect());
         self.metadata_emit(M::Record(layout), at);
         self.metadata_emit(M::Construct(id), at);
         Ok(ty)

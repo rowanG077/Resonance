@@ -63,9 +63,10 @@ impl Party {
             for count in member.technique_uses.values_mut() {
                 *count = (*count).min(resonance_content::arte::MAX_USES);
             }
-            member.validate_loadout(data)?;
-            member.clamp_vitals();
+            let [hp, tp] = member.checked_vitals(data)?;
+            member.hp = member.hp.min(hp);
+            member.tp = member.tp.min(tp);
         }
-        self.validate(data)
+        self.validate_state(data)
     }
 }

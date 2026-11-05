@@ -2,9 +2,10 @@
 //! while paint tasks submit each command to the active canvas.
 use super::{
     Actor, DONE, Draw, Host, MAX_COMMANDS, NativeBindings, PartyRead, Performance, Pose, Reply,
-    Scene, paint::art, read,
+    Scene, ScriptResult, paint::art, read,
 };
 use resonance_content::{characters, items, menu_screen::IMAGE_NAME_LIMIT};
+use symphonia_script::vm::NativeValue;
 use symphonia_script::{
     Program,
     authored::{
@@ -13,7 +14,6 @@ use symphonia_script::{
     },
     stdlib::TEXT,
 };
-use symphonia_script_vm::{NativeResult, NativeValue};
 
 const GLYPH_BUDGET: usize = 16_384;
 const MAX_CLIPS: u8 = 8;
@@ -31,7 +31,6 @@ const TINT: Type = variants!(
     Original = 0,
     Rgba(I32, I32, I32, I32) = 1
 );
-const RECT: Type = record!("game::paint::Rect", x, y, width, height);
 
 fn point(x: i32, y: i32) -> Result<[f32; 2], String> {
     if !(-8192..=8192).contains(&x) || !(-8192..=8192).contains(&y) {
@@ -40,12 +39,12 @@ fn point(x: i32, y: i32) -> Result<[f32; 2], String> {
     Ok([x as f32, y as f32])
 }
 
-fn rect(args: &[i32]) -> Result<[f32; 4], String> {
-    let [x, y] = point(args[0], args[1])?;
-    if !(1..=8192).contains(&args[2]) || !(1..=8192).contains(&args[3]) {
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Result<[f32; 4], String> {
+    let [x, y] = point(x, y)?;
+    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
         return Err("menu dimensions outside 1..8192".into());
     }
-    Ok([x, y, args[2] as f32, args[3] as f32])
+    Ok([x, y, w as f32, h as f32])
 }
 
 fn rgba(args: &[i32]) -> Result<[u8; 4], String> {
@@ -64,98 +63,104 @@ fn scalars<const N: usize>(args: &[NativeValue]) -> Result<[i32; N], String> {
     Ok(result)
 }
 
-fn decode<T>(value: anyhow::Result<T>) -> Result<T, String> {
-    value.map_err(|error| error.to_string())
-}
-
 pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings<H> {
-    menu_api! { @register api;
-        paint::frame(x: F32, y: F32, w: F32, h: F32, ornament: Bool, decorated_left: Bool, style: art::WINDOW) => |h, a| {
-            h.draw(Draw::Frame {
-                rect: decode(art::rect(a[0], a[1], a[2], a[3]))?,
-                ornament: a[4] != 0,
-                decorated_left: a[5] != 0,
-                style: match a[6] {
+    menu_calls! { update api;
+        paint::frame(x: Bits, y: Bits, w: Bits, h: Bits, ornament: Bool, decorated_left: Bool, style: [art::WINDOW]) => |canvas| {
+            canvas.draw(Draw::Frame {
+                rect: art::rect(x, y, w, h).script()?,
+                ornament,
+                decorated_left,
+                style: match style[0] {
                     0 => art::WindowStyle::Normal,
                     1 => art::WindowStyle::Popup,
                     2 => art::WindowStyle::Dim,
-                    3 => art::WindowStyle::Rgba(rgba(&a[7..])?),
-                    4 => art::WindowStyle::Backing(u8::try_from(a[7]).map_err(|_| "invalid backing opacity")?),
+                    3 => art::WindowStyle::Rgba(rgba(&style[1..])?),
+                    4 => art::WindowStyle::Backing(u8::try_from(style[1]).map_err(|_| "invalid backing opacity")?),
                     _ => return Err("invalid window style".into()),
                 },
             })
         };
-        paint::quad(area: art::AREA, brush: art::BRUSH, skew: F32) => |h, a| h.draw(decode(art::quad(a))?);
-        paint::sprite(kind: art::SPRITE, id, bounds: art::F32X4, style: art::SPRITE_STYLE) => |h, a| {
-            h.draw(Draw::Sprite(decode(art::Blit::decode(a))?))
+        paint::quad(area: art::AREA, brush: art::BRUSH, skew: F32) => packed |h, args| {
+            h.draw(art::quad(args).script()?)
         };
-        paint::cursor(x: F32, y: F32, style: art::CURSOR) => |h, a| {
-            let alpha = u8::try_from(a[3]).map_err(|_| "invalid cursor opacity")?;
-            let style = match a[2] {
+        paint::sprite(kind: art::SPRITE, id, bounds: art::F32X4, style: art::SPRITE_STYLE) => packed |h, args| {
+            h.draw(Draw::Sprite(art::Blit::decode(args).script()?))
+        };
+        paint::cursor(x: Bits, y: Bits, style: [art::CURSOR]) => |h| {
+            let alpha = u8::try_from(style[1]).map_err(|_| "invalid cursor opacity")?;
+            let style = match style[0] {
                 0 => art::Cursor::Animated,
                 1 => art::Cursor::Fixed(alpha),
                 2 => art::Cursor::Trail(alpha),
                 _ => return Err("invalid cursor style".into()),
             };
-            h.draw(Draw::Cursor(decode(art::at(a[0], a[1]))?, style))
+            h.draw(Draw::Cursor(art::at(x, y).script()?, style))
         };
-        paint::clip(x: F32, y: F32, w: F32, h: F32) => |h, a| {
-            h.draw(Draw::Clip(decode(art::rect(a[0],a[1],a[2],a[3]))?))
+        paint::clip(x: Bits, y: Bits, w: Bits, h: Bits) => |canvas| {
+            canvas.draw(Draw::Clip(art::rect(x, y, w, h).script()?))
         };
-        paint::end_clip() => |h, _| h.draw(Draw::EndClip);
-        view::label(key: super::paint::CAPTION) -> TEXT => |h, a| {
-            let text = match a[0] {
+        paint::end_clip() => |h| { h.draw(Draw::EndClip) };
+        view::label(key: [super::paint::CAPTION]) -> TEXT => |h| {
+            let text = match key[0] {
                 0 => {
-                    let path = h.literal(a[1])?;
+                    let path = h.literal(key[1])?;
                     match h.caption_override(path) {
                         Some(text) => text,
-                        None => decode(h.caption(path))?.to_owned(),
+                        None => h.caption(path).script()?.to_owned(),
                     }
                 }
                 1 => {
-                    let key = h.literal(a[1])?;
-                    let fallback = h.literal(a[2])?;
-                    h.art().and_then(|art| art.labels.get(key)).map_or(fallback, String::as_str).to_owned()
+                    let label = h.literal(key[1])?;
+                    let fallback = h.literal(key[2])?;
+                    h.art().and_then(|art| art.labels.get(label)).map_or(fallback, String::as_str).to_owned()
                 }
-                2 => decode(h.data()?.items_text())?.inventory_categories.get(a[1] as usize)
+                2 => h.data()?.items_text().script()?.inventory_categories.get(key[1] as usize)
                     .ok_or("unknown inventory category")?.clone(),
-                3 => decode(h.text_data()?.strategy_text())?.labels.as_ref()
-                    .and_then(|labels| labels.get(a[1] as usize))
+                3 => h.text_data()?.strategy_text().script()?.labels.as_ref()
+                    .and_then(|labels| labels.get(key[1] as usize))
                     .ok_or("Strategy group label was not prepared")?.clone(),
                 _ => return Err("invalid caption".into()),
             };
             h.store(text)
         };
-        text::resolve(line: Type::Message) -> TEXT => values |h, a| {
-            let text = h.display_message(a)?;
+        text::resolve(line: [Type::Message]) -> TEXT => values |h| {
+            let text = h.display_message(line)?;
             h.store(text)
         };
-        paint::text(label: TEXT, x: F32, y: F32, width: F32, height: F32, color) => |h, a| h.write_text(a);
-        paint::measure(label: TEXT, width: F32) -> F32 => |h, a| {
-            h.account_text(a[0])?;
-            h.measure(a)
+        paint::text(label: TEXT, x: Bits, y: Bits, width: Bits, height: Bits, color) => |h| {
+            if !(0..resonance_content::menu::sprites::COLORS.len() as i32).contains(&color) {
+                return Err("invalid menu text palette index".into());
+            }
+            h.account_text(label)?;
+            let text = h.texts()?.text(label)?.to_owned();
+            h.draw(Draw::Text {
+                text,
+                at: art::at(x, y).script()?,
+                size: art::size(width, height).script()?,
+                color: color as usize,
+            })
         };
-        paint::bounds() -> RECT => |h, _| {
+        paint::measure(label: TEXT, width: Bits) -> F32 => |h| {
+            h.account_text(label)?;
+            h.measure([label, width])
+        };
+        paint::bounds() => |h| {
             h.charge_read()?;
-            Ok(NativeResult::Values(vec![
-                0,
-                0,
-                resonance_content::WIDTH as i32,
-                resonance_content::SCENE_HEIGHT as i32,
-            ]))
+        } -> Rect {
+            x = 0, y = 0, width = resonance_content::WIDTH as i32,
+            height = resonance_content::SCENE_HEIGHT as i32,
         };
         paint::status_portrait(
             character: CHARACTER, x, y, width, height, fade_start, fade_end, alpha
-        ) => values |h, a| {
-            let who = h.game_key::<characters::Entry>(&a[0])?;
-            let [x, y, w, height, start, end, alpha] = scalars(&a[1..])?;
-            if start < 0 || start >= end || end > height {
+        ) => values |h| {
+            let who = h.game_key::<characters::Entry>(character)?;
+            if fade_start < 0 || fade_start >= fade_end || fade_end > height {
                 return Err("invalid status portrait fade range".into());
             }
             h.draw(Draw::StatusPortrait {
                 who,
-                rect: rect(&[x, y, w, height])?,
-                fade: [start as f32, end as f32],
+                rect: rect(x, y, width, height)?,
+                fade: [fade_start as f32, fade_end as f32],
                 alpha: u8::try_from(alpha).map_err(|_| "invalid status portrait alpha")?,
             })
         };
@@ -165,37 +170,120 @@ pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings
 // Screen-owned images and scene actors require the active controller.
 pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'_>> {
     let api = shared(api);
-    menu_api! { @register api;
-        paint::image(name: Type::String, x, y, width, height, tint: TINT) => values |h, a| {
-            let tint = if a[5].as_scalar()? == 0 { [255; 4] } else { rgba(&scalars::<4>(&a[6..])?)? };
-            h.draw_image(a, tint)
+    menu_calls! { update api;
+        paint::image(name: Type::String, x, y, width, height, tint: [TINT]) => values |h| {
+            let tint = if tint[0].as_scalar()? == 0 { [255; 4] } else { rgba(&scalars::<4>(&tint[1..])?)? };
+            let name = h.string(name)?;
+            if name.len() > IMAGE_NAME_LIMIT {
+                return Err("menu image name too long".into());
+            }
+            if !h
+                .catalog
+                .screens
+                .get(h.key)
+                .is_some_and(|s| s.images.contains_key(name))
+            {
+                return Err(format!("undeclared menu image {name:?} on {}", h.key));
+            }
+            h.draw(Draw::Image {
+                screen: h.key.clone(),
+                name: name.into(),
+                rect: rect(x, y, width, height)?,
+                tint,
+            })
         };
-        paint::begin_panel(x, y) => |h, a| {
+        paint::begin_panel(x, y) => |h| {
             if h.frame.panel.is_some() || h.scene.is_some() || h.clip_depth != 0 {
                 return Err("party panel must begin once, outside scenes and clips".into());
             }
-            h.frame.panel_offset = point(a[0], a[1])?;
+            h.frame.panel_offset = point(x, y)?;
             h.frame.panel = Some(Vec::new());
             h.panel = true;
             Ok(DONE)
         };
-        paint::end_panel() => |h, _| {
+        paint::end_panel() => |h| {
             if !h.panel || h.scene.is_some() || h.clip_depth != 0 {
                 return Err("unmatched end_panel or unfinished panel drawing".into());
             }
             h.panel = false;
             Ok(DONE)
         };
-        paint::begin_scene(name: Type::String, x, y, width, height) => values |h, a| h.begin_scene(a);
-        paint::member(character: CHARACTER, x, y, z, pose: POSE, facing: FACING) => values |h, a| {
-            h.scene_member(a)
+        paint::begin_scene(name: Type::String, x, y, width, height) => values |h| {
+            if h.clip_depth != 0
+                || h.scene.is_some()
+                || h
+                    .frame
+                    .commands
+                    .iter()
+                    .chain(h.frame.panel.iter().flatten())
+                    .any(|c| matches!(c, Draw::Scene(_)))
+            {
+                return Err("one unclipped 3D viewport is supported per menu frame".into());
+            }
+            let name = h.string(name)?;
+            if name.is_empty() || name.len() > 128 {
+                return Err("menu viewport name must be 1..128 bytes".into());
+            }
+            let rect = rect(x, y, width, height)?;
+            // Include the widescreen margins outside the centered 4:3 safe area.
+            if rect[2] > (resonance_content::HEIGHT * 16).div_ceil(9) as f32
+                || rect[3] > resonance_content::SCENE_HEIGHT as f32
+            {
+                return Err("viewport dimensions exceed logical menu canvas".into());
+            }
+            h.scene = Some(Scene {
+                name: name.into(),
+                rect,
+                members: Vec::new(),
+                preload: Vec::new(),
+            });
+            Ok(DONE)
         };
-        paint::end_scene() => |h, _| {
+        paint::member(character: CHARACTER, x, y, z, pose: [POSE], facing: [FACING]) => values |h| {
+            let who = h.game_character(character)?.character.clone();
+            let [tag, id, tick] = scalars(pose)?;
+            let [facing, angle] = scalars(facing)?;
+            let pose = match tag {
+                0 => Pose::Idle,
+                1 => Pose::WeakIdle,
+                2 | 3 => {
+                    let key = read::Read::text_data(h)?
+                        .arte_ui_key(id.try_into().map_err(|_| "invalid preview arte")?)
+                        .ok_or("unknown preview arte")?
+                        .clone();
+                    let opponent = if tag == 3 {
+                        let asset = pose[3].asset_ref().ok_or("missing preview opponent")?;
+                        Some(resonance_content::battle_enemy::document::Key::new(&asset.key).script()?)
+                    } else {
+                        None
+                    };
+                    Pose::Arte {
+                        performance: Performance { key, opponent },
+                        tick: tick.try_into().map_err(|_| "invalid preview tick")?,
+                    }
+                }
+                _ => return Err("unsupported menu pose".into()),
+            };
+            let [x, y] = point(x, y)?;
+            let [z, _] = point(z, 0)?;
+            let scene = h.scene.as_mut().ok_or("member requires a menu scene")?;
+            if scene.members.iter().any(|a| a.who == who) {
+                return Err(format!("duplicate menu actor {who}"));
+            }
+            scene.members.push(Actor {
+                who,
+                position: [x, y, z],
+                yaw: (facing != 0).then(|| angle.rem_euclid(360) as f32),
+                pose,
+            });
+            Ok(DONE)
+        };
+        paint::end_scene() => |h| {
             let scene = h.scene.take().ok_or("no active menu scene")?;
             h.draw(Draw::Scene(scene))
         };
-        paint::preload_member(character: CHARACTER) => values |h, a| {
-            let who = h.game_character(&a[0])?.character.clone();
+        paint::preload_member(character: CHARACTER) => values |h| {
+            let who = h.game_character(character)?.character.clone();
             let scene = h
                 .scene
                 .as_mut()
@@ -208,7 +296,7 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
     }
 }
 
-pub(super) trait Surface: read::Read + symphonia_script_vm::Host {
+pub(super) trait Surface: read::Read + symphonia_script::vm::Host {
     fn draw(&mut self, command: Draw) -> Reply;
     fn program(&self) -> &Program;
     fn glyphs(&mut self) -> &mut usize;
@@ -231,21 +319,7 @@ pub(super) trait Surface: read::Read + symphonia_script_vm::Host {
         }
         Ok(())
     }
-    fn write_text(&mut self, a: &[i32]) -> Reply {
-        let color = a[5];
-        if !(0..resonance_content::menu::sprites::COLORS.len() as i32).contains(&color) {
-            return Err("invalid menu text palette index".into());
-        }
-        self.account_text(a[0])?;
-        let text = self.texts()?.text(a[0])?.to_owned();
-        self.draw(Draw::Text {
-            text,
-            at: decode(art::at(a[1], a[2]))?,
-            size: decode(art::size(a[3], a[4]))?,
-            color: color as usize,
-        })
-    }
-    fn measure(&mut self, args: &[i32]) -> Reply;
+    fn measure(&mut self, args: [i32; 2]) -> Reply;
     fn caption_override(&self, _key: &str) -> Option<String> {
         None
     }
@@ -303,7 +377,7 @@ pub(super) trait Surface: read::Read + symphonia_script_vm::Host {
         let remaining = GLYPH_BUDGET - *self.glyphs();
         resonance_events::authored::resolve_message(
             self.program(),
-            &args[..Type::Message.slots()],
+            args,
             remaining * 4,
             |kind, value| {
                 let data = self.text_data()?;
@@ -315,7 +389,7 @@ pub(super) trait Surface: read::Read + symphonia_script_vm::Host {
                             return member
                                 .rendered_name(data, self.font())
                                 .map(|name| name.into_owned())
-                                .map_err(|e| e.to_string());
+                                .script();
                         }
                         data.initial_names
                             .get(&key)
@@ -324,9 +398,7 @@ pub(super) trait Surface: read::Read + symphonia_script_vm::Host {
                     }
                     TextReferenceKind::Item => {
                         let key = self.game_key::<items::Entry>(value)?;
-                        data.item_text(&key)
-                            .map(|t| t.name.clone())
-                            .map_err(|e| e.to_string())
+                        data.item_text(&key).map(|t| t.name.clone()).script()
                     }
                 }
             },
@@ -341,14 +413,14 @@ impl Surface for Host<'_> {
     fn glyphs(&mut self) -> &mut usize {
         &mut self.glyphs
     }
-    fn measure(&mut self, a: &[i32]) -> Reply {
+    fn measure(&mut self, [label, width]: [i32; 2]) -> Reply {
         let font = self
             .catalog
             .font
             .as_deref()
             .ok_or("no menu font to measure")?;
-        let width = decode(art::dimension(a[1]))?;
-        let measured = decode(font.menu_width(self.texts.text(a[0])?, width))?;
+        let width = art::dimension(width).script()?;
+        let measured = font.menu_width(self.texts.text(label)?, width).script()?;
         super::scalar(measured.to_bits() as i32)
     }
 
@@ -386,125 +458,14 @@ impl Surface for Host<'_> {
     }
 }
 
-impl Host<'_> {
-    fn draw_image(&mut self, args: &[NativeValue], tint: [u8; 4]) -> Reply {
-        let name = self.string(&args[0])?;
-        if name.len() > IMAGE_NAME_LIMIT {
-            return Err("menu image name too long".into());
-        }
-        if !self
-            .catalog
-            .screens
-            .get(self.key)
-            .is_some_and(|s| s.images.contains_key(name))
-        {
-            return Err(format!("undeclared menu image {name:?} on {}", self.key));
-        }
-        self.draw(Draw::Image {
-            screen: self.key.clone(),
-            name: name.into(),
-            rect: rect(&scalars::<4>(&args[1..])?)?,
-            tint,
-        })
-    }
-
-    fn begin_scene(&mut self, args: &[NativeValue]) -> Reply {
-        if self.clip_depth != 0
-            || self.scene.is_some()
-            || self
-                .frame
-                .commands
-                .iter()
-                .chain(self.frame.panel.iter().flatten())
-                .any(|c| matches!(c, Draw::Scene(_)))
-        {
-            return Err("one unclipped 3D viewport is supported per menu frame".into());
-        }
-        let name = self.string(&args[0])?;
-        if name.is_empty() || name.len() > 128 {
-            return Err("menu viewport name must be 1..128 bytes".into());
-        }
-        let rect = rect(&scalars::<4>(&args[1..])?)?;
-        // Include the widescreen margins outside the centered 4:3 safe area.
-        if rect[2] > (resonance_content::HEIGHT * 16).div_ceil(9) as f32
-            || rect[3] > resonance_content::SCENE_HEIGHT as f32
-        {
-            return Err("viewport dimensions exceed logical menu canvas".into());
-        }
-        self.scene = Some(Scene {
-            name: name.into(),
-            rect,
-            members: Vec::new(),
-            preload: Vec::new(),
-        });
-        Ok(DONE)
-    }
-
-    fn scene_member(&mut self, args: &[NativeValue]) -> Reply {
-        let who = self.game_character(&args[0])?.character.clone();
-        let [x, y, z, pose, id, tick] = scalars(&args[1..])?;
-        let [facing, angle] = scalars(&args[8..])?;
-        let pose = match pose {
-            0 => Pose::Idle,
-            1 => Pose::WeakIdle,
-            2 | 3 => {
-                let key = read::Read::text_data(self)?
-                    .arte_ui_key(id.try_into().map_err(|_| "invalid preview arte")?)
-                    .ok_or("unknown preview arte")?
-                    .clone();
-                let opponent = if pose == 3 {
-                    let asset = args[7].asset_ref().ok_or("missing preview opponent")?;
-                    Some(decode(
-                        resonance_content::battle_enemy::document::Key::new(&asset.key),
-                    )?)
-                } else {
-                    None
-                };
-                Pose::Arte {
-                    performance: Performance { key, opponent },
-                    tick: tick.try_into().map_err(|_| "invalid preview tick")?,
-                }
-            }
-            _ => return Err("unsupported menu pose".into()),
-        };
-        let [x, y] = point(x, y)?;
-        let [z, _] = point(z, 0)?;
-        let scene = self.scene.as_mut().ok_or("member requires a menu scene")?;
-        if scene.members.iter().any(|a| a.who == who) {
-            return Err(format!("duplicate menu actor {who}"));
-        }
-        scene.members.push(Actor {
-            who,
-            position: [x, y, z],
-            yaw: (facing != 0).then(|| angle.rem_euclid(360) as f32),
-            pose,
-        });
-        Ok(DONE)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::catalog::tests::{library, prepare};
+    use super::super::{catalog::tests::main_screen, paint::tests::Probe};
     use super::Draw;
-    use crate::menu::script::paint::Canvas;
-    use crate::menu::{Menu, Page};
-    use std::sync::Arc;
 
     #[test]
     fn both_passes_draw_the_same_shared_script() -> anyhow::Result<()> {
-        struct Capture(Vec<Draw>, symphonia_script::stdlib::TextStore);
-        impl crate::menu::script::paint::query::View for Capture {}
-        impl Canvas for Capture {
-            fn draw(&mut self, command: Draw) -> anyhow::Result<()> {
-                self.0.push(command);
-                Ok(())
-            }
-            fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
-                Some(&mut self.1)
-            }
-        }
-        let catalog = prepare(&library(&[
+        let mut menu = main_screen(&[
             (
                 "menus/main/screen.jsonc",
                 r#"{"module":"screen","paint":"background"}"#,
@@ -535,14 +496,12 @@ mod tests {
                         paint::end_clip();
                     }"#,
             ),
-        ])?)?;
-        let mut menu = Menu::new(Page::Main, None, false);
-        menu.install_scripts(Arc::new(catalog))?;
+        ])?;
         menu.prime_page()?;
         let frame = menu.script_frame().unwrap();
-        let mut capture = Capture(Vec::new(), Default::default());
+        let mut capture = Probe::default();
         frame.run_paint(&mut capture)?;
-        assert_eq!(frame.commands, capture.0);
+        assert_eq!(frame.commands, capture.draws);
         assert!(matches!(&frame.commands[2], Draw::Text { text, .. } if text == "Points 12"));
         assert!(matches!(&frame.commands[3], Draw::Text { text, .. } if text == "HP"));
         Ok(())
@@ -601,12 +560,10 @@ mod tests {
             let source = format!(
                 "script menu; use game::paint; pub task run() {{ {body} await game::ui::next_tick(); }}"
             );
-            let catalog = prepare(&library(&[
+            let mut menu = main_screen(&[
                 ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
                 ("scripts/screen.sym", &source),
-            ])?)?;
-            let mut menu = Menu::new(Page::Main, None, false);
-            menu.install_scripts(Arc::new(catalog))?;
+            ])?;
             menu.step(Default::default());
             assert!(menu.script_frame().is_none(), "{body}");
             assert!(

@@ -24,7 +24,7 @@ pub(in crate::field_ui) fn scene_depth(band: DepthBand, panel: bool, command: us
     )
 }
 
-impl crate::field_ui::MenuOverlay {
+impl MenuArtwork {
     /// The title selector owns its stock quads. This layer only supplies the
     /// scripted draws, above those quads or on their own when they are hidden.
     pub(crate) fn render_script(
@@ -34,26 +34,14 @@ impl crate::field_ui::MenuOverlay {
         resolution: crate::Resolution,
         commands: &mut Commands,
     ) -> Result<()> {
-        self.artwork.resolution = resolution;
-        self.artwork.render_script(
-            frame,
-            &self.font,
-            &self.dialogue,
-            None,
-            presentation_tick,
-            commands,
-        )
+        self.resolution = resolution;
+        self.render_commands(frame, None, presentation_tick, commands)
     }
-}
 
-impl MenuArtwork {
-    /// Title and battle commands own their base layers outside this renderer.
-    /// Replace all shared menu windows with just the current script's draws.
-    pub(in crate::field_ui) fn render_script(
+    /// The title and battle own their base layers outside this renderer.
+    pub(in crate::field_ui) fn render_commands(
         &mut self,
         frame: Option<&ScriptFrame>,
-        font: &BitmapFont,
-        dialogue: &DialogueArt,
         preferences: Option<&resonance_content::menu_data::CustomizeSettings>,
         tick: u32,
         commands: &mut Commands,
@@ -64,7 +52,7 @@ impl MenuArtwork {
         };
         self.set_page(Some(ActivePage::External));
         let result = self
-            .begin_drawing(font, dialogue, preferences, tick)
+            .begin_drawing(preferences, tick)
             .and_then(|mut draw| {
                 draw.script_overlay(&frame.commands)?;
                 Ok(draw.batches)
@@ -105,7 +93,7 @@ impl Clip {
 /// material can share a canvas without changing alpha composition.
 struct Runs {
     output: DrawBatches,
-    previous: Option<(usize, DrawRole, MaterialKey)>,
+    previous: Option<DrawKey>,
 }
 
 impl Runs {
@@ -379,12 +367,8 @@ mod tests {
     #[test]
     #[ignore = "requires cooked menus"]
     fn replacing_catalogue_hides_the_model_and_can_submit_an_empty_frame() -> Result<()> {
-        let layer = tempfile::tempdir()?;
-        resonance_content::library::init_mod(layer.path())?;
-        std::fs::create_dir_all(layer.path().join("scripts/menu"))?;
-        std::fs::write(
-            layer.path().join("scripts/menu/monsters.sym"),
-            r#"script menu;
+        let layer = test_support::Mod::new()?;
+        layer.write("scripts/menu/monsters.sym", r#"script menu;
                use game::ui;
                pub task run() {
                    game::paint::quad(game::paint::Area::Rect(10.0, 10.0, 20.0, 20.0), game::paint::Brush::Solid(1.0, 0.0, 0.0, 1.0), 0.0);
@@ -392,8 +376,7 @@ mod tests {
                    await ui::next_tick();
                }"#,
         )?;
-        let fixture =
-            super::super::test_support::Fixture::load_with_mods(&[layer.path().to_owned()])?;
+        let fixture = layer.fixture()?;
         let mut menu = fixture.monster_book(false)?;
         // The catalogue script publishes a model only as part of its layout.
         menu.install_scripts(resonance_game::menu::script::Catalog::stock()?)?;
@@ -401,14 +384,13 @@ mod tests {
         menu.prime_page()?;
         assert!(menu.preview().is_some());
         menu.install_scripts(fixture.scripts.clone())?;
-        let mut world = World::new();
-        let mut art = fixture.artwork(&mut world)?;
+        let mut stage = fixture.stage()?;
         for expected in [1, 0] {
             test_support::press(&mut menu, &[], 1)?;
             assert!(menu.preview().is_none());
-            fixture.render(&mut art, &mut world, Some(&menu), menu.tick, None)?;
-            assert_eq!(art.layers.len(), expected);
-            let report = art.draws.0.lock().unwrap();
+            stage.render(Some(&menu), menu.tick, None)?;
+            assert_eq!(stage.art.layers.len(), expected);
+            let report = stage.art.draws.0.lock().unwrap();
             assert!(report.armed);
             assert_eq!(report.expected.len(), expected);
             assert_eq!(report.direct, expected == 0);
@@ -421,17 +403,14 @@ mod tests {
     fn display_list_preserves_native_batches_and_inserts_scene_between_ui_runs() -> Result<()> {
         use resonance_content::menu_screen::Key;
         use resonance_game::menu::script::{Actor, Pose, Scene, paint::query::View};
-        let layer = tempfile::tempdir()?;
-        resonance_content::library::init_mod(layer.path())?;
-        std::fs::create_dir_all(layer.path().join("menus/main"))?;
+        let layer = test_support::Mod::new()?;
         let atlas = resonance_formats::ktx2::encode_levels(16, 8, &[&[255; 16 * 8 * 4]])?;
-        std::fs::write(layer.path().join("menus/main/thumb.ktx2"), atlas)?;
-        std::fs::write(layer.path().join("menus/main/screen.jsonc"), br#"{
+        layer.write("menus/main/thumb.ktx2", atlas)?;
+        layer.write("menus/main/screen.jsonc", br#"{
             "module": "menu::main",
             "images": {"thumb": {"image": "menus/main/thumb.ktx2", "size": [16,8], "rect": [4,2,8,6]}}
         }"#)?;
-        let fixture =
-            super::super::test_support::Fixture::load_with_mods(&[layer.path().to_owned()])?;
+        let fixture = layer.fixture()?;
         let menu = fixture.menu(Page::Main);
         let mut draw = fixture.drawing(10);
         draw.text_size("A", [10., 10.], [24.; 2], WHITE)?;
@@ -486,8 +465,7 @@ mod tests {
         // A scene in the inline display list is independent of panel motion.
         frame.panel_offset = draw.offset;
         draw.script_overlay(&frame.commands)?;
-        let mut canvas = Canvas::new(&mut draw, &frame);
-        canvas.menu = Some(&menu);
+        let mut canvas = Canvas::new(&mut draw, &frame, Owner::Menu(&menu));
         let actor = canvas.scene_actor(0)?;
         assert!(actor.present);
         assert_eq!((actor.x, actor.y), (90, 50));

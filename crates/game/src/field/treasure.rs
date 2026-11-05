@@ -55,8 +55,23 @@ impl Treasures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{field::tests::service_runtime, menu_fixture as source};
+    use crate::{
+        field::tests::{service_runtime, timeline},
+        menu_fixture as source,
+    };
     use resonance_events::{Actor, Animation, GameWorld, TreasureChest, party::Party};
+
+    fn party(events: &EventRuntime) -> &Party {
+        events.world.party.as_ref().unwrap()
+    }
+
+    fn acknowledge(events: &mut EventRuntime) -> Result<()> {
+        events.world.dialogue[&0]
+            .operation
+            .complete(None)
+            .map_err(anyhow::Error::msg)?;
+        events.step()
+    }
 
     fn fixture(full: bool) -> (Treasures, EventRuntime) {
         let mut world = GameWorld::default();
@@ -93,78 +108,37 @@ mod tests {
     fn reward_waits_for_opening_and_acknowledgement_then_persists_once() {
         let (service, mut events) = fixture(false);
         service.step(&mut events, true).unwrap();
-        events.step().unwrap();
-        assert!(!events.world.input_enabled);
-        assert!(events.world.party.as_ref().unwrap().items.is_empty());
+        timeline! {
+            1, events.step() => [!events.world.input_enabled, party(&events).items.is_empty()];
+        }
         events.world.tick = 10;
-        events.step().unwrap();
-        assert_eq!(
-            events.world.party.as_ref().unwrap().items[&source::item(3)],
-            1
-        );
-        assert!(
-            !events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .travel
-                .opened_treasures
-                .contains(&9)
-        );
-        events.world.dialogue[&0].operation.complete(None).unwrap();
-        events.step().unwrap();
-        assert!(events.world.input_enabled);
-        assert!(
-            events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .travel
-                .opened_treasures
-                .contains(&9)
-        );
+        let item = source::item(3);
+        timeline! {
+            1, events.step() => [party(&events).items[&item] => 1, !party(&events).travel.opened_treasures.contains(&9)];
+            1, acknowledge(&mut events) => [events.world.input_enabled, party(&events).travel.opened_treasures.contains(&9)];
+        }
         service.step(&mut events, true).unwrap();
-        events.step().unwrap();
-        assert!(events.player_has_control());
-        assert_eq!(
-            events.world.party.as_ref().unwrap().items[&source::item(3)],
-            1
-        );
+        timeline! {
+            1, events.step() => [events.player_has_control(), party(&events).items[&item] => 1];
+        }
     }
+
     #[test]
     fn full_inventory_closes_the_chest_and_leaves_it_available() {
         let (service, mut events) = fixture(true);
         service.step(&mut events, true).unwrap();
         events.step().unwrap();
         events.world.tick = 10;
-        events.step().unwrap();
-        events.world.dialogue[&0].operation.complete(None).unwrap();
-        events.step().unwrap();
-        assert!(!events.world.input_enabled);
-        assert_eq!(
-            events.world.actors[&2].animation.as_ref().unwrap().rate,
-            -0.8
-        );
-        for _ in 0..6 {
-            events.step().unwrap();
+        timeline! {
+            1, events.step();
+            1, acknowledge(&mut events) => [
+                !events.world.input_enabled, events.world.actors[&2].animation.as_ref().unwrap().rate => -0.8
+            ];
+            6, events.step() => [
+                events.world.input_enabled, party(&events).travel.opened_treasures.is_empty(),
+                party(&events).items[&source::item(3)] => 20
+            ];
         }
-        assert!(events.world.input_enabled);
-        assert!(
-            events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .travel
-                .opened_treasures
-                .is_empty()
-        );
-        assert_eq!(
-            events.world.party.as_ref().unwrap().items[&source::item(3)],
-            20
-        );
     }
 
     #[test]
@@ -175,14 +149,11 @@ mod tests {
         events.world.treasures[0].reward = resonance_events::TreasureReward::Gald(200);
         events.world.treasures[0].kind = resonance_events::TreasureKind::CustomModel1;
         service.step(&mut events, true).unwrap();
-        for _ in 0..12 {
-            events.step().unwrap();
+        timeline! {
+            12, events.step() => [party(&events).gald => 200];
+            1, acknowledge(&mut events) => [events.player_has_control()];
         }
-        assert_eq!(events.world.party.as_ref().unwrap().gald, 200);
-        events.world.dialogue[&0].operation.complete(None).unwrap();
-        events.step().unwrap();
-        assert!(events.player_has_control());
-        let travel = &events.world.party.as_ref().unwrap().travel;
+        let travel = &party(&events).travel;
         let saved = serde_json::to_vec(travel).unwrap();
         let loaded = serde_json::from_slice(&saved).unwrap();
         assert!(flag.is_opened(&loaded));

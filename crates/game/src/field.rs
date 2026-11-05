@@ -14,7 +14,6 @@ use resonance_events::{
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_constants::{EventKind, GlobalId};
 use symphonia_script::Program;
-use symphonia_script::scenario::known_global_address;
 pub mod attachments;
 mod blocks;
 mod casino;
@@ -32,6 +31,7 @@ pub mod shop;
 pub(crate) mod skit;
 mod treasure;
 pub use checkpoint::FieldCheckpoint;
+pub(crate) use prediction::scene_state;
 pub use prediction::{FieldPrediction, PredictionBuffer};
 pub use prompt::{ActionPrompt, FieldAction};
 pub use skit::Playback as SkitPlayback;
@@ -131,6 +131,16 @@ pub struct FieldInput {
     /// Held model-viewer controls: rotation and zoom (right stick).
     pub preview_direction: [f32; 2],
 }
+pub(crate) fn stick_axis(value: f32) -> i8 {
+    if value > 0.5 {
+        1
+    } else if value < -0.5 {
+        -1
+    } else {
+        0
+    }
+}
+
 impl FieldInput {
     pub fn pressed(self, button: Button) -> bool {
         self.pressed_buttons.contains(button)
@@ -159,43 +169,57 @@ impl FieldInput {
     }
 }
 
+crate::field::scene_state! {
 /// Owns one field's gameplay and event lifetime. Presentation consumes the
 /// resulting actors and operations without needing to understand bytecode.
 pub struct FieldSession {
-    pub allow_incomplete_scripts: bool,
-    entered_control: bool,
-    entry_wait_ticks: u32,
-    diagnostics: resonance_content::diagnostics::Diagnostics,
-    pub play_time: crate::clock::PlayTime,
+    pub allow_incomplete_scripts: bool => copy,
+    entered_control: bool => copy,
+    entry_wait_ticks: u32 => copy,
+    diagnostics: resonance_content::diagnostics::Diagnostics => clone,
+    pub play_time: crate::clock::PlayTime => copy,
     /// Effect births keep their phase through menus; particle age uses field time.
-    pub effect_clock: crate::clock::PresentationClock,
-    pub field: resonance_content::field::document::Key,
-    pub events: EventRuntime,
-    authored_entry: Option<Arc<crate::authored::PreparedEvent>>,
-    pub menu: Option<Menu>,
-    pub shop: Option<shop::Shop>,
-    pub crafting: Option<crafting::Crafting>,
-    pub casino: Option<crate::casino::Casino>,
-    menu_caller: Option<resonance_events::menu::Request>,
-    /// Only values explicitly retained by scripts pass between menu visits.
-    menu_memory: UiState,
-    menu_resources: Option<Arc<Resources>>,
-    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer>,
-    choices: crate::choice::ChoicePlayer,
-    walkmesh: navigation::WalkMesh,
-    player_fall: navigation::PlayerFall,
-    player_movement: movement::PlayerMovement,
-    light_regions: Option<navigation::WalkMesh>,
-    conversation_facing: Option<(i32, f32, f32)>,
-    save_points: save_point::SavePoints,
-    treasures: treasure::Treasures,
-    blocks: blocks::Blocks,
-    action_hints: prompt::ActionHints,
-    skits: skit::Skits,
-    pub active_skit: Option<SkitPlayback>,
-    pub voice_feedback: bool,
+    pub effect_clock: crate::clock::PresentationClock => copy,
+    pub field: resonance_content::field::document::Key = field => clone,
+    pub events: EventRuntime = events => fork,
+    authored_entry: Option<Arc<crate::authored::PreparedEvent>> => clone,
+    pub menu: Option<Menu> => clone,
+    pub shop: Option<shop::Shop> => optional,
+    pub crafting: Option<crafting::Crafting> => optional,
+    pub casino: Option<crate::casino::Casino> => clone,
+    menus: service::Menus => fork,
+    menu_resources: Option<Arc<Resources>> => clone,
+    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer> => players,
+    choices: crate::choice::ChoicePlayer => clone,
+    walkmesh: navigation::WalkMesh = walkmesh => clone,
+    player_fall: navigation::PlayerFall => clone,
+    player_movement: movement::PlayerMovement => clone,
+    light_regions: Option<navigation::WalkMesh> => clone,
+    conversation_facing: Option<(i32, f32, f32)> => copy,
+    save_points: save_point::SavePoints => clone,
+    treasures: treasure::Treasures => clone,
+    blocks: blocks::Blocks => clone,
+    action_hints: prompt::ActionHints => clone,
+    skits: skit::Skits => clone,
+    pub active_skit: Option<SkitPlayback> => optional,
+    pub voice_feedback: bool => copy,
     /// Actor -> first update of its current continuous dialogue mouth cycle.
-    pub talking: BTreeMap<i32, u32>,
+    pub talking: BTreeMap<i32, u32> => clone,
+}
+fn from_events(
+    events: EventRuntime,
+    field: resonance_content::field::document::Key,
+    walkmesh: navigation::WalkMesh,
+)
+}
+
+pub(crate) fn play_sound(audio: &mut Vec<resonance_events::AudioCommand>, id: i16) {
+    audio.push(resonance_events::AudioCommand::Sound {
+        id,
+        volume: 127,
+        pan: 64,
+        slot: None,
+    });
 }
 
 pub(crate) fn menu_sound(events: &mut EventRuntime, cue: Option<i16>) -> Result<()> {
@@ -204,15 +228,7 @@ pub(crate) fn menu_sound(events: &mut EventRuntime, cue: Option<i16>) -> Result<
             resonance_content::field_audio::ServiceCue::try_from(id).is_ok(),
             "menu emitted undeclared service cue {id}"
         );
-        events
-            .world
-            .audio_commands
-            .push(resonance_events::AudioCommand::Sound {
-                id,
-                volume: 127,
-                pan: 64,
-                slot: None,
-            });
+        play_sound(&mut events.world.audio_commands, id);
     }
     Ok(())
 }
@@ -335,20 +351,13 @@ impl FieldSession {
         if !self.player_has_control() {
             return None;
         }
-        let mut prompt = self.skits.prompt()?;
-        prompt.title_visible = self
-            .events
-            .world
-            .party
-            .as_ref()
-            .is_none_or(|party| party.settings.preferences.skit_notifications);
-        Some(prompt)
+        self.skits.prompt_for(&self.events.world)
     }
 
     /// Preserve ambient clocks across field changes, dismissing the skit title.
     /// Saved checkpoints restart ambient services through ordinary field initialization.
     pub fn continue_ambient(&mut self, previous: &Self) {
-        self.menu_memory = previous.menu_memory.clone();
+        self.menus.memory = previous.menus.memory.clone();
         self.skits = previous.skits.next_field();
         self.effect_clock = previous.effect_clock;
     }
@@ -359,27 +368,21 @@ impl FieldSession {
     /// An active menu keeps ownership of its state until it returns.
     pub fn set_menu_memory(&mut self, memory: UiState) {
         if !self.menu_is_open() {
-            self.menu_memory = memory;
+            self.menus.memory = memory;
         }
     }
 
     pub fn menu_memory(&self) -> &UiState {
-        &self.menu_memory
+        &self.menus.memory
     }
 
     /// Colette's character state, independent of main story progression.
     pub fn colette_state(&self) -> Result<i32> {
-        Ok(self.events.memory().read(
-            known_global_address(GlobalId::ColetteAngelProgress),
-            symphonia_script::Width::S32,
-        )?)
+        resonance_events::script_global(self.events.memory(), GlobalId::ColetteAngelProgress.into())
     }
 
     pub fn story_progress(&self) -> Result<i32> {
-        Ok(self.events.memory().read(
-            known_global_address(GlobalId::Story),
-            symphonia_script::Width::S32,
-        )?)
+        resonance_events::script_global(self.events.memory(), GlobalId::Story.into())
     }
     pub fn enter(script: &[u8], assets: &FieldAssets, entry: FieldEntry) -> Result<Self> {
         Self::enter_prepared(&PreparedProgram::decode(script)?, assets, entry)
@@ -389,7 +392,6 @@ impl FieldSession {
         assets: &FieldAssets,
         entry: FieldEntry,
     ) -> Result<Self> {
-        let skits = skit::Skits::new(entry.skits.clone());
         let menu_resources =
             entry
                 .data
@@ -419,50 +421,34 @@ impl FieldSession {
                 "character references an uncooked technique"
             );
         }
-        let services = entry.services.clone();
         let walkmesh = navigation::WalkMesh::new(&assets.ground)?;
+        let allow_incomplete_scripts = entry.allow_incomplete_scripts;
+        let skits = skit::Skits::new(entry.skits.clone());
+        let services = entry.services.clone();
+        let play_time = entry.play_time;
+        let effect_clock = crate::clock::PresentationClock::new(entry.persistent.tick);
+        let events = start_with_entry(program, assets, entry, &walkmesh)?;
         let mut session = Self {
-            allow_incomplete_scripts: entry.allow_incomplete_scripts,
-            entered_control: false,
-            entry_wait_ticks: 0,
-            diagnostics: Default::default(),
+            allow_incomplete_scripts,
             menu_resources,
             skits,
-            active_skit: None,
-            play_time: entry.play_time,
-            effect_clock: crate::clock::PresentationClock::new(entry.persistent.tick),
-            field: assets.key.clone(),
-            events: start_with_entry(program, assets, entry, &walkmesh)?,
-            authored_entry: None,
-            menu: None,
-            shop: None,
-            crafting: None,
-            casino: None,
-            menu_caller: None,
-            menu_memory: UiState::default(),
-            dialogue: BTreeMap::new(),
-            choices: Default::default(),
-            conversation_facing: None,
+            play_time,
+            effect_clock,
             save_points: save_point::SavePoints::new(services.clone()),
             treasures: treasure::Treasures {
-                event: services.as_ref().map(|s| s.treasure.clone()),
+                event: services.map(|s| s.treasure.clone()),
             },
-            blocks: Default::default(),
-            action_hints: Default::default(),
-            voice_feedback: false,
-            talking: Default::default(),
-            walkmesh,
-            player_fall: Default::default(),
-            player_movement: Default::default(),
             light_regions: (!assets.regions.is_empty())
                 .then(|| navigation::WalkMesh::new(&assets.regions))
                 .transpose()?,
+            ..Self::from_events(events, assets.key.clone(), walkmesh)
         };
         if let Some(reason) = session.events.exploration_error.clone() {
             session.enter_exploration(reason)?;
         }
         Ok(session)
     }
+
     /// Install a prepared entry after scenario setup or checkpoint restoration.
     /// The presentation owner starts gameplay updates after the field is ready.
     pub fn queue_authored_entry(&mut self, event: Option<Arc<crate::authored::PreparedEvent>>) {
@@ -534,7 +520,7 @@ impl FieldSession {
         self.shop = None;
         self.crafting = None;
         self.casino = None;
-        self.menu_caller = None;
+        self.menus.caller = None;
         self.dialogue.clear();
         self.choices = Default::default();
         self.talking.clear();
@@ -581,15 +567,7 @@ impl FieldSession {
         Ok(())
     }
     fn step_inner(&mut self, input: FieldInput) -> Result<()> {
-        if self
-            .events
-            .world
-            .skit_request
-            .as_ref()
-            .is_some_and(|request| !request.operation.is_pending())
-        {
-            self.events.world.skit_request = None;
-        }
+        skit::clear_finished_request(&mut self.events.world);
         if self.events.world.skit_request.is_some() {
             return Ok(());
         }
@@ -622,7 +600,7 @@ impl FieldSession {
                         self.open_casino(request.target.clone())
                             .inspect_err(|_| request.operation.cancel())?,
                     );
-                    self.menu_caller = Some(request);
+                    self.menus.caller = Some(request);
                     return Ok(());
                 }
                 Target::Shop(id) => {
@@ -648,7 +626,7 @@ impl FieldSession {
                         self.event_menu(&request.target)
                             .inspect_err(|_| self.events.cancel_screen(&request.operation))?,
                     );
-                    self.menu_caller = Some(request);
+                    self.menus.caller = Some(request);
                     return Ok(());
                 }
             }
@@ -657,12 +635,13 @@ impl FieldSession {
             return self.step_casino(input);
         }
         if self.menu.is_some() {
-            return self.step_menu(input).inspect_err(|_| {
-                if let Some(request) = self.menu_caller.take() {
-                    self.events.cancel_screen(&request.operation);
-                    self.menu = None;
-                }
-            });
+            return self.menus.step(
+                &mut self.menu,
+                &mut self.events,
+                self.play_time,
+                input,
+                service::ReturnTo::Field(self.shop.as_mut()),
+            );
         }
         if self.shop.is_some() || self.crafting.is_some() {
             let world = &mut self.events.world;
@@ -674,7 +653,7 @@ impl FieldSession {
                 (vendor.step(input, party)?, &vendor.scripts, vendor.closed)
             };
             let scripts = scripts.as_ref().context("missing vendor script")?;
-            self.menu_memory = scripts.ui().retained();
+            self.menus.memory = scripts.ui().retained();
             if closed {
                 self.shop = None;
                 self.crafting = None;
@@ -715,10 +694,9 @@ impl FieldSession {
             return Ok(());
         }
         let talking = self.step_dialogue(input)?;
-        self.save_points
-            .interact(&mut self.events, input.pressed(Button::Accept) && !talking)?;
-        self.treasures
-            .step(&mut self.events, input.pressed(Button::Accept) && !talking)?;
+        let interact = input.pressed(Button::Accept) && !talking;
+        self.save_points.interact(&mut self.events, interact)?;
+        self.treasures.step(&mut self.events, interact)?;
         if !talking {
             self.events.activate_ring(input.pressed(Button::Ring))?;
         }
@@ -727,9 +705,7 @@ impl FieldSession {
             &mut self.events,
             &self.walkmesh,
             FieldInput {
-                pressed_buttons: input
-                    .pressed_buttons
-                    .with(Button::Accept, input.pressed(Button::Accept) && !talking),
+                pressed_buttons: input.pressed_buttons.with(Button::Accept, interact),
                 ..input
             },
         )?;
@@ -791,54 +767,12 @@ impl FieldSession {
                     }
                     if can_trigger {
                         let start = actor.position;
-                        let mut stick = input
-                            .direction
-                            .map(|v| if v.is_finite() { v.clamp(-1., 1.) } else { 0. });
-                        let length = stick[0].hypot(stick[1]);
-                        if length > 1. {
-                            stick = stick.map(|v| v / length);
-                        }
-                        let forward = events.world.field_camera.as_ref().map_or([0., 1.], |c| {
-                            [c.target[0] - c.position[0], c.target[1] - c.position[1]]
-                        });
-                        // The original field input rotates by a whole-degree camera yaw.
-                        // Converting the normalized yaw to radians preserves its facing at 359°.
-                        let yaw = -forward[0].atan2(forward[1]).to_degrees();
-                        let angle = (yaw as i32).rem_euclid(360) as f32;
-                        let angle = angle.to_radians();
-                        let forward = [-angle.sin(), angle.cos()];
-                        let size = events.world.player_size;
                         let sliding = !falling
                             && walkmesh
                                 .ground_surface(start)
                                 .is_some_and(|surface| surface.attributes & SLIDING_SURFACE != 0);
-                        let mobility = events
-                            .world
-                            .party
-                            .as_ref()
-                            .map_or(1., |party| party.field_movement_multiplier());
-                        let tilt = length.min(1.);
-                        let mut pace = 12. * size.movement_scale() * mobility * tilt;
-                        if !input.run {
-                            pace = pace.min(
-                                resonance_events::stride::MAXIMUM_WALK_SPEED
-                                    * size.movement_scale(),
-                            );
-                        }
-                        let speed = if sliding {
-                            // Select pressed stick directions before rotating into the ice grid.
-                            stick = stick.map(|v| if v.abs() > 0.5 { v.signum() } else { 0. });
-                            movement::SLIDING_SPEED
-                        } else if tilt > 0. {
-                            pace / tilt
-                        } else {
-                            0.
-                        };
-                        let requested = [
-                            (forward[1] * stick[0] + forward[0] * stick[1]) * speed,
-                            (-forward[0] * stick[0] + forward[1] * stick[1]) * speed,
-                        ];
-                        let delta = player_movement.delta(actor, requested, sliding);
+                        let (delta, pace) =
+                            player_movement.requested_step(&events.world, actor, input, sliding);
                         let target = if falling {
                             start
                         } else {
@@ -851,23 +785,19 @@ impl FieldSession {
                         let heading = (delta != [0.; 2]).then(|| movement_heading(delta));
                         player_destination = Some((id, target, heading));
                         let actor = events.world.actors.get_mut(&id).unwrap();
-                        actor.set_movement_speed(if sliding { 0. } else { pace });
+                        actor.set_movement_speed(pace);
                         // Facing and locomotion follow input, even when a wall blocks
                         // part of the step. Apply collision after advancing that intent;
                         // a short wall slide is not a completed scripted move.
-                        actor.set_input_motion(if !sliding && delta != [0.; 2] {
-                            Some(resonance_events::ActorMotion {
-                                target: [start[0] + delta[0], start[1] + delta[1], start[2]],
-                                speed: pace,
-                            })
-                        } else {
-                            None
-                        });
-                        if !sliding && delta != [0.; 2] {
+                        let walking = !sliding && heading.is_some();
+                        actor.set_input_motion(walking.then(|| resonance_events::ActorMotion {
+                            target: [start[0] + delta[0], start[1] + delta[1], start[2]],
+                            speed: pace,
+                        }));
+                        if walking {
                             events.step_field_movement()?;
                         }
-                        if input.pressed(Button::Accept)
-                            && let Some(target) = interaction_target
+                        if let Some(target) = interaction_target
                             && events.interact(target)?
                         {
                             // Ordinary field conversations turn the selected person
@@ -924,11 +854,7 @@ impl FieldSession {
                 // Check support before carrying riders beyond the old platform geometry.
                 events.step_field_footsteps(|actor| {
                     actor.ground_attributes = 0;
-                    if !actor.grounded
-                        || actor.attachment.is_some()
-                        || actor.interaction_anchor
-                        || actor.anchored_to_player()
-                    {
+                    if !movement::grounded_step(actor) {
                         return None;
                     }
                     let surface = walkmesh.contact_surface(actor);
@@ -1017,15 +943,11 @@ impl FieldSession {
         }
         let walkmesh = self.walkmesh.with_world_actors(&self.events.world);
         for (id, actor) in &mut self.events.world.actors {
-            if actor.grounded
-                && actor.attachment.is_none()
-                && !actor.interaction_anchor
-                && !actor.anchored_to_player()
+            if movement::grounded_step(actor)
                 // A script can move an actor after its movement update. New
                 // actors retain their spawn height until their first update;
                 // cloth and hair must see that initial pose before grounding.
-                && resolved.contains_key(id)
-                && resolved.get(id) != Some(&actor.position)
+                && resolved.get(id).is_some_and(|position| *position != actor.position)
                 // Script coordinates use coarse authored heights. A teleported
                 // grounded actor must reach its actual floor before the next
                 // small walking step (Nova places Lloyd 36 units above it).
@@ -1085,7 +1007,7 @@ impl FieldSession {
         let world = &mut self.events.world;
         let party = world.party.as_mut().context("missing vendor party")?;
         let scaling = crate::menu::stats::Projection::scaling_unlocked(&world.event_flags);
-        Ok((resources, party, self.menu_memory.clone(), scaling))
+        Ok((resources, party, self.menus.memory.clone(), scaling))
     }
 
     fn event_menu(&self, target: &Target) -> Result<Menu> {
@@ -1103,39 +1025,9 @@ impl FieldSession {
         Ok(menu)
     }
 
-    fn step_menu(&mut self, input: FieldInput) -> Result<()> {
-        let menu = self.menu.as_mut().unwrap();
-        menu.set_play_time(self.play_time);
-        let cue = menu.step_with_caller(input, self.menu_caller.as_ref())?;
-        self.menu_memory = menu.ui.retained();
-        if let Some((party, gameplay_random)) = menu.take_party_changes() {
-            self.events.world.party = Some(party);
-            self.events.world.gameplay_random = gameplay_random;
-        }
-        if !self.events.prepare_costumes()? || !menu.closed {
-            return menu_sound(&mut self.events, cue);
-        }
-        let menu = self.menu.take().unwrap();
-        if self.shop.is_none() {
-            self.events.finish_script_scene()?;
-        }
-        if menu.field_leader_changed() {
-            self.events.restore_field_leader()?;
-        }
-        if let Some(shop) = &mut self.shop {
-            shop.return_from_equipment(&self.menu_memory);
-        } else if let Some(request) = &self.menu_caller {
-            menu.finish_caller(&mut self.events, request)?;
-            self.menu_caller = None;
-        } else {
-            self.events.world.input_enabled = true;
-        }
-        menu_sound(&mut self.events, cue)
-    }
-
     fn new_menu(&self, page: Page, checkpoint: FieldCheckpoint, at_circle: bool) -> Menu {
         let mut menu = Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), at_circle);
-        menu.ui = self.menu_memory.clone();
+        menu.ui = self.menus.memory.clone();
         menu.begin_opening();
         menu.resources = self.menu_resources.clone();
         menu.set_play_time(self.play_time);
@@ -1188,43 +1080,12 @@ impl FieldSession {
         Ok(action)
     }
     fn step_dialogue(&mut self, input: FieldInput) -> Result<bool> {
-        self.dialogue.retain(|slot, player| {
-            self.events
-                .world
-                .dialogue
-                .get(slot)
-                .is_some_and(|d| d.operation.id() == player.operation.id())
-        });
-        for (&slot, request) in &self.events.world.dialogue {
-            if let Some(player) = self.dialogue.get_mut(&slot) {
-                player.sync_flags(request);
-            }
-            if request.opening_actor.is_none()
-                && request.operation.is_pending()
-                && !self.dialogue.contains_key(&slot)
-            {
-                self.dialogue.insert(
-                    slot,
-                    crate::dialogue::DialoguePlayer::new(
-                        request,
-                        self.events
-                            .world
-                            .party
-                            .as_ref()
-                            .map_or(3, |p| u16::from(p.settings.preferences.message_speed)),
-                    )?
-                    .with_voice_durations(self.events.world.voice_durations.clone())
-                    .with_voice_feedback(self.voice_feedback),
-                );
-            }
-        }
-        let choice_slot = self
-            .events
-            .world
-            .choices
-            .iter()
-            .find(|(_, choice)| choice.operation.is_pending())
-            .map(|(&slot, _)| slot);
+        crate::dialogue::sync_requests(
+            &self.events.world,
+            &mut self.dialogue,
+            Some(self.voice_feedback),
+        )?;
+        let choice_slot = crate::choice::pending_slot(&self.events.world);
         for (slot, player) in &mut self.dialogue {
             let accepts_input = choice_slot.is_none_or(|choice| choice == *slot);
             let before_selection_page = player.page + 1 < player.pages.len();
@@ -1259,104 +1120,26 @@ impl FieldSession {
             self.talking.entry(actor).or_insert(self.events.tick());
         }
         if let Some(slot) = choice_slot {
-            use resonance_content::field_audio::ServiceCue;
             use resonance_events::dialogue::ChoiceConfirmation;
             let player = self
                 .dialogue
                 .get_mut(&slot)
-                .ok_or_else(|| anyhow::anyhow!("choice dialogue player is missing"))?;
-            let choice = self.events.world.choices.get_mut(&slot).unwrap();
-            let final_page = player.page + 1 == player.pages.len();
-            if final_page {
-                match &choice.selection {
-                    resonance_events::dialogue::Selection::Lines(lines) => {
-                        let count = 1 + player
-                            .current()
-                            .glyphs
-                            .iter()
-                            .filter(|g| g.character == '\n')
-                            .count();
-                        ensure!(
-                            usize::from(lines.last_line) < count,
-                            "choice extends beyond dialogue lines"
-                        );
-                    }
-                    resonance_events::dialogue::Selection::Number(number) => {
-                        ensure!(
-                            player
-                                .current()
-                                .number
-                                .as_ref()
-                                .is_some_and(|range| range.len() == usize::from(number.digits)),
-                            "number input is missing from the final dialogue page"
-                        );
-                    }
-                }
-            }
-            let (reason, moved) = self.choices.step(
-                choice,
+                .context("choice dialogue player is missing")?;
+            let shoulder = self.events.world.choices[&slot].confirmation
+                == ChoiceConfirmation::AcceptOrShoulder
+                && (input.pressed(Button::PreviousPage) || input.pressed(Button::NextPage));
+            self.choices.step_dialogue(
+                crate::choice::Owner::Field,
+                &mut self.events.world,
+                slot,
+                player,
                 crate::choice::ChoiceInput {
-                    horizontal: if input.direction[0] > 0.5 {
-                        1
-                    } else if input.direction[0] < -0.5 {
-                        -1
-                    } else {
-                        0
-                    },
-                    direction: if input.direction[1] > 0.5 {
-                        -1
-                    } else if input.direction[1] < -0.5 {
-                        1
-                    } else {
-                        0
-                    },
-                    confirm: input.pressed(Button::Accept)
-                        || choice.confirmation == ChoiceConfirmation::AcceptOrShoulder
-                            && (input.pressed(Button::PreviousPage)
-                                || input.pressed(Button::NextPage)),
+                    horizontal: stick_axis(input.direction[0]),
+                    direction: -stick_axis(input.direction[1]),
+                    confirm: input.pressed(Button::Accept) || shoulder,
                     cancel: input.pressed(Button::Cancel),
                 },
-                final_page && player.accepts_input() && player.fully_revealed(),
-            );
-            if let resonance_events::dialogue::Selection::Number(number) = &choice.selection {
-                player.pages[player.page].set_number(number.value)?;
-            }
-            if moved {
-                self.events
-                    .world
-                    .audio_commands
-                    .push(resonance_events::AudioCommand::Sound {
-                        id: ServiceCue::Navigate as i16,
-                        pan: 64,
-                        volume: 127,
-                        slot: None,
-                    });
-            }
-            if let Some(reason) = reason {
-                choice.finish(reason).map_err(anyhow::Error::msg)?;
-                player.close();
-                self.events.world.voice = None;
-                self.events
-                    .world
-                    .audio_commands
-                    .push(resonance_events::AudioCommand::StopVoice);
-                use resonance_events::dialogue::ChoiceExit;
-                if reason != ChoiceExit::Timeout {
-                    self.events
-                        .world
-                        .audio_commands
-                        .push(resonance_events::AudioCommand::Sound {
-                            id: if reason == ChoiceExit::Confirm {
-                                ServiceCue::Confirm
-                            } else {
-                                ServiceCue::Cancel
-                            } as i16,
-                            pan: 64,
-                            volume: 127,
-                            slot: None,
-                        });
-                }
-            }
+            )?;
         }
         for (slot, player) in &self.dialogue {
             self.events.world.dialogue.get_mut(slot).unwrap().status = player.status();
@@ -1381,10 +1164,7 @@ impl FieldSession {
                 {
                     return None;
                 }
-                let dx = actor.position[0] - player.position[0];
-                let dy = actor.position[1] - player.position[1];
-                let distance = dx.hypot(dy);
-                within_interaction_reach(player, actor).then_some((*id, distance))
+                interaction_distance(player, actor).map(|distance| (*id, distance))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
@@ -1446,7 +1226,7 @@ impl FieldSession {
     }
 }
 
-fn within_interaction_reach(player: &Actor, actor: &Actor) -> bool {
+fn interaction_distance(player: &Actor, actor: &Actor) -> Option<f32> {
     const HEIGHT: f32 = 145.;
     let [dx, dy] = [
         actor.position[0] - player.position[0],
@@ -1455,10 +1235,11 @@ fn within_interaction_reach(player: &Actor, actor: &Actor) -> bool {
     let distance = dx.hypot(dy);
     let angle = player.heading.to_radians();
     let facing = dx * angle.sin() - dy * angle.cos();
-    distance > 0.
+    (distance > 0.
         && distance < (1.4 * f64::from(player.radius + actor.radius)) as f32
         && (f64::from(-facing / distance).sin() as f32).to_degrees() < -22.5
-        && (actor.position[2] - player.position[2]).abs() <= HEIGHT
+        && (actor.position[2] - player.position[2]).abs() <= HEIGHT)
+        .then_some(distance)
 }
 fn movement_heading([x, y]: [f32; 2]) -> f32 {
     (y.atan2(x).to_degrees() + 90.).rem_euclid(360.)
@@ -1489,6 +1270,17 @@ fn bind_clips<'a>(
     }
 }
 
+fn clip_source(
+    owner: u32,
+    bank: Option<u32>,
+) -> (resonance_events::animation::AnimationSource, u32) {
+    use resonance_events::animation::AnimationSource;
+    match bank {
+        Some(id) => (AnimationSource::Resource, id),
+        None => (AnimationSource::Model, owner),
+    }
+}
+
 fn service_animation(
     model: &resonance_content::ScenePart,
     resource: u32,
@@ -1503,18 +1295,11 @@ fn service_animation(
                 && clip.resource_slot == declared.resource_slot
         })
         .context("missing prepared service motion")?;
-    let mut animation = resonance_events::Animation::new(
-        clip.animation_resource.unwrap_or(resource),
-        clip.resource_slot,
-        clip.duration_ticks(),
-        0,
-    );
-    animation.source = if clip.animation_resource.is_some() {
-        resonance_events::animation::AnimationSource::Resource
-    } else {
-        resonance_events::animation::AnimationSource::Model
-    };
-    Ok(animation)
+    let (source, resource) = clip_source(resource, clip.animation_resource);
+    Ok(resonance_events::Animation {
+        source,
+        ..resonance_events::Animation::new(resource, clip.resource_slot, clip.duration_ticks(), 0)
+    })
 }
 
 /// Bind cooked models, cameras and effects independently of the field controller.
@@ -1576,7 +1361,7 @@ pub(crate) fn resources(
         let (model, secondary) = character
             .parts
             .split_first()
-            .ok_or_else(|| anyhow::anyhow!("character has no model"))?;
+            .context("character has no model")?;
         let resource = character.resource;
         let (key, declaration) = library
             .catalogue::<resonance_content::field::document::Model>()?
@@ -1714,7 +1499,7 @@ fn start_with_entry(
             .unwrap_or_default(),
         menu_data: entry.menu_data,
         text: entry.text,
-        skits: entry.skits.clone(),
+        skits: entry.skits,
         session_data: entry.data,
         fields: entry.available_fields,
         ..resources(
@@ -1742,13 +1527,12 @@ fn start_with_entry(
         .as_ref()
         .context("party has no field leader")?
         .clone();
-    let costume = party
+    let costume = &party
         .member(&leader)
         .context("field leader is missing from the party")?
-        .costume
-        .clone();
+        .costume;
     let resource = resources
-        .costume_model(&costume)
+        .costume_model(costume)
         .map_err(anyhow::Error::msg)?;
     world.controlled_actor = world
         .party_actor_slot(&resources, &leader)
@@ -1830,7 +1614,7 @@ fn start_with_entry(
             let clip = part
                 .clips
                 .first()
-                .ok_or_else(|| anyhow::anyhow!("field autoplay clip is missing"))?;
+                .context("field autoplay clip is missing")?;
             instance.scripted_animation = true;
             instance.animation = Some(resonance_events::Animation::new(
                 resource,
@@ -1865,10 +1649,36 @@ fn start_with_entry(
 }
 
 #[cfg(test)]
-mod tests {
-    #[global_allocator]
-    static ALLOCATOR: resonance_simulation_memory::Allocator =
-        resonance_simulation_memory::Allocator;
+pub(crate) mod tests {
+    // Each row gives the tick count and an ordinary fallible game update.
+    // Check invariants on each tick and observe the final state after the row.
+    macro_rules! timeline {
+        (@check $tick:ident, $actual:expr => $expected:expr) => {
+            assert_eq!($actual, $expected, "tick {}: {}", $tick, stringify!($actual))
+        };
+        (@check $tick:ident, $predicate:expr) => {
+            assert!($predicate, "tick {}: {}", $tick, stringify!($predicate))
+        };
+        ($(
+            $count:expr, $update:expr
+            $(, each [$($invariant:expr $(=> $value:expr)?),+ $(,)?])?
+            $(=> [$($actual:expr $(=> $expected:expr)?),+ $(,)?])?;
+        )+) => {{
+            let mut tick = 0;
+            $(
+                for _ in 0..$count {
+                    tick += 1;
+                    if let Err(error) = $update {
+                        panic!("tick {tick}: {} failed: {error:#}", stringify!($update));
+                    }
+                    $($(timeline!(@check tick, $invariant $(=> $value)?);)+)?
+                }
+                $($(timeline!(@check tick, $actual $(=> $expected)?);)+)?
+            )+
+        }};
+    }
+    pub(crate) use timeline;
+
     #[test]
     fn scenery_and_actors_share_external_clips_without_replacing_autoplay() {
         let mut resources = ResourceLibrary::default();
@@ -1881,12 +1691,10 @@ mod tests {
             pose_chains: Vec::new(),
         };
         let mut shared = resonance_content::SceneClip {
-            joints: Default::default(),
-            motion: "clips/test.glb".into(),
             resource_slot: 12,
             duration_seconds: 2.,
             animation_resource: Some(0x10004),
-            pose_chains: Vec::new(),
+            ..own.clone()
         };
         bind_clips(
             &mut resources,
@@ -1945,11 +1753,26 @@ mod tests {
     }
 
     use super::*;
+    use crate::simulation_memory::system_calls;
+    use navigation::WalkMesh;
     use resonance_content::diagnostics::{Diagnostics, speculative};
-    use resonance_events::{Operation, Outcome};
+    use resonance_content::field::document::Key as FieldKey;
+    use resonance_content::field::{CollisionGroup, ModelCollision};
+    use resonance_content::test_support::solid_box;
+    use resonance_events::{ActorMotion, Operation, Outcome, Trigger, TriggerShape};
+    use resonance_events::{AudioCommand, GameWorld};
     use symphonia_script::{NativeCall, Width};
 
-    pub(super) fn native(words: &mut Vec<u16>, op: NativeCall, arguments: &[i32]) {
+    pub(crate) fn decode_program(words: impl IntoIterator<Item = u16>) -> Result<Arc<Program>> {
+        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+        Ok(Arc::new(Program::decode(&bytes)?))
+    }
+
+    pub(crate) fn empty_program() -> Arc<Program> {
+        decode_program([4, 0, 0, 0, 0x20ff]).unwrap()
+    }
+
+    pub(crate) fn native(words: &mut Vec<u16>, op: NativeCall, arguments: &[i32]) {
         for &value in arguments {
             words.extend([
                 0x0200,
@@ -1962,30 +1785,62 @@ mod tests {
         words.push(0x2000 | op as u16);
     }
 
+    // Keep native argument order visible. SaveResult copies register 0x20 before
+    // the next call changes it, so a scripted reply can be inspected later.
+    macro_rules! script {
+        (@emit $words:ident, SaveResult()) => {
+            $words.extend([0x3000, 0x1200, 0x100, 0x1200, 0x20, 0x3010, 0x3000]);
+        };
+        (@emit $words:ident, $op:ident($($arg:expr),* $(,)?)) => {
+            $crate::field::tests::native(&mut $words, symphonia_script::NativeCall::$op, &[$($arg),*]);
+        };
+        (@append $words:ident; $($op:ident $args:tt;)+) => {
+            $(script!(@emit $words, $op $args);)+
+        };
+        ($($op:ident $args:tt;)*) => {{
+            let mut words = vec![4, 0, 0, 0];
+            $(script!(@emit words, $op $args);)*
+            words.push(0x20ff);
+            words
+        }};
+    }
+    pub(crate) use script;
+
+    pub(crate) fn callback(kind: u16, key: i32, main: &[u16], handler: &[u16]) -> Vec<u16> {
+        let offset = u16::try_from(main.len() - 4).unwrap();
+        let mut words = vec![
+            10,
+            0,
+            0,
+            1,
+            0,
+            kind,
+            (key >> 16) as u16,
+            key as u16,
+            0,
+            offset,
+        ];
+        words.extend_from_slice(&main[4..]);
+        words.extend_from_slice(&handler[4..]);
+        words
+    }
+
     pub(super) fn choice_session() -> FieldSession {
         choice_session_with_flags(0x100)
     }
 
     fn choice_session_with_flags(flags: i32) -> FieldSession {
-        let mut code = vec![4, 0, 0, 0];
-        native(
-            &mut code,
-            NativeCall::ConfigureDialogue,
-            &[0, 0x20, -2, 1, 0, 0, 0, 1],
-        );
-        native(&mut code, NativeCall::YieldCommand, &[3, 0]);
-        native(
-            &mut code,
-            NativeCall::ConfigureDialogue,
-            &[1, 0, -2, 7, 0, 0, 0, 2],
-        );
-        native(&mut code, NativeCall::YieldCommand, &[3, 1]);
-        native(&mut code, NativeCall::ShowChoice, &[1, 1, 2, 0, flags]);
-        code.extend([0x3000, 0x1200, 0x100, 0x1200, 0x20, 0x3010, 0x3000]);
-        native(&mut code, NativeCall::CloseDialogue, &[0]);
-        native(&mut code, NativeCall::CloseDialogue, &[1]);
-        native(&mut code, NativeCall::EnableMappedInput, &[]);
-        code.push(0x20ff);
+        let code = script! {
+            ConfigureDialogue(0, 0x20, -2, 1, 0, 0, 0, 1);
+            YieldCommand(3, 0);
+            ConfigureDialogue(1, 0, -2, 7, 0, 0, 0, 2);
+            YieldCommand(3, 1);
+            ShowChoice(1, 1, 2, 0, flags);
+            SaveResult();
+            CloseDialogue(0);
+            CloseDialogue(1);
+            EnableMappedInput();
+        };
         dialogue_session(
             &code,
             Default::default(),
@@ -1999,12 +1854,26 @@ mod tests {
     }
 
     fn runtime(words: Vec<u16>, resources: ResourceLibrary) -> EventRuntime {
-        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
-        EventRuntime::new(
-            Arc::new(Program::decode(&bytes).unwrap()),
-            Arc::new(resources),
-        )
-        .unwrap()
+        EventRuntime::new(decode_program(words).unwrap(), Arc::new(resources)).unwrap()
+    }
+
+    fn named_model() -> ResourceLibrary {
+        let model = ModelResource {
+            names: vec!["node".into()],
+            ..Default::default()
+        };
+        ResourceLibrary {
+            models: [(1, model)].into(),
+            ..Default::default()
+        }
+    }
+
+    fn bound_model(id: u32) -> ResourceLibrary {
+        ResourceLibrary {
+            bindings: [(id as i32, (ResourceKind::Model, id))].into(),
+            models: [(id, ModelResource::default())].into(),
+            ..Default::default()
+        }
     }
 
     pub(super) fn service_runtime(
@@ -2082,7 +1951,7 @@ mod tests {
             (Arc::new(services), Arc::new(resources))
         });
         let (services, resources) = &*STOCK;
-        let program = Arc::new(Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap());
+        let program = empty_program();
         let events =
             EventRuntime::with_state(program, resources.clone(), world, Default::default())
                 .unwrap();
@@ -2090,22 +1959,158 @@ mod tests {
     }
 
     pub(super) fn empty_session() -> FieldSession {
-        session(runtime(
-            vec![4, 0, 0, 0, 0x20ff],
-            ResourceLibrary::default(),
-        ))
+        session(EventRuntime::new(empty_program(), Default::default()).unwrap())
     }
 
-    pub(super) fn press(button: Button) -> FieldInput {
+    pub(crate) fn press(button: Button) -> FieldInput {
         FieldInput {
             pressed_buttons: [button].into(),
             ..Default::default()
         }
     }
 
+    pub(super) fn walk(direction: [f32; 2]) -> FieldInput {
+        FieldInput {
+            direction,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn run(direction: [f32; 2]) -> FieldInput {
+        FieldInput {
+            run: true,
+            ..walk(direction)
+        }
+    }
+
+    pub(super) fn trigger(
+        key: u32,
+        shape: TriggerShape,
+        height: f32,
+        transition: Option<[u32; 3]>,
+    ) -> Trigger {
+        Trigger {
+            key,
+            shape,
+            height,
+            transition,
+            ring_barrier: false,
+            activations: 0,
+            automatic_event: false,
+            touch_metadata: [0; 3],
+        }
+    }
+
+    impl FieldSession {
+        fn idle(&mut self) -> Result<()> {
+            self.step(FieldInput::default())
+        }
+
+        #[track_caller]
+        fn until(&mut self, limit: u32, input: FieldInput, done: impl Fn(&Self) -> bool) {
+            for _ in 0..limit {
+                self.step(input).unwrap();
+                if done(self) {
+                    return;
+                }
+            }
+            panic!("condition not reached in {limit} field updates");
+        }
+
+        fn random_state(&self) -> (u32, resonance_events::GameplayRandom) {
+            (
+                self.events.world.random_state,
+                self.events.world.gameplay_random,
+            )
+        }
+
+        #[track_caller]
+        pub(super) fn actor(&self, id: i32) -> &Actor {
+            &self.events.world.actors[&id]
+        }
+
+        #[track_caller]
+        pub(super) fn actor_mut(&mut self, id: i32) -> &mut Actor {
+            self.events.world.actors.get_mut(&id).unwrap()
+        }
+
+        fn spawn(&mut self, id: i32, model: u32, at: [f32; 3]) -> &mut Actor {
+            self.events.world.insert_actor(id, Actor::new(model, at));
+            self.actor_mut(id)
+        }
+
+        pub(super) fn place_player(&mut self, id: i32, position: [f32; 3]) -> &mut Actor {
+            self.events.world.controlled_actor = id;
+            self.events.world.input_enabled = true;
+            self.spawn(id, 1, position)
+        }
+
+        #[track_caller]
+        fn player_after(&mut self, input: FieldInput) -> &Actor {
+            self.step(input).unwrap();
+            self.actor(self.events.world.controlled_actor)
+        }
+
+        #[track_caller]
+        pub(super) fn advance(&mut self, ticks: usize, input: FieldInput) {
+            for _ in 0..ticks {
+                self.step(input).unwrap();
+            }
+        }
+
+        #[track_caller]
+        fn read_i32(&self, address: u16) -> i32 {
+            self.events.memory().read(address, Width::S32).unwrap()
+        }
+    }
+
+    pub(crate) fn flat_floor(
+        surface: u32,
+        [left, right]: [f32; 2],
+        [bottom, top]: [f32; 2],
+        z: f32,
+    ) -> CollisionGroup {
+        CollisionGroup {
+            surface,
+            vertices: vec![
+                [left, bottom, z],
+                [right, bottom, z],
+                [right, top, z],
+                [left, top, z],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        }
+    }
+
+    pub(super) fn triangle_floor(surface: u32, extent: f32, z: f32) -> CollisionGroup {
+        CollisionGroup {
+            surface,
+            vertices: vec![[-extent, -extent, z], [extent, -extent, z], [0., extent, z]],
+            triangles: vec![[0, 1, 2]],
+        }
+    }
+
+    fn open_ground(extent: f32) -> WalkMesh {
+        WalkMesh::new(&[triangle_floor(0, extent, 0.)]).unwrap()
+    }
+
+    // Moving platforms and docks use the opposite diagonal to the static test floors.
+    fn platform_floor([left, right]: [f32; 2], [bottom, top]: [f32; 2], z: f32) -> CollisionGroup {
+        CollisionGroup {
+            surface: 7,
+            vertices: vec![
+                [left, bottom, z],
+                [right, bottom, z],
+                [left, top, z],
+                [right, top, z],
+            ],
+            triangles: vec![[0, 1, 2], [1, 3, 2]],
+        }
+    }
+
     pub(super) fn menu_session(
         script: Option<&str>,
-        scenario: Vec<u16>,
+        request: Option<(NativeCall, &[i32])>,
         diagnostics: Diagnostics,
     ) -> Result<FieldSession> {
         use crate::menu_fixture::{library_with, write};
@@ -2137,13 +2142,16 @@ mod tests {
         let files = Arc::new(Files::from_snapshot(snapshot, || false, diagnostics)?);
         let session_data = Arc::new(SessionData::load(&files)?);
         let data = session_data.rules.clone().unwrap();
-        let bytes = [4, 0, 0, 0]
-            .into_iter()
-            .chain(scenario)
-            .chain([0x20ff])
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>();
-        let mut world = resonance_events::GameWorld::default();
+        let mut scenario = vec![4, 0, 0, 0];
+        if let Some((command, args)) = request {
+            // The caller marks its first resumed tick with flag 511.
+            native(&mut scenario, command, args);
+            scenario.push(0x3000);
+            native(&mut scenario, NativeCall::SetEventBit, &[511]);
+        }
+        scenario.push(0x20ff);
+        let program = decode_program(scenario)?;
+        let mut world = GameWorld::default();
         world.party = Some(Party::new(&session_data, Default::default())?);
         world.controlled_actor = 1;
         let mut actor = Actor::new(1, [0.; 3]);
@@ -2151,12 +2159,12 @@ mod tests {
         world.insert_actor(1, actor);
         world.field_camera = Some(resonance_events::camera::CameraRig::following(1));
         world.input_enabled = true;
-        let mut memory = symphonia_script_vm::Memory::default();
+        let mut memory = symphonia_script::vm::Memory::default();
         for address in [0x24, 0x28] {
             memory.write(address, Width::S32, 31)?;
         }
         let mut field = session(EventRuntime::with_state(
-            Arc::new(Program::decode(&bytes)?),
+            program,
             Arc::new(ResourceLibrary {
                 library: Some(library),
                 session_data: Some(session_data.clone()),
@@ -2181,8 +2189,8 @@ mod tests {
             "session value: i32 = 0; pub task run() { value = 9; ui::select_character(-1); }";
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            let mut field = menu_session(Some(script), vec![], diagnostics.clone())?;
-            field.menu_memory.retain("question::value", 3);
+            let mut field = menu_session(Some(script), None, diagnostics.clone())?;
+            field.menus.memory.retain("question::value", 3);
             let open = press(Button::Menu);
             assert!(speculative(|| field.predict_next(open)).is_err());
             assert!(!diagnostics.has_errors());
@@ -2197,22 +2205,20 @@ mod tests {
 
     #[test]
     fn scenario_menu_keeps_zero_result_and_status_when_main_is_scripted() -> Result<()> {
-        let mut scenario = Vec::new();
-        native(
-            &mut scenario,
-            NativeCall::OpenMenu,
-            &[symphonia_constants::MenuCommand::Main as i32],
-        );
-        scenario.push(0x3000);
-        native(&mut scenario, NativeCall::SetEventBit, &[511]);
         let controller = "pub task run() { ui::set_result(42); }";
-        let mut field = menu_session(Some(controller), scenario, Diagnostics::new(true))?;
-        field.step(Default::default())?;
-        assert!(field.menu_is_open());
-        field.step(Default::default())?;
-        assert!(!field.menu_is_open());
-        field.events.step()?;
-        assert!(field.events.world.event_flags.contains(&511));
+        let mut field = menu_session(
+            Some(controller),
+            Some((
+                NativeCall::OpenMenu,
+                &[symphonia_constants::MenuCommand::Main as i32],
+            )),
+            Diagnostics::new(true),
+        )?;
+        timeline! {
+            1, field.idle() => [field.menu_is_open()];
+            1, field.idle() => [!field.menu_is_open()];
+            1, field.events.step() => [field.events.world.event_flags.contains(&511)];
+        }
         for address in [0x20, 0x24, 0x28] {
             assert_eq!(field.events.memory().read(address, Width::S32)?, 0);
         }
@@ -2224,7 +2230,7 @@ mod tests {
         caller: &str,
         strict: bool,
     ) -> Result<(FieldSession, i32, Operation)> {
-        let mut field = menu_session(menu, vec![], Diagnostics::new(strict))?;
+        let mut field = menu_session(menu, None, Diagnostics::new(strict))?;
         let files = &field.menu_resources.as_ref().unwrap().files;
         let mut sources = files.script_sources()?;
         sources.insert(
@@ -2273,7 +2279,7 @@ mod tests {
             unreachable!();
         };
         *key = resonance_content::menu_screen::Key::new("menus/question")?;
-        let error = wrong.step(Default::default()).unwrap_err();
+        let error = wrong.idle().unwrap_err();
         assert!(format!("{error:#}").contains("screen interface mismatch"));
         assert!(wrong.player_has_control());
 
@@ -2281,11 +2287,11 @@ mod tests {
         let mut exploration = field.fork_for_prediction(&mut Default::default());
         exploration.allow_incomplete_scripts = true;
         exploration.entry_wait_ticks = 1199;
-        exploration.step(Default::default())?;
-        exploration.step(Default::default())?;
-        assert!(exploration.menu_is_open() && exploration.events.is_active(handle));
+        timeline! {
+            2, exploration.idle() => [exploration.menu_is_open(), exploration.events.is_active(handle)];
+        }
 
-        field.step(Default::default())?;
+        field.idle()?;
         let mut aborted = field.fork_for_prediction(&mut Default::default());
         assert!(
             aborted
@@ -2294,24 +2300,17 @@ mod tests {
                 .is_err()
         );
         aborted.menu.as_mut().unwrap().closed = true;
-        assert!(aborted.step(Default::default()).is_err());
+        assert!(aborted.idle().is_err());
         assert!(aborted.player_has_control());
         assert!(!aborted.events.is_active(handle));
 
-        field.step(Default::default())?;
+        field.idle()?;
         assert_eq!(field.menu.as_ref().unwrap().page(), Page::Equip);
         assert!(operation.is_pending());
         // Back out of the equipment slots, then close the character picker.
-        field.step(press(Button::Cancel))?;
-        field.step(press(Button::Cancel))?;
+        field.advance(2, press(Button::Cancel));
         for flag in [41, 42] {
-            for _ in 0..120 {
-                field.step(Default::default())?;
-                if !field.menu_is_open() {
-                    break;
-                }
-            }
-            assert!(!field.menu_is_open());
+            field.until(120, FieldInput::default(), |field| !field.menu_is_open());
             assert!(!field.events.world.event_flags.contains(&flag));
             field.events.step()?;
             assert!(field.events.world.event_flags.contains(&flag));
@@ -2342,22 +2341,17 @@ mod tests {
         ] {
             let menu = format!("pub task run() {{ {body} }}");
             let (mut field, handle, operation) = start_menu_caller(Some(&menu), caller, false)?;
-            field.step(Default::default())?;
+            field.idle()?;
             let mut cancelled = field.fork_for_prediction(&mut Default::default());
             cancelled.events.cancel_authored(handle)?;
-            cancelled.step(Default::default())?;
+            cancelled.idle()?;
             assert!(!cancelled.menu_is_open() && operation.is_pending());
 
             let escape = FieldInput {
                 held_buttons: [Button::Cancel, Button::Menu].into(),
                 ..Default::default()
             };
-            for _ in 0..120 {
-                field.step(escape)?;
-                if !field.menu_is_open() {
-                    break;
-                }
-            }
+            field.until(120, escape, |field| !field.menu_is_open());
             let outcome =
                 expected.map_or(Outcome::Cancelled, |value| Outcome::Completed(Some(value)));
             assert_eq!(operation.progress().outcome, Some(outcome));
@@ -2376,47 +2370,23 @@ mod tests {
 
     #[test]
     fn field_lighting_follows_the_presented_actor_instance_through_model_edits() {
-        let mut code = vec![4, 0, 0, 0];
-        native(
-            &mut code,
-            NativeCall::SetEffectSetting,
-            &[0, 0, 167, 148, 226],
-        );
-        native(&mut code, NativeCall::YieldCommand, &[0, 2]);
-        native(&mut code, NativeCall::SetActorNodeVisibility, &[1, 0, 0]);
-        native(
-            &mut code,
-            NativeCall::SetEffectSetting,
-            &[0, 0, 255, 255, 255],
-        );
-        code.push(0x20ff);
-        let model = ModelResource {
-            names: vec!["node".into()],
-            ..Default::default()
+        let code = script! {
+            SetEffectSetting(0, 0, 167, 148, 226);
+            YieldCommand(0, 2);
+            SetActorNodeVisibility(1, 0, 0);
+            SetEffectSetting(0, 0, 255, 255, 255);
         };
-        let mut field = session(runtime(
-            code,
-            ResourceLibrary {
-                models: [(1, model)].into(),
-                ..Default::default()
-            },
-        ));
-        field.events.world.current_field =
-            Some(resonance_content::field::document::Key::new("fields/scene-476").unwrap());
+        let mut field = session(runtime(code, named_model()));
+        field.events.world.current_field = Some(FieldKey::new("fields/scene-476").unwrap());
         for id in [1, 2] {
-            field
-                .events
-                .world
-                .insert_actor(id, Actor::new(1, [2., 2., 0.]));
+            field.spawn(id, 1, [2., 2., 0.]);
         }
         for expected in [[41, 37, 56], [45, 41, 60], [49, 45, 63]] {
-            field.step(FieldInput::default()).unwrap();
+            field.idle().unwrap();
             assert_eq!(field.character_light(2).bright, expected);
             assert_eq!(field.character_light(1).bright, expected);
         }
-        let mut replacement = Actor::new(1, [2., 2., 0.]);
-        replacement.light = Some(Default::default());
-        field.events.world.insert_actor(1, replacement);
+        field.spawn(1, 1, [2., 2., 0.]).light = Some(Default::default());
         assert_eq!(field.character_light(1).bright, [49, 45, 63]);
     }
 
@@ -2478,14 +2448,13 @@ mod tests {
                         .insert((AnimationSource::Model, 1, slot), pose.clone());
                 }
             }
-            let mut field = session(runtime(
-                vec![4, 0, 0, 0, 0x20ff],
-                ResourceLibrary {
-                    models: [(1, model)].into(),
-                    ..Default::default()
-                },
-            ));
-            let floor = |surface| resonance_content::field::CollisionGroup {
+            let resources = ResourceLibrary {
+                models: [(1, model)].into(),
+                ..Default::default()
+            };
+            let mut field =
+                session(EventRuntime::new(empty_program(), Arc::new(resources)).unwrap());
+            let floor = |surface| CollisionGroup {
                 surface,
                 vertices: vec![
                     [-10000., -10000., -2500.],
@@ -2501,32 +2470,22 @@ mod tests {
             if run {
                 ground.reverse();
             }
-            field.walkmesh = navigation::WalkMesh::new(&ground).unwrap();
+            field.walkmesh = WalkMesh::new(&ground).unwrap();
             // Region attributes contribute the material independently of ground geometry.
-            field.light_regions =
-                Some(navigation::WalkMesh::new(&[floor(7 << 5 | 1 << 15)]).unwrap());
+            field.light_regions = Some(WalkMesh::new(&[floor(7 << 5 | 1 << 15)]).unwrap());
             field.events.world.controlled_actor = 1;
             field.events.world.insert_actor(1, Actor::new(1, [0.; 3]));
             field.enter_exploration("test recovery".into()).unwrap();
             if run {
-                field
-                    .events
-                    .world
-                    .actors
-                    .get_mut(&1)
-                    .unwrap()
-                    .appearance
-                    .fixed_heading = Some(30.);
+                field.actor_mut(1).appearance.fixed_heading = Some(30.);
             }
             let mut count = 0;
+            let input = FieldInput {
+                run,
+                ..walk([1., 0.])
+            };
             for _ in 0..65 {
-                field
-                    .step(FieldInput {
-                        direction: [1., 0.],
-                        run,
-                        ..Default::default()
-                    })
-                    .unwrap();
+                field.step(input).unwrap();
                 let world = &field.events.world;
                 if let Some(mark) = world
                     .billboards
@@ -2567,7 +2526,7 @@ mod tests {
             assert!(sounds.len() >= 4);
             assert!(sounds.iter().all(|sound| matches!(
                 sound,
-                resonance_events::AudioCommand::Sound {
+                AudioCommand::Sound {
                     id: 18,
                     volume: 127,
                     pan: 64,
@@ -2577,23 +2536,13 @@ mod tests {
             assert_eq!(count, if prepared { sounds.len() } else { 0 });
             assert!(field.events.world.refractions.is_empty());
             field.events.world.audio_commands.clear();
-            for _ in 0..40 {
-                field.step(FieldInput::default()).unwrap();
-            }
+            field.advance(40, FieldInput::default());
             assert!(field.events.world.audio_commands.is_empty());
             assert_eq!(field.events.world.billboards.len(), count);
-            let player = field.events.world.actors.get_mut(&1).unwrap();
+            let player = field.actor_mut(1);
             player.grounded = false;
             player.position[2] = 100.;
-            for _ in 0..40 {
-                field
-                    .step(FieldInput {
-                        direction: [1., 0.],
-                        run,
-                        ..Default::default()
-                    })
-                    .unwrap();
-            }
+            field.advance(40, input);
             assert!(field.events.world.audio_commands.is_empty());
             assert_eq!(field.events.world.billboards.len(), count);
         }
@@ -2610,24 +2559,10 @@ mod tests {
         let mut menu = Menu::new(Page::Main, None, false);
         menu.closed = true;
         field.menu = Some(menu);
-        assert_eq!(
-            field
-                .events
-                .memory()
-                .read(byte, symphonia_script::Width::S8)
-                .unwrap(),
-            5
-        );
-        field.step(Default::default()).unwrap();
+        assert_eq!(field.events.memory().read(byte, Width::S8).unwrap(), 5);
+        field.idle().unwrap();
         assert!(field.menu.is_none());
-        assert_eq!(
-            field
-                .events
-                .memory()
-                .read(byte, symphonia_script::Width::S8)
-                .unwrap(),
-            0
-        );
+        assert_eq!(field.events.memory().read(byte, Width::S8).unwrap(), 0);
     }
 
     #[test]
@@ -2674,20 +2609,14 @@ mod tests {
     #[test]
     fn refreshed_instant_notices_draw_current_values_without_advancing_other_dialogue() {
         let mut code = vec![4, 0, 0, 0];
-        native(
-            &mut code,
-            NativeCall::ConfigureDialogue,
-            &[1, 0, -2, 4, 0, 0, 0, 1],
-        );
+        script!(@append code; ConfigureDialogue(1, 0, -2, 4, 0, 0, 0, 1););
         for message in 2..6 {
-            native(
-                &mut code,
-                NativeCall::ConfigureDialogue,
-                &[0, 0x1806, 152, 56, 240, 48, 0, message],
+            script!(@append code;
+                ConfigureDialogue(0, 0x1806, 152, 56, 240, 48, 0, message);
+                YieldCommand(0, 1);
             );
-            native(&mut code, NativeCall::YieldCommand, &[0, 1]);
         }
-        native(&mut code, NativeCall::CloseDialogue, &[0]);
+        script!(@append code; CloseDialogue(0););
         code.push(0x20ff);
         let mut field = dialogue_session(
             &code,
@@ -2701,7 +2630,7 @@ mod tests {
             tick3 = message_control(2, 0) + j"97\0";"#,
         );
         for expected in ["99", "98", "97"] {
-            field.step(FieldInput::default()).unwrap();
+            field.idle().unwrap();
             let request = &field.events.world.dialogue[&0];
             let player = &field.dialogue[&0];
             assert_eq!(player.operation.id(), request.operation.id());
@@ -2710,37 +2639,20 @@ mod tests {
             assert_eq!(player.glyph_alpha(0), 255);
         }
         assert_eq!(field.dialogue[&1].opening_fraction(), Some(0.5));
-        field.step(FieldInput::default()).unwrap();
+        field.idle().unwrap();
         assert!(!field.dialogue[&0].operation.is_pending());
     }
 
     #[test]
     fn dialogue_animates_visible_duplicates_of_a_hidden_speaker() {
-        let mut code = vec![4, 0, 0, 0];
-        native(
-            &mut code,
-            NativeCall::SpawnActor,
-            &[202, 0, 0, 0, 0, 1, 0, 0],
-        );
-        native(&mut code, NativeCall::SetActorProperty, &[202, 12, 1]);
-        for id in [202, 203] {
-            native(
-                &mut code,
-                NativeCall::SpawnActor,
-                &[id, 0, 0, 0, 0, 1, 0, 0],
-            );
-        }
-        native(
-            &mut code,
-            NativeCall::ConfigureDialogue,
-            &[0, 0, -1, 202, 0, 0, 0, 1],
-        );
-        code.push(0x20ff);
-        let resources = ResourceLibrary {
-            bindings: [(1, (ResourceKind::Model, 1))].into(),
-            models: [(1, ModelResource::default())].into(),
-            ..Default::default()
+        let code = script! {
+            SpawnActor(202, 0, 0, 0, 0, 1, 0, 0);
+            SetActorProperty(202, 12, 1);
+            SpawnActor(202, 0, 0, 0, 0, 1, 0, 0);
+            SpawnActor(203, 0, 0, 0, 0, 1, 0, 0);
+            ConfigureDialogue(0, 0, -1, 202, 0, 0, 0, 1);
         };
+        let resources = bound_model(1);
         let mut field = dialogue_session(
             &code,
             resources,
@@ -2753,15 +2665,11 @@ mod tests {
             .keys()
             .find(|id| **id != 202 && **id != 203)
             .unwrap();
-        assert!(field.events.world.actors[&202].appearance.model_hidden);
-        assert!(
-            !field.events.world.actors[&duplicate]
-                .appearance
-                .model_hidden
-        );
+        assert!(field.actor(202).appearance.model_hidden);
+        assert!(!field.actor(duplicate).appearance.model_hidden);
         let mut started = None;
         for _ in 0..300 {
-            field.step(FieldInput::default()).unwrap();
+            field.idle().unwrap();
             if field.dialogue[&0].is_talking() {
                 let start = *started.get_or_insert(field.talking[&202]);
                 assert_eq!(field.talking, [(202, start), (duplicate, start)].into());
@@ -2775,10 +2683,7 @@ mod tests {
 
     #[test]
     fn prediction_runs_the_next_vm_tick_without_advancing_the_live_script() {
-        let mut code = vec![4, 0, 0, 0];
-        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
-        native(&mut code, NativeCall::SetEventBit, &[123]);
-        code.push(0x20ff);
+        let code = script! { YieldCommand(0, 1); SetEventBit(123); };
         let mut field = session(runtime(code, Default::default()));
         let pending = field.events.pending_operations();
         for _ in 0..10 {
@@ -2790,120 +2695,73 @@ mod tests {
             assert!(!field.events.world.event_flags.contains(&123));
             assert_eq!(field.events.pending_operations(), pending);
         }
-        field.step(FieldInput::default()).unwrap();
+        field.idle().unwrap();
         assert!(field.events.world.event_flags.contains(&123));
     }
 
     #[test]
     fn predictions_use_fresh_inputs_and_match_committed_movement_with_collision() {
         let mut field = empty_session();
-        field.walkmesh = navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-            surface: 0,
-            vertices: vec![[-1000., -1000., 0.], [1000., -1000., 0.], [0., 1000., 0.]],
-            triangles: vec![[0, 1, 2]],
-        }])
-        .unwrap();
-        field.events.world.controlled_actor = 1;
-        field.events.world.input_enabled = true;
-        field.events.world.insert_actor(1, Actor::new(1, [0.; 3]));
-        let mut obstacle = Actor::new(2, [80., 0., 0.]);
+        field.walkmesh = open_ground(1000.);
+        field.place_player(1, [0.; 3]);
+        let obstacle = field.spawn(2, 2, [80., 0., 0.]);
         obstacle.radius = 25.;
         obstacle.collidable = true;
-        field.events.world.insert_actor(2, obstacle);
-        let original_random = field.events.world.random_state;
-        let original_gameplay_random = field.events.world.gameplay_random;
-        let positive = FieldInput {
-            direction: [1., 0.],
-            ..Default::default()
-        };
-        let negative = FieldInput {
-            direction: [-1., 0.],
-            ..Default::default()
-        };
+        let original_random = field.random_state();
+        let positive = walk([1., 0.]);
+        let negative = walk([-1., 0.]);
         let mut storage = PredictionBuffer::new().unwrap();
-        let allocation_counts = resonance_simulation_memory::system_calls();
+        let allocation_counts = system_calls();
         let right = storage.predict(&field, positive).unwrap().state.unwrap();
-        assert!(right.events.world.actors[&1].position[0] > 0.);
+        assert!(right.actor(1).position[0] > 0.);
         drop(right);
         let left = storage.predict(&field, negative).unwrap().state.unwrap();
-        assert!(left.events.world.actors[&1].position[0] < 0.);
-        assert_eq!(field.events.world.actors[&1].position, [0.; 3]);
+        assert!(left.actor(1).position[0] < 0.);
+        assert_eq!(field.actor(1).position, [0.; 3]);
         assert_eq!(field.events.tick(), 0);
-        assert_eq!(field.events.world.random_state, original_random);
-        assert_eq!(field.events.world.gameplay_random, original_gameplay_random);
+        assert_eq!(field.random_state(), original_random);
         drop(left);
-        assert_eq!(
-            resonance_simulation_memory::system_calls(),
-            allocation_counts
-        );
+        assert_eq!(system_calls(), allocation_counts);
         for _ in 0..40 {
             // Many rendered frames must not change the next authoritative result.
-            let before = field.events.world.actors[&1].position;
-            let allocation_counts = resonance_simulation_memory::system_calls();
+            let before = field.actor(1).position;
+            let allocation_counts = system_calls();
             for input in [positive, negative, positive, FieldInput::default()] {
                 drop(storage.predict(&field, input).unwrap());
-                assert_eq!(field.events.world.actors[&1].position, before);
+                assert_eq!(field.actor(1).position, before);
             }
             let predicted = storage.predict(&field, positive).unwrap().state.unwrap();
-            assert_eq!(
-                resonance_simulation_memory::system_calls(),
-                allocation_counts
-            );
+            assert_eq!(system_calls(), allocation_counts);
             field.step(positive).unwrap();
             assert_eq!(predicted.events.tick(), field.events.tick());
-            assert_eq!(
-                predicted.events.world.actors[&1].position,
-                field.events.world.actors[&1].position
-            );
-            assert_eq!(
-                predicted.events.world.actors[&1].heading,
-                field.events.world.actors[&1].heading
-            );
-            assert_eq!(
-                predicted.events.world.random_state,
-                field.events.world.random_state
-            );
-            assert_eq!(
-                predicted.events.world.gameplay_random,
-                field.events.world.gameplay_random
-            );
+            assert_eq!(predicted.actor(1).position, field.actor(1).position);
+            assert_eq!(predicted.actor(1).heading, field.actor(1).heading);
+            assert_eq!(predicted.random_state(), field.random_state());
         }
-        assert!(field.events.world.actors[&1].position[0] < 80.);
+        assert!(field.actor(1).position[0] < 80.);
     }
 
     #[test]
     fn a_menu_repeat_waits_for_the_committed_tick() {
         let mut field = empty_session();
         field.menu = Some(Menu::new(Page::Main, None, false));
-        let right = FieldInput {
-            direction: [1., 0.],
-            ..Default::default()
-        };
-        let tap = FieldInput {
-            pressed_buttons: [Button::Right].into(),
-            ..Default::default()
-        };
+        let right = walk([1., 0.]);
+        let tap = press(Button::Right);
         let selection = |field: &FieldSession| {
-            field
-                .menu
-                .as_ref()
-                .unwrap()
-                .ui
-                .get("menu::main_state::selected", 0)
+            let menu = field.menu.as_ref().unwrap();
+            menu.ui.get("menu::main_state::selected", 0)
         };
         let predicted = |field: &FieldSession, input| {
             selection(&field.predict_next(input).unwrap().state.unwrap())
         };
         // Even a tap released between ticks is already latched.
         assert_eq!(predicted(&field, tap), 1);
-        for _ in 0..31 {
-            field.step(right).unwrap();
-        }
+        field.advance(31, right);
         assert_eq!(selection(&field), 1);
         // Either outcome is still possible on tick 32.
         assert_eq!(predicted(&field, right), 1);
         let mut released = field.fork_for_prediction(&mut Default::default());
-        released.step(FieldInput::default()).unwrap();
+        released.idle().unwrap();
         assert_eq!(selection(&released), 1);
         field.step(right).unwrap();
         assert_eq!(selection(&field), 2);
@@ -2920,7 +2778,7 @@ mod tests {
         for _ in 0..40 {
             let tick = field.events.tick();
             let menu_tick = field.menu.as_ref().unwrap().tick;
-            let counts = resonance_simulation_memory::system_calls();
+            let counts = system_calls();
             let mut prediction = None;
             for _ in 0..4 {
                 drop(prediction.take());
@@ -2929,28 +2787,22 @@ mod tests {
                     .unwrap()
                     .state;
             }
-            assert_eq!(counts, resonance_simulation_memory::system_calls());
+            assert_eq!(counts, system_calls());
             assert_eq!(field.menu.as_ref().unwrap().tick, menu_tick);
             let next = prediction.unwrap();
             assert_eq!(next.events.tick(), tick);
-            field.step(FieldInput::default()).unwrap();
-            assert_eq!(
-                next.menu.as_ref().unwrap().tick,
-                field.menu.as_ref().unwrap().tick
-            );
-            assert_eq!(
-                next.menu.as_ref().unwrap().foreground_fade(),
-                field.menu.as_ref().unwrap().foreground_fade()
-            );
+            field.idle().unwrap();
+            let frame = |field: &FieldSession| {
+                let menu = field.menu.as_ref().unwrap();
+                (menu.tick, menu.foreground_fade())
+            };
+            assert_eq!(frame(&next), frame(&field));
         }
     }
 
     #[test]
     fn a_predicted_scene_handoff_is_discarded_without_dispatching_it() {
-        let mut code = vec![4, 0, 0, 0];
-        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
-        native(&mut code, NativeCall::ChangeField, &[100, 10, 20, 30, 90]);
-        code.push(0x20ff);
+        let code = script! { YieldCommand(0, 1); ChangeField(100, 10, 20, 30, 90); };
         let (_root, library) = crate::menu_fixture::library_with(|_| Ok(())).unwrap();
         let resources = ResourceLibrary {
             fields: library.catalogue().unwrap().clone(),
@@ -2959,35 +2811,25 @@ mod tests {
         };
         let mut field = session(runtime(code, resources));
         let mut storage = PredictionBuffer::new().unwrap();
-        let allocation_counts = resonance_simulation_memory::system_calls();
+        let allocation_counts = system_calls();
         for _ in 0..8 {
-            assert!(
-                storage
-                    .predict(&field, FieldInput::default())
-                    .unwrap()
-                    .state
-                    .is_none()
-            );
+            let prediction = storage.predict(&field, FieldInput::default()).unwrap();
+            assert!(prediction.state.is_none());
             assert!(field.events.world.field_transition.is_none());
             assert_eq!(field.events.tick(), 0);
         }
-        assert_eq!(
-            resonance_simulation_memory::system_calls(),
-            allocation_counts
-        );
-        field.step(FieldInput::default()).unwrap();
+        assert_eq!(system_calls(), allocation_counts);
+        field.idle().unwrap();
         assert_eq!(
             field.events.world.field_transition.as_ref().unwrap().map,
-            resonance_content::field::document::Key::new("fields/test").unwrap()
+            FieldKey::new("fields/test").unwrap()
         );
     }
 
     #[test]
     fn predicting_dialogue_completion_preserves_live_tokens_and_input() {
         let mut field = choice_session();
-        for _ in 0..100 {
-            field.step(FieldInput::default()).unwrap();
-        }
+        field.advance(100, FieldInput::default());
         let tokens: Vec<_> = field
             .events
             .world
@@ -2999,23 +2841,15 @@ mod tests {
         let tick = field.events.tick();
         let audio = format!("{:?}", field.events.world.audio_commands);
         let mut storage = PredictionBuffer::new().unwrap();
-        let allocation_counts = resonance_simulation_memory::system_calls();
+        let allocation_counts = system_calls();
+        let skip = FieldInput {
+            skip_dialogue: true,
+            ..press(Button::Accept)
+        };
         for _ in 0..8 {
-            storage
-                .predict(
-                    &field,
-                    FieldInput {
-                        pressed_buttons: [Button::Accept].into(),
-                        skip_dialogue: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+            storage.predict(&field, skip).unwrap();
         }
-        assert_eq!(
-            resonance_simulation_memory::system_calls(),
-            allocation_counts
-        );
+        assert_eq!(system_calls(), allocation_counts);
         assert_eq!(field.events.tick(), tick);
         assert_eq!(format!("{:?}", field.events.world.audio_commands), audio);
         for (operation, outcome) in tokens {
@@ -3025,34 +2859,20 @@ mod tests {
 
     #[test]
     fn skipping_finishes_a_blocking_movie_even_with_player_input_enabled() {
-        let root = tempfile::tempdir().unwrap();
-        let key = resonance_content::movie::Key::new("movies/test").unwrap();
-        for (path, value) in [
-            (
-                resonance_content::library::DESCRIPTOR.to_owned(),
-                serde_json::to_value(resonance_content::library::Descriptor {
-                    version: resonance_content::library::VERSION,
-                    game: resonance_content::library::GAME.into(),
-                })
-                .unwrap(),
-            ),
-            (
-                key.entry_path(),
-                serde_json::json!({"file":"movies/test/movie.m1v","audio":"movies/test/audio.flac"}),
-            ),
-            (
-                resonance_content::movie::BINDINGS.to_owned(),
-                serde_json::json!({"1":key.as_str()}),
-            ),
-        ] {
-            let path = root.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
-        }
-        let library = resonance_content::library::Library::open(root.path(), &[]).unwrap();
-        let mut code = vec![4, 0, 0, 0];
-        native(&mut code, NativeCall::PlayMovieBlocking, &[1]);
-        code.push(0x20ff);
+        use crate::menu_fixture::{library_with, write};
+        use resonance_content::movie::{BINDINGS, Key};
+        use serde_json::json;
+        let (_root, library) = library_with(|root| {
+            let key = Key::new("movies/test")?;
+            write(
+                root,
+                &key.entry_path(),
+                &json!({"file":"movies/test/movie.m1v","audio":"movies/test/audio.flac"}),
+            )?;
+            write(root, BINDINGS, &json!({"1":key.as_str()}))
+        })
+        .unwrap();
+        let code = script! { PlayMovieBlocking(1); };
         let mut field = session(runtime(
             code,
             ResourceLibrary {
@@ -3078,56 +2898,29 @@ mod tests {
             }
         }
         assert!(!field.can_skip_event());
-        assert!(
-            field
-                .events
-                .world
-                .choices
-                .values()
-                .any(|choice| choice.operation.is_pending())
-        );
+        let choices = &field.events.world.choices;
+        assert!(choices.values().any(|choice| choice.operation.is_pending()));
         assert!(!field.player_has_control());
     }
 
-    fn session(events: EventRuntime) -> FieldSession {
-        FieldSession {
-            allow_incomplete_scripts: false,
-            diagnostics: Default::default(),
-            menu_memory: UiState::default(),
-            entered_control: false,
-            entry_wait_ticks: 0,
-            field: resonance_content::field::document::Key::new("fields/test").unwrap(),
-            authored_entry: None,
-            menu_resources: None,
-            play_time: Default::default(),
-            effect_clock: Default::default(),
-            menu: None,
-            shop: None,
-            crafting: None,
-            casino: None,
-            menu_caller: None,
-            conversation_facing: None,
-            save_points: Default::default(),
-            treasures: Default::default(),
-            blocks: Default::default(),
-            action_hints: Default::default(),
-            skits: Default::default(),
-            active_skit: None,
-            voice_feedback: false,
-            talking: Default::default(),
-            events,
-            dialogue: BTreeMap::new(),
-            choices: Default::default(),
-            walkmesh: navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                surface: 0,
-                vertices: vec![[0., 0., 0.], [10., 0., 0.], [0., 10., 0.]],
-                triangles: vec![[0, 1, 2]],
-            }])
-            .unwrap(),
-            player_fall: Default::default(),
-            player_movement: Default::default(),
-            light_regions: None,
+    fn triangle(surface: u32, [x, y]: [f32; 2], [right, top]: [f32; 2], z: f32) -> CollisionGroup {
+        CollisionGroup {
+            surface,
+            vertices: vec![[x, y, z], [right, y, z], [x, top, z]],
+            triangles: vec![[0, 1, 2]],
         }
+    }
+
+    fn test_floor(surface: u32, z: f32) -> CollisionGroup {
+        triangle(surface, [0.; 2], [10.; 2], z)
+    }
+
+    pub(super) fn session(events: EventRuntime) -> FieldSession {
+        FieldSession::from_events(
+            events,
+            FieldKey::new("fields/test").unwrap(),
+            WalkMesh::new(&[test_floor(0, 0.)]).unwrap(),
+        )
     }
 
     #[test]
@@ -3139,16 +2932,11 @@ mod tests {
         }
         code.push(0x20ff);
         let mut field = session(runtime(code, Default::default()));
-        let floor = |z, surface| resonance_content::field::CollisionGroup {
-            surface,
-            vertices: vec![[0., 0., z], [10., 0., z], [0., 10., z]],
-            triangles: vec![[0, 1, 2]],
-        };
-        field.walkmesh = navigation::WalkMesh::new(&[floor(0., 0x96), floor(600., 0x96)]).unwrap();
-        let mut underside = floor(3., 0x8000);
+        field.walkmesh = WalkMesh::new(&[test_floor(0x96, 0.), test_floor(0x96, 600.)]).unwrap();
+        let mut underside = test_floor(0x8000, 3.);
         underside.triangles[0].reverse();
         field.light_regions =
-            Some(navigation::WalkMesh::new(&[floor(2., 0xC101), floor(0., 0), underside]).unwrap());
+            Some(WalkMesh::new(&[test_floor(0xC101, 2.), test_floor(0, 0.), underside]).unwrap());
         let lower_light = resonance_events::effect::CharacterLight {
             bright: [30, 40, 50],
             ..Default::default()
@@ -3160,26 +2948,16 @@ mod tests {
             .insert(1, lower_light.clone());
         assert_eq!(field.target_light([2., 2., 0.]), lower_light);
         assert_eq!(field.target_light([2., 2., 600.]), Default::default());
-        field
-            .events
-            .world
-            .insert_actor(100, Actor::new(1, [2., 2., 10.]));
-        field.step(FieldInput::default()).unwrap();
-        assert_eq!(
-            field.events.memory().read(0x20, Width::S32).unwrap(),
-            0xC197
-        );
-        field.events.world.actors.get_mut(&100).unwrap().position[2] = 600.;
-        field.step(FieldInput::default()).unwrap();
-        assert_eq!(field.events.memory().read(0x20, Width::S32).unwrap(), 0x96);
-        field.events.world.actors.get_mut(&100).unwrap().grounded = false;
-        field.step(FieldInput::default()).unwrap();
-        assert_eq!(field.events.memory().read(0x20, Width::S32).unwrap(), 0);
-        let actor = field.events.world.actors.get_mut(&100).unwrap();
+        field.spawn(100, 1, [2., 2., 10.]);
+        timeline! { 1, field.idle() => [field.read_i32(0x20) => 0xC197]; }
+        field.actor_mut(100).position[2] = 600.;
+        timeline! { 1, field.idle() => [field.read_i32(0x20) => 0x96]; }
+        field.actor_mut(100).grounded = false;
+        timeline! { 1, field.idle() => [field.read_i32(0x20) => 0]; }
+        let actor = field.actor_mut(100);
         actor.grounded = true;
         actor.position = [100., 100., 0.];
-        field.step(FieldInput::default()).unwrap();
-        assert_eq!(field.events.memory().read(0x20, Width::S32).unwrap(), 0);
+        timeline! { 1, field.idle() => [field.read_i32(0x20) => 0]; }
     }
 
     #[test]
@@ -3191,158 +2969,75 @@ mod tests {
             (SCENERY_RESOURCE_BASE + 5, true),
         ] {
             let mut field = empty_session();
-            let mut actor = Actor::new(resource, [2., 2., 20.]);
+            let actor = field.spawn(100, resource, [2., 2., 20.]);
             actor.interaction_anchor = anchor;
             actor.collidable = false;
-            field.events.world.insert_actor(100, actor);
-            for _ in 0..2 {
-                field.step(FieldInput::default()).unwrap();
-            }
-            assert_eq!(
-                field.events.world.actors[&100].position[2],
-                if anchor { 20. } else { 0. }
-            );
+            field.advance(2, FieldInput::default());
+            assert_eq!(field.actor(100).position[2], if anchor { 20. } else { 0. });
         }
     }
 
     #[test]
     fn enemies_chase_past_actor_cylinders_after_a_live_barrier_opens() {
-        let mut code = vec![4, 0, 0, 0];
-        native(
-            &mut code,
-            NativeCall::SpawnEnemyActor,
-            &[2, 0, 0, 0, 0, 0, 0, 0, 8, 0, 2, 1, 0, 1, 600, 0],
-        );
-        code.push(0x20ff);
-        let resources = ResourceLibrary {
-            bindings: [(2, (ResourceKind::Model, 2))].into(),
-            models: [(2, Default::default())].into(),
-            ..Default::default()
-        };
+        let code = script! { SpawnEnemyActor(2, 0, 0, 0, 0, 0, 0, 0, 8, 0, 2, 1, 0, 1, 600, 0); };
+        let resources = bound_model(2);
         let mut session = session(runtime(code, resources));
-        session.walkmesh = navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-            surface: 0,
-            vertices: vec![[-500., -500., 0.], [500., -500., 0.], [0., 500., 0.]],
-            triangles: vec![[0, 1, 2]],
-        }])
-        .unwrap();
-        let world = &mut session.events.world;
-        world.controlled_actor = 1;
-        world.input_enabled = true;
-        let mut player = Actor::new(1, [0., -300., 0.]);
-        player.grounded = false;
-        world.insert_actor(1, player);
-        world.insert_actor(4, Actor::new(4, [0., -40., 0.]));
-        let mut door = Actor::new(3, [0., -150., 0.]);
+        session.walkmesh = open_ground(500.);
+        session.place_player(1, [0., -300., 0.]).grounded = false;
+        session.spawn(4, 4, [0., -40., 0.]);
+        let door = session.spawn(3, 3, [0., -150., 0.]);
         door.grounded = false;
-        door.model_collision = Some(resonance_content::test_support::solid_box(
-            [-100., -10., 0.],
-            [100., 10., 200.],
-        ));
-        world.insert_actor(3, door);
-        session.step(FieldInput::default()).unwrap();
-        assert!(
-            !session.events.world.actors[&2]
-                .enemy
-                .as_ref()
-                .unwrap()
-                .alerted
-        );
-        session.events.world.actors.get_mut(&3).unwrap().position[2] = 300.;
-        session.step(FieldInput::default()).unwrap();
-        assert!(
-            session.events.world.actors[&2]
-                .enemy
-                .as_ref()
-                .unwrap()
-                .alerted
-        );
-        for _ in 0..16 {
-            session.step(FieldInput::default()).unwrap();
-        }
-        let enemy = &session.events.world.actors[&2];
-        let obstacle = &session.events.world.actors[&4];
+        door.model_collision = Some(solid_box([-100., -10., 0.], [100., 10., 200.]));
+        session.idle().unwrap();
+        assert!(!session.actor(2).enemy.as_ref().unwrap().alerted);
+        session.actor_mut(3).position[2] = 300.;
+        session.idle().unwrap();
+        assert!(session.actor(2).enemy.as_ref().unwrap().alerted);
+        session.advance(16, FieldInput::default());
+        let enemy = session.actor(2);
+        let obstacle = session.actor(4);
         assert!(enemy.position[1] + enemy.radius < obstacle.position[1] - obstacle.radius);
     }
 
     #[test]
     fn sliding_ground_preserves_momentum_until_a_wall_or_ordinary_floor() {
         let mut session = empty_session();
-        let floor = |surface, left, right| resonance_content::field::CollisionGroup {
-            surface,
-            vertices: vec![
-                [left, -300., 0.],
-                [right, -300., 0.],
-                [right, 300., 0.],
-                [left, 300., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        };
+        let floor = |surface, left, right| flat_floor(surface, [left, right], [-300., 300.], 0.);
         session.walkmesh =
-            navigation::WalkMesh::new(&[floor(0, -300., 0.), floor(SLIDING_SURFACE, 0., 300.)])
-                .unwrap();
+            WalkMesh::new(&[floor(0, -300., 0.), floor(SLIDING_SURFACE, 0., 300.)]).unwrap();
         let player = session.events.world.controlled_actor;
-        session
-            .events
-            .world
-            .insert_actor(player, Actor::new(1, [-18., 0., 0.]));
-        session.events.world.input_enabled = true;
-        let input = |direction| FieldInput {
-            direction,
-            run: true,
-            ..Default::default()
-        };
-
+        session.place_player(player, [-18., 0., 0.]);
         // Run onto the surface, then release and try steering across the slide.
-        session.step(input([1., 0.])).unwrap();
-        session.step(input([1., 0.])).unwrap();
-        assert_eq!(session.events.world.actors[&player].position, [6., 0., 0.]);
-        session.step(input([0.; 2])).unwrap();
-        session.step(input([0., 1.])).unwrap();
-        let actor = &session.events.world.actors[&player];
+        let released = run([0.; 2]);
+        session.advance(2, run([1., 0.]));
+        assert_eq!(session.actor(player).position, [6., 0., 0.]);
+        session.step(released).unwrap();
+        let actor = session.player_after(run([0., 1.]));
         assert_eq!(actor.position, [30., 0., 0.]);
         assert!(actor.motion.is_none());
         assert!(session.player_menu_checkpoint().is_err());
 
-        for _ in 0..60 {
-            session.step(input([0.; 2])).unwrap();
-        }
-        let stopped = session.events.world.actors[&player].position;
+        session.advance(60, released);
+        let stopped = session.actor(player).position;
         assert!(stopped[0] > 200. && stopped[0] <= 300.);
-        session.step(input([0.; 2])).unwrap();
-        assert_eq!(session.events.world.actors[&player].position, stopped);
-        assert!(
-            !session
-                .player_movement
-                .sliding(&session.events.world.actors[&player])
-        );
+        assert_eq!(session.player_after(released).position, stopped);
+        assert!(!session.player_movement.sliding(session.actor(player)));
 
         // At the wall a new direction starts at sliding speed, even with Run held.
-        session.step(input([0., 1.])).unwrap();
-        session.step(input([0.; 2])).unwrap();
+        session.step(run([0., 1.])).unwrap();
         assert_eq!(
-            session.events.world.actors[&player].position,
+            session.player_after(released).position,
             [stopped[0], 16., 0.]
         );
 
-        // Authored relocation discards momentum; leaving ice restores normal stops.
-        session
-            .events
-            .world
-            .actors
-            .get_mut(&player)
-            .unwrap()
-            .position = [30., 0., 0.];
-        session.step(input([0.; 2])).unwrap();
-        assert_eq!(session.events.world.actors[&player].position, [30., 0., 0.]);
-        session.step(input([-1., 0.])).unwrap();
-        for _ in 0..10 {
-            session.step(input([0.; 2])).unwrap();
-        }
-        assert_eq!(session.events.world.actors[&player].position, [-2., 0., 0.]);
-        session.step(input([0., 0.25])).unwrap();
-        session.step(input([0.; 2])).unwrap();
-        assert_eq!(session.events.world.actors[&player].position, [-2., 3., 0.]);
+        // Authored relocation discards momentum. Leaving ice restores normal stops.
+        session.actor_mut(player).position = [30., 0., 0.];
+        assert_eq!(session.player_after(released).position, [30., 0., 0.]);
+        session.step(run([-1., 0.])).unwrap();
+        session.advance(10, released);
+        assert_eq!(session.actor(player).position, [-2., 0., 0.]);
+        session.step(run([0., 0.25])).unwrap();
+        assert_eq!(session.player_after(released).position, [-2., 3., 0.]);
 
         // With this camera, right starts a slide along +X and up-right along +Y.
         let mut camera = resonance_events::camera::CameraRig::following(player);
@@ -3350,10 +3045,8 @@ mod tests {
         camera.snap_follow_view(&session.events.world.actors);
         session.events.world.field_camera = Some(camera);
         let mut launch = |direction| {
-            let world = &mut session.events.world;
-            world.actors.get_mut(&player).unwrap().position = [100., 0., 0.];
-            session.step(input(direction)).unwrap();
-            session.events.world.actors[&player].position
+            session.actor_mut(player).position = [100., 0., 0.];
+            session.player_after(run(direction)).position
         };
         assert_eq!(launch([0.85, 0.5]), [108., 0., 0.]);
         assert_eq!(launch([0.12, -0.9]), [100., -8., 0.]);
@@ -3366,120 +3059,63 @@ mod tests {
     #[test]
     fn mapped_pause_blocks_walking_but_preserves_scripted_motion() {
         let mut session = empty_session();
-        session.walkmesh = navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-            surface: 0,
-            vertices: vec![[-500., -500., 0.], [500., -500., 0.], [0., 500., 0.]],
-            triangles: vec![[0, 1, 2]],
-        }])
-        .unwrap();
+        session.walkmesh = open_ground(500.);
         let player = session.events.world.controlled_actor;
-        session
-            .events
-            .world
-            .insert_actor(player, Actor::new(1, [0.; 3]));
-        session.events.world.input_enabled = true;
+        session.place_player(player, [0.; 3]);
         session.events.world.mapped_input_disabled = true;
-        let input = FieldInput {
-            direction: [1., 0.],
-            ..Default::default()
-        };
-        session.step(input).unwrap();
-        assert_eq!(session.events.world.actors[&player].position, [0.; 3]);
-        session.events.world.actors.get_mut(&player).unwrap().motion =
-            Some(resonance_events::ActorMotion {
-                target: [12., 0., 0.],
-                speed: 3.,
-            });
+        let input = walk([1., 0.]);
+        assert_eq!(session.player_after(input).position, [0.; 3]);
+        session.actor_mut(player).motion = Some(ActorMotion {
+            target: [12., 0., 0.],
+            speed: 3.,
+        });
         for x in [3., 6., 9., 12.] {
-            session.step(input).unwrap();
-            assert_eq!(session.events.world.actors[&player].position, [x, 0., 0.]);
+            assert_eq!(session.player_after(input).position, [x, 0., 0.]);
         }
         session.events.world.mapped_input_disabled = false;
-        session.step(input).unwrap();
-        assert_eq!(session.events.world.actors[&player].position, [16., 0., 0.]);
+        assert_eq!(session.player_after(input).position, [16., 0., 0.]);
     }
 
     #[test]
     fn control_handoff_recovers_unsupported_landings_without_changing_valid_poses_or_falls() {
-        for (destination, expected, exit) in [
-            ([-80, 100, 0], [0., 100., 0.], None),
-            ([150, 100, 0], [150., 100., 0.], None),
-            ([100, 100, 200], [100., 100., 200.], None),
-            ([-80, 100, 0], [-80., 100., 0.], Some(FieldAction::Climb)),
-            ([-80, 100, 0], [-80., 100., 0.], Some(FieldAction::Descend)),
-            ([-80, 100, 0], [-80., 100., 0.], Some(FieldAction::Jump)),
-            ([-80, 100, 0], [0., 100., 0.], Some(FieldAction::Operate)),
+        use FieldAction::{Climb, Descend, Jump, Operate};
+        for (x, z, exit, recovered, walked) in [
+            (-80, 0, None, [0., 0.], [4., 0.]),
+            (150, 0, None, [150., 0.], [154., 0.]),
+            (100, 200, None, [100., 200.], [100., 191.]),
+            (-80, 0, Some(Climb), [-80., 0.], [-80., 0.]),
+            (-80, 0, Some(Descend), [-80., 0.], [-80., 0.]),
+            (-80, 0, Some(Jump), [-80., 0.], [-80., 0.]),
+            (-80, 0, Some(Operate), [0., 0.], [4., 0.]),
         ] {
-            let mut code = vec![4, 0, 0, 0];
-            native(&mut code, NativeCall::DisableMappedInput, &[]);
-            native(&mut code, NativeCall::YieldCommand, &[0, 1]);
-            native(
-                &mut code,
-                NativeCall::SetActorPosition,
-                &[1, destination[0], destination[1], destination[2]],
-            );
-            native(&mut code, NativeCall::EnableMappedInput, &[]);
-            code.push(0x20ff);
+            let code = script! {
+                DisableMappedInput();
+                YieldCommand(0, 1);
+                SetActorPosition(1, x, 100, z);
+                EnableMappedInput();
+            };
             let mut field = session(runtime(code, Default::default()));
-            field.walkmesh =
-                navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![
-                        [0., 0., 0.],
-                        [400., 0., 0.],
-                        [400., 400., 0.],
-                        [0., 400., 0.],
-                    ],
-                    triangles: vec![[0, 1, 2], [0, 2, 3]],
-                }])
-                .unwrap();
+            field.walkmesh = WalkMesh::new(&[flat_floor(0, [0., 400.], [0., 400.], 0.)]).unwrap();
             field.events.world.controlled_actor = 1;
-            field
-                .events
-                .world
-                .insert_actor(1, Actor::new(1, [100., 100., 0.]));
+            field.spawn(1, 1, [100., 100., 0.]);
             if let Some(action) = exit {
-                field.events.world.triggers.push(resonance_events::Trigger {
-                    key: 42,
-                    shape: resonance_events::TriggerShape::Triangle([
-                        [-120., 60., 0.],
-                        [-40., 60., 0.],
-                        [-80., 140., 0.],
-                    ]),
-                    height: 200.,
-                    transition: Some([action as u32, 0, 0]),
-                    touch_metadata: [0; 3],
-                    ring_barrier: false,
-                    activations: 0,
-                    automatic_event: false,
-                });
+                field.events.world.triggers.push(trigger(
+                    42,
+                    TriggerShape::Triangle([[-120., 60., 0.], [-40., 60., 0.], [-80., 140., 0.]]),
+                    200.,
+                    Some([action as u32, 0, 0]),
+                ));
             }
             assert!(!field.player_has_control());
-            for _ in 0..4 {
-                field.step(FieldInput::default()).unwrap();
-                if field.player_has_control() {
-                    break;
-                }
-            }
-            assert!(field.player_has_control());
-            assert_eq!(field.events.world.actors[&1].position, expected);
-            field
-                .step(FieldInput {
-                    direction: [1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
-            let position = field.events.world.actors[&1].position;
-            if expected[0] < 0. {
-                assert_eq!(
-                    position, expected,
-                    "the authored exit owns leaving the perch"
-                );
-            } else if destination[2] == 0 {
-                assert_eq!(position, [expected[0] + 4., expected[1], expected[2]]);
-            } else {
-                assert_eq!(position, [expected[0], expected[1], expected[2] - 9.]);
-            }
+            field.until(4, FieldInput::default(), FieldSession::player_has_control);
+            let position = |[x, z]: [f32; 2]| [x, 100., z];
+            assert_eq!(
+                field.actor(1).position,
+                position(recovered),
+                "exit {exit:?}"
+            );
+            let actual = field.player_after(walk([1., 0.])).position;
+            assert_eq!(actual, position(walked), "exit {exit:?}");
         }
     }
 
@@ -3496,19 +3132,11 @@ mod tests {
             (42., 42., 0., true, 2, true),
         ] {
             let mut session = empty_session();
-            session.walkmesh = navigation::WalkMesh::new(&[0., height].map(|z| {
-                resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![[-500., -500., z], [500., -500., z], [0., 500., z]],
-                    triangles: vec![[0, 1, 2]],
-                }
-            }))
-            .unwrap();
+            session.walkmesh =
+                WalkMesh::new(&[0., height].map(|z| triangle_floor(0, 500., z))).unwrap();
             let player_id = session.events.world.controlled_actor;
-            let mut player = Actor::new(1, [0.; 3]);
-            player.radius = player_radius;
-            session.events.world.insert_actor(player_id, player);
-            let mut npc = Actor::new(14, [0., 140., height]);
+            session.place_player(player_id, [0.; 3]).radius = player_radius;
+            let npc = session.spawn(304, 14, [0., 140., height]);
             npc.radius = npc_radius;
             npc.collidable = collidable;
             let mut autonomy = resonance_events::Autonomy::new(
@@ -3520,7 +3148,7 @@ mod tests {
             autonomy.initialized = true;
             autonomy.remaining = 1000;
             if movement == 2 {
-                npc.motion = Some(resonance_events::ActorMotion {
+                npc.motion = Some(ActorMotion {
                     target: [0., -400., height],
                     speed: 2.,
                 });
@@ -3532,13 +3160,9 @@ mod tests {
                 }
                 npc.autonomy = Some(autonomy);
             }
-            session.events.world.insert_actor(304, npc);
-            session.events.world.input_enabled = true;
             session.events.world.mapped_input_disabled = paused;
-            for _ in 0..90 {
-                session.step(FieldInput::default()).unwrap();
-            }
-            let npc = &session.events.world.actors[&304];
+            session.advance(90, FieldInput::default());
+            let npc = session.actor(304);
             if height <= ACTOR_CONTACT_HEIGHT && collidable && !paused {
                 assert!(
                     npc.position[1] >= player_radius + npc_radius,
@@ -3552,14 +3176,9 @@ mod tests {
                     "disabled, paused, or vertically separate collision must not block the NPC"
                 );
             }
-            session
-                .step(FieldInput {
-                    direction: [1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
+            session.step(walk([1., 0.])).unwrap();
             assert_eq!(
-                session.events.world.actors[&player_id].position[0],
+                session.actor(player_id).position[0],
                 if paused { 0. } else { 4. }
             );
         }
@@ -3571,13 +3190,7 @@ mod tests {
             for separation in [0., 60.] {
                 for direction in [[-1., 0.], [1., 0.], [0., 1.]] {
                     let mut session = empty_session();
-                    session.walkmesh =
-                        navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                            surface: 0,
-                            vertices: vec![[-500., -500., 0.], [500., -500., 0.], [0., 500., 0.]],
-                            triangles: vec![[0, 1, 2]],
-                        }])
-                        .unwrap();
+                    session.walkmesh = open_ground(500.);
                     let world = &mut session.events.world;
                     world.input_enabled = true;
                     world.controlled_actor = 1;
@@ -3586,22 +3199,18 @@ mod tests {
                     world.insert_actor(moving, Actor::new(1, [0.; 3]));
                     world.insert_actor(stationary, Actor::new(2, [separation, 0., 0.]));
                     let input = if moving_npc {
-                        world.actors.get_mut(&moving).unwrap().motion =
-                            Some(resonance_events::ActorMotion {
-                                target: [direction[0] * 100., direction[1] * 100., 0.],
-                                speed: 4.,
-                            });
+                        world.actors.get_mut(&moving).unwrap().motion = Some(ActorMotion {
+                            target: [direction[0] * 100., direction[1] * 100., 0.],
+                            speed: 4.,
+                        });
                         FieldInput::default()
                     } else {
-                        FieldInput {
-                            direction,
-                            ..Default::default()
-                        }
+                        walk(direction)
                     };
                     session.step(input).unwrap();
                     let blocked = !moving_npc || (separation > 0. && direction[0] > 0.);
                     assert_eq!(
-                        session.events.world.actors[&moving].position,
+                        session.actor(moving).position,
                         if blocked {
                             [0.; 3]
                         } else {
@@ -3617,93 +3226,48 @@ mod tests {
     #[test]
     fn falling_player_keeps_descending_with_input_and_can_walk_after_landing() {
         let mut session = empty_session();
-        session.walkmesh = navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-            surface: 0,
-            vertices: vec![[-500., -500., 0.], [500., -500., 0.], [0., 500., 0.]],
-            triangles: vec![[0, 1, 2]],
-        }])
-        .unwrap();
+        session.walkmesh = open_ground(500.);
         let player = session.events.world.controlled_actor;
-        let mut actor = Actor::new(1, [0., 0., 100.]);
-        actor.grounded = false;
-        session.events.world.insert_actor(player, actor);
-        session.step(FieldInput::default()).unwrap();
-        assert_eq!(session.events.world.actors[&player].position[2], 100.);
+        session.spawn(player, 1, [0., 0., 100.]).grounded = false;
+        assert_eq!(
+            session.player_after(FieldInput::default()).position[2],
+            100.
+        );
         session.events.world.input_enabled = true;
-        session
-            .events
-            .world
-            .actors
-            .get_mut(&player)
-            .unwrap()
-            .grounded = true;
+        session.actor_mut(player).grounded = true;
+        let right = walk([1., 0.]);
         for height in [91., 73., 46., 10., 10.] {
-            session
-                .step(FieldInput {
-                    direction: [1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(
-                session.events.world.actors[&player].position,
-                [0., 0., height]
-            );
+            assert_eq!(session.player_after(right).position, [0., 0., height]);
         }
-        session
-            .step(FieldInput {
-                direction: [1., 0.],
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(session.events.world.actors[&player].position, [4., 0., 0.]);
+        assert_eq!(session.player_after(right).position, [4., 0., 0.]);
+    }
+
+    fn moving_floor(z: f32, surface: CollisionGroup) -> Actor {
+        let mut actor = Actor::new(SCENERY_RESOURCE_BASE, [0., 0., z]);
+        actor.grounded = false;
+        actor.collidable = false;
+        actor.model_collision = Some(Arc::new(ModelCollision {
+            floors: vec![surface],
+            solids: Vec::new(),
+        }));
+        actor
     }
 
     #[test]
     fn moving_platform_carries_player_and_blocks_until_they_leave_its_surface() {
-        use resonance_content::field::{CollisionGroup, ModelCollision};
-        let mut code = vec![4, 0, 0, 0];
-        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
-        native(
-            &mut code,
-            NativeCall::ConfigureActorAnimation,
-            &[500, 0, 0, 0, 0],
-        );
-        code.push(0x20ff);
+        let code = script! { YieldCommand(0, 1); ConfigureActorAnimation(500, 0, 0, 0, 0); };
         let mut session = session(runtime(code, ResourceLibrary::default()));
         session.events.world.controlled_actor = 1;
         session.events.world.input_enabled = true;
-        let mut block = Actor::new(SCENERY_RESOURCE_BASE + 1, [-10., -15., 100.]);
+        let block = session.spawn(2, SCENERY_RESOURCE_BASE + 1, [-10., -15., 100.]);
         block.grounded = false;
         block.collidable = false;
         block.pushable = true;
-        session.events.world.insert_actor(2, block);
-        let mut platform = Actor::new(SCENERY_RESOURCE_BASE, [0., 0., 100.]);
-        platform.grounded = false;
-        platform.collidable = false;
+        let mut platform = moving_floor(100., platform_floor([-40., 40.], [-40., 40.], 0.));
         platform.appearance.fixed_heading = Some(0.);
-        platform.model_collision = Some(Arc::new(ModelCollision {
-            floors: vec![CollisionGroup {
-                surface: 7,
-                vertices: vec![
-                    [-40., -40., 0.],
-                    [40., -40., 0.],
-                    [-40., 40., 0.],
-                    [40., 40., 0.],
-                ],
-                triangles: vec![[0, 1, 2], [1, 3, 2]],
-            }],
-            solids: Vec::new(),
-        }));
         session.events.world.insert_actor(500, platform);
         for fixed_heading in [Some(0.), None] {
-            session
-                .events
-                .world
-                .actors
-                .get_mut(&500)
-                .unwrap()
-                .appearance
-                .fixed_heading = fixed_heading;
+            session.actor_mut(500).appearance.fixed_heading = fixed_heading;
             for target in [
                 [120., 0., 100.],
                 [0., 120., 100.],
@@ -3713,26 +3277,26 @@ mod tests {
             ] {
                 // Changing travel direction must not rotate a rider's offset,
                 // whether or not the collision model keeps a fixed heading.
-                let mut player = Actor::new(1, [10., 15., 100.]);
+                let tick = session.events.world.tick;
+                let player = session.spawn(1, 1, [10., 15., 100.]);
                 player.interaction_disabled = true;
                 player.scripted_animation = true;
                 player.animation = Some(resonance_events::Animation::new(
                     1,
                     resonance_events::animation::slot::WALK,
                     30,
-                    session.events.world.tick,
+                    tick,
                 ));
-                session.events.world.insert_actor(1, player);
                 session.events.world.audio_commands.clear();
-                session.events.world.actors.get_mut(&2).unwrap().position = [-10., -15., 100.];
-                let platform = session.events.world.actors.get_mut(&500).unwrap();
+                session.actor_mut(2).position = [-10., -15., 100.];
+                let platform = session.actor_mut(500);
                 platform.position = [0., 0., 100.];
-                platform.motion = Some(resonance_events::ActorMotion { target, speed: 12. });
+                platform.motion = Some(ActorMotion { target, speed: 12. });
                 for _ in 0..12 {
-                    session.step(FieldInput::default()).unwrap();
-                    let platform = session.events.world.actors[&500].position;
+                    session.idle().unwrap();
+                    let platform = session.actor(500).position;
                     for (id, offset) in [(1, [10., 15., 0.]), (2, [-10., -15., 0.])] {
-                        let position = session.events.world.actors[&id].position;
+                        let position = session.actor(id).position;
                         assert!(
                             position
                                 .iter()
@@ -3745,92 +3309,47 @@ mod tests {
                 }
                 assert!(matches!(
                     session.events.world.audio_commands.as_slice(),
-                    [resonance_events::AudioCommand::Sound { id: 11, .. }]
+                    [AudioCommand::Sound { id: 11, .. }]
                 ));
             }
         }
         // Stepping onto a dock ends the ride, including its overlap with the
         // moving floor.
-        session.walkmesh = navigation::WalkMesh::new(&[CollisionGroup {
-            surface: 7,
-            vertices: vec![
-                [40., -100., 100.],
-                [200., -100., 100.],
-                [40., 100., 100.],
-                [200., 100., 100.],
-            ],
-            triangles: vec![[0, 1, 2], [1, 3, 2]],
-        }])
-        .unwrap();
-        session.events.world.actors.get_mut(&1).unwrap().position = [39., 0., 100.];
-        let platform = session.events.world.actors.get_mut(&500).unwrap();
+        session.walkmesh =
+            WalkMesh::new(&[platform_floor([40., 200.], [-100., 100.], 100.)]).unwrap();
+        session.actor_mut(1).position = [39., 0., 100.];
+        let platform = session.actor_mut(500);
         platform.position = [0., 0., 100.];
         platform.face(180.);
-        platform.motion = Some(resonance_events::ActorMotion {
+        platform.motion = Some(ActorMotion {
             target: [0., 120., 100.],
             speed: 4.,
         });
-        session
-            .step(FieldInput {
-                direction: [1., 0.],
-                ..Default::default()
-            })
-            .unwrap();
-        let player = session.events.world.actors[&1].position;
+        session.step(walk([1., 0.])).unwrap();
+        let player = session.actor(1).position;
         assert!(player[0] > 40. && player[2] == 100., "{player:?}");
-        for _ in 0..4 {
-            session.step(FieldInput::default()).unwrap();
-        }
-        assert_eq!(session.events.world.actors[&1].position[1], player[1]);
+        session.advance(4, FieldInput::default());
+        assert_eq!(session.actor(1).position[1], player[1]);
     }
 
     #[test]
     fn live_scenery_floors_connect_a_gap_and_follow_transforms() {
-        use resonance_content::field::{CollisionGroup, ModelCollision};
-        let rectangle = |x: [f32; 2], y: [f32; 2], z| CollisionGroup {
-            surface: 7,
-            vertices: vec![
-                [x[0], y[0], z],
-                [x[1], y[0], z],
-                [x[0], y[1], z],
-                [x[1], y[1], z],
-            ],
-            triangles: vec![[0, 1, 2], [1, 3, 2]],
-        };
         let mut session = empty_session();
-        session.walkmesh = navigation::WalkMesh::new(&[
-            rectangle([-100., 100.], [-200., 0.], 0.),
-            rectangle([-100., 100.], [240., 500.], 20.),
+        session.walkmesh = WalkMesh::new(&[
+            platform_floor([-100., 100.], [-200., 0.], 0.),
+            platform_floor([-100., 100.], [240., 500.], 20.),
         ])
         .unwrap();
-        session.events.world.controlled_actor = 1;
-        session.events.world.input_enabled = true;
-        session
-            .events
-            .world
-            .insert_actor(1, Actor::new(1, [0., -80., 0.]));
-        let mut bridge = Actor::new(SCENERY_RESOURCE_BASE, [0., 0., 10.]);
+        session.place_player(1, [0., -80., 0.]);
+        let mut bridge = moving_floor(10., platform_floor([0., 120.], [-80., 80.], 10.));
         bridge.visible = false;
-        bridge.grounded = false;
-        bridge.collidable = false;
         bridge.face(90.);
         bridge.scale_percent[0] = 200;
         bridge.ring_contact_disabled = true;
-        bridge.model_collision = Some(Arc::new(ModelCollision {
-            floors: vec![rectangle([0., 120.], [-80., 80.], 10.)],
-            solids: Vec::new(),
-        }));
         session.events.world.insert_actor(500, bridge);
-        for _ in 0..50 {
-            session
-                .step(FieldInput {
-                    direction: [0., 1.],
-                    run: true,
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        let reached = session.events.world.actors[&1].position;
+        let forward = run([0., 1.]);
+        session.advance(50, forward);
+        let reached = session.actor(1).position;
         assert!(
             reached[1] > 300. && (reached[2] - 20.).abs() < 0.001,
             "{reached:?}"
@@ -3838,37 +3357,16 @@ mod tests {
         let floor = session.collision().surface_below([0., 120., 40.]).unwrap();
         assert_eq!((floor.height, floor.attributes), (20., 7));
 
-        session.events.world.actors.get_mut(&500).unwrap().position[0] = 400.;
-        assert!(
-            session
-                .collision()
-                .ground_surface([0., 120., 20.])
-                .is_none()
-        );
-        assert!(
-            session
-                .collision()
-                .ground_surface([400., 120., 20.])
-                .is_some()
-        );
+        session.actor_mut(500).position[0] = 400.;
+        let moved = session.collision();
+        assert!(moved.ground_surface([0., 120., 20.]).is_none());
+        assert!(moved.ground_surface([400., 120., 20.]).is_some());
         session.events.world.actors.remove(&500);
-        assert!(
-            session
-                .collision()
-                .surface_below([400., 120., 40.])
-                .is_none()
-        );
-        session.events.world.actors.get_mut(&1).unwrap().position = [0., -80., 0.];
-        for _ in 0..50 {
-            session
-                .step(FieldInput {
-                    direction: [0., 1.],
-                    run: true,
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        assert!(session.events.world.actors[&1].position[1] < 0.);
+        let removed = session.collision();
+        assert!(removed.surface_below([400., 120., 40.]).is_none());
+        session.actor_mut(1).position = [0., -80., 0.];
+        session.advance(50, forward);
+        assert!(session.actor(1).position[1] < 0.);
     }
 
     #[test]
@@ -3925,64 +3423,36 @@ mod tests {
             native(&mut words, NativeCall::AdjustOverlimit, &[0; 2]);
             native(&mut words, NativeCall::SetEventBit, &[123]);
             words.push(0x20ff);
-            let program = Arc::new(
-                Program::decode(
-                    &words
-                        .into_iter()
-                        .flat_map(u16::to_be_bytes)
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
+            let program = decode_program(words).unwrap();
             if initial {
                 assert!(EventRuntime::new(program.clone(), Default::default()).is_err());
             }
             let mut session = empty_session();
             session.allow_incomplete_scripts = true;
-            let mut world = resonance_events::GameWorld::default();
+            let mut world = GameWorld::default();
             world.controlled_actor = 1;
-            world.current_field =
-                Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
+            world.current_field = Some(FieldKey::new("fields/scene-95").unwrap());
             let mut player = Actor::new(1, [2., 2., 0.]);
             player.tilt = [30, 0];
             player.visible = false;
             world.insert_actor(1, player);
             let mut prop = Actor::new(2, [0.; 3]);
-            prop.model_collision = Some(resonance_content::test_support::solid_box(
-                [-100., -100., 0.],
-                [100., 100., 100.],
-            ));
+            prop.model_collision = Some(solid_box([-100., -100., 0.], [100., 100., 100.]));
             world.insert_actor(2, prop);
             session.events = EventRuntime::with_state_policy(
                 program,
-                Arc::new(ResourceLibrary {
-                    models: [(
-                        1,
-                        ModelResource {
-                            names: vec!["node".into()],
-                            ..Default::default()
-                        },
-                    )]
-                    .into(),
-                    ..Default::default()
-                }),
+                Arc::new(named_model()),
                 world,
                 Default::default(),
                 true,
             )
             .unwrap();
-            session.walkmesh =
-                navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![[-1000., -1000., 0.], [1000., -1000., 0.], [0., 1000., 0.]],
-                    triangles: vec![[0, 1, 2]],
-                }])
-                .unwrap();
+            session.walkmesh = open_ground(1000.);
             if let Some(reason) = session.events.exploration_error.clone() {
                 session.enter_exploration(reason).unwrap();
             }
             for _ in 0..4 {
-                session.step(FieldInput::default()).unwrap();
+                session.idle().unwrap();
                 if session.events.exploration_error.is_some() {
                     let player = session.events.world.field_model_actor(1).unwrap();
                     assert!(player.field_model_pose().visible());
@@ -3993,41 +3463,26 @@ mod tests {
             assert!(session.events.exploration_error.is_some());
             assert_eq!(session.events.world.brightness(), 1.);
             assert!(!session.events.world.event_flags.contains(&123));
-            let before = session.events.world.actors[&1].position;
-            session
-                .step(FieldInput {
-                    direction: [1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_ne!(session.events.world.actors[&1].position, before);
+            let before = session.actor(1).position;
+            session.step(walk([1., 0.])).unwrap();
+            assert_ne!(session.actor(1).position, before);
         }
     }
 
     #[test]
     fn line_contacts_dispatch_before_presenting_the_same_update() {
         for confirmed in [false, true] {
-            let mut code = vec![10, 0, 0, 1, 0, if confirmed { 2 } else { 1 }, 0, 42, 0, 1];
-            code.push(0x20ff);
-            native(&mut code, NativeCall::DisableMappedInput, &[]);
-            native(&mut code, NativeCall::SetTransitionMode, &[1, 20]);
-            native(&mut code, NativeCall::YieldCommand, &[0, 20]);
-            native(&mut code, NativeCall::EnableMappedInput, &[]);
-            code.push(0x20ff);
+            let contact = script! {
+                DisableMappedInput();
+                SetTransitionMode(1, 20);
+                YieldCommand(0, 20);
+                EnableMappedInput();
+            };
+            let code = callback(if confirmed { 2 } else { 1 }, 42, &script!(), &contact);
             let mut session = session(runtime(code, ResourceLibrary::default()));
-            session.walkmesh =
-                navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![
-                        [-1000., -1000., 0.],
-                        [1000., -1000., 0.],
-                        [-1000., 1000., 0.],
-                    ],
-                    triangles: vec![[0, 1, 2]],
-                }])
-                .unwrap();
+            session.walkmesh = WalkMesh::new(&[triangle(0, [-1000.; 2], [1000.; 2], 0.)]).unwrap();
+            session.place_player(1, [-496., -317., 0.]);
             let world = &mut session.events.world;
-            world.input_enabled = true;
             world.fade = Some(resonance_events::Fade {
                 start_tick: 0,
                 duration: 1,
@@ -4035,36 +3490,17 @@ mod tests {
                 to: 0.,
                 white: false,
             });
-            world.controlled_actor = 1;
-            world.insert_actor(1, Actor::new(1, [-496., -317., 0.]));
-            world.triggers.push(resonance_events::Trigger {
-                activations: 0,
-                ring_barrier: false,
-                key: 42,
-                automatic_event: false,
-                shape: resonance_events::TriggerShape::Line([
-                    [-540., -264., 0.],
-                    [-540., -380., 0.],
-                ]),
-                height: 200.,
-                transition: confirmed.then_some([0; 3]),
-                touch_metadata: [0; 3],
-            });
-            session
-                .step(FieldInput {
-                    direction: [-1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
+            world.triggers.push(trigger(
+                42,
+                TriggerShape::Line([[-540., -264., 0.], [-540., -380., 0.]]),
+                200.,
+                confirmed.then_some([0; 3]),
+            ));
+            session.step(walk([-1., 0.])).unwrap();
             if confirmed {
                 assert!(session.events.world.input_enabled);
                 assert_eq!(session.events.world.fade.as_ref().unwrap().alpha(1), 0.);
-                session
-                    .step(FieldInput {
-                        pressed_buttons: [Button::Accept].into(),
-                        ..Default::default()
-                    })
-                    .unwrap();
+                session.step(press(Button::Accept)).unwrap();
             }
             let world = &session.events.world;
             let tick = if confirmed { 2 } else { 1 };
@@ -4074,45 +3510,27 @@ mod tests {
             let fade = world.fade.as_ref().unwrap();
             assert_eq!(fade.start_tick, tick);
             assert!((fade.alpha(tick) - 13.8).abs() < 0.0001, "{fade:?}");
-            session
-                .step(FieldInput {
-                    direction: [-1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
+            session.step(walk([-1., 0.])).unwrap();
             let world = &session.events.world;
             assert_eq!(world.actors[&1].position, [-500., -317., 0.]);
             assert!((world.fade.as_ref().unwrap().alpha(tick + 1) - 26.6).abs() < 0.0001);
-            for _ in 0..30 {
-                session.step(FieldInput::default()).unwrap();
-            }
+            session.advance(30, FieldInput::default());
             assert!(session.events.world.input_enabled);
             session.events.world.fade = None;
-            session
-                .step(FieldInput {
-                    pressed_buttons: [Button::Accept].into(),
-                    ..Default::default()
-                })
-                .unwrap();
+            session.step(press(Button::Accept)).unwrap();
             assert_eq!(session.events.world.input_enabled, !confirmed);
         }
     }
 
     #[test]
     fn solid_actor_contact_dispatches_when_collision_prevents_penetration() {
-        let mut code = vec![10, 0, 0, 1, 0, 0, 0xffff, 0xfffe, 0, 0];
         // The ambient script releases the player's animation on the same tick as input.
-        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
-        native(
-            &mut code,
-            NativeCall::ConfigureActorAnimation,
-            &[1, 0, 0, 0, 0],
-        );
-        native(&mut code, NativeCall::SetEventBit, &[78]);
-        code.push(0x20ff);
-        code[9] = (code.len() - 10) as u16;
-        native(&mut code, NativeCall::SetEventBit, &[77]);
-        code.push(0x20ff);
+        let main = script! {
+            YieldCommand(0, 1);
+            ConfigureActorAnimation(1, 0, 0, 0, 0);
+            SetEventBit(78);
+        };
+        let code = callback(0, -2, &main, &script! { SetEventBit(77); });
         // At x=240 the floor ends before the player can approach the callback actor.
         for (resource, x, contact, triggered) in [
             (2, 0., true, true),
@@ -4121,30 +3539,13 @@ mod tests {
             (2, 240., true, false),
         ] {
             let mut session = session(runtime(code.clone(), ResourceLibrary::default()));
-            session.walkmesh =
-                navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![[-500., -500., 0.], [500., -500., 0.], [0., 500., 0.]],
-                    triangles: vec![[0, 1, 2]],
-                }])
-                .unwrap();
-            let world = &mut session.events.world;
-            world.input_enabled = true;
-            world.controlled_actor = 1;
-            let mut player = Actor::new(1, [x, 0., 0.]);
-            player.radius = 25.;
-            world.insert_actor(1, player);
-            let mut obstacle = Actor::new(resource, [x + 52., 0., 0.]);
+            session.walkmesh = open_ground(500.);
+            session.place_player(1, [x, 0., 0.]).radius = 25.;
+            let obstacle = session.spawn(42, resource, [x + 52., 0., 0.]);
             obstacle.radius = 25.;
             obstacle.contact_event = contact;
-            world.insert_actor(42, obstacle);
-            session
-                .step(FieldInput {
-                    direction: [1., 0.],
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(session.events.world.actors[&1].position, [x, 0., 0.]);
+            session.step(walk([1., 0.])).unwrap();
+            assert_eq!(session.actor(1).position, [x, 0., 0.]);
             assert_eq!(session.events.world.event_flags.contains(&77), triggered);
             if !contact {
                 assert!(session.events.world.event_flags.contains(&78));
@@ -4156,43 +3557,23 @@ mod tests {
     fn small_player_moves_slower_and_can_approach_a_narrow_floor_edge() {
         use resonance_events::PlayerSize;
         let mut positions = Vec::new();
-        for size in [PlayerSize::Normal, PlayerSize::Small] {
+        for (size, edge) in [
+            (PlayerSize::Normal, 60. ..=64.),
+            (PlayerSize::Small, 86. ..=88.),
+        ] {
             let mut session = empty_session();
             session.walkmesh =
-                navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![
-                        [-100., -100., 0.],
-                        [100., -100., 0.],
-                        [100., 100., 0.],
-                        [-100., 100., 0.],
-                    ],
-                    triangles: vec![[0, 1, 2], [0, 2, 3]],
-                }])
-                .unwrap();
-            let world = &mut session.events.world;
-            world.input_enabled = true;
-            world.controlled_actor = 1;
-            world.player_size = size;
-            world.insert_actor(1, Actor::new(1, [0.; 3]));
-            let input = FieldInput {
-                direction: [1., 0.],
-                ..Default::default()
-            };
-            session.step(input).unwrap();
-            positions.push(session.events.world.actors[&1].position[0]);
-            let walked = session.events.world.actors[&1].position[0];
-            session.step(FieldInput { run: true, ..input }).unwrap();
-            let ran = session.events.world.actors[&1].position[0] - walked;
+                WalkMesh::new(&[flat_floor(0, [-100., 100.], [-100., 100.], 0.)]).unwrap();
+            session.place_player(1, [0.; 3]);
+            session.events.world.player_size = size;
+            let input = walk([1., 0.]);
+            let walked = session.player_after(input).position[0];
+            positions.push(walked);
+            let ran = session.player_after(run([1., 0.])).position[0] - walked;
             assert!((ran - 3. * walked).abs() < 0.0001);
-            for _ in 0..100 {
-                session.step(input).unwrap();
-            }
-            let x = session.events.world.actors[&1].position[0];
-            match size {
-                PlayerSize::Normal => assert!((60. ..=64.).contains(&x), "{x}"),
-                PlayerSize::Small => assert!((86. ..=88.).contains(&x), "{x}"),
-            }
+            session.advance(100, input);
+            let x = session.actor(1).position[0];
+            assert!(edge.contains(&x), "{x}");
         }
         assert!((positions[0] / positions[1] - 3.).abs() < 0.0001);
     }
@@ -4215,34 +3596,16 @@ mod tests {
         let approach = [-2935.7058, 1510.4801, 192.68102];
         for scripted in [false, true] {
             let mut session = empty_session();
-            session.walkmesh =
-                navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-                    surface: 0,
-                    vertices: vec![
-                        [-2925., 1400., start[2]],
-                        [-2700., 1400., start[2]],
-                        [-2925., 1700., start[2]],
-                    ],
-                    triangles: vec![[0, 1, 2]],
-                }])
-                .unwrap();
+            let door = triangle(0, [-2925., 1400.], [-2700., 1700.], start[2]);
+            session.walkmesh = WalkMesh::new(&[door]).unwrap();
             session.events.world.input_enabled = !scripted;
             session.events.world.controlled_actor = 1;
-            let mut actor = Actor::new(1, start);
-            actor.motion = scripted.then_some(resonance_events::ActorMotion {
+            session.spawn(1, 1, start).motion = scripted.then_some(ActorMotion {
                 target: approach,
                 speed: 6.,
             });
-            session.events.world.insert_actor(1, actor);
-            for _ in 0..15 {
-                session
-                    .step(FieldInput {
-                        direction: [-1., 0.],
-                        ..Default::default()
-                    })
-                    .unwrap();
-            }
-            let actor = &session.events.world.actors[&1];
+            session.advance(15, walk([-1., 0.]));
+            let actor = session.actor(1);
             assert_eq!(actor.position[2], start[2]);
             if scripted {
                 assert_eq!(actor.position[..2], approach[..2]);
@@ -4257,6 +3620,13 @@ mod tests {
         }
     }
 
+    fn select_next(button: Button) -> FieldInput {
+        FieldInput {
+            direction: [0., -1.],
+            ..press(button)
+        }
+    }
+
     fn reveal_choices(session: &mut FieldSession) {
         for _ in 0..120 {
             if session.events.world.choices.contains_key(&1)
@@ -4267,55 +3637,31 @@ mod tests {
             {
                 return;
             }
-            session.step(FieldInput::default()).unwrap();
+            session.idle().unwrap();
         }
         panic!("script never finished revealing the question and choices");
     }
 
     #[test]
     fn simultaneous_replies_close_on_the_same_confirmation() {
-        let mut code = vec![4, 0, 0, 0];
-        for slot in [0, 2] {
-            native(
-                &mut code,
-                NativeCall::ConfigureDialogue,
-                &[slot, 0, -2, 1, 0, 0, 0, 0],
-            );
-        }
-        native(&mut code, NativeCall::YieldCommand, &[3, 0]);
-        code.push(0x20ff);
+        let code = script! {
+            ConfigureDialogue(0, 0, -2, 1, 0, 0, 0, 0);
+            ConfigureDialogue(2, 0, -2, 1, 0, 0, 0, 0);
+            YieldCommand(3, 0);
+        };
         let mut session = dialogue_session(&code, Default::default(), r#"reply = j"Yeah!\0";"#);
-        for _ in 0..60 {
-            session.step(FieldInput::default()).unwrap();
-        }
+        session.advance(60, FieldInput::default());
         assert!(session.dialogue.values().all(|d| d.accepts_input()));
-        session
-            .step(FieldInput {
-                pressed_buttons: [Button::Accept].into(),
-                ..Default::default()
-            })
-            .unwrap();
-        for _ in 0..10 {
-            session.step(FieldInput::default()).unwrap();
-        }
+        session.step(press(Button::Accept)).unwrap();
+        session.advance(10, FieldInput::default());
         assert!(session.dialogue.values().all(|d| !d.window_visible()));
     }
 
     #[test]
     fn fast_confirm_does_not_close_a_page_before_its_choice_activates() {
         let mut session = choice_session();
-        for _ in 0..200 {
-            session
-                .step(FieldInput {
-                    pressed_buttons: [Button::Accept].into(),
-                    ..Default::default()
-                })
-                .unwrap();
-            if session.events.world.input_enabled {
-                break;
-            }
-        }
-        assert_eq!(session.events.memory().read(0x100, Width::S32).unwrap(), 1);
+        session.until(200, press(Button::Accept), |s| s.events.world.input_enabled);
+        assert_eq!(session.read_i32(0x100), 1);
         assert!(session.events.world.input_enabled);
         assert!(session.events.world.dialogue.is_empty());
         assert_eq!(session.events.active_instances(), 0);
@@ -4325,80 +3671,39 @@ mod tests {
     fn persistent_question_does_not_steal_choice_input_or_release_movement() {
         let mut session = choice_session();
         // An early confirm cannot dismiss the persistent question.
-        session
-            .step(FieldInput {
-                pressed_buttons: [Button::Accept].into(),
-                ..Default::default()
-            })
-            .unwrap();
+        session.step(press(Button::Accept)).unwrap();
         reveal_choices(&mut session);
         assert!(!session.dialogue[&0].closed);
-        assert_eq!(
-            session.events.world.choices[&1]
-                .selection
-                .lines()
-                .unwrap()
-                .selected_line,
-            0
-        );
+        let choice = &session.events.world.choices[&1];
+        assert_eq!(choice.selection.lines().unwrap().selected_line, 0);
         assert!(!session.events.world.input_enabled);
-        session
-            .step(FieldInput {
-                pressed_buttons: [Button::Cancel].into(),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(
-            session.events.world.choices[&1]
-                .operation
-                .progress()
-                .outcome,
-            None
-        );
-        session
-            .step(FieldInput {
-                direction: [0., -1.],
-                pressed_buttons: [Button::Accept].into(),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(session.dialogue[&1].window_visible());
-        assert!(!session.events.world.input_enabled);
-        for _ in 0..4 {
-            session.step(FieldInput::default()).unwrap();
-            assert!(!session.dialogue[&1].window_visible());
-            assert!(!session.events.world.input_enabled);
+        timeline! {
+            1, session.step(press(Button::Cancel)) => [
+                session.events.world.choices[&1].operation.progress().outcome => None
+            ];
+            1, session.step(select_next(Button::Accept)) => [
+                session.dialogue[&1].window_visible(), !session.events.world.input_enabled
+            ];
+            4, session.idle(), each [
+                !session.dialogue[&1].window_visible(), !session.events.world.input_enabled
+            ];
+            1, session.idle() => [
+                session.read_i32(0x100) => 2, session.read_i32(0x24) => 0,
+                session.events.world.dialogue.is_empty(), session.events.world.input_enabled,
+                session.events.active_instances() => 0
+            ];
         }
-        session.step(FieldInput::default()).unwrap();
-        assert_eq!(session.events.memory().read(0x100, Width::S32).unwrap(), 2);
-        assert_eq!(session.events.memory().read(0x24, Width::S32).unwrap(), 0);
-        assert!(session.events.world.dialogue.is_empty());
-        assert!(session.events.world.input_enabled);
-        assert_eq!(session.events.active_instances(), 0);
     }
 
     #[test]
     fn shoulder_buttons_confirm_only_choices_that_allow_them() {
         for allowed in [false, true] {
-            for previous_page in [false, true] {
+            for button in [Button::NextPage, Button::PreviousPage] {
                 let mut session = choice_session_with_flags(if allowed { 0x300 } else { 0x100 });
                 reveal_choices(&mut session);
-                session
-                    .step(FieldInput {
-                        direction: [0., -1.],
-                        pressed_buttons: Buttons::default()
-                            .with(Button::NextPage, !previous_page)
-                            .with(Button::PreviousPage, previous_page),
-                        ..Default::default()
-                    })
-                    .unwrap();
-                for _ in 0..6 {
-                    session.step(FieldInput::default()).unwrap();
-                }
-                assert_eq!(
-                    session.events.memory().read(0x100, Width::S32).unwrap(),
-                    if allowed { 2 } else { 0 }
-                );
+                session.step(select_next(button)).unwrap();
+                session.advance(6, FieldInput::default());
+                assert_eq!(session.read_i32(0x100), if allowed { 2 } else { 0 });
                 assert_eq!(session.events.world.input_enabled, allowed);
             }
         }
@@ -4407,32 +3712,16 @@ mod tests {
     #[test]
     fn scripts_observe_dialogue_readiness_and_closure() {
         let mut code = vec![4, 0, 0, 0];
-        native(
-            &mut code,
-            NativeCall::ConfigureDialogue,
-            &[1, 0, -2, 7, 0, 0, 0, 0],
-        );
+        script!(@append code; ConfigureDialogue(1, 0, -2, 7, 0, 0, 0, 0););
         for _ in 0..100 {
-            native(&mut code, NativeCall::GetDialogueStatus, &[1]);
-            code.extend([0x3000, 0x1200, 0x100, 0x1200, 0x20, 0x3010, 0x3000]);
-            native(&mut code, NativeCall::YieldCommand, &[0, 1]);
+            script!(@append code; GetDialogueStatus(1); SaveResult(); YieldCommand(0, 1););
         }
         code.push(0x20ff);
         let mut session = dialogue_session(&code, Default::default(), r#"pages = j"A\fB\0";"#);
         for expected in [4, 5, 0] {
-            for _ in 0..30 {
-                session.step(FieldInput::default()).unwrap();
-            }
-            assert_eq!(
-                session.events.memory().read(0x100, Width::S32).unwrap(),
-                expected
-            );
-            session
-                .step(FieldInput {
-                    pressed_buttons: [Button::Accept].into(),
-                    ..Default::default()
-                })
-                .unwrap();
+            session.advance(30, FieldInput::default());
+            assert_eq!(session.read_i32(0x100), expected);
+            session.step(press(Button::Accept)).unwrap();
         }
     }
 
@@ -4444,20 +3733,12 @@ mod tests {
             (false, 99, 99, 99, false),
             (true, 29, 29, 20, false),
         ] {
-            let mut code = vec![4, 0, 0, 0];
-            native(
-                &mut code,
-                NativeCall::ConfigureDialogue,
-                &[1, 0x1000, -2, 7, 0, 0, 0, 1],
-            );
-            native(
-                &mut code,
-                NativeCall::ShowNumberInput,
-                &[1, initial, 0, maximum, i32::from(wrap)],
-            );
-            code.extend([0x3000, 0x1200, 0x100, 0x1200, 0x20, 0x3010, 0x3000]);
-            native(&mut code, NativeCall::CloseDialogue, &[1]);
-            code.push(0x20ff);
+            let code = script! {
+                ConfigureDialogue(1, 0x1000, -2, 7, 0, 0, 0, 1);
+                ShowNumberInput(1, initial, 0, maximum, i32::from(wrap));
+                SaveResult();
+                CloseDialogue(1);
+            };
             let mut session = dialogue_session(
                 &code,
                 Default::default(),
@@ -4470,12 +3751,7 @@ mod tests {
                 if session.dialogue.get(&1).is_some_and(|p| p.page == 1) {
                     break;
                 }
-                session
-                    .step(FieldInput {
-                        pressed_buttons: [Button::Accept].into(),
-                        ..Default::default()
-                    })
-                    .unwrap();
+                session.step(press(Button::Accept)).unwrap();
             }
             reveal_choices(&mut session);
             assert_eq!(
@@ -4484,41 +3760,24 @@ mod tests {
             );
             assert!(!session.can_skip_event());
             for direction in [[0., 1.], [-1., 0.], [0., 1.]] {
-                session
-                    .step(FieldInput {
-                        direction,
-                        ..Default::default()
-                    })
-                    .unwrap();
+                session.step(walk(direction)).unwrap();
             }
             assert_eq!(
                 session.dialogue[&1].current().text(),
                 format!("Spend: {expected:02}")
             );
-            session
-                .step(FieldInput {
-                    pressed_buttons: [if cancel {
-                        Button::Cancel
-                    } else {
-                        Button::Accept
-                    }]
-                    .into(),
-                    ..Default::default()
-                })
-                .unwrap();
-            assert_eq!(session.events.memory().read(0x100, Width::S32).unwrap(), 0);
-            for _ in 0..6 {
-                session.step(FieldInput::default()).unwrap();
+            let button = if cancel {
+                Button::Cancel
+            } else {
+                Button::Accept
+            };
+            timeline! {
+                1, session.step(press(button)) => [session.read_i32(0x100) => 0];
+                6, session.idle() => [
+                    session.read_i32(0x100) => expected,
+                    session.read_i32(0x24) => i32::from(cancel), session.events.world.choices.is_empty()
+                ];
             }
-            assert_eq!(
-                session.events.memory().read(0x100, Width::S32).unwrap(),
-                expected
-            );
-            assert_eq!(
-                session.events.memory().read(0x24, Width::S32).unwrap(),
-                i32::from(cancel)
-            );
-            assert!(session.events.world.choices.is_empty());
         }
     }
 
@@ -4535,26 +3794,26 @@ mod tests {
             direction: -1,
             ..Default::default()
         };
-        for _ in 0..100 {
-            assert_eq!(player.step(&mut choice, up, false), (None, false));
+        let idle = ChoiceInput::default();
+        for (ticks, input, ready, exit, moved, line) in [
+            (100, up, false, None, false, None),
+            (1, up, true, None, true, Some(1)), // Wrap from first to last.
+            (19, up, true, None, false, None),
+            (1, up, true, None, true, Some(0)),
+            (8, idle, true, None, false, None),
+            (1, idle, true, Some(ChoiceExit::Timeout), false, None),
+        ] {
+            for tick in 1..=ticks {
+                assert_eq!(
+                    player.step(&mut choice, input, ready),
+                    (exit, moved),
+                    "{input:?} tick {tick}/{ticks}"
+                );
+            }
+            if let Some(expected) = line {
+                assert_eq!(choice.selection.lines().unwrap().selected_line, expected);
+            }
         }
-        assert_eq!(player.step(&mut choice, up, true), (None, true));
-        assert_eq!(choice.selection.lines().unwrap().selected_line, 1); // Wrap from first to last.
-        for _ in 0..19 {
-            assert_eq!(player.step(&mut choice, up, true), (None, false));
-        }
-        assert_eq!(player.step(&mut choice, up, true), (None, true));
-        assert_eq!(choice.selection.lines().unwrap().selected_line, 0);
-        for _ in 0..8 {
-            assert_eq!(
-                player.step(&mut choice, ChoiceInput::default(), true),
-                (None, false)
-            );
-        }
-        assert_eq!(
-            player.step(&mut choice, ChoiceInput::default(), true),
-            (Some(ChoiceExit::Timeout), false)
-        );
         // A new operation resets countdown and repeat state.
         let mut fresh = choice_session();
         reveal_choices(&mut fresh);
@@ -4576,7 +3835,7 @@ mod tests {
                 await ui::next_tick();
             }
             "#;
-        let mut field = menu_session(Some(script), vec![], Diagnostics::new(true))?;
+        let mut field = menu_session(Some(script), None, Diagnostics::new(true))?;
         field.events.world.party.as_mut().unwrap().formation =
             (1..=4).map(crate::menu_fixture::character).collect();
         let mut next = field.fork_for_prediction(&mut Default::default());
@@ -4594,13 +3853,13 @@ mod tests {
         let predicted = field.predict_next(Default::default())?.state.unwrap();
         assert_eq!(predicted.menu_memory().get("question::slot", -1), 2);
         assert_eq!(field.menu_memory().get("question::slot", -1), 3);
-        field.step(Default::default())?;
+        field.idle()?;
         field.set_menu_memory(UiState::default());
         assert_eq!(field.menu_memory().get("question::slot", -1), 2);
         let menu = field.menu.as_ref().unwrap();
         assert_eq!(menu.character, 2);
         assert_eq!(menu.ui.get("question::transient", -1), 7);
-        field.step(Default::default())?;
+        field.idle()?;
         assert!(field.menu.is_none());
 
         next.continue_ambient(&field);

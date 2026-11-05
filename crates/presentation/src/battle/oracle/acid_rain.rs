@@ -1,5 +1,5 @@
 //! Check each rain drop and its floor callback before comparing stochastic splashes.
-use super::{Trace, compare::equal};
+use super::{Observation, Trace, Witness, compare::equal};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_content::battle_effect::{
     EffectOperation, ParticleBirth, ParticleTemplate, ScheduledEvent,
@@ -22,15 +22,12 @@ pub(super) fn retain_gameplay(
     let Some(registrations) = source.setup["stored_scenes"]["registrations"].as_array() else {
         return Ok(());
     };
-    let registrations: Vec<_> = registrations
-        .iter()
-        .filter(|entry| entry["bank_sha256"] == RAIN_BANK)
-        .collect();
-    if registrations.is_empty() {
+    let Some(registration) = select!(registrations, bank_sha256 = RAIN_BANK)
+        .unique()
+        .context("ambiguous rain registration")?
+    else {
         return Ok(());
-    }
-    ensure!(registrations.len() == 1, "ambiguous rain registration");
-    let registration = registrations[0];
+    };
     ensure!(
         native.setup["stored_scenes"]["registrations"]
             .as_array()
@@ -45,18 +42,20 @@ pub(super) fn retain_gameplay(
         evidence.current_template(2)?,
         evidence.current_template(0)?,
     )?;
-    let owner = integer(&source.setup, "owner")?;
+    let owner = source.setup.uint("owner")?;
     ensure!(native.setup["owner"] == owner, "rain owner differs");
     for trace in [source, native] {
         validate_run(trace, owner, &contract)?;
     }
     for events in events {
         events.retain(|event| {
-            !(event["owner"] == owner
-                && event["bank"] == RAIN_BANK
-                && (event["kind"] == "program_started" && event["program"] == FLOOR_PROGRAM
-                    || event["kind"] == "declaration_started"
-                        && event["member"] == contract.splash))
+            !(observes!(event, owner, bank = RAIN_BANK)
+                && (observes!(event, kind = "program_started", program = FLOOR_PROGRAM)
+                    || observes!(
+                        event,
+                        kind = "declaration_started",
+                        member = contract.splash
+                    )))
         });
     }
     Ok(())
@@ -123,8 +122,7 @@ impl Contract {
             let operation = &event["operation"];
             let birth = &operation["birth"];
             ensure!(
-                operation["kind"] == "spawn"
-                    && operation["particle"] == drop_member
+                observes!(operation, kind = "spawn", particle = drop_member)
                     && birth.as_object().is_some_and(|object| object.len() == 2)
                     && birth["random_draws"] == 3,
                 "unsupported rain emission"
@@ -133,7 +131,7 @@ impl Contract {
                 ensure!(["min", "max", "step"].into_iter().zip(bound).all(|(field, value)| birth["offset"][axis][field].as_f64() == Some(*value)), "rain birth ranges change within program");
             }
             // The first scheduler visit executes declarations at both ages 0 and 1.
-            *emissions.entry(integer(event, "at")?.max(1)).or_default() += 1;
+            *emissions.entry(event.uint("at")?.max(1)).or_default() += 1;
         }
         let velocity = drop.state.velocity.map(f64::from);
         ensure!(velocity[1] < 0., "rain does not fall");
@@ -156,42 +154,19 @@ struct Sample<'a> {
 }
 
 fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
-    let first = trace.frames.first().context("rain has no frames")?;
-    let start = (
-        integer(first, "combat_tick")?,
-        integer(first, "presentation_tick")?,
-    );
-    let parent: Vec<_> = trace
-        .events
-        .iter()
-        .filter(|event| {
-            event["bank"] == RAIN_BANK
-                && event["owner"] == owner
-                && event["kind"] == "program_started"
-                && event["program"] == RAIN_PROGRAM
-        })
-        .collect();
-    ensure!(
-        parent.len() == 1,
-        "rain must have one observed parent program"
-    );
-    let parent = event_clock(parent[0])?;
+    let start = trace.onset()?;
+    let parent = trace
+        .program_starts(owner, RAIN_BANK, RAIN_PROGRAM)
+        .only()
+        .context("rain must have one observed parent program")?
+        .event_clock()?;
     let admission = trace
         .frames
         .iter()
-        .find(|frame| frame["combat_tick"].as_u64() == Some(start.0 + parent.0))
+        .find(|frame| frame["combat_tick"] == start.combat + parent.0)
         .context("rain parent frame is missing")?;
-    let actor = admission["actors"]
-        .as_array()
-        .context("missing rain actors")?
-        .iter()
-        .find(|actor| actor["actor"] == owner)
-        .context("missing rain owner")?;
-    let (sin, cos) = actor["heading"]
-        .as_f64()
-        .context("missing rain heading")?
-        .to_radians()
-        .sin_cos();
+    let actor = admission.actor(owner).context("missing rain owner")?;
+    let (sin, cos) = actor.number("heading")?.to_radians().sin_cos();
     let velocity = [
         cos * contract.velocity[0] + sin * contract.velocity[2],
         contract.velocity[1],
@@ -199,18 +174,9 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
     ];
     let mut lives = BTreeMap::<u64, Vec<Sample<'_>>>::new();
     for frame in &trace.frames {
-        let clock = (
-            integer(frame, "combat_tick")?
-                .checked_sub(start.0)
-                .context("rain clock reversed")?,
-            integer(frame, "presentation_tick")?
-                .checked_sub(start.1)
-                .context("rain display clock reversed")?,
-        );
-        for particle in frame["particles"]
-            .as_array()
-            .context("missing rain particles")?
-        {
+        let age = frame.frame_clock()?.elapsed(start)?;
+        let clock = (age.combat, age.presentation);
+        for particle in frame.rows("particles")? {
             if particle["bank"] != RAIN_BANK {
                 continue;
             }
@@ -223,7 +189,7 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
                 "unexpected rain particle binding"
             );
             lives
-                .entry(integer(particle, "id")?)
+                .entry(particle.uint("id")?)
                 .or_default()
                 .push(Sample { clock, particle });
         }
@@ -239,7 +205,7 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
         let first = initialized
             .first()
             .context("rain particle never initialized")?;
-        let member = integer(first.particle, "member")?;
+        let member = first.particle.uint("member")?;
         ensure!(
             life.len() - initialized.len() <= 1
                 && life.iter().all(|sample| sample.particle["member"] == member
@@ -256,8 +222,8 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
             lifetime > 0 && initialized.len() == lifetime,
             "rain particle lifetime differs"
         );
-        let origin = vector(&first.particle["origin"])?;
-        let offset = vector(&first.particle["offset"])?;
+        let origin = first.particle.vector("origin")?;
+        let offset = first.particle.vector("offset")?;
         if member == contract.drop {
             *births.entry(first.clock).or_default() += 1;
             equal(&json!(origin), &json!([0., 0., 0.]), "rain emission origin")?;
@@ -308,7 +274,7 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
                 &json!(expected),
                 "rain particle motion",
             )?;
-            let position = vector(&sample.particle["offset"])?;
+            let position = sample.particle.vector("offset")?;
             if member == contract.drop && !crossed && origin[1] + position[1] < 0. {
                 crossings
                     .entry(sample.clock)
@@ -332,10 +298,10 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
             continue;
         }
         if event["kind"] == "program_started" && event["program"] == FLOOR_PROGRAM {
-            *programs.entry(event_clock(event)?).or_default() += 1;
+            *programs.entry(event.event_clock()?).or_default() += 1;
         }
         if event["kind"] == "declaration_started" && event["member"] == contract.splash {
-            declarations.insert(event_clock(event)?);
+            declarations.insert(event.event_clock()?);
             declaration_count += 1;
         }
     }
@@ -367,26 +333,6 @@ fn validate_run(trace: &Trace, owner: u64, contract: &Contract) -> Result<()> {
         "rain crossing has no splash"
     );
     Ok(())
-}
-
-fn integer(value: &Value, key: &str) -> Result<u64> {
-    value[key]
-        .as_u64()
-        .with_context(|| format!("missing rain {key}"))
-}
-fn vector(value: &Value) -> Result<[f64; 3]> {
-    let values: [f64; 3] = serde_json::from_value(value.clone())?;
-    ensure!(
-        values.iter().all(|value| value.is_finite()),
-        "nonfinite rain position"
-    );
-    Ok(values)
-}
-fn event_clock(event: &Value) -> Result<Clock> {
-    Ok((
-        integer(event, "clock")?,
-        integer(event, "presentation_clock")?,
-    ))
 }
 
 #[cfg(test)]

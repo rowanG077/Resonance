@@ -4,18 +4,18 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
-fn is_zero(value: &u16) -> bool {
-    *value == 0
-}
-
-fn default_number<T: Default + PartialEq>(value: &T) -> bool {
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
+pub(crate) fn default_u8<const VALUE: u8>() -> u8 {
+    VALUE
+}
+pub(crate) fn is_u8<const VALUE: u8>(value: &u8) -> bool {
+    *value == VALUE
+}
+
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Variable {
@@ -24,6 +24,7 @@ pub enum Variable {
     Controller(Controller),
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Controller {
@@ -33,6 +34,7 @@ pub enum Controller {
     Lfo,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Operand {
@@ -40,6 +42,7 @@ pub enum Operand {
     Constant(i16),
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Arithmetic {
@@ -62,6 +65,7 @@ impl Arithmetic {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Comparison {
@@ -75,56 +79,19 @@ pub enum Comparison {
 pub struct Note {
     #[serde(rename = "program")]
     pub macro_id: u16,
-    #[serde(default = "note_key", skip_serializing_if = "default_key")]
+    #[serde(default = "default_u8::<60>", skip_serializing_if = "is_u8::<60>")]
     pub key: u8,
-    #[serde(default = "note_velocity", skip_serializing_if = "default_velocity")]
+    #[serde(default = "default_u8::<127>", skip_serializing_if = "is_u8::<127>")]
     pub velocity: u8,
-    #[serde(default = "note_pan", skip_serializing_if = "default_pan")]
+    #[serde(default = "default_u8::<64>", skip_serializing_if = "is_u8::<64>")]
     pub pan: u8,
-    #[serde(default = "note_priority", skip_serializing_if = "default_priority")]
+    #[serde(default = "default_u8::<10>", skip_serializing_if = "is_u8::<10>")]
     pub priority: u8,
-    #[serde(
-        default = "note_max_voices",
-        skip_serializing_if = "default_max_voices"
-    )]
+    #[serde(default = "default_u8::<255>", skip_serializing_if = "is_u8::<255>")]
     pub max_voices: u8,
 }
 
-fn note_key() -> u8 {
-    60
-}
-fn default_key(value: &u8) -> bool {
-    *value == 60
-}
-
-fn note_velocity() -> u8 {
-    127
-}
-fn default_velocity(value: &u8) -> bool {
-    *value == 127
-}
-
-fn note_pan() -> u8 {
-    64
-}
-fn default_pan(value: &u8) -> bool {
-    *value == 64
-}
-
-fn note_priority() -> u8 {
-    10
-}
-fn default_priority(value: &u8) -> bool {
-    *value == 10
-}
-
-fn note_max_voices() -> u8 {
-    255
-}
-fn default_max_voices(value: &u8) -> bool {
-    *value == 255
-}
-
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", content = "parameters", rename_all = "snake_case")]
 pub enum Envelope {
@@ -142,6 +109,7 @@ pub enum Interpolation {
     Direct,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PanAxis {
@@ -186,6 +154,7 @@ impl ControlTarget {
     pub(crate) const COUNT: usize = Self::PostAuxiliaryB as usize + 1;
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepSlot {
@@ -200,6 +169,7 @@ impl SweepSlot {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct VolumeCurve(#[serde(with = "crate::package::array")] pub [u8; 128]);
 
@@ -213,6 +183,7 @@ impl VolumeCurve {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageTarget {
@@ -220,12 +191,13 @@ pub enum MessageTarget {
     Macro(u16),
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Command {
     VoiceHandle {
         destination: Variable,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         child: bool,
     },
     SendMessage {
@@ -257,7 +229,7 @@ pub enum Command {
         comparison: Comparison,
         left: Variable,
         right: Variable,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         invert: bool,
         instruction: usize,
     },
@@ -268,7 +240,7 @@ pub enum Command {
     SpawnMacro {
         program: u16,
         instruction: u16,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         key_offset: i8,
         priority: u8,
         max_voices: u8,
@@ -281,18 +253,18 @@ pub enum Command {
     Loop {
         instruction: usize,
         count: u16,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         key_off: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         sample_end: bool,
     },
     RandomLoop {
         instruction: usize,
         /// Exclusive upper bound, sampled only when entering the loop.
         count: u16,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         key_off: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         sample_end: bool,
     },
     Envelope {
@@ -309,33 +281,33 @@ pub enum Command {
     StopSample,
     Release,
     PitchOffset {
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_original: bool,
         semitones: i8,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         cents: i8,
-        #[serde(default, skip_serializing_if = "is_zero")]
+        #[serde(default, skip_serializing_if = "is_default")]
         wait_ms: u16,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_start: bool,
     },
     SetNote {
         key: u8,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         cents: i8,
-        #[serde(default, skip_serializing_if = "is_zero")]
+        #[serde(default, skip_serializing_if = "is_default")]
         wait_ms: u16,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_start: bool,
     },
     RandomNote {
         low: u8,
         high: u8,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         cents: i8,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         random_cents: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         relative: bool,
     },
     PanRamp {
@@ -345,27 +317,27 @@ pub enum Command {
         milliseconds: u16,
     },
     ScaleVolume {
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_velocity: bool,
         factor: u16,
     },
     SetVolume {
         factor: u8,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         offset: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         curve: Option<VolumeCurve>,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_velocity: bool,
     },
     FadeVolume {
         factor: u8,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         offset: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         curve: Option<VolumeCurve>,
         milliseconds: u16,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_silence: bool,
     },
     Auxiliary {
@@ -405,27 +377,27 @@ pub enum Command {
     Wait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         milliseconds: Option<u16>,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         from_start: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         key_off: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         sample_end: bool,
     },
     BeatWait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticks: Option<u16>,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         key_off: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         sample_end: bool,
     },
     /// Uniform duration below the authored bound, drawn from the shared synthesizer.
     RandomWait {
         upper_ms: u16,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         key_off: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         sample_end: bool,
     },
     Priority {
@@ -434,13 +406,13 @@ pub enum Command {
     /// Starting this group ends or releases older voices in the same group.
     ExclusiveGroup {
         group: u8,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         kill: bool,
     },
     VolumeCurve {
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         alternate: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         interaural_delay: bool,
     },
     Interpolation {
@@ -449,7 +421,7 @@ pub enum Command {
     },
     ModulationDepth {
         semitones: i8,
-        #[serde(default, skip_serializing_if = "default_number")]
+        #[serde(default, skip_serializing_if = "is_default")]
         cents: i8,
     },
     Vibrato {
@@ -457,9 +429,9 @@ pub enum Command {
         /// Unsigned 8.8 semitones after authored sign normalization.
         depth_8: u16,
         /// Start half a cycle ahead.
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         reverse: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
+        #[serde(default, skip_serializing_if = "is_default")]
         scale_by_modulation: bool,
     },
     Lfo {
@@ -479,50 +451,162 @@ pub struct Resources {
     pub samples: BTreeMap<u16, std::sync::Arc<Sample>>,
 }
 
+impl Variable {
+    fn validate(self) -> Result<()> {
+        match self {
+            Self::Local(index) | Self::Global(index) => {
+                ensure!(index < 16, "macro variable index exceeds register bank")
+            }
+            Self::Controller(Controller::Paired(index)) => {
+                ensure!(index < 32, "paired controller index exceeds bank")
+            }
+            Self::Controller(_) => {}
+        }
+        Ok(())
+    }
+
+    fn validate_write(self) -> Result<()> {
+        ensure!(
+            !matches!(self, Self::Controller(Controller::Paired(6))),
+            "RPN data-entry controller writes are not implemented"
+        );
+        self.validate()
+    }
+}
+
+/// Shared by the bank reader and editable package validation. Optional
+/// instruments may be absent, but their entry points must be valid if present.
+pub(crate) enum Link {
+    Jump,
+    Conditional,
+    Child,
+}
+
 impl Command {
-    fn destination(&self) -> Option<Variable> {
+    pub(crate) fn program_target(&self) -> Option<(u16, usize, Link)> {
         match *self {
-            Self::SetVariable { destination, .. }
-            | Self::Calculate { destination, .. }
-            | Self::VoiceHandle { destination, .. }
-            | Self::ReceiveMessage { destination } => Some(destination),
+            Self::Jump {
+                program,
+                instruction,
+            }
+            | Self::KeyOffTrap {
+                program,
+                instruction,
+            } => Some((program, instruction, Link::Jump)),
+            Self::RandomBranch {
+                program,
+                instruction,
+                ..
+            }
+            | Self::MessageTrap {
+                program,
+                instruction,
+            } => Some((program, instruction, Link::Conditional)),
+            Self::SpawnMacro {
+                program,
+                instruction,
+                ..
+            } => Some((program, usize::from(instruction), Link::Child)),
             _ => None,
         }
     }
 
-    pub(crate) fn variables(&self) -> [Option<Variable>; 3] {
+    fn validate(&self, resources: &Resources, program_length: usize) -> Result<()> {
+        if let Some((id, pc, link)) = self.program_target() {
+            let Some(program) = resources.programs.get(&id) else {
+                ensure!(!matches!(link, Link::Jump), "missing instrument program");
+                return Ok(());
+            };
+            ensure!(
+                pc < program.len(),
+                "{}",
+                match link {
+                    Link::Jump => "instrument jump target is out of bounds",
+                    Link::Conditional => "instrument conditional target is out of bounds",
+                    Link::Child => "child macro entry is out of bounds",
+                }
+            );
+            return Ok(());
+        }
         match *self {
             Self::SetVariable { destination, .. }
             | Self::VoiceHandle { destination, .. }
-            | Self::ReceiveMessage { destination } => [Some(destination), None, None],
-            Self::SendMessage { target, value } => [
-                Some(value),
+            | Self::ReceiveMessage { destination } => destination.validate_write()?,
+            Self::SendMessage { target, value } => {
+                value.validate()?;
                 match target {
-                    MessageTarget::Handle(variable) => Some(variable),
-                    MessageTarget::Macro(_) => None,
-                },
-                None,
-            ],
+                    MessageTarget::Handle(variable) => variable.validate()?,
+                    MessageTarget::Macro(id) => {
+                        ensure!(id != u16::MAX, "host message callbacks are not implemented")
+                    }
+                }
+            }
             Self::Calculate {
                 destination,
                 left,
                 right,
                 ..
-            } => [
-                Some(destination),
-                Some(left),
-                match right {
-                    Operand::Variable(variable) => Some(variable),
-                    Operand::Constant(_) => None,
-                },
-            ],
-            Self::Branch { left, right, .. } => [Some(left), Some(right), None],
+            } => {
+                destination.validate_write()?;
+                left.validate()?;
+                if let Operand::Variable(variable) = right {
+                    variable.validate()?;
+                }
+            }
             Self::SelectControl {
                 source: Operand::Variable(variable),
                 ..
-            } => [Some(variable), None, None],
-            _ => [None; 3],
+            } => variable.validate()?,
+            Self::StartSample { sample } => {
+                resources.sample(sample)?;
+            }
+            Self::Loop { instruction, .. }
+            | Self::RandomLoop { instruction, .. }
+            | Self::Branch { instruction, .. } => {
+                if let Self::Branch { left, right, .. } = *self {
+                    left.validate()?;
+                    right.validate()?;
+                }
+                ensure!(
+                    instruction < program_length,
+                    "instrument loop target is out of bounds"
+                );
+                ensure!(
+                    !matches!(self, Self::RandomLoop { count: 0, .. }),
+                    "random loop requires a nonzero bound"
+                );
+            }
+            Self::Interpolation { coefficients, .. } => {
+                ensure!(coefficients < 4, "invalid interpolation coefficients")
+            }
+            Self::PitchEnvelope {
+                envelope, sustain, ..
+            } => {
+                ensure!(sustain <= 193, "invalid pitch envelope sustain");
+                envelope.validate()?;
+            }
+            Self::SetNote { key, .. } => {
+                ensure!(key < 128, "invalid instrument key")
+            }
+            Self::Auxiliary { bus, value } => ensure!(
+                bus < 2 && value < 128,
+                "invalid instrument auxiliary control"
+            ),
+            Self::VolumeControl { value } => {
+                ensure!(value < 16384, "invalid volume selector")
+            }
+            Self::Envelope {
+                envelope: Envelope::Ordinary(p),
+            } => ensure!(p.sustain <= 32767, "invalid ordinary sustain"),
+            Self::Envelope {
+                envelope: Envelope::Dls(p),
+            } => {
+                ensure!(p.sustain <= 193, "invalid DLS logarithmic sustain");
+                p.timing.validate()?;
+            }
+            _ => {}
         }
+        Ok(())
     }
 }
 
@@ -544,123 +628,9 @@ impl Resources {
                 "invalid instrument program length"
             );
             for (instruction, command) in program.iter().enumerate() {
-                (|| -> Result<()> {
-                    ensure!(
-                        !matches!(
-                            command.destination(),
-                            Some(Variable::Controller(Controller::Paired(6)))
-                        ),
-                        "RPN data-entry controller writes are not implemented"
-                    );
-                    for variable in command.variables().into_iter().flatten() {
-                        match variable {
-                            Variable::Local(index) | Variable::Global(index) => {
-                                ensure!(index < 16, "macro variable index exceeds register bank")
-                            }
-                            Variable::Controller(Controller::Paired(index)) => {
-                                ensure!(index < 32, "paired controller index exceeds bank")
-                            }
-                            Variable::Controller(_) => {}
-                        }
-                    }
-                    match *command {
-                        Command::SendMessage {
-                            target: MessageTarget::Macro(u16::MAX),
-                            ..
-                        } => {
-                            anyhow::bail!("host message callbacks are not implemented");
-                        }
-                        Command::Jump {
-                            program,
-                            instruction,
-                        }
-                        | Command::KeyOffTrap {
-                            program,
-                            instruction,
-                        } => {
-                            ensure!(
-                                instruction < self.program(program)?.len(),
-                                "instrument jump target is out of bounds"
-                            );
-                        }
-                        Command::StartSample { sample } => {
-                            self.sample(sample)?;
-                        }
-                        Command::RandomBranch {
-                            program,
-                            instruction,
-                            ..
-                        }
-                        | Command::MessageTrap {
-                            program,
-                            instruction,
-                        } => {
-                            ensure!(
-                                self.programs
-                                    .get(&program)
-                                    .is_none_or(|commands| instruction < commands.len()),
-                                "instrument conditional target is out of bounds"
-                            );
-                        }
-                        Command::SpawnMacro {
-                            program,
-                            instruction,
-                            ..
-                        } => {
-                            ensure!(
-                                self.programs
-                                    .get(&program)
-                                    .is_none_or(
-                                        |commands| usize::from(instruction) < commands.len()
-                                    ),
-                                "child macro entry is out of bounds"
-                            );
-                        }
-                        Command::Loop { instruction, .. }
-                        | Command::RandomLoop { instruction, .. }
-                        | Command::Branch { instruction, .. } => {
-                            ensure!(
-                                instruction < program.len(),
-                                "instrument loop target is out of bounds"
-                            );
-                            ensure!(
-                                !matches!(command, Command::RandomLoop { count: 0, .. }),
-                                "random loop requires a nonzero bound"
-                            );
-                        }
-                        Command::Interpolation { coefficients, .. } => {
-                            ensure!(coefficients < 4, "invalid interpolation coefficients")
-                        }
-                        Command::PitchEnvelope {
-                            envelope, sustain, ..
-                        } => {
-                            ensure!(sustain <= 193, "invalid pitch envelope sustain");
-                            envelope.validate()?;
-                        }
-                        Command::SetNote { key, .. } => {
-                            ensure!(key < 128, "invalid instrument key")
-                        }
-                        Command::Auxiliary { bus, value } => ensure!(
-                            bus < 2 && value < 128,
-                            "invalid instrument auxiliary control"
-                        ),
-                        Command::VolumeControl { value } => {
-                            ensure!(value < 16384, "invalid volume selector")
-                        }
-                        Command::Envelope {
-                            envelope: Envelope::Ordinary(p),
-                        } => ensure!(p.sustain <= 32767, "invalid ordinary sustain"),
-                        Command::Envelope {
-                            envelope: Envelope::Dls(p),
-                        } => {
-                            ensure!(p.sustain <= 193, "invalid DLS logarithmic sustain");
-                            p.timing.validate()?;
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })()
-                .with_context(|| format!("instrument {program_id} instruction {instruction}"))?;
+                command.validate(self, program.len()).with_context(|| {
+                    format!("instrument {program_id} instruction {instruction}")
+                })?;
             }
         }
         let mut total = 0usize;

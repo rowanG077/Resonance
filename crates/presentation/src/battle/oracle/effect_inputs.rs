@@ -1,5 +1,5 @@
 //! Replay independently attributed cosmetic draws through ordinary effect emission.
-use super::{Trace, random_inputs::Pin};
+use super::{Observation, Trace, Witness, random_inputs::Pin};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{ActorId, EffectAppearance, Effects, FixtureEffectBirth};
 use resonance_content::battle_effect::{EffectOperation, declaration::Declaration};
@@ -102,42 +102,18 @@ impl Inputs {
             raw == proof.metadata.source()?,
             "effect bank differs from independent original evidence"
         );
-        let (&resource, _) = super::exactly_one(
-            banks
-                .iter()
-                .filter(|(_, hash)| hash.as_str() == bank_digest),
-        )
-        .context("recorded effect bank is not unique")?;
+        let (&resource, _) = banks
+            .iter()
+            .filter(|(_, hash)| hash.as_str() == bank_digest)
+            .only()
+            .context("recorded effect bank is not unique")?;
         for interval in &proof.intervals {
-            let first_tick = source
-                .frames
-                .first()
-                .context("missing effect source frames")?["presentation_tick"]
-                .as_u64()
-                .context("missing source presentation clock")?;
-            let index = source
-                .frames
-                .iter()
-                .position(|frame| {
-                    frame["presentation_tick"].as_u64()
-                        == Some(first_tick + u64::from(interval.clock))
-                })
-                .context("effect interval clock is absent")?;
-            ensure!(
-                index > 0
-                    && source.frames[index - 1]["source_random_state"] == interval.before
-                    && source.frames[index]["source_random_state"] == interval.after,
-                "effect RNG interval is not witnessed by source frames"
-            );
-            let mut state = interval.before;
-            for value in &interval.values {
-                state = state.wrapping_mul(0x41c64e6d).wrapping_add(0x12d687);
-                ensure!(
-                    (state >> 16) as u16 == *value,
-                    "effect RNG interval differs"
-                );
-            }
-            ensure!(state == interval.after, "effect RNG interval is incomplete");
+            source.draw_interval(
+                interval.clock,
+                interval.before,
+                interval.after,
+                &interval.values,
+            )?;
         }
         let mut headings = BTreeMap::<_, BTreeSet<_>>::new();
         for birth in &proof.births {
@@ -159,13 +135,8 @@ impl Inputs {
                 .context("effect draw has no observed interval")?;
             ensure!(
                 source
-                    .events
-                    .iter()
-                    .filter(|event| event["kind"] == "program_started"
-                        && event["owner"] == input.owner
-                        && event["bank"] == bank_digest
-                        && event["program"] == input.program
-                        && event["presentation_clock"] == input.program_clock)
+                    .program_starts(input.owner as u64, bank_digest, u64::from(input.program))
+                    .filter(|e| e["presentation_clock"] == input.program_clock)
                     .count()
                     == input.heading.map_or(1, |_| {
                         headings[&(input.owner, input.program, input.program_clock)].len()
@@ -204,45 +175,29 @@ impl Inputs {
                         .sum::<usize>(),
                 "effect shared draw slot differs"
             );
-            let first_tick = source.frames[0]["presentation_tick"].as_u64().unwrap();
-            let frame = source
-                .frames
-                .iter()
-                .find(|frame| {
-                    frame["presentation_tick"].as_u64()
-                        == Some(first_tick + u64::from(input.birth_clock))
+            let frame = &source.frames[source.presentation_frame(input.birth_clock)?];
+            let particle = select!(frame.rows("particles")?, id = input.source_particle)
+                .only()
+                .filter(|particle| {
+                    observes!(
+                        particle,
+                        owner = input.owner,
+                        bank = bank_digest,
+                        member = input.particle,
+                        initialized = true,
+                        age = 1
+                    )
                 })
-                .context("source effect birth clock is absent")?;
-            let particle = super::exactly_one(
-                frame["particles"]
-                    .as_array()
-                    .context("missing source particles")?
-                    .iter()
-                    .filter(|particle| particle["id"] == input.source_particle),
-            )
-            .filter(|particle| {
-                particle["owner"] == input.owner
-                    && particle["bank"] == bank_digest
-                    && particle["member"] == input.particle
-                    && particle["initialized"] == true
-                    && particle["age"] == 1
-            })
-            .context("effect allocation identity is not observed at birth")?;
+                .context("effect allocation identity is not observed at birth")?;
             let model = if let Some(ordinal) = input.model_ordinal {
-                let observed = super::exactly_one(
-                    frame["effect_models"]
-                        .as_array()
-                        .context("missing effect models")?
-                        .iter()
-                        .filter(|model| {
-                            model["owner"] == input.owner
-                                && model["bank"] == bank_digest
-                                && model["member"] == input.particle
-                                && model["ordinal"] == ordinal
-                                && model["model"] == particle["model"]
-                        }),
-                )
-                .context("effect model birth is not unique")?;
+                let observed = super::compare::effect_models(frame)?
+                    .iter()
+                    .filter(|model| {
+                        model["ordinal"] == ordinal
+                            && super::compare::particle_matches(particle, model)
+                    })
+                    .only()
+                    .context("effect model birth is not unique")?;
                 Some(observed)
             } else {
                 ensure!(
@@ -258,30 +213,26 @@ impl Inputs {
             let attachment = match input.attachment {
                 None => serde_json::Value::Null,
                 Some(BirthAttachment::Projectile { projectile }) => {
-                    super::exactly_one(
-                        frame["projectiles"]
-                            .as_array()
-                            .context("missing projectile birth observations")?
-                            .iter()
-                            .filter(|shot| shot["id"] == projectile),
-                    )
-                    .filter(|shot| {
-                        projectile != 0
-                            && input.event_age == 0
-                            && input.program_clock == input.birth_clock
-                            && input.clock == input.birth_clock
-                            && shot["owner"] == input.owner
-                            && shot["age"] == 1
-                            && super::exactly_one(source.events.iter().filter(|event| {
-                                event["kind"] == "projectile_started"
-                                    && event["projectile"] == projectile
-                                    && event["owner"] == input.owner
-                                    && event["target"] == shot["target"]
-                                    && event["presentation_clock"] == input.birth_clock
-                            }))
-                            .is_some()
-                    })
-                    .context("effect attachment lacks a unique owned projectile birth")?;
+                    select!(frame.rows("projectiles")?, id = projectile)
+                        .only()
+                        .filter(|shot| {
+                            projectile != 0
+                                && input.event_age == 0
+                                && input.program_clock == input.birth_clock
+                                && input.clock == input.birth_clock
+                                && observes!(shot, owner = input.owner, age = 1)
+                                && select!(
+                                    source.events,
+                                    kind = "projectile_started",
+                                    projectile,
+                                    owner = input.owner,
+                                    target = shot["target"],
+                                    presentation_clock = input.birth_clock
+                                )
+                                .only()
+                                .is_some()
+                        })
+                        .context("effect attachment lacks a unique owned projectile birth")?;
                     serde_json::json!({"kind": "projectile", "projectile": projectile})
                 }
             };

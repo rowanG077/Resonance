@@ -1,0 +1,9 @@
+requires a task	script field; task main() { spawn helper(); } fn helper() {}
+task handle	script field; task main() { await 3; }
+expected	script field; task main() { let child: Task<bool> = spawn work(); } task work() -> i32 { return 1; }
+task-local	script field; task main(child: Task) {}
+task-local	script field; task main() -> Task { return spawn work(); } task work() {}
+task-local	script field; struct State { child: Task } task main() {}
+task-local	script field; task main() { let children = [spawn work()]; } task work() {}
+task-local	script field; task main() { let child = Some(spawn work()); } task work() {}
+recursive	script field; task main() { spawn main(); }

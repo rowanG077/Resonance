@@ -1,6 +1,6 @@
 //! Candidate accounting tests isolate known membership while retaining real action admission.
-use super::item_tests::{
-    Display, PreparedFixture, enter_battle, escape, prepared_fixture_with_party,
+use super::test_support::{
+    Display, Scenario, escape, prepared_fixture_with_party, preserves, technique, trace,
 };
 use super::*;
 use crate::battle::{
@@ -9,19 +9,13 @@ use crate::battle::{
 };
 use crate::menu::{MenuAction, Page};
 use resonance_battle::ControllerPort;
-use resonance_battle::TechniqueId;
 use resonance_battle::{ActionRequest, Activity, BattleFrame, BattleInput};
 
 fn arte(data: &SessionData, original: u32) -> Result<ArteKey> {
     super::test_support::native_key(data, original)
 }
-fn technique(data: &SessionData, original: u32) -> Result<TechniqueId> {
-    Ok(TechniqueId(
-        super::test_support::native_handle::<ArteEntry>(data, original)?,
-    ))
-}
 
-fn fixture(formation: &[u8], initial: u16, previous: Option<&Party>) -> Result<PreparedFixture> {
+fn fixture(formation: &[u8], initial: u16, previous: Option<&Party>) -> Result<Scenario> {
     prepared_fixture_with_party(formation, 2, &[(1, 1), (3, 66)], |party, data, _| {
         if let Some(previous) = previous {
             *party = previous.clone();
@@ -49,7 +43,7 @@ fn fixture(formation: &[u8], initial: u16, previous: Option<&Party>) -> Result<P
     })
 }
 
-fn visit(f: &mut PreparedFixture, command_input: Input) -> Result<(BattleFrame, Vec<Event>)> {
+fn visit(f: &mut Scenario, command_input: Input) -> Result<(BattleFrame, Vec<Event>)> {
     let battle = f
         .lifecycle
         .command_frame()
@@ -58,28 +52,26 @@ fn visit(f: &mut PreparedFixture, command_input: Input) -> Result<(BattleFrame, 
             controller.target_step = command_input.step;
             BattleInput::from(controller)
         });
-    let frame = f.lifecycle.step(
-        &mut f.battle,
+    let frame = f.visit(
         lifecycle::Input {
             command: command_input,
             battle,
             ..Default::default()
         },
-        &mut f.candidate,
         &mut Display,
     )?;
     Ok((frame, f.lifecycle.take_command_events()))
 }
 
-fn selected_tech_target(fixture: &PreparedFixture) -> Option<ActorId> {
+fn selected_tech_target(fixture: &Scenario) -> Option<ActorId> {
     match fixture.lifecycle.command_frame()?.view {
         View::TechTarget { target } => target,
         _ => None,
     }
 }
 
-fn release_fire_ball(f: &mut PreparedFixture, initial: u16) -> Result<()> {
-    enter_battle(&mut f.candidate, &mut f.battle)?;
+fn release_fire_ball(f: &mut Scenario, initial: u16) -> Result<()> {
+    f.enter()?;
     let actor = f.candidate.actor_for(3)?;
     let session = f.candidate.session.clone();
     let fire_ball = technique(&session, 66)?;
@@ -116,10 +108,7 @@ fn release_fire_ball(f: &mut PreparedFixture, initial: u16) -> Result<()> {
             assert!(facts.used_arte);
             assert_eq!(total, expected);
             // Casting snapshots the prior total; release does not update it.
-            assert_eq!(
-                f.battle.actors()[actor.index()].proficiency,
-                (initial / 50).min(5) as u8
-            );
+            assert_eq!(f.actor(actor).proficiency, (initial / 50).min(5) as u8);
             return Ok(());
         }
         assert_eq!(total, initial);
@@ -127,14 +116,14 @@ fn release_fire_ball(f: &mut PreparedFixture, initial: u16) -> Result<()> {
     anyhow::bail!("actual Fire Ball did not reach the ordinary release counter")
 }
 
-fn open_tech_selector() -> Result<(PreparedFixture, ActorId)> {
+fn open_tech_selector() -> Result<(Scenario, ActorId)> {
     let mut fixture = prepared_fixture_with_party(&[1, 3], 2, &[(1, 1)], |party, data, _| {
         // The command channel also owns targeting for an automatic actor.
         party.settings.battle_controls = [2, 0, 0, 0];
         party.members[0].set_active_shortcuts([Some(arte(data, 1)?), None, None, None]);
         Ok(())
     })?;
-    enter_battle(&mut fixture.candidate, &mut fixture.battle)?;
+    fixture.enter()?;
     let actor = fixture.candidate.actor_for(1)?;
     visit(&mut fixture, Input::open())?;
     assert_eq!(fixture.view(), View::Strip);
@@ -142,7 +131,7 @@ fn open_tech_selector() -> Result<(PreparedFixture, ActorId)> {
     Ok((fixture, actor))
 }
 
-fn select_tech(f: &mut PreparedFixture, actor: ActorId) -> Result<()> {
+fn select_tech(f: &mut Scenario, actor: ActorId) -> Result<()> {
     visit(f, Input::confirm())?;
     assert_eq!(f.view(), View::Editor(Page::Tech));
     for tick in 0..100 {
@@ -164,8 +153,7 @@ fn select_tech(f: &mut PreparedFixture, actor: ActorId) -> Result<()> {
 #[ignore = "requires cooked technique/profile assets; CPU only"]
 fn failed_target_draw_releases_combat_and_allows_reopening() -> Result<()> {
     let (mut f, _) = open_tech_selector()?;
-    f.lifecycle
-        .recover_command_page(&mut f.battle, &mut f.candidate)?;
+    f.recover_page()?;
     assert_eq!(f.view(), View::Strip);
     visit(&mut f, Input::cancel())?;
     assert!(f.lifecycle.command_frame().is_none());
@@ -189,32 +177,36 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
 
     // Neutral frames keep the command-owned selector alive and do not change
     // the ordinary controller target.
-    let (neutral, neutral_events) = visit(&mut f, Input::default())?;
-    assert_eq!(neutral.target_selector, Some(actor));
-    assert_eq!(f.battle.target(actor), Some(ordinary_target));
-    assert!(!neutral_events.contains(&changed));
-
-    // Direction and A share one command visit.  Direction is applied before
-    // confirmation, including for an Auto owner whose BattleInput omits it.
-    let (cycled, cycled_events) = visit(&mut f, Input::step(1))?;
+    trace! {
+        visit(&mut f, Input::default()) => |(frame, events)| {
+            frame.target_selector => Some(actor),
+            f.battle.target(actor) => Some(ordinary_target),
+            events.contains(&changed) => false,
+        }
+        visit(&mut f, Input::step(1)) => |(frame, events)| {
+            frame.target_selector => Some(actor),
+            events.contains(&changed) => true,
+            f.battle.target(actor) => Some(ordinary_target),
+        }
+    }
     let cycled_target = selected_tech_target(&f).context("Tech page lost its cycled target")?;
-    assert!(cycled.target_selector == Some(actor));
     assert_ne!(cycled_target, first_tech_target);
-    assert!(cycled_events.contains(&changed));
-    assert_eq!(f.battle.target(actor), Some(ordinary_target));
 
     let expected = f.battle.select_target_step(actor, Some(cycled_target), 1);
-    let (second_cycle, _) = visit(&mut f, Input::step(1))?;
-    assert_eq!(selected_tech_target(&f), expected);
-    assert_eq!(second_cycle.targets[actor.index()], expected);
-    assert_eq!(f.battle.target(actor), Some(ordinary_target));
-
-    let (cancelled, events) = visit(&mut f, Input::cancel())?;
-    assert!(events.contains(&Event::Cue(3)));
-    assert!(cancelled.target_selector.is_none());
-    assert!(matches!(f.view(), View::Strip));
-    assert_eq!(f.battle.target(actor), Some(ordinary_target));
-    assert_eq!(selected_tech_target(&f), None);
+    trace! {
+        visit(&mut f, Input::step(1)) => |(frame, _)| {
+            selected_tech_target(&f) => expected,
+            frame.targets[actor.index()] => expected,
+            f.battle.target(actor) => Some(ordinary_target),
+        }
+        visit(&mut f, Input::cancel()) => |(frame, events)| {
+            events.contains(&Event::Cue(3)) => true,
+            frame.target_selector => None,
+            f.view() => View::Strip,
+            f.battle.target(actor) => Some(ordinary_target),
+            selected_tech_target(&f) => None,
+        }
+    }
 
     // Reopen the page and enter the target state again, then make the live TP
     // admission fail.  A failed A leaves the temporary selector open.
@@ -266,15 +258,12 @@ fn tech_command_selector_owns_target_lifetime_and_live_confirmation() -> Result<
 #[ignore = "requires current prepared battle assets; CPU only"]
 fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> Result<()> {
     use MenuAction::{Alternate, Confirm, Details, Menu, Right, Up};
-    let mut f = prepared_fixture_with_party(&[8, 1], 2, &[], |_, _, _| Ok(()))?;
-    enter_battle(&mut f.candidate, &mut f.battle)?;
-    let learned = arte(&f.candidate.session, 201)?;
-    let learned_core = f.candidate.technique_handle(&learned)?;
-    let learned_ui = f.candidate.menus.arte_ui_handle(&learned)?;
-    let actor = f.candidate.setup.actors[0].0;
+    let mut f = Scenario::active(&[8, 1], 2)?;
+    let (learned, learned_core, learned_ui) = f.arte(201)?;
+    let actor = f.leader();
     let action = f.battle.record_technique_acquisition(actor, learned_core)?;
     f.battle.forget_technique(actor, action)?;
-    f.candidate.open_editor(&f.battle, Page::Tech, 0)?;
+    f.open(Page::Tech, 0)?;
     let before = &f.candidate.party.members[7];
     let empty = [None, None, None, None];
     assert!(!before.techniques.contains(&learned));
@@ -290,11 +279,11 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
     assert!(after.techniques.contains(&learned));
     assert_eq!(after.active_shortcuts()[0], Some(learned.clone()));
 
-    f.candidate.open_editor(&f.battle, Page::Tech, 0)?;
+    f.open(Page::Tech, 0)?;
     let view = f.candidate.editor_roster(&[false; 4], &f.battle)?;
     // Both the list and the initial shortcut must show the newly learned arte.
-    assert_eq!(f.candidate.editor_value("menu::tech_state::focus"), 8);
-    assert_eq!(f.candidate.editor_value("menu::tech_state::slot"), 0);
+    assert_eq!(f.ui_value("menu::tech_state::focus"), 8);
+    assert_eq!(f.ui_value("menu::tech_state::slot"), 0);
     let row = view
         .technique_list(0)?
         .iter()
@@ -308,8 +297,7 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
     assert!(view.available(7, learned_ui));
     // Clear the slot, then toggle the learned arte in the Auto list.
     let mode = view.control_mode_at(0);
-    f.edit(Alternate)?;
-    f.edit(Up)?;
+    f.edit_all(&[Alternate, Up])?;
     for _ in mode..2 {
         f.edit(Details)?;
     }
@@ -318,21 +306,16 @@ fn learned_technique_appears_on_menu_entry_and_preserves_later_user_edits() -> R
         f.edit(Right)?;
     }
     f.edit(Menu)?;
-    f.candidate.open_editor(&f.battle, Page::Tech, 0)?;
+    f.open(Page::Tech, 0)?;
     let edited = &f.candidate.party.members[7];
     assert_eq!(edited.active_shortcuts()[0], None);
     assert!(edited.disabled_techniques.contains(&learned));
-    let outcome = escape(&mut f.candidate, &mut f.battle)?;
-    let completed = f.candidate.finish(&f.battle, &outcome)?;
-    let saved: Party = serde_json::from_slice(&serde_json::to_vec(&completed.party)?)?;
+    let saved = f.candidate.escape_save(&mut f.battle)?;
     assert!(saved.members[7].techniques.contains(&learned));
     assert!(saved.members[7].disabled_techniques.contains(&learned));
     assert_eq!(saved.members[7].active_shortcuts()[0], None);
     assert_eq!(saved.members[7].technique_uses[&learned], 0);
-    let next = prepared_fixture_with_party(&[8, 1], 2, &[], |party, _, _| {
-        *party = saved;
-        Ok(())
-    })?;
+    let next = Scenario::reload(&[8, 1], 2, saved)?;
     let learned_core = technique(&next.candidate.session, 201)?;
     let actor = next.candidate.setup.actors[0].0;
     let prepared = next.battle.prepared_technique(actor, learned_core).unwrap();
@@ -361,7 +344,7 @@ fn usage_projects_at_menu_and_finish_boundaries_across_two_battles() -> Result<(
         let total = initial + 1;
         let ledger = f.battle.ledger().clone();
         for _ in 0..3 {
-            f.candidate.open_editor(&f.battle, Page::Strategy, 0)?;
+            f.open(Page::Strategy, 0)?;
             assert_eq!(
                 f.candidate.party.members[2].technique_uses[&fire_ball],
                 total
@@ -375,7 +358,7 @@ fn usage_projects_at_menu_and_finish_boundaries_across_two_battles() -> Result<(
         assert_eq!(completed.party.members[2].technique_uses[&fire_ball], total);
         assert_eq!(completed.party.members[2].technique_uses[&forgotten], 432);
         let party = if battle_index == 0 {
-            super::strategy_tests::commit_once(f.field, &session, completed)?
+            super::test_support::commit_once(f.field, &session, completed)?
         } else {
             completed.party
         };
@@ -397,13 +380,11 @@ fn failed_vital_snapshot_does_not_publish_technique_counts() -> Result<()> {
     f.candidate.party.members[0]
         .technique_uses
         .insert(arte(&f.candidate.session, 1)?, 2);
-    let before = serde_json::to_value(&f.candidate.party)?;
     let late_id = f.candidate.setup.actors[1].0;
-    let late = f.battle.actors()[late_id.index()].clone();
+    let late = f.actor(late_id).clone();
     f.battle
         .set_actor_vitals(late_id, 65_536, 65_536, late.tp, late.equipment.max_tp)?;
-    assert!(f.candidate.sync_party(&f.battle).is_err());
-    assert_eq!(serde_json::to_value(&f.candidate.party)?, before);
+    assert!(preserves!(f.candidate.sync_party(&f.battle); f.party_value()?).is_err());
     f.battle.set_actor_vitals(
         late_id,
         late.hp,

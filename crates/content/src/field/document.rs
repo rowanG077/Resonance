@@ -32,8 +32,7 @@ pub fn capture_scene(
     Ok((definition, field))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Definition {
     #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
@@ -65,16 +64,14 @@ pub struct Definition {
 /// The first actor present in the scenario runs this task when addressed.
 /// Other actors keep their ordinary interactions. The task can delegate to
 /// the original scenario with `await actors::interact(actor)`.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Interaction {
     pub actors: Vec<i32>,
     pub task: String,
 }
 
 /// A field-local task compiled from the same captured script modules as its services.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct EntryTask {
     pub module: String,
     pub task: String,
@@ -84,18 +81,7 @@ pub struct EntryTask {
     pub on: EntryWhen,
 }
 
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum EntryWhen {
     #[default]
     Arrival,
@@ -128,9 +114,7 @@ pub(crate) const CAMERAS: &str = "bindings/cameras.jsonc";
 pub(crate) struct CameraBindings(crate::library::Mappings);
 
 impl crate::resources::Resource for Definition {
-    const FAMILY: &'static str = "field";
-    const ROOT: &'static str = "fields";
-    const ENTRY: &'static str = "field.jsonc";
+    resource_paths!("field", "fields");
 
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -183,9 +167,7 @@ impl crate::resources::Resource for Definition {
 }
 
 impl crate::resources::Resource for Model {
-    const FAMILY: &'static str = "field_model";
-    const ROOT: &'static str = "models/field";
-    const ENTRY: &'static str = "model.jsonc";
+    resource_paths!("field_model", "models/field", "model.jsonc");
 
     fn validate(&self) -> Result<()> {
         Model::validate_definition(self)
@@ -565,8 +547,7 @@ fn prepare_clips<'a>(
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Scene {
     pub parts: Vec<ScenePart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,15 +582,13 @@ pub struct Scene {
     pub save_point: Option<settings::SavePointText>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct Collision {
     pub ground: Vec<CollisionGroup>,
     pub regions: Vec<CollisionGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<crate::characters::Key>,
@@ -659,7 +638,7 @@ impl Model {
     pub fn validate(&self) -> Result<()> {
         self.validate_definition()?;
         for part in &self.parts {
-            part.validate(|_| true)?;
+            part.validate_bindings()?;
         }
         Ok(())
     }

@@ -19,7 +19,7 @@ pub struct Appearance {
 }
 
 pub struct Progress<'a> {
-    pub memory: &'a symphonia_script_vm::Memory,
+    pub memory: &'a symphonia_script::vm::Memory,
     pub items: &'a BTreeMap<resonance_content::items::Key, u8>,
     pub script_state: &'a symphonia_script::authored::ScriptState,
     pub visited: &'a BTreeSet<Key>,
@@ -36,8 +36,22 @@ impl<'a> Progress<'a> {
             .is_none_or(|character| self.formation.contains(character))
     }
 
+    pub(super) fn saved(
+        state: &'a resonance_events::PersistentState,
+        party: &'a resonance_events::party::Party,
+        library: &'a resonance_content::library::Library,
+    ) -> Self {
+        Self::new(
+            &state.memory,
+            party,
+            &state.event_flags,
+            &state.script_state,
+            library,
+        )
+    }
+
     pub(super) fn new(
-        memory: &'a symphonia_script_vm::Memory,
+        memory: &'a symphonia_script::vm::Memory,
         party: &'a resonance_events::party::Party,
         event_flags: &'a BTreeSet<u16>,
         script_state: &'a symphonia_script::authored::ScriptState,
@@ -69,7 +83,7 @@ struct RefreshInputs {
     definitions: Arc<Landmarks>,
     rules: Arc<super::scripts::Rules>,
     globals: Vec<u8>,
-    assets: Vec<symphonia_script_vm::AssetCell>,
+    assets: Vec<symphonia_script::vm::AssetCell>,
     items: BTreeMap<resonance_content::items::Key, u8>,
     script_state: symphonia_script::authored::ScriptState,
     visited: BTreeSet<Key>,
@@ -204,6 +218,11 @@ impl Locations {
     }
     pub fn reward(&self, key: &Key) -> Option<&resonance_content::items::Key> {
         self.definition(key)?.reward_item.as_ref()
+    }
+    pub(super) fn guidepost_key(&self, index: i32) -> Result<&Key, String> {
+        self.guideposts
+            .get(index as usize)
+            .ok_or_else(|| "invalid guidepost index".into())
     }
     pub fn guidepost(&self, key: &Key) -> Option<&Guidepost> {
         self.definition(key)?.guidepost.as_ref()

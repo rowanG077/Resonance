@@ -9,7 +9,8 @@ use std::{
 };
 use symphonia_constants::{BattleCue, CommonEffect};
 
-pub(in crate::battle) type SelectedActions = BTreeMap<action::Key, action::Definition>;
+pub(in crate::battle) type SelectedActions =
+    resonance_content::resources::Catalogue<action::Definition>;
 
 pub(crate) struct Resources<'a> {
     pub files: &'a Files,
@@ -48,8 +49,10 @@ pub(crate) struct Resources<'a> {
 impl Resources<'_> {
     pub(super) fn prepare(&mut self) -> Result<()> {
         self.prepared.effect(self.common.clone())?;
-        if !self.techniques.members.is_empty() {
-            self.prepared.effect(self.techniques.clone())?;
+        for bank in std::iter::once(&self.techniques).chain(self.enemy_effects.values()) {
+            if !bank.members.is_empty() {
+                self.prepared.effect(bank.clone())?;
+            }
         }
         Ok(())
     }
@@ -155,13 +158,13 @@ impl Resources<'_> {
         let mut techniques = BTreeMap::new();
         let entries = self.catalogue.entries();
         for key in keys {
-            let entry = entries.get(key)?;
+            let (handle, entry) = entries.lookup(key)?;
             let selected = self
                 .actions
                 .get(&entry.action)
                 .with_context(|| format!("uncaptured arte action {}", entry.action))?;
             let cost = u16::from(entry.rules.tp_cost);
-            let core = u16::try_from(entries.resolve(key)?)?;
+            let core = u16::try_from(handle)?;
             let special_guard = guard == Some(key);
             anyhow::ensure!(
                 !special_guard

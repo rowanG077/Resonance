@@ -2,6 +2,7 @@
 //! only references used by gameplay. History such as use counts, mastery, flags
 //! and discoveries can keep its keys even while their definitions are absent.
 use super::*;
+use crate::party::new_game_plus::carry_fields;
 use resonance_content::{grade::Benefit, input::ArteBinding};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -260,12 +261,7 @@ impl Party {
 impl Inactive {
     pub(in crate::party) fn carry_over(&self, selected: &BTreeSet<Benefit>) -> Self {
         let mut next = Self::default();
-        if selected.contains(&Benefit::Recipes) {
-            next.recipes.clone_from(&self.recipes);
-        }
-        if selected.contains(&Benefit::Figurines) {
-            next.figurines.clone_from(&self.figurines);
-        }
+        carry_fields!(selected, self => next, Recipes(recipes), Figurines(figurines));
         for (index, member) in &self.members {
             let mut benefits = selected.clone();
             if let Some(previous) = self.pending_recruits.get(&member.character) {
@@ -277,20 +273,11 @@ impl Inactive {
         }
         for (owner, saved) in &self.loadouts {
             let mut carried = Loadout::default();
-            if selected.contains(&Benefit::Tech) {
-                carried.techniques.clone_from(&saved.techniques);
-            }
-            if selected.contains(&Benefit::Titles) {
-                carried.title.clone_from(&saved.title);
-                carried.titles.clone_from(&saved.titles);
-            }
-            if selected.contains(&Benefit::ExSkills) {
-                carried.ex_gems = saved.ex_gems;
-                carried.ex_skills.clone_from(&saved.ex_skills);
-                carried
-                    .compound_ex_skills
-                    .clone_from(&saved.compound_ex_skills);
-            }
+            carry_fields!(selected, saved => carried,
+                Tech(techniques),
+                Titles(title, titles),
+                ExSkills(ex_gems, ex_skills, compound_ex_skills),
+            );
             if carried != Loadout::default() {
                 next.loadouts.insert(owner.clone(), carried);
             }

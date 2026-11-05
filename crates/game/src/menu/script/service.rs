@@ -20,14 +20,6 @@ const KIND: Type = variants! {
     Shop = 0, Crafting = 1, Blackjack = 2, Slots = 3,
 };
 
-const SUMMARY: Type = record!("game::service::Summary", kind: KIND, count, name: TEXT);
-
-const DIRECTIONS: Type = record! {
-    "game::service::Directions",
-    left: Bool, right: Bool, up: Bool, down: Bool, page_up: Bool, page_down: Bool,
-    skit: Bool,
-};
-
 pub(super) fn number(value: impl TryInto<i32>) -> Result<i32, String> {
     value
         .try_into()
@@ -41,10 +33,10 @@ impl<'a> Host<'a> {
 }
 
 menu_reads! {
-    service::summary() -> SUMMARY => |h, _, t| {
+    service::summary() => |h, t| {
         let (kind, count, name) = match h.service_view()? {
             ServiceView::Shop(s, _) => {
-                let name = s.resources.data.shop_text(&s.id).map_err(|e| e.to_string())?;
+                let name = s.resources.data.shop_text(&s.id).script()?;
                 (0, s.rows.len(), t.insert(name)?)
             }
             ServiceView::Crafting(c, _) => {
@@ -57,12 +49,13 @@ menu_reads! {
                 Game::Slots(_) => (3, 0, -1),
             },
         };
-        Ok(NativeResult::Values(vec![kind, number(count)?, name]))
+    } -> Summary {
+        kind: KIND, count = number(count)?, name: TEXT,
     };
 }
 
 menu_api! {
-    service::directions() -> DIRECTIONS => |h, _| {
+    service::directions() => |h| {
         let service = h.service_view()?;
         let directions = match service {
             ServiceView::Shop(s, _) => s.directions(h.input),
@@ -76,8 +69,12 @@ menu_api! {
         {
             h.menu.scripts.field_request = Request::Sampled;
         }
-        let mut keys = directions.map(i32::from).to_vec();
-        keys.push(h.input.pressed(Button::Skit).into());
-        Ok(NativeResult::Values(keys))
+    } -> Directions {
+        left: Bool = directions[0],
+        right: Bool = directions[1],
+        up: Bool = directions[2], down: Bool = directions[3],
+        page_up: Bool = directions[4],
+        page_down: Bool = directions[5],
+        skit: Bool = h.input.pressed(Button::Skit),
     };
 }

@@ -2,10 +2,9 @@
 #![cfg(feature = "test-support")]
 
 use anyhow::{Context, Result, bail};
-use common::{cooked, mod_library, original, request, write_mod};
+use common::{cooked, mod_library, original, request, technique, write_mod};
 use resonance_battle::{
     ActionId, ActionKey, ActorId, ArteScene, Battle, BattleFrame, BattlePhase, Cue, GuardKind,
-    TechniqueId,
 };
 use resonance_content::{
     action::{self, Execution, Release},
@@ -14,7 +13,6 @@ use resonance_content::{
     diagnostics::Diagnostics,
     items,
     library::Library,
-    preparation,
     resources::Key,
     sound, titles,
 };
@@ -30,11 +28,6 @@ mod common;
 
 fn character(id: u32) -> characters::Key {
     original(id)
-}
-
-fn technique(library: &Library, key: &arte::Key) -> Result<TechniqueId> {
-    let catalogue = library.catalogue::<arte::Entry>()?;
-    Ok(TechniqueId(catalogue.resolve(key)?.try_into()?))
 }
 
 fn add_fighter(root: &Path, template: &characters::Key) -> Result<characters::Key> {
@@ -105,7 +98,7 @@ fn copy_arte(
 }
 
 fn party(library: &Library, formation: Vec<characters::Key>) -> Result<(Arc<Resources>, Party)> {
-    let files = preparation::capture(library, &[], || false, Diagnostics::new(true))?;
+    let files = common::captured(library, &[])?;
     let resources = common::menu_resources(files)?;
     let mut party = Party::new(&resources.session, Default::default())?;
     for member in &formation {

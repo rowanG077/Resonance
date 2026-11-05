@@ -1,6 +1,6 @@
 //! Capture scripted effect sequences in a reusable renderer.
 
-fn main() -> anyhow::Result<()> {
+pub(crate) fn main() -> anyhow::Result<()> {
     use anyhow::Context as ContextExt;
     use std::{
         fs,

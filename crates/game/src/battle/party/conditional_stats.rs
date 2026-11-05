@@ -127,55 +127,40 @@ mod tests {
     #[ignore = "requires cooked menu/session metadata; CPU only"]
     fn active_recipes_project_without_changing_learned_history_or_saved_vitals()
     -> anyhow::Result<()> {
-        use crate::battle::party::Character;
-        use resonance_content::{menu_data::MenuData, session::SessionData};
+        use crate::battle::{
+            party::Character,
+            results::test_support::{Source, asset_root, native_member},
+        };
+        use resonance_content::{diagnostics::Diagnostics, library::Library};
         use resonance_events::party::Party;
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
-            });
-        let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
-        let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        let files =
-            resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
-        let menus = MenuData::load(&files)?;
-        let session = SessionData::load(&files)?;
-        let mut party = Party::new(&session, Default::default()).unwrap();
+        let library = Library::open(&asset_root("cooked"), &[])?;
+        let source = Source::load(&library, &Diagnostics::new(true))?;
+        let menus = source.menus.as_ref();
+        let session = source.session.as_ref();
+        let mut party = Party::new(session, Default::default())?;
+        let project_member =
+            |member: &resonance_events::party::Member| -> anyhow::Result<_> {
+                Ok(super::super::loadout(menus, member, session)?.battle_stats(
+                    &[2, 4, 5, 7],
+                    false,
+                    0,
+                ))
+            };
         for (character, skills, percent) in [
             (Character::Colette, [18, 21, 14, 0], 10),
             (Character::Zelos, [41, 1, 0, 0], 20),
             (Character::Kratos, [41, 1, 0, 0], 20),
         ] {
-            let library = files.library().unwrap();
-            let owner = library
-                .native_key::<resonance_content::characters::Entry>(character.index() as u32 + 1)?;
-            let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+            let index = native_member(&party, session, character.raw().into())?;
             let member = &mut party.members[index];
             member.ex_gems = [5; 4];
-            member.ex_skills = skills
-                .into_iter()
-                .map(|id| {
-                    if id == 0 {
-                        Ok(None)
-                    } else {
-                        Ok(Some(
-                            library.native_key::<resonance_content::ex_skills::Skill>(id)?,
-                        ))
-                    }
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-                .try_into()
-                .unwrap();
+            for (slot, id) in member.ex_skills.iter_mut().zip(skills) {
+                *slot = (id != 0).then(|| library.native_key(id)).transpose()?;
+            }
             member.compound_ex_skills.clear();
             let before = serde_json::to_value(&*member).unwrap();
-            let base = member.stats(&menus);
-            let projected = super::super::loadout(&menus, member, &session)?.battle_stats(
-                &[2, 4, 5, 7],
-                false,
-                0,
-            );
+            let base = member.stats(menus);
+            let projected = project_member(member)?;
             assert_eq!(
                 projected.slash,
                 i32::from(base.slash) * (100 + percent) / 100
@@ -186,32 +171,17 @@ mod tests {
             );
             assert_eq!(serde_json::to_value(&*member).unwrap(), before);
             member.hp = 0;
-            assert_eq!(
-                super::super::loadout(&menus, member, &session)?.battle_stats(
-                    &[2, 4, 5, 7],
-                    false,
-                    0
-                ),
-                projected
+            assert_eq!(project_member(member)?, projected);
+            member.compound_ex_skills.extend(
+                menus.ex_skills.characters[&member.character]
+                    .compounds
+                    .keys()
+                    .cloned(),
             );
-            member
-                .compound_ex_skills
-                .extend(menus.ex_skills.characters[&owner].compounds.keys().cloned());
-            assert_eq!(
-                super::super::loadout(&menus, member, &session)?.battle_stats(
-                    &[2, 4, 5, 7],
-                    false,
-                    0
-                ),
-                projected
-            );
+            assert_eq!(project_member(member)?, projected);
             member.ex_skills[0] = None;
-            let removed = super::super::loadout(&menus, member, &session)?.battle_stats(
-                &[2, 4, 5, 7],
-                false,
-                0,
-            );
-            let base = member.stats(&menus);
+            let removed = project_member(member)?;
+            let base = member.stats(menus);
             assert_eq!(removed.slash, i32::from(base.slash));
         }
         Ok(())

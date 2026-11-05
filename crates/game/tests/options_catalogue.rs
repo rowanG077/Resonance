@@ -1,5 +1,8 @@
 #[path = "common/action.rs"]
 mod action;
+#[macro_use]
+#[path = "common/steps.rs"]
+mod steps;
 mod common;
 use action::Action::{self, *};
 use anyhow::Result;
@@ -10,11 +13,7 @@ use resonance_content::{
 use resonance_game::menu::Menu;
 
 fn press(menu: &mut Menu, action: Action) -> Option<i16> {
-    let cue = menu.step(action.input());
-    for _ in 0..40 {
-        menu.step(Default::default());
-    }
-    cue
+    action::press_for(menu, action, 40)
 }
 #[test]
 #[ignore = "requires current options; metadata-only mods"]
@@ -48,29 +47,22 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
     menu.ui
         .set_instance("menu::customize_state::row", CUSTOMIZE_OPTIONS as i32);
     menu.ui.set_instance("menu::customize_state::defaults", 1);
-    press(&mut menu, Accept);
-    assert_eq!(menu.customize.draft.window, 2);
-    assert_eq!(menu.customize.draft.background, 3);
-    assert_eq!(menu.customize.draft.battle_rank, 1);
-    assert_eq!(menu.customize.draft.keymap, defaults.keymap);
-    assert_eq!(
-        menu.customize.draft.keymap.bindings[0],
-        settings.keymap.bindings[1]
+    use resonance_content::menu_data::COMBINED_BATTLES_OPTION;
+    run_steps!(|key| press(&mut menu, key);
+        [Accept] menu.customize.draft.window => 2;
+        [] menu.customize.draft.background => 3;
+        [] menu.customize.draft.battle_rank => 1;
+        [] menu.customize.draft.keymap => defaults.keymap;
+        [] menu.customize.draft.keymap.bindings[0] => settings.keymap.bindings[1];
+        [] menu.customize.draft.colors.menu => [2, 4, 6, 8];
+        [] menu.customize_data()?.document.option_description(COMBINED_BATTLES_OPTION)
+            => "Nearby enemies join.";
+        [Cancel] menu.ui.get("menu::customize_state::panel", 0) => -1;
+        [] menu.ui.get("menu::customize_state::yes", 1) => 0;
     );
-    assert_eq!(menu.customize.draft.colors.menu, [2, 4, 6, 8]);
+    let key = menu.customize.forget_confirmation_key().unwrap();
     assert_eq!(
-        menu.customize_data()?
-            .document
-            .option_description(resonance_content::menu_data::COMBINED_BATTLES_OPTION),
-        "Nearby enemies join."
-    );
-    press(&mut menu, Cancel);
-    assert_eq!(menu.ui.get("menu::customize_state::panel", 0), -1);
-    assert_eq!(menu.ui.get("menu::customize_state::yes", 1), 0);
-    assert_eq!(
-        menu.customize_data()?
-            .document
-            .confirmation(menu.customize.forget_confirmation_key().unwrap())?,
+        menu.customize_data()?.document.confirmation(key)?,
         "Forget both kinds?"
     );
     press(&mut menu, Cancel);

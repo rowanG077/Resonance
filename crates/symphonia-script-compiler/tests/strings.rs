@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::authored::{NativeDeclaration, Type};
+use symphonia_script::vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, Vm};
 use symphonia_script_compiler::{compile, format};
-use symphonia_script_vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, Vm};
 
 const TAKE: NativeDeclaration = NativeDeclaration {
     name: "native::take",

@@ -92,10 +92,9 @@ pub(super) fn install(
             for (&slot, model) in &art.models {
                 let field = 0x180 + 4 * usize::from(slot);
                 // Luna has an additional model on Steam.
-                if dol::u32(&package, field)? == 0 {
+                let Some(body) = crate::battle_enemy_media::member(&package, field)? else {
                     continue;
-                }
-                let body = member(&package, field)?;
+                };
                 count += super::model_textures(assets, output, body, model)?;
             }
         }
@@ -154,19 +153,6 @@ pub(super) fn install(
     Ok(count)
 }
 
-// The enemy's offset table mixes meshes and animations in no fixed file order.
 fn member(package: &[u8], field: usize) -> Result<&[u8]> {
-    let start = dol::u32(package, field)? as usize;
-    ensure!(
-        start >= 0x1e8 && start < package.len(),
-        "invalid enemy member"
-    );
-    let mut end = package.len();
-    for at in (0x18..0x1e8).step_by(4) {
-        let other = dol::u32(package, at)? as usize;
-        if other > start && other < end {
-            end = other;
-        }
-    }
-    Ok(&package[start..end])
+    crate::battle_enemy_media::member(package, field)?.context("invalid enemy member")
 }

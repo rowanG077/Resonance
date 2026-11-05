@@ -5,7 +5,6 @@ use crate::{
     resources::{Key, Resource},
 };
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub type FormationKey = Key<Formation>;
@@ -56,8 +55,7 @@ impl Resource for Pool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Pool {
     /// Order is significant for the same random draw.
     pub choices: Vec<runtime::WeightedFormation<FormationKey>>,
@@ -66,18 +64,7 @@ pub struct Pool {
 }
 
 /// How the initiating field symbol contributes to Presea's Hunter title.
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum Hunting {
     #[default]
     Model,
@@ -89,8 +76,7 @@ impl Pool {
         runtime::select(&self.choices, random)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Formation {
     pub actors: Vec<Actor>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -121,15 +107,13 @@ pub struct Formation {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub escape_restricted: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Reserve {
     pub enemy: EnemyKey,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct Actor {
     pub enemy: EnemyKey,
     #[serde(default = "one", skip_serializing_if = "is_one")]
@@ -146,9 +130,7 @@ pub struct Actor {
     pub texture_variant: u8,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub weapon_variant: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[i16; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
 fn one() -> u8 {

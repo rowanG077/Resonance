@@ -49,21 +49,6 @@ const ENGINE_ROOTS: &[&str] = &[
     Page::Rename.screen(),
 ];
 
-// The same service authorizes a stock command and any mod-owned alias.
-// Only these public editors have an automatic typed entry point.
-const EDITORS: &[(Service, Page)] = &[
-    (Service::Cooking, Page::Cooking),
-    (Service::Equip, Page::Equip),
-    (Service::ExSkills, Page::ExSkills),
-    (Service::Items, Page::Items),
-    (Service::Status, Page::Status),
-    (Service::Strategy, Page::Strategy),
-    (Service::Synopsis, Page::Synopsis),
-    (Service::System, Page::System),
-    (Service::Tech, Page::Tech),
-    (Service::Unison, Page::Unison),
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Caller {
     Engine,
@@ -110,7 +95,7 @@ impl Catalog {
             access != Service::Scene,
             "page operation unavailable on {key}"
         );
-        Ok(EDITORS
+        Ok(Page::EDITORS
             .iter()
             .find(|(service, _)| *service == access)
             .map(|(_, page)| *page))
@@ -216,7 +201,7 @@ impl Catalog {
         // Editor access always carries the editor contract, even on an alias.
         for (key, screen) in &catalog.screens {
             let editor = catalog.automatic_editor(key);
-            if let Some((access, _)) = EDITORS
+            if let Some((access, _)) = Page::EDITORS
                 .iter()
                 .find(|(_, page)| page.screen() == key.as_str())
             {
@@ -420,6 +405,12 @@ pub(super) mod tests {
         )
     }
 
+    pub(in super::super) fn main_screen(entries: &[(&str, &str)]) -> Result<crate::menu::Menu> {
+        let mut menu = crate::menu::Menu::new(Page::Main, None, false);
+        menu.install_scripts(Arc::new(prepare(&library(entries)?)?))?;
+        Ok(menu)
+    }
+
     pub(in super::super) fn prepare(library: &Library) -> Result<Catalog> {
         let mut snapshot = library.snapshot();
         menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
@@ -484,11 +475,24 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(super) fn rejected(files: &Library, reason: &str) {
-        for error in [check(files).unwrap_err(), prepare(files).unwrap_err()] {
-            let message = format!("{error:#}");
-            assert!(message.contains(reason), "{message}");
+    #[track_caller]
+    pub(in super::super) fn expect_error<T>(result: Result<T>, fragments: &[&str]) {
+        let Err(error) = result else {
+            panic!("expected failure containing {fragments:?}")
+        };
+        let message = format!("{error:#}");
+        for fragment in fragments {
+            assert!(
+                message.contains(*fragment),
+                "expected {fragment:?} in {message}"
+            );
         }
+    }
+
+    #[track_caller]
+    pub(super) fn rejected(files: &Library, reason: &str) {
+        expect_error(check(files), &[reason]);
+        expect_error(prepare(files), &[reason]);
     }
 
     #[test]
@@ -497,8 +501,7 @@ pub(super) mod tests {
         for root in ["menus/title", "menus/equip", "menus/manual"] {
             let mut files = stock_files();
             files.remove(&format!("{root}/screen.jsonc"));
-            let error = check(&menu_library(files)?).unwrap_err();
-            assert!(format!("{error:#}").contains(root), "{error:#}");
+            expect_error(check(&menu_library(files)?), &[root]);
         }
         let missing = r#"script menu;
             use game::ui;

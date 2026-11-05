@@ -40,7 +40,7 @@ fn show(h: &mut Host<'_>, screen: &NativeValue) -> Reply {
             if page == Page::Rename
                 && (h.menu.drafts().rename.character != member
                     || !h.menu.can_rename()
-                    || h.menu.rename_data.is_none())
+                    || h.menu.optional.rename_data.is_none())
             {
                 return Err("invalid name editor request".into());
             }
@@ -56,20 +56,20 @@ fn show(h: &mut Host<'_>, screen: &NativeValue) -> Reply {
 }
 
 menu_api! {
-    navigation::close() => |h, _| {
+    navigation::close() => |h| {
         h.require_update()?;
         h.require_page(h.menu.page() == Page::Main && h.menu.scripts.pending.is_none())?;
         h.menu.closed = true;
         Ok(DONE)
     };
-    navigation::show(screen: SCREEN) -> Bool => values |h, a| show(h, &a[0]);
-    navigation::back(mode: RETURN) => |h, a| {
+    navigation::show(screen: SCREEN) -> Bool => values |h| { show(h, screen) };
+    navigation::back(mode: RETURN) => |h| {
         h.require_update()?;
         h.require_plain_screen()?;
         if h.menu.scripts.pending.is_some() || h.menu.scripts.has_waiter() {
             return Err("cannot leave a pending operation with navigation::back".into());
         }
-        let arrival = a[0] == Return::Reopen as i32;
+        let arrival = mode == Return::Reopen as i32;
         // A directly mounted scene has no suspended caller to restore.
         let fallback = match h.access {
             Some(Page::Party | Page::Character) => Page::Main,
@@ -88,11 +88,11 @@ menu_api! {
         h.navigate(Transition::Back {
             fallback,
             arrival,
-            handoff: a[0] == Return::ForwardInput as i32,
+            handoff: mode == Return::ForwardInput as i32,
         })?;
         Ok(DONE)
     };
-    navigation::enter() => |h, _| {
+    navigation::enter() => |h| {
         h.require_update()?;
         h.require_page(
             matches!(h.menu.page(), Page::Main | Page::Character)
@@ -101,7 +101,7 @@ menu_api! {
         h.navigate(Transition::Enter)?;
         Ok(DONE)
     };
-    navigation::request(entry_index) -> Bool => |h, a| {
+    navigation::request(entry_index: usize) -> Bool => |h| {
         h.require_update()?;
         h.require_page(
             matches!(h.menu.page(), Page::Main | Page::Character)
@@ -109,7 +109,7 @@ menu_api! {
         )?;
         let key = h
             .menu
-            .main_entry_key(a[0] as usize)
+            .main_entry_key(entry_index)
             .ok_or("invalid main command index")?
             .clone();
         if !h.menu.link_enabled(&key, true) {
@@ -117,7 +117,7 @@ menu_api! {
         }
         // Validate the wearer before confirming any editor. Only the stock
         // destination waits for the header slide before opening.
-        match h.catalog.destination(&key).map_err(|e| e.to_string())? {
+        match h.catalog.destination(&key).script()? {
             Some(page) if !h.menu.prepare_destination(page) => return scalar(false),
             Some(page) if page.screen() == key.as_str() => h.menu.scripts.pending = Some(page),
             _ => h.navigate(Transition::Open {
@@ -127,10 +127,10 @@ menu_api! {
         }
         scalar(true)
     };
-    navigation::open_system(screen: SCREEN) -> Bool => values |h, a| {
+    navigation::open_system(screen: SCREEN) -> Bool => values |h| {
         h.require_update()?;
         h.require_page(h.menu.page() == Page::System && h.menu.scripts.pending.is_none())?;
-        let page = destination(&h.game_key(&a[0])?, &[
+        let page = destination(&h.game_key(screen)?, &[
             Page::Slots(Mode::Save), Page::Slots(Mode::Load), Page::Customize,
         ])?;
         if page == Page::Slots(Mode::Save) && !h.menu.at_save_point {

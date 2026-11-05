@@ -1,10 +1,5 @@
 //! Score sequencing with shared voices, a precise musical clock and two reverb buses.
-use crate::{
-    BLOCK_FRAMES, CONTROL_FRAMES,
-    data::{EventKind, Resources, Score},
-    music_voice::{Tables, Voice},
-    reverb::Studio,
-};
+use crate::{BLOCK_FRAMES, CONTROL_FRAMES, data::EventKind, music_voice::Voice, reverb::Studio};
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 mod kernel;
@@ -14,6 +9,13 @@ pub mod stream;
 
 /// Dry, auxiliary A and auxiliary B, each in unclipped stereo PCM units.
 pub type BusFrame = [[i32; 2]; 3];
+
+/// Accumulate without quantizing until all dry and effects buses have been mixed.
+pub(crate) fn add_frame(output: &mut BusFrame, input: BusFrame) {
+    for (out, sample) in output.iter_mut().flatten().zip(input.into_iter().flatten()) {
+        *out += sample;
+    }
+}
 
 /// Native polyphony limit, shared by music and sound effects.
 pub const VOICE_BUDGET: usize = 64;

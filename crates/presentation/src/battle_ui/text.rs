@@ -7,6 +7,21 @@ pub(super) fn fit_columns(label: &str, columns: usize) -> f32 {
     columns as f32 / label.chars().count().max(columns) as f32
 }
 
+/// HUD numerals use a fixed grid. Dialogue labels advance according to
+/// authored glyph width and always reserve half a cell for a space.
+#[derive(Clone, Copy)]
+pub(super) enum Advance {
+    Fixed(f32),
+    Dialogue(f32),
+    /// Truncate each scaled advance independently, including spaces.
+    Atlas(u32, u32),
+}
+impl From<f32> for Advance {
+    fn from(value: f32) -> Self {
+        Self::Fixed(value)
+    }
+}
+
 /// Stretch atlas glyphs with separate spacing and a vertical color gradient.
 #[expect(
     clippy::too_many_arguments,
@@ -18,21 +33,47 @@ pub(super) fn italic(
     label: &str,
     [x, y]: [f32; 2],
     [width, height]: [f32; 2],
-    advance: f32,
+    advance: impl Into<Advance>,
     skew: f32,
     colors: [[u8; 4]; 2],
 ) -> Result<()> {
-    for (column, character) in label.chars().enumerate().filter(|(_, ch)| *ch != ' ') {
+    let advance = advance.into();
+    let mut pen = x;
+    for (column, character) in label.chars().enumerate() {
+        if character == ' ' && !matches!(advance, Advance::Atlas(..)) {
+            if let Advance::Dialogue(width) = advance {
+                pen += (width / 2.).trunc();
+            }
+            continue;
+        }
         let glyph = font
             .glyphs
             .get(&character)
             .context("missing italic HUD glyph")?;
-        let [u, v, w, h] = glyph.rect.map(|value| value as f32);
-        let left = x + column as f32 * advance;
+        let left = match advance {
+            Advance::Fixed(width) => x + column as f32 * width,
+            Advance::Dialogue(width) => {
+                let left = pen;
+                pen += if resonance_content::font::uses_proportional_advance(character) {
+                    (glyph.advance as f32 * width / font.line_height as f32).trunc()
+                } else {
+                    width
+                };
+                left
+            }
+            Advance::Atlas(width, grid) => {
+                let left = pen;
+                pen += (glyph.advance * width / grid) as f32;
+                left
+            }
+        };
+        if character == ' ' {
+            continue;
+        }
         party::slanted_quad(
             batch,
             [left, y, left + width, y + height],
-            [u, v, u + w, v + h],
+            glyph_uv(glyph.rect),
             skew,
             [colors[0], colors[0], colors[1], colors[1]],
         );
@@ -44,20 +85,9 @@ pub(super) fn glyphs(
     batch: &mut Batch,
     font: &BitmapFont,
     text: &str,
-    position: [f32; 2],
-    size: [f32; 2],
-    color: [u8; 4],
-) -> Result<()> {
-    glyph_gradient(batch, font, text, position, size, [color; 2])
-}
-
-pub(super) fn glyph_gradient(
-    batch: &mut Batch,
-    font: &BitmapFont,
-    text: &str,
     [mut x, y]: [f32; 2],
     [width, height]: [f32; 2],
-    [top, bottom]: [[u8; 4]; 2],
+    color: [u8; 4],
 ) -> Result<()> {
     for character in text.chars() {
         if character != ' ' {
@@ -66,7 +96,7 @@ pub(super) fn glyph_gradient(
             let scale = (width / w).min(height / h);
             let rect = [x, y, x + w * scale, y + h * scale];
             let uv = [u, v, u + w, v + h];
-            party::slanted_quad(batch, rect, uv, 0., [top, top, bottom, bottom]);
+            batch.quad(rect, uv, hud_color(color));
         }
         x += width;
     }
@@ -129,20 +159,7 @@ mod tests {
 
     #[test]
     fn fixed_cells_preserve_the_bitmap_glyph_aspect() {
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 32,
-            height: 32,
-            line_height: 20,
-            glyphs: [(
-                '1',
-                resonance_content::font::Glyph {
-                    rect: [0, 0, 10, 20],
-                    advance: 10,
-                },
-            )]
-            .into(),
-        };
+        let font = fixtures::font("1", 32, 10, 20);
         let mut batch = Batch::default();
         glyphs(&mut batch, &font, "11", [0., 0.], [10., 10.], [128; 4]).unwrap();
         assert_eq!(batch.positions[1][0] - batch.positions[0][0], 5.);

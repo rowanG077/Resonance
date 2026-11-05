@@ -48,7 +48,7 @@ The [compiler](../crates/symphonia-script-compiler/src/compile.rs) records
 static dependencies. [Field preparation](../crates/game/src/authored.rs)
 checks assets, glyphs and entry arguments before activation.
 
-The [VM](../crates/symphonia-script-vm/src/native.rs) checks argument and
+The [VM](../crates/symphonia-script/src/vm/native.rs) checks argument and
 result layouts. Flatten records and arrays in declaration order. A tagged
 value starts with its discriminant, then the active payload, then zeroes
 to the widest payload. A message takes nine slots, one for its ID and
@@ -64,13 +64,13 @@ Keep working binaries and assembly outside the library. Ship readable
 have no representation in the original `.ssb` format.
 
 ```sh
-cargo run -p symphonia-script-tools -- scenario compile \
+cargo run -p resonance-script --bin symphonia-script -- scenario compile \
     local/steam-assets/fields/ossa-trail-0349/scenario.sym local/ossa.ssb \
     --assets local/steam-assets \
     --messages local/steam-assets/localization/french/fields/ossa-trail-0349/scenario.messages
-cargo run -p symphonia-script-tools -- scenario decompile local/ossa.ssb local/ossa.sym --assets local/steam-assets --utf8
-cargo run -p symphonia-script-tools -- scenario disassemble local/ossa.ssb local/ossa.ssasm
-cargo run -p symphonia-script-tools -- scenario assemble local/ossa.ssasm local/edited.ssb
+cargo run -p resonance-script --bin symphonia-script -- scenario decompile local/ossa.ssb local/ossa.sym --assets local/steam-assets --utf8
+cargo run -p resonance-script --bin symphonia-script -- scenario disassemble local/ossa.ssb local/ossa.ssasm
+cargo run -p resonance-script --bin symphonia-script -- scenario assemble local/ossa.ssasm local/edited.ssb
 ```
 
 For a localized source inside `--assets`, omitting `--messages` selects
@@ -86,8 +86,8 @@ The limits are 4 MiB of bytecode and 64 MiB of source or assembly.
 ## Verify the importer and runtime
 
 ```sh
-cargo run -p symphonia-script-tools --example verify_cooked_sources -- local/steam-assets
-cargo test -p symphonia-script -p symphonia-script-compiler -p symphonia-script-vm -p symphonia-script-tools -p resonance-events
+cargo run -p resonance-script --example verify_cooked_sources -- local/steam-assets
+cargo test -p symphonia-script -p symphonia-script-compiler -p resonance-script -p resonance-events
 RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" cargo test -p resonance-game --test classroom_script --test new_game_setup -- --ignored
 ```
 

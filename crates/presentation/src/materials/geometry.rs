@@ -32,14 +32,37 @@ impl<T: Send + Sync + 'static> Default for GeometryData<T> {
         })))
     }
 }
+impl<T> Data<T> {
+    fn replace_from(&mut self, start: usize, vertices: impl Iterator<Item = T>) {
+        static REVISION: AtomicU64 = AtomicU64::new(1);
+        self.vertices.truncate(start);
+        self.vertices.extend(vertices);
+        self.revision = REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+}
 impl<T: Copy + Send + Sync + 'static> GeometryData<T> {
     pub(crate) fn replace(&self, vertices: impl Iterator<Item = T>) {
-        static REVISION: AtomicU64 = AtomicU64::new(1);
-        let mut data = self.0.lock().unwrap();
-        data.vertices.clear();
-        data.vertices.extend(vertices);
-        data.revision = REVISION.fetch_add(1, Ordering::Relaxed);
+        self.0.lock().unwrap().replace_from(0, vertices);
     }
+
+    /// Keep a stable revision for identical packed draws without storing a
+    /// second copy of the source geometry. Only rewrite the changed suffix.
+    pub(crate) fn replace_if_changed(&self, vertices: impl Iterator<Item = T>)
+    where
+        T: PartialEq,
+    {
+        let mut data = self.0.lock().unwrap();
+        let mut incoming = vertices.peekable();
+        let prefix = data
+            .vertices
+            .iter()
+            .take_while(|v| incoming.next_if_eq(*v).is_some())
+            .count();
+        if prefix < data.vertices.len() || incoming.peek().is_some() {
+            data.replace_from(prefix, incoming);
+        }
+    }
+
     /// Append this draw's vertices to a frame stream, returning their range.
     pub(crate) fn append_to(&self, stream: &mut GeometryFrame<T>) -> std::ops::Range<u32> {
         let data = self.0.lock().unwrap();

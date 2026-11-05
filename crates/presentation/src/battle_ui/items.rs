@@ -22,19 +22,13 @@ pub(super) struct Scan {
     age: u32,
 }
 
-pub(super) fn layers(
-    art: &Art,
-    palette: &Palette,
-    materials: &mut Assets<Surface>,
-    mut load: impl FnMut(&resonance_content::font::UiTexture, bool, bool) -> Handle<Image>,
-) -> Vec<HudLayer> {
+pub(super) fn layers(art: &Art, palette: &mut Palette) -> Vec<HudLayer> {
     let mut definitions = vec![
-        palette.font.clone().at(Depth::Scan),
-        palette.main_font.clone().at(Depth::Scan),
+        palette.font.at(Depth::Scan, 0.),
+        palette.main_font.at(Depth::Scan, 0.),
     ];
     for (index, texture) in art.feedback.scan_icons.iter().enumerate() {
-        let image = load(&texture.texture, false, true);
-        let mut definition = LayerDefinition::hud(image, texture, Depth::Scan);
+        let mut definition = palette.hud(texture, Depth::Scan, true);
         // Later symbols cover earlier ones without overtaking the inspection text.
         definition.depth += (index + 1) as f32 / (art.feedback.scan_icons.len() + 1) as f32;
         // Element symbols stay crisp; the final weakness/resistance headings are smooth.
@@ -44,16 +38,9 @@ pub(super) fn layers(
             definition
         });
     }
-    definitions.push(palette.solid.clone().at(Depth::Scan));
-    definitions.push(
-        palette
-            .font
-            .clone()
-            .at(Depth::Scan)
-            .nearest()
-            .offset_depth(1.),
-    );
-    palette.layers(definitions, materials)
+    definitions.push(palette.solid.at(Depth::Scan, 0.));
+    definitions.push(palette.font.at(Depth::Scan, 1.).nearest());
+    definitions
 }
 
 fn inspection_target(frame: &BattleFrame, command: Option<&Frame>) -> Option<ActorId> {
@@ -231,17 +218,17 @@ impl Artwork {
     }
 
     #[cfg(test)]
-    pub(super) fn scan_batches(&self, frame: &BattleFrame) -> Result<[Batch; SCAN_LAYERS]> {
+    pub(super) fn scan_batches(&mut self, frame: &BattleFrame) -> Result<[Batch; SCAN_LAYERS]> {
         self.draw_scan(frame, self.scan, 0.)
     }
 
     fn draw_scan(
-        &self,
+        &mut self,
         frame: &BattleFrame,
         scan: Option<Scan>,
         fraction: f32,
     ) -> Result<[Batch; SCAN_LAYERS]> {
-        let mut batches = std::array::from_fn(|_| Batch::default());
+        let mut batches = std::array::from_fn(|i| self.ui.scan[i].begin());
         let Some(scan) = scan else {
             return Ok(batches);
         };
@@ -257,23 +244,16 @@ impl Artwork {
             .context("scan enemy name was not prepared")?
             .name;
         let [x, y, _, _] = scan_rect(scan, actor, fraction);
-        let mut left = x + 4.;
-        for character in name.chars() {
-            let glyph = self
-                .font
-                .glyphs
-                .get(&character)
-                .context("missing scan name glyph")?;
-            if character != ' ' {
-                let [u, v, width, height] = glyph.rect.map(|value| value as f32);
-                batches[1].quad(
-                    [left, y + 4., left + 16., y + 26.],
-                    [u, v, u + width, v + height],
-                    hud_color([128, 128, 128, 255]),
-                );
-            }
-            left += (glyph.advance * 15 / 24) as f32;
-        }
+        text::italic(
+            &mut batches[1],
+            &self.font,
+            name,
+            [x + 4., y + 4.],
+            [16., 22.],
+            text::Advance::Atlas(15, 24),
+            0.,
+            [[128, 128, 128, 255]; 2],
+        )?;
         for (row, caption) in [
             format!("{:5}/{}", actor.hp, actor.equipment.max_hp),
             format!("{:5}/{}", actor.tp, actor.equipment.max_tp),
@@ -351,8 +331,6 @@ impl Artwork {
         if let Some(scan) = scan {
             self.windows.render_battle_scan_panel(
                 scan_rect(scan, &frame.actors[scan.target.index()], time.feedback),
-                &self.font,
-                &self.dialogue,
                 &self.settings,
                 commands,
             )?;
@@ -368,10 +346,7 @@ impl Artwork {
                 &mut batches,
             )?;
         }
-        for (layer, batch) in self.ui.scan.iter_mut().zip(batches) {
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        layers::upload(&mut self.ui.scan, batches, commands)
     }
     pub fn item_notice_request(
         &mut self,
@@ -398,7 +373,7 @@ mod tests {
         let owner = ActorId::from_index(0)?;
         let first = ActorId::from_index(1)?;
         let second = ActorId::from_index(2)?;
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(1, 0);
         frame.targets = vec![Some(first), None, None];
         assert_eq!(inspection_target(&frame, None), None);
         frame.target_selector = Some(owner);
@@ -431,7 +406,7 @@ mod tests {
     fn scanned_target_adds_floating_vitals_without_an_elemental_panel() -> Result<()> {
         let font = fixtures::battle_font()?;
         let target = ActorId::from_index(0)?;
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(1, 0);
         let draw = |frame: &BattleFrame| -> Result<[Batch; SCAN_LAYERS]> {
             let mut batches = std::array::from_fn(|_| Batch::default());
             draw_inspection(
@@ -460,11 +435,7 @@ mod tests {
             "revealed HP and TP"
         );
         assert_eq!(scanned[INSPECTION_LINES].positions.len(), 24);
-        assert!(
-            scanned[..INSPECTION_LINES]
-                .iter()
-                .all(|batch| batch.indices.is_empty())
-        );
+        assert!(fixtures::blank(&scanned[..INSPECTION_LINES]));
         assert_eq!(
             scanned[INSPECTION_GLYPHS].positions[..8],
             unscanned[INSPECTION_GLYPHS].positions
@@ -482,7 +453,7 @@ mod tests {
             "callout follows the selected actor"
         );
         frame.actors[0].hp = 0;
-        assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+        assert!(fixtures::blank(&draw(&frame)?));
         Ok(())
     }
 }

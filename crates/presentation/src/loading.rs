@@ -487,80 +487,8 @@ impl BattlePending {
                 entry.setup, entry.options.field, entry.options.random_seed
             ),
             move |stop| {
-                let super::battle::Entry {
-                    mut snapshot,
-                    party,
-                    setup,
-                    options,
-                    data,
-                    menus,
-                    gameplay_random,
-                } = entry;
-                let mut cache = cache.lock().unwrap();
-                let entry_seed = options.random_seed;
-                let cancelled = || stop.load(Ordering::Relaxed);
-                let common = cache.common.get().and_then(|common| common.battle.clone());
-                let catalogue = match &common {
-                    Some(common) => common.audio.clone(),
-                    None => Arc::new(
-                        resonance_content::battle_audio::document::Catalogue::capture(
-                            &mut snapshot,
-                            &cancelled,
-                        )?,
-                    ),
-                };
-                let inputs = match &common {
-                    Some(common) => resonance_game::battle::encounter::Assets::capture_with_common(
-                        &mut snapshot,
-                        &menus,
-                        &data,
-                        &party,
-                        setup,
-                        diagnostics.clone(),
-                        &cancelled,
-                        common,
-                    )?,
-                    None => resonance_game::battle::encounter::Assets::capture(
-                        &mut snapshot,
-                        &menus,
-                        &data,
-                        &party,
-                        setup,
-                        diagnostics.clone(),
-                        &cancelled,
-                    )?,
-                };
-                let (mut assets, mut prepared, selected) =
-                    inputs.prepare_named(&menus, options, &catalogue)?;
-                let audio = super::battle_audio::Assets::capture_named(
-                    &catalogue,
-                    &selected,
-                    &mut snapshot,
-                    diagnostics.clone(),
-                    &mut cache.audio,
-                    &cancelled,
-                )?;
-                audio.install_defeat_voice_clocks(&mut prepared);
-                super::battle::capture_view_files(&mut snapshot)?;
-                assets.files = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
-                let catalogue = assets.catalogue.clone();
-                // View retains its diagnostic and skip policy for an invalid stage.
-                let scenery_models = if assets.stage.validate().is_ok() {
-                    resonance_game::battle::stage::Model::load(&assets.files, &assets.stage)?
-                } else {
-                    Default::default()
-                };
-                Ok(super::battle::Package {
-                    assets: Arc::new(assets),
-                    scenery_models,
-                    prepared,
-                    audio,
-                    party,
-                    menus,
-                    data,
-                    catalogue,
-                    gameplay_random,
-                    entry_seed,
+                entry.prepare(&mut cache.lock().unwrap(), diagnostics, &|| {
+                    stop.load(Ordering::Relaxed)
                 })
             },
         )

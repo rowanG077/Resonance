@@ -166,7 +166,7 @@ pub struct Common {
     pub scenes: BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>,
     pub rules: resonance_content::battle_rules::Captured,
     pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
-    pub actions: BTreeSet<resonance_content::action::Key>,
+    pub actions: super::resources::SelectedActions,
     extra_sounds: Selection,
     pub(super) effect_models: Arc<model::EffectCache>,
     pub(super) effect_programs: Arc<crate::battle::effect_program::cache::Cache>,
@@ -627,7 +627,7 @@ fn capture_actions(
     audio: &resonance_content::battle_audio::document::Catalogue,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<(BTreeSet<resonance_content::action::Key>, Selection)> {
+) -> Result<(super::resources::SelectedActions, Selection)> {
     let mut keys = snapshot
         .catalogue::<resonance_content::arte::document::Entry>()?
         .iter()
@@ -673,7 +673,7 @@ fn capture_actions(
             actions.insert(key);
         }
     }
-    Ok((actions, sounds))
+    Ok((snapshot.catalogue()?.select(actions)?, sounds))
 }
 fn capture_scenes(
     snapshot: &mut Snapshot,
@@ -955,15 +955,14 @@ mod tests {
                 diagnostics.clone(),
                 &|| false,
             )?;
-            let cached = Assets::capture_with_common(
+            let cached = Assets::capture(
                 &mut library.snapshot_with(&common.files)?,
                 menus,
                 &data,
                 &party,
-                setup.clone(),
+                Capture::Battle(setup.clone(), Some(&common)),
                 diagnostics.clone(),
                 &|| false,
-                &common,
             )?;
             assert_eq!(fresh.party_actors.len(), cached.party_actors.len());
             for (fresh, cached) in fresh.party_actors.iter().zip(&cached.party_actors) {
@@ -1084,15 +1083,14 @@ mod tests {
         assert_eq!(warmed.bodies.len(), 8);
         assert!(warmed.body(&last_owner, last_costume).is_none());
         setup.defeat = DefeatPolicy::ResumeEvent;
-        let mismatch = Assets::capture_with_common(
+        let mismatch = Assets::capture(
             &mut different.snapshot(),
             menus,
             &data,
             &party,
-            setup.clone(),
+            Capture::Battle(setup.clone(), Some(&common)),
             diagnostics.clone(),
             &|| false,
-            &common,
         )
         .err()
         .context("reused battle inputs from another mod namespace")?;
@@ -1104,15 +1102,14 @@ mod tests {
         party.members[lloyd_index].costume = default_costume.clone();
         party.formation = (1..=4).map(owner).collect::<Result<_>>()?;
         party.field_leader = party.formation.first().cloned();
-        let cached = Assets::capture_with_common(
+        let cached = Assets::capture(
             &mut different.snapshot_with(&warmed.files)?,
             menus,
             &data,
             &party,
-            setup.clone(),
+            Capture::Battle(setup.clone(), Some(&warmed)),
             tolerant.clone(),
             &|| false,
-            &warmed,
         )?;
         assert!(Arc::ptr_eq(
             &cached.authored_effects[&effect],
@@ -1120,15 +1117,14 @@ mod tests {
         ));
         party.formation = vec![last_owner.clone()];
         party.field_leader = Some(last_owner.clone());
-        let error = Assets::capture_with_common(
+        let error = Assets::capture(
             &mut different.snapshot_with(&warmed.files)?,
             menus,
             &data,
             &party,
-            setup,
+            Capture::Battle(setup, Some(&warmed)),
             tolerant,
             &|| false,
-            &warmed,
         )
         .err()
         .context("encounter prepared the deliberately corrupted party mesh")?;
@@ -1151,7 +1147,7 @@ mod tests {
         let warmed = Common::capture(&mut different.snapshot(), &Diagnostics::default(), &|| {
             false
         })?;
-        assert!(!warmed.actions.contains(action));
+        assert!(warmed.actions.get(action).is_err());
         assert!(warmed.body(&lloyd, &default_costume).is_some());
         assert!(
             warmed

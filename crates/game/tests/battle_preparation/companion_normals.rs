@@ -1,5 +1,4 @@
 use super::*;
-use crate::prepare_party_fixture;
 use resonance_battle::{Activity, ControlInput, Cue, NormalAttack};
 
 #[test]
@@ -35,32 +34,30 @@ fn companion_tactics_follow_a_custom_owner_profile() -> Result<()> {
 #[test]
 #[ignore = "requires current party and weapon publications; no devices"]
 fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
-    let (files, session, menu) = super::installed_session()?;
+    let fixture = ColdEncounter::load()?;
+    let files = &fixture.files;
     let weapons = [135, 159, 175, 190, 205, 228, 242, 258, 228];
-    let mut party = resonance_events::party::Party::new(&session, Default::default())
-        .map_err(anyhow::Error::msg)?;
+    let mut party = Party::new(&fixture.session, Default::default())?;
     let mut missed_contacts = Vec::new();
     for character in 1..=9 {
         let index = usize::from(character - 1);
         let name = format!("{:?}", battle::party::Character::try_from(character)?);
-        let key = native_key::<resonance_content::characters::Entry>(&files, u32::from(character))?;
+        let key = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
         party.formation = vec![key.clone()];
         party.field_leader = Some(key.clone());
         party.settings.battle_controls[0] = 0;
         let member_index = party.member_index(&key).map_err(anyhow::Error::msg)?;
         let member = &mut party.members[member_index];
         member.equipment = Default::default();
-        member.equipment[0] = Some(native_key::<resonance_content::items::Entry>(
-            &files,
-            weapons[index],
-        )?);
+        member.equipment[0] = Some(native_key(files, weapons[index])?);
         member.ex_skills = Default::default();
         member.compound_ex_skills.clear();
         member.hp = 1;
         member.tp = 0;
-        let prepared_owner = prepare_party_fixture(&files, &menu, &party, vec![party_setup(1)])
-            .with_context(|| format!("prepare {name} normal timing owner"))?
-            .remove(0);
+        let prepared_owner =
+            prepare_party_fixture(files, &fixture.menus, &party, vec![party_setup(1)])
+                .with_context(|| format!("prepare {name} normal timing owner"))?
+                .remove(0);
         let (mut owner, model) = (prepared_owner.actor, prepared_owner.model.unwrap());
         owner.hp = owner.equipment.max_hp;
         owner.movement.direction = [0., 0., 1.];
@@ -71,9 +68,9 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             owner.equipment.base_element = Some(resonance_battle::Element::Fire);
         }
         let (bindings, control) =
-            super::normal_attack::resources(&files, &party.members[member_index], &model)?;
+            super::normal_attack::resources(files, &party.members[member_index], &model)?;
         // Contacts require a recipient with complete reaction resources.
-        let enemy = prepare_enemy_fixture(&files, 36, 0, 2)?;
+        let enemy = prepare_enemy_fixture(files, 36, 0, 2)?;
         let mut target = enemy.actor;
         target.position = [0., 0., 100.];
         target.hp = 10000;
@@ -169,9 +166,7 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             let mut card_changes = Vec::new();
             let mut input = request(ids[0], ActionKey(selection), ids[1]);
             for update in 0..180 {
-                let mut frame = active.step(std::mem::take(&mut input))?;
-                let clock = frame.clock;
-                active.advance_models(&mut frame, clock, true)?;
+                let frame = step_and_animate(&mut active, std::mem::take(&mut input), true)?;
                 for cue in &frame.cues {
                     match cue {
                         Cue::Voice { .. } => voiced = true,

@@ -1,22 +1,18 @@
 //! Named figurine records with lazily prepared preview models.
 use crate::model_preview::Key as PreviewKey;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub const FIGURINE_COUNT: usize = 288;
 pub const BINDINGS: &str = "bindings/figurines.jsonc";
 pub type Key = crate::resources::Key<Figurine>;
 impl crate::resources::Resource for Figurine {
-    const FAMILY: &'static str = "figurine";
-    const ROOT: &'static str = "figurines";
-    const ENTRY: &'static str = "figurine.jsonc";
+    resource_paths!("figurine", "figurines");
     fn validate(&self) -> Result<()> {
         ensure!(!self.name.is_empty(), "empty figurine name");
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Labels {
     pub title: String,
 }
@@ -25,8 +21,7 @@ pub struct FigurineBook {
     pub labels: Arc<Labels>,
     pub records: crate::resources::Catalogue<Figurine>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Figurine<P = PreviewKey> {
     pub number: u16,
     pub name: String,
@@ -46,15 +41,10 @@ pub fn capture(
     snapshot: &mut crate::library::Snapshot,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
-    snapshot.read(
+    crate::model_preview::document::capture_catalogue::<Figurine>(
+        snapshot,
         crate::menu_data::FIGURINES_PATH,
-        crate::preparation::JSON_LIMIT,
-    )?;
-    let entries = snapshot.catalogue::<Figurine>()?.clone();
-    for (key, entry) in entries.iter() {
-        ensure!(!cancelled(), "figurine catalogue capture cancelled");
-        snapshot.resource(key)?;
-        snapshot.resource(&entry.preview)?;
-    }
-    Ok(())
+        |entry| &entry.preview,
+        cancelled,
+    )
 }

@@ -1,7 +1,7 @@
 //! Victory motion packages and regional group-voice descriptors.
 //! Selection and native playback are owned by the game and battle runtimes.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub mod document;
 
@@ -9,8 +9,7 @@ pub const GROUP_COUNT: u8 = 54;
 pub const LINEUPS: &str = "battle/victory/lineups.jsonc";
 
 /// Ground-plane [x, z] positions in foreground order, followed by spectators.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Lineups {
     pub two: [[f32; 2]; 4],
     pub three: [[f32; 2]; 4],
@@ -57,14 +56,12 @@ pub struct Ordinary {
     pub unsupported_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(omit_none, snake_case, Copy, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub enum Event<Voice = crate::battle_voice::Sound, Effect = crate::battle_voice::Sound> {
     Pose {
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         start: f32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         end: Option<f32>,
         rate: f32,
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -98,7 +95,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Group {
     pub id: u8,
     /// Playback anchor for the group's recording, which can include several speakers.
@@ -113,18 +110,7 @@ pub struct Group {
 }
 
 /// A condition can require a fallen companion independently of the roster check.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum Availability {
     AllActive,
     #[default]
@@ -133,17 +119,13 @@ pub enum Availability {
 }
 
 /// Eligibility and timing of ordinary dialogue exchanges.
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default, PartialEq, Eq)]
 pub struct Requirements {
     /// All of these tests must pass before the exchange can be drawn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_story: Option<u32>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub availability: Availability,
@@ -154,7 +136,7 @@ pub struct Requirements {
     pub exchange_sort: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SelectionRule {
     Encounter {
@@ -167,9 +149,7 @@ pub enum SelectionRule {
     },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 pub struct RandomGate {
     pub mask: u16,
     pub accepted: u16,
@@ -290,7 +270,7 @@ mod selection_tests {
 
 /// Independent victory checks. Affection ranks are zero-based, with Lloyd's
 /// closest companion at rank zero.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
     Flawless,

@@ -1,5 +1,5 @@
 //! Attachment matrices and their root placements publish in separate phases.
-use super::Trace;
+use super::{Observation, Trace};
 use anyhow::{Context as ContextExt, Result, ensure};
 use serde_json::Value;
 
@@ -30,31 +30,20 @@ pub(super) fn canonicalize(
             previous["presentation_tick"]
                 .as_u64()
                 .and_then(|tick| tick.checked_add(1))
-                == Some(
-                    current_observation["presentation_tick"]
-                        .as_u64()
-                        .context("missing attachment admission clock")?
-                ),
+                == Some(current_observation.uint("presentation_tick")?),
             "attachment admission root is not the preceding observation"
         );
         previous
     } else {
         &source.frames[frame - 1]
     };
-    let actor = model["attachment"]["actor"]
-        .as_u64()
-        .context("bone attachment has no actor")?;
+    let actor = model["attachment"].uint("actor")?;
     let root = |observation: &Value| -> Result<([f64; 3], f64)> {
-        let parent = observation["actors"]
-            .as_array()
-            .context("missing attachment actor observations")?
-            .iter()
-            .find(|parent| parent["actor"].as_u64() == Some(actor))
+        let parent = observation
+            .actor(actor)
             .context("bone attachment actor was not observed")?;
         let position: [f64; 3] = serde_json::from_value(parent["position"].clone())?;
-        let heading = parent["heading"]
-            .as_f64()
-            .context("missing attachment actor heading")?;
+        let heading = parent.number("heading")?;
         ensure!(
             position.iter().all(|value| value.is_finite()) && heading.is_finite(),
             "invalid attachment actor placement"
@@ -114,9 +103,8 @@ fn retained_parent(
     );
     ensure!(relation["joint"].is_u64(), "missing retained model joint");
     let parent = |index: usize| -> Result<Option<&Value>> {
-        let mut matches = source.frames[index]["effect_models"]
-            .as_array()
-            .context("missing retained model observations")?
+        let mut matches = source.frames[index]
+            .rows("effect_models")?
             .iter()
             .filter(|value| key_matches(&relation["parent"], value));
         let first = matches.next();
@@ -207,12 +195,8 @@ fn transitioned_joint(
         current["clip"] != previous["clip"] && entry["outgoing"]["clip"] == previous["clip"],
         "joint publication lacks its outgoing controller transition"
     );
-    let plans = source.setup["observer"]["model_joints"]
-        .as_array()
-        .context("missing joint observation plan")?;
-    let mut plans = plans
-        .iter()
-        .filter(|plan| plan["bank"] == relation["child"]["bank"]);
+    let plans = source.setup["observer"].rows("model_joints")?;
+    let mut plans = select!(plans, bank = relation["child"]["bank"]);
     let plan = plans.next().context("missing bound joint scene")?;
     ensure!(plans.next().is_none(), "ambiguous bound joint scene");
     let scene_evidence = Evidence::parse(&plan["scene"])?;
@@ -237,11 +221,11 @@ fn transitioned_joint(
         .as_ref()
         .and_then(|art| art.models.get(&model))
         .context("missing joint model slot")?;
-    let mut joints = plan["joints"]
-        .as_array()
-        .context("missing bound joints")?
-        .iter()
-        .filter(|joint| joint["model"] == model && joint["joint"] == relation["joint"]);
+    let mut joints = select!(
+        plan.rows("joints")?,
+        model = model,
+        joint = relation["joint"]
+    );
     let bone = joints.next().context("missing bound joint")?["bone"]
         .as_u64()
         .and_then(|value| u16::try_from(value).ok())
@@ -258,9 +242,7 @@ fn transitioned_joint(
         })
     });
     let pose = |controller: &Value| -> Result<[f64; 12]> {
-        let clip = controller["clip"]
-            .as_u64()
-            .context("missing joint controller clip")?;
+        let clip = controller.uint("clip")?;
         // Gameplay attachments consume the primary contact rig. Outline clips
         // may use a different GLB to bind their differently named joints.
         let clip = definition
@@ -273,9 +255,7 @@ fn transitioned_joint(
             .find(|candidate| u64::from(candidate.resource_slot) == clip)
             .context("missing joint controller motion")?;
         let motion = clip.read_for_skeleton(&scene_evidence, &definition.rig.skeleton)?;
-        let frame = controller["frame"]
-            .as_f64()
-            .context("missing joint controller frame")? as f32;
+        let frame = controller.number("frame")? as f32;
         let matrix = multiply(
             root,
             definition
@@ -297,9 +277,8 @@ fn transitioned_joint(
         relation["parent"]["bank"] == effects_evidence.source_digest()?,
         "joint controller effect bank changed"
     );
-    let parent_age = source.frames[frame]["particles"]
-        .as_array()
-        .context("missing joint parent particles")?
+    let parent_age = source.frames[frame]
+        .rows("particles")?
         .iter()
         .find(|particle| particle["id"] == relation["parent_particle"])
         .and_then(|particle| particle["age"].as_u64())
@@ -358,17 +337,13 @@ fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<b
     let Some(parent_id) = relation["parent_particle"].as_u64() else {
         return Ok(false);
     };
-    let particles = observation["particles"]
-        .as_array()
-        .context("missing retained birth particles")?;
+    let particles = observation.rows("particles")?;
     let mut child_world = None;
     for (id, key) in [
         (child_id, &relation["child"]),
         (parent_id, &relation["parent"]),
     ] {
-        let mut matches = particles
-            .iter()
-            .filter(|particle| particle["id"].as_u64() == Some(id));
+        let mut matches = select!(particles, id);
         let particle = matches
             .next()
             .context("retained birth particle was not observed")?;
@@ -389,14 +364,13 @@ fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<b
             .as_array()
             .context("missing preceding retained birth particles")?
             .iter()
-            .any(|previous| previous["id"].as_u64() == Some(id) && previous["initialized"] == true)
+            .any(|previous| observes!(previous, id, initialized = true))
         {
             return Ok(false);
         }
         if id == child_id {
-            let child = observation["effect_models"]
-                .as_array()
-                .context("missing retained child")?
+            let child = observation
+                .rows("effect_models")?
                 .iter()
                 .find(|child| {
                     ["owner", "bank", "member", "ordinal"]

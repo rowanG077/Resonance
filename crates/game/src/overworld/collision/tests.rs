@@ -13,16 +13,12 @@ pub(crate) fn rectangle(
     max: [f32; 2],
     height: f32,
 ) -> CollisionGroup {
-    CollisionGroup {
-        surface: surface.index() as u32,
-        vertices: vec![
-            [min[0], min[1], height],
-            [max[0], min[1], height],
-            [max[0], max[1], height],
-            [min[0], max[1], height],
-        ],
-        triangles: vec![[0, 1, 2], [0, 2, 3]],
-    }
+    crate::field::tests::flat_floor(
+        surface.index() as u32,
+        [min[0], max[0]],
+        [min[1], max[1]],
+        height,
+    )
 }
 fn query<'a>(
     groups: &[CollisionGroup],

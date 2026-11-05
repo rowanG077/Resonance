@@ -13,21 +13,18 @@ use crate::{
     sound,
 };
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PATH: &str = "battle/audio.jsonc";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct SceneMix {
     pub music_percent: u8,
     pub fade_ms: u16,
     pub other_voice_percent: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speech_rates: Vec<Speech>,
@@ -42,7 +39,6 @@ pub struct Definition {
     pub reverbs: Option<[[f32; 5]; 2]>,
     pub effect_spatial: [f32; 5],
     pub voice_spatial: [f32; 5],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_mix: Option<SceneMix>,
 }
 pub struct Catalogue {

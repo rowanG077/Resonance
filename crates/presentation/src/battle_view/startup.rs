@@ -167,20 +167,17 @@ impl Warm {
         let body = matches!(kind, CommonModelKind::Body | CommonModelKind::Wings);
         let particle = matches!(kind, CommonModelKind::Particle);
         for (lit, weapon) in styles {
-            for (slot, surface) in surface_recipes_from_views(
-                &part.spec,
-                part.materials
-                    .iter()
-                    .map(|material| material.sampled.clone()),
-                &self.toon,
-                lit,
-                weapon,
-                additive,
-                &[],
-            )
-            .into_iter()
-            .enumerate()
+            for (slot, (material, views)) in part.spec.materials.iter().zip(&part.views).enumerate()
             {
+                let surface = model_surface(
+                    &part.spec,
+                    material,
+                    views.clone(),
+                    lit.then_some(&self.toon),
+                    weapon,
+                    additive,
+                    [0.; 4],
+                );
                 if particle {
                     recipes[slot].extend(
                         self.styles

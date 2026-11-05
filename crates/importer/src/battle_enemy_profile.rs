@@ -10,18 +10,6 @@ use resonance_content::{
     battle_voice::{Sound, Voices},
 };
 
-fn float(b: &[u8], at: usize) -> Result<f32> {
-    let value = f32::from_le_bytes(b[at..at + 4].try_into()?);
-    ensure!(
-        value.is_finite(),
-        "non-finite native actor profile at {at:#x}"
-    );
-    Ok(value)
-}
-fn vector(b: &[u8], at: usize) -> Result<[f32; 3]> {
-    Ok([float(b, at)?, float(b, at + 4)?, float(b, at + 8)?])
-}
-
 fn conditions(mut flags: u64, immunity: bool) -> Result<ConditionSet> {
     use Condition::*;
     let mut result = ConditionSet::EMPTY;
@@ -190,6 +178,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
     let b = data
         .first_chunk::<512>()
         .context("truncated Steam actor profile")?;
+    let values = crate::le::Floats(b, "native actor profile");
     let half = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let signed = |at| half(at) as i16;
     let party = nodes.is_none();
@@ -207,7 +196,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
         } else {
             node(b[0x9f])?
         },
-        offset: vector(b, 0x6c)?,
+        offset: values.vector(0x6c)?,
     };
     ensure!(!party || b[0x51] == 0, "unsupported party target anchor");
     let target = if b[0x51] == 0 {
@@ -215,7 +204,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
     } else {
         let joint = HeadAnchor {
             bone: node(b[0x51])?,
-            offset: vector(b, 0x78)?,
+            offset: values.vector(0x78)?,
         };
         if joint == head {
             TargetAnchor::Reference(TargetOrigin::Head)
@@ -264,9 +253,9 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
     let body = half(0xb8);
     let color: [u8; 4] = b[0x114..0x118].try_into()?;
     let shadow = (color[3] != 0 && (party || flags & 8 == 0))
-        .then(|| float(b, 0x88).map(|scale| Shadow { scale, color }))
+        .then(|| values.get(0x88).map(|scale| Shadow { scale, color }))
         .transpose()?;
-    let rate = float(b, 0xa0)?;
+    let rate = values.get(0xa0)?;
     let scaled_frame = |at: usize| -> Result<f32> {
         let frame = f32::from(b[at]) * rate;
         ensure!(
@@ -279,8 +268,8 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
         body: ProfileBody {
             marker_radii: Default::default(),
             sole_points: Default::default(),
-            walk_speed: float(b, 0x20)?,
-            run_speed: float(b, 0x24)?,
+            walk_speed: values.get(0x20)?,
+            run_speed: values.get(0x24)?,
             turn_ticks: b[0x2c],
             idle_ticks: b[0x94],
             idle_variation: b[0x95],
@@ -330,12 +319,12 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
                 launch_on_release: body & 0x80 != 0,
             }),
             armor: b[0x127],
-            center_offset: vector(b, 0x60)?,
+            center_offset: values.vector(0x60)?,
             target_anchor: target,
             head_anchor: head,
-            model_scale: float(b, 0x84)?,
+            model_scale: values.get(0x84)?,
             shadow,
-            effect_scale: float(b, 0x8c)?,
+            effect_scale: values.get(0x8c)?,
             passive_effects: std::iter::once((half(0xc2), b[0xc4]))
                 .chain((0..6).map(|slot| (u16::from(b[0xc6 + slot]), b[0xcc + slot])))
                 .filter(|(interval, _)| *interval != 0)
@@ -360,10 +349,10 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
             aerial_guard_motion: None,
             death_motion: b[0x9c],
             overlimit_bone,
-            overlimit_scale: float(b, 0xb4)?,
+            overlimit_scale: values.get(0xb4)?,
             overlimit_gain: b[0xb1],
             initial_overlimit: signed(0xb2),
-            ground_offset: float(b, 0x90)?,
+            ground_offset: values.get(0x90)?,
             casting: Casting {
                 base_ticks: signed(0x56),
                 chant_once: b[0x30] & 4 != 0,

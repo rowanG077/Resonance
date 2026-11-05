@@ -1,7 +1,6 @@
 use super::*;
 use serde_json::Value;
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Document {
     pub names: Value,
     pub field_locations: BTreeMap<crate::field::document::Key, crate::overworld::landmarks::Key>,

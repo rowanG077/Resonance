@@ -54,7 +54,7 @@ fn landmark_session(details: &str, direction: u8) -> Result<Session> {
         fs::write(root.join("scripts/camp.sym"), CAMP)?;
         Ok(())
     })?;
-    let initial = start_in(landmarks, vec![], &library)?;
+    let initial = start_in(landmarks, &library)?;
     let package = package::test_prepared(&initial.assets)?;
     let mut snapshot = library.metadata_snapshot()?;
     let mut sources = resonance_script_content::modules();
@@ -84,14 +84,14 @@ fn landmark_session(details: &str, direction: u8) -> Result<Session> {
 fn landmark_receives_its_typed_reply_only_on_the_next_event_tick() -> Result<()> {
     let mut scene = landmark_session(DETAILS, 3)?;
     scene.step(Input::default())?;
-    let operation = scene.menu_caller.as_ref().unwrap().operation.clone();
+    let operation = scene.menus.caller.as_ref().unwrap().operation.clone();
     assert!(!scene.menu.as_ref().unwrap().at_save_point);
     assert!(scene.checkpoint().is_err());
     let prepared = package::test_prepared(&scene.assets)?;
     assert!(scene.change_language(&prepared).is_err());
 
     let mut cancelled = scene.fork_for_prediction(&mut Default::default());
-    cancelled.menu_caller.as_ref().unwrap().operation.cancel();
+    cancelled.menus.caller.as_ref().unwrap().operation.cancel();
     cancelled.step(Input::default())?;
     assert!(cancelled.menu.is_none() && cancelled.player_has_control());
     cancelled.step(Input::default())?;
@@ -102,7 +102,7 @@ fn landmark_receives_its_typed_reply_only_on_the_next_event_tick() -> Result<()>
     for world in [&mut predicted, &mut scene] {
         assert!(operation.is_pending());
         world.step(Input::default())?;
-        assert!(world.menu.is_none() && world.menu_caller.is_none());
+        assert!(world.menu.is_none() && world.menus.caller.is_none());
         assert_eq!(world.events.tick(), tick);
         assert!(!world.player_has_control());
         assert!(!world.events.world.event_flags.contains(&42));
@@ -123,7 +123,7 @@ fn landmark_menu_faults_retire_the_task_without_choosing_zero() -> Result<()> {
     assert!(missing.player_has_control());
 
     scene.step(Input::default())?;
-    let operation = scene.menu_caller.as_ref().unwrap().operation.clone();
+    let operation = scene.menus.caller.as_ref().unwrap().operation.clone();
     let mut broken = scene.fork_for_prediction(&mut Default::default());
     broken.menu.as_mut().unwrap().recover_render_failure();
     broken.step(Input::default())?;

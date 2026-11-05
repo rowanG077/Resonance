@@ -3,10 +3,7 @@ pub mod document;
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 
-#[derive(
-    Debug, Default, Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct Selection {
     pub sounds: BTreeSet<crate::sound::Key>,
     pub streams: BTreeSet<crate::sound::Key>,

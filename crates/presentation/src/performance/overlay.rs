@@ -38,7 +38,7 @@ pub(super) fn setup(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        pixels(&monitor, resonance_playback::Speed::Normal),
+        pixels(&monitor, resonance_audio::playback::Speed::Normal),
         TextureFormat::Rgba8UnormSrgb,
         default(),
     );
@@ -105,7 +105,7 @@ pub(super) fn update(
     }
 }
 
-fn pixels(monitor: &Monitor, speed: resonance_playback::Speed) -> Vec<u8> {
+fn pixels(monitor: &Monitor, speed: resonance_audio::playback::Speed) -> Vec<u8> {
     let mut rgba = [12, 17, 25, 235].repeat((WIDTH * HEIGHT) as usize);
     let mut lines = vec!["PERFORMANCE".to_owned()];
     if let Some(s) = monitor.history.summary() {
@@ -250,7 +250,7 @@ mod tests {
                 app_ms: 3.2,
             });
         }
-        let rgba = pixels(&monitor, resonance_playback::Speed::Tenth);
+        let rgba = pixels(&monitor, resonance_audio::playback::Speed::Tenth);
         assert!(
             rgba.as_chunks::<4>().0.contains(&[255, 99, 109, 255]),
             "graph should identify stalls"

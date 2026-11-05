@@ -276,10 +276,8 @@ mod tests {
     #[test]
     #[ignore = "requires current stored battle scenes; metadata only"]
     fn stored_scene_weapon_controls_preserve_disabled_and_signed_scroll_channels() -> Result<()> {
-        use resonance_content::{battle_scene::document, library::Library};
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let mut snapshot = Library::open(std::path::Path::new(&root), &[])?.snapshot();
+        use resonance_content::battle_scene::document;
+        let mut snapshot = crate::battle::results::test_support::installed_assets()?.snapshot();
         // Equipment and enemy controls are compared with both native sources
         // in import. These four scene-owned weapons complete that corpus.
         for (mapping, id) in [

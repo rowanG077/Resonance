@@ -9,7 +9,6 @@ test-support = ["resonance-battle/test-support", "resonance-content/test-support
 [dependencies]
 symphonia-constants.workspace = true
 resonance-battle.workspace = true
-resonance-simulation-memory.workspace = true
 serde.workspace = true
 anyhow.workspace = true
 sha2.workspace = true
@@ -18,7 +17,6 @@ resonance-events.workspace = true
 resonance-content.workspace = true
 resonance-script-content.workspace = true
 symphonia-script.workspace = true
-symphonia-script-vm.workspace = true
 symphonia-script-compiler.workspace = true
 serde_json.workspace = true
 

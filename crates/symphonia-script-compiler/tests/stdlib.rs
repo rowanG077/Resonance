@@ -1,10 +1,10 @@
 use std::{collections::BTreeMap, sync::Arc};
+use symphonia_script::vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, TextStore, Vm};
 use symphonia_script::{
     authored::{NativeDeclaration, Type},
     stdlib::TEXT,
 };
 use symphonia_script_compiler::{compile, native_reference};
-use symphonia_script_vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, TextStore, Vm};
 
 fn program(source: &str, natives: &[NativeDeclaration]) -> Vm {
     let sources = BTreeMap::from([("script".into(), source.into())]);

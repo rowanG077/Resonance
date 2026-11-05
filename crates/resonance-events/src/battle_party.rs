@@ -1,7 +1,7 @@
 //! Optional relaxation of active-lineup checks in field events.
 use crate::native::NativeHost;
+use symphonia_script::vm::{Memory, NativeResult, NativeValue};
 use symphonia_script::{NativeCall, Op, Program};
-use symphonia_script_vm::{Memory, NativeResult, NativeValue};
 
 // Host extension, outside the field script's native service catalogue.
 pub(crate) const BATTLE_PARTY_CHECK: u8 = 0xf5;
@@ -50,7 +50,7 @@ mod tests {
     };
     use std::sync::Arc;
     use symphonia_script::Width;
-    use symphonia_script_vm::NativeAssetResolver;
+    use symphonia_script::vm::NativeAssetResolver;
 
     #[test]
     fn flexible_battle_party_relaxes_only_reserve_checks() {

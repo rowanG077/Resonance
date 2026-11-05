@@ -1,55 +1,22 @@
 use super::*;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Element {
-    Water,
-    Wind,
-    Fire,
-    Earth,
-    Lightning,
-    Ice,
-    Light,
-    Darkness,
-}
-impl Element {
-    pub const ALL: [Self; 8] = [
-        Self::Water,
-        Self::Wind,
-        Self::Fire,
-        Self::Earth,
-        Self::Lightning,
-        Self::Ice,
-        Self::Light,
-        Self::Darkness,
-    ];
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Element {
+        Water,
+        Wind,
+        Fire,
+        Earth,
+        Lightning,
+        Ice,
+        Light,
+        Darkness,
+    }
 }
 
 /// Ailment groups applied or prevented by equipment.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EquipmentAilment {
     Poison,
     Stun,
@@ -61,20 +28,7 @@ pub enum EquipmentAilment {
     PhysicalAilments,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TpDiscount {
     #[default]
     None,
@@ -122,18 +76,14 @@ impl TpDiscount {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum EquipmentRescue {
     Chance,
     Consumable,
 }
 
 /// The doll starts with one gem of each level, in ascending slot order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct FormExSkills {
     pub name: String,
     pub initial: [crate::ex_skills::Key; 4],
@@ -141,8 +91,7 @@ pub struct FormExSkills {
 }
 
 /// A battle-only replacement. The wearer retains their field identity and progression.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct BattleForm {
     pub model: crate::battle_model::document::PartyKey,
     pub profile: crate::battle_rules::ProfileKey,
@@ -153,10 +102,8 @@ pub struct BattleForm {
     pub unison: std::collections::BTreeMap<crate::battle_scene::document::Key, FormTrack>,
     #[serde(default)]
     pub cutins: std::collections::BTreeMap<crate::arte::document::Key, FormCutin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portrait: Option<crate::font::UiTexture>,
     /// Center the small action portrait within a 40 × 32 tile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_portrait: Option<crate::font::UiTexture>,
     pub artes: Vec<crate::arte::document::Key>,
     /// Hidden commands are triggered by profile rules or Over Limit links, never assigned to shortcuts.
@@ -288,8 +235,7 @@ impl BattleForm {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct FormCutin {
     pub at: u16,
     pub duration: u16,
@@ -298,8 +244,7 @@ pub struct FormCutin {
 
 pub type FormEvent =
     crate::battle_normal::Event<crate::battle_action::ActionHit, u16, u16, crate::sound::Key>;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct FormTrack {
     pub role: u8,
     pub phase: u8,
@@ -309,8 +254,7 @@ pub struct FormTrack {
 }
 
 /// A hidden finisher follows contact or replaces a command at activation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct OverlimitLink {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<crate::arte::document::Key>,
@@ -323,9 +267,7 @@ pub struct OverlimitLink {
     pub minimum_level: u8,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,10 +340,7 @@ pub struct EquipmentProperties {
     pub unsupported_modifier: bool,
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, Default, PartialEq)]
 pub struct ComboDamage {
     /// Percent per prior hit, rounded to the nearest hundredth of a percent.
     pub per_hit: f64,
@@ -414,11 +353,11 @@ impl ComboDamage {
             .min(u32::from(self.limit) * 100)
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct EquipmentEffect {
     pub suppresses: Vec<crate::items::DescriptionKey>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct StatusData {
     pub equipment_effects: BTreeMap<crate::items::DescriptionKey, EquipmentEffect>,
 }

@@ -416,7 +416,7 @@ mod tests {
         // A script refresh replaces scripts and the stock menu declarations.
         write(&output.join("scripts/obsolete.script"), b"previous")?;
         write(&output.join("menus/extra/screen.jsonc"), b"custom")?;
-        crate::scripts::cook(&output)?;
+        crate::cook_scripts(&output)?;
         assert!(!output.join("scripts/obsolete.script").exists());
         assert_eq!(
             fs::read(output.join("menus/extra/screen.jsonc"))?,

@@ -1,4 +1,4 @@
-//! Secondary-chain dynamics for battle models.
+//! Secondary-chain dynamics shared by battle and field models.
 use super::{Chain, SegmentRotation};
 use glam::Vec3;
 
@@ -32,6 +32,65 @@ pub struct Environment {
     pub floor: Option<(UpAxis, f32)>,
     /// Retain the last relaxation pass and collision response on fighters and their equipped models.
     pub relaxed_constraints: bool,
+}
+
+impl Environment {
+    /// Relax neighboring joints and resolve contact before computing momentum.
+    /// The renderer uses Bevy's vector type. Passing coordinates by value keeps
+    /// both solvers on the same arithmetic without converting entire buffers.
+    pub fn constrain<V>(self, positions: &mut [V], targets: &[V], plane: Option<(V, f32, f32)>)
+    where
+        V: Copy + Into<[f32; 3]> + From<[f32; 3]>,
+    {
+        let vec = |p: V| Vec3::from_array(p.into());
+        let lengths: Vec<_> = targets
+            .windows(2)
+            .map(|p| vec(p[0]).distance(vec(p[1])))
+            .collect();
+        for _ in 0..CONSTRAINT_PASSES {
+            positions[0] = targets[0];
+            for (i, length) in lengths.iter().enumerate() {
+                let (a, b) = (vec(positions[i]), vec(positions[i + 1]));
+                let delta = b - a;
+                let distance = delta.length();
+                if distance > 1e-6 {
+                    let correction =
+                        delta * (CONSTRAINT_RELAXATION * (length - distance) / distance);
+                    positions[i] = (a - correction).to_array().into();
+                    positions[i + 1] = (b + correction).to_array().into();
+                }
+            }
+        }
+        if !self.relaxed_constraints {
+            positions[0] = targets[0];
+        }
+        if let Some((normal, offset, strength)) = plane {
+            let root = vec(positions[0]);
+            let normal = vec(normal);
+            for point in &mut positions[1..] {
+                let position = vec(*point);
+                let distance = (position - root).dot(normal) - offset;
+                if distance < 0. {
+                    *point = (position - normal * distance * strength).to_array().into();
+                }
+            }
+        }
+        if let Some((axis, floor)) = self.floor {
+            for point in &mut positions[1..] {
+                let mut coords = (*point).into();
+                coords[axis.index()] = coords[axis.index()].max(floor);
+                *point = coords.into();
+            }
+        }
+        // Projection can stretch a rotating chain beyond its authored reach.
+        if !self.relaxed_constraints {
+            for (i, &length) in lengths.iter().enumerate() {
+                let parent = vec(positions[i]);
+                let delta = vec(positions[i + 1]) - parent;
+                positions[i + 1] = (parent + delta.clamp_length_max(length)).to_array().into();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,47 +166,7 @@ impl Simulation {
                     *position += *velocity;
                 }
             }
-            let lengths: Vec<_> = targets.windows(2).map(|p| p[0].distance(p[1])).collect();
-            for _ in 0..CONSTRAINT_PASSES {
-                self.positions[0] = targets[0];
-                for (index, length) in lengths.iter().enumerate() {
-                    let delta = self.positions[index + 1] - self.positions[index];
-                    let distance = delta.length();
-                    if distance > 1e-6 {
-                        let correction =
-                            delta * (CONSTRAINT_RELAXATION * (length - distance) / distance);
-                        self.positions[index] -= correction;
-                        self.positions[index + 1] += correction;
-                    }
-                }
-            }
-            if !environment.relaxed_constraints {
-                self.positions[0] = targets[0];
-            }
-            if let Some((normal, offset, strength)) = plane {
-                let root = self.positions[0];
-                for position in self.positions.iter_mut().skip(1) {
-                    let distance = (*position - root).dot(normal) - offset;
-                    if distance < 0. {
-                        *position -= normal * distance * strength;
-                    }
-                }
-            }
-            if let Some((axis, floor)) = environment.floor {
-                for position in self.positions.iter_mut().skip(1) {
-                    position[axis.index()] = position[axis.index()].max(floor);
-                }
-            }
-            // Collision projection can stretch a rotating chain after relaxation.
-            // Keep each free joint within its segment's authored reach before
-            // turning that corrected displacement into next tick's momentum.
-            if !environment.relaxed_constraints {
-                for (index, &length) in lengths.iter().enumerate() {
-                    let parent = self.positions[index];
-                    let delta = self.positions[index + 1] - parent;
-                    self.positions[index + 1] = parent + delta.clamp_length_max(length);
-                }
-            }
+            environment.constrain(&mut self.positions, &targets, plane);
             for (index, joint) in chain.joints.iter().enumerate() {
                 self.velocity[index] = (self.positions[index] - previous[index]) * joint.damping;
             }

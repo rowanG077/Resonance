@@ -24,12 +24,8 @@ fn is_fade_step(value: &u8) -> bool {
     *value == fade_step()
 }
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, symphonia_script::TryMap)]
 pub struct Definition<L = Layer> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
     pub light_position: [f32; 3],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -49,31 +45,22 @@ pub struct Definition<L = Layer> {
     pub layers: Vec<L>,
     #[serde(default = "fade_step", skip_serializing_if = "is_fade_step")]
     pub fade_step: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog: Option<Fog>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurring_interval: Option<u16>,
 }
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, symphonia_script::TryMap)]
 pub struct Layer<J = String> {
     pub name: String,
     pub model: PreviewPart,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub foreground: bool,
     /// Joint in the first layer's model. Independent of GLB node order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joint: Option<J>,
     /// Enable camera-facing fading down to this opacity (0–255).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_alpha: Option<u8>,
     /// Clip frames per battle update; animated layers default to 0.5.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_rate: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texture_animations: Vec<TextureAnimation>,

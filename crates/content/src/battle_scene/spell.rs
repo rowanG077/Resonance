@@ -1,17 +1,15 @@
 //! Stored spell parameters and portrait schedules.
 use super::Scene;
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpellRecipe {
     FixedPattern(PatternSpell),
     Summon(super::SummonSpell),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CasterLift {
     /// World units per active tick. The descent uses the same speed.
     pub rise_speed: f32,
@@ -38,8 +36,7 @@ impl CasterLift {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct PatternSpell {
     pub origin: PatternOrigin,
     pub heading_offset: f32,
@@ -53,16 +50,13 @@ pub struct PatternSpell {
     /// Use the shared battle and technique banks for slots 0 and 1.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub resident_banks: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_sound: Option<(crate::sound::Key, u8)>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hide_primary_weapons: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutin: Option<PatternCutin>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct PatternCutin {
     pub tick: u16,
     pub duration: u16,
@@ -72,20 +66,16 @@ pub struct PatternCutin {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voices: Vec<(u16, crate::sound::Key)>,
     /// Replace the concealed initial caption with (active tick, text, duration).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal: Option<(u16, String, u16)>,
     /// Delay the ordinary localized action name until (active tick, duration).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deferred_notice: Option<(u16, u16)>,
     /// An enemy can trigger the portrait and cinematic hold without speaking.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enemy_portrait: Option<EnemyPortrait>,
     /// By default only a party caster can speak these lines.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enemy_speaker: Option<crate::battle_enemy::document::Key>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EnemyPortrait {
     Shared,
@@ -95,7 +85,7 @@ pub enum EnemyPortrait {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
 pub enum PatternOrigin {
     Caster,
@@ -167,8 +157,7 @@ impl PatternOrigin {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum PatternPlacement {
     /// Offset rotated by the retained scene heading.
     Scene([f32; 3]),
@@ -182,9 +171,7 @@ pub enum PatternPlacement {
     EnemyCenters,
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(omit_none, Copy, Default, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatternPolicy {
     #[default]
@@ -197,7 +184,6 @@ pub enum PatternPolicy {
     CasterPose {
         tick: u16,
         gesture: crate::battle_action::ActionPose,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         lift: Option<CasterLift>,
     },
     CaptureRecipient {
@@ -206,27 +192,22 @@ pub enum PatternPolicy {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
 pub struct PatternEffect {
     /// Omit for initialization, one update before active tick zero in a stored scene.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<u16>,
     pub member: u16,
     pub placement: PatternPlacement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading_offset: Option<f32>,
     pub deferred: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct PatternContact {
     /// Active callback tick. The projectile visits collision one tick later.
     pub tick: u16,
     pub projectile: u8,
     /// Omit to use the projectile's primary hit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hit_variant: Option<u8>,
     #[serde(default)]
     pub aim: PatternAim,
@@ -237,9 +218,7 @@ pub struct PatternContact {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub height_offset: f32,
     /// Overrides the projectile's velocity. Omit when using forward_cone aim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub departure_animation: Option<crate::battle_effect::ModelAnimation>,
 }
 
@@ -268,10 +247,7 @@ impl PatternContact {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq)]
 pub enum PatternAim {
     Captured,
     #[default]

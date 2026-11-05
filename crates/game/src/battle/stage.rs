@@ -90,14 +90,11 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
 
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; samples existing arena GLBs on the CPU"]
     fn installed_arenas_sample_every_named_layer_and_attachment() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let library = resonance_content::library::Library::open(std::path::Path::new(&root), &[])?;
+        let library = crate::battle::results::test_support::installed_assets()?;
         let mappings = library.document::<resonance_content::resources::NativeBindings<
             battle_stage::document::Definition,
         >>(battle_stage::document::MAPPINGS)?;

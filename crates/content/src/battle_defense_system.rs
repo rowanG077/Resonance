@@ -1,6 +1,5 @@
 //! Parameters for the native Defense System coordination controller.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const PATH: &str = "battle/defense-system.jsonc";
@@ -8,8 +7,7 @@ pub const PATH: &str = "battle/defense-system.jsonc";
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub struct Definition<Enemy = u8, Audio = u16> {
     pub core: FixedMember<Enemy>,
@@ -28,8 +26,7 @@ pub struct Definition<Enemy = u8, Audio = u16> {
     pub camera_yaw_limits: [f32; 2],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub struct FixedMember<Enemy = u8> {
     pub enemy: Enemy,
@@ -37,8 +34,7 @@ pub struct FixedMember<Enemy = u8> {
     pub heading: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct Deployment {
     #[serde(with = "crate::battle_motion")]
     pub clip: u16,
@@ -48,10 +44,7 @@ pub struct Deployment {
     pub blend: u8,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct RepairCycle {
     pub self_ticks: u16,
     pub repeat_ticks: u16,
@@ -78,8 +71,7 @@ impl RepairCycle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Messages {
     pub automatic: String,
     pub orbit: String,

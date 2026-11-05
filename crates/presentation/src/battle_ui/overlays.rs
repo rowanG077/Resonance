@@ -1,12 +1,11 @@
 //! Actor labels and screen feedback owned by presentation.
 use super::{Art, Batch, BattleFrame, BitmapFont, text};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use bevy::math::Vec2;
-use resonance_battle::{ActorId, conditions::ConditionLabel};
+use resonance_battle::{ActorId, Side, conditions::ConditionLabel};
 use resonance_content::battle_ui::Captions;
 use std::collections::BTreeMap;
 
-const HOLD_TICKS: u32 = 60;
 const LABEL_FADE_STEP: u64 = 8;
 const CONDITION_HOLD_TICKS: u32 = 45;
 const COLLAPSE_TICKS: u64 = 12;
@@ -41,7 +40,7 @@ pub(super) fn project_anchor(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum LabelKind {
+enum LabelKind {
     Applied,
     OverLimit,
     GuardBreak,
@@ -62,108 +61,117 @@ pub(super) struct ActorLabel {
     duration: u32,
 }
 
-pub(super) fn condition(
+fn condition(kind: ConditionLabel, c: &Captions) -> Option<(LabelKind, &[String; 2])> {
+    use ConditionLabel as C;
+    use LabelKind::*;
+    use resonance_battle::RecoveryKind;
+    Some(match kind {
+        C::StatUp(condition) => {
+            use resonance_battle::conditions::Condition::*;
+            let caption = match condition {
+                AttackUp => &c.attack_up,
+                DefenseUp => &c.defense_up,
+                AccuracyUp => &c.accuracy_up,
+                MagicAttackUp => &c.magic_attack_up,
+                MagicDefenseUp => &c.magic_defense_up,
+                _ => return None,
+            };
+            (LabelKind::StatUp, caption)
+        }
+        C::Drain(RecoveryKind::Hp) => (Custom, &c.drain_hp),
+        C::Drain(RecoveryKind::Tp) => (Custom, &c.drain_tp),
+        C::RecoverDown => (Custom, &c.recover_down),
+        C::StatusCancel => (Custom, &c.status_cancel),
+        C::StatusUp => (Custom, &c.status_up),
+        C::SpeedUp => (Custom, &c.speed_up),
+        C::StatusSet => (Custom, &c.status_set),
+        C::SummonAccuracyUp => (Custom, &c.summon_accuracy_up),
+        C::SummonMagicUp => (Custom, &c.summon_magic_up),
+        C::Applied => (Applied, &c.status_effect),
+        C::StatusDown => (StatusDown, &c.status_down),
+        C::ExSkillEffect => (ExSkill, &c.ex_skill),
+        C::EquipmentEffect => (EquipmentEffect, &c.item_effect),
+        C::Revive => (Revive, &c.magic_effect),
+        C::RevivalEffect => (RevivalEffect, &c.revival_effect),
+    })
+}
+
+/// Consume cues in simulation order. Each actor has a single label slot.
+pub(super) fn apply_labels(
     labels: &mut BTreeMap<ActorId, ActorLabel>,
     captions: &Captions,
-    owner: ActorId,
-    kind: ConditionLabel,
-    position: [f32; 3],
-) {
-    if let ConditionLabel::StatUp(condition) = kind {
-        use resonance_battle::conditions::Condition::*;
-        let stat = match condition {
-            AttackUp => &captions.attack_up,
-            DefenseUp => &captions.defense_up,
-            AccuracyUp => &captions.accuracy_up,
-            MagicAttackUp => &captions.magic_attack_up,
-            MagicDefenseUp => &captions.magic_defense_up,
-            _ => return,
+    frame: &BattleFrame,
+) -> Result<()> {
+    use LabelKind::*;
+    use resonance_battle::{Cue, GuardResult};
+    let owner = |id: ActorId, name| {
+        frame
+            .actors
+            .get(id.index())
+            .with_context(|| format!("unknown {name} label actor"))
+    };
+    for cue in &frame.cues {
+        let mut duration = CONDITION_HOLD_TICKS;
+        let (actor, position, kind, lines) = match cue {
+            Cue::CombatRetired => {
+                labels.clear();
+                continue;
+            }
+            Cue::Hit { actor, result, .. } if result.guard == GuardResult::Broken => {
+                let position = owner(*actor, "Guard Break")?.condition_label_origin();
+                (actor, position, GuardBreak, captions.guard_break.clone())
+            }
+            Cue::ConditionLabel {
+                actor,
+                kind,
+                position,
+            } => {
+                owner(*actor, "condition")?;
+                let Some((kind, lines)) = condition(*kind, captions) else {
+                    continue;
+                };
+                (actor, *position, kind, lines.clone())
+            }
+            Cue::OverLimitEntered { actor, position } => {
+                owner(*actor, "Over Limit")?;
+                (actor, *position, OverLimit, captions.over_limit.clone())
+            }
+            Cue::ExSkillLabel { actor, position } => {
+                owner(*actor, "EX skill")?;
+                (actor, *position, ExSkill, captions.ex_skill.clone())
+            }
+            Cue::CustomLabel {
+                actor,
+                position,
+                left,
+                right,
+                duration: ticks,
+            } => {
+                owner(*actor, "custom")?;
+                if *ticks == 0 {
+                    labels.remove(actor);
+                    continue;
+                }
+                duration = *ticks;
+                (actor, *position, Custom, [left.clone(), right.clone()])
+            }
+            _ => continue,
         };
         labels.insert(
-            owner,
-            ActorLabel::new(LabelKind::StatUp, position, stat.clone()),
+            *actor,
+            ActorLabel {
+                kind,
+                position,
+                lines,
+                duration,
+                age: 0,
+            },
         );
-        return;
     }
-    let mut custom = |lines: &[String; 2]| {
-        request_custom(labels, owner, lines.clone(), position, CONDITION_HOLD_TICKS)
-    };
-    let kind = match kind {
-        ConditionLabel::StatUp(_) => unreachable!(),
-        ConditionLabel::Drain(resonance_battle::RecoveryKind::Hp) => {
-            return custom(&captions.drain_hp);
-        }
-        ConditionLabel::Drain(resonance_battle::RecoveryKind::Tp) => {
-            return custom(&captions.drain_tp);
-        }
-        ConditionLabel::RecoverDown => return custom(&captions.recover_down),
-        ConditionLabel::StatusCancel => return custom(&captions.status_cancel),
-        ConditionLabel::StatusUp => return custom(&captions.status_up),
-        ConditionLabel::SpeedUp => return custom(&captions.speed_up),
-        ConditionLabel::StatusSet => return custom(&captions.status_set),
-        ConditionLabel::SummonAccuracyUp => return custom(&captions.summon_accuracy_up),
-        ConditionLabel::SummonMagicUp => return custom(&captions.summon_magic_up),
-        ConditionLabel::Applied => LabelKind::Applied,
-        ConditionLabel::StatusDown => LabelKind::StatusDown,
-        ConditionLabel::ExSkillEffect => LabelKind::ExSkill,
-        ConditionLabel::EquipmentEffect => LabelKind::EquipmentEffect,
-        ConditionLabel::Revive => LabelKind::Revive,
-        ConditionLabel::RevivalEffect => LabelKind::RevivalEffect,
-    };
-    request_at(labels, captions, owner, kind, position)
-}
-
-pub(super) fn request_at(
-    labels: &mut BTreeMap<ActorId, ActorLabel>,
-    captions: &Captions,
-    owner: ActorId,
-    kind: LabelKind,
-    position: [f32; 3],
-) {
-    let lines = match kind {
-        LabelKind::OverLimit => &captions.over_limit,
-        LabelKind::GuardBreak => &captions.guard_break,
-        LabelKind::Applied => &captions.status_effect,
-        LabelKind::ExSkill => &captions.ex_skill,
-        LabelKind::StatusDown => &captions.status_down,
-        LabelKind::EquipmentEffect => &captions.item_effect,
-        LabelKind::Revive => &captions.magic_effect,
-        LabelKind::RevivalEffect => &captions.revival_effect,
-        LabelKind::Custom | LabelKind::StatUp => unreachable!("explicit label text required"),
-    };
-    labels.insert(owner, ActorLabel::new(kind, position, lines.clone()));
-}
-
-pub(super) fn request_custom(
-    labels: &mut BTreeMap<ActorId, ActorLabel>,
-    owner: ActorId,
-    lines: [String; 2],
-    position: [f32; 3],
-    duration: u32,
-) {
-    if duration == 0 {
-        labels.remove(&owner);
-        return;
-    }
-    let mut label = ActorLabel::new(LabelKind::Custom, position, lines);
-    label.duration = duration;
-    labels.insert(owner, label);
+    Ok(())
 }
 
 impl ActorLabel {
-    fn new(kind: LabelKind, position: [f32; 3], lines: [String; 2]) -> Self {
-        Self {
-            position,
-            kind,
-            lines,
-            age: 0,
-            duration: match kind {
-                LabelKind::Custom => HOLD_TICKS,
-                _ => CONDITION_HOLD_TICKS,
-            },
-        }
-    }
-
     pub fn advance(&mut self, elapsed: u32) {
         self.age = self.age.saturating_add(u64::from(elapsed));
     }
@@ -345,7 +353,7 @@ pub(super) fn advance_tp_warnings(
     frame: &resonance_battle::BattleFrame,
     elapsed: u32,
 ) -> Result<()> {
-    use resonance_battle::{Cue, Rejection, Side};
+    use resonance_battle::{Cue, Rejection};
     if frame.recognized_result.is_some()
         || frame
             .cues
@@ -407,7 +415,7 @@ mod tests {
     #[test]
     fn labels_follow_the_displayed_lens_and_hold_it_across_camera_cuts() {
         use super::super::fixtures;
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(1, 0);
         let camera = frame.camera.as_mut().unwrap();
         camera.eye = [0., 0., 500.];
         camera.focus = [0.; 3];
@@ -437,15 +445,12 @@ mod tests {
     #[test]
     fn tp_warnings_filter_refresh_pause_and_expire_independently() -> Result<()> {
         use super::super::fixtures;
-        use resonance_battle::{Cue, Rejection, Side};
+        use resonance_battle::{Cue, Rejection};
         let mut warnings = BTreeMap::new();
         let actor = ActorId::from_index(0)?;
         let ally = ActorId::from_index(1)?;
         let enemy = ActorId::from_index(2)?;
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        frame.actors.push(frame.actors[0].clone());
-        frame.actors.push(frame.actors[0].clone());
-        frame.actors[2].side = Side::Enemy;
+        let mut frame = fixtures::frame(2, 1);
         frame.cues.push(Cue::Rejected {
             actor,
             reason: Rejection::Busy,
@@ -485,7 +490,7 @@ mod tests {
         let actor = ActorId::from_index(0)?;
         for retired in [false, true] {
             let mut warnings = BTreeMap::from([(actor, TpWarning::new())]);
-            let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+            let mut frame = fixtures::frame(1, 0);
             frame.cues.push(Cue::Rejected {
                 actor,
                 reason: Rejection::InsufficientTp,
@@ -504,24 +509,8 @@ mod tests {
     #[test]
     fn tp_warning_draws_fixed_cells_and_blinks() -> Result<()> {
         use super::super::fixtures;
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 32,
-            height: 32,
-            line_height: 20,
-            glyphs: ['T', 'P', 'X']
-                .map(|ch| {
-                    (
-                        ch,
-                        resonance_content::font::Glyph {
-                            rect: [0, 0, 10, 20],
-                            advance: 10,
-                        },
-                    )
-                })
-                .into(),
-        };
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let font = fixtures::font("TPX", 32, 10, 20);
+        let mut frame = fixtures::frame(1, 0);
         let camera = frame.camera.as_mut().unwrap();
         camera.eye = [0., 0., 500.];
         camera.focus = [0.; 3];
@@ -556,41 +545,49 @@ mod tests {
     #[test]
     fn labels_replace_cancel_and_expire() {
         let mut labels = BTreeMap::new();
+        use resonance_battle::Cue;
         let owner = ActorId::from_index(2).unwrap();
         let captions = Captions::default();
-        condition(
+        let mut frame = super::super::fixtures::frame(3, 0);
+        let mut send = |labels: &mut _, cue| {
+            frame.cues = vec![cue];
+            apply_labels(labels, &captions, &frame).unwrap();
+        };
+        send(
             &mut labels,
-            &captions,
-            owner,
-            ConditionLabel::Applied,
-            [1., 2., 3.],
+            Cue::ConditionLabel {
+                actor: owner,
+                kind: ConditionLabel::Applied,
+                position: [1., 2., 3.],
+            },
         );
         labels.get_mut(&owner).unwrap().advance(0);
         assert!(labels[&owner].visible());
-        request_at(
+        send(
             &mut labels,
-            &captions,
-            owner,
-            LabelKind::OverLimit,
-            [4., 5., 6.],
+            Cue::OverLimitEntered {
+                actor: owner,
+                position: [4., 5., 6.],
+            },
         );
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[&owner].position, [4., 5., 6.]);
         assert_eq!(labels[&owner].text(), "OVER LIMIT");
-        labels.get_mut(&owner).unwrap().advance(HOLD_TICKS);
+        labels.get_mut(&owner).unwrap().advance(60);
         assert!(labels[&owner].visible());
-        labels.get_mut(&owner).unwrap().advance(HOLD_TICKS);
+        labels.get_mut(&owner).unwrap().advance(60);
         assert!(!labels[&owner].visible());
-        request_custom(
-            &mut labels,
-            owner,
-            ["CUSTOM".into(), "LABEL".into()],
-            [0.; 3],
-            10,
-        );
+        let custom = |duration| Cue::CustomLabel {
+            actor: owner,
+            left: "CUSTOM".into(),
+            right: "LABEL".into(),
+            position: [0.; 3],
+            duration,
+        };
+        send(&mut labels, custom(10));
         assert_eq!(labels[&owner].text(), "CUSTOM LABEL");
         assert_eq!(labels[&owner].lines, ["CUSTOM", "LABEL"]);
-        request_custom(&mut labels, owner, Default::default(), [0.; 3], 0);
+        send(&mut labels, custom(0));
         assert!(labels.is_empty());
     }
 }

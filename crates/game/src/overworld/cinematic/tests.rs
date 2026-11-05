@@ -67,36 +67,25 @@ fn prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop() -> Resul
         slot: None,
         repeat: false,
     };
+    let event = |tick, before_dialogue, action| CinematicAudioEvent {
+        tick,
+        before_dialogue,
+        action,
+    };
     definition.presentation.audio = vec![
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: true,
-            action: sound.clone(),
-        },
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: true,
-            action: CinematicAudio::Volume {
+        event(2, true, sound.clone()),
+        event(
+            2,
+            true,
+            CinematicAudio::Volume {
                 slot: 7,
                 volume: 32,
             },
-        },
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: false,
-            action: sound.clone(),
-        },
-        CinematicAudioEvent {
-            tick: 2,
-            before_dialogue: false,
-            action: sound.clone(),
-        },
+        ),
+        event(2, false, sound.clone()),
+        event(2, false, sound.clone()),
         // Native tables can declare events after the camera has stopped.
-        CinematicAudioEvent {
-            tick: 5,
-            before_dialogue: false,
-            action: sound,
-        },
+        event(5, false, sound),
     ];
     let mut playback = playback(definition)?;
     assert!(matches!(
@@ -125,15 +114,16 @@ fn prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop() -> Resul
     ));
     assert_eq!(playback.camera().position, [2.; 3]);
     audio.clear();
-    assert!(!playback.step(&mut audio)?);
-    assert!(!playback.step(&mut audio)?);
+    for _ in 0..2 {
+        assert!(!playback.step(&mut audio)?);
+    }
     assert!(matches!(audio.as_slice(), [AudioCommand::StopSound(7)]));
     assert_eq!(playback.fade(), (0., true));
     audio.clear();
-    assert!(!playback.step(&mut audio)?);
-    assert_eq!(playback.fade(), (128. / 255., true));
-    assert!(playback.step(&mut audio)?);
-    assert_eq!(playback.fade(), (1., true));
+    for (done, fade) in [(false, 128. / 255.), (true, 1.)] {
+        assert_eq!(playback.step(&mut audio)?, done);
+        assert_eq!(playback.fade(), (fade, true));
+    }
     assert_eq!(playback.ticks(), 4);
     assert!(audio.is_empty());
     Ok(())

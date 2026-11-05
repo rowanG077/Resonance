@@ -35,40 +35,7 @@ const COLORS: [&str; 11] = [
     "white",
     "pale_green",
 ];
-pub(crate) const BUTTONS: [&str; 32] = [
-    "stick",
-    "stick_up",
-    "stick_down",
-    "stick_right",
-    "stick_left",
-    "a",
-    "a_pressed",
-    "b",
-    "b_pressed",
-    "x",
-    "x_pressed",
-    "y",
-    "y_pressed",
-    "l",
-    "l_pressed",
-    "r",
-    "r_pressed",
-    "start",
-    "start_pressed",
-    "panel_left",
-    "panel_middle",
-    "panel_right",
-    "z",
-    "z_pressed",
-    "c_stick",
-    "c_stick_up",
-    "c_stick_down",
-    "d_pad",
-    "d_pad_up",
-    "d_pad_down",
-    "d_pad_right",
-    "d_pad_left",
-];
+pub(crate) use crate::input_prompts::BUTTONS;
 
 /// Resolve a visible controller glyph independently of its input assignment.
 pub fn button_sprite(name: &str) -> Result<u8> {

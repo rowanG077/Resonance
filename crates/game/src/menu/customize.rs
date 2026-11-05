@@ -364,14 +364,8 @@ impl Menu {
         let mut menu = Self::new(Page::Customize, None, false);
         menu.customize = Customize::opening(preferences);
         menu.direct = true;
-        menu.customize_data = Some(data);
+        menu.optional.customize_data = Some(Arc::new(data));
         Ok(menu)
-    }
-
-    pub fn customize_data(&self) -> anyhow::Result<&options::Prepared> {
-        self.customize_data
-            .as_ref()
-            .context("customization page has not been prepared")
     }
 
     pub fn preferences(&self) -> Option<&CustomizeSettings> {

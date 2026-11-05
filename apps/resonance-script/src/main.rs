@@ -1,8 +1,8 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use resonance_script::{SourceTree, StandardSources};
 use std::path::PathBuf;
 use symphonia_script_compiler::{ScriptKind, SourceResolver, check, native_reference, script_kind};
-use symphonia_script_tools::{SourceTree, StandardSources};
 
 #[derive(Parser)]
 #[command(about = "Check and format SymphoniaScript using Resonance's native API")]
@@ -37,7 +37,7 @@ impl Host {
             Self::World => resonance_game::overworld::scripts::native_declarations(),
             Self::Menu => resonance_game::menu::script::native_declarations(),
             Self::Paint => resonance_game::menu::script::paint::native_declarations(),
-            Self::Model => resonance_model_behavior::native_declarations(),
+            Self::Model => resonance_content::model_behavior::native_declarations(),
         }
     }
 }
@@ -55,7 +55,7 @@ enum Command {
         /// Read .messages under this directory, mirroring the paths below ROOT.
         #[arg(long)]
         messages_root: Option<PathBuf>,
-        root: String,
+        root: PathBuf,
         #[arg(required = true)]
         modules: Vec<String>,
     },
@@ -65,8 +65,8 @@ enum Command {
         check: bool,
         /// Resolve scenario dialogue labels while keeping translations separate.
         #[arg(long)]
-        messages_root: Option<String>,
-        root: String,
+        messages_root: Option<PathBuf>,
+        root: PathBuf,
         modules: Vec<String>,
     },
     /// Print script signatures and named data types for the selected host.
@@ -140,18 +140,13 @@ fn main() -> anyhow::Result<()> {
             messages_root,
             root,
             modules,
-        } => {
-            let mut command = vec!["fmt".into()];
-            if check {
-                command.push("--check".into());
-            }
-            if let Some(messages_root) = messages_root {
-                command.extend(["--messages-root".into(), messages_root]);
-            }
-            command.push(root);
-            command.extend(modules);
-            symphonia_script_tools::run(command, &[], &mut std::io::stdout().lock())?;
-        }
+        } => resonance_script::format_sources(
+            SourceTree::load(root)?,
+            modules,
+            messages_root.as_deref(),
+            check,
+            &mut std::io::stdout().lock(),
+        )?,
         Command::Api { host } => {
             let reference = match host {
                 Host::Field => symphonia_script_compiler::native_reference_with_parameters(

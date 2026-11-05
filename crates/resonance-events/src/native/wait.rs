@@ -164,17 +164,13 @@ impl NativeHost<'_> {
         let mut wait = if matches!(condition, Wait::Tick(_)) {
             condition
         } else {
-            Wait::Service {
-                condition: Box::new(condition),
-                ready_at: None,
-            }
+            condition.service()
         };
         // Field services observe readiness immediately. Skits first observe it
         // on the next update; both resume one update after that observation.
         if !skit && wait.poll(self.world)? {
             return Ok(NativeResult::Continue(None));
         }
-        *self.wait = Some(wait);
-        Ok(NativeResult::Suspend)
+        self.suspend(wait)
     }
 }

@@ -1,12 +1,12 @@
 //! Real-resource encounter coverage for mixed Ghoul, Pumpkin and Phantom groups.
-use super::{enter_battle, opening_options, opening_setup};
+use super::{ColdEncounter, enemy_actor, enter_battle, formation_index, opening_options};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ContactSource, ControlInput, Cue,
     GuardResult,
 };
 use resonance_content::{battle_effect, diagnostics::Diagnostics};
-use resonance_events::{battle::DefeatPolicy, libc_random, party::Party};
+use resonance_events::{battle::DefeatPolicy, libc_random};
 use resonance_game::battle::encounter::{PrepareOptions, Prepared};
 use std::collections::BTreeSet;
 
@@ -28,15 +28,11 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
         let library = &fixture.library;
         let monster = library.native_key::<Monster>(enemy)?;
         let prepared = &fixture.prepared;
-        let owner = prepared
-            .results
-            .enemies
-            .iter()
-            .find(|enemy| enemy.reward.monster == monster)
+        let owner = enemy_actor(prepared, &monster)
             .with_context(|| format!("{monster} missing from formation {formation}"))?;
         let choices = prepared
             .core
-            .enemy_choices(owner.actor)
+            .enemy_choices(owner)
             .context("missing enemy choices")?;
         if enemy == 234 {
             // Abyssion uses both physical and spell overrides. Time Stop's
@@ -50,7 +46,7 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
                 let choice = &choices[slot];
                 assert_eq!(choice.tp, minimum, "Abyssion row {slot}");
                 assert_eq!(
-                    prepared.core.technique_tp_cost(owner.actor, choice.action),
+                    prepared.core.technique_tp_cost(owner, choice.action),
                     Some(payment),
                     "Abyssion row {slot}"
                 );
@@ -105,42 +101,30 @@ struct Fixture {
 }
 
 fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
-    let (retained, data, menus) = super::installed_session()?;
-    let mut party = Party::new(&data, Default::default())?;
+    let fixture = ColdEncounter::load()?;
+    let mut party = fixture.party(if solo_regal { &[8] } else { &[1, 2, 3, 4] })?;
     if solo_regal {
-        let regal = super::native_key::<resonance_content::characters::Entry>(&retained, 8)?;
-        let index = party.member_index(&regal).map_err(anyhow::Error::msg)?;
-        let growth = menus.titles[&party.members[index].title].growth;
+        let index = formation_index(&party, 0)?;
+        let growth = fixture.menus.titles[&party.members[index].title].growth;
         let mut random = 4357;
         party
-            .raise_level(&data, index, 30, Some(growth), || libc_random(&mut random))
+            .raise_level(&fixture.session, index, 30, Some(growth), || {
+                libc_random(&mut random)
+            })
             .map_err(anyhow::Error::msg)?;
-        party.formation = vec![regal];
-    } else {
-        party.formation = super::native_members(&retained, &[1, 2, 3, 4])?;
     }
-    party.field_leader = Some(party.formation[0].clone());
     party.settings.battle_controls = [0; 4];
-    party.validate(&data)?;
-    let (assets, prepared) = super::prepare_encounter(
-        &retained,
-        &menus,
-        &data,
-        &party,
-        opening_setup(&retained, formation, DefeatPolicy::ResumeEvent)?,
-        PrepareOptions {
-            story: 0,
-            ..opening_options(&retained, SEED)?
-        },
-    )?;
+    party.validate(&fixture.session)?;
+    let options = PrepareOptions {
+        story: 0,
+        ..opening_options(&fixture.files, SEED)?
+    };
+    let (assets, prepared) =
+        fixture.prepare_with(&party, formation, DefeatPolicy::ResumeEvent, options)?;
 
     assert_eq!(prepared.characters, party.formation);
-    let phantom = super::native_key::<resonance_content::monster::Monster>(&retained, 50)?;
-    let phantom_cast = prepared
-        .results
-        .enemies
-        .iter()
-        .find(|enemy| enemy.reward.monster == phantom)
+    let phantom = super::native_key::<resonance_content::monster::Monster>(&fixture.files, 50)?;
+    let phantom_cast = enemy_actor(&prepared, &phantom)
         .map(|enemy| -> Result<_> {
             use resonance_content::battle_enemy::document;
             let key = super::native_key::<document::Entry>(&assets.files, 50)?;
@@ -159,8 +143,8 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
                 })
                 .context("missing native Fire Ball")?;
             Ok((
-                enemy.actor,
-                prepared.core.enemy_choices(enemy.actor).unwrap()[cast].action,
+                enemy,
+                prepared.core.enemy_choices(enemy).unwrap()[cast].action,
             ))
         })
         .transpose()?;
@@ -190,7 +174,8 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
         super::assert_stored_spell_art(common, tints.palettes[fire])?;
     }
     Ok(Fixture {
-        library: retained
+        library: fixture
+            .files
             .library()
             .context("missing fixture namespace")?
             .clone(),
@@ -230,14 +215,7 @@ fn ghost_attack_intervals_can_outlast_their_motion_curves() -> Result<()> {
         let monster = fixture
             .library
             .native_key::<resonance_content::monster::Monster>(monster)?;
-        let owner = fixture
-            .prepared
-            .results
-            .enemies
-            .iter()
-            .find(|enemy| enemy.reward.monster == monster)
-            .context("missing ghost")?
-            .actor;
+        let owner = enemy_actor(&fixture.prepared, &monster).context("missing ghost")?;
         let mut battle = fixture.prepared.core;
         let action = battle
             .enemy_choices(owner)

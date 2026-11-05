@@ -1,9 +1,14 @@
 use super::*;
-use resonance_content::menu_data::ItemView;
+use resonance_content::menu_data::{ItemView, MenuData};
 use resonance_events::input::Button;
+use resonance_events::party::Party;
 use resonance_game::{
     field::FieldInput,
-    menu::{Slot, script::Catalog},
+    menu::{
+        Slot,
+        items::ItemRow,
+        script::{Catalog, Draw, UiState, paint},
+    },
 };
 use std::sync::Arc;
 
@@ -32,11 +37,183 @@ pub(super) fn press(menu: &mut Menu, buttons: &[Button], wait: usize) -> Result<
     Ok(())
 }
 
+// Exercise stock paint programs with no cooked textures or font. A battle
+// inventory can read item data but must never depend on a field session.
+#[derive(Default)]
+pub(super) struct Observed {
+    pub cursors: Vec<[i32; 3]>,
+    pub trails: Vec<[i32; 5]>,
+    pub lines: Vec<f32>,
+    pub offsets: Vec<[i32; 2]>,
+    pub bonuses: Vec<(String, i32)>,
+}
+#[derive(Default)]
+pub(super) struct Probe<'a> {
+    pub menu: Option<&'a Menu>,
+    pub inventory: Option<&'a [ItemRow]>,
+    pub battle_data: Option<&'a MenuData>,
+    pub prediction: Option<Interpolation<'a>>,
+    strings: symphonia_script::stdlib::TextStore,
+    plane: i32,
+    opacity: i32,
+    shift: f32,
+    output: Observed,
+}
+
+impl<'a> Probe<'a> {
+    pub fn field(menu: &'a Menu) -> Self {
+        Self {
+            menu: Some(menu),
+            ..Default::default()
+        }
+    }
+
+    pub fn inventory(rows: &'a [ItemRow], other: &'a UiState, reverse: bool) -> Self {
+        Self {
+            inventory: Some(rows),
+            prediction: Some(Interpolation {
+                other,
+                alpha: 0.5,
+                reverse,
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub fn run(mut self, ui: &UiState, screen: Page) -> Result<Observed> {
+        let key = resonance_content::menu_screen::Key::new(screen.screen())?;
+        Catalog::stock()?.paints[&key].run(ui, &mut self)?;
+        Ok(self.output)
+    }
+}
+impl paint::query::View for Probe<'_> {
+    fn frame(&mut self) -> Result<paint::query::Frame> {
+        Ok(paint::query::Frame {
+            battle: self.battle_data.is_some(),
+            opacity: self.opacity,
+            ..Default::default()
+        })
+    }
+    fn item_text(&mut self, _: i32) -> Result<paint::query::ItemText> {
+        Ok(Default::default())
+    }
+    fn group_prompt(&mut self) -> Result<i32> {
+        Ok(0)
+    }
+    fn sprite_size(&mut self, _: i32, _: i32) -> Result<paint::query::SpriteSize> {
+        Ok(Default::default())
+    }
+}
+
+impl paint::Canvas for Probe<'_> {
+    fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
+        Some(&mut self.strings)
+    }
+    fn caption_override(&self, key: &str) -> Option<String> {
+        Some(key.to_owned())
+    }
+    fn prediction(&self) -> Option<Interpolation<'_>> {
+        self.prediction
+    }
+    fn battle_items(&self) -> Option<&[ItemRow]> {
+        self.inventory
+    }
+    fn menu(&self) -> Result<&Menu> {
+        self.menu.context("no player menu")
+    }
+    fn party(&self) -> Result<&Party> {
+        Ok(self.menu()?.party())
+    }
+    fn data(&self) -> Result<&MenuData> {
+        match self.battle_data {
+            Some(data) => Ok(data),
+            None => Ok(&self.menu()?.resources.as_ref().unwrap().data),
+        }
+    }
+    fn strategy_page(&self) -> Result<resonance_game::menu::strategy::Page<'_>> {
+        Ok(resonance_game::menu::strategy::Page {
+            party: self.party()?,
+            data: self.data()?,
+            draft_name: "",
+        })
+    }
+    fn draw(&mut self, cmd: Draw) -> Result<()> {
+        use paint_art::Cursor;
+        match cmd {
+            Draw::Cursor([x, y], style) => {
+                let (x, y) = (x as i32, y as i32);
+                let alpha = match style {
+                    Cursor::Animated => 255,
+                    Cursor::Fixed(a) => a,
+                    Cursor::Trail(a) => {
+                        self.output
+                            .trails
+                            .push([x, y, a.into(), self.plane, self.opacity]);
+                        a
+                    }
+                };
+                self.output.cursors.push([x, y, alpha.into()]);
+            }
+            Draw::Text {
+                text,
+                at: [x, y],
+                size,
+                color,
+            } => {
+                if x == 72. && size == [16., 24.] {
+                    self.output.lines.push(y + self.shift);
+                }
+                if text.starts_with('+') {
+                    self.output.bonuses.push((text, color as i32));
+                }
+            }
+            Draw::EndClip => self.shift = 0.,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn call(&mut self, op: paint::Operation) -> Result<i32> {
+        use paint::Operation::*;
+        let float = |bits| f32::from_bits(bits as u32);
+        match op {
+            Plane([n]) => self.plane = n,
+            Opacity([a]) => self.opacity = a,
+            Scroll([_, _, dy]) => self.shift = float(dy),
+            HeadingMark([x, y, _]) | Offset([x, y]) => {
+                self.output.offsets.push([float(x) as i32, float(y) as i32])
+            }
+            _ => {}
+        }
+        Ok(0)
+    }
+}
+
+// Keep the overlay alive for as long as a fixture may lazily read a page.
+pub(super) struct Mod(tempfile::TempDir);
+impl Mod {
+    pub fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        resonance_content::library::init_mod(root.path())?;
+        Ok(Self(root))
+    }
+    pub fn write(&self, path: impl AsRef<std::path::Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
+        let path = self.0.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        Ok(std::fs::write(path, bytes)?)
+    }
+    pub fn path(&self) -> std::path::PathBuf {
+        self.0.path().to_owned()
+    }
+    pub fn fixture(&self) -> Result<Fixture> {
+        Fixture::load_with_mods(&[self.path()])
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Fixture {
     pub(super) art: MenuArt,
-    pub(super) font: BitmapFont,
-    pub(super) dialogue: DialogueArt,
+    pub(super) font: Arc<BitmapFont>,
+    pub(super) dialogue: Arc<DialogueArt>,
     pub(super) session: Arc<resonance_content::session::SessionData>,
     pub(super) data: Arc<resonance_content::menu_data::MenuData>,
     pub(super) files: resonance_content::prepared::Files,
@@ -76,7 +253,7 @@ impl Fixture {
             None,
             |path| files.read(path),
         )?;
-        let (dialogue, font) = DialogueArt::select(&library, |path| files.read(path))?;
+        let (dialogue, font) = dialogue_art(&library, &|path| files.read(path))?;
         let scripts = Arc::new(Catalog::prepare(&files)?);
         let session_data = resonance_content::session::SessionData::load(&files)?;
         let data = session_data.rules.clone().unwrap();
@@ -113,8 +290,8 @@ impl Fixture {
         }
         Ok(Self {
             art,
-            font: font.clone(),
-            dialogue: (*dialogue).clone(),
+            font,
+            dialogue,
             session,
             data,
             files,
@@ -145,29 +322,23 @@ impl Fixture {
             .target(original)?
             .clone())
     }
-    pub(super) fn artwork(&self, world: &mut World) -> Result<MenuArtwork> {
-        self.artwork_with(world, None)
+    pub(super) fn stage(&self) -> Result<Stage> {
+        self.stage_with(None)
     }
-    pub(super) fn artwork_with(
+    pub(super) fn battle_stage(&self) -> Result<Stage> {
+        let mut stage = self.stage()?;
+        stage.art.prepare_windows(Default::default());
+        Ok(stage)
+    }
+    pub(super) fn stage_with(
         &self,
-        world: &mut World,
         menu: Option<&resonance_content::menu::document::Definition>,
-    ) -> Result<MenuArtwork> {
+    ) -> Result<Stage> {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Image>();
         let mut materials = Assets::<Surface>::default();
-        let shared = materials.add(Surface {
-            source: Handle::default(),
-            sampling: Handle::default(),
-            frame_mask: Handle::default(),
-            color_mask: Handle::default(),
-            coverage: Coverage::default(),
-            interpolation: UiInterpolation::Center,
-            additive: false,
-            texture_effect: Default::default(),
-            opaque: false,
-        });
+        let shared = materials.add(Surface::plain(Handle::default()));
         let artwork = MenuArtwork::load(
             |path| {
                 if path == "ui/menu.jsonc"
@@ -183,8 +354,8 @@ impl Fixture {
             MenuAssets {
                 server: app.world().resource::<AssetServer>(),
                 materials: &mut materials,
-                font: (&shared, [self.font.width, self.font.height]),
-                cursor: &self.dialogue.cursor,
+                font: (&shared, &self.font),
+                dialogue: &self.dialogue,
                 inputs: crate::input_icons::prepare(
                     &|path| Ok(self.files.read(path)?.to_vec()),
                     app.world().resource::<AssetServer>(),
@@ -194,78 +365,14 @@ impl Fixture {
         )?;
         // Flush the AssetServer's queued in-memory images before moving the store.
         app.update();
+        let mut world = World::new();
         world.insert_resource(app.world_mut().remove_resource::<Assets<Image>>().unwrap());
         world.insert_resource(materials);
-        Ok(artwork)
-    }
-    pub(super) fn field_draw(
-        &self,
-        art: &MenuArtwork,
-        field: &FieldSession,
-        tick: u32,
-    ) -> Result<DrawBatches> {
-        let (_, batches, _) = art.sample(
-            Source::Field(field),
-            &self.font,
-            &self.dialogue,
-            MenuFrame {
-                tick,
-                ..Default::default()
-            },
-            &MenuAnimation::default(),
-        )?;
-        Ok(batches)
-    }
-
-    pub(super) fn render(
-        &self,
-        art: &mut MenuArtwork,
-        world: &mut World,
-        menu: Option<&Menu>,
-        tick: u32,
-        prediction: Option<&mut crate::field_view::Prediction>,
-    ) -> Result<()> {
-        art.render(
-            Source::Title(menu),
-            &self.font,
-            &self.dialogue,
-            tick,
-            Default::default(),
-            None,
-            prediction,
-            &mut world.commands(),
-        )?;
-        world.flush();
-        Ok(())
-    }
-
-    pub(super) fn battle(
-        &self,
-        art: &mut MenuArtwork,
-        world: &mut World,
-        page: BattlePage<'_>,
-        tick: u32,
-        (command, editor): (Option<&ScriptFrame>, Option<&ScriptFrame>),
-        prediction: Option<(&ScriptFrame, f32)>,
-    ) -> Result<()> {
-        let future = prediction.map(|(_, alpha)| (page, alpha));
-        art.render_battle_page_with_script(
-            page,
-            future,
-            &self.font,
-            &self.dialogue,
-            &self.party.settings.preferences,
-            tick,
-            BattleScripts {
-                viewer: None,
-                command,
-                editor,
-                next_editor: prediction.map(|(frame, _)| frame),
-            },
-            &mut world.commands(),
-        )?;
-        world.flush();
-        Ok(())
+        Ok(Stage {
+            art: artwork,
+            world,
+            settings: self.party.settings.preferences.clone(),
+        })
     }
 
     pub(super) fn drawing(&self, tick: u32) -> Drawing<'_> {
@@ -372,49 +479,114 @@ impl Fixture {
     }
 
     pub(super) fn menu(&self, page: Page) -> Menu {
-        let mut menu = Menu::new(
+        let mut menu = crate::menu_fixture::field_menu(
             page,
-            Some(resonance_game::Checkpoint::Field(
-                resonance_game::field::FieldCheckpoint {
-                    field: self.field.clone(),
-                    new_game_plus: false,
-                    position: [0.; 3],
-                    heading: 0.,
-                    camera: {
-                        let mut rig = resonance_events::camera::CameraRig::default();
-                        *rig.current_mut() =
-                            resonance_events::camera::EntryCamera::following(1).camera;
-                        Some(rig.settings(1).unwrap())
-                    },
-                    played_ticks: 17,
-                    allow_incomplete_scripts: false,
-                    progress: resonance_events::SavedProgress {
-                        tick: 17,
-                        ..resonance_events::SavedProgress::new(self.party.clone())
-                    },
-                },
-            )),
-            false,
+            self.session.clone(),
+            self.data.clone(),
+            self.party.clone(),
         );
-        menu.resources = Some(Arc::new(resonance_game::menu::Resources {
-            session: self.session.clone(),
-            data: self.data.clone(),
-            files: Arc::new(self.files.clone()),
-            scripts: Some(self.scripts.clone()),
-        }));
+        let resources = Arc::get_mut(menu.resources.as_mut().unwrap()).unwrap();
+        resources.files = Arc::new(self.files.clone());
+        resources.scripts = Some(self.scripts.clone());
+        let Some(resonance_game::Checkpoint::Field(checkpoint)) = menu.checkpoint.as_mut() else {
+            unreachable!()
+        };
+        checkpoint.field.clone_from(&self.field);
+        checkpoint.played_ticks = 17;
+        checkpoint.progress.tick = 17;
+        let mut rig = resonance_events::camera::CameraRig::default();
+        *rig.current_mut() = resonance_events::camera::EntryCamera::following(1).camera;
+        checkpoint.camera = Some(rig.settings(1).unwrap());
         if page == Page::Unison {
             let story = symphonia_script::scenario::known_global_address(
                 symphonia_constants::GlobalId::Story,
             );
-            menu.checkpoint
-                .as_mut()
-                .unwrap()
-                .progress_mut()
-                .script_globals[usize::from(story / 4)] =
+            checkpoint.progress.script_globals[usize::from(story / 4)] =
                 resonance_game::menu::unison::UNLOCK_STORY;
         }
         // Some drawing tests inspect the header before the first update.
         menu.prepare_scripts().unwrap();
         menu
+    }
+}
+
+impl MenuArtwork {
+    pub(super) fn field_draw(&self, field: &FieldSession, tick: u32) -> Result<DrawBatches> {
+        let (_, batches, _) = self.sample(
+            Source::Field(field),
+            MenuFrame {
+                tick,
+                ..Default::default()
+            },
+            &MenuAnimation::default(),
+        )?;
+        Ok(batches)
+    }
+}
+
+// Keep the assets, canvases and pending ECS commands together across page
+// changes, including when a test alternates field and battle rendering.
+pub(super) struct Stage {
+    pub art: MenuArtwork,
+    pub world: World,
+    settings: resonance_content::menu_data::CustomizeSettings,
+}
+impl Stage {
+    pub fn render(
+        &mut self,
+        menu: Option<&Menu>,
+        tick: u32,
+        prediction: Option<&mut crate::field_view::Prediction>,
+    ) -> Result<()> {
+        self.art.render(
+            menu,
+            tick,
+            Default::default(),
+            prediction,
+            &mut self.world.commands(),
+        )?;
+        self.world.flush();
+        Ok(())
+    }
+
+    pub(super) fn battle(
+        &mut self,
+        page: BattlePage<'_>,
+        tick: u32,
+        (command, editor): (Option<&ScriptFrame>, Option<&ScriptFrame>),
+        prediction: Option<(&ScriptFrame, f32)>,
+    ) -> Result<()> {
+        let future = prediction.map(|(_, alpha)| (page, alpha));
+        self.art.render_battle_page_with_script(
+            page,
+            future,
+            &self.settings,
+            tick,
+            BattleScripts {
+                viewer: None,
+                command,
+                editor,
+                next_editor: prediction.map(|(frame, _)| frame),
+            },
+            &mut self.world.commands(),
+        )?;
+        self.world.flush();
+        Ok(())
+    }
+
+    pub fn visible(&self) -> impl Iterator<Item = (DrawKey, &Batch)> {
+        self.art
+            .layers
+            .iter()
+            .filter(|(_, l)| l.visible)
+            .map(|(&key, layer)| (key, &layer.uploaded.as_ref().unwrap().0))
+    }
+    pub fn alpha(&self, plane: usize, role: DrawRole) -> f32 {
+        self.art.layers[&(plane, role, FONT)]
+            .uploaded
+            .as_ref()
+            .unwrap()
+            .0
+            .colors[0][3]
     }
 }

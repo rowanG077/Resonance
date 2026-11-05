@@ -147,10 +147,7 @@ pub(super) fn load_field(steps: &mut Vec<Step>, expected: &FieldCheckpoint) {
     steps.extend(Step::tap(Key::Interact));
     steps.push(field(expected));
     steps.push(Step::capture("loaded-field"));
-    steps.push(Step::Hold {
-        keys: vec![],
-        updates: 8,
-    });
+    steps.push(Step::hold([], 8));
     steps.push(Step::capture("field-continued"));
 }
 

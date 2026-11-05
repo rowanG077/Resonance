@@ -1,7 +1,6 @@
 //! Editable title artwork, background selection and menu audio references.
 use crate::{BootAssets, library::Snapshot, preparation};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const PATH: &str = "ui/title/title.jsonc";
@@ -9,8 +8,7 @@ pub const BOOT: &str = "ui/boot/sequence.jsonc";
 pub mod boot;
 pub const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     pub day_field: crate::field::document::Key,
     pub night_field: crate::field::document::Key,
@@ -18,28 +16,21 @@ pub struct Definition {
     pub music: crate::music::Key,
     pub cues: String,
     /// Play this selector at startup and alternate it with zero on replays.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_opening: Option<u32>,
 }
 
 /// One centered title image, positioned from the top of the 640 × 480 canvas.
 /// Choices bind to menu behavior, independently of image order or source banks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct Artwork {
     #[serde(flatten)]
     pub image: crate::font::UiTexture,
     pub top: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_image: Option<crate::font::UiTexture>,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum Choice {
     NewGame,
     Continue,
@@ -107,8 +98,7 @@ impl Definition {
 
 /// Cue names are the menu controller's interface; these are direct paths to
 /// editable programs, not another ID catalogue or a dependency inventory.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Cues<Entry = crate::sound::Key> {
     pub version: u32,
     /// Override the common field/menu acoustics from audio/mix.json.

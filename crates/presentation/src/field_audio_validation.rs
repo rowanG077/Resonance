@@ -1,12 +1,48 @@
 //! Exercise the production field mixer without an audio device or discarded requests.
 use super::{Assets, Control, Frames, RATE};
 use anyhow::{Context as ContextExt, Result, ensure};
+use resonance_audio::playback::Decodable;
 use resonance_game::{
     clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR},
     field::FieldSession,
 };
-use resonance_playback::Decodable;
 use std::sync::Arc;
+
+impl Frames {
+    pub(super) fn pcm(&mut self) -> Result<[f32; 2]> {
+        let samples = self.frame()?.with_context(|| {
+            format!(
+                "field audio validation stopped early at frame {}",
+                self.frame
+            )
+        })?;
+        ensure!(
+            samples.iter().all(|s| s.is_finite()),
+            "nonfinite field audio output at frame {}",
+            self.frame
+        );
+        Ok(samples)
+    }
+
+    /// Render each stereo frame through the production mixer, including silent tails.
+    pub(super) fn render_until(&mut self, end: u64) -> Result<f32> {
+        let mut peak = 0_f32;
+        while self.frame < end {
+            for sample in self.pcm()? {
+                peak = peak.max(sample.abs());
+            }
+        }
+        Ok(peak)
+    }
+
+    pub(super) fn render_update(&mut self, control: &Control, updates: u64) -> Result<f32> {
+        let end = updates * u64::from(RATE) * UPDATE_RATE_DENOMINATOR / UPDATE_RATE_NUMERATOR;
+        let peak = self.render_until(end)?;
+        control.acknowledge_frames(self.frame);
+        control.check()?;
+        Ok(peak)
+    }
+}
 
 pub(crate) struct Playback {
     pub(super) control: Control,
@@ -17,8 +53,12 @@ pub(crate) struct Playback {
 }
 impl Playback {
     pub(crate) fn new(assets: impl Into<Arc<Assets>>, field: &mut FieldSession) -> Self {
-        let (source, control) = assets.into().session();
         field.voice_feedback = true;
+        Self::with_assets(assets.into())
+    }
+
+    fn with_assets(assets: Arc<Assets>) -> Self {
+        let (source, control) = assets.session();
         Self {
             control,
             frames: source.decoder(),
@@ -51,9 +91,10 @@ impl Playback {
             .movie(field.events.world.movie.as_ref().is_some_and(|movie| {
                 movie.operation.is_pending() && movie.operation.progress().ready
             }))?;
-        for command in std::mem::take(&mut field.events.world.audio_commands) {
+        let tick = field.events.tick();
+        for command in field.events.world.audio_commands.drain(..) {
             self.commands
-                .push((field.events.tick(), self.frames.frame, command.clone()));
+                .push((tick, self.frames.frame, command.clone()));
             self.control.send(command)?;
         }
         self.advance()
@@ -61,26 +102,14 @@ impl Playback {
 
     pub(super) fn advance(&mut self) -> Result<()> {
         self.updates += 1;
-        let end = self.updates * u64::from(RATE) * UPDATE_RATE_DENOMINATOR / UPDATE_RATE_NUMERATOR;
-        while self.frames.frame < end {
-            self.frame()?;
-        }
-        self.control.acknowledge_frames(self.frames.frame);
-        self.control.check()
+        self.peak = self
+            .peak
+            .max(self.frames.render_update(&self.control, self.updates)?);
+        Ok(())
     }
 
-    fn frame(&mut self) -> Result<()> {
-        let samples = self
-            .frames
-            .frame()?
-            .context("field audio validation stopped early")?;
-        ensure!(
-            samples.iter().all(|s| s.is_finite()),
-            "nonfinite field audio output"
-        );
-        for sample in samples {
-            self.peak = self.peak.max(sample.abs());
-        }
+    fn drain(&mut self, end: u64) -> Result<()> {
+        self.peak = self.peak.max(self.frames.render_until(end)?);
         Ok(())
     }
 
@@ -88,10 +117,7 @@ impl Playback {
         // Consume queued commands and reach the next score block so newly
         // admitted cues execute before their owners retire.
         let block = self.frames.stream_block.len() as u64;
-        let admitted = self.frames.frame.next_multiple_of(block) + 1;
-        while self.frames.frame < admitted {
-            self.frame()?;
-        }
+        self.drain(self.frames.frame.next_multiple_of(block) + 1)?;
         if self.frames.battle.is_some() {
             self.frames
                 .battle_command(0, super::battle::Command::End(false))?;
@@ -101,32 +127,25 @@ impl Playback {
 
         // A synthesized source has no declared PCM duration; scene retirement
         // stops that source, then drains the same submitted block/release tail.
-        let voice_frames = self
-            .frames
-            .voice
-            .as_ref()
-            .and_then(|voice| voice.remaining_frames())
-            .unwrap_or(0);
-        if self
-            .frames
-            .voice
-            .as_ref()
-            .is_some_and(|voice| voice.remaining_frames().is_none())
-        {
-            self.frames.stop_voice()?;
-        }
+        let voice_frames = match &self.frames.voice {
+            Some(voice) => match voice.remaining_frames() {
+                Some(frames) => frames,
+                None => {
+                    self.frames.stop_voice()?;
+                    0
+                }
+            },
+            None => 0,
+        };
         // Dropping a score drains its submitted block and native release.
         let score_frames = block + u64::from(resonance_audio::RELEASE_FRAMES);
-        let retirement = self.frames.frame + voice_frames.max(score_frames);
-        while self.frames.frame < retirement {
-            self.frame()?;
-        }
+        self.drain(self.frames.frame + voice_frames.max(score_frames))?;
         ensure!(
             self.frames.voice.is_none(),
             "field voice exceeded its declared duration"
         );
         while !self.frames.studio.is_silent() {
-            self.frame()?;
+            self.drain(self.frames.frame + 1)?;
         }
         self.control.acknowledge_frames(self.frames.frame);
         self.control.check()
@@ -166,51 +185,27 @@ impl Playback {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures::*;
     use super::*;
     use resonance_content::diagnostics::Diagnostics;
     use resonance_events::AudioCommand;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn playback(assets: Assets) -> Playback {
-        let (source, control) = Arc::new(assets).session();
-        Playback {
-            control,
-            frames: source.decoder(),
-            updates: 0,
-            peak: 0.,
-            commands: vec![],
-        }
-    }
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn finish_consumes_queued_long_voice_and_retires_music_and_effects() -> Result<()> {
         let mut assets = Assets::silent(Diagnostics::new(true));
         assets.voice_gains.fill(1.);
         let length = RATE as usize * 12;
-        super::super::test_insert_voice(
-            &mut assets,
-            7,
-            Arc::new(super::super::test_clip(vec![12000; length], RATE, 1)),
-        );
-        super::super::test_insert_music(&mut assets, 0, super::super::test_music(), None);
-        super::super::test_insert_sound(&mut assets, 1, super::super::test_score());
-        let mut playback = playback(assets);
-        // Admit at a non-block boundary: queued playback must reach the mixer.
-        playback.frame()?;
-        let complete = Arc::new(AtomicBool::new(false));
-        playback
-            .control
-            .send(AudioCommand::Music(resonance_events::MusicCommand::Play(0)))?;
-        playback.control.send(AudioCommand::Sound {
-            id: 1,
-            pan: 64,
-            volume: 127,
-            slot: Some(0),
-        })?;
-        playback.control.send(AudioCommand::Voice {
-            resource: 7,
-            completion: Some(complete.clone()),
-        })?;
+        test_insert_voice(&mut assets, 7, recorded_voice(vec![12000; length], 1));
+        test_insert_music(&mut assets, 0, test_music(), None);
+        test_insert_sound(&mut assets, 1, test_score());
+        let mut playback = Playback::with_assets(Arc::new(assets));
+        // Admit at a non-block boundary so queued playback must reach the mixer.
+        playback.drain(1)?;
+        let (voice, complete) = tracked_voice(7);
+        for command in [play(0), test_sound(1, Some(0)), voice] {
+            playback.control.send(command)?;
+        }
         playback.finish()?;
         assert!(complete.load(Ordering::Acquire));
         assert!(playback.frames.voice.is_none());
@@ -225,7 +220,7 @@ mod tests {
     fn finish_renders_delayed_reverb_after_sources_are_gone() -> Result<()> {
         let mut assets = Assets::silent(Diagnostics::new(true));
         assets.reverbs = [[0.7, 1., 0.05, 0.6, 0.1]; 2];
-        let mut playback = playback(assets);
+        let mut playback = Playback::with_assets(Arc::new(assets));
         playback
             .frames
             .synth
@@ -243,7 +238,7 @@ mod tests {
 
     #[test]
     fn finish_checks_commands_even_without_an_active_source() -> Result<()> {
-        let mut playback = playback(Assets::silent(Diagnostics::new(true)));
+        let mut playback = Playback::with_assets(Arc::new(Assets::silent(Diagnostics::new(true))));
         playback.control.send(AudioCommand::voice(99))?;
         assert!(playback.finish().is_err());
         Ok(())

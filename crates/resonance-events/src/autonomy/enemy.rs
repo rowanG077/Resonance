@@ -236,30 +236,14 @@ fn patrol(
     random_path: bool,
     random: &mut impl FnMut() -> u32,
 ) -> bool {
-    if path.count == 0 {
+    let Some(target) = path.target() else {
         return false;
-    }
-    path.next = path.next.min(path.count - 1);
-    let target = path.points[usize::from(path.next)];
+    };
     *target_heading = heading(*position, target);
     let delta = [target[0] - position[0], target[1] - position[1]];
     let distance = delta[0].hypot(delta[1]);
     if distance < 1. {
-        if random_path {
-            path.next = (random() % u32::from(path.count)) as u8;
-        } else if path.reverse {
-            if path.next == 0 {
-                path.reverse = false;
-            } else {
-                path.next -= 1;
-            }
-        } else if path.next + 1 < path.count {
-            path.next += 1;
-        } else if path.reverse_at_end {
-            path.reverse = true;
-        } else {
-            path.next = 0;
-        }
+        path.advance(random_path, random);
     } else {
         let fraction = speed.min(distance) / distance
             * if turning(heading_now, *target_heading) {
@@ -282,20 +266,12 @@ mod tests {
         let mut actor = Actor::new(164, [0.; 3]);
         actor.autonomy = Some(Autonomy::new(Behavior::enemy(mode), 3., actor.position));
         actor.enemy = Some(crate::world::Enemy {
-            event: 0,
             behavior: mode,
             normal_speed: 3.,
             alert_speed: 6.,
-            random_turns: 0,
-            alert_response: 0,
             sight_angle: 90.,
             sight_distance: 600.,
-            alerted: false,
-            event_parameters: Default::default(),
-            pause_ticks: 0,
-            pause_outside_view: false,
-            script_flag: false,
-            reaction: crate::effect::StunEffect::None,
+            ..Default::default()
         });
         actor
     }

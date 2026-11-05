@@ -14,8 +14,7 @@ pub use trails::{TrailDefinition, TrailStyle};
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Model {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
@@ -76,8 +75,7 @@ impl Model {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Equipment {
     pub kind: EquipmentKind,
     pub parts: BTreeMap<u8, Model>,
@@ -87,17 +85,13 @@ pub struct Equipment {
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum EquipmentKind {
     Weapon,
     Shield,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct WeaponDefinition {
     pub parts: BTreeMap<u8, Model>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -137,14 +131,36 @@ pub fn capture_equipment(
     let path = key.entry_path();
     let weapon = read_weapon(definition, diagnostics, snapshot.reader(cancelled))
         .with_context(|| path.clone())?;
-    for model in weapon.parts.values() {
-        for texture in model.layers.iter().flat_map(|layer| &layer.scene.textures) {
-            ensure!(!cancelled(), "equipment preparation cancelled");
-            diagnostics.attempt(&path, snapshot.read(texture, ASSET_LIMIT))?;
-        }
-    }
-    ensure!(!cancelled(), "equipment preparation cancelled");
+    capture_textures(
+        snapshot,
+        &path,
+        weapon.parts.values(),
+        diagnostics,
+        cancelled,
+        "equipment",
+    )?;
     Ok(weapon)
+}
+
+/// Effect banks, equipment, and scene weapons share the same model layout.
+/// Preserve traversal order and recover image failures independently of the rig.
+pub(crate) fn capture_textures<'a>(
+    snapshot: &mut Snapshot,
+    path: &str,
+    models: impl Iterator<Item = &'a ModelPart>,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+    scope: &str,
+) -> Result<()> {
+    for texture in models
+        .flat_map(|model| &model.layers)
+        .flat_map(|layer| &layer.scene.textures)
+    {
+        ensure!(!cancelled(), "{scope} preparation cancelled");
+        diagnostics.attempt(path, snapshot.read(texture, ASSET_LIMIT))?;
+    }
+    ensure!(!cancelled(), "{scope} preparation cancelled");
+    Ok(())
 }
 
 /// A scene-owned temporary weapon uses the same editable model bindings as an
@@ -175,18 +191,14 @@ pub fn prepare_part(
     part: &mut crate::model_preview::PreviewPart,
     mut read: impl Reader,
 ) -> Result<()> {
-    part.scene.validate_textures(&mut read)?;
-    part.scene
-        .prepare_bones(&read.read(&part.scene.mesh)?)
-        .with_context(|| part.scene.mesh.clone())?;
+    part.prepare_mesh(&mut read)?;
     part.scene.prepare_motions(read, "decode battle motion")?;
     part.scene.validate(|_| true)?;
     part.selected_clip()?;
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct PartyDefinition {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
@@ -196,19 +208,14 @@ pub struct PartyDefinition {
     pub animations: Vec<PartAnimations>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub null_motions: BTreeSet<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wings: Option<crate::field::document::ModelKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon_prop: Option<WeaponProp>,
     pub victory: crate::battle_victory::document::Selection,
 }
 
 /// Costume-owned visual replacement selected at encounter entry. Combat
 /// attributes and inventory continue to use the equipped item.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct WeaponProp<I = EquipmentKey> {
     pub equipment: I,
     pub minimum_game_clears: u8,
@@ -243,8 +250,7 @@ impl crate::resources::Resource for PartyDefinition {
 /// A costume's body and outline normally share their complete clip bindings.
 /// Keep one declaration with explicit targets; independent parts keep their own
 /// group. No inheritance, lookup file or recursive reference is needed.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct PartAnimations {
     pub parts: Vec<usize>,
     #[serde(with = "crate::scene_clips")]

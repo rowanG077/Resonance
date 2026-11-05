@@ -27,7 +27,6 @@ pub(crate) struct Actor {
     effects: Option<effects::Effects>,
     appearance: appearance::Appearance,
     stage: stage_color::State,
-    particles: model_particles::Pool,
     player: Player,
     pub(crate) front_yaw: f32,
     toon: Handle<Image>,
@@ -126,7 +125,7 @@ impl Actor {
         } else {
             let startup = resident.common.get();
             let common = startup.as_ref().and_then(|s| s.battle.as_deref());
-            Some(effects::Effects::load_with(
+            let mut effects = effects::Effects::load_with(
                 prepared.effects,
                 prepared.wings.as_ref(),
                 resident.diagnostics.clone(),
@@ -138,7 +137,9 @@ impl Actor {
                         Some(&loads),
                     ))
                 },
-            )?)
+            )?;
+            effects.models = particles;
+            Some(effects)
         };
         let toon = renderer
             .server
@@ -155,7 +156,6 @@ impl Actor {
             effects,
             appearance: default(),
             stage: stage_color::State::new([64, 64, 64, 255]),
-            particles,
             front_yaw: front_yaw(&prepared.player)?,
             player: prepared.player,
             toon,
@@ -180,8 +180,7 @@ impl Actor {
 
     fn prepare(&mut self, renderer: &mut Renderer) -> Result<bool> {
         let images = std::iter::once(&self.toon)
-            .chain(self.parts().flat_map(|p| &p.textures))
-            .chain(self.particles.images())
+            .chain(self.parts().flat_map(|p| &p.source.textures))
             .chain(self.effects.iter().flat_map(effects::Effects::images));
         for image in images {
             if !crate::field_view::image_ready(&renderer.server, &renderer.assets.images, image)? {
@@ -210,24 +209,14 @@ impl Actor {
                 ready &= part.bound && part.root.is_some_and(|e| renderer.globals.contains(e));
             }
         }
-        if let Some(effects) = &mut self.effects {
-            ready &= self.particles.prepare(
-                &mut default(),
+        if ready && let Some(effects) = &mut self.effects {
+            ready = effects.prepare(
                 &renderer.server,
                 &mut renderer.assets,
                 &mut renderer.sampled,
                 &self.toon,
-                &effects.model_styles(),
-                &self.diagnostics,
+                None,
             )?;
-            if ready {
-                effects.prepare_menu(
-                    &mut renderer.commands,
-                    &mut renderer.assets,
-                    &mut renderer.sampled,
-                    self.layer,
-                )?;
-            }
         }
         Ok(ready)
     }
@@ -329,42 +318,17 @@ impl Actor {
         if is_arte {
             draw.begin(&bodies, &weapons, &accessories, &mut renderer.commands);
         }
-        for body in &bodies {
-            let alpha = body.tint[3];
-            let outline = self.player.battle_frame().map_or_else(
-                || default_outline(alpha),
-                |frame| {
-                    appearance::outline(
-                        &frame.actors[body.actor.index()],
-                        !frame.clock.paused(),
-                        frame.update,
-                        alpha,
-                    )
-                },
-            );
-            draw.body(
-                body,
-                true,
-                outline,
-                None,
-                &mut renderer.commands,
-                &mut renderer.globals,
-                &mut renderer.assets.surfaces,
-            )?;
-        }
-        for weapon in &weapons {
-            draw.weapon(
-                weapon,
+        draw.draw(
+            &bodies,
+            &weapons,
+            &accessories,
+            self.player.battle_frame(),
+            None,
+            |actor| {
                 bodies
                     .iter()
-                    .any(|body| body.actor == weapon.owner && body.visible),
-                &mut renderer.commands,
-                &mut renderer.globals,
-                &mut renderer.assets.surfaces,
-            )?;
-        }
-        draw.accessories(
-            &accessories,
+                    .any(|body| body.actor == actor && body.visible)
+            },
             &mut renderer.commands,
             &mut renderer.globals,
             &mut renderer.assets.surfaces,
@@ -374,27 +338,18 @@ impl Actor {
                 layer: self.layer,
                 transform,
             };
-            self.particles.placement = Some(placement);
-            effects.apply_models(
-                &mut self.particles,
+            effects.apply(
+                effects::View::Menu(&bodies, placement),
+                &self.models,
                 &particles,
-                &self.order,
+                self.wings
+                    .as_ref()
+                    .map(accessories::State::sparkles)
+                    .unwrap_or_default(),
                 light,
+                &self.order,
                 &mut renderer.commands,
                 &mut renderer.assets.surfaces,
-            )?;
-            let sparkles = self
-                .wings
-                .as_ref()
-                .map(accessories::State::sparkles)
-                .unwrap_or_default();
-            effects.apply_particles(
-                &bodies,
-                &self.models,
-                (&particles, sparkles),
-                effects::View::Menu(placement),
-                &mut renderer.commands,
-                &self.order,
             )?;
         }
         Ok(true)
@@ -411,7 +366,6 @@ impl Actor {
         }
         if let Some(effects) = &self.effects {
             effects.hide(&mut renderer.commands);
-            self.particles.hide_all(&mut renderer.commands);
         }
     }
 
@@ -427,7 +381,6 @@ impl Actor {
         if let Some(effects) = self.effects {
             effects.despawn(&mut renderer.commands);
         }
-        self.particles.despawn(&mut renderer.commands);
     }
 }
 
@@ -464,19 +417,7 @@ mod tests {
     fn viewport_places_carried_layers_together_and_fences_only_visible_meshes() -> Result<()> {
         let mut world = World::new();
         let mut surfaces = Assets::<TitleSurface>::default();
-        let spec = PreviewPart {
-            scene: serde_json::from_value(serde_json::json!({
-                "resource": 0, "mesh": "mock.glb", "textures": [],
-                "materials": [{"meshes": [0]}],
-                "translation": [0, 0, 0], "clips": [], "autoplay": false,
-                "texture_animations": []
-            }))?,
-            animation: None,
-            attached_to: None,
-            additive: false,
-            uv_offsets: vec![],
-        };
-        let mut part = Part::unbound(spec.into(), Handle::default(), vec![]);
+        let mut part = super::super::tests::test_part(serde_json::json!([{"meshes": [0]}]))?;
         let root = world.spawn(GlobalTransform::IDENTITY).id();
         part.root = Some(root);
         part.materials.push(surfaces.add(TitleSurface::default()));
@@ -529,16 +470,9 @@ mod tests {
                         visible_draws: Some(&mut visible),
                     };
                     let weapon = resonance_battle::WeaponFrame {
-                        normal_draw_override: None,
-                        owner: ActorId::from_index(0).unwrap(),
                         slot: Some(WeaponSlot(1)),
-                        attachment: None,
-                        visible: true,
                         tint: [64, 64, 64, 255],
-                        material: ModelMaterial::Normal,
                         resource: ResourceId(0),
-                        clip: None,
-                        frame: 0.,
                         world: Mat4::from_translation(Vec3::Y * 4.).to_cols_array_2d(),
                         bones: Arc::new(
                             Palette::independent(vec![
@@ -547,11 +481,20 @@ mod tests {
                             ])
                             .with_hidden(vec![1]),
                         ),
-                        links: vec![],
-                        texture: None,
+                        ..crate::battle::fixtures::weapon(ActorId::from_index(0).unwrap())
                     };
-                    draw.weapon(&weapon, true, &mut commands, &mut globals, &mut surfaces)
-                        .unwrap();
+                    draw.draw(
+                        &[],
+                        std::slice::from_ref(&weapon),
+                        &[],
+                        None,
+                        None,
+                        |_| true,
+                        &mut commands,
+                        &mut globals,
+                        &mut surfaces,
+                    )
+                    .unwrap();
                     // The next pose drops the temporary arte weapon.
                     draw.begin(&[], &[], &[], &mut commands);
                     assert!(draw.models[&weapon.resource].instances[0].key.is_none());

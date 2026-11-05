@@ -1,19 +1,15 @@
 //! Editable, named dynamics. Joint indices exist only after model preparation.
 use super::{Chain, CollisionPlane, Joint};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq)]
 #[serde(transparent)]
 pub struct Definition {
     pub chains: Vec<ChainDefinition>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct ChainDefinition {
     pub name: String,
     /// Keep a rig's joint and animation bindings available without simulating it.
@@ -39,7 +35,6 @@ pub struct ChainDefinition {
     pub lock_rotation_x: bool,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub lock_rotation_y: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collision_plane: Option<PlaneDefinition>,
 }
 
@@ -57,7 +52,7 @@ fn default_strength(value: &f32) -> bool {
 }
 
 /// One common value, or one value per named joint in the same order.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum Parameter {
     Uniform(f32),
@@ -85,8 +80,7 @@ impl Parameter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct PlaneDefinition {
     pub anchor: String,
     pub normal: [f32; 3],

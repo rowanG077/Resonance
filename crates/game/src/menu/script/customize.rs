@@ -36,8 +36,8 @@ menu_enum!(
 macro_rules! switches {
     ($($name:ident),+ $(,)?) => {
         const SWITCHES: Type = record!("game::customize::Switches", $($name: Bool),+);
-        fn switches(d: &CustomizeSettings) -> impl Iterator<Item = i32> {
-            [$(i32::from(d.$name)),+].into_iter()
+        fn switches(d: &CustomizeSettings) -> [bool; SWITCHES.slots()] {
+            [$(d.$name),+]
         }
         fn set_switches(d: &mut CustomizeSettings, values: &[i32]) {
             let [$($name),+] = values else { unreachable!() };
@@ -51,85 +51,43 @@ switches! {
     learn_elemental_artes, learn_both_arte_paths,
 }
 
-const COLOR: Type = Type::Array {
-    element: &I32,
-    len: 4,
-};
-const PALETTE: Type = Type::Array {
-    element: &COLOR,
-    len: options::COLOR_GROUPS.len() as u16,
-};
-const OPTION: Type = record! {
-    "game::customize::Option", name: TEXT, description: TEXT, length, language: TEXT,
-};
-const DISPLAY: Type = record! {
-    "game::customize::Display",
-    mode: TEXT, native: Bool, antialiasing: TEXT, backend: TEXT,
-    available: Bool, active: TEXT, overridden: Bool,
-};
-const LABELS: Type = record! {
-    "game::customize::Labels",
-    display: DISPLAY,
-    difficulties: Type::Array { element: &TEXT, len: options::DIFFICULTIES.len() as u16 },
-    channels: Type::Array { element: &TEXT, len: options::VOLUME_CHANNELS.len() as u16 },
-    colors: Type::Array { element: &TEXT, len: options::COLOR_GROUPS.len() as u16 },
-    confirmation: TEXT,
-};
-const CONTROLS: Type = record! {
-    "game::customize::Controls",
-    actions: Type::Array { element: &TEXT, len: StandardAction::ALL.len() as u16 },
-    message: TEXT,
-};
-const SETTINGS: Type = record! {
-    "game::customize::Settings",
-    message_speed, battle_rank, window, background, display_mode, text_language, audio_language,
-    width, height, anti_aliasing, graphics_backend, stereo: Bool,
-    volumes: Type::Array { element: &I32, len: 5 },
-    colors: PALETTE, switches: SWITCHES,
-};
-const DRAFT: Type = record! {
-    "game::customize::Draft",
-    actions, preview_seconds, forget: Bool, recording: Bool, display_blocked: Bool,
-    text_languages, audio_languages, settings: SETTINGS,
-};
-const CHOICE: Type = record!("game::customize::Choice", value, height, native: Bool, label: TEXT);
-const GRAPHICS: Type = record!("game::customize::Graphics", count, applied, index);
+const COLOR: Type = array(&I32, 4);
+const PALETTE: Type = array(&COLOR, options::COLOR_GROUPS.len());
+menu_record! {
+    SETTINGS = customize::Settings;
+    fn settings(s: &Customize) {
+        let d = &s.draft;
+        let [text, audio] = s.languages();
+        let language = |choices: &[resonance_content::localization::TextLanguage], id: &str| {
+            choices.iter().position(|l| l.id == id).map_or(-1, |i| i as i32)
+        };
+    } -> {
+        message_speed = d.message_speed, battle_rank = d.battle_rank,
+        window = d.window, background = d.background,
+        display_mode = s.display_mode() as i32,
+        text_language = language(text, &d.text_language),
+        audio_language = language(audio, &d.audio_language),
+        width = d.resolution[0] as i32, height = d.resolution[1] as i32,
+        anti_aliasing = d.anti_aliasing as i32, graphics_backend = d.graphics_backend as i32,
+        stereo: Bool = d.stereo, volumes: [I32; 5] = d.volumes.channels(),
+        colors: PALETTE = d.colors.groups(), switches: SWITCHES = switches(d),
+    }
+}
 
-fn draft(menu: &Menu) -> NativeResult {
-    let s = &menu.customize;
-    let d = &s.draft;
-    let [text, audio] = s.languages();
-    let language = |choices: &[resonance_content::localization::TextLanguage], id: &str| {
-        choices
-            .iter()
-            .position(|l| l.id == id)
-            .map_or(-1, |i| i as i32)
-    };
-    let mut values = vec![
-        StandardAction::ALL.len() as i32,
-        s.display_preview.map_or(0, |p| p.remaining_secs.into()),
-        s.forget_confirmation_key().is_some().into(),
-        menu.drafts().key_capture.is_some().into(),
-        s.display_input_blocked.into(),
-        text.len() as i32,
-        audio.len() as i32,
-        d.message_speed.into(),
-        d.battle_rank.into(),
-        d.window.into(),
-        d.background.into(),
-        s.display_mode() as i32,
-        language(text, &d.text_language),
-        language(audio, &d.audio_language),
-        d.resolution[0] as i32,
-        d.resolution[1] as i32,
-        d.anti_aliasing as i32,
-        d.graphics_backend as i32,
-        d.stereo.into(),
-    ];
-    values.extend(d.volumes.channels().map(i32::from));
-    values.extend(d.colors.groups().into_iter().flatten().map(i32::from));
-    values.extend(switches(d));
-    NativeResult::Values(values)
+menu_record! {
+    DISPLAY = customize::Display;
+    fn display(s: &Customize, data: &options::Document, t: &mut TextStore) {
+        let d = &s.draft;
+        let mut caption = |key| t.insert(paint::menu_label(&data.labels, key).script()?);
+    } -> {
+        mode: TEXT = caption(s.display_mode().label_key())?,
+        native: Bool = s.native_resolution() == Some(d.resolution),
+        antialiasing: TEXT = caption(d.anti_aliasing.label_key())?,
+        backend: TEXT = caption(d.graphics_backend.label_key())?,
+        available: Bool = s.backend_choices().contains(&d.graphics_backend),
+        active: TEXT = s.active_backend.map_or(Ok(-1), |backend| caption(backend.label_key()))?,
+        overridden: Bool = s.backend_override,
+    }
 }
 
 // Validate the whole replacement before changing either the draft or its preview.
@@ -196,7 +154,7 @@ fn apply(s: &mut Customize, values: &[i32]) -> Result<(), String> {
             .get(mode as usize)
             .ok_or("invalid display mode")?;
     }
-    next.validate().map_err(|e| e.to_string())?;
+    next.validate().script()?;
     if change_mode {
         s.display_mode_override = None;
     }
@@ -213,7 +171,7 @@ fn edit(h: &Host<'_>) -> Result<(), String> {
             && !s.committed
             && !h.menu.needs_physical_capture()
             && s.display_preview.is_none()
-            && h.menu.customize_data.is_some(),
+            && h.menu.optional.customize_data.is_some(),
     )
 }
 
@@ -254,7 +212,11 @@ fn binding(menu: &mut Menu, command: i32, index: usize) -> Result<bool, String> 
         .get(index)
         .ok_or("invalid control action")?;
     let s = &mut menu.customize;
-    let data = menu.customize_data.as_ref().ok_or("missing options")?;
+    let data = menu
+        .optional
+        .customize_data
+        .as_ref()
+        .ok_or("missing options")?;
     if command == Binding::Record as i32 {
         s.record_binding(menu.scripts.drafts_mut(), action);
     } else if command == Binding::Clear as i32 {
@@ -272,76 +234,82 @@ fn binding(menu: &mut Menu, command: i32, index: usize) -> Result<bool, String> 
 }
 
 fn document(menu: &Menu) -> Result<&options::Document, String> {
-    Ok(&menu.customize_data().map_err(|e| e.to_string())?.document)
+    Ok(&menu.customize_data().script()?.document)
 }
 
-fn label<'a>(
-    labels: &'a std::collections::BTreeMap<String, String>,
-    key: &str,
-) -> Result<&'a str, String> {
-    labels
-        .get(key)
-        .map(String::as_str)
-        .ok_or_else(|| format!("menu label {key:?} was not prepared"))
-}
-
-fn choice(menu: &Menu, id: usize, index: usize, t: &mut TextStore) -> Reply {
-    let s = &menu.customize;
-    if id == RESOLUTION_OPTION {
-        let size = *s.resolution_choices().get(index).ok_or("invalid size")?;
-        let native = s.native_resolution() == Some(size);
-        return Ok(NativeResult::Values(vec![
-            size[0] as i32,
-            size[1] as i32,
-            native.into(),
-            -1,
-        ]));
+menu_record! {
+    CHOICE = customize::Choice;
+    fn choice(menu: &Menu, id: usize, index: usize, t: &mut TextStore) {
+        let s = &menu.customize;
+        let mut label = |key| t.insert(paint::menu_label(&document(menu)?.labels, key).script()?);
+        let (value, height, native, label) = match id {
+            RESOLUTION_OPTION => {
+                let size = *s.resolution_choices().get(index).ok_or("invalid size")?;
+                (size[0] as i32, size[1] as i32, s.native_resolution() == Some(size), -1)
+            }
+            ANTI_ALIASING_OPTION => {
+                let aa = *s.anti_aliasing_choices().get(index).ok_or("invalid AA")?;
+                (aa as i32, 0, false, label(aa.label_key())?)
+            }
+            GRAPHICS_BACKEND_OPTION => {
+                let backend = *s.backend_choices().get(index).ok_or("invalid backend")?;
+                (backend as i32, 0, false, label(backend.label_key())?)
+            }
+            _ => return Err("invalid graphics option".into()),
+        };
+    } -> {
+        value, height, native: Bool, label: TEXT,
     }
-    let (value, key) = match id {
-        ANTI_ALIASING_OPTION => {
-            let aa = *s.anti_aliasing_choices().get(index).ok_or("invalid AA")?;
-            (aa as i32, aa.label_key())
-        }
-        GRAPHICS_BACKEND_OPTION => {
-            let backend = *s.backend_choices().get(index).ok_or("invalid backend")?;
-            (backend as i32, backend.label_key())
-        }
-        _ => return Err("invalid graphics option".into()),
-    };
-    let name = label(&document(menu)?.labels, key)?;
-    Ok(NativeResult::Values(vec![value, 0, 0, t.insert(name)?]))
+}
+
+fn captions<const N: usize>(
+    t: &mut TextStore,
+    table: &std::collections::BTreeMap<String, String>,
+    keys: [&str; N],
+) -> Result<[i32; N], String> {
+    map_array(keys, |key| {
+        t.insert(paint::menu_label(table, key).script()?)
+    })
 }
 
 menu_reads! {
-    customize::draft() -> DRAFT => |h, _| Ok(draft(h.page(Page::Customize)?));
-    customize::graphics(option_id, value, height) -> GRAPHICS => |h, a| {
+    customize::draft() => |h| {
+        let menu = h.page(Page::Customize)?;
+        let s = &menu.customize;
+        let [text, audio] = s.languages();
+    } -> Draft {
+        actions = StandardAction::ALL.len() as i32,
+        preview_seconds = s.display_preview.map_or(0, |p| p.remaining_secs),
+        forget: Bool = s.forget_confirmation_key().is_some(),
+        recording: Bool = menu.drafts().key_capture.is_some(),
+        display_blocked: Bool = s.display_input_blocked,
+        text_languages = text.len() as i32, audio_languages = audio.len() as i32,
+        settings: SETTINGS = settings(s)?,
+    };
+    customize::graphics(option_id: usize, value, height) => |h| {
         let s = &h.page(Page::Customize)?.customize;
-        let option = a[0] as usize;
         let (count, applied) = s
-            .graphics_options(option)
+            .graphics_options(option_id)
             .ok_or("invalid graphics option")?;
-        let index = s.graphics_index(option, a[1], a[2]).unwrap_or(0);
-        Ok(NativeResult::Values(vec![
-            count as i32,
-            applied.map_or(-1, |i| i as i32),
-            index as i32,
-        ]))
+        let index = s.graphics_index(option_id, value, height).unwrap_or(0);
+    } -> Graphics {
+        count = count as i32,
+        applied = applied.map_or(-1, |i| i as i32),
+        index = index as i32,
     };
-    customize::choice(option_id, index) -> CHOICE => |h, a, t| {
-        choice(h.page(Page::Customize)?, a[0] as usize, a[1] as usize, t)
+    customize::choice(option_id: usize, index: usize) -> CHOICE => |h, t| {
+        values(choice(h.page(Page::Customize)?, option_id, index, t)?)
     };
-    customize::theme(window) -> PALETTE => |h, a| {
+    customize::theme(window: usize) -> PALETTE => |h| {
         let data = document(h.page(Page::Customize)?)?;
-        let key = options::WINDOWS.get(a[0] as usize).ok_or("invalid window theme")?;
-        let colors = data.themes[*key].groups().into_iter().flatten();
-        Ok(NativeResult::Values(colors.map(i32::from).collect()))
+        let key = options::WINDOWS.get(window).ok_or("invalid window theme")?;
+        Ok(data.themes[*key].groups().result())
     };
-    customize::option(option_id) -> OPTION => |h, a, t| {
+    customize::option(option_id: usize) => |h, t| {
         let menu = h.page(Page::Customize)?;
         let data = document(menu)?;
         let s = &menu.customize;
-        let id = a[0] as usize;
-        let language = match id {
+        let language = match option_id {
             TEXT_LANGUAGE_OPTION => Some((s.text_language_label(), &s.draft.text_language)),
             AUDIO_LANGUAGE_OPTION => Some((s.audio_language_label(), &s.draft.audio_language)),
             0..TEXT_LANGUAGE_OPTION => None,
@@ -359,84 +327,68 @@ menu_reads! {
         } else {
             -1
         };
-        let description = data.option_description(id);
+        let description = data.option_description(option_id);
         let length = description.chars().filter(|ch| !ch.is_control())
             .take(usize::from(u16::MAX)).count();
-        Ok(NativeResult::Values(vec![
-            t.insert(data.option_name(id))?, t.insert(description)?, length as i32, language,
-        ]))
+    } -> Option {
+        name: TEXT = t.insert(data.option_name(option_id))?,
+        description: TEXT = t.insert(description)?,
+        length = length as i32, language: TEXT,
     };
-    customize::labels() -> LABELS => |h, _, t| {
+    customize::labels() => |h, t| {
         let menu = h.page(Page::Customize)?;
         let data = document(menu)?;
         let s = &menu.customize;
-        let d = &s.draft;
-        let mut caption = |key| t.insert(label(&data.labels, key)?);
-        let mut values = Vec::with_capacity(LABELS.slots());
-        values.extend([
-            caption(s.display_mode().label_key())?,
-            (s.native_resolution() == Some(d.resolution)).into(),
-            caption(d.anti_aliasing.label_key())?,
-            caption(d.graphics_backend.label_key())?,
-            s.backend_choices().contains(&d.graphics_backend).into(),
-            s.active_backend.map_or(Ok(-1), |backend| caption(backend.label_key()))?,
-            s.backend_override.into(),
-        ]);
-        for (table, keys) in [
-            (&data.difficulties, &options::DIFFICULTIES[..]),
-            (&data.volume_channels, &options::VOLUME_CHANNELS[..]),
-            (&data.color_groups, &options::COLOR_GROUPS[..]),
-        ] {
-            for key in keys {
-                values.push(t.insert(label(table, key)?)?);
-            }
-        }
-        values.push(match s.forget_confirmation_key() {
-            Some(key) => t.insert(data.confirmation(key).map_err(|e| e.to_string())?)?,
+    } -> Labels {
+        display: DISPLAY = display(s, data, t)?,
+        difficulties: [TEXT; options::DIFFICULTIES.len()] =
+            captions(t, &data.difficulties, options::DIFFICULTIES)?,
+        channels: [TEXT; options::VOLUME_CHANNELS.len()] =
+            captions(t, &data.volume_channels, options::VOLUME_CHANNELS)?,
+        colors: [TEXT; options::COLOR_GROUPS.len()] =
+            captions(t, &data.color_groups, options::COLOR_GROUPS)?,
+        confirmation: TEXT = match s.forget_confirmation_key() {
+            Some(key) => t.insert(data.confirmation(key).script()?)?,
             None => -1,
-        });
-        Ok(NativeResult::Values(values))
+        },
     };
-    customize::controls() -> CONTROLS => |h, _, t| {
+    customize::controls() => |h, t| {
         let menu = h.page(Page::Customize)?;
         let data = document(menu)?;
-        let mut values = Vec::with_capacity(CONTROLS.slots());
-        for action in StandardAction::ALL {
-            values.push(t.insert(label(&data.labels, action.label_key())?)?);
-        }
-        values.push(menu.customize.binding_message.as_ref().map_or(Ok(-1), |message| t.insert(message))?);
-        Ok(NativeResult::Values(values))
+    } -> Controls {
+        actions: [TEXT; StandardAction::ALL.len()] =
+            captions(t, &data.labels, StandardAction::ALL.map(StandardAction::label_key))?,
+        message: TEXT = menu.customize.binding_message.as_ref().map_or(Ok(-1), |message| t.insert(message))?,
     };
 }
 
 menu_api! {
-    customize::edit(settings: SETTINGS) => |h, a| {
+    customize::edit(settings: [SETTINGS]) => |h| {
         edit(h)?;
-        apply(&mut h.menu.customize, a)?;
+        apply(&mut h.menu.customize, settings)?;
         Ok(DONE)
     };
-    customize::begin_choice(option_id) -> CHOICE => |h, a| {
+    customize::begin_choice(option_id: usize) -> CHOICE => |h| {
         edit(h)?;
         let s = &mut h.menu.customize;
-        let id = a[0] as usize;
-        if id == RESOLUTION_OPTION {
+        if option_id == RESOLUTION_OPTION {
             s.include_draft_resolution();
         }
-        let (_, applied) = s.graphics_options(id).ok_or("invalid graphics option")?;
-        choice(h.menu, id, applied.unwrap_or(0), &mut h.texts)
+        let (_, applied) = s.graphics_options(option_id).ok_or("invalid graphics option")?;
+        values(choice(h.menu, option_id, applied.unwrap_or(0), &mut h.texts)?)
     };
-    customize::finish(command: FINISH) => |h, a| {
-        finish(h, a[0])?;
+    customize::finish(command: FINISH) => |h| {
+        finish(h, command)?;
         Ok(DONE)
     };
-    customize::binding(command: BINDING, action_index) -> Bool => |h, a| {
+    customize::binding(command: BINDING, action_index: usize) -> Bool => |h| {
         edit(h)?;
-        scalar(binding(h.menu, a[0], a[1] as usize)?)
+        scalar(binding(h.menu, command, action_index)?)
     };
-    customize::reset(defaults: Bool) => |h, a| {
+    customize::reset(defaults: Bool) => |h| {
         edit(h)?;
-        let data = h.menu.customize_data.as_ref().ok_or("missing options")?;
-        h.menu.customize.reset_draft(data, a[0] != 0);
+        let data = h.menu.optional.customize_data.as_ref().ok_or("missing options")?;
+        h.menu.customize.reset_draft(data, defaults);
         Ok(DONE)
     };
 }
@@ -502,10 +454,7 @@ mod tests {
             }
             tap(&mut menu, Right, Some(ServiceCue::Navigate.raw()));
             assert_ne!(menu.customize.draft, original);
-            let cancel = FieldInput {
-                pressed_buttons: [Cancel].into(),
-                ..Default::default()
-            };
+            let cancel = press(Cancel);
             assert_eq!(menu.step(cancel), Some(ServiceCue::Error.raw()));
             let error = menu.take_failure().expect("invalid window");
             assert!(

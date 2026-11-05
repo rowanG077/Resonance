@@ -66,8 +66,7 @@ impl NativeHost<'_> {
         )?;
         let skippable = preview || a[1].as_scalar()? != 0;
         let operation = self.world.queue_skit(key, skippable, preview)?;
-        *self.wait = Some(Wait::Complete(operation));
-        Ok(NativeResult::Suspend)
+        self.suspend(Wait::Complete(operation))
     }
 
     pub(crate) fn skit_voice(&mut self, value: &NativeValue) -> Result<NativeResult, String> {
@@ -164,7 +163,7 @@ impl NativeHost<'_> {
             NativeCall::LoadPortrait => {
                 let resource = self.portrait_source(&args[0])?;
                 let scene = self.world.skit.as_mut().ok_or("portrait outside a skit")?;
-                return Ok(NativeResult::Continue(Some(scene.load_portrait(resource)?)));
+                return answer(scene.load_portrait(resource)?);
             }
             NativeCall::CreatePortrait => self.portrait_resource(&args[1])?,
             _ => return Err("unsupported typed portrait service".into()),
@@ -312,13 +311,13 @@ impl NativeHost<'_> {
                         if op == NativeCall::SetActorProperty {
                             *scalar = (f64::from(a[2]) / units) as f32;
                         }
-                        return Ok(NativeResult::Continue(Some(old)));
+                        return answer(old);
                     }
                     if property == PortraitTimeline {
                         if op == NativeCall::SetActorProperty {
                             portrait.timeline = native_timeline(catalog, a[2])?;
                         }
-                        return Ok(NativeResult::Continue(Some(0)));
+                        return answer(0);
                     }
                     let channel = (property.raw() - PortraitEyes.raw()) as usize;
                     if op == NativeCall::SetActorProperty {
@@ -335,7 +334,7 @@ impl NativeHost<'_> {
                         portrait.forced[channel] = forced;
                     }
                 }
-                return Ok(NativeResult::Continue(Some(0)));
+                return answer(0);
             }
             NativeCall::SetActorPosition => {
                 if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {

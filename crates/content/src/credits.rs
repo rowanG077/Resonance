@@ -1,6 +1,6 @@
 //! Prepared credits, independent of the source text control language.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub mod document;
 
@@ -50,17 +50,16 @@ impl Manifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Credits {
     pub style: Style,
     pub scroll: Scroll,
     pub operations: Vec<Operation>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct Style {
     /// Center the column at this X in background pixels and use the full movie height.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movie_column_x: Option<u16>,
     pub glyph_size: [u16; 2],
     pub color: [u8; 4],
@@ -68,7 +67,7 @@ pub struct Style {
     pub tab_width: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Scroll {
     pub height_pixels: i32,
     /// Speed is height_pixels / speed_divisor_ticks pixels per update.
@@ -77,7 +76,7 @@ pub struct Scroll {
     pub stop_margin_pixels: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
     Text {

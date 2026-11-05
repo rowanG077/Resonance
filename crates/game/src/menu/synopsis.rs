@@ -15,12 +15,6 @@ impl Checkpoint {
 }
 
 impl Menu {
-    pub fn synopsis_data(&self) -> anyhow::Result<&menu_data::SynopsisData> {
-        self.synopsis_data
-            .as_deref()
-            .context("synopsis page has not been prepared")
-    }
-
     fn unlocked_synopsis(&self) -> impl Iterator<Item = (u8, &EventRecord)> {
         self.checkpoint
             .iter()

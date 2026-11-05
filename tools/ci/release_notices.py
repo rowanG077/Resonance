@@ -114,8 +114,7 @@ def cargo_packages(root, target):
         if key in packages:
             raise ValueError(f"ambiguous dependency: {key}")
         packages[key] = package
-    tree = cargo("tree", "--target", target, "-p", "resonance", "-p", "resonance-import-cli",
-                 "-p", "resonance-media-tools",
+    tree = cargo("tree", "--target", target, "-p", "resonance", "-p", "resonance-importer",
                  "--edges", "normal,no-proc-macro", "--prefix", "none", "--color", "never")
     keys = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
     return [packages[key] for key in sorted(keys) if packages[key]["source"]]

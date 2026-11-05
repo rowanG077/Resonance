@@ -1,7 +1,7 @@
 //! Only authored effect instructions and entry voices belong in each cue.
 use super::*;
 use crate::{
-    data::{Command, Event, EventKind, Note, Score, ScoreOrigin, VoiceSource},
+    data::{Command, Event, EventKind, Note, Score, ScoreOrigin, VoiceSource, is_default},
     music_voice::Controls,
     package::editable::Sample,
 };
@@ -23,7 +23,7 @@ pub struct Recipe {
     #[asset_schema(as = "BTreeMap<u16, Sample>")]
     pub samples: BTreeMap<u16, Sample>,
     pub voices: Vec<Voices>,
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub duration_ticks: u32,
     #[serde(
         default,
@@ -62,16 +62,8 @@ pub struct SharedProgram {
 pub struct Voices {
     pub group: u16,
     pub notes: Vec<Note>,
-    #[serde(default, skip_serializing_if = "channel_zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub channel: u8,
-}
-
-fn channel_zero(value: &u8) -> bool {
-    *value == 0
-}
-
-fn zero(value: &u32) -> bool {
-    *value == 0
 }
 
 impl Recipe {

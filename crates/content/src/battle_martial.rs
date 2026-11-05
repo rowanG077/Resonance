@@ -5,7 +5,7 @@ use crate::{
     battle_voice::Sound,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// A pose waits for the full duration of every earlier blend.
@@ -83,9 +83,7 @@ pub fn elapse_events<S, V>(
     Ok(())
 }
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(symphonia_script::TryMap)]
 #[serde(
     bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"),
     deny_unknown_fields
@@ -149,7 +147,7 @@ pub struct Attack<E = Event, V = Sound> {
 }
 
 /// Follow-ups on the same action clock as the martial attack's launches.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, Copy)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Seal {
     Stat {
@@ -158,9 +156,7 @@ pub enum Seal {
         duration: crate::battle_conditions::Duration,
         effect: u16,
         /// Absolute seals skip the luck comparison.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         chance: Option<SealChance>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pinion: Option<CallbackProjectile>,
     },
     Drain {
@@ -180,14 +176,14 @@ pub enum Seal {
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct SealChance {
     pub base_percent: u16,
     pub luck_divisor: u16,
 }
 
 /// A resident projectile and its hit slot in the track's `callback_hits`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct CallbackProjectile {
     pub member: u16,
     pub hit: u8,
@@ -204,13 +200,13 @@ impl CallbackProjectile {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct CycloneCapture {
     pub radius: f32,
     pub resisted_from: crate::battle_profile::Size,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Presentation {
     /// A localized callback caption replaces the usual opening arte notice.
@@ -306,23 +302,20 @@ where
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(bound = "M: crate::battle_motion::Label")]
 pub struct PoseStep<M = u16> {
     pub start: PoseStart,
     pub pose: ActionPose<M>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum PoseStart {
     At(u16),
     AfterPrevious,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 pub struct ProjectileFeedback {
     pub effect: u16,
     pub sound: u16,
@@ -330,8 +323,7 @@ pub struct ProjectileFeedback {
 }
 
 /// A stationary box released at an elapsed tick, relative to the attacker's facing.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Shockwave {
     pub at: u16,
     pub offset: [f32; 3],
@@ -340,7 +332,7 @@ pub struct Shockwave {
     pub hit: crate::battle_action::ActionHit,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ChainDelay {
     pub minimum_proficiency: u8,
     pub ticks: u16,
@@ -348,16 +340,14 @@ pub struct ChainDelay {
 
 /// A projectile released at the first connected hit. The impact effect
 /// is independent of the projectile's own birth effect.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct ContactBurst {
     pub hit: crate::battle_action::ActionHit,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
     pub projectile: BurstProjectile,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum BurstProjectile {
     Cylinder {
         lifetime: u32,
@@ -371,14 +361,14 @@ pub enum BurstProjectile {
 }
 
 /// A separate pose played on reaching the floor, before idle recovery.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct Landing {
     pub pose: ActionPose,
     pub settle: u16,
     pub kind: LandingKind,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, Copy)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LandingKind {
     /// Finish all strikes before waiting for the ground.
@@ -388,13 +378,11 @@ pub enum LandingKind {
     /// The landing opens the chain window and can release a projectile.
     Chain {
         effect: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         projectile: Option<CallbackProjectile>,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Launch {
     pub at: u16,
     /// Local placement for volleys and secondary rain shots.
@@ -476,12 +464,11 @@ pub(crate) fn validate_launches(
 
 /// Resident projectiles for a timed launch track. Hit zero belongs to the
 /// primary shot and hit one to its burst or the scattered rain.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, Copy)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Shots {
     Volley {
         member: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         burst: Option<ShotBurst>,
     },
     Sweep {
@@ -499,7 +486,7 @@ pub enum Shots {
 }
 
 /// A blockable burst released on a secondary launch or on each rebound.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct ShotBurst {
     pub member: u16,
     pub effect: u8,
@@ -507,8 +494,7 @@ pub struct ShotBurst {
 }
 
 /// Roll once before elemental substitution. On success, play the alternate track.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct LuckyAlternate {
     pub minimum_uses: u16,
     /// Divide the user's luck by this value to get the success percentage.
@@ -517,8 +503,7 @@ pub struct LuckyAlternate {
 }
 
 /// Repeated hammer contacts share one template. Each pattern owns its motion.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Hammer {
     pub pattern: HammerPattern,
     pub member: u16,
@@ -530,23 +515,19 @@ pub struct Hammer {
     pub impact_sound: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct HammerShot {
     pub birth_effect: u8,
     pub hit: crate::battle_action::ActionHit,
 }
 
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, symphonia_script::TryMap)]
 pub struct ProjectileVariant<P = HammerShot> {
     pub when: ProjectileCondition,
     pub projectile: P,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProjectileCondition {
     Luck {
@@ -560,7 +541,7 @@ pub enum ProjectileCondition {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HammerPattern {
     Volley {
@@ -584,14 +565,10 @@ pub enum HammerPattern {
 }
 
 /// Item Thief changes only its remaining track after a successful transaction.
-#[derive(
-    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(omit_none, symphonia_script::TryMap)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"))]
 pub struct Steal<E = Event, V = Sound> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub success_voice: Option<V>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_voice: Option<V>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gald: bool,
@@ -601,11 +578,10 @@ pub struct Steal<E = Event, V = Sound> {
     pub success_duration: u16,
     pub success_events: Vec<(u16, E)>,
     /// Omit to skip both the bonus roll and its projectiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bonus: Option<StealBonus>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct StealBonus {
     pub at: u16,
     pub odds: StealBonusOdds,
@@ -617,7 +593,7 @@ pub struct StealBonus {
     pub velocity_jitter: [f32; 3],
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct StealBonusOdds {
     pub minimum_uses: u16,
     pub base_percent: u8,
@@ -982,7 +958,7 @@ mod authored_tests {
         assert_eq!(unison.ingredient(&key).unwrap().0, &key);
         let mut snapshot = library.snapshot();
         let captured = action::capture(&mut snapshot, &technique.action, &|| false)?;
-        let action = captured.definition;
+        let action = library.catalogue()?.get(&technique.action)?;
         let action::Execution::Martial(attack) = &action.execution else {
             anyhow::bail!("Ghost Wolf is not a martial action")
         };

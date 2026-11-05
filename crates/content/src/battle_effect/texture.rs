@@ -6,8 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// A palette page. Its authored UV space is independent of the stored pixels.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct EffectImage {
     #[serde(rename = "image")]
     #[asset_schema(as = "crate::media::links::Sprite")]

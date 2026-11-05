@@ -1,4 +1,3 @@
-use super::super::named_tests::{fixture, flac, looped_flac, sound_key, write};
 use super::*;
 use resonance_content::{
     battle_audio::{Selection, document},
@@ -6,20 +5,19 @@ use resonance_content::{
     library::Library,
 };
 
-fn render_through_update(frames: &mut Frames, control: &Control, updates: u64) -> Result<bool> {
-    let end = updates * u64::from(RATE) * UPDATE_RATE_DENOMINATOR / UPDATE_RATE_NUMERATOR;
-    let mut audible = false;
-    while frames.frame < end {
-        audible |= frames.frame()?.context("battle audio ended early")? != [0.; 2];
+fn stereo(music: u8, effects: u8, voice: u8) -> Settings {
+    Settings {
+        music,
+        effects,
+        battle_effects: effects,
+        voice,
+        stereo: true,
     }
-    control.acknowledge_frames(frames.frame);
-    Ok(audible)
 }
 
-fn song(name: &str) -> resonance_content::music::Key {
-    resonance_content::music::Key::new(format!("audio/music/{name}")).unwrap()
-}
-fn prepared_music(mixer: Arc<super::super::Assets>, library: &Library) -> Result<Arc<Assets>> {
+fn prepared_music(root: &Package) -> Result<Arc<Assets>> {
+    let library = root.library()?;
+    let mixer = Cache::default().capture_fixture(&mut library.snapshot())?;
     Ok(Arc::new(Assets {
         diagnostics: Diagnostics::new(true),
         mixer,
@@ -43,8 +41,8 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
     use resonance_game::battle::encounter::{
         Assets as EncounterAssets, PrepareOptions, fixtures::native_formation,
     };
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-    let library = Library::open(std::path::Path::new(&root), &[])?;
+    let root = asset_root()?;
+    let library = Library::open(&root, &[])?;
     let diagnostics = Diagnostics::new(true);
     let mut snapshot = library.snapshot();
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
@@ -67,7 +65,6 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
             .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
             .collect::<Result<Vec<_>>>()?;
         let mut snapshot = library.snapshot();
-        let catalogue = document::Catalogue::capture(&mut snapshot, &|| false)?;
         let inputs = EncounterAssets::capture(
             &mut snapshot,
             &menus,
@@ -80,7 +77,7 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
             diagnostics.clone(),
             &|| false,
         )?;
-        let (_, mut prepared, selected) = inputs.prepare_named(
+        let (assets, mut prepared, selected) = inputs.prepare_named(
             &menus,
             PrepareOptions {
                 hunting_symbol: None,
@@ -94,28 +91,20 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
                 devils_arms_unlocked: false,
                 overlimit_boost: false,
             },
-            &catalogue,
         )?;
+        let catalogue = &assets.audio;
         // Voice selectors use the explicit voice adapter, not the sound-cue table.
-        let expected_keys = expected
-            .iter()
-            .map(|&id| catalogue.bindings.voices.target(id).cloned())
-            .collect::<Result<Vec<_>>>()?;
-        assert!(
-            expected_keys
-                .iter()
-                .all(|key| selected.streams.contains(key))
-        );
-        let expected_bindings = expected_keys
-            .iter()
-            .map(|key| catalogue.bind(key, resonance_content::sound::Role::RecordedVoice))
-            .collect::<Result<Vec<_>>>()?;
+        let mut requested = Selection::default();
+        let mut lines = Vec::new();
+        for &id in &expected {
+            let key = catalogue.bindings.voices.target(id)?;
+            assert!(selected.streams.contains(key), "missing voice {id}");
+            requested.streams.insert(key.clone());
+            lines.push((catalogue.bind(key, sound::Role::RecordedVoice)?, id));
+        }
         let audio = Assets::capture_named(
-            &catalogue,
-            &Selection {
-                streams: expected_keys.into_iter().collect(),
-                ..Default::default()
-            },
+            catalogue,
+            &requested,
             &mut snapshot,
             diagnostics.clone(),
             &mut cache,
@@ -136,20 +125,8 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
         assert_eq!(prepared.core.phase(), resonance_battle::BattlePhase::Combat);
         let max = prepared.core.actors()[boss.index()].equipment.max_hp;
         prepared.core.set_actor_vitals(boss, max / 2, max, 0, 0)?;
-        let (source, mut control) = audio.mixer.clone().session();
-        let mut frames = source.decoder();
-        let mut playback = Playback::begin(
-            &mut control,
-            audio.clone(),
-            Settings {
-                music: 0,
-                effects: 0,
-                battle_effects: 0,
-                voice: 127,
-                stereo: true,
-            },
-            None,
-        )?;
+        let (mut frames, mut control) = test_session(audio.mixer.clone());
+        let mut playback = Playback::begin(&mut control, audio.clone(), stereo(0, 0, 127), None)?;
         let mut heard = Vec::new();
         let mut audible = std::collections::BTreeSet::new();
         let mut speaking = None;
@@ -160,25 +137,18 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
             })?;
             for cue in &frame.cues {
                 if let Cue::Voice { actor, sound, .. } = *cue
-                    && let Some(index) = expected_bindings
-                        .iter()
-                        .position(|binding| *binding == sound)
+                    && let Some(&(_, id)) = lines.iter().find(|(binding, _)| *binding == sound)
                 {
-                    let id = expected[index];
                     assert!(
-                        playback
-                            .voices
-                            .iter()
-                            .filter(|voice| voice.actor == actor)
-                            .all(|voice| voice.complete.load(std::sync::atomic::Ordering::Acquire)),
+                        playback.active_voices().all(|voice| voice.actor != actor),
                         "dialogue stream {id} interrupted the preceding line"
                     );
                     heard.push(id);
                     speaking = Some(id);
                 }
             }
-            playback.dispatch(&frame.cues, |_| None)?;
-            if render_through_update(&mut frames, &control, update)?
+            playback.centered(&frame.cues)?;
+            if frames.render_update(&control, update)? > 0.
                 && let Some(id) = speaking
             {
                 audible.insert(id);
@@ -206,45 +176,31 @@ fn health_conversations_bind_party_branches_and_play_original_audio() -> Result<
 fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -> Result<()> {
     let root = fixture()?;
     let path = resonance_content::field_audio::mix::PATH;
-    let mut mix: serde_json::Value = serde_json::from_slice(&fs::read(root.path().join(path))?)?;
-    let gains: Vec<_> = (0..128).map(|i| (i as f32 / 127.).powi(2)).collect();
-    mix["music_gains"] = serde_json::to_value(&gains)?;
-    write(root.path(), path, &serde_json::to_vec(&mix)?)?;
-    let mixer = Cache::default().capture_test_field(
-        "fields/iselia/field.jsonc",
-        &mut Library::open(root.path(), &[])?.snapshot(),
-        Diagnostics::new(true),
-        || false,
-    )?;
-    let battle = prepared_music(mixer.clone(), &Library::open(root.path(), &[])?)?;
+    let mut mix: serde_json::Value = root.read(path)?;
+    let gains = super::tests::curve();
+    mix["music_gains"] = serde_json::to_value(gains.as_slice())?;
+    root.save(path, &mix)?;
+    let battle = prepared_music(&root)?;
+    let mixer = battle.mixer.clone();
+    let sample = centered_sample(16384)[0];
     for level in [0, 32, 64, 127] {
-        let (source, mut control) = mixer.clone().session();
+        let (mut frames, mut control) = test_session(mixer.clone());
         control.levels([level, 0, 0])?;
-        let mut frames = source.decoder();
-        frames.command(AudioCommand::Music(MusicCommand::Play(7)))?;
+        frames.command(play(7))?;
         // A newly selected track fades up the configured controller curve.
-        for _ in 0..BLOCK_FRAMES * 10 {
-            frames.frame()?;
-        }
+        frames.advance(BLOCK_FRAMES * 10)?;
         for interrupted in [false, true] {
             if interrupted {
                 // The scripted fade must start at the current, capped music level.
-                control.send(AudioCommand::MusicVolume {
-                    volume: 0,
-                    duration_ticks: 60,
-                })?;
+                control.send(music_volume(0, 60))?;
             }
             let position = f32::from(level) * frames.frame as f32 / RATE.div_ceil(10) as f32;
             let low = position as usize;
-            let expected = 0.5
-                * std::f32::consts::FRAC_1_SQRT_2
-                * (gains[low] + (gains[low + 1] - gains[low]) * position.fract());
-            let first = frames.frame()?.unwrap()[0];
+            let expected = sample * (gains[low] + (gains[low + 1] - gains[low]) * position.fract());
+            let first = frames.pcm()?[0];
             assert!((first - expected).abs() < 1e-6);
-            let mut last = first;
-            for _ in 1..BLOCK_FRAMES {
-                last = frames.frame()?.unwrap()[0];
-            }
+            frames.advance(BLOCK_FRAMES - 2)?;
+            let last = frames.pcm()?[0];
             if interrupted && level > 0 {
                 assert!(last < first, "the scripted fade must reverse the fade-in");
             }
@@ -253,29 +209,20 @@ fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -
             match phase {
                 1 => frames.apply_battle_command(Command::Begin(
                     battle.clone(),
-                    Settings {
-                        music: level,
-                        effects: 0,
-                        battle_effects: 0,
-                        voice: 0,
-                        stereo: true,
-                    },
+                    stereo(level, 0, 0),
                     Some(song("test-song")),
                 ))?,
                 2 => {
                     frames.command(AudioCommand::Music(MusicCommand::Stop))?;
-                    frames.command(AudioCommand::Music(MusicCommand::Play(7)))?;
+                    frames.command(play(7))?;
                 }
                 3 => frames.apply_battle_command(Command::End(true))?,
                 _ => (),
             }
-            frames.command(AudioCommand::MusicVolume {
-                volume: 127,
-                duration_ticks: 0,
-            })?;
-            let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2 * gains[usize::from(level)];
+            frames.command(music_volume(127, 0))?;
+            let expected = sample * gains[usize::from(level)];
             for _ in 0..BLOCK_FRAMES * 2 {
-                for sample in frames.frame()?.unwrap() {
+                for sample in frames.pcm()? {
                     assert!(
                         (sample - expected).abs() < 1e-7,
                         "level {level}, phase {phase}: {sample} != {expected}"
@@ -285,9 +232,8 @@ fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -
         }
         control.check()?;
     }
-    let (source, mut control) = mixer.session();
-    let mut frames = source.decoder();
-    control.send(AudioCommand::Music(MusicCommand::Play(7)))?;
+    let (mut frames, mut control) = test_session(mixer);
+    control.send(play(7))?;
     for (level, request, expected) in [
         (80, Some(100), 80),
         (80, Some(35), 35),
@@ -298,14 +244,11 @@ fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -
     ] {
         control.levels([level, 0, 0])?;
         if let Some(volume) = request {
-            control.send(AudioCommand::MusicVolume {
-                volume,
-                duration_ticks: 0,
-            })?;
+            control.send(music_volume(volume, 0))?;
         }
-        let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2 * gains[expected];
+        let expected = sample * gains[expected];
         for _ in 0..BLOCK_FRAMES {
-            assert_eq!(frames.frame()?.unwrap(), [expected; 2]);
+            assert_eq!(frames.pcm()?, [expected; 2]);
         }
     }
     control.check()?;
@@ -323,68 +266,34 @@ fn a_shared_mix_edit_reaches_field_and_battle_and_preserves_captured_settings() 
         voice_spatial: DEFAULT_VOICE_SPATIAL,
         scene_mix: None,
     };
-    write(
-        root.path(),
-        document::PATH,
-        &serde_json::to_vec(&definition)?,
-    )?;
-    let library = Library::open(root.path(), &[])?;
+    root.save(document::PATH, &definition)?;
+    let library = root.library()?;
     let mut pinned = library.snapshot();
     let before = document::Catalogue::capture(&mut pinned, &|| false)?;
     let mut document: serde_json::Value =
         pinned.json(PATH, resonance_content::preparation::JSON_LIMIT)?;
-    let field_preset = document["field_reverbs"]["auxiliary_a"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let battle_preset = document["battle_reverbs"]["auxiliary_a"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    document["reverbs"][field_preset]["decay_seconds"] = 3.0.into();
-    document["reverbs"][battle_preset]["decay_seconds"] = 4.0.into();
+    for (bus, decay) in [("field_reverbs", 3.), ("battle_reverbs", 4.)] {
+        let preset = document[bus]["auxiliary_a"].as_str().unwrap().to_owned();
+        document["reverbs"][preset]["decay_seconds"] = decay.into();
+    }
     document["voice_gains"][64] = 0.5.into();
     let mix: Mix = serde_json::from_value(document)?;
-    let layer = tempfile::tempdir()?;
-    write(layer.path(), PATH, &serde_json::to_vec(&mix)?)?;
+    let layer = Package::new()?;
+    layer.save(PATH, &mix)?;
     let music_reverb = [0.5, 0.5, 5., 0.5, 0.];
-    write(
-        layer.path(),
-        &song("test-song").entry_path(),
-        &serde_json::to_vec(&resonance_content::music::Definition {
-            file: "audio/music/test-song.flac".into(),
-            reverb: Some(music_reverb.into()),
-        })?,
-    )?;
-    let edited = Library::open(
-        root.path(),
-        &[resonance_content::library::Mod {
-            name: "shared-mix".into(),
-            root: layer.path().into(),
-        }],
-    )?;
+    let key = layer.define_song("test-song", Some(music_reverb))?;
+    let edited = root.modded("shared-mix", &layer)?;
     let mut snapshot = edited.snapshot();
     let battle = document::Catalogue::capture(&mut snapshot, &|| false)?;
-    let field = Cache::default().capture_test_field(
-        "fields/iselia/field.jsonc",
-        &mut snapshot,
-        Diagnostics::new(true),
-        || false,
-    )?;
+    let field = Cache::default().capture_fixture(&mut snapshot)?;
     assert_eq!(battle.audio.reverbs, mix.battle_reverbs());
     assert_eq!(field.reverbs, mix.field_reverbs());
     assert_eq!(battle.audio.voice_gains[64], 0.5);
     assert_eq!(field.voice_gains[64], 0.5);
-    assert_eq!(field.named_reverbs[&song("test-song")], Some(music_reverb));
-    assert_eq!(
-        battle
-            .music
-            .get(&song("test-song"))?
-            .reverb
-            .map(Into::<[f32; 5]>::into),
-        Some(music_reverb)
-    );
-    assert!(before.music.get(&song("test-song"))?.reverb.is_none());
+    assert_eq!(field.named_music[&key].reverb, Some(music_reverb));
+    let selected = battle.music.get(&key)?.reverb.map(Into::<[f32; 5]>::into);
+    assert_eq!(selected, Some(music_reverb));
+    assert!(before.music.get(&key)?.reverb.is_none());
     assert_eq!(before.audio.reverbs[0][2], 2.);
     assert_eq!(
         document::Catalogue::capture(&mut pinned, &|| false)?
@@ -408,219 +317,116 @@ fn a_shared_mix_edit_reaches_field_and_battle_and_preserves_captured_settings() 
 #[test]
 fn recorded_battle_handoff_preserves_queued_pcm_position_and_inherited_environment() -> Result<()> {
     let root = fixture()?;
-    let samples: Vec<_> = (0..10000)
-        .map(|i| ((i % 1000) * 20 - 9000) as i16)
-        .collect();
-    write(
-        root.path(),
-        "audio/music/test-song.flac",
-        &looped_flac(&samples, RATE)?,
-    )?;
-    write(
-        root.path(),
-        "audio/music/battle-song.flac",
-        &looped_flac(&[-8000; 128], RATE)?,
-    )?;
-    write(
-        root.path(),
+    let samples = music_ramp();
+    root.looped("audio/music/test-song.flac", &samples, RATE)?;
+    root.looped("audio/music/battle-song.flac", &[-8000; 128], RATE)?;
+    root.write(
         field::MUSIC,
         br#"{"7":"audio/music/test-song","8":"audio/music/battle-song"}"#,
     )?;
-    let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
+    let mut definition = root.choices()?;
     definition.music.insert(song("battle-song"));
-    let mix: resonance_content::field_audio::mix::Mix = serde_json::from_slice(&fs::read(
-        root.path().join(resonance_content::field_audio::mix::PATH),
-    )?)?;
+    let mix: resonance_content::field_audio::mix::Mix =
+        root.read(resonance_content::field_audio::mix::PATH)?;
     for (name, parameters) in [
         ("test-song", mix.field_reverbs()[0]),
         ("battle-song", mix.battle_reverbs()[0]),
     ] {
-        write(
-            root.path(),
-            &song(name).entry_path(),
-            &serde_json::to_vec(&resonance_content::music::Definition {
-                file: format!("audio/music/{name}.flac"),
-                reverb: Some(parameters.into()),
-            })?,
-        )?;
+        root.define_song(name, Some(parameters))?;
     }
-    write(
-        root.path(),
-        resonance_content::field_audio::mix::PATH,
-        &serde_json::to_vec(&mix)?,
-    )?;
-    crate::field_audio::named_tests::write_choices(root.path(), &definition)?;
-    let mixer = Cache::default().capture_test_field(
-        "fields/iselia/field.jsonc",
-        &mut Library::open(root.path(), &[])?.snapshot(),
-        Diagnostics::new(true),
-        || false,
-    )?;
-    let battle = prepared_music(mixer.clone(), &Library::open(root.path(), &[])?)?;
-    let (source, _control) = mixer.clone().session();
-    let mut frames = source.decoder();
-    let value = |sample: i16| [f32::from(sample) * std::f32::consts::FRAC_1_SQRT_2 / 32768.; 2];
-    let full = |frames: &mut Frames| {
-        frames.command(AudioCommand::MusicVolume {
-            volume: 127,
-            duration_ticks: 0,
-        })
-    };
-    frames.command(AudioCommand::Music(MusicCommand::Play(7)))?;
-    full(&mut frames)?;
-    for &sample in &samples[..357] {
-        assert_eq!(frames.frame()?.unwrap(), value(sample));
-    }
+    root.save(resonance_content::field_audio::mix::PATH, &mix)?;
+    root.set_choices(&definition)?;
+    let battle = prepared_music(&root)?;
+    let mixer = battle.mixer.clone();
+    let (mut frames, _control) = test_session(mixer.clone());
+    frames.at_full_volume(MusicCommand::Play(7))?;
+    frames.expect_recording(&samples[..357])?;
     frames.apply_battle_command(Command::Begin(
         battle,
-        Settings {
-            music: 127,
-            effects: 127,
-            battle_effects: 127,
-            voice: 127,
-            stereo: true,
-        },
+        stereo(127, 127, 127),
         Some(song("battle-song")),
     ))?;
-    full(&mut frames)?;
-    for &sample in &samples[357..480] {
-        assert_eq!(frames.frame()?.unwrap(), value(sample));
-    }
-    for _ in 0..340 {
-        assert_eq!(frames.frame()?.unwrap(), value(-8000));
-    }
-    let player = &frames
-        .battle
-        .as_ref()
-        .unwrap()
-        .field
-        .music
-        .as_ref()
-        .unwrap()
-        .player
-        .player;
+    frames.command(music_volume(127, 0))?;
+    frames.expect_recording(&samples[357..480])?;
+    frames.expect_recording(&[-8000; 340])?;
+    let player = &frames.battle().field.music.as_ref().unwrap().player.player;
     assert_eq!(
         player.position(),
         480,
         "battle must not advance the retained field song"
     );
     frames.apply_battle_command(Command::End(true))?;
-    for _ in 820..960 {
-        assert_eq!(frames.frame()?.unwrap(), value(-8000));
-    }
-    for &sample in &samples[480..880] {
-        assert_eq!(frames.frame()?.unwrap(), value(sample));
-    }
+    frames.expect_recording(&[-8000; 960 - 820])?;
+    frames.expect_recording(&samples[480..880])?;
     assert_eq!(frames.studio.music_reverb(), mix.field_reverbs()[0]);
     assert!(frames.battle.is_none());
 
     // A selected song is the same recording in field and battle contexts.
-    frames.command(AudioCommand::Music(MusicCommand::Play(8)))?;
-    full(&mut frames)?;
-    while !frames.frame.is_multiple_of(BLOCK_FRAMES as u64) {
-        frames.frame()?;
+    for (song, first) in [(8, -8000), (7, samples[0])] {
+        frames.at_full_volume(MusicCommand::Play(song))?;
+        frames.align_block()?;
+        assert_eq!(frames.pcm()?, centered_sample(first));
     }
-    assert_eq!(frames.frame()?.unwrap(), value(-8000));
-    frames.command(AudioCommand::Music(MusicCommand::Play(7)))?;
-    full(&mut frames)?;
-    while !frames.frame.is_multiple_of(BLOCK_FRAMES as u64) {
-        frames.frame()?;
-    }
-    assert_eq!(frames.frame()?.unwrap(), value(samples[0]));
     Ok(())
 }
 
 #[test]
 fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
     let root = fixture()?;
-    let program_path = "audio/sounds/test-cue/recipe.jsonc";
-    let mut program = serde_json::from_slice::<resonance_audio::effect::Definition>(&fs::read(
-        root.path().join(program_path),
-    )?)?
-    .into_program(&mut |path, _| Ok(fs::read(root.path().join(path))?.into()))?;
-    program.reverbs = None;
-    write(
-        root.path(),
-        program_path,
-        &serde_json::to_vec(&resonance_audio::effect::Definition::Synthesized(
-            resonance_audio::effect::Recipe::from_program(&program)?,
-        ))?,
-    )?;
-    let (resources, score, tables) =
-        test_score_data(resonance_audio::data::ScoreOrigin::SoundEffect);
-    program.programs = resources.programs;
-    program.score = score;
-    program.tables = tables;
-    write(
-        root.path(),
-        "audio/sounds/test-cue/recipe.jsonc",
-        &serde_json::to_vec(&resonance_audio::effect::Definition::Synthesized(
-            resonance_audio::effect::Recipe::from_program(&program)?,
-        ))?,
-    )?;
-    write(
-        root.path(),
-        &sound_key(3).entry_path(),
-        br#"{"kind":"effect","file":"audio/sounds/test-cue/recipe.jsonc"}"#,
-    )?;
-    let mut aliases: BTreeMap<u32, resonance_content::sound::Key> =
-        serde_json::from_slice(&fs::read(root.path().join(field::SPEECH))?)?;
+    let definition: resonance_audio::effect::Definition =
+        root.read("audio/sounds/test-cue/recipe.jsonc")?;
+    let program =
+        definition.into_program(&mut |path, _| Ok(fs::read(root.path().join(path))?.into()))?;
+    assert!(
+        program.reverbs.is_none(),
+        "effect should use the current scene's reverb"
+    );
+    let mut aliases: BTreeMap<u32, resonance_content::sound::Key> = root.read(field::SPEECH)?;
     aliases.insert(7, sound_key(65543));
-    write(root.path(), field::SPEECH, &serde_json::to_vec(&aliases)?)?;
-    let mut field = crate::field_audio::named_tests::read_choices(root.path())?;
+    root.save(field::SPEECH, &aliases)?;
+    let mut field = root.choices()?;
     let field_environment = [[0.5, 0.5, 1., 0.5, 0.]; 2];
     field.reverbs = Some(field_environment);
-    crate::field_audio::named_tests::write_choices(root.path(), &field)?;
+    root.set_choices(&field)?;
     let mut definition = document::Definition {
-        speech_rates: vec![field::Speech {
-            ids: [sound_key(65543)].into(),
-            sample_rate: Some(32028),
-        }],
+        speech_rates: vec![speech([65543], Some(32028))],
         reverbs: Some([[0.5, 0.5, 2., 0.5, 0.], field_environment[1]]),
         effect_spatial: DEFAULT_EFFECT_SPATIAL,
         voice_spatial: DEFAULT_VOICE_SPATIAL,
         scene_mix: None,
     };
-    write(
-        root.path(),
-        document::PATH,
-        &serde_json::to_vec(&definition)?,
-    )?;
-    let library = Library::open(root.path(), &[])?;
+    root.save(document::PATH, &definition)?;
+    let library = root.library()?;
     let mut cache = Cache::default();
-    let field = cache.capture_test_field(
-        "fields/iselia/field.jsonc",
-        &mut library.snapshot(),
-        Diagnostics::new(true),
-        || false,
-    )?;
+    let field = cache.capture_fixture(&mut library.snapshot())?;
     let selected = Selection {
         music: [song("test-song")].into(),
         sounds: [sound_key(3)].into(),
         streams: [sound_key(65543)].into(),
         voices: [sound_key(65543)].into(),
     };
+    let capture = |cache: &mut Cache,
+                   catalogue: &document::Catalogue,
+                   snapshot: &mut resonance_content::library::Snapshot| {
+        Assets::capture_named(
+            catalogue,
+            &selected,
+            snapshot,
+            Diagnostics::new(true),
+            cache,
+            &|| false,
+        )
+    };
     let mut pinned = library.snapshot();
     let catalogue = document::Catalogue::capture(&mut pinned, &|| false)?;
-    let before = Assets::capture_named(
-        &catalogue,
-        &selected,
-        &mut pinned,
-        Diagnostics::new(true),
-        &mut cache,
-        &|| false,
-    )?;
+    let before = capture(&mut cache, &catalogue, &mut pinned)?;
     let field_cue = field.native_sound(3)?;
     let before_cue = before.mixer.native_sound(3)?;
-    let before_program = before_cue.program().unwrap();
     assert_eq!(field_cue.reverbs(), field_environment);
     assert_eq!(before.mixer.reverbs, definition.reverbs.unwrap());
     assert_eq!(before_cue.reverbs(), before.mixer.reverbs);
     assert!(!Arc::ptr_eq(field_cue, before_cue));
-    assert_eq!(
-        field_cue.program().unwrap().resources().samples[&1].pcm,
-        before_program.resources().samples[&1].pcm
-    );
+    assert_eq!(field.instrument()?.pcm, before.mixer.instrument()?.pcm);
     assert!(Arc::ptr_eq(
         before.mixer.native_voice(7)?,
         before.mixer.native_voice(65543)?
@@ -629,65 +435,27 @@ fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
     assert!(before.mixer.native_voice(131079).is_err());
 
     definition.reverbs.as_mut().unwrap()[0][2] = 3.;
-    write(
-        root.path(),
-        document::PATH,
-        &serde_json::to_vec(&definition)?,
-    )?;
-    let mut fresh = Library::open(root.path(), &[])?.snapshot();
-    let updated = document::Catalogue::capture(&mut fresh, &|| false)?;
-    let changed = Assets::capture_named(
-        &updated,
-        &selected,
-        &mut fresh,
-        Diagnostics::new(true),
-        &mut cache,
-        &|| false,
-    )?;
+    root.save(document::PATH, &definition)?;
+    let fresh = |cache: &mut Cache| {
+        let mut snapshot = root.library()?.snapshot();
+        let current = document::Catalogue::capture(&mut snapshot, &|| false)?;
+        capture(cache, &current, &mut snapshot)
+    };
+    let changed = fresh(&mut cache)?;
     assert_eq!(
         changed.mixer.native_sound(3)?.reverbs(),
         definition.reverbs.unwrap()
     );
     assert_eq!(before_cue.reverbs()[0][2], 2.);
-    write(
-        root.path(),
-        "audio/instruments/test.flac",
-        &flac(&[9000, 8000], 22050)?,
-    )?;
-    write(
-        root.path(),
-        "audio/speech/archive-a/line.flac",
-        &flac(&[7000, 6000], 22050)?,
-    )?;
-    let mut fresh = Library::open(root.path(), &[])?.snapshot();
-    let current = document::Catalogue::capture(&mut fresh, &|| false)?;
-    let current = Assets::capture_named(
-        &current,
-        &selected,
-        &mut fresh,
-        Diagnostics::new(true),
-        &mut cache,
-        &|| false,
-    )?;
-    let current_program = current.mixer.native_sound(3)?.program().unwrap();
-    assert_eq!(current_program.resources().samples[&1].pcm, [9000, 8000]);
-    assert_eq!(before_program.resources().samples[&1].pcm, [16384]);
+    root.mono("audio/instruments/test.flac", &[9000, 8000], 22050)?;
+    root.mono("audio/speech/archive-a/line.flac", &[7000, 6000], 22050)?;
+    let current = fresh(&mut cache)?;
+    assert_eq!(current.mixer.instrument()?.pcm, [9000, 8000]);
+    assert_eq!(before.mixer.instrument()?.pcm, [16384]);
     assert_eq!(current.mixer.native_voice(7)?.value(0), 7000);
     assert_eq!(before.mixer.native_voice(7)?.value(0), 12000);
-    assert_eq!(
-        Assets::capture_named(
-            &catalogue,
-            &selected,
-            &mut pinned,
-            Diagnostics::new(true),
-            &mut cache,
-            &|| false
-        )?
-        .mixer
-        .native_voice(7)?
-        .value(0),
-        12000
-    );
+    let retained = capture(&mut cache, &catalogue, &mut pinned)?;
+    retained.mixer.assert_voice(7, 32028, &[12000]);
     assert!(
         Assets::capture_named(
             &catalogue,
@@ -716,42 +484,22 @@ fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
         &|| false,
     )?;
     assert_eq!(voice_only.mixer.native_voice(7)?.value(0), 7000);
-    assert!(
-        voice_only
-            .mixer
-            .named_sounds
-            .values()
-            .all(|source| source.effect().is_none())
-    );
+    assert_eq!(voice_only.mixer.counts().1, 0);
     let diagnostics = Diagnostics::default();
-    let error = Assets::capture_named(
+    let result = Assets::capture_named(
         &voice_catalogue,
         &selected,
         &mut library.snapshot(),
         diagnostics.clone(),
         &mut cache,
         &|| false,
-    )
-    .err()
-    .context("selected broken effect was silently skipped")?;
-    assert!(format!("{error:#}").contains("audio/instruments/test.flac"));
+    );
+    rejected(result, "audio/instruments/test.flac");
     assert!(
         !diagnostics.has_errors(),
         "selected failures return to the caller"
     );
-    let mut fresh = Library::open(root.path(), &[])?.snapshot();
-    let current = document::Catalogue::capture(&mut fresh, &|| false)?;
-    assert!(
-        Assets::capture_named(
-            &current,
-            &selected,
-            &mut fresh,
-            Diagnostics::new(true),
-            &mut cache,
-            &|| false
-        )
-        .is_err()
-    );
+    assert!(fresh(&mut cache).is_err());
     Ok(())
 }
 
@@ -759,87 +507,51 @@ fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
 fn recorded_effects_follow_battle_entry_priority_and_return_to_field_ownership() -> Result<()> {
     let root = fixture()?;
     let entry = resonance_content::field_audio::ServiceCue::BattleEntry as i16;
-    let mut effects: BTreeMap<u32, resonance_content::sound::Key> =
-        serde_json::from_slice(&fs::read(root.path().join(field::EFFECTS))?)?;
+    let mut effects: BTreeMap<u32, resonance_content::sound::Key> = root.read(field::EFFECTS)?;
     effects.insert(u32::try_from(entry)?, sound_key(3));
-    write(root.path(), field::EFFECTS, &serde_json::to_vec(&effects)?)?;
-    write(
-        root.path(),
+    root.save(field::EFFECTS, &effects)?;
+    root.write(
         "audio/sounds/test-cue/recipe.jsonc",
         br#"{
         "kind":"wave", "audio":"audio/effects/test-cue/sound.flac",
         "loop":{"start_frame":0,"end_frame":64}
     }"#,
     )?;
-    write(
-        root.path(),
-        "audio/effects/test-cue/sound.flac",
-        &flac(&[8000; 64], RATE)?,
-    )?;
-    let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
+    root.mono("audio/effects/test-cue/sound.flac", &[8000; 64], RATE)?;
+    let mut definition = root.choices()?;
     definition.effects.insert(sound_key(3));
-    crate::field_audio::named_tests::write_choices(root.path(), &definition)?;
-    let mixer = Cache::default().capture_test_field(
-        "fields/iselia/field.jsonc",
-        &mut Library::open(root.path(), &[])?.snapshot(),
-        Diagnostics::new(true),
-        || false,
-    )?;
-    let battle = prepared_music(mixer.clone(), &Library::open(root.path(), &[])?)?;
-    let (source, _control) = mixer.clone().session();
-    let mut frames = source.decoder();
-    frames.command(AudioCommand::Sound {
-        id: entry,
-        pan: 64,
-        volume: 127,
-        slot: None,
-    })?;
+    root.set_choices(&definition)?;
+    let battle = prepared_music(&root)?;
+    let mixer = battle.mixer.clone();
+    let (mut frames, _control) = test_session(mixer.clone());
+    frames.command(test_sound(entry, None))?;
     for _ in 0..37 {
-        assert!(frames.frame()?.unwrap()[0] > 0.);
+        assert!(frames.pcm()?[0] > 0.);
     }
-    frames.apply_battle_command(Command::Begin(
-        battle,
-        Settings {
-            music: 127,
-            effects: 127,
-            battle_effects: 127,
-            voice: 127,
-            stereo: true,
-        },
-        None,
-    ))?;
+    frames.apply_battle_command(Command::Begin(battle, stereo(127, 127, 127), None))?;
     assert!(frames.sounds.is_empty());
-    assert_eq!(frames.battle.as_ref().unwrap().effects.len(), 1);
-    assert!(
-        frames.frame()?.unwrap()[0] > 0.,
-        "entry cue must survive the handoff"
-    );
+    assert_eq!(frames.battle().effects.len(), 1);
+    assert!(frames.pcm()?[0] > 0., "entry cue must survive the handoff");
     frames.apply_battle_command(Command::Sound {
         category: EffectCategory::Battle,
-        binding: Sound::Cue(3),
-        score: mixer.native_sound(3)?.clone(),
-        x: Some(0.),
+        cue: Positioned::new(
+            Sound::Cue(3),
+            mixer.native_sound(3)?.clone(),
+            Some(0.),
+            frames.battle().assets.effect_spatial,
+        )?,
         priority: 10,
     })?;
-    for _ in 0..BLOCK_FRAMES {
-        frames.frame()?;
-    }
-    assert_eq!(frames.battle.as_ref().unwrap().effects.len(), 2);
+    frames.advance(BLOCK_FRAMES)?;
+    assert_eq!(frames.battle().effects.len(), 2);
     frames.apply_battle_command(Command::End(true))?;
     assert!(frames.battle.is_none() && frames.sounds.is_empty());
-    for _ in 0..(BLOCK_FRAMES + resonance_audio::RELEASE_FRAMES as usize) {
-        frames.frame()?;
-    }
-    assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
-    frames.command(AudioCommand::Sound {
-        id: 3,
-        pan: 0,
-        volume: 127,
-        slot: None,
-    })?;
+    frames.advance(BLOCK_FRAMES + resonance_audio::RELEASE_FRAMES as usize)?;
+    assert_eq!(frames.pcm()?, [0.; 2]);
+    frames.command(sound_at(3, None, 0, 127))?;
     let mut heard = false;
     for _ in 0..2 * BLOCK_FRAMES {
-        heard |= frames.frame()?.unwrap()[0] > 0.;
+        heard |= frames.pcm()?[0] > 0.;
     }
     assert!(heard, "returned field must still own its recorded cue");
     Ok(())
@@ -852,20 +564,8 @@ impl Assets {
         channel: &[Vec<Cue>],
         voiced: bool,
     ) -> Result<()> {
-        let (source, mut control) = self.mixer.clone().session();
-        let mut frames = source.decoder();
-        let mut playback = Playback::begin(
-            &mut control,
-            self.clone(),
-            Settings {
-                music: 0,
-                effects: 0,
-                battle_effects: 0,
-                voice: 127,
-                stereo: true,
-            },
-            None,
-        )?;
+        let (mut frames, mut control) = test_session(self.mixer.clone());
+        let mut playback = Playback::begin(&mut control, self.clone(), stereo(0, 0, 127), None)?;
         let mut audible = false;
         for (update, cues) in (1..).zip(channel) {
             let unfinished = playback
@@ -873,7 +573,7 @@ impl Assets {
                 .first()
                 .filter(|voice| !voice.complete.load(Ordering::Acquire))
                 .map(|voice| voice.playback);
-            playback.dispatch(cues, |_| None)?;
+            playback.centered(cues)?;
             let playing = playback.voices.first();
             if let Some(id) = unfinished {
                 assert_eq!(
@@ -885,9 +585,9 @@ impl Assets {
             if let Some(playing) = playing {
                 assert_eq!(playing.priority, VoicePriority::Announcement);
             }
-            audible |= render_through_update(&mut frames, &control, update)?;
+            audible |= frames.render_update(&control, update)? > 0.;
         }
-        playback.dispatch(&[], |_| None)?;
+        playback.centered(&[])?;
         assert_eq!(audible, voiced);
         ensure!(
             playback.voices.is_empty(),

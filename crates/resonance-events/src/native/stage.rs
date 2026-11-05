@@ -1,6 +1,6 @@
-use super::{NativeHost, require};
+use super::{NativeHost, answer, require};
 use symphonia_script::NativeCall;
-use symphonia_script_vm::{Memory, NativeResult};
+use symphonia_script::vm::{Memory, NativeResult};
 
 impl NativeHost<'_> {
     pub(super) fn stage(
@@ -21,18 +21,14 @@ impl NativeHost<'_> {
                         .try_into()
                         .map_err(|_| "invalid camera arguments")?,
                 )?;
-                // The measured absolute camera forms return zero after admission.
-                Ok(NativeResult::Continue(Some(0)))
             }
             NativeCall::StageOpcode148 if arguments == [4, 4, 0, 0, 0, 0, 0] => {
                 stage.activate_reserve = true;
-                Ok(NativeResult::Continue(Some(0)))
             }
             NativeCall::StageOpcode148 => {
                 stage
                     .fade
                     .command(arguments.try_into().map_err(|_| "invalid fade arguments")?)?;
-                Ok(NativeResult::Continue(Some(0)))
             }
             NativeCall::StageOpcode206 => {
                 require(
@@ -55,10 +51,10 @@ impl NativeHost<'_> {
                 } else {
                     actor.appearance.mouth = Some(crate::Face::Frame(frame));
                 }
-                // Direct controlled observations established zero for this service.
-                Ok(NativeResult::Continue(Some(0)))
             }
-            _ => Err("battle event stage service is not prepared".into()),
+            _ => return Err("battle event stage service is not prepared".into()),
         }
+        // Controlled observations established zero after admission.
+        answer(0)
     }
 }

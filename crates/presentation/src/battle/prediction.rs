@@ -35,25 +35,18 @@ pub(super) fn update(
     controls: Res<input::Controls>,
     playback: Option<Res<crate::battle_audio::Playback>>,
 ) {
-    let Some(owner) = owner.filter(|owner| owner.presenting()) else {
-        return;
-    };
-    let Phase::Scene(scene) = &owner.phase else {
+    let Some(owner) = owner else { return };
+    let Some(scene) = owner.active_scene() else {
         return;
     };
     if prediction.alpha <= 0.
-        || scene.state != SceneState::Active
-        || scene.failure.is_some()
         || scene.completed.is_some()
-        || !scene.menu_ready
+        || scene.candidate.is_none()
         || scene.frame.is_none()
         || !scene.lifecycle.prediction_available()
     {
         return;
     }
-    let Some(_) = &scene.candidate else {
-        return;
-    };
     let input = controls.clone().sample();
     let last_page = scene.hud.results_on_last_page();
     let voice_busy = playback.as_ref().map_or_default(|p| p.busy_voices());

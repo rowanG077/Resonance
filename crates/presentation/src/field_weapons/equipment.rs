@@ -56,10 +56,25 @@ pub(super) struct Equipment {
     pub(super) _loads: crate::loading::LoadTasks,
 }
 
+#[cfg(test)]
+impl Equipment {
+    pub(super) fn ready(layers: Vec<Layer>) -> Self {
+        Self {
+            shield: false,
+            layers,
+            ready: true,
+            started: Instant::now(),
+            _loads: Default::default(),
+        }
+    }
+}
+
 pub(super) struct Layer {
     pub(super) part: u8,
     pub(super) rig_layer: usize,
-    pub(super) preview: PreviewPart,
+    pub(super) clip: Option<usize>,
+    pub(super) additive: bool,
+    pub(super) uv_offsets: Vec<[f32; 4]>,
     pub(super) animation: Option<AttachmentTextureAnimation>,
     pub(super) art: Part,
 }
@@ -74,6 +89,7 @@ pub(super) struct CapturedLayer {
     part: u8,
     pub(super) rig_layer: usize,
     pub(super) preview: PreviewPart,
+    clip: Option<usize>,
     pub(super) animation: Option<AttachmentTextureAnimation>,
 }
 
@@ -82,8 +98,10 @@ impl CapturedLayer {
         Layer {
             part: self.part,
             rig_layer: self.rig_layer,
-            art: Part::load(self.preview.scene.clone(), server, loads),
-            preview: self.preview,
+            art: Part::load(self.preview.scene, server, loads),
+            clip: self.clip,
+            additive: self.preview.additive,
+            uv_offsets: self.preview.uv_offsets,
             animation: self.animation,
         }
     }
@@ -128,13 +146,14 @@ pub(super) fn capture(
                 {
                     preview.animation = Some(60);
                 }
-                preview.selected_clip()?;
+                let clip = preview.selected_clip()?.map(|(index, _)| index);
                 let independent = model.layer_skeletons.contains_key(&preview.scene.resource);
                 let animation = layer_texture_animation(&preview.scene, independent, controls)?;
                 layers.push(CapturedLayer {
                     part: slot,
                     rig_layer: if independent { layers.len() } else { primary },
                     preview,
+                    clip,
                     animation,
                 });
             }

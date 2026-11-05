@@ -25,41 +25,21 @@ pub const FIELD_SERVICE_MOTION_RESOURCE_BASE: u32 = 0x2100_0000;
 pub const COLETTE_WINGS_RESOURCE: u32 = FieldModelId::ColetteWingsId570425344.raw();
 /// Standalone script models cannot collide with automatic party model IDs.
 pub const STANDALONE_MODEL_RESOURCE_BASE: u32 = 0x2400_0000;
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[repr(u16)]
-pub enum ServiceMotion {
-    OpenDoor = 20,
-    PullDoor = 24,
-    HoldBlock = 32,
-    PushBlock = 36,
-    PullBlock = 40,
-    CastRing = 52,
-}
-impl ServiceMotion {
-    pub const ALL: [Self; 6] = [
-        Self::OpenDoor,
-        Self::PullDoor,
-        Self::HoldBlock,
-        Self::PushBlock,
-        Self::PullBlock,
-        Self::CastRing,
-    ];
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    #[repr(u16)]
+    pub enum ServiceMotion {
+        OpenDoor = 20,
+        PullDoor = 24,
+        HoldBlock = 32,
+        PushBlock = 36,
+        PullBlock = 40,
+        CastRing = 52,
+    }
 }
 /// Select one declared clip without conflating equal source files or different slots.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct ServiceMotionBinding {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
@@ -116,7 +96,7 @@ pub fn scenery_actor(section: u16) -> i32 {
 /// Native field treasure models: ordinary, reinforced and bag-shaped.
 pub const TREASURE_RESOURCE_BASE: u32 = 0x7fff_0100;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct CollisionGroup {
     /// Surface classification and collision query mask used by field services.
     pub surface: u32,
@@ -219,7 +199,7 @@ pub struct FieldAssets {
 }
 
 /// A literal or a live rendering setting. Actor and texture targets share these inputs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(from = "render_value::Authored", into = "render_value::Authored")]
 pub enum RenderValue {
     Fixed(i32),
@@ -250,7 +230,7 @@ pub use texture_animation::{
     TextureMotion,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct FieldWater {
     pub height: f32,
     /// Minimum and maximum XY corners in field coordinates.
@@ -274,7 +254,7 @@ pub struct Door {
 }
 
 /// A soft textured ground quad, positioned from an animated actor joint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct ContactShadow<Image = String> {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
@@ -323,7 +303,7 @@ pub struct ModelCollision {
     pub solids: Vec<CollisionGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct UnboundGeometry {
     pub resource: u32,
     /// Physical scene descriptors retain meshes, draw recipes and palette requirements.
@@ -518,6 +498,11 @@ impl crate::ScenePart {
 
     pub fn validate(&self, available: impl Fn(&str) -> bool) -> Result<()> {
         self.validate_definition(available)?;
+        self.validate_bindings()
+    }
+
+    /// Validate the part against its current GLB after checking the declaration.
+    pub(crate) fn validate_bindings(&self) -> Result<()> {
         self.secondary_motion.prepare(&self.bone_names)?;
         ensure!(
             self.material_nodes.is_empty() || self.material_nodes.len() == self.materials.len(),
@@ -581,18 +566,7 @@ pub const RING_BEAM_RESOURCE: u32 = LOCAL_MODEL_RESOURCES.start;
 pub const RING_BOMB_RESOURCE: u32 = LOCAL_MODEL_RESOURCES.start + 12;
 
 /// Room scenery required by abilities that use local geometry.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum RingScenery {
     #[default]
     None,

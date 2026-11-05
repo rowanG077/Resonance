@@ -1,48 +1,31 @@
 use super::*;
-use crate::battle::encounter::fixtures::native_formation;
-use resonance_content::{
-    diagnostics::Diagnostics, library::Library, preparation, session::SessionData,
-};
-use resonance_events::{battle::DefeatPolicy, party::Party};
+use crate::battle::results::test_support::{Source, installed_assets};
+use resonance_content::diagnostics::Diagnostics;
 
 #[test]
 #[ignore = "requires current cooked Steam costume props; CPU preparation and unchanged-stat checks"]
 fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
-    );
-    let library = Library::open(&root, &[])?;
-    let files = preparation::capture(&library, &[], || false, Diagnostics::new(true))?;
-    let data = SessionData::load(&files)?;
-    let menus = data.rules.as_ref().context("missing menu rules")?;
-    let costumes = files.document::<BTreeMap<
+    let library = installed_assets()?;
+    let source = Source::load(&library, &Diagnostics::new(true))?;
+    let menus = &source.menus;
+    let costumes = source.files.document::<BTreeMap<
         resonance_content::characters::Key,
         resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
     >>("bindings/costumes.jsonc")?;
     for (character, costume, expected_prop) in [(5, 2, 534), (6, 1, 532), (7, 1, 535), (7, 5, 536)]
     {
-        let owner = library.native_key::<resonance_content::characters::Entry>(character)?;
         let mut baseline = None;
         for clears in [0, 1] {
-            let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-            party.formation = vec![owner.clone()];
-            party.field_leader = Some(owner.clone());
+            let mut party = source.party(&[character])?;
+            let owner = &party.formation[0];
             party.game_clears = clears;
-            let slot = party.member_index(&owner).map_err(anyhow::Error::msg)?;
-            party.members[slot].costume = costumes[&owner].target(costume)?.clone();
-            let inputs = Assets::capture(
-                &mut library.snapshot(),
-                menus,
-                &data,
-                &party,
-                native_formation(&library, 1, 13, DefeatPolicy::ResumeEvent)?,
-                Diagnostics::new(true),
-                &|| false,
-            )?;
+            let slot = party.member_index(owner).map_err(anyhow::Error::msg)?;
+            party.members[slot].costume = costumes[owner].target(costume)?.clone();
+            let inputs = source.capture(&party, 1)?;
             let input = &inputs.party_actors[0];
-            let profile = &inputs.party_profiles.member(&owner)?.profile.body;
+            let profile = &inputs.party_profiles.member(owner)?.profile.body;
             let member = &party.members[slot];
-            let loadout = battle::party::loadout(menus, member, &data)?;
+            let loadout = battle::party::loadout(menus, member, &source.session)?;
             let initial = entry::initial_playback(
                 &mut resonance_battle::Random::default(),
                 &inputs.party_profiles.entry,
@@ -78,7 +61,7 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
                 let mut prepared = inputs.prepare_party_member(
                     menus,
                     0,
-                    battle::party::loadout(menus, member, &data)?,
+                    battle::party::loadout(menus, member, &source.session)?,
                     battle::party::Setup {
                         position: input.position,
                         heading: 0.,

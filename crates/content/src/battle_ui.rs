@@ -1,15 +1,13 @@
 //! Battle artwork and fixed 640×480 layouts, without presentation state.
 use crate::font::{BitmapFont, UiTexture};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 mod captions;
 pub use captions::Captions;
 pub mod document;
 mod regions;
 pub use regions::HudRegions;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Art<Font = BitmapFont> {
     /// Atlas sampling is linear with clamped edges.
     pub font: Font,
@@ -51,8 +49,7 @@ pub struct Art<Font = BitmapFont> {
 }
 
 /// A palette-colored region placed on a shared HUD sheet.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct HudImage {
     #[serde(flatten)]
     pub texture: UiTexture,
@@ -60,8 +57,7 @@ pub struct HudImage {
 }
 
 /// Timers, enemy inspection, and battle gauges use the shared battle atlas.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct FeedbackArt {
     pub item_label: String,
     pub item_bar: [[u8; 4]; 4],
@@ -82,8 +78,7 @@ pub struct FeedbackArt {
 }
 
 /// Command sprites share one atlas so overlapping emblems use an ordinary sprite batch.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CommandArt {
     pub texture: UiTexture,
     /// Tech, Unison, Strategy, Equipment, Item, Escape; Unison ends with three sparkle frames.
@@ -113,8 +108,7 @@ pub struct CommandArt {
     pub motion: CommandMotion,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct CommandMotion {
     pub selected_shade: [f32; 2],
     pub bob: f32,
@@ -180,7 +174,7 @@ impl CommandArt {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct NoticeArt {
     pub frame: HudImage,
     pub fill: HudImage,
@@ -195,7 +189,7 @@ pub struct NoticeArt {
     pub faces: [HudImage; 9],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ComboArt {
     #[serde(with = "crate::ui_art::damage_targets")]
     pub anchors: [u16; 2],
@@ -205,7 +199,7 @@ pub struct ComboArt {
     pub bar_colors: [[[u8; 4]; 4]; 2],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct DamageNumbers {
     /// Party and enemy damage gradients, ordered top and bottom.
     #[serde(with = "crate::ui_art::damage_targets")]
@@ -215,7 +209,7 @@ pub struct DamageNumbers {
     pub sizes: [[u16; 2]; 3],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct MeterColors {
     /// HP, TP; each gradient is ordered top-left, top-right, bottom-left, bottom-right.
     #[serde(with = "crate::ui_art::vitals")]

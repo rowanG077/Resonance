@@ -17,21 +17,6 @@ const RENAME: Type = variants!(
     Opened = 1,
     Unavailable = 2
 );
-const CHOICES: Type = record!("game::status::Choices", count, equipped);
-const TITLE: Type = record! {
-    "game::party::Title", name: TEXT, description: TEXT, growth: Type::Array { element: &I32, len: 7 },
-};
-const PROFILE: Type = record! {
-    "game::party::Profile", name_template: TEXT, title: TITLE, costume: TEXT, default_costume: Bool,
-};
-const CONDITIONS: Type = record! {
-    "game::party::Conditions", elements: gameplay::ELEMENTS, effects,
-    poison: TEXT, severe_poison: TEXT, paralysis: TEXT, petrified: TEXT, curse: TEXT,
-    attack_up: TEXT, attack_down: TEXT, defense_up: TEXT, defense_down: TEXT,
-    accuracy_up: TEXT, accuracy_down: TEXT, magic_attack_up: TEXT, magic_attack_down: TEXT,
-    magic_defense_up: TEXT, knockout: TEXT,
-};
-
 type Choices = (Vec<Choice>, Option<Choice>);
 
 #[derive(Default)]
@@ -53,9 +38,9 @@ fn choices(h: &mut impl read::Read, costumes: bool) -> Result<&Choices, String> 
 fn effects<'a>(h: &'a mut impl read::Read, actor: &[i32]) -> Result<&'a [DescriptionKey], String> {
     let key = (actor[0], actor[1]);
     if !h.cache().status.effects.contains_key(&key) {
-        let captions = gameplay::actor(h, actor)?
+        let captions = gameplay::resolve_actor(h, actor)?
             .equipment_captions(h.data()?)
-            .map_err(|e| e.to_string())?
+            .script()?
             .into_iter()
             .cloned()
             .collect();
@@ -64,13 +49,16 @@ fn effects<'a>(h: &'a mut impl read::Read, actor: &[i32]) -> Result<&'a [Descrip
     Ok(&h.cache().status.effects[&key])
 }
 
-fn title(data: &MenuData, key: &titles::Key, texts: &mut TextStore) -> Result<Vec<i32>, String> {
-    let text = data.title_text(key).map_err(|e| e.to_string())?;
-    let title = data.titles.get(key).ok_or("unknown title")?;
-    let mut fields = Vec::with_capacity(TITLE.slots());
-    fields.extend([texts.insert(&text.name)?, texts.insert(&text.description)?]);
-    fields.extend(title.growth.map(i32::from));
-    Ok(fields)
+menu_record! {
+    TITLE = party::Title;
+    fn title(data: &MenuData, key: &titles::Key, texts: &mut TextStore) {
+        let text = data.title_text(key).script()?;
+        let title = data.titles.get(key).ok_or("unknown title")?;
+    } -> {
+        name: TEXT = texts.insert(&text.name)?,
+        description: TEXT = texts.insert(&text.description)?,
+        growth: [I32; 7] = title.growth,
+    }
 }
 
 fn member(party: &Party, position: usize) -> Result<usize, String> {
@@ -87,36 +75,35 @@ pub(super) fn selected(h: &Host<'_>) -> Result<usize, String> {
 }
 
 menu_reads! {
-    party::profile(actor: gameplay::ACTOR) -> PROFILE => |h, a, t| {
-        let m = gameplay::actor(h, a)?;
+    party::profile(actor: [gameplay::ACTOR]) => |h, t| {
+        let m = gameplay::resolve_actor(h, actor)?;
         let data = h.data()?;
-        let template = data.full_names().map_err(|e| e.to_string())?
+        let template = data.full_names().script()?
             .get(&m.character).ok_or("unknown character full name")?;
         // Events can grant outfits without granting the associated title.
         let costume = data.titles.iter()
             .filter(|(_, title)| title.character == m.character && title.costume.as_ref() == Some(&m.costume))
             .min_by_key(|(id, title)| (!m.titles.contains(*id), title.order, *id));
-        let mut fields = Vec::with_capacity(PROFILE.slots());
-        fields.push(t.insert(template)?);
-        fields.extend(title(data, &m.title, t)?);
-        fields.push(match costume {
-            Some((id, _)) => t.insert(&data.title_text(id).map_err(|e| e.to_string())?.name)?,
+        let name_template = t.insert(template)?;
+        let title = title(data, &m.title, t)?;
+        let costume = match costume {
+            Some((id, _)) => t.insert(&data.title_text(id).script()?.name)?,
             None => -1,
-        });
+        };
         // A standalone party sample has no story checkpoint.
         let default = match h.menu() {
             Ok(menu) if menu.checkpoint.is_some() => menu.wearing_default_costume(m),
             _ => h.session()?.characters.get(&m.character).is_some_and(|c| c.costume == m.costume),
         };
-        fields.push(default.into());
-        Ok(NativeResult::Values(fields))
+    } -> Profile {
+        name_template: TEXT, title: TITLE, costume: TEXT, default_costume: Bool = default,
     };
-    party::conditions(actor: gameplay::ACTOR) -> CONDITIONS => |h, a, t| {
-        let count = effects(h, a)?.len();
-        let m = gameplay::actor(h, a)?;
+    party::conditions(actor: [gameplay::ACTOR]) => |h, t| {
+        let count = effects(h, actor)?.len();
+        let m = gameplay::resolve_actor(h, actor)?;
         let data = h.data()?;
         let traits = m.equipment_traits(data);
-        let text = data.status_text().map_err(|e| e.to_string())?.conditions.as_ref();
+        let text = data.status_text().script()?.conditions.as_ref();
         let mut label = |active, caption: fn(&ConditionText) -> &str| {
             if active {
                 t.insert(caption(text.ok_or("missing Status condition captions")?))
@@ -126,66 +113,64 @@ menu_reads! {
         };
         let ailments = &m.ailments;
         let buff = |stat| m.queued_buffs.contains(&stat);
-        let mut fields = Vec::with_capacity(CONDITIONS.slots());
-        fields.extend(gameplay::elements(traits.attack_element, traits.resistance.map(i32::from)));
-        fields.extend([
-            count as i32,
-            label(ailments.poison.has_mild(), |t| &t.poison)?,
-            label(ailments.poison.has_severe(), |t| &t.severe_poison)?,
-            label(ailments.paralysis, |t| &t.paralysis)?,
-            label(ailments.petrified, |t| &t.petrified)?,
-            label(ailments.curse, |t| &t.curse)?,
-            label(buff(AttackUp), |t| &t.attack_up)?,
-            label(buff(AttackDown), |t| &t.attack_down)?,
-            label(buff(DefenseUp), |t| &t.defense_up)?,
-            label(buff(DefenseDown), |t| &t.defense_down)?,
-            label(buff(AccuracyUp), |t| &t.accuracy_up)?,
-            label(buff(AccuracyDown), |t| &t.accuracy_down)?,
-            label(buff(MagicAttackUp), |t| &t.magic_attack_up)?,
-            label(buff(MagicAttackDown), |t| &t.magic_attack_down)?,
-            label(buff(MagicDefenseUp), |t| &t.magic_defense_up)?,
-            label(m.knocked_out(), |t| &t.knockout)?,
-        ]);
-        Ok(NativeResult::Values(fields))
+    } -> Conditions {
+        elements: gameplay::ELEMENTS = gameplay::elements(
+            traits.attack_element, traits.resistance.map(i32::from),
+        )?,
+        effects = count as i32,
+        poison: TEXT = label(ailments.poison.has_mild(), |t| &t.poison)?,
+        severe_poison: TEXT = label(ailments.poison.has_severe(), |t| &t.severe_poison)?,
+        paralysis: TEXT = label(ailments.paralysis, |t| &t.paralysis)?,
+        petrified: TEXT = label(ailments.petrified, |t| &t.petrified)?,
+        curse: TEXT = label(ailments.curse, |t| &t.curse)?,
+        attack_up: TEXT = label(buff(AttackUp), |t| &t.attack_up)?,
+        attack_down: TEXT = label(buff(AttackDown), |t| &t.attack_down)?,
+        defense_up: TEXT = label(buff(DefenseUp), |t| &t.defense_up)?,
+        defense_down: TEXT = label(buff(DefenseDown), |t| &t.defense_down)?,
+        accuracy_up: TEXT = label(buff(AccuracyUp), |t| &t.accuracy_up)?,
+        accuracy_down: TEXT = label(buff(AccuracyDown), |t| &t.accuracy_down)?,
+        magic_attack_up: TEXT = label(buff(MagicAttackUp), |t| &t.magic_attack_up)?,
+        magic_attack_down: TEXT = label(buff(MagicAttackDown), |t| &t.magic_attack_down)?,
+        magic_defense_up: TEXT = label(buff(MagicDefenseUp), |t| &t.magic_defense_up)?,
+        knockout: TEXT = label(m.knocked_out(), |t| &t.knockout)?,
     };
-    party::effect(actor: gameplay::ACTOR, row) -> TEXT => |h, a, t| {
-        let id = effects(h, &a[..2])?.get(a[2] as usize).ok_or("invalid equipment effect")?.clone();
-        let caption = h.data()?.status_text().map_err(|e| e.to_string())?
+    party::effect(actor: [gameplay::ACTOR], row: usize) -> TEXT => |h, t| {
+        let id = effects(h, actor)?.get(row).ok_or("invalid equipment effect")?.clone();
+        let caption = h.data()?.status_text().script()?
             .equipment_effects.get(&id).ok_or("equipment effect caption was not prepared")?;
         scalar(t.insert(caption)?)
     };
-    status::choices(costumes: Bool) -> CHOICES => |h, a| {
-        let (choices, equipped) = choices(h, a[0] != 0)?;
+    status::choices(costumes: Bool) => |h| {
+        let (choices, equipped) = choices(h, costumes)?;
         let selected = choices
             .iter()
             .position(|choice| Some(choice) == equipped.as_ref());
-        Ok(NativeResult::Values(vec![
-            choices.len() as i32,
-            selected.map_or(-1, |i| i as i32),
-        ]))
+    } -> Choices {
+        count = choices.len() as i32,
+        equipped = selected.map_or(-1, |i| i as i32),
     };
-    status::choice(costumes: Bool, row) -> TITLE => |h, a, t| {
-        let (list, _) = choices(h, a[0] != 0)?;
-        Ok(NativeResult::Values(match list.get(a[1] as usize).ok_or("invalid status choice")?.clone() {
-            Choice::Default => vec![-1, -1, 0, 0, 0, 0, 0, 0, 0],
+    status::choice(costumes: Bool, row: usize) -> TITLE => |h, t| {
+        let (list, _) = choices(h, costumes)?;
+        values(match list.get(row).ok_or("invalid status choice")?.clone() {
+            Choice::Default => [-1, -1, 0, 0, 0, 0, 0, 0, 0],
             Choice::Title(id) => title(h.data()?, &id, t)?,
-        }))
+        })
     };
 }
 
 menu_api! {
-    status::begin_rename() -> RENAME => |h, _| {
+    status::begin_rename() -> RENAME => |h| {
         h.require_update()?;
         h.require_page(h.menu.page() == Page::Status)?;
         let index = selected(h)?;
         scalar(if !h.menu.can_rename() { 0 } else if h.menu.open_rename(index) { 1 } else { 2 })
     };
-    status::apply_choice(costumes: Bool, row) -> Bool => |h, a| {
+    status::apply_choice(costumes: Bool, row: usize) -> Bool => |h| {
         selected(h)?;
         h.stage_service(Service::Status)?;
         let applied = h
             .menu
-            .apply_status_choice(a[0] != 0, a[1] as usize)
+            .apply_status_choice(costumes, row)
             .is_some();
         scalar(applied)
     };

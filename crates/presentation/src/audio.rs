@@ -1,16 +1,27 @@
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 use resonance_audio::BLOCK_FRAMES;
+use resonance_audio::playback::Decodable;
 #[cfg(test)]
-use resonance_audio::{package::Loaded, sequence};
+use resonance_audio::sequence;
 use resonance_content::diagnostics::Diagnostics;
-use resonance_playback::Decodable;
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path};
 
+#[cfg(test)]
+pub(crate) mod fixtures;
 mod playback;
 pub(crate) mod recording;
 pub(super) use playback::{GameAudio, PlaybackAssets};
 pub(crate) use recording::Recording;
+
+/// The decoder publishes its frame count and failure under one shared lifetime.
+/// Each output adds its own feedback (title controls or field completion clocks).
+#[derive(Default)]
+pub(super) struct Feedback<T> {
+    pub rendered: std::sync::atomic::AtomicU64,
+    pub error: std::sync::Mutex<Option<String>>,
+    pub state: T,
+}
 
 #[derive(Resource, Default)]
 pub(super) struct MenuSounds {
@@ -49,19 +60,13 @@ pub(super) fn validate_startup(app: &App, silent: bool, capture: bool) -> Result
     Ok(())
 }
 
-/// The selected shared recording and this entry's startup fade.
-#[derive(Clone)]
-pub(super) struct TitleMusic {
-    music: Arc<Recording>,
-    master_lead_ms: u16,
-}
-
-impl TitleMusic {
-    fn entry(mut self, full_intro: bool) -> Self {
-        self.master_lead_ms = if full_intro { 1200 } else { 1185 };
-        self
-    }
-}
+const SHORT_LEAD_MS: u16 = 1185;
+pub(super) const PCM_SPEC: hound::WavSpec = hound::WavSpec {
+    channels: 2,
+    sample_rate: resonance_audio::SOURCE_RATE,
+    bits_per_sample: 16,
+    sample_format: hound::SampleFormat::Int,
+};
 
 pub(super) struct MusicFrames {
     source: resonance_audio::recording::Player,
@@ -75,15 +80,15 @@ pub(super) struct MusicFrames {
 }
 
 impl MusicFrames {
-    fn start(music: &TitleMusic) -> Result<Self> {
+    fn start(music: &Recording, master_lead_ms: u16) -> Result<Self> {
         Ok(Self {
-            source: music.music.start()?,
-            fade: resonance_audio::volume::Startup::new(2000, 100, music.master_lead_ms)?,
+            source: music.start()?,
+            fade: resonance_audio::volume::Startup::new(2000, 100, master_lead_ms)?,
             frame: 0,
             pcm: [0; 320],
             cursor: 320,
             level: 1.,
-            gains: music.music.gains,
+            gains: music.gains,
             mono: false,
         })
     }
@@ -167,15 +172,7 @@ pub fn record_title_music(
         fs::create_dir_all(parent)?;
     }
     let temporary = output.with_extension("partial.wav");
-    let mut writer = hound::WavWriter::create(
-        &temporary,
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: resonance_audio::SOURCE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
+    let mut writer = hound::WavWriter::create(&temporary, PCM_SPEC)?;
     let mut next_event = 0;
     for frame in 0..frames {
         while let Some(event) = events.get(next_event)
@@ -213,6 +210,7 @@ pub fn record_title_music(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::startup;
 
     #[test]
     #[ignore = "requires imported Steam menu audio; no audio device"]
@@ -224,15 +222,9 @@ mod tests {
             recording::Prepared,
             sequence::{LiveControls, shared::Synthesizer},
         };
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .context("assets required")?;
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let mut snapshot = library.snapshot();
-        let startup: resonance_content::startup::Definition = snapshot.json(
-            resonance_content::startup::PATH,
-            resonance_content::preparation::JSON_LIMIT,
-        )?;
+        let root = crate::test_support::installed_assets()?;
+        let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
+        let startup = snapshot.document_arc::<startup::Definition>(startup::PATH)?;
         let manifest: resonance_content::startup::Cues =
             snapshot.json(&startup.cues, resonance_content::preparation::JSON_LIMIT)?;
         let reverbs = match manifest.reverbs {
@@ -345,29 +337,9 @@ mod tests {
 
     #[test]
     fn title_session_mixes_native_startup_and_overlapping_cues() -> Result<()> {
-        use resonance_audio::{
-            cue,
-            data::{Command, EventKind, ScoreOrigin, VoiceSource},
-        };
-        let reverbs = [[0., 0., 1., 0., 0.]; 2];
-        let music = TitleMusic {
-            master_lead_ms: 1185,
-            music: Recording::test(&[[12000; 2]; 160], Some(0..160))?.0,
-        };
-        let cue = |amplitude, length, id| -> Result<_> {
-            let (mut resources, mut score, tables) =
-                crate::field_audio::test_score_data(ScoreOrigin::SoundEffect);
-            let sample = Arc::make_mut(resources.samples.get_mut(&1).unwrap());
-            sample.pcm = vec![amplitude; length];
-            sample.loop_length = 0;
-            sample.loop_pcm.clear();
-            *resources.programs.get_mut(&1).unwrap().last_mut().unwrap() = Command::End;
-            let EventKind::Notes { source, .. } = &mut score.first_events[0].kind else {
-                unreachable!()
-            };
-            *source = VoiceSource::SoundEffect { id };
-            Ok(Arc::new(Loaded::new(resources, score, tables, reverbs)?))
-        };
+        use super::fixtures::{DRY, TestPcm, test_music, tone};
+        use resonance_audio::cue;
+        let music = test_music();
         // Distinct, unsaturated signals make every overlapping contribution observable.
         let names = ["early", "middle", "late"];
         let cues = names
@@ -377,9 +349,7 @@ mod tests {
             .map(|(id, (name, (amplitude, length)))| {
                 Ok((
                     name.to_owned(),
-                    Arc::new(resonance_audio::effect::Prepared::from(cue(
-                        amplitude, length, id as u16,
-                    )?)),
+                    tone(id as u16, amplitude, length, false, 1)?,
                 ))
             })
             .collect::<Result<_>>()?;
@@ -387,22 +357,20 @@ mod tests {
             music,
             cue::Bank {
                 sample_rate: resonance_audio::SOURCE_RATE,
-                reverbs,
+                reverbs: DRY,
                 cues,
             },
         );
         const FRAMES: usize = 6400;
         let render = |names: &[&str]| -> Result<Vec<f32>> {
             let (audio, control) = assets.clone().session(false);
-            let (mixer, mut output) = resonance_playback::Offline::new();
+            let (mixer, mut output) = resonance_audio::playback::Offline::new();
             let source = audio.decoder();
             let sink = mixer.play(false, move || Ok(Box::new(source)))?;
             for name in names {
                 control.play(name)?;
             }
-            let pcm = (0..FRAMES * 2)
-                .map(|_| output.next().context("title output ended"))
-                .collect::<Result<Vec<_>>>()?;
+            let pcm = output.samples(FRAMES * 2);
             assert_eq!(sink.rendered_frames(), FRAMES as u64);
             assert_eq!(control.rendered_frames(), FRAMES as u64);
             control.check()?;
@@ -455,27 +423,17 @@ mod tests {
     #[test]
     #[ignore = "requires imported Steam title music; no audio device"]
     fn title_music_plays_to_the_end_of_the_recording() -> Result<()> {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-            Into::into,
-        );
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let mut snapshot = library.snapshot();
-        let startup: resonance_content::startup::Definition = snapshot.json(
-            resonance_content::startup::PATH,
-            resonance_content::preparation::JSON_LIMIT,
-        )?;
+        let root = crate::test_support::asset_root();
+        let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
+        let startup = snapshot.document_arc::<startup::Definition>(startup::PATH)?;
         let music = snapshot.capture_resource(&startup.music)?;
         let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
         let source = resonance_audio::recording::Prepared::from_source(song)?;
         assert!(source.repeat().is_none());
         let second = u64::from(resonance_audio::SOURCE_RATE);
         let end = (u64::from(source.frames()) * second).div_ceil(u64::from(source.sample_rate()));
-        let title = TitleMusic {
-            music: Recording::capture(&mut snapshot, &music.file, &|| false)?,
-            master_lead_ms: 1185,
-        };
-        let mut music = MusicFrames::start(&title)?;
+        let title = Recording::capture(&mut snapshot, &music.file, &|| false)?;
+        let mut music = MusicFrames::start(&title, SHORT_LEAD_MS)?;
         let mut audible_near_end = false;
         for frame in 0..end {
             let sample = music.next_frame()?;

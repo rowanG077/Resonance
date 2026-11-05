@@ -5,6 +5,9 @@
 #[path = "common/archive/mod.rs"]
 mod archive;
 mod common;
+#[macro_use]
+#[path = "common/steps.rs"]
+mod steps;
 #[path = "common/menu_fixture.rs"]
 mod fixture;
 #[path = "common/tech.rs"]
@@ -17,11 +20,9 @@ use resonance_content::{
 use resonance_events::{
     EventRecord, SavedProgress,
     input::Button::{self, *},
-    party::Party,
 };
 use resonance_game::{
-    Checkpoint,
-    field::{FieldCheckpoint, FieldInput},
+    field::FieldInput,
     menu::{self, Command, Menu as GameMenu, Mode, Page, Resources, Slot},
 };
 use serde_json::Value;
@@ -64,13 +65,7 @@ fn check_published_programs(catalog: &menu::script::Catalog) {
 }
 
 fn new_menu(resources: Arc<Resources>, page: Page) -> Result<GameMenu> {
-    let mut party = Party::new(&resources.session, Default::default())?;
-    party.formation = party
-        .members
-        .iter()
-        .take(8)
-        .map(|m| m.character.clone())
-        .collect();
+    let mut party = common::menu_party(&resources, 8)?;
     party
         .change_item(
             &resources.session,
@@ -93,20 +88,7 @@ fn new_menu(resources: Arc<Resources>, page: Page) -> Result<GameMenu> {
     let mut progress = SavedProgress::new(party);
     progress.script_globals[usize::from(known_global_address(GlobalId::Story) / 4)] =
         menu::unison::UNLOCK_STORY;
-    let checkpoint = Checkpoint::Field(FieldCheckpoint {
-        allow_incomplete_scripts: false,
-        new_game_plus: false,
-        field: resources.session.initial.start_field.clone(),
-        position: [0.; 3],
-        heading: 0.,
-        camera: None,
-        played_ticks: 0,
-        progress,
-    });
-    let mut menu = GameMenu::new(page, Some(checkpoint), true);
-    menu.resources = Some(resources);
-    menu.begin_opening();
-    Ok(menu)
+    Ok(common::opening_menu(resources, page, progress))
 }
 
 // All input forks contribute in replay order. Grouping by destination screen
@@ -447,43 +429,44 @@ fn exercise_tech(main: &Replay) {
     assert!(frame.paint.is_some());
     tech.probe_controls();
 
-    tech.press(&[Accept, Down]);
-    assert_eq!(tech.published.tech_focus(), Focus::List);
-    assert_eq!(tech.published.ui.get("menu::tech_state::row", 0), 1);
+    let value = |replay: &Replay, field: &str| {
+        replay
+            .published
+            .ui
+            .get(&format!("menu::tech_state::{field}"), 0)
+    };
+    run_steps!(|key| tech.press(&[key]);
+        [Accept, Down] tech.published.tech_focus() => Focus::List;
+        [] value(&tech, "row") => 1;
+    );
     tech.probe_controls();
     let choice = tech.published.selected_technique().unwrap();
-    tech.press(&[Accept]);
-    assert_eq!(tech.published.tech_focus(), Focus::Shortcuts);
-    assert!(!tech.published.needs_physical_capture());
-    assert_eq!(
-        tech.published.party().members[0].shortcut(0).as_ref(),
-        Some(&choice)
+    run_steps!(|key| tech.press(&[key]);
+        [Accept] tech.published.tech_focus() => Focus::Shortcuts;
+        [] !tech.published.needs_physical_capture();
+        [] tech.published.party().members[0].shortcut(0).as_ref() => Some(&choice);
+        [Accept] tech.published.selected_technique() => Some(choice);
+        [Cancel, Ring] tech.published.party().members[0].shortcut(0) => None;
+        [Down, Down, Down, Down, Accept] tech.published.tech_focus() => Focus::AssistCharacter;
     );
-    tech.press(&[Accept]);
-    assert_eq!(tech.published.selected_technique(), Some(choice));
-    tech.press(&[Cancel, Ring]);
-    assert_eq!(tech.published.party().members[0].shortcut(0), None);
-
-    tech.press(&[Down, Down, Down, Down, Accept]);
-    assert_eq!(tech.published.tech_focus(), Focus::AssistCharacter);
     tech.probe_controls();
-    tech.press(&[Right, Accept]);
-    assert_eq!(tech.published.tech_focus(), Focus::AssistList);
-    assert_eq!(tech.published.tech_columns(), 2);
-    assert!(tech.published.script_frame().unwrap().paint.is_some());
+    run_steps!(|key| tech.press(&[key]);
+        [Right, Accept] tech.published.tech_focus() => Focus::AssistList;
+        [] tech.published.tech_columns() => 2;
+        [] tech.published.script_frame().unwrap().paint.is_some();
+    );
     tech.probe_controls();
     let assist = tech.published.selected_technique().unwrap();
-    assert_eq!(assist.character, tech.published.party().formation[1]);
-    tech.press(&[Accept]);
-    assert_eq!(tech.published.tech_focus(), Focus::Shortcuts);
-    assert_eq!(tech.published.party().members[0].shortcut(4), Some(assist));
-
-    tech.press(&[NextPage]);
-    assert_eq!(tech.published.tech_focus(), Focus::List);
-    assert_eq!(tech.published.tech_columns(), 2);
+    run_steps!(|key| tech.press(&[key]);
+        [] assist.character => tech.published.party().formation[1];
+        [Accept] tech.published.tech_focus() => Focus::Shortcuts;
+        [] tech.published.party().members[0].shortcut(4) => Some(assist);
+        [NextPage] tech.published.tech_focus() => Focus::List;
+        [] tech.published.tech_columns() => 2;
+    );
     tech.probe_controls();
     tech.press(&[Down]);
-    assert_eq!(tech.published.ui.get("menu::tech_state::row", 0), 2);
+    assert_eq!(value(&tech, "row"), 2);
     let ai = tech.published.selected_technique().unwrap().technique;
     let enabled = |replay: &Replay| {
         !replay.published.party().members[1]
@@ -491,24 +474,22 @@ fn exercise_tech(main: &Replay) {
             .contains(&ai)
     };
     let before = enabled(&tech);
-    tech.press(&[Menu]);
-    assert_ne!(enabled(&tech), before);
-    tech.press(&[Menu]);
-    assert_eq!(enabled(&tech), before);
-
-    tech.press(&[Cancel]);
-    assert_eq!(tech.published.tech_focus(), Focus::Character);
+    run_steps!(|key| tech.press(&[key]);
+        [Menu] enabled(&tech) != before;
+        [Menu] enabled(&tech) => before;
+        [Cancel] tech.published.tech_focus() => Focus::Character;
+    );
     tech.probe_controls();
-    tech.press(&[Menu]);
-    let ui = &tech.published.ui;
-    assert_eq!(ui.get("menu::tech_state::directions_only", 0), 1);
-    assert_eq!(tech.published.tech_columns(), 1);
-    assert_eq!(ui.get("menu::tech_state::slot", 0), 0);
+    run_steps!(|key| tech.press(&[key]);
+        [Menu] value(&tech, "directions_only") => 1;
+        [] tech.published.tech_columns() => 1;
+        [] value(&tech, "slot") => 0;
+    );
     tech.probe_controls();
-    tech.press(&[Up, Accept]);
-    assert_eq!(tech.published.ui.get("menu::tech_state::slot", 0), 3);
-    tech.press(&[Accept, Cancel, Up]);
-    assert_eq!(tech.published.tech_focus(), Focus::Control);
+    run_steps!(|key| tech.press(&[key]);
+        [Up, Accept] value(&tech, "slot") => 3;
+        [Accept, Cancel, Up] tech.published.tech_focus() => Focus::Control;
+    );
     tech.probe_controls();
     tech.press_and_wait(&[Left, Cancel], 28);
     tech.expect(Page::Main, "menus/main");
@@ -600,17 +581,13 @@ fn exercise_field(main: &Replay) {
         replay.probe_controls();
         if page == Page::Equip {
             let mut preview = replay.clone();
-            preview.press(&[Ring, Menu, Accept, Down, Menu, Up, Cancel]);
-            assert_eq!(
-                preview.published.ui.get("menu::equip_state::focus", -1),
-                1,
-                "equipment slots"
+            run_steps!(|key| preview.press(&[key]);
+                [Ring, Menu, Accept, Down, Menu, Up, Cancel]
+                    preview.published.ui.get("menu::equip_state::focus", -1) => 1, "equipment slots";
+                [] preview.published.party().members[0].equipped(WEAPON)
+                    => main.published.party().members[0].equipped(WEAPON);
+                [Cancel, Left, Right, Menu, Down, Accept];
             );
-            assert_eq!(
-                preview.published.party().members[0].equipped(WEAPON),
-                main.published.party().members[0].equipped(WEAPON),
-            );
-            preview.press(&[Cancel, Left, Right, Menu, Down, Accept]);
         }
         if page == Page::Strategy {
             let focus = |replay: &Replay| {

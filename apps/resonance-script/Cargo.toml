@@ -1,22 +1,37 @@
 [package]
 name = "resonance-script"
+default-run = "resonance-script"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["hosts"]
+# The scenario tools can be built independently of the game.
+hosts = ["dep:resonance-content", "dep:resonance-game", "dep:resonance-events", "dep:clap", "dep:anyhow"]
+
+[[bin]]
+name = "resonance-script"
+path = "src/main.rs"
+required-features = ["hosts"]
+
+[[test]]
+name = "constants"
+required-features = ["hosts"]
+
 [dependencies]
-resonance-content.workspace = true
+resonance-content = { workspace = true, optional = true }
 resonance-script-content.workspace = true
-anyhow.workspace = true
-clap.workspace = true
-resonance-events.workspace = true
-resonance-game.workspace = true
-resonance-model-behavior.workspace = true
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+resonance-events = { workspace = true, optional = true }
+resonance-game = { workspace = true, optional = true }
 symphonia-script-compiler.workspace = true
-symphonia-script-tools.workspace = true
+thiserror.workspace = true
+tempfile = "3"
 symphonia-script.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+symphonia-constants.workspace = true
 resonance-formats = { workspace = true, features = ["media"] }
 serde_json.workspace = true

@@ -3,7 +3,7 @@
 Aster replaces the field and battle menus. It keeps story unlocks, party order
 and gameplay rules. The stock GameCube layout remains available without the mod.
 
-From the repository root, use a [current Steam import](../../crates/steam-importer/README.md#rebuild-the-library).
+From the repository root, use a [current Steam import](../../crates/importer/README.md#rebuild-the-library).
 For an existing library in the current format, refresh `menu-scripts`
 for the file browser and `menu-art` for the translated prompts.
 

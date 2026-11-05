@@ -1,5 +1,8 @@
 //! Strategy behavior uses small fixtures; authored masks and names use cooked data.
 mod common;
+#[macro_use]
+#[path = "common/steps.rs"]
+mod steps;
 #[path = "common/field_menu.rs"]
 mod menu_fixture;
 use menu_fixture::{field_menu, fixture, press};
@@ -33,8 +36,7 @@ fn title_mod_orders_titles_and_uses_the_first_unlock_for_each_costume() -> anyho
             &json!({"character":owner,"order":20,"costume":shared}),
         )
     })?;
-    let edits = tempfile::tempdir()?;
-    resonance_content::library::init_mod(edits.path())?;
+    let edits = common::temporary_mod()?;
     let patch = edits.path().join(first.as_str());
     std::fs::create_dir_all(&patch)?;
     std::fs::write(
@@ -112,7 +114,8 @@ fn borrowed_strategy_page_covers_all_nine_character_masks_and_names() {
     data.validate().unwrap();
     let mut party = Party::new(&common::session(), Default::default()).unwrap();
     for member in 0..9 {
-        party.formation = vec![party.members[member].character.clone()];
+        let owner = &party.members[member];
+        party.formation = vec![owner.character.clone()];
         for group in 0..3 {
             let page = StrategyPage {
                 party: &party,
@@ -122,24 +125,17 @@ fn borrowed_strategy_page_covers_all_nine_character_masks_and_names() {
             let expected: Vec<_> = data.strategy.groups[group]
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| {
-                    row.characters
-                        .contains(&party.members[member].character)
-                        .then_some(i)
-                })
+                .filter_map(|(i, row)| row.characters.contains(&owner.character).then_some(i))
                 .collect();
             assert!(!expected.is_empty());
             assert_eq!(
                 page.options(0, group).unwrap().collect::<Vec<_>>(),
                 expected
             );
+            assert_eq!(page.order(0, group, None).unwrap(), owner.strategy[group]);
             assert_eq!(
-                page.order(0, group, None).unwrap(),
-                party.members[member].strategy[group]
-            );
-            assert_eq!(
-                page.party.members[member].display_name(&data).unwrap(),
-                data.initial_names[&party.members[member].character]
+                owner.display_name(&data).unwrap(),
+                data.initial_names[&owner.character]
             );
         }
         party.members[member].name = Some(format!("Member{member}"));
@@ -168,23 +164,14 @@ fn confirmed_personal_and_named_preset_edits_keep_separate_persistent_authority(
     let (session, mut data, mut party) = menu_fixture::fixture();
     party.members[0].strategy = [0; 3];
     let mut menu = field_menu(Page::Strategy, session.clone(), data.clone(), party);
-    press(&mut menu, [Accept, Accept, Down, Cancel]);
-    assert_eq!(menu.party().members[0].strategy, [0; 3]);
-    press(&mut menu, [Accept, Down, Accept, Cancel]);
-    assert_eq!(menu.party().members[0].strategy[0], 1);
-    press(
-        &mut menu,
-        [Ring, Right, Accept, Accept, Accept, Down, Down, Accept],
-    );
-    let party = menu.party();
-    assert_eq!(
-        party.strategy_presets.as_ref().unwrap()[1].members[&party.members[0].character][0],
-        2
-    );
-    assert_eq!(party.members[0].strategy[0], 1);
-    press(
-        &mut menu,
-        [Cancel, Cancel, Ring, Accept, Cancel, Up, Accept],
+    let owner = menu.party().members[0].character.clone();
+    run_steps!(|key| press(&mut menu, [key]);
+        [Accept, Accept, Down, Cancel] menu.party().members[0].strategy => [0; 3];
+        [Accept, Down, Accept, Cancel] menu.party().members[0].strategy[0] => 1;
+        [Ring, Right, Accept, Accept, Accept, Down, Down, Accept]
+            menu.party().strategy_presets.as_ref().unwrap()[1].members[&owner][0] => 2;
+        [] menu.party().members[0].strategy[0] => 1;
+        [Cancel, Cancel, Ring, Accept, Cancel, Up, Accept];
     );
     let edited = menu.drafts().strategy_name.clone();
     assert_eq!(edited, "Aecond");
@@ -221,25 +208,14 @@ fn equipment_pages_through_reserves_and_accepts_edits_during_transitions() {
     let mut menu = field_menu(Page::Equip, session, data, party);
     menu.character = 3;
     menu.begin_opening();
-    press(
-        &mut menu,
-        [
-            NextPage,
-            NextPage,
-            NextPage,
-            NextPage,
-            NextPage,
-            PreviousPage,
-        ],
-    );
+    press(&mut menu, [NextPage; 5]);
+    press(&mut menu, [PreviousPage]);
     assert_eq!(menu.character, 7);
     let member = menu.member_index();
-    assert_ne!(
-        menu.party().members[member].equipment[0],
-        Some(spare.clone())
-    );
+    let weapon = |menu: &menu::Menu| menu.party().members[member].equipment[0].clone();
+    assert_ne!(weapon(&menu), Some(spare.clone()));
     press(&mut menu, [Accept, Accept]);
-    assert_eq!(menu.party().members[member].equipment[0], Some(spare));
+    assert_eq!(weapon(&menu), Some(spare));
     let committed = serde_json::to_value(menu.party()).unwrap();
     press(&mut menu, [Cancel, Cancel]);
     for _ in 0..20 {
@@ -257,15 +233,12 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
     let mut menu = field_menu(Page::Strategy, session, data, party);
     press(&mut menu, [Ring, Ring, Cancel, Up, Up]);
     press(&mut menu, [Accept; 8]);
-    assert!(menu.drafts().strategy_name.is_empty());
-    assert_eq!(press(&mut menu, [Down, Accept]), Some(4));
-    press(&mut menu, [Down, Down, Accept]);
-    assert_eq!(menu.drafts().strategy_name, "Economie");
-    press(&mut menu, [Cancel, Accept]);
-    assert!(menu.party().strategy_presets.is_none());
-    // Saving an unchanged default should also leave the name unpinned.
-    press(&mut menu, [Ring, Cancel, Up, Accept]);
-    assert!(menu.party().strategy_presets.is_none());
+    run_steps!(|key| press(&mut menu, [key]);
+        [] menu.drafts().strategy_name.is_empty();
+        [Down, Accept => Some(4), Down, Down, Accept] menu.drafts().strategy_name => "Economie";
+        [Cancel, Accept] menu.party().strategy_presets.is_none();
+        [Ring, Cancel, Up, Accept] menu.party().strategy_presets.is_none(), "unchanged default stays unpinned";
+    );
 }
 
 #[test]
@@ -276,18 +249,16 @@ fn field_strategy_uses_existing_page_repeats_without_changing_rename_axis_meanin
         scroll_direction: -1,
         ..Default::default()
     };
-    assert_eq!(field.step(page_down), Some(38));
-    assert_eq!(field.ui.get("menu::strategy_state::view.character", -1), 4);
-    assert_eq!(
-        field.step(page_down),
-        None,
-        "held axis repeated prematurely"
+    let value =
+        |m: &menu::Menu, key: &str| m.ui.get(&format!("menu::strategy_state::view.{key}"), -1);
+    run_steps!(|input| field.step(input);
+        [page_down => Some(38)] value(&field, "character") => 4;
+        [page_down => None, FieldInput::default()]; // A held axis cannot repeat yet.
     );
-    field.step(Default::default());
     press(&mut field, [Ring, Ring, NextPage, NextPage]);
     assert_eq!(field.step(page_down), None);
     assert_eq!(
-        field.ui.get("menu::strategy_state::view.position", -1),
+        value(&field, "position"),
         2,
         "vertical C-stick became a horizontal rename command"
     );
@@ -296,9 +267,6 @@ fn field_strategy_uses_existing_page_repeats_without_changing_rename_axis_meanin
             position_pressed,
             ..Default::default()
         });
-        assert_eq!(
-            field.ui.get("menu::strategy_state::view.position", -1),
-            position
-        );
+        assert_eq!(value(&field, "position"), position);
     }
 }

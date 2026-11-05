@@ -3,25 +3,22 @@
 use super::reverb::{Buses, Parameters};
 use crate::{library::Snapshot, preparation::JSON_LIMIT};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const PATH: &str = "audio/mix.jsonc";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 struct Document {
     reverbs: BTreeMap<String, Parameters>,
     field_reverbs: Buses<String>,
     battle_reverbs: Buses<String>,
     voice_gains: Vec<f32>,
     music_gains: Vec<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     battle_voice_gains: Option<Vec<f32>>,
 }
 
 /// The admitted mix retains every named preset and both sets of bus selections.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(try_from = "Document")]
 pub struct Mix(Document);
 

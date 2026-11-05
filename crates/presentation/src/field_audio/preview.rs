@@ -3,8 +3,8 @@ use super::{Cache, Control};
 use crate::audio_output::{self, Sink};
 use anyhow::{Context, Result};
 use bevy::prelude::{App, Resource};
+use resonance_audio::playback::Decodable;
 use resonance_events::AudioCommand;
-use resonance_playback::Decodable;
 
 pub(crate) fn install(app: &mut App, silent: bool) -> Result<()> {
     let mixer = if silent {
@@ -21,7 +21,7 @@ pub(crate) fn install(app: &mut App, silent: bool) -> Result<()> {
 
 #[derive(Resource)]
 pub(crate) struct Player {
-    mixer: Option<resonance_playback::Control>,
+    mixer: Option<resonance_audio::playback::Control>,
     session: Option<(Control, Sink)>,
 }
 

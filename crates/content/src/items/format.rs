@@ -3,47 +3,26 @@ use symphonia_constants::PartyCharacterId;
 
 pub use symphonia_constants::ItemCategory as Category;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[repr(usize)]
-pub enum Statistic {
-    Slash,
-    Thrust,
-    Defense,
-    Intelligence,
-    Accuracy,
-    Evasion,
-    Luck,
-}
-impl Statistic {
-    pub const ALL: [Self; 7] = [
-        Self::Slash,
-        Self::Thrust,
-        Self::Defense,
-        Self::Intelligence,
-        Self::Accuracy,
-        Self::Evasion,
-        Self::Luck,
-    ];
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    #[repr(usize)]
+    pub enum Statistic {
+        Slash,
+        Thrust,
+        Defense,
+        Intelligence,
+        Accuracy,
+        Evasion,
+        Luck,
+    }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum CharacterGroup {
     All,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum Characters {
     Group(CharacterGroup),
@@ -83,29 +62,20 @@ impl Characters {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-#[repr(usize)]
-pub enum GrowthStat {
-    MaxHp,
-    MaxTp,
-    Strength,
-    Defense,
-    Intelligence,
-    Evasion,
-    Accuracy,
+asset_choices! {
+    #[serde(rename_all = "snake_case")]
+    #[repr(usize)]
+    pub enum GrowthStat {
+        MaxHp,
+        MaxTp,
+        Strength,
+        Defense,
+        Intelligence,
+        Evasion,
+        Accuracy,
+    }
 }
 impl GrowthStat {
-    const ALL: [Self; 7] = [
-        Self::MaxHp,
-        Self::MaxTp,
-        Self::Strength,
-        Self::Defense,
-        Self::Intelligence,
-        Self::Evasion,
-        Self::Accuracy,
-    ];
-
     fn herb_scale(self, percent: bool) -> f64 {
         if percent || matches!(self, Self::MaxHp | Self::MaxTp) {
             1.0
@@ -114,13 +84,12 @@ impl GrowthStat {
         }
     }
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum EncounterAura {
     Holy,
     Dark,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Recover {

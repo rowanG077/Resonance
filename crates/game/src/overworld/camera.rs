@@ -92,14 +92,10 @@ fn lead(angle: f32, alternate: bool) -> f32 {
 mod tests {
     use super::*;
     use crate::overworld::{
-        TileCoordinate,
-        collision::{
-            self,
-            tests::{rectangle, tables},
-        },
+        collision::tests::rectangle,
         travel::{
             Mount,
-            tests::{parameters, state, terrain},
+            tests::{parameters, state, terrain, terrain_grid},
         },
     };
 
@@ -128,18 +124,13 @@ mod tests {
         for _ in 0..300 {
             camera.step(&travel, &open, None)?;
         }
-        let high = collision::Terrain::new(
-            [(
-                TileCoordinate::new(0, 0)?,
-                collision::Mesh::new(&[rectangle(
-                    TerrainSurface::Barrier,
-                    [-100., -900.],
-                    [100., -700.],
-                    1000.,
-                )])?,
-            )],
-            tables(),
-        )?;
+        let cliff = rectangle(
+            TerrainSurface::Barrier,
+            [-100., -900.],
+            [100., -700.],
+            1000.,
+        );
+        let high = terrain_grid(&[cliff], false);
         for _ in 0..300 {
             camera.step(&travel, &high, None)?;
         }
@@ -157,7 +148,6 @@ mod tests {
     fn ship_camera_clears_floating_landmarks_without_affecting_flight() -> Result<()> {
         use crate::overworld::{World, landmarks::Locations};
         use resonance_content::overworld::{Interaction, ShipCameraClearance};
-        use std::sync::Arc;
 
         let mut data = crate::overworld::landmarks::tests::definitions();
         let landmark = &mut data.worlds[1][9];
@@ -169,30 +159,21 @@ mod tests {
             far_margin: 4250.,
             height: 885.,
         });
-        let mut locations = Locations::new(Arc::new(data), crate::overworld::scripts::fixture())?;
+        let mut locations = Locations::from_test_data(data)?;
         let position = Position::from_map([3200., 3200., 0.])?;
-        let near = locations.camera_angle_bound(World::TetheAlla, position, Mount::Ship);
-        assert_eq!(near, Some(MINIMUM_ANGLE));
-        let far = locations
-            .camera_angle_bound(
-                World::TetheAlla,
-                position.translated([3000., 0., 0.])?,
-                Mount::Ship,
-            )
-            .unwrap();
-        assert!((far - (std::f32::consts::PI - 885f32.atan2(2000.))).abs() < 1e-6);
-        assert_eq!(
+        let bound = |offset, mount| {
             locations.camera_angle_bound(
                 World::TetheAlla,
-                position.translated([5251., 0., 0.])?,
-                Mount::Ship,
-            ),
-            None
-        );
-        assert_eq!(
-            locations.camera_angle_bound(World::TetheAlla, position, Mount::Rheairds),
-            None
-        );
+                position.translated([offset, 0., 0.]).unwrap(),
+                mount,
+            )
+        };
+        let near = bound(0., Mount::Ship);
+        assert_eq!(near, Some(MINIMUM_ANGLE));
+        let far = bound(3000., Mount::Ship).unwrap();
+        assert!((far - (std::f32::consts::PI - 885f32.atan2(2000.))).abs() < 1e-6);
+        assert_eq!(bound(5251., Mount::Ship), None);
+        assert_eq!(bound(0., Mount::Rheairds), None);
         let mut camera = Camera {
             angle: 170f32.to_radians(),
             velocity: 0.,
@@ -203,11 +184,7 @@ mod tests {
             camera.step(&travel, &water, near)?;
         }
         assert!((camera.angle() - MINIMUM_ANGLE).abs() < 0.001);
-        locations
-            .appearances
-            .get_mut(&crate::overworld::landmarks::tests::location(266))
-            .unwrap()
-            .interaction = Interaction::Disabled;
+        locations.appearance_mut(266).interaction = Interaction::Disabled;
         assert_eq!(
             locations.camera_angle_bound(World::TetheAlla, position, Mount::Ship),
             None

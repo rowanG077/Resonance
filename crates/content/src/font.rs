@@ -92,9 +92,7 @@ impl Key {
 }
 
 impl crate::resources::Resource for BitmapFont {
-    const FAMILY: &'static str = "font";
-    const ROOT: &'static str = "fonts";
-    const ENTRY: &'static str = "font.jsonc";
+    resource_paths!("font", "fonts");
 
     fn validate(&self) -> Result<()> {
         BitmapFont::validate(self)
@@ -107,23 +105,22 @@ pub struct Glyph {
 }
 
 /// Subtitle positions and advances are cooked from the movie's authored text.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(transparent)]
 pub struct MovieSubtitles {
     pub cues: Vec<SubtitleCue>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct SubtitleCue {
     pub frame: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<SubtitleLine>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct SubtitleLine {
     pub position: [f32; 2],
     /// When present, position and glyph dimensions use a 1280 × 720 canvas
     /// with proportional crops from the dialogue font.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widescreen_glyph_size: Option<[u16; 2]>,
     pub text: String,
 }
@@ -166,8 +163,7 @@ pub struct DialogueArt {
 }
 
 /// Window artwork units relative to the UI, including speaker-name advances.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct DialogueLayout {
     /// Use the 1280×720 dialogue canvas for anchors and safe margins.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -188,7 +184,7 @@ impl Default for DialogueLayout {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(from = "ImageDefinition", into = "ImageDefinition")]
 pub struct UiTexture {
     pub path: String,

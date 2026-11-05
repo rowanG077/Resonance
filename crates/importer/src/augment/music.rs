@@ -2,8 +2,8 @@
 //! Steam music catalogue, cue bindings and live mixer settings stay in place.
 use crate::{authoring, dol, output, parallel, text};
 use anyhow::{Context, Result, ensure};
+use resonance_audio::cook::{bank::Bank, compile, parameters::Sustains, song::Song};
 use resonance_audio::{SOURCE_RATE, music_voice, package::Loaded, sequence::recording};
-use resonance_audio_cook::{bank::Bank, compile, parameters::Sustains, song::Song};
 use std::{collections::BTreeSet, fs, io::BufWriter, path::Path};
 use symphonia_constants::MusicId;
 
@@ -183,7 +183,7 @@ fn tables(exe: &[u8]) -> Result<music_voice::Tables> {
             tremolo: rows(exe, 0x8035_e1d8)?.map(f32::from_be_bytes),
         },
         coefficients: resonance_audio::resample::Coefficients::from_be_bytes(
-            &resonance_audio_cook::interpolation::coefficients(),
+            &resonance_audio::cook::interpolation::coefficients(),
         )?,
     })
 }

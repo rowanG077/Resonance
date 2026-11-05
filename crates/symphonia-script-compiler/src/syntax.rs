@@ -488,11 +488,34 @@ impl<'a> Cursor<'a> {
             self.module(kind, false).map(Some)
         }
     }
+    /// All authored comma-separated lists permit one trailing comma.
+    fn list<T>(
+        &mut self,
+        end: &str,
+        mut item: impl FnMut(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<Vec<T>, Diagnostic> {
+        let mut items = Vec::new();
+        while !self.take(end) {
+            items.push(item(self)?);
+            if !self.take(",") {
+                self.expect(end)?;
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn parameter(&mut self) -> Result<(String, TypeRef), Diagnostic> {
+        let name = self.name()?;
+        self.expect(":")?;
+        Ok((name, self.ty()?))
+    }
+
     fn ty(&mut self) -> Result<TypeRef, Diagnostic> {
         if self.take("[") {
             let item = self.ty()?;
             self.expect(";")?;
-            let Kind::Number(length) = self.token().kind.clone() else {
+            let Kind::Number(length) = &self.token().kind else {
                 return Err(self.at().error("expected fixed array length"));
             };
             let length = length
@@ -503,37 +526,28 @@ impl<'a> Cursor<'a> {
             return Ok(TypeRef::Array(Box::new(item), length));
         }
         let name = self.path()?;
-        if matches!(name.as_str(), "List" | "Map") && self.take("<") {
-            let element = self.ty()?;
-            self.type_end()?;
-            return Ok(if name == "List" {
-                TypeRef::List(Box::new(element))
-            } else {
-                TypeRef::Map(Box::new(element))
-            });
+        if name == "Task" && !self.token().is("<") {
+            return Ok(TypeRef::Task(None));
         }
-        if name == "Option" && self.take("<") {
-            let inner = self.ty()?;
-            self.type_end()?;
-            Ok(TypeRef::Optional(Box::new(inner)))
-        } else if name.rsplit("::").next() == Some("Screen") && self.take("<") {
-            let request = self.ty()?;
-            self.expect(",")?;
-            let result = self.ty()?;
-            self.type_end()?;
-            Ok(TypeRef::Screen(name, Box::new(request), Box::new(result)))
-        } else if name == "Task" {
-            let result = if self.take("<") {
-                let result = self.ty()?;
-                self.type_end()?;
-                Some(Box::new(result))
-            } else {
-                None
-            };
-            Ok(TypeRef::Task(result))
-        } else {
-            Ok(TypeRef::Named(name))
+        if !(matches!(name.as_str(), "List" | "Map" | "Option" | "Task")
+            || name.rsplit("::").next() == Some("Screen"))
+            || !self.take("<")
+        {
+            return Ok(TypeRef::Named(name));
         }
+        let inner = Box::new(self.ty()?);
+        let ty = match name.as_str() {
+            "List" => TypeRef::List(inner),
+            "Map" => TypeRef::Map(inner),
+            "Option" => TypeRef::Optional(inner),
+            "Task" => TypeRef::Task(Some(inner)),
+            _ => {
+                self.expect(",")?;
+                TypeRef::Screen(name, inner, Box::new(self.ty()?))
+            }
+        };
+        self.type_end()?;
+        Ok(ty)
     }
     pub(crate) fn message_declarations(&mut self) -> Result<(), Diagnostic> {
         self.module(ScriptKind::Library, true).map(drop)
@@ -570,16 +584,7 @@ impl<'a> Cursor<'a> {
                 self.advance();
                 let name = self.name()?;
                 if message && self.take("(") {
-                    let mut parameters = Vec::new();
-                    while !self.take(")") {
-                        let parameter = self.name()?;
-                        self.expect(":")?;
-                        parameters.push((parameter, self.ty()?));
-                        if !self.take(",") {
-                            self.expect(")")?;
-                            break;
-                        }
-                    }
+                    let parameters = self.list(")", Self::parameter)?;
                     self.expect("=")?;
                     let Kind::Text(text) = self.token().kind.clone() else {
                         return Err(self.at().error("message template requires a text literal"));
@@ -626,16 +631,7 @@ impl<'a> Cursor<'a> {
             } else if self.take("struct") {
                 let name = self.name()?;
                 self.expect("{")?;
-                let mut fields = Vec::new();
-                while !self.take("}") {
-                    let name = self.name()?;
-                    self.expect(":")?;
-                    fields.push((name, self.ty()?));
-                    if !self.take(",") {
-                        self.expect("}")?;
-                        break;
-                    }
-                }
+                let fields = self.list("}", Self::parameter)?;
                 module.records.push(Record {
                     name,
                     public,
@@ -645,35 +641,25 @@ impl<'a> Cursor<'a> {
             } else if self.take("enum") {
                 let name = self.name()?;
                 self.expect("{")?;
-                let mut variants = Vec::new();
-                while !self.take("}") {
-                    let variant = self.name()?;
-                    let mut payload = Vec::new();
-                    if self.take("(") {
-                        while !self.take(")") {
-                            payload.push(self.ty()?);
-                            if !self.take(",") {
-                                self.expect(")")?;
-                                break;
-                            }
-                        }
-                    }
-                    let tag = if self.take("=") {
-                        let negative = self.take("-");
-                        let Kind::Number(value) = self.token().kind.clone() else {
-                            return Err(self.at().error("expected integer discriminant"));
+                let variants = self.list("}", |input| {
+                    let name = input.name()?;
+                    let payload = if input.take("(") {
+                        input.list(")", Self::ty)?
+                    } else {
+                        Vec::new()
+                    };
+                    let tag = if input.take("=") {
+                        let negative = input.take("-");
+                        let Kind::Number(value) = input.token().kind.clone() else {
+                            return Err(input.at().error("expected integer discriminant"));
                         };
-                        self.advance();
+                        input.advance();
                         Some(if negative { format!("-{value}") } else { value })
                     } else {
                         None
                     };
-                    variants.push((variant, payload, tag));
-                    if !self.take(",") {
-                        self.expect("}")?;
-                        break;
-                    }
-                }
+                    Ok((name, payload, tag))
+                })?;
                 module.enums.push(Enumeration {
                     name,
                     public,
@@ -687,16 +673,7 @@ impl<'a> Cursor<'a> {
                 }
                 let name = self.name()?;
                 self.expect("(")?;
-                let mut parameters = Vec::new();
-                while !self.take(")") {
-                    let name = self.name()?;
-                    self.expect(":")?;
-                    parameters.push((name, self.ty()?));
-                    if !self.take(",") {
-                        self.expect(")")?;
-                        break;
-                    }
-                }
+                let parameters = self.list(")", Self::parameter)?;
                 let result = if self.take("->") {
                     Some(self.ty()?)
                 } else {
@@ -789,47 +766,37 @@ impl<'a> Cursor<'a> {
         } else if self.take("match") {
             let value = self.expr(0)?;
             self.expect("{")?;
-            let mut arms = Vec::new();
-            while !self.take("}") {
-                let pattern = if self.take("_") {
+            let arms = self.list("}", |input| {
+                let pattern = if input.take("_") {
                     Pattern::Wildcard
-                } else if self.take("true") {
+                } else if input.take("true") {
                     Pattern::Bool(true)
-                } else if self.take("false") {
+                } else if input.take("false") {
                     Pattern::Bool(false)
-                } else if self.take("-") {
-                    let Kind::Number(number) = self.token().kind.clone() else {
-                        return Err(self.at().error("expected integer pattern"));
+                } else if input.take("-") {
+                    let Kind::Number(number) = input.token().kind.clone() else {
+                        return Err(input.at().error("expected integer pattern"));
                     };
-                    self.advance();
+                    input.advance();
                     Pattern::Integer(format!("-{number}"))
-                } else if let Kind::Text(text) = self.token().kind.clone() {
-                    self.advance();
+                } else if let Kind::Text(text) = input.token().kind.clone() {
+                    input.advance();
                     Pattern::Text(text)
-                } else if let Kind::Number(number) = self.token().kind.clone() {
-                    self.advance();
+                } else if let Kind::Number(number) = input.token().kind.clone() {
+                    input.advance();
                     Pattern::Integer(number)
                 } else {
-                    let name = self.path()?;
-                    let mut bindings = Vec::new();
-                    if self.take("(") {
-                        while !self.take(")") {
-                            bindings.push(self.name()?);
-                            if !self.take(",") {
-                                self.expect(")")?;
-                                break;
-                            }
-                        }
-                    }
+                    let name = input.path()?;
+                    let bindings = if input.take("(") {
+                        input.list(")", Self::name)?
+                    } else {
+                        Vec::new()
+                    };
                     Pattern::Variant(name, bindings)
                 };
-                self.expect("=>")?;
-                arms.push((pattern, self.block()?));
-                if !self.take(",") {
-                    self.expect("}")?;
-                    break;
-                }
-            }
+                input.expect("=>")?;
+                Ok((pattern, input.block()?))
+            })?;
             StatementKind::Match(value, arms)
         } else if self.take("break") {
             self.expect(";")?;
@@ -855,153 +822,88 @@ impl<'a> Cursor<'a> {
         Ok(Statement { kind, at })
     }
     fn expr(&mut self, minimum: u8) -> Result<Expr, Diagnostic> {
-        let at = self.at().clone();
-        let mut left = if self.token().is("-") || self.token().is("!") || self.token().is("~") {
-            let Kind::Symbol(op) = self.token().kind.clone() else {
-                unreachable!()
-            };
-            self.advance();
-            Expr {
-                kind: Expression::Unary(op, Box::new(self.expr(12)?)),
-                at,
-            }
-        } else if self.take("await") {
-            Expr {
-                kind: Expression::Await(Box::new(self.expr(12)?)),
-                at,
-            }
-        } else if self.take("spawn") {
-            let name = self.path()?;
-            let args = self.arguments()?;
-            Expr {
-                kind: Expression::Spawn(name, args),
-                at,
-            }
-        } else if self.take("(") {
-            let expr = self.expr(0)?;
-            self.expect(")")?;
-            expr
-        } else if self.take("[") {
-            let mut values = Vec::new();
-            while !self.take("]") {
-                values.push(self.expr(0)?);
-                if !self.take(",") {
-                    self.expect("]")?;
-                    break;
-                }
-            }
-            Expr {
-                kind: Expression::Array(values),
-                at,
-            }
-        } else {
-            let token = self.token().clone();
-            match token.kind {
-                Kind::Number(value) => {
-                    self.advance();
-                    Expr {
-                        kind: Expression::Number(value),
-                        at,
-                    }
-                }
-                Kind::Text(value) => {
-                    self.advance();
-                    Expr {
-                        kind: Expression::Text(value),
-                        at,
-                    }
-                }
-                Kind::Word(_) => {
-                    let name = self.path()?;
-                    let kind = if name == "true" || name == "false" {
-                        Expression::Bool(name == "true")
-                    } else if self.token().is("(") {
-                        Expression::Call(name, self.arguments()?)
-                    } else if self.token().is("{") && self.ahead_is(2, ":") {
-                        self.advance();
-                        let mut fields = Vec::new();
-                        while !self.take("}") {
-                            let field = self.name()?;
-                            self.expect(":")?;
-                            fields.push((field, self.expr(0)?));
-                            if !self.take(",") {
-                                self.expect("}")?;
-                                break;
-                            }
-                        }
-                        Expression::Record(name, fields)
-                    } else {
-                        Expression::Name(name)
-                    };
-                    Expr { kind, at }
-                }
-                _ => return Err(at.error("expected expression")),
-            }
-        };
+        use Expression::*;
+        let mut left = self.atom()?;
         loop {
-            if self.take("[") {
+            let at = left.at.clone();
+            let kind = if self.take("[") {
                 let index = self.expr(0)?;
                 self.expect("]")?;
-                left = Expr {
-                    at: left.at.clone(),
-                    kind: Expression::Index(Box::new(left), Box::new(index)),
+                Index(Box::new(left), Box::new(index))
+            } else if self.take(".") {
+                Field(Box::new(left), self.name()?)
+            } else {
+                let Kind::Symbol(op) = &self.token().kind else {
+                    break;
                 };
-                continue;
-            }
-            if self.take(".") {
-                left = Expr {
-                    at: left.at.clone(),
-                    kind: Expression::Field(Box::new(left), self.name()?),
+                // Scenario and authored operators have the same precedence.
+                // Assignment is a statement in authored code.
+                let Some((precedence, _)) = symphonia_script::semantics::calculator_infix(op)
+                else {
+                    break;
                 };
-                continue;
-            }
-            let Some((op, precedence)) = binary(&self.token().kind) else {
-                break;
+                if precedence == 1 || precedence < minimum {
+                    break;
+                }
+                let op = op.clone();
+                self.advance();
+                Binary(op, Box::new(left), Box::new(self.expr(precedence + 1)?))
             };
-            if precedence < minimum {
-                break;
-            }
-            let op = op.to_owned();
-            self.advance();
-            let right = self.expr(precedence + 1)?;
-            left = Expr {
-                at: left.at.clone(),
-                kind: Expression::Binary(op, Box::new(left), Box::new(right)),
-            };
+            left = Expr { at, kind };
         }
         Ok(left)
     }
-    fn arguments(&mut self) -> Result<Vec<Expr>, Diagnostic> {
-        self.expect("(")?;
-        let mut arguments = Vec::new();
-        while !self.take(")") {
-            arguments.push(self.expr(0)?);
-            if !self.take(",") {
-                self.expect(")")?;
-                break;
+
+    fn atom(&mut self) -> Result<Expr, Diagnostic> {
+        use Expression::*;
+        let at = self.at().clone();
+        let kind = match self.token().kind.clone() {
+            Kind::Number(value) => {
+                self.advance();
+                Number(value)
             }
-        }
-        Ok(arguments)
+            Kind::Text(value) => {
+                self.advance();
+                Text(value)
+            }
+            Kind::Symbol(op) if matches!(op.as_str(), "-" | "!" | "~") => {
+                self.advance();
+                Unary(op, Box::new(self.expr(12)?))
+            }
+            _ if self.take("(") => {
+                let expr = self.expr(0)?;
+                self.expect(")")?;
+                return Ok(expr);
+            }
+            _ if self.take("[") => Array(self.list("]", |input| input.expr(0))?),
+            _ if self.take("await") => Await(Box::new(self.expr(12)?)),
+            _ if self.take("spawn") => {
+                let name = self.path()?;
+                self.expect("(")?;
+                Spawn(name, self.list(")", |input| input.expr(0))?)
+            }
+            Kind::Word(_) => {
+                let name = self.path()?;
+                if matches!(name.as_str(), "true" | "false") {
+                    Bool(name == "true")
+                } else if self.take("(") {
+                    Call(name, self.list(")", |input| input.expr(0))?)
+                } else if self.token().is("{") && self.ahead_is(2, ":") {
+                    self.advance();
+                    Record(
+                        name,
+                        self.list("}", |input| {
+                            let field = input.name()?;
+                            input.expect(":")?;
+                            Ok((field, input.expr(0)?))
+                        })?,
+                    )
+                } else {
+                    Name(name)
+                }
+            }
+            _ => return Err(at.error("expected expression")),
+        };
+        Ok(Expr { at, kind })
     }
-}
-fn binary(kind: &Kind) -> Option<(&str, u8)> {
-    let Kind::Symbol(op) = kind else {
-        return None;
-    };
-    Some((
-        op,
-        match op.as_str() {
-            "||" => 1,
-            "&&" => 2,
-            "|" => 3,
-            "^" => 4,
-            "&" => 5,
-            "==" | "!=" => 6,
-            "<" | "<=" | ">" | ">=" => 7,
-            "<<" | ">>" => 8,
-            "+" | "-" => 9,
-            "*" | "/" | "%" => 10,
-            _ => return None,
-        },
-    ))
 }

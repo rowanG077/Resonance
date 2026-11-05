@@ -40,10 +40,10 @@ on a separate clock with no access to the live encounter or save.
 
 ## Inspect and edit the installed menu
 
-Use the [Steam importer](../crates/steam-importer/README.md#rebuild-the-library)
+Use the [Steam importer](../crates/importer/README.md#rebuild-the-library)
 from the same build. Run a full import when the library format or Steam
 script definitions change. In a complete, compatible library,
-[`--category menu-scripts`](../crates/steam-importer/README.md#update-individual-categories)
+[`--category menu-scripts`](../crates/importer/README.md#update-individual-categories)
 refreshes the screen documents and menu scripts together.
 
 The importer groups the stock screen documents in
@@ -336,7 +336,7 @@ its locals and instance values intact. A painter sees the last published
 snapshot, even if a prediction has already advanced the controller.
 See [typed menu state](../apps/website/modding/src/language-reference.md#menu-state).
 
-The [compiler](../crates/symphonia-script-compiler/src/compile/state.rs)
+The [compiler](../crates/symphonia-script-compiler/src/compile/declarations.rs)
 gives each field and array element a module-qualified name so independently
 compiled programs agree on the same value. It rejects writes in painters.
 The [menu runtime](../crates/game/src/menu/script/ui.rs) keeps these values

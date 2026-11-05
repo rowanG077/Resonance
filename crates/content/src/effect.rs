@@ -1,7 +1,6 @@
 //! Camera-facing sprite content.
 pub const FIELD_PALETTE_COLORS: usize = 110;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod frame_cycle;
@@ -9,7 +8,7 @@ mod frame_cycle;
 pub mod sprite;
 
 /// Eye atlas frames at the fixed update rate, including the open-eye rest.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(transparent)]
 pub struct BlinkCycle {
     #[serde(with = "frame_cycle")]
@@ -31,7 +30,7 @@ impl BlinkCycle {
 pub type OverlayArt = crate::physical_scene::TextureCatalogue;
 
 /// A textured leaf tumbling in world space, with wind expressed per gameplay tick.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct FlutterRecipe<Image = String> {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
@@ -64,7 +63,7 @@ impl<Image: AsRef<str>> FlutterRecipe<Image> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct FieldEffects<Image = String> {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub emote_texture: Image,
@@ -96,8 +95,7 @@ pub struct FieldEffects<Image = String> {
     pub halve_actor_tint_writes: bool,
 }
 /// Places a complete atlas cell inside the sprite's local coordinate system.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct EmotePlacement {
     pub uv: [f32; 4],
     /// Left, top, right, bottom relative to the authored quad. Edges can extend past it.
@@ -106,8 +104,7 @@ pub struct EmotePlacement {
 /// Independent field billboard artwork and motion. The existing native
 /// controllers keep their original selectors. New sprites use catalogue-local
 /// draw handles, never written to scripts, bindings or saves.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Particle {
     pub sprite: SpriteRecipe,
     #[serde(default)]
@@ -118,9 +115,7 @@ pub struct Particle {
     pub growth: f32,
 }
 impl crate::resources::Resource for Particle {
-    const FAMILY: &'static str = "particle";
-    const ROOT: &'static str = "effects";
-    const ENTRY: &'static str = "particle.jsonc";
+    resource_paths!("particle", "effects");
 
     fn validate(&self) -> Result<()> {
         self.sprite.validate()?;
@@ -161,15 +156,13 @@ impl FieldEffects {
 
 pub const SMOKE_UPDATES: u32 = 56;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct SpriteFrame {
     pub uv: [f32; 4],
     pub ticks: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct SpriteRecipe<Image = String> {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
@@ -225,15 +218,14 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct RefractionRecipe<Image = String> {
     pub sprite: SpriteRecipe<Image>,
     /// Signed displacements in authored scene texels. `[0, 0]` disables both
     /// local distortions and full-screen heat haze.
     pub displacement: [f32; 2],
 }
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default)]
 pub enum VerticalAnchor {
     #[default]
     Center,
@@ -241,7 +233,7 @@ pub enum VerticalAnchor {
     Top,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Sprite {
     pub offset: [f32; 3],
     pub size: [f32; 2],

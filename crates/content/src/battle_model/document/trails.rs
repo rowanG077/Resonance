@@ -4,15 +4,14 @@ use std::sync::Arc;
 
 pub const MATERIALS: &str = "battle/trails.jsonc";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct TrailDefinition {
     /// Ordered points across the ribbon; repeated joints are permitted.
     pub joints: Vec<String>,
     pub material: TrailStyle,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum TrailStyle {
     Named(String),

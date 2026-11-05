@@ -1,4 +1,13 @@
 use super::*;
+use crate::{diagnostics::Diagnostics, prepared::Files};
+use serde_json::{Value, json};
+
+mod fixture;
+#[cfg(feature = "media-export")]
+pub(super) use fixture::Destination;
+pub(crate) use fixture::Fixture;
+use fixture::expect_failure;
+pub(super) use fixture::{prepare, read_all};
 mod metadata;
 mod music;
 mod skits;
@@ -7,33 +16,26 @@ mod victories;
 
 #[test]
 fn scenes_share_startup_inputs_but_cannot_retain_other_scenes() -> Result<()> {
-    use crate::{diagnostics::Diagnostics, prepared::Files};
     let fixture = Fixture::new();
     fixture.write("base/common.bin", b"common");
     fixture.write("base/field-a.bin", b"field a");
     let library = fixture.open(&[])?;
     let mut snapshot = library.snapshot();
     let common_bytes = snapshot.read("common.bin", 64)?;
-    let common = Files::from_snapshot(snapshot, || false, Diagnostics::default())?;
+    let common = prepare(snapshot, false)?;
 
     let mut snapshot = library.snapshot_with(&common)?;
     assert!(Arc::ptr_eq(
         &common_bytes,
         &snapshot.read("common.bin", 64)?
     ));
-    let field_bytes = snapshot.read("field-a.bin", 64)?;
-    let field_weak = Arc::downgrade(&field_bytes);
-    drop(field_bytes);
-    let first = Files::from_snapshot(snapshot, || false, Diagnostics::default())?;
+    let field_weak = Arc::downgrade(&snapshot.read("field-a.bin", 64)?);
+    let first = prepare(snapshot, false)?;
     assert!(
         library.snapshot_with(&first).is_err(),
         "scene inheritance would defeat eviction"
     );
-    let second = Files::from_snapshot(
-        library.snapshot_with(&common)?,
-        || false,
-        Diagnostics::default(),
-    )?;
+    let second = prepare(library.snapshot_with(&common)?, false)?;
     assert!(!second.contains_key("field-a.bin"));
     drop(first);
     assert!(
@@ -60,7 +62,6 @@ fn scenes_share_startup_inputs_but_cannot_retain_other_scenes() -> Result<()> {
 
 #[test]
 fn inherited_files_keep_ordered_unique_keys_and_local_editing() -> Result<()> {
-    use crate::{diagnostics::Diagnostics, prepared::Files};
     let fixture = Fixture::new();
     fixture.write("base/a.bin", b"a");
     fixture.write("base/z.bin", b"z");
@@ -69,10 +70,10 @@ fn inherited_files_keep_ordered_unique_keys_and_local_editing() -> Result<()> {
     let mut snapshot = library.snapshot();
     snapshot.read("a.bin", 64)?;
     snapshot.read("z.bin", 64)?;
-    let common = Files::from_snapshot(snapshot, || false, Diagnostics::default())?;
+    let common = prepare(snapshot, false)?;
     let mut snapshot = library.snapshot_with(&common)?;
     snapshot.read("m.bin", 64)?;
-    let original = Files::from_snapshot(snapshot, || false, Diagnostics::default())?;
+    let original = prepare(snapshot, false)?;
     let mut edited = original.clone();
     edited.insert("a.bin".into(), Arc::from(b"edited".as_slice()));
     assert_eq!(
@@ -105,7 +106,6 @@ fn inherited_files_keep_ordered_unique_keys_and_local_editing() -> Result<()> {
 #[test]
 fn enemy_document_edits_keep_gameplay_required_and_artwork_optional() -> Result<()> {
     use crate::{battle_enemy::document as enemies, diagnostics::Diagnostics};
-    use serde_json::json;
     let fixture = Fixture::new();
     let key = enemies::Key::new("battle/enemies/test")?;
     let path = key.entry_path();
@@ -132,24 +132,19 @@ fn enemy_document_edits_keep_gameplay_required_and_artwork_optional() -> Result<
     edited["rules"]["guard_recovery_bonus"] = 7.into();
     fixture.publish("mod", &path, edited.clone());
     let modified = fixture.open(&["mod"])?;
-    assert_eq!(
-        read(&mut modified.snapshot(), &strict)?
+    let modified_bonus = || -> Result<_> {
+        Ok(read(&mut modified.snapshot(), &strict)?
             .definition
-            .guard_recovery_bonus,
-        7
-    );
+            .guard_recovery_bonus)
+    };
+    assert_eq!(modified_bonus()?, 7);
     edited["artwork"]["attachment_nodes"]["0"] = "missing".into();
     fixture.publish("mod", &path, edited.clone());
     // An explicitly selected malformed body is fatal in both diagnostic modes.
     for diagnostics in [Diagnostics::default(), Diagnostics::new(true)] {
         assert!(read(&mut fixture.open(&["mod"])?.snapshot(), &diagnostics).is_err());
     }
-    assert_eq!(
-        read(&mut modified.snapshot(), &strict)?
-            .definition
-            .guard_recovery_bonus,
-        7
-    );
+    assert_eq!(modified_bonus()?, 7);
     let old = read(&mut retained, &strict)?;
     assert_eq!(old.definition.guard_recovery_bonus, 0);
     assert!(old.artwork.is_some());
@@ -171,220 +166,10 @@ fn enemy_document_edits_keep_gameplay_required_and_artwork_optional() -> Result<
     edited = original;
     edited["rules"]["actions"]["rows"][0]["execution"] = "battle/artes/missing".into();
     fixture.publish("mod", &path, edited);
-    let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-    assert!(error.contains("battle/artes/missing"), "{error}");
+    fixture.rejects(&["mod"], &["battle/artes/missing"]);
     fixture.write(&format!("mod/{path}"), b"invalid JSON");
     assert!(fixture.open(&["mod"]).is_err());
     Ok(())
-}
-
-pub(crate) struct Fixture(pub(crate) tempfile::TempDir);
-
-impl Fixture {
-    pub(crate) fn new() -> Self {
-        let fixture = Self(tempfile::tempdir().unwrap());
-        fixture.write(
-            &format!("base/{DESCRIPTOR}"),
-            &serde_json::to_vec(&Descriptor {
-                version: VERSION,
-                game: GAME.into(),
-            })
-            .unwrap(),
-        );
-        fixture
-    }
-
-    pub(crate) fn write(&self, relative: &str, bytes: &[u8]) {
-        let path = self.0.path().join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-    }
-
-    /// Write one ordinary source document in its selected layer.
-    pub(crate) fn publish(&self, layer: &str, path: &str, document: serde_json::Value) {
-        self.write(
-            &format!("{layer}/{path}"),
-            &serde_json::to_vec(&document).unwrap(),
-        );
-    }
-
-    fn layered_sources(&self, layer: &str) -> Result<impl Iterator<Item = (Source, Source)>> {
-        Ok(self.sources("base")?.into_iter().zip(self.sources(layer)?))
-    }
-
-    fn sources(&self, layer: &str) -> Result<[Source; 2]> {
-        let root = self.0.path().join(layer);
-        let directory = Source::directory(&root)?;
-        let mut files = BTreeMap::new();
-        directory.visit_entries(|path, is_directory| {
-            if is_directory {
-                return Ok(());
-            }
-            let bytes: Arc<[u8]> = fs::read(root.join(path))?.into();
-            files.insert(path.into(), bytes);
-            Ok(())
-        })?;
-        Ok([directory, Source::memory(layer, files)?])
-    }
-
-    pub(crate) fn files(
-        &self,
-        diagnostics: crate::diagnostics::Diagnostics,
-    ) -> Result<crate::prepared::Files> {
-        let library = self.open(&[])?;
-        let snapshot = library.metadata_snapshot()?;
-        crate::prepared::Files::from_snapshot(snapshot, || false, diagnostics)
-    }
-
-    fn field(&self, layer: &str, name: &str) {
-        self.publish(
-            layer,
-            &format!("fields/{name}/field.jsonc"),
-            serde_json::json!({
-                "script":format!("fields/{name}/scenario.sym"),
-                "scene":format!("fields/{name}/scene.jsonc"),
-                "actors":format!("fields/{name}/actors.jsonc")
-            }),
-        );
-    }
-
-    pub(crate) fn enemy(&self, name: &str) -> Result<serde_json::Value> {
-        use serde_json::json;
-        let preview = format!("models/previews/{name}");
-        self.publish(
-            "base",
-            &format!("{preview}/model.jsonc"),
-            json!({
-            "parts":[{"resource":0,"mesh":"body.glb","textures":[],"materials":[]}]}),
-        );
-        let monster = format!("monsters/{name}");
-        self.publish("base",&format!("{monster}/monster.jsonc"),json!({
-            "number":1,"name":name,"location":"test","category":"unknown","unseen_count_group":0,
-            "statistics":[{"hp":1,"tp":0,"initial_hp":0,"initial_tp":0,"attack":1,"thrust":0,
-                "defense":0,"intelligence":0,"accuracy":0,"evasion":0,"luck":0,"level":1,"experience":0,"gald":0}],
-            "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,"steal_chance":0,
-            "attack_element":null,"preview":preview}));
-        let action = format!("battle/artes/{name}");
-        self.publish(
-            "base",
-            &format!("{action}/action.jsonc"),
-            json!({
-            "execution":{"kind":"martial","duration":20,"recovery":1,"events":[]}}),
-        );
-        let mut rules = serde_json::to_value(crate::battle_enemy::rules::tests::fixture()?)?;
-        for row in rules["actions"]["rows"].as_array_mut().unwrap() {
-            row["execution"] = action.clone().into();
-        }
-        let entry = json!({"monster":monster,"rules":rules});
-        self.publish(
-            "base",
-            &format!("battle/enemies/{name}/enemy.jsonc"),
-            entry.clone(),
-        );
-        Ok(entry)
-    }
-
-    pub(crate) fn menu(&self) -> Result<()> {
-        use crate::{grade, menu_data, strategy};
-        use serde_json::json;
-        self.field("base", "start");
-        self.publish("base","characters/lloyd/character.jsonc",json!({"name":"Lloyd","growth":{},
-            "initial":{"costume":"costumes/lloyd/default","title":"titles/lloyd/default","stats":{"hp":1}}}));
-        self.publish(
-            "base",
-            "titles/lloyd/default/title.jsonc",
-            json!({"character":"characters/lloyd"}),
-        );
-        self.publish(
-            "base",
-            "costumes/lloyd/default/costume.jsonc",
-            json!({"character":"characters/lloyd"}),
-        );
-        self.publish("base",crate::session::PARTY_RULES,json!({"experience":[0,0],"initial":{
-            "start_field":"fields/start","new_game_plus_field":"fields/start","start_position":[0,0,0],
-            "start_heading":0,"members":["characters/lloyd"],"formation":["characters/lloyd"],
-            "leader":"characters/lloyd","chef":"characters/lloyd"}}));
-        let gems: Vec<_> = (1..=5).map(|i| format!("items/gem-{i}")).collect();
-        for key in &gems {
-            self.publish(
-                "base",
-                &format!("{key}/item.jsonc"),
-                json!({"category":"utility"}),
-            );
-        }
-        self.publish(
-            "base",
-            crate::ex_skills::PATH,
-            json!({"gem_items":gems,"labels":{},"activation_labels":{}}),
-        );
-        self.publish(
-            "base",
-            "ex-skills/test/skill.jsonc",
-            json!({"text":{"name":"Test","description":"Description"}}),
-        );
-        self.publish(
-            "base",
-            crate::foraging::PATH,
-            json!({"pools":{},"fields":{}}),
-        );
-        let effects: BTreeMap<_, _> = menu_data::MealEffect::ALL
-            .into_iter()
-            .map(|effect| (effect, json!("Effect")))
-            .collect();
-        self.publish(
-            "base",
-            crate::cooking::PATH,
-            json!({"preferences":{},"bonus_skill":null,"affinity_owner":null,
-            "labels":{},"effect_names":effects}),
-        );
-        self.publish(
-            "base",
-            menu_data::CRAFTING_PATH,
-            json!({"labels":{"heading":"Craft","confirmation":"Craft?",
-            "yes":"Yes","no":"No","missing_materials":"Missing","inventory_full":"Full"}}),
-        );
-        self.publish("base",menu_data::WORLD_MAP_PATH,json!({"names":{"sylvarant":"Sylvarant","tethe_alla":"Tethe'alla"},"field_locations":{}}));
-        self.publish("base", menu_data::MONSTER_BOOK_PATH, json!({"labels":{}}));
-        self.publish("base",menu_data::PRESENTATION_PATH,json!({"labels":{},
-            "items":{"item_categories":[],"inventory_categories":[],"item_group_prompt":"Choose","item_bottle_count":"Count"},
-            "status":{"technical_type":"Technical","strike_type":"Strike","conditions":{
-                "poison":"Poison","severe_poison":"Severe poison","paralysis":"Paralysis","petrified":"Petrified",
-                "curse":"Curse","attack_up":"Attack up","attack_down":"Attack down","defense_up":"Defense up",
-                "defense_down":"Defense down","accuracy_up":"Accuracy up","accuracy_down":"Accuracy down",
-                "magic_attack_up":"Magic up","magic_attack_down":"Magic down","magic_defense_up":"Magic defense",
-                "knockout":"Knockout"}}}));
-        self.publish(
-            "base",
-            menu_data::GRADE_SHOP_PATH,
-            serde_json::to_value(grade::fixture())?,
-        );
-        let mut groups = serde_json::Map::new();
-        for (name, count) in [("action", 9), ("skill_magic", 9), ("position", 7)] {
-            let options:Vec<_>=(0..count).map(|i|{
-                let mut value=json!({"name":format!("choice-{i}"),"text":{"name":format!("Choice {i}"),"description":["Description"]}});
-                if name=="position" && i>0 {value["lane"]=json!("front");} value
-            }).collect();
-            groups.insert(name.into(), json!({"name":name,"options":options}));
-        }
-        self.publish("base",strategy::PATH,json!({"groups":groups,"default_position":"front",
-            "presets":vec![json!({"name":"Preset","default":{"action":"choice-0","skill_magic":"choice-0","position":"choice-0"}});3],
-            "keyboard":{"rows":vec!["ABCDEFGHIJ";9],"actions":{"move_right":"Right","move_left":"Left",
-                "delete":"Delete","confirm":"Confirm","cancel":"Cancel","initial":"Initial"}},"labels":{}}));
-        Ok(())
-    }
-
-    pub(crate) fn open(&self, names: &[&str]) -> Result<Library> {
-        Library::open(
-            &self.0.path().join("base"),
-            &names
-                .iter()
-                .map(|name| Mod {
-                    name: (*name).into(),
-                    root: self.0.path().join(name),
-                })
-                .collect::<Vec<_>>(),
-        )
-    }
 }
 
 #[test]
@@ -393,15 +178,12 @@ fn game_identity_is_semantic_and_source_metadata_is_rejected() -> Result<()> {
     let library = fixture.open(&[])?;
     assert_eq!(library.descriptor().game, GAME);
     for invalid in [
-        serde_json::json!({"version": VERSION - 1, "game": GAME}),
-        serde_json::json!({"version": VERSION, "game": "GQSEAF"}),
-        serde_json::json!({"version": VERSION, "game": GAME, "revision": 0}),
-        serde_json::json!({"version": VERSION, "game": GAME, "platform": "steam"}),
+        json!({"version": VERSION - 1, "game": GAME}),
+        json!({"version": VERSION, "game": "GQSEAF"}),
+        json!({"version": VERSION, "game": GAME, "revision": 0}),
+        json!({"version": VERSION, "game": GAME, "platform": "steam"}),
     ] {
-        fixture.write(
-            &format!("base/{DESCRIPTOR}"),
-            &serde_json::to_vec(&invalid)?,
-        );
+        fixture.publish("base", DESCRIPTOR, invalid.clone());
         assert!(fixture.open(&[]).is_err(), "accepted {invalid}");
     }
     Ok(())
@@ -418,54 +200,29 @@ fn directory_selection_preserves_order_and_allows_equal_folder_names() -> Result
         ("one/translation", "translated"),
         ("two/translation", "corrected"),
     ] {
-        fixture.publish(
-            layer,
-            FIELDS,
-            serde_json::json!({
-            "1":format!("fields/{first}"),"2":"fields/second"}),
-        );
+        fixture.field_bindings(layer, &[(1, first), (2, "second")]);
     }
-    let mods = [
-        fixture.0.path().join("one/translation"),
-        fixture.0.path().join("two/translation"),
-    ];
-    for path in &mods {
-        init_mod(path)?;
-    }
-    let base = fixture.0.path().join("base");
+    let mods = fixture.packages(["one/translation", "two/translation"])?;
+    let base = fixture.path("base");
     assert!(
         Library::open_paths(&base, &mods).is_err(),
         "duplicate package name"
     );
     let corrected = Manifest::new("correction", "Correction", "Correct the translation.");
     fs::write(mods[1].join(MANIFEST), serde_json::to_vec(&corrected)?)?;
-    let library = Library::open_paths(&base, &mods)?;
-    let mut snapshot = library.snapshot();
-    assert_eq!(snapshot.field(1)?, "fields/corrected/field.jsonc");
-    assert_eq!(snapshot.field(2)?, "fields/second/field.jsonc");
-    assert_eq!(
-        Library::open_paths(
-            &fixture.0.path().join("base"),
-            &[mods[1].clone(), mods[0].clone()]
-        )?
-        .snapshot()
-        .field(1)?,
-        "fields/translated/field.jsonc"
-    );
-    assert!(
-        Library::open_paths(
-            &fixture.0.path().join("base"),
-            &[mods[0].clone(), mods[0].clone()]
-        )
-        .is_err()
-    );
+    for (order, expected) in [([0, 1], "corrected"), ([1, 0], "translated")] {
+        let paths = order.map(|i| mods[i].clone());
+        let mut selected = Library::open_paths(&base, &paths)?.snapshot();
+        assert_eq!(selected.field(1)?, format!("fields/{expected}/field.jsonc"));
+        assert_eq!(selected.field(2)?, "fields/second/field.jsonc");
+    }
+    assert!(Library::open_paths(&base, &[mods[0].clone(), mods[0].clone()]).is_err());
     Ok(())
 }
 
 #[test]
 fn battle_pool_selection_and_worker_keep_one_effective_formation_table() -> Result<()> {
     use crate::battle_rules;
-    use serde_json::json;
     let fixture = Fixture::new();
     for name in ["wolf", "boar", "bear"] {
         fixture.enemy(name)?;
@@ -481,16 +238,15 @@ fn battle_pool_selection_and_worker_keep_one_effective_formation_table() -> Resu
     let pool = battle_rules::PoolKey::new("battle/encounter-pools/forest")?;
     let boars = battle_rules::FormationKey::new("battle/formations/boars")?;
     let wolves = battle_rules::FormationKey::new("battle/formations/wolves")?;
-    fixture.publish(
-        "base",
-        &pool.entry_path(),
-        json!({"choices":[{"formation":wolves,"weight":1}]}),
-    );
-    fixture.publish(
-        "mod",
-        &pool.entry_path(),
-        json!({"choices":[{"formation":boars,"weight":1}]}),
-    );
+    let choose = |layer, formation: &battle_rules::FormationKey| {
+        fixture.publish(
+            layer,
+            &pool.entry_path(),
+            json!({"choices":[{"formation":formation,"weight":1}]}),
+        );
+    };
+    choose("base", &wolves);
+    choose("mod", &boars);
     let library = fixture.open(&["mod"])?;
     let mut snapshot = library.snapshot();
     let selected = snapshot.resource(&pool)?.select(0)?;
@@ -500,21 +256,13 @@ fn battle_pool_selection_and_worker_keep_one_effective_formation_table() -> Resu
         &boars.entry_path(),
         json!({"actors":[{"enemy":"battle/enemies/bear"}]}),
     );
-    fixture.publish(
-        "mod",
-        &pool.entry_path(),
-        json!({"choices":[{"formation":wolves,"weight":1}]}),
-    );
+    choose("mod", &wolves);
     assert_eq!(snapshot.resource(&pool)?.select(0)?, selected);
     assert_eq!(
         snapshot.resource(&selected)?.actors[0].enemy.as_str(),
         "battle/enemies/boar"
     );
-    let held = crate::prepared::Files::from_snapshot(
-        snapshot,
-        || false,
-        crate::diagnostics::Diagnostics::new(true),
-    )?;
+    let held = prepare(snapshot, true)?;
     assert!(held.contains_key(&pool.entry_path()));
     assert!(held.contains_key(&selected.entry_path()));
     assert!(!held.contains_key(&wolves.entry_path()));
@@ -540,18 +288,13 @@ fn optional_roots_and_layer_selection_remain_pinned_until_restart() -> Result<()
     assert!(absent.read_optional(path, 1024)?.is_none());
     assert!(absent.read(path, 1024).is_err());
     assert!(library.snapshot().read_optional(path, 1024)?.is_none());
-    assert!(
-        fixture
-            .open(&[])?
-            .snapshot()
-            .read_optional(path, 1024)?
-            .is_some()
-    );
+    let mut reopened = fixture.open(&[])?.snapshot();
+    assert!(reopened.read_optional(path, 1024)?.is_some());
     fixture.write("mod/world/optional.bin", b"mod root");
     let modified = fixture.open(&["mod"])?;
     let mut snapshot = modified.snapshot();
     assert_eq!(&*snapshot.read_optional(path, 1024)?.unwrap(), b"mod root");
-    fs::remove_file(fixture.0.path().join("mod/world/optional.bin"))?;
+    fs::remove_file(fixture.path("mod/world/optional.bin"))?;
     assert_eq!(&*snapshot.read(path, 1024)?, b"mod root");
     assert!(modified.snapshot().read_optional(path, 1024).is_err());
     assert_eq!(
@@ -572,20 +315,25 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
     let fixture = Fixture::new();
     let script = "fields/village/scenario.sym";
     let common = "script scenario;\nauxiliary:\n// localized messages\n";
-    fixture.write(&format!("base/{script}"), common.trim_end().as_bytes());
+    fixture.write(&format!("base/{script}"), common.trim_end());
     fixture.write("base/ui/sign.bin", b"base");
     fixture.write("base/localization/english/ui/sign.bin", b"Shop");
     let messages = |text: &str| format!("messages32 {{\n    line_0000 = u\"{text}\\0\";\n}}\n");
     let english = "localization/english/fields/village/scenario.messages";
-    fixture.write(&format!("base/{english}"), messages("Hello").as_bytes());
     let french = "localization/french/fields/village/scenario.messages";
-    fixture.write(&format!("base/{french}"), messages("Bonjour").as_bytes());
-    fixture.write(&format!("mod/{french}"), messages("Salut").as_bytes());
-    fixture.write(&format!("mod/{script}.patch"), b"--- a/scenario.sym\n+++ b/scenario.sym\n@@ -5 +5 @@\n-    line_0000 = u\"Salut\\0\";\n+    line_0000 = u\"Coucou\\0\";\n");
-    let base = fixture.0.path().join("base");
-    let mods = [fixture.0.path().join("mod")];
-    init_mod(&mods[0])?;
-    init_mod(&fixture.0.path().join("other"))?;
+    fixture.write(&format!("base/{english}"), messages("Hello"));
+    fixture.write(&format!("base/{french}"), messages("Bonjour"));
+    fixture.write(&format!("mod/{french}"), messages("Salut"));
+    let joined = |text: &str| format!("{common}{}", messages(text));
+    // The patch and the joined script each have a 128-byte read budget.
+    let patch = diffy::DiffOptions::new()
+        .set_context_len(0)
+        .create_patch(&joined("Salut"), &joined("Coucou"))
+        .to_string();
+    fixture.write(&format!("mod/{script}.patch"), patch);
+    let base = fixture.path("base");
+    let mods = fixture.packages(["mod"])?;
+    let other = fixture.packages(["other"])?;
     let fallback = Library::open_with_languages(&base, &[], "german", "english")?;
     assert_eq!(fallback.language(), "english");
     #[cfg(feature = "media-export")]
@@ -601,7 +349,7 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
         fallback.languages(),
         &[Language::English.into(), Language::French.into()]
     );
-    let expected = format!("{common}{}", messages("Hello"));
+    let expected = joined("Hello");
     let mut snapshot = fallback.snapshot();
     assert!(snapshot.read(script, expected.len() - 1).is_err());
     assert_eq!(
@@ -614,7 +362,7 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
     let capture = selected.snapshot().concurrent();
     assert_eq!(
         &*capture.view().read(script, 128)?,
-        format!("{common}{}", messages("Coucou")).as_bytes()
+        joined("Coucou").as_bytes()
     );
     let mut snapshot = capture.finish()?;
     assert!(!snapshot.contains_key(french));
@@ -630,22 +378,17 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
         "other/localization/german/language.jsonc",
         br#"{"label":"Deutsch"}"#,
     );
-    fixture.write(&format!("other/{english}"), messages("Hi").as_bytes());
-    let fallback = Library::open_paths_with_languages(
-        &base,
-        &[fixture.0.path().join("other")],
-        "german",
-        "english",
-    )?
-    .snapshot()
-    .concurrent();
+    fixture.write(&format!("other/{english}"), messages("Hi"));
+    let fallback = Library::open_paths_with_languages(&base, &other, "german", "english")?
+        .snapshot()
+        .concurrent();
     // A direct stream and another worker's fallback join share one table.
     let mut table = String::new();
     fallback
         .view()
         .open_stream(english)?
         .read_to_string(&mut table)?;
-    fixture.write(&format!("other/{english}"), messages("Changed").as_bytes());
+    fixture.write(&format!("other/{english}"), messages("Changed"));
     let mut fallback = fallback.view();
     assert!(
         fallback
@@ -660,16 +403,12 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
     assert!(!fallback.contains_key(english));
     fixture.write(
         &format!("mod/{french}"),
-        format!("{}task unexpected() {{ end; }}\n", messages("Salut")).as_bytes(),
+        format!("{}task unexpected() {{ end; }}\n", messages("Salut")),
     );
     // The completed capture still owns the validated table before the script
     // patch. A new preparation must reopen it even when inheriting other files.
     assert_eq!(&*snapshot.read(french, 128)?, messages("Salut").as_bytes());
-    let seed = Arc::new(crate::prepared::Files::from_snapshot(
-        snapshot,
-        || false,
-        Default::default(),
-    )?);
+    let seed = Arc::new(prepare(snapshot, false)?);
     let mut next = selected.snapshot_with(&seed)?;
     next.reuse(seed)?;
     assert!(next.read(french, 128).is_err());
@@ -677,17 +416,8 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
     #[cfg(feature = "media-export")]
     {
         // The script diff works in English, but fails with the base French table.
-        let source = format!("{common}{}", messages("Changed"));
-        let patch = diffy::create_patch(&source, &source.replace("Changed", "Hey")).to_string();
-        fixture.write(&format!("other/{script}.patch"), patch.as_bytes());
-        let error =
-            editable::check_mods(&base, &[fixture.0.path().join("other")], false, |_| Ok(()))
-                .unwrap_err();
-        let error = format!("{error:#}");
-        assert!(
-            error.contains("french") && error.contains(script),
-            "{error}"
-        );
+        fixture.diff("other", script, &joined("Changed"), &joined("Hey"));
+        expect_failure(fixture.check_packages(&other, false), &["french", script]);
     }
     Ok(())
 }
@@ -727,11 +457,11 @@ fn namespace_discovery_includes_mod_modules_and_pins_each_preparation() -> Resul
     );
     assert!(crate::preparation::scripts(&mut library.snapshot(), &|| true).is_err());
     let input = Fixture::new();
-    input.publish(
-        "base",
-        "items/gel/item.jsonc",
-        serde_json::json!({"category":"gel"}),
-    );
+    let key = crate::items::Key::new("items/gel")?;
+    let price = |library: &Library| -> Result<_> {
+        Ok(library.catalogue::<crate::items::Entry>()?.get(&key)?.price)
+    };
+    input.publish("base", "items/gel/item.jsonc", json!({"category":"gel"}));
     let shared = "script library; pub fn price() -> u32 { return 250; }";
     input.write("base/scripts/shared.sym", shared.as_bytes());
     input.write("patch/items/gel/item.patch.sym", b"script assets; use assets::Item; use scripts::shared; pub fn patch(original: Item) -> Item { let mut item = original; item.price = scripts::shared::price(); return item; }");
@@ -743,11 +473,7 @@ fn namespace_discovery_includes_mod_modules_and_pins_each_preparation() -> Resul
         input.write("base/scripts/shared.sym", edited.as_bytes());
         // The metadata patch already ran. A scene reads the selected live source.
         let expected = if directory { edited } else { shared };
-        let key = crate::items::Key::new("items/gel")?;
-        assert_eq!(
-            library.catalogue::<crate::items::Entry>()?.get(&key)?.price,
-            250
-        );
+        assert_eq!(price(&library)?, 250);
         let mut snapshot = library.snapshot();
         assert_eq!(
             &*snapshot.read("scripts/shared.sym", 4096)?,
@@ -765,22 +491,11 @@ fn namespace_discovery_includes_mod_modules_and_pins_each_preparation() -> Resul
             origin
         );
     }
-    let key = crate::items::Key::new("items/gel")?;
-    assert_eq!(
-        input
-            .open(&["patch"])?
-            .catalogue::<crate::items::Entry>()?
-            .get(&key)?
-            .price,
-        999
-    );
+    assert_eq!(price(&input.open(&["patch"])?)?, 999);
     let later = b"script library; pub fn price() -> u32 { return 750; }";
     input.write("later/scripts/shared.sym", later);
     let library = input.open(&["patch", "later"])?;
-    assert_eq!(
-        library.catalogue::<crate::items::Entry>()?.get(&key)?.price,
-        999
-    );
+    assert_eq!(price(&library)?, 999);
     assert_eq!(
         &*library.snapshot().read("scripts/shared.sym", 4096)?,
         later
@@ -794,11 +509,8 @@ fn namespace_discovery_rejects_case_ambiguous_names_and_non_directories() -> Res
     fixture.write("base/scripts/field/start.sym", b"base");
     fixture.write("mod/scripts/Field/start.sym", b"mod");
     for (base, modification) in fixture.layered_sources("mod")? {
-        let error = format!(
-            "{:#}",
-            Library::from_sources(base, &[("mod".into(), modification)]).unwrap_err()
-        );
-        assert!(error.contains("case-conflicting content paths"), "{error}");
+        let opened = Library::from_sources(base, &[("mod".into(), modification)]);
+        expect_failure(opened, &["case-conflicting content paths"]);
     }
     fixture.write("invalid/scripts", b"not a directory");
     for (base, modification) in fixture.layered_sources("invalid")? {
@@ -818,29 +530,22 @@ fn namespace_discovery_rejects_case_ambiguous_names_and_non_directories() -> Res
 
 #[test]
 fn captured_resources_reach_runtime_and_new_reads_use_current_bytes() -> Result<()> {
-    use crate::{diagnostics::Diagnostics, prepared::Files};
     let fixture = Fixture::new();
-    fixture.write("base/fields/iselia/dialogue.txt", br#"["original"]"#);
-    fixture.write("base/fields/iselia/wall.png", b"unchanged image");
+    let dialogue = "fields/iselia/dialogue.txt";
+    let wall = "fields/iselia/wall.png";
+    fixture.write(&format!("base/{dialogue}"), br#"["original"]"#);
+    fixture.write(&format!("base/{wall}"), b"unchanged image");
     let library = fixture.open(&[])?;
-    let mut snapshot = library.snapshot();
-    snapshot.read("fields/iselia/dialogue.txt", 4096)?;
-    snapshot.read("fields/iselia/wall.png", 4096)?;
-    fixture.write("base/fields/iselia/dialogue.txt", br#"["edited"]"#);
-
-    let first = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
-    assert_eq!(
-        &*first.read("fields/iselia/dialogue.txt")?,
-        br#"["original"]"#
-    );
-    let mut snapshot = library.snapshot();
-    snapshot.read("fields/iselia/dialogue.txt", 4096)?;
-    snapshot.read("fields/iselia/wall.png", 4096)?;
-    let second = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
-    assert_eq!(
-        &*second.read("fields/iselia/dialogue.txt")?,
-        br#"["edited"]"#
-    );
+    let read = || -> Result<_> {
+        let mut snapshot = library.snapshot();
+        snapshot.read(dialogue, 4096)?;
+        snapshot.read(wall, 4096)?;
+        Ok(snapshot)
+    };
+    let first = read()?;
+    fixture.write(&format!("base/{dialogue}"), br#"["edited"]"#);
+    assert_eq!(&*prepare(first, true)?.read(dialogue)?, br#"["original"]"#);
+    assert_eq!(&*prepare(read()?, true)?.read(dialogue)?, br#"["edited"]"#);
     assert!(Files::from_snapshot(library.snapshot(), || true, Diagnostics::new(true)).is_err());
     Ok(())
 }
@@ -884,45 +589,38 @@ fn mod_mapping_owners_rebind_single_ids_and_references_inherit_base_files() -> R
         fixture.field("base", name);
     }
     fixture.field("world", "new-room");
-    fixture.publish(
-        "base",
-        FIELDS,
-        serde_json::json!({"1":"fields/iselia-1","2":"fields/triet"}),
-    );
-    fixture.write("base/fields/iselia-1/dialogue.txt", b"original dialogue");
-    fixture.write(
-        "dialogue/fields/iselia-1/dialogue.txt",
-        b"replacement dialogue",
-    );
-    fixture.write(
-        "world/bindings/fields.patch.sym",
-        br#"script assets; use assets::FieldBindings;
-        pub fn patch(original: FieldBindings) -> FieldBindings {
-            let mut result = original; result[2] = "fields/alternate";
-            result[3] = "fields/new-room"; return result;
-        }"#,
+    fixture.field_bindings("base", &[(1, "iselia-1"), (2, "triet")]);
+    let path = "fields/iselia-1/dialogue.txt";
+    fixture.write(&format!("base/{path}"), b"original dialogue");
+    fixture.write(&format!("dialogue/{path}"), b"replacement dialogue");
+    fixture.patch(
+        "world",
+        "bindings/fields.patch.sym",
+        "FieldBindings",
+        r#"
+        let mut result = original;
+        result[2] = "fields/alternate";
+        result[3] = "fields/new-room";
+        return result;
+    "#,
     );
     let mut snapshot = fixture.open(&["dialogue", "world"])?.snapshot();
     assert_eq!(snapshot.field(1)?, "fields/iselia-1/field.jsonc");
     assert_eq!(snapshot.field(2)?, "fields/alternate/field.jsonc");
     assert_eq!(snapshot.field(3)?, "fields/new-room/field.jsonc");
-    let path = "fields/iselia-1/dialogue.txt";
     assert_eq!(&*snapshot.read(path, 4096)?, b"replacement dialogue");
     let bindings = snapshot
         .document::<crate::resources::NativeBindings<crate::field::document::Definition>>(FIELDS)?;
     assert_eq!(bindings.iter().count(), 3);
-    assert!(
-        snapshot
-            .overrides()
-            .iter()
-            .any(|row| row.path == FIELDS && row.replacement == "world")
-    );
-    assert!(
-        snapshot
-            .overrides()
-            .iter()
-            .any(|row| row.path == path && row.replacement == "dialogue")
-    );
+    for (name, layer) in [(FIELDS, "world"), (path, "dialogue")] {
+        assert!(
+            snapshot
+                .overrides()
+                .iter()
+                .any(|row| row.path == name && row.replacement == layer),
+            "{name} from {layer}"
+        );
+    }
     let mut base = fixture.open(&[])?.snapshot();
     assert_eq!(&*base.read(path, 4096)?, b"original dialogue");
     assert_eq!(base.field(2)?, "fields/triet/field.jsonc");
@@ -937,11 +635,7 @@ fn later_mod_wins_and_order_is_reported_for_each_conflict() -> Result<()> {
         fixture.field("base", name);
     }
     for (layer, target) in [("base", "one"), ("first", "two"), ("last", "three")] {
-        fixture.publish(
-            layer,
-            FIELDS,
-            serde_json::json!({"1":format!("fields/{target}")}),
-        );
+        fixture.field_bindings(layer, &[(1, target)]);
         fixture.write(&format!("{layer}/data/rules.bin"), target.as_bytes());
     }
     let library = fixture.open(&["first", "last"])?;
@@ -965,11 +659,9 @@ fn later_mod_wins_and_order_is_reported_for_each_conflict() -> Result<()> {
         .document::<crate::resources::NativeBindings<crate::field::document::Definition>>(FIELDS)?;
     assert_eq!(snapshot.overrides().len(), 4);
     // A dynamic field request adds its selected files to an already running scene.
-    let prepare =
-        |snapshot| crate::prepared::Files::from_snapshot(snapshot, || false, Default::default());
     let mut startup = library.snapshot();
     startup.open_stream("data/rules.bin")?;
-    let startup = prepare(startup)?;
+    let startup = prepare(startup, false)?;
     for stream_first in [false, true] {
         let mut inherited = library.snapshot_with(&startup)?;
         if stream_first {
@@ -978,16 +670,16 @@ fn later_mod_wins_and_order_is_reported_for_each_conflict() -> Result<()> {
         assert_eq!(&*inherited.read("data/rules.bin", 64)?, b"three");
         assert_eq!(inherited.overrides(), startup.overrides());
     }
-    let mut scene = prepare(library.snapshot())?;
-    let captured = prepare(snapshot)?;
-    scene.extend(&captured)?;
-    assert_eq!(scene.overrides(), captured.overrides());
-    scene.extend(&captured)?;
-    assert_eq!(scene.overrides(), captured.overrides());
+    let mut scene = prepare(library.snapshot(), false)?;
+    let captured = prepare(snapshot, false)?;
+    for _ in 0..2 {
+        scene.extend(&captured)?;
+        assert_eq!(scene.overrides(), captured.overrides());
+    }
     let mut reversed = fixture.open(&["last", "first"])?.snapshot();
     assert_eq!(reversed.field(1)?, "fields/two/field.jsonc");
     assert_eq!(&*reversed.read("data/rules.bin", 4096)?, b"two");
-    let incompatible = prepare(reversed)?;
+    let incompatible = prepare(reversed, false)?;
     assert!(scene.extend(&incompatible).is_err());
     assert_eq!(&*scene.read("data/rules.bin")?, b"three");
     assert_eq!(scene.overrides(), captured.overrides());
@@ -999,14 +691,14 @@ fn snapshot_keeps_captured_bytes_and_a_new_snapshot_sees_edits() -> Result<()> {
     let fixture = Fixture::new();
     fixture.field("base", "iselia");
     fixture.field("base", "triet");
-    fixture.publish("base", FIELDS, serde_json::json!({"1":"fields/iselia"}));
+    fixture.field_bindings("base", &[(1, "iselia")]);
     fixture.write("base/scripts/start.sym", b"before");
     let library = fixture.open(&[])?;
     let mut first = library.snapshot();
     let original = first.read("scripts/start.sym", 64)?;
     assert_eq!(first.field(1)?, "fields/iselia/field.jsonc");
     fixture.write("base/scripts/start.sym", b"after");
-    fixture.publish("base", FIELDS, serde_json::json!({"1":"fields/triet"}));
+    fixture.field_bindings("base", &[(1, "triet")]);
     assert!(Arc::ptr_eq(
         &original,
         &first.read("scripts/start.sym", 64)?
@@ -1043,45 +735,26 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
     );
 
     let fixture = Fixture::new();
-    fixture.publish(
+    let sounds = "bindings/sounds.jsonc";
+    let voices = "bindings/voices.jsonc";
+    let bell = "audio/sounds/church/bell";
+    let bird = "audio/sounds/forest/bird";
+    fixture.documents(
         "base",
-        "bindings/sounds.jsonc",
-        serde_json::json!({"12":"audio/sounds/church/bell"}),
-    );
-    fixture.publish(
-        "base",
-        "bindings/voices.jsonc",
-        serde_json::json!({"12":"audio/sounds/forest/bird"}),
-    );
-    fixture.publish(
-        "base",
-        "audio/sounds/church/bell/sound.jsonc",
-        serde_json::json!({"kind":"effect","file":"bell.flac"}),
-    );
-    fixture.publish(
-        "base",
-        "audio/sounds/forest/bird/sound.jsonc",
-        serde_json::json!({"kind":"voice","source":"bird.flac"}),
+        json!({
+            (sounds): {"12":bell},
+            (voices): {"12":bird},
+            (format!("{bell}/sound.jsonc")): {"kind":"effect","file":"bell.flac"},
+            (format!("{bird}/sound.jsonc")): {"kind":"voice","source":"bird.flac"}
+        }),
     );
     let library = fixture.open(&[])?;
-    assert_eq!(
-        library.native_asset("sound", 12)?.key,
-        "audio/sounds/church/bell"
-    );
-    assert_eq!(
-        library.native_asset("voice", 12)?.key,
-        "audio/sounds/forest/bird"
-    );
-    fixture.publish(
-        "mod",
-        "bindings/voices.jsonc",
-        serde_json::json!({"12":"audio/sounds/forest/missing"}),
-    );
-    let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-    assert!(
-        error.contains("bindings/voices.jsonc") && error.contains("audio/sounds/forest/missing"),
-        "{error}"
-    );
+    for (domain, name) in [("sound", bell), ("voice", bird)] {
+        assert_eq!(library.native_asset(domain, 12)?.key, name);
+    }
+    let missing = "audio/sounds/forest/missing";
+    fixture.publish("mod", voices, json!({"12":missing}));
+    fixture.rejects(&["mod"], &[voices, missing]);
     Ok(())
 }
 
@@ -1089,24 +762,17 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
 fn malformed_override_does_not_fall_back_and_no_legacy_layout_is_guessed() -> Result<()> {
     let fixture = Fixture::new();
     fixture.field("base", "iselia");
-    fixture.publish("base", FIELDS, serde_json::json!({"1":"fields/iselia"}));
+    fixture.field_bindings("base", &[(1, "iselia")]);
     fixture.write("broken/bindings/fields.jsonc", b"malformed JSON");
-    let error = format!("{:#}", fixture.open(&["broken"]).unwrap_err());
-    assert!(error.contains(FIELDS), "{error}");
-    fixture.publish("broken", FIELDS, serde_json::json!({"1":"../outside"}));
-    let error = format!("{:#}", fixture.open(&["broken"]).unwrap_err());
-    assert!(error.contains("outside"), "{error}");
+    fixture.rejects(&["broken"], &[FIELDS]);
+    fixture.publish("broken", FIELDS, json!({"1":"../outside"}));
+    fixture.rejects(&["broken"], &["outside"]);
     fixture.write("whole/bindings/fields.jsonc", br#"{"1":"fields/iselia"}"#);
     fixture.write("whole/bindings/fields.patch.sym", b"script assets;");
-    let error = format!("{:#}", fixture.open(&["whole"]).unwrap_err());
-    assert!(error.contains("supplies both"), "{error}");
-    fixture.publish(
-        "base",
-        DESCRIPTOR,
-        serde_json::json!({"version":VERSION+1,"game":GAME}),
-    );
+    fixture.rejects(&["whole"], &["supplies both"]);
+    fixture.publish("base", DESCRIPTOR, json!({"version":VERSION+1,"game":GAME}));
     assert!(fixture.open(&[]).is_err());
-    fs::remove_file(fixture.0.path().join("base").join(DESCRIPTOR))?;
+    fs::remove_file(fixture.path("base").join(DESCRIPTOR))?;
     assert!(fixture.open(&[]).is_err());
     Ok(())
 }
@@ -1114,37 +780,23 @@ fn malformed_override_does_not_fall_back_and_no_legacy_layout_is_guessed() -> Re
 #[test]
 fn streams_use_mod_selection_and_metadata_cannot_be_overridden() -> Result<()> {
     let fixture = Fixture::new();
-    fixture.write("base/movies/opening/video.m1v", b"original");
-    fixture.write("replacement/movies/opening/video.m1v", b"replacement");
+    let path = "movies/opening/video.m1v";
+    fixture.write(&format!("base/{path}"), b"original");
+    fixture.write(&format!("replacement/{path}"), b"replacement");
     for (base, replacement) in fixture.layered_sources("replacement")? {
         let origin = replacement.origin();
         let library = Library::from_sources(base, &[("replacement".into(), replacement)])?;
         let mut snapshot = library.snapshot();
-        let mut bytes = Vec::new();
-        let mut stream = snapshot.open_stream("movies/opening/video.m1v")?;
+        let mut stream = snapshot.open_stream(path)?;
         let mut prefix = [0; 2];
         stream.read_exact(&mut prefix)?;
         assert_eq!(&prefix, b"re");
-        snapshot
-            .open_stream("movies/opening/video.m1v")?
-            .read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"replacement");
-        bytes.clear();
-        stream.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"placement");
-        assert!(snapshot.read("movies/opening/video.m1v", 2).is_err());
-        assert_eq!(
-            &*snapshot.read("movies/opening/video.m1v", 64)?,
-            b"replacement"
-        );
-        assert!(snapshot.read("movies/opening/video.m1v", 2).is_err());
-        assert_eq!(
-            library
-                .provenance("movies/opening/video.m1v", "$")
-                .unwrap()
-                .origin,
-            origin
-        );
+        assert_eq!(read_all(snapshot.open_stream(path)?)?, b"replacement");
+        assert_eq!(read_all(stream)?, b"placement");
+        assert!(snapshot.read(path, 2).is_err());
+        assert_eq!(&*snapshot.read(path, 64)?, b"replacement");
+        assert!(snapshot.read(path, 2).is_err());
+        assert_eq!(library.provenance(path, "$").unwrap().origin, origin);
         assert!(snapshot.read_optional("missing.bin", 64)?.is_none());
         assert!(snapshot.read("missing.bin", 64).is_err());
         assert!(snapshot.open_stream(DESCRIPTOR).is_err());
@@ -1157,24 +809,20 @@ fn streams_use_mod_selection_and_metadata_cannot_be_overridden() -> Result<()> {
 #[test]
 fn equipment_mapping_preserves_item_keys_and_nonvisual_choices() -> Result<()> {
     use crate::{battle_model::document, items};
-    use serde_json::json;
     let fixture = Fixture::new();
     fixture.publish(
         "base",
         "bindings/items.jsonc",
         json!({"777":"items/sword","778":"items/shield","367":"items/plain"}),
     );
-    for (name, category) in [("sword", "sword"), ("shield", "shield")] {
-        fixture.publish(
+    for name in ["sword", "shield"] {
+        let model = format!("meshes/equipment/{name}");
+        fixture.documents(
             "base",
-            &format!("meshes/equipment/{name}/equipment.jsonc"),
-            json!({"parts":{}}),
-        );
-        fixture.publish(
-            "base",
-            &format!("items/{name}/item.jsonc"),
-            json!({"category":category,
-            "model":format!("meshes/equipment/{name}")}),
+            json!({
+                (format!("{model}/equipment.jsonc")): {"parts":{}},
+                (format!("items/{name}/item.jsonc")): {"category":name, "model":model}
+            }),
         );
     }
     fixture.publish(
@@ -1188,21 +836,14 @@ fn equipment_mapping_preserves_item_keys_and_nonvisual_choices() -> Result<()> {
         let key = snapshot.library().native_key::<items::Entry>(id)?;
         snapshot.capture_resource(&key)
     };
-    let diagnostics = crate::diagnostics::Diagnostics::new(true);
+    let diagnostics = Diagnostics::new(true);
     let sword = item(&mut snapshot, 777)?;
     let shield = item(&mut snapshot, 778)?;
     assert_ne!(sword.category.index(), shield.category.index());
     for selected in [&sword, &shield] {
-        assert!(
-            document::capture_equipment(
-                &mut snapshot,
-                selected.model.as_ref().unwrap(),
-                &diagnostics,
-                &|| false
-            )?
-            .parts
-            .is_empty()
-        );
+        let model = selected.model.as_ref().unwrap();
+        let weapon = document::capture_equipment(&mut snapshot, model, &diagnostics, &|| false)?;
+        assert!(weapon.parts.is_empty());
     }
     assert!(item(&mut snapshot, 367)?.model.is_none());
     assert!(item(&mut snapshot, 0).is_err());
@@ -1223,7 +864,7 @@ fn equipment_mapping_preserves_item_keys_and_nonvisual_choices() -> Result<()> {
 #[test]
 fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<()> {
     let fixture = Fixture::new();
-    let directory = fixture.0.path().join("mods");
+    let directory = fixture.path("mods");
     assert!(discover_mods(&directory)?.is_empty());
     fixture.write("base/data.txt", b"base");
     for (name, value) in [
@@ -1255,12 +896,12 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
             "999999-last"
         ]
     );
-    let library = Library::open_paths(&fixture.0.path().join("base"), &mods)?;
+    let library = Library::open_paths(&fixture.path("base"), &mods)?;
     assert_eq!(&*library.snapshot().read("data.txt", 64)?, b"last");
     for path in [MANIFEST, "README.md", "screenshots/battle.png"] {
         assert!(!library.contains_key(path));
     }
-    let dev = fixture.0.path().join("last");
+    let dev = fixture.path("last");
     init_mod(&dev)?;
     let selected = select_mods(&directory, std::slice::from_ref(&dev))?;
     assert_eq!(selected.len(), mods.len());
@@ -1268,8 +909,8 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
     let mut incompatible = Manifest::new("last", "Last", "Development copy.");
     incompatible.resonance = ">9999".parse()?;
     fs::write(dev.join(MANIFEST), serde_json::to_vec(&incompatible)?)?;
-    let error = Library::open_paths(&fixture.0.path().join("base"), &selected).unwrap_err();
-    assert!(format!("{error:#}").contains("requires Resonance"));
+    let invalid = Library::open_paths(&fixture.path("base"), &selected);
+    expect_failure(invalid, &["requires Resonance"]);
     for name in ["12345-short", "abcdef-invalid", "123456xname"] {
         let path = directory.join(name);
         fs::create_dir(&path)?;
@@ -1283,7 +924,6 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
 
 #[test]
 fn runtime_reuse_copies_requested_bytes_without_retaining_a_scene() -> Result<()> {
-    use crate::{diagnostics::Diagnostics, prepared::Files};
     let fixture = Fixture::new();
     fixture.write("base/shared.bin", b"shared");
     fixture.write("base/unique.bin", b"unique");
@@ -1291,17 +931,13 @@ fn runtime_reuse_copies_requested_bytes_without_retaining_a_scene() -> Result<()
     let mut first = library.snapshot();
     let shared = first.read("shared.bin", 64)?;
     let unique = Arc::downgrade(&first.read("unique.bin", 64)?);
-    let first = Arc::new(Files::from_snapshot(
-        first,
-        || false,
-        Diagnostics::default(),
-    )?);
+    let first = Arc::new(prepare(first, false)?);
     let owner = Arc::downgrade(&first);
     let mut second = library.snapshot();
     second.reuse(first.clone())?;
     assert!(Arc::ptr_eq(&shared, &second.read("shared.bin", 64)?));
     assert!(second.read("shared.bin", 1).is_err());
-    let second = Files::from_snapshot(second, || false, Diagnostics::default())?;
+    let second = prepare(second, false)?;
     drop(first);
     assert!(
         owner.upgrade().is_none(),
@@ -1329,14 +965,13 @@ fn scenario_diffs_compose_on_reentry_and_validate_the_resulting_assets() -> Resu
         fixture.publish(
             "songs",
             &format!("audio/music/{name}/music.jsonc"),
-            serde_json::json!({"file":format!("audio/music/{name}/music.flac")}),
+            json!({"file":format!("audio/music/{name}/music.flac")}),
         );
     }
-    let edit = |layer: &str, from: &str, to: &str| {
-        let diff = format!(
-            "--- a/{script}\n+++ b/{script}\n@@ -3,3 +3,3 @@\n pub task entry() {{\n-    native::audio_command({from});\n+    native::audio_command({to});\n     end;\n"
-        );
-        fixture.write(&format!("{layer}/{patch}"), diff.as_bytes());
+    let edit = |layer, from: &str, to: &str| {
+        let scenario =
+            |selector| source.replace("audio_command(1)", &format!("audio_command({selector})"));
+        fixture.diff(layer, script, &scenario(from), &scenario(to));
     };
     let duel = r#""audio/music/duel""#;
     let remix = r#""audio/music/remix""#;
@@ -1352,9 +987,9 @@ fn scenario_diffs_compose_on_reentry_and_validate_the_resulting_assets() -> Resu
     assert!(prepare()?.assets().is_empty());
     assert_eq!(first.assets()[0].path, "audio/music/remix");
     edit("override", duel, r#""fields/trail""#);
-    assert!(format!("{:#}", prepare().err().unwrap()).contains("invalid music asset"));
+    expect_failure(prepare(), &["invalid music asset"]);
     edit("override", "1", remix);
-    assert!(format!("{:#}", prepare().err().unwrap()).contains(&patch));
+    expect_failure(prepare(), &[&patch]);
     fixture.write(&format!("replacement/{script}"), source.as_bytes());
     let replaced = fixture.open(&["songs", "override", "replacement"])?;
     assert_eq!(&*replaced.snapshot().read(script, 4096)?, source.as_bytes());

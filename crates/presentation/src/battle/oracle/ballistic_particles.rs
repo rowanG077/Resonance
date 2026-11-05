@@ -1,5 +1,6 @@
 //! Validate detached random debris using the ordinary particle integrator.
-use super::{Trace, compare::equal, exactly_one, optional_field, random_inputs::Pin};
+use super::compare::{EffectKey as Key, effect_key as key};
+use super::{Observation, Trace, Witness, compare::equal, random_inputs::Pin};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{FixtureParticle, ParticleGeometry, ParticleTemplate};
 use resonance_content::battle_effect::{
@@ -9,7 +10,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-type Key = (u64, String, u64, u64);
 pub(super) type Validated = BTreeMap<Key, Lifetime>;
 pub(super) struct Lifetime {
     first: usize,
@@ -28,8 +28,7 @@ struct Descriptor {
 }
 
 pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]> {
-    let descriptors: Vec<Descriptor> =
-        optional_field(&source.setup, "effect_ballistic_particles")?.unwrap_or_default();
+    let descriptors: Vec<Descriptor> = source.setup.list("effect_ballistic_particles")?;
     let mut result = [BTreeMap::new(), BTreeMap::new()];
     for descriptor in descriptors {
         let metadata = super::content_evidence::effect_value(descriptor.metadata.effects()?)?;
@@ -37,9 +36,8 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]>
         let raw_bank = descriptor.metadata.source()?;
         if descriptor.scheduler.is_none() {
             for trace in [source, native] {
-                let registration = trace.setup["stored_scenes"]["registrations"]
-                    .as_array()
-                    .context("missing debris scene registrations")?
+                let registration = trace.setup["stored_scenes"]
+                    .rows("registrations")?
                     .iter()
                     .find(|r| r["bank_sha256"] == bank)
                     .context("debris metadata is not registered")?;
@@ -67,9 +65,7 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]>
                 && template.state.acceleration[1] <= 0.,
             "unsupported debris declaration"
         );
-        let slot = declaration["binding"]["slot"]
-            .as_u64()
-            .context("missing debris model binding")?;
+        let slot = declaration["binding"].uint("slot")?;
         let events: Vec<ScheduledEvent> =
             serde_json::from_value(metadata["programs"][descriptor.program as usize].clone())?;
         let mut spawns = Vec::new();
@@ -132,14 +128,9 @@ fn embedded_epoch(
         "scheduler rows do not belong to the captured source"
     );
     let rows: Vec<Value> = serde_json::from_slice(&observations.read_bytes()?)?;
-    let owner = source.setup["owner"]
-        .as_u64()
-        .context("missing scheduler owner")?;
-    let slot = source.setup["source_actor_map"]
-        .as_array()
-        .context("missing source actor map")?
-        .iter()
-        .find(|entry| entry["actor"] == owner)
+    let owner = source.setup.uint("owner")?;
+    let slot = select!(source.setup.rows("source_actor_map")?, actor = owner)
+        .next()
         .context("missing scheduler source actor")?["source_slot"]
         .as_u64()
         .context("missing source actor slot")?;
@@ -165,35 +156,26 @@ fn embedded_epoch(
     let root =
         i64::from(word(10)?) + i64::from(word(table + descriptor.program as usize * 2)? as i16);
     let signature = descriptor.metadata.source_digest()?;
-    let parent = exactly_one(source.events.iter().filter(|event| {
-        event["kind"] == "program_started"
-            && event["owner"] == owner
-            && event["bank"] == signature
-            && event["program"] == descriptor.program
-    }))
-    .context("ambiguous embedded program admission")?;
-    let parent = parent["clock"]
-        .as_u64()
-        .context("missing embedded parent clock")?;
-    let start = source.frames[0]["combat_tick"]
-        .as_u64()
-        .context("missing admission clock")?;
+    let parent = source
+        .program_starts(owner, signature, descriptor.program)
+        .only()
+        .context("ambiguous embedded program admission")?;
+    let parent = parent.uint("clock")?;
+    let start = source.frames[0].uint("combat_tick")?;
     let mut epoch = None;
     let mut last = None;
     for frame in &source.frames {
-        let clock = frame["combat_tick"]
-            .as_u64()
-            .context("missing source combat clock")?;
+        let clock = frame.uint("combat_tick")?;
         if clock < start + parent {
             continue;
         }
-        let row = rows
-            .iter()
-            .find(|row| {
-                row["battle_combat_tick_word"] == frame["combat_tick"]
-                    && row["battle_presentation_tick_word"] == frame["presentation_tick"]
-            })
-            .context("missing exact scheduler row")?;
+        let row = select!(
+            rows,
+            battle_combat_tick_word = frame["combat_tick"],
+            battle_presentation_tick_word = frame["presentation_tick"]
+        )
+        .next()
+        .context("missing exact scheduler row")?;
         let base = scalar(row, "bank")?;
         if i64::try_from(scalar(row, "program")?)? - i64::try_from(base)? != root {
             break;
@@ -238,23 +220,12 @@ fn validate_run(
     }: DebrisRun<'_>,
     output: &mut Validated,
 ) -> Result<()> {
-    let owner = trace.setup["owner"]
-        .as_u64()
-        .context("missing debris owner")?;
+    let owner = trace.setup.uint("owner")?;
     let parents: Vec<_> = trace
-        .events
-        .iter()
-        .filter(|e| {
-            e["kind"] == "program_started"
-                && e["owner"] == owner
-                && e["bank"] == bank
-                && e["program"] == descriptor.program
-        })
+        .program_starts(owner, bank, descriptor.program)
         .collect();
     let parent = parents.first().context("debris has no parent program")?;
-    let parent_clock = parent["clock"]
-        .as_u64()
-        .context("missing debris parent clock")?;
+    let parent_clock = parent.uint("clock")?;
     ensure!(
         parents.iter().all(|p| p["clock"] == parent_clock),
         "debris parent programs are not simultaneous"
@@ -264,33 +235,26 @@ fn validate_run(
         parents.len() == 1 || spawns.iter().all(|(_, birth)| birth.angles[1].is_none()),
         "simultaneous debris parents need independently observed fixed yaw"
     );
-    let start = trace.frames.first().context("missing debris frames")?["combat_tick"]
-        .as_u64()
-        .context("missing admission clock")?;
+    let start = trace.start_tick()?;
     let parent_frame = trace
         .frames
         .iter()
-        .find(|f| f["combat_tick"].as_u64() == Some(start + parent_clock))
+        .find(|f| f["combat_tick"] == start + parent_clock)
         .context("missing parent observation")?;
-    let actor = parent_frame["actors"]
-        .as_array()
-        .context("missing parent actors")?
-        .iter()
-        .find(|a| a["actor"] == owner)
+    let actor = parent_frame
+        .actor(owner)
         .context("missing debris owner pose")?;
-    let heading = actor["heading"].as_f64().context("missing owner heading")? as f32;
-    let is_debris = |value: &Value| {
-        value["owner"] == owner && value["bank"] == bank && value["member"] == descriptor.member
-    };
+    let heading = actor.number("heading")? as f32;
+    let is_debris = |value: &Value| observes!(value, owner, bank, member = descriptor.member);
     let mut lives: BTreeMap<Key, Vec<(usize, &Value, &Value)>> = BTreeMap::new();
     for (index, frame) in trace.frames.iter().enumerate() {
-        for particle in frame["particles"].as_array().context("missing particles")? {
+        let particles = frame.rows("particles")?;
+        let models = super::compare::effect_models(frame)?;
+        for particle in particles {
             if is_debris(particle) && particle["age"].as_u64().is_some_and(|age| age > 0) {
                 ensure!(
                     !particle["model"].is_null()
-                        && frame["effect_models"]
-                            .as_array()
-                            .context("missing effect models")?
+                        && models
                             .iter()
                             .filter(|m| is_debris(m) && m["model"] == particle["model"])
                             .count()
@@ -299,21 +263,15 @@ fn validate_run(
                 );
             }
         }
-        for model in frame["effect_models"]
-            .as_array()
-            .context("missing effect models")?
-        {
+        for model in models {
             if !is_debris(model) {
                 continue;
             }
-            let particle = exactly_one(
-                frame["particles"]
-                    .as_array()
-                    .context("missing particles")?
-                    .iter()
-                    .filter(|p| is_debris(p) && p["model"] == model["model"]),
-            )
-            .context("ambiguous debris particle/model binding")?;
+            let particle = particles
+                .iter()
+                .filter(|p| is_debris(p) && p["model"] == model["model"])
+                .only()
+                .context("ambiguous debris particle/model binding")?;
             lives
                 .entry(key(model)?)
                 .or_default()
@@ -401,9 +359,7 @@ fn validate_run(
             let state = hydrate_birth(template, birth, particle, model, heading)?;
             let slot = match birth.model {
                 Some(range) => {
-                    let observed = particle["model_slot"]
-                        .as_u64()
-                        .context("random debris mesh was not observed")?;
+                    let observed = particle.uint("model_slot")?;
                     range_check(observed as f32, range)?;
                     observed
                 }
@@ -419,8 +375,7 @@ fn validate_run(
                 ensure!(
                     *index == first + age
                         && observed["age"] == age + 1
-                        && observed["id"] == particle["id"]
-                        && observed["initialized"] == true
+                        && observes!(observed, id = particle["id"], initialized = true)
                         && observed["owner_bone"].is_null()
                         && model["attachment"].is_null()
                         && model["model"]["clip"].is_null()
@@ -681,17 +636,19 @@ fn birth_transform(
     ]
     .map(|v| v.to_degrees() as f32);
     let alternate = [angles[0] + 180., 180. - angles[1], angles[2] + 180.];
-    let angles = exactly_one([angles, alternate].into_iter().map(|a| a.map(wrap)).filter(
-        |angles| {
+    let angles = [angles, alternate]
+        .into_iter()
+        .map(|a| a.map(wrap))
+        .filter(|angles| {
             (0..3).filter(|axis| *axis != 1).all(|axis| {
                 let initial = wrap(angles[axis] - template.state.angular_velocity[axis]);
                 let range =
                     birth.angles[axis].unwrap_or(ValueRange::fixed(template.state.angles[axis]));
                 range_check(initial, range).is_ok()
             })
-        },
-    ))
-    .context("debris birth rotation is not uniquely observed")?;
+        })
+        .only()
+        .context("debris birth rotation is not uniquely observed")?;
     Ok((angles, scale))
 }
 fn check_frame(
@@ -729,14 +686,6 @@ fn check_frame(
         &model["model"]["world"],
         "debris transform",
     )
-}
-fn key(model: &Value) -> Result<Key> {
-    Ok((
-        model["owner"].as_u64().context("missing model owner")?,
-        model["bank"].as_str().context("missing model bank")?.into(),
-        model["member"].as_u64().context("missing model member")?,
-        model["ordinal"].as_u64().context("missing model ordinal")?,
-    ))
 }
 pub(super) fn canonicalize(model: &mut Value, validated: &Validated, index: usize) -> Result<()> {
     let Some(life) = validated.get(&key(model)?) else {

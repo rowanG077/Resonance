@@ -26,10 +26,7 @@ fn shared_growth_mods_preserve_fixed_range_random_draws_and_current_title_fallba
         resonance_content::resources::NativeBindings<resonance_content::titles::Entry>,
     >>("bindings/titles.jsonc")?;
     let title_key = bindings[&zelos].target(1)?.clone();
-    let mut title = files
-        .catalogue::<resonance_content::titles::Entry>()?
-        .get(&title_key)?
-        .clone();
+    let mut title = files.catalogue()?.get(&title_key)?.clone();
     title.growth.insert(Statistic::Hp, 4.);
     let edits = tempfile::tempdir()?;
     common::write_mod(edits.path(), &growth_key.entry_path(), &growth)?;
@@ -56,12 +53,7 @@ fn shared_growth_mods_preserve_fixed_range_random_draws_and_current_title_fallba
             original.characters[&party.members[character].character].base_stats[0] + gain
         );
     }
-    let mut saved: Party = serde_json::from_slice(&serde_json::to_vec(&Party::new(
-        &original,
-        Default::default(),
-    )?)?)?;
-    saved.bind_rules(&data);
-    saved.validate(&data)?;
+    let saved = common::existing_save(&original, &data)?;
     assert_eq!(
         saved.members[5].base_stats,
         original.characters[&saved.members[5].character].base_stats

@@ -10,28 +10,8 @@ use resonance_content::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
-    let offsets = (4..0x114)
-        .step_by(4)
-        .map(|at| dol::u32(package, at).map(|offset| offset as usize))
-        .collect::<Result<Vec<_>>>()?;
-    let start = offsets[(field - 4) / 4];
-    if start == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        start >= 0x114 && start < package.len(),
-        "invalid scene member pointer"
-    );
-    let end = offsets
-        .into_iter()
-        .filter(|&offset| offset > start && offset <= package.len())
-        .min()
-        .unwrap_or(package.len());
-    Ok(Some(
-        package
-            .get(start..end)
-            .context("scene member exceeds package")?,
-    ))
+    ensure!(package.len() >= 0x114, "truncated executable word");
+    crate::native_archive::battle_member(package, field, 4..0x114, "invalid scene member pointer")
 }
 
 /// The model, outline and animation tracks must use the same rig. Store each

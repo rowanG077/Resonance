@@ -436,7 +436,7 @@ mod tests {
     fn pool(original: u16) -> resonance_content::battle_rules::PoolKey {
         resources()
             .key::<resonance_content::battle_rules::FormationPool>(
-                &symphonia_script_vm::NativeValue::Scalar(i32::from(original)),
+                &symphonia_script::vm::NativeValue::Scalar(i32::from(original)),
             )
             .unwrap()
     }
@@ -459,19 +459,10 @@ mod tests {
             actor.visible = id != 14;
             actor.enemy = Some(Enemy {
                 event: 42,
-                behavior: 0,
                 normal_speed: 1.,
                 alert_speed: 2.,
-                random_turns: 0,
-                alert_response: 0,
-                sight_angle: 0.,
-                sight_distance: 0.,
-                alerted: false,
                 event_parameters: [id.into(), 2.into()],
-                pause_ticks: 0,
-                pause_outside_view: false,
-                script_flag: false,
-                reaction: crate::effect::StunEffect::None,
+                ..Default::default()
             });
             world.insert_actor(id, actor);
         }
@@ -487,7 +478,7 @@ mod tests {
                     encounter: Encounter::Pool(pool(10)),
                     arena: resources()
                         .key::<resonance_content::battle_stage::document::Definition>(
-                            &symphonia_script_vm::NativeValue::Scalar(2),
+                            &symphonia_script::vm::NativeValue::Scalar(2),
                         )
                         .unwrap(),
                     defeat: DefeatPolicy::ResumeEvent,

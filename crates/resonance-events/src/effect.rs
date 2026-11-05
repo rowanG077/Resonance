@@ -74,7 +74,9 @@ impl Blend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 pub enum StunEffect {
+    #[cfg_attr(test, default)]
     None,
     Electric,
     Lightning,
@@ -138,6 +140,33 @@ pub enum RefractionImage {
     Air,
 }
 impl RefractionPulse {
+    /// A stationary ripple starts in the ground plane. Emitters can attach
+    /// ownership, rotate it toward the camera or animate the pulse's size.
+    pub(crate) fn ripple(position: [f32; 3], born: u32, lifetime: u32) -> Self {
+        Self {
+            draw_order: 0,
+            operation: None,
+            owner: None,
+            image: RefractionImage::Ripple,
+            palette: 0,
+            tint: [None; 3],
+            orientation: SpriteOrientation::World,
+            rotation: [0.; 3],
+            rotation_order: RotationOrder::default(),
+            angular_velocity: [0.; 3],
+            position,
+            velocity: [0.; 3],
+            speed: 0.,
+            normalize_velocity: false,
+            born,
+            lifetime,
+            size: 0.,
+            growth: 0.,
+            alpha: 255.,
+            fade: Fade::tail(lifetime),
+        }
+    }
+
     pub(crate) fn step(&mut self, tick: u32) -> bool {
         if tick > self.born {
             let delta = motion_delta(self.velocity, self.speed, self.normalize_velocity);

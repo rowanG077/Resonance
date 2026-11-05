@@ -307,7 +307,7 @@ Start with a [working installation](first-mod.md#start-with-a-working-installati
 Keep the menu scripts in sync with your game build. Run a full Steam
 import when the library format or script definitions change. For a
 complete, compatible library, the importer's
-[`--category menu-scripts`](https://github.com/rowanG077/Resonance/blob/main/crates/steam-importer/README.md#update-individual-categories)
+[`--category menu-scripts`](https://github.com/rowanG077/Resonance/blob/main/crates/importer/README.md#update-individual-categories)
 refreshes the stock screen documents and scripts. The game resolves
 each program from the library and its mods. A missing program is an error.
 

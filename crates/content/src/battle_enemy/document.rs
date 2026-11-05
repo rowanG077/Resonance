@@ -11,8 +11,7 @@ impl crate::resources::Resource for crate::battle_effect::document::Definition {
     const ROOT: &'static str = "battle/enemies";
     const ENTRY: &'static str = "effects.jsonc";
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Effect {
     pub bank: EffectsKey,
     pub program: u16,
@@ -78,14 +77,11 @@ impl crate::resources::Resource for Entry {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub monster: crate::monster::Key,
     pub rules: Rules,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artwork: Option<crate::battle_model::document::enemy::Definition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<EffectsKey>,
 }
 pub use super::rules::Rules;
@@ -96,7 +92,7 @@ pub struct Captured {
     pub artwork: Option<crate::battle_model::document::enemy::Captured>,
     pub effects: Option<(EffectsKey, crate::battle_effect::SourceBank)>,
     /// The encounter captures action media once across enemies and party members.
-    pub actions: BTreeMap<crate::action::Key, crate::action::Definition>,
+    pub actions: crate::resources::Catalogue<crate::action::Definition>,
     pub presentation_effects: BTreeMap<EffectsKey, crate::battle_effect::SourceBank>,
 }
 pub fn capture(
@@ -109,21 +105,20 @@ pub fn capture(
     let entry: Entry = snapshot.capture_resource(key)?;
     snapshot.capture_resource(&entry.monster)?;
     let definition = entry.rules;
-    let mut actions = BTreeMap::new();
-    let spells = definition
+    let mut keys = definition
         .spells()
         .map(|arte| Ok(snapshot.resource(arte)?.action.clone()))
         .collect::<Result<Vec<_>>>()?;
-    for action in definition
-        .actions
-        .rows
-        .iter()
-        .filter_map(|row| row.execution.as_ref()?.action())
-        .chain(&spells)
-    {
-        if !actions.contains_key(action) {
-            actions.insert(action.clone(), snapshot.capture_resource(action)?);
-        }
+    keys.extend(
+        definition
+            .actions
+            .rows
+            .iter()
+            .filter_map(|row| row.execution.as_ref()?.action().cloned()),
+    );
+    let actions = snapshot.catalogue()?.select(keys)?;
+    for (key, _) in actions.iter() {
+        snapshot.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
     }
     let artwork = if let Some(artwork) = entry.artwork {
         crate::battle_model::document::enemy::capture(

@@ -9,7 +9,7 @@ pub use common::{
     Body as CommonBody, Common, Equipment as CommonEquipment, ModelKind as CommonModelKind,
 };
 pub(crate) mod event_assets;
-pub use assets::{Assets, EncounterScene};
+pub use assets::{Assets, Capture, EncounterScene};
 mod placement;
 mod preparation;
 pub mod preview;

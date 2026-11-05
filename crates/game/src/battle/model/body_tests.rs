@@ -1,12 +1,10 @@
 use super::*;
-use crate::battle;
+use crate::battle::{self, results::test_support::native_battle};
 use crate::menu_fixture as source;
-use resonance_battle::{
-    Affinity, Battle, BattleInput, Collider, Difficulty, PreparedBattle, ResourceId,
-};
+use resonance_battle::{Affinity, Battle, BattleInput, Collider, Difficulty, ResourceId};
 use resonance_content::test_support::enemy_profile_body as profile;
 use resonance_content::{
-    animation::{Bone, Skeleton, Transform},
+    animation::{Bone, Skeleton},
     battle_model::Enemy,
     battle_profile,
     monster::{Monster as MonsterRecord, MonsterStats},
@@ -34,9 +32,19 @@ fn with_diagnostics(files: &Files, paranoid: bool) -> Result<Files> {
     )
 }
 
-fn setup(resource: u32) -> ModelSetup {
+fn body_skeleton() -> Skeleton {
+    let mut skeleton = Skeleton::single("root");
+    skeleton.bones.push(Bone {
+        name: "body".into(),
+        parent: Some(0),
+        ..skeleton.bones[0].clone()
+    });
+    skeleton
+}
+
+fn setup() -> ModelSetup {
     ModelSetup {
-        resource: ResourceId(resource),
+        resource: ResourceId(7),
         initial: Playback {
             clip: 0,
             frame: 0.,
@@ -53,7 +61,6 @@ fn prepare_body(
     source: &Enemy,
     definition: &resonance_content::battle_enemy::document::Rules,
     variant: usize,
-    setup: ModelSetup,
 ) -> Result<(Actor, Arc<ModelDefinition>)> {
     let statistics = monster
         .statistics
@@ -78,7 +85,7 @@ fn prepare_body(
             &source.body.skeleton,
         )?,
         &actor,
-        setup,
+        setup(),
     )?;
     Ok((actor, model))
 }
@@ -176,30 +183,14 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         })?
         .into(),
     );
+    let skeleton = body_skeleton();
     for slot in [0, 2, 3, 4, 7, 9, 21, 300, 301] {
         let motion = Motion {
             duration_frames: if slot == 301 { 0. } else { 30. },
             tracks: vec![],
         };
         let path = format!("models/previews/test-enemy/motion/{slot}.glb");
-        files.insert(
-            path.clone(),
-            motion
-                .encode(&resonance_content::animation::Skeleton {
-                    bones: ["root", "body"]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, name)| resonance_content::animation::Bone {
-                            name: name.into(),
-                            parent: (index == 1).then_some(0),
-                            parent_transform: None,
-                            shadow_bounds: true,
-                            bind: Default::default(),
-                        })
-                        .collect(),
-                })?
-                .into(),
-        );
+        files.insert(path.clone(), motion.encode(&skeleton)?.into());
         monster.preview.parts[0]
             .scene
             .clips
@@ -310,7 +301,7 @@ fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()>
 #[test]
 fn pose_start_must_fit_the_bound_clip_even_with_an_extended_end() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
-    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0, setup(7))?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0)?;
     let duration = model.motions[&0].duration_frames;
     let mut pose = resonance_content::battle_action::ActionPose {
         clip: 0,
@@ -333,7 +324,7 @@ fn pose_start_must_fit_the_bound_clip_even_with_an_extended_end() -> Result<()> 
 #[test]
 fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
-    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0, setup(7))?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0)?;
     let track = serde_json::from_value(serde_json::json!({
         "duration": 12, "recovery": 3,
         "events": [[0, {"pose": {"clip": "slot-46"}}]],
@@ -373,7 +364,7 @@ fn sole_points_bind_each_local_offset_to_its_named_joint() -> Result<()> {
         "body": [[1, -3, 0], [4, 5, 6]]
     });
     source.profile = serde_json::from_value(profile)?;
-    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0)?;
     let points = model
         .sole_points
         .as_deref()
@@ -385,7 +376,7 @@ fn sole_points_bind_each_local_offset_to_its_named_joint() -> Result<()> {
         .profile
         .sole_points
         .insert("missing-foot".into(), vec![[0.; 3]]);
-    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7)).unwrap_err();
+    let error = prepare_body(&files, &monster, &enemy, &source, 0).unwrap_err();
     assert!(error.to_string().contains("missing-foot"), "{error:#}");
     Ok(())
 }
@@ -394,19 +385,19 @@ fn sole_points_bind_each_local_offset_to_its_named_joint() -> Result<()> {
 fn aerial_guard_override_preserves_alternate_hurt() -> Result<()> {
     let (files, mut monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;
-    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0)?;
     assert_eq!(model.reactions.guard, [Some(2), Some(4)]);
     let mut profile = serde_json::to_value(&source.profile)?;
     assert!(profile.get("aerial_guard_motion").is_none());
     profile["aerial_guard_motion"] = "slot-300".into();
     source.profile = serde_json::from_value(profile)?;
-    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0)?;
     assert_eq!(model.reactions.guard, [Some(2), Some(300)]);
     assert_eq!(model.reactions.hurt, [Some(3), Some(4)]);
 
     // A single key at frame zero is a valid GLB, but cannot drive a battle clock.
     source.profile.aerial_guard_motion = Some(301);
-    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))
+    let error = prepare_body(&files, &monster, &enemy, &source, 0)
         .err()
         .context("accepted a static guard")?;
     assert!(error.to_string().contains("aerial guard motion 301"));
@@ -416,10 +407,10 @@ fn aerial_guard_override_preserves_alternate_hurt() -> Result<()> {
         .scene
         .clips
         .retain(|clip| clip.resource_slot != 4);
-    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0)?;
     assert_eq!(model.reactions.guard, [Some(2), None]);
     source.profile.aerial_guard_motion = Some(4);
-    assert!(prepare_body(&files, &monster, &enemy, &source, 0, setup(7)).is_err());
+    assert!(prepare_body(&files, &monster, &enemy, &source, 0).is_err());
     Ok(())
 }
 
@@ -441,7 +432,7 @@ fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Res
             body,
             &[ResourceId(8), ResourceId(9)],
             None,
-            setup(7).initial,
+            setup().initial,
             guard,
         )
     };
@@ -464,19 +455,14 @@ fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Re
     source.profile.traits.blend_from_current_pose = true;
     for disabled in [false, true] {
         source.profile.traits.body_motion_disabled = disabled;
-        let (mut actor, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+        let (mut actor, model) = prepare_body(&files, &monster, &enemy, &source, 0)?;
         assert!(model.reactions.blend_from_current_pose);
         actor.position = [300., 0., 0.];
         let mut party = actor.clone();
         party.side = Side::Party;
         party.control = resonance_battle::Control::Manual;
         party.position[0] = -300.;
-        let mut battle = PreparedBattle::new(
-            vec![(party, Default::default()), (actor, Default::default())],
-            Default::default(),
-            1,
-        )?
-        .finish()?;
+        let mut battle = native_battle(vec![party, actor])?;
         battle.set_models(resonance_battle::Models::new(
             battle.actors(),
             vec![None, Some(model)],
@@ -516,8 +502,7 @@ fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Re
 #[test]
 fn optional_motion_failures_are_local_until_the_initial_clip_is_used() -> Result<()> {
     let (snapshot, monster, enemy) = snapshot()?;
-    let (_actor, model) =
-        prepare_body(&snapshot, &monster, &enemy, &rules(&snapshot)?, 0, setup(7))?;
+    let (_actor, model) = prepare_body(&snapshot, &monster, &enemy, &rules(&snapshot)?, 0)?;
     let mut scene = monster.preview.parts[0].scene.clone();
     let mut clip = scene.clips[0].clone();
     clip.resource_slot = 66;
@@ -594,9 +579,9 @@ fn load(
     definition: &resonance_content::battle_enemy::document::Rules,
     variant: usize,
 ) -> Result<Battle> {
-    let (actor, model) = prepare_body(files, monster, source, definition, variant, setup(7))?;
+    let (actor, model) = prepare_body(files, monster, source, definition, variant)?;
     model.validate_bindings()?;
-    PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1)?.finish()
+    native_battle(vec![actor])
 }
 
 #[test]
@@ -636,9 +621,7 @@ fn enemy_actor_preparation_is_independent_of_body_art() -> Result<()> {
         );
         assert_eq!(actor.body.scale, source.profile.model_scale);
         assert_eq!(actor.body.collider, Some(Collider::standing(35., 160.)));
-        let mut active =
-            PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1)?
-                .finish()?;
+        let mut active = native_battle(vec![actor])?;
         assert!(active.step(BattleInput::default())?.models.is_empty());
     }
     Ok(())
@@ -652,7 +635,7 @@ fn enemy_art_validates_its_skeleton_and_omits_bad_blink_feedback() -> Result<()>
         let mut definition = rules(&candidate)?;
         definition.profile.expressions =
             serde_json::from_str(r#"[{"texture":0,"frames":2,"blink":[1,2]}]"#)?;
-        let prepared = prepare_body(&candidate, &monster, &source, &definition, 0, setup(7));
+        let prepared = prepare_body(&candidate, &monster, &source, &definition, 0);
         if paranoid {
             assert!(prepared.is_err());
         } else {
@@ -682,24 +665,7 @@ fn enemy_art_validates_its_skeleton_and_omits_bad_blink_feedback() -> Result<()>
 
 #[test]
 fn effect_pose_sharing_uses_indices_without_ignoring_transform_differences() {
-    let primary = Skeleton {
-        bones: vec![
-            Bone {
-                name: "root".into(),
-                parent: None,
-                parent_transform: None,
-                shadow_bounds: true,
-                bind: Transform::default(),
-            },
-            Bone {
-                name: "body".into(),
-                parent: Some(0),
-                parent_transform: None,
-                shadow_bounds: true,
-                bind: Transform::default(),
-            },
-        ],
-    };
+    let primary = body_skeleton();
     let mut outline = primary.clone();
     outline.bones[1].name = "outline".into();
     assert!(shares_indexed_pose(&primary, &outline));
@@ -716,10 +682,7 @@ fn effect_pose_sharing_uses_indices_without_ignoring_transform_differences() {
 #[test]
 #[ignore = "requires current RESONANCE_TEST_ASSETS with enemy 134 effect model"]
 fn differently_named_effect_outline_uses_the_verified_indexed_pose() -> Result<()> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS")?;
-    let library = resonance_content::library::Library::open(&root, &[])?;
+    let library = crate::battle::results::test_support::installed_assets()?;
     let key = library.native_key::<resonance_content::battle_enemy::document::Entry>(134)?;
     let mut snapshot = library.snapshot();
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);

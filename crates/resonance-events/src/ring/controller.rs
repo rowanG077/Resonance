@@ -63,8 +63,8 @@ impl Controller {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
-    Windup,
-    Projectile,
+    Windup(Option<Projectile>),
+    Projectile(Projectile),
     OrbFlying(ElectricOrbKind),
     OrbHeld(ElectricOrbKind),
     BubbleRising,
@@ -246,7 +246,7 @@ impl EventRuntime {
         let Some(item) = self
             .resources
             .key_if_bound::<resonance_content::items::Entry>(
-                &symphonia_script_vm::NativeValue::Scalar(i32::from(super::ITEM)),
+                &symphonia_script::vm::NativeValue::Scalar(i32::from(super::ITEM)),
             )
             .map_err(anyhow::Error::msg)?
         else {
@@ -314,8 +314,8 @@ impl Controller {
     }
     pub(crate) fn blocks_control(&self) -> bool {
         self.casts.iter().any(|cast| match cast.ability {
-            Ability::Bubble(_) => matches!(cast.phase, Phase::Windup | Phase::BubbleRising),
-            _ => cast.pose.is_some() || cast.phase == Phase::Windup,
+            Ability::Bubble(_) => matches!(cast.phase, Phase::Windup(_) | Phase::BubbleRising),
+            _ => cast.pose.is_some() || matches!(cast.phase, Phase::Windup(_)),
         })
     }
     pub(crate) fn blocks_menu(&self) -> bool {
@@ -388,7 +388,7 @@ impl Cast {
                 .unaddressable_actor_key()
                 .map_err(anyhow::Error::msg)?,
             source,
-            phase: Phase::Windup,
+            phase: Phase::Windup(profile),
             age: 0,
             recovery: profile.map_or(
                 match ability {
@@ -533,7 +533,7 @@ impl Cast {
             return Ok(());
         }
         self.age += 1;
-        if self.phase == Phase::Windup {
+        if let Phase::Windup(profile) = self.phase {
             if self.ability == Ability::Shrink {
                 if self.age == 1 {
                     self.play_pose(&mut events.world, &events.resources, true)?;
@@ -556,66 +556,12 @@ impl Cast {
                 _ => WINDUP_TICKS,
             };
             if self.age >= windup {
-                self.launch(events)?;
+                self.launch(events, profile)?;
             }
             return Ok(());
         }
-        if self.phase == Phase::Projectile {
-            let profile = projectile(self.ability).expect("projectile ability");
-            events.world.event_flags.remove(&RING_LAUNCH_FLAG);
-            let world = &mut events.world;
-            let mut visuals = Visuals::new(&self.shot, &self.operation, world);
-            visuals.shot(
-                self.ability,
-                self.age as i32,
-                false,
-                &mut world.random_state,
-            );
-            visuals.publish(world).map_err(anyhow::Error::msg)?;
-            if self.ability == Ability::Wind {
-                let shot = &self.shot;
-                let mut acceleration = shot.velocity.map(|v| v * 0.02);
-                acceleration[2] -= 0.1;
-                world
-                    .actors
-                    .get_mut(&self.source.0)
-                    .unwrap()
-                    .chain_impulses
-                    .insert(
-                        world.tick + 1,
-                        crate::projectile::ChainImpulse {
-                            acceleration,
-                            operation: self.operation.clone(),
-                        },
-                    );
-            }
-            if let Some(effect) = profile.stun {
-                self.stun(world, CONTACT_RADIUS, PROJECTILE_STUN_TICKS, effect);
-            }
-            let contact = contact(events, &mut self.shot)?;
-            if contact.is_none() && self.age < profile.lifetime_ticks {
-                self.shot.advance();
-            }
-            if contact.is_some() || self.age >= profile.lifetime_ticks {
-                let mut visuals = Visuals::new(&self.shot, &self.operation, &events.world);
-                visuals.shot(
-                    self.ability,
-                    self.age as i32,
-                    true,
-                    &mut events.world.random_state,
-                );
-                visuals
-                    .publish(&mut events.world)
-                    .map_err(anyhow::Error::msg)?;
-                if self.ability == Ability::Water {
-                    sound(&mut events.world, ServiceCue::RingSplash, 127);
-                }
-                self.finish(&mut events.world);
-                if let Some(Some(actor)) = contact {
-                    self.callback(events, Hit::Actor(actor as i16), false)?;
-                }
-            }
-            return Ok(());
+        if let Phase::Projectile(profile) = self.phase {
+            return self.step_projectile(events, profile);
         }
         match self.phase {
             Phase::OrbFlying(kind) | Phase::OrbHeld(kind) => {
@@ -626,11 +572,7 @@ impl Cast {
                 self.stun(&mut events.world, ORB_RADIUS, duration, effect);
                 if matches!(self.phase, Phase::OrbFlying(_)) {
                     if self.age < ORB_FLIGHT_TICKS {
-                        let mut visuals = Visuals::new(&self.shot, &self.operation, &events.world);
-                        visuals.electric(true, self.age - 1, &mut events.world.random_state);
-                        visuals
-                            .publish(&mut events.world)
-                            .map_err(anyhow::Error::msg)?;
+                        self.emit(&mut events.world, |fx| fx.electric(true, self.age - 1))?;
                     }
                     let hit = contact(events, &mut self.shot)?;
                     let stopped = hit.is_some() || self.age >= ORB_FLIGHT_TICKS;
@@ -788,8 +730,53 @@ impl Cast {
         }
         Ok(())
     }
-    fn launch(&mut self, events: &mut EventRuntime) -> Result<()> {
-        let profile = projectile(self.ability);
+    fn emit(&self, world: &mut GameWorld, recipe: impl FnOnce(&mut Visuals<'_>)) -> Result<()> {
+        Visuals::emit(&self.shot, &self.operation, world, recipe).map_err(anyhow::Error::msg)
+    }
+
+    fn step_projectile(&mut self, events: &mut EventRuntime, profile: Projectile) -> Result<()> {
+        let world = &mut events.world;
+        world.event_flags.remove(&RING_LAUNCH_FLAG);
+        self.emit(world, |fx| fx.shot(self.ability, self.age as i32, false))?;
+        if self.ability == Ability::Wind {
+            let shot = &self.shot;
+            let mut acceleration = shot.velocity.map(|v| v * 0.02);
+            acceleration[2] -= 0.1;
+            world
+                .actors
+                .get_mut(&self.source.0)
+                .unwrap()
+                .chain_impulses
+                .insert(
+                    world.tick + 1,
+                    crate::projectile::ChainImpulse {
+                        acceleration,
+                        operation: self.operation.clone(),
+                    },
+                );
+        }
+        if let Some(effect) = profile.stun {
+            self.stun(world, CONTACT_RADIUS, PROJECTILE_STUN_TICKS, effect);
+        }
+        let contact = contact(events, &mut self.shot)?;
+        if contact.is_none() && self.age < profile.lifetime_ticks {
+            self.shot.advance();
+            return Ok(());
+        }
+        self.emit(&mut events.world, |fx| {
+            fx.shot(self.ability, self.age as i32, true)
+        })?;
+        if self.ability == Ability::Water {
+            sound(&mut events.world, ServiceCue::RingSplash, 127);
+        }
+        self.finish(&mut events.world);
+        if let Some(Some(actor)) = contact {
+            self.callback(events, Hit::Actor(actor as i16), false)?;
+        }
+        Ok(())
+    }
+
+    fn launch(&mut self, events: &mut EventRuntime, profile: Option<Projectile>) -> Result<()> {
         let world = &mut events.world;
         let actor = &world.actors[&self.source.0];
         let speed = profile.map_or(
@@ -819,7 +806,7 @@ impl Cast {
         };
         self.age = 0;
         if let Some(profile) = profile {
-            self.phase = Phase::Projectile;
+            self.phase = Phase::Projectile(profile);
             sound(world, profile.sound, profile.volume);
             if self.ability == Ability::Fire {
                 world.event_flags.insert(RING_LAUNCH_FLAG);
@@ -953,14 +940,10 @@ impl Cast {
         world: &mut GameWorld,
         resources: &ResourceLibrary,
     ) -> Result<()> {
-        if matches!(self.phase, Phase::Windup | Phase::Done) {
-            return Ok(());
-        }
-        let mut visuals = Visuals::new(&self.shot, &self.operation, world);
         match self.phase {
-            Phase::OrbHeld(_) => visuals.electric(false, self.age, &mut world.random_state),
+            Phase::OrbHeld(_) => self.emit(world, |fx| fx.electric(false, self.age))?,
             Phase::BombBlast(_) if (1..=21).contains(&self.age) => {
-                visuals.bomb(self.age == 1, &mut world.random_state)
+                self.emit(world, |fx| fx.bomb(self.age == 1))?;
             }
             Phase::RadarScan(handle)
             | Phase::RadarFade { handle, .. }
@@ -1043,17 +1026,19 @@ impl Cast {
                     Ability::AnimalCall(CallColor::Blue) => Some([32, 32, 255]),
                     _ => None,
                 };
-                visuals.pulse(color);
+                self.emit(world, |fx| fx.pulse(color))?;
             }
             Phase::EarthquakeColumn if self.age > 0 => {
-                visuals.ground_ring((EARTHQUAKE_COLUMN_TICKS + 1 - self.age) as f32 * 6.);
-                if self.age == EARTHQUAKE_COLUMN_TICKS {
-                    visuals.ground_ripple();
-                }
+                self.emit(world, |fx| {
+                    fx.ground_ring((EARTHQUAKE_COLUMN_TICKS + 1 - self.age) as f32 * 6.);
+                    if self.age == EARTHQUAKE_COLUMN_TICKS {
+                        fx.ground_ripple();
+                    }
+                })?;
             }
             _ => {}
         }
-        visuals.publish(world).map_err(anyhow::Error::msg)
+        Ok(())
     }
     fn play_pose(
         &mut self,

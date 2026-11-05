@@ -1,4 +1,5 @@
 use crate::animation::{Animation, slot};
+use crate::prediction::Fork;
 use std::collections::BTreeMap;
 use symphonia_constants::{MusicControl, MusicId};
 
@@ -112,123 +113,154 @@ pub(crate) enum MotionControl {
     Timed(u32),
 }
 
+// State declarations own both their initial values and their prediction policy.
+// Every field must choose whether to copy, clone, or detach live operations.
+// Unspecified initial values use Default.
+macro_rules! world_state {
+    (@initial) => { Default::default() };
+    (@initial $value:expr) => { $value };
+    (@snapshot $source:expr, $fork:ident, copy) => { $source };
+    (@snapshot $source:expr, $fork:ident, clone) => { $source.clone() };
+    (@snapshot $source:expr, $fork:ident, fork) => { $source.fork($fork) };
+    ($(#[$attr:meta])* pub struct $name:ident {
+        $($(#[$doc:meta])* $vis:vis $field:ident: $ty:ty $(= $value:expr)? => $policy:ident,)*
+    }) => {
+        $(#[$attr])*
+        pub struct $name {
+            $($(#[$doc])* $vis $field: $ty,)*
+        }
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $($field: world_state!(@initial $($value)?),)* }
+            }
+        }
+        impl Fork for $name {
+            fn fork(&self, fork: &mut crate::OperationFork) -> Self {
+                Self { $($field: world_state!(@snapshot self.$field, fork, $policy),)* }
+            }
+        }
+    };
+}
+
+world_state! {
 #[derive(Debug, Clone)]
 pub struct Actor {
     /// A removed actor completes its current presentation before being reclaimed.
-    pub(crate) retiring: bool,
-    pub role: ActorRole,
+    pub(crate) retiring: bool => copy,
+    pub role: ActorRole = ActorRole::Ordinary => copy,
     /// An authored scene object expires with its owning controller.
-    pub(crate) operation: Option<crate::Operation>,
+    pub(crate) operation: Option<crate::Operation> => fork,
     /// Replacing an actor invalidates its retained presentation instance.
-    pub instance: u64,
-    pub(crate) update_order: usize,
-    pub(crate) authored_handle: Option<i32>,
-    pub resource: Option<u32>,
-    pub character: Option<resonance_content::characters::Key>,
-    pub party_member: bool,
-    pub(crate) costume_override: Option<CostumeOverride>,
-    pub native_resource: Option<u32>,
-    pub position: [f32; 3],
-    pub(crate) sampled_field_model: Option<FieldModelSample>,
-    pub(crate) visual_lift: Option<crate::projectile::VisualLift>,
-    pub chain_impulses: BTreeMap<u32, crate::projectile::ChainImpulse>,
-    pub visible: bool,
+    pub instance: u64 => copy,
+    pub(crate) update_order: usize => copy,
+    pub(crate) authored_handle: Option<i32> => copy,
+    pub resource: Option<u32> => copy,
+    pub character: Option<resonance_content::characters::Key> => clone,
+    pub party_member: bool => copy,
+    pub(crate) costume_override: Option<CostumeOverride> => copy,
+    pub native_resource: Option<u32> => copy,
+    pub position: [f32; 3] => copy,
+    pub(crate) sampled_field_model: Option<FieldModelSample> => clone,
+    pub(crate) visual_lift: Option<crate::projectile::VisualLift> => fork,
+    pub chain_impulses: BTreeMap<u32, crate::projectile::ChainImpulse> => fork,
+    pub visible: bool = true => copy,
     /// Earliest tick the model can draw after creation or a scripted field reveal.
-    pub visible_from: u32,
-    pub(crate) first_update_tick: u32,
+    pub visible_from: u32 => copy,
+    pub(crate) first_update_tick: u32 => copy,
     /// A non-rendered scene marker can still own a scenery interaction.
-    pub interaction_anchor: bool,
+    pub interaction_anchor: bool => copy,
     /// Read-only actors use a strict depth test; ordinary actors test and write
     /// depth, including equal-depth fragments. This is presentation state.
-    pub depth_write: bool,
-    pub blend: Option<crate::effect::Blend>,
+    pub depth_write: bool = true => copy,
+    pub blend: Option<crate::effect::Blend> => copy,
     /// Particle emitters can blend independently of the actor model.
-    pub(crate) emitter_blend: Option<crate::effect::Blend>,
-    pub animation: Option<Animation>,
+    pub(crate) emitter_blend: Option<crate::effect::Blend> => copy,
+    pub animation: Option<Animation> => clone,
     /// Independent scenery motion layers, sampled over its base animation.
-    pub scenery_animations: BTreeMap<i8, Animation>,
-    pub scale_percent: [i32; 3],
+    pub scenery_animations: BTreeMap<i8, Animation> => clone,
+    pub scale_percent: [i32; 3] = [100; 3] => copy,
     /// Scale already presented before this update's script edits.
-    pub(crate) rendered_scale: Option<[i32; 3]>,
+    pub(crate) rendered_scale: Option<[i32; 3]> => copy,
     /// Facing already presented before this update's script edits.
-    pub(crate) rendered_heading: Option<f32>,
+    pub(crate) rendered_heading: Option<f32> => copy,
     /// Model pitch and roll retained across script edits and rotation locks.
-    pub(crate) rendered_tilt: Option<[i32; 2]>,
-    pub tilt: [i32; 2],
+    pub(crate) rendered_tilt: Option<[i32; 2]> => copy,
+    pub tilt: [i32; 2] => copy,
     /// Actor properties and emitters retain their color when automatic
     /// lighting replaces the model's tint.
-    pub(crate) script_tint: [u8; 3],
-    pub tint: [u8; 3],
-    pub opacity: u8,
+    pub(crate) script_tint: [u8; 3] = [crate::effect::NEUTRAL_TINT; 3] => copy,
+    pub tint: [u8; 3] = [crate::effect::NEUTRAL_TINT; 3] => copy,
+    pub opacity: u8 = 255 => copy,
     /// Retained native ambient-enable bit; custom lighting updates it from opacity.
-    pub(crate) ambient_modulation: bool,
-    pub heading_lock: u8,
+    pub(crate) ambient_modulation: bool = true => copy,
+    pub heading_lock: u8 => copy,
     /// Relative movement chooses this lock. Stopping or retargeting the actor
     /// leaves it set until a destination is reached or a relative move clears it.
-    pub(crate) movement_rotation_lock: bool,
-    pub interaction_label: i32,
-    pub pushable: bool,
-    pub ring_contact_disabled: bool,
+    pub(crate) movement_rotation_lock: bool => copy,
+    pub interaction_label: i32 = 2 => copy,
+    pub pushable: bool => copy,
+    pub ring_contact_disabled: bool => copy,
     /// Visible scenery may be offset from its pivot and have separate walking barriers.
-    pub ring_bounds: Option<[[f32; 3]; 2]>,
+    pub ring_bounds: Option<[[f32; 3]; 2]> => copy,
     /// Native property 50 also enables footstep sounds; set on the field player.
-    pub interaction_disabled: bool,
+    pub interaction_disabled: bool => copy,
     /// Last contact keyed by animation resource, slot and start tick.
-    pub(crate) footstep_contact: Option<(u32, u16, u32, u32)>,
-    pub(crate) footstep_sound_consumed: bool,
-    pub unlit: bool,
-    pub toon_lighting: Option<u8>,
-    pub draw_layer: i8,
-    pub heading: f32,
-    pub target_heading: f32,
-    pub turn_speed: f32,
-    pub appearance: Appearance,
-    pub(crate) rendered_eye_frame: Option<u8>,
-    pub wings: Option<crate::Wings>,
-    pub cull_outside_view: bool,
+    pub(crate) footstep_contact: Option<(u32, u16, u32, u32)> => copy,
+    pub(crate) footstep_sound_consumed: bool => copy,
+    pub unlit: bool => copy,
+    pub toon_lighting: Option<u8> => copy,
+    pub draw_layer: i8 = 1 => copy,
+    pub heading: f32 => copy,
+    pub target_heading: f32 => copy,
+    pub turn_speed: f32 = 5. => copy,
+    pub appearance: Appearance => clone,
+    pub(crate) rendered_eye_frame: Option<u8> => copy,
+    pub wings: Option<crate::Wings> => clone,
+    pub cull_outside_view: bool = true => copy,
     /// Script overrides are separate from the actor's initial visibility policy.
-    pub(crate) culling_flags: [Option<bool>; 2],
+    pub(crate) culling_flags: [Option<bool>; 2] => copy,
     /// Last actor update's view test; animation and secondary motion share it.
-    pub animation_culled: bool,
-    pub grounded: bool,
+    pub animation_culled: bool => copy,
+    pub grounded: bool = true => copy,
     /// Surface flags published by field navigation before the scripts run.
-    pub ground_attributes: u32,
-    pub collidable: bool,
+    pub ground_attributes: u32 => copy,
+    pub collidable: bool = true => copy,
     /// Script readback; axis-separated contacts already settle without repulsion.
-    pub overlap_repulsion_disabled: bool,
+    pub overlap_repulsion_disabled: bool => copy,
     /// Native contact shape; disabling walking collision does not remove it.
-    pub contact: ActorContact,
+    pub contact: ActorContact = ActorContact::Cylinder => copy,
     /// Touching the player invokes registry (0, -2), enabled by property 20.
-    pub contact_event: bool,
+    pub contact_event: bool => copy,
     /// Enabled by native property 18; separate from the actor's contact cylinder.
-    pub model_collision: Option<std::sync::Arc<resonance_content::field::ModelCollision>>,
+    pub model_collision: Option<std::sync::Arc<resonance_content::field::ModelCollision>> => clone,
     /// Mesh extents used when a movable model has only padded walking barriers.
-    pub model_bounds: Option<[[f32; 3]; 2]>,
+    pub model_bounds: Option<[[f32; 3]; 2]> => copy,
     /// Parent bone's rigid frame; script coordinates remain local to the attachment.
-    pub(crate) collision_parent: Option<resonance_content::animation::Matrix>,
-    pub radius: f32,
-    pub path: crate::autonomy::Path,
-    pub casts_shadow: bool,
-    pub shadow_alpha: u8,
+    pub(crate) collision_parent: Option<resonance_content::animation::Matrix> => copy,
+    pub radius: f32 = Self::DEFAULT_RADIUS => copy,
+    pub path: crate::autonomy::Path => clone,
+    pub casts_shadow: bool = true => copy,
+    pub shadow_alpha: u8 = 64 => copy,
     /// Last resolved field light, shared by rendering and native color queries.
-    pub light: Option<crate::effect::CharacterLight>,
-    pub ambient_sound: Option<crate::AmbientSound>,
-    pub enemy: Option<Enemy>,
-    pub(crate) enemy_source: Option<crate::enemy_source::EnemySource>,
-    pub(crate) emitter: Option<crate::emitter::Emitter>,
-    pub ring_station: bool,
-    pub attachment: Option<Attachment>,
-    pub(crate) attachment_uses_model_axes: bool,
+    pub light: Option<crate::effect::CharacterLight> => clone,
+    pub ambient_sound: Option<crate::AmbientSound> => clone,
+    pub enemy: Option<Enemy> => clone,
+    pub(crate) enemy_source: Option<crate::enemy_source::EnemySource> => clone,
+    pub(crate) emitter: Option<crate::emitter::Emitter> => clone,
+    pub ring_station: bool => copy,
+    pub attachment: Option<Attachment> => clone,
+    pub(crate) attachment_uses_model_axes: bool => copy,
     /// Native equipment choreography and its actual owner survive detached throws.
-    pub field_weapon: Option<FieldWeapon>,
-    pub field_weapon_owner: Option<resonance_content::characters::Key>,
-    pub motion: Option<ActorMotion>,
-    pub(crate) motion_control: MotionControl,
+    pub field_weapon: Option<FieldWeapon> => copy,
+    pub field_weapon_owner: Option<resonance_content::characters::Key> => clone,
+    pub motion: Option<ActorMotion> => clone,
+    pub(crate) motion_control: MotionControl = MotionControl::Scenario => copy,
     /// Native movement rate remains readable after a scripted destination ends.
-    pub(crate) movement_speed: f32,
-    pub autonomy: Option<crate::Autonomy>,
-    pub scripted_animation: bool,
-    pub idle_animation: u16,
+    pub(crate) movement_speed: f32 => copy,
+    pub autonomy: Option<crate::Autonomy> => clone,
+    pub scripted_animation: bool => copy,
+    pub idle_animation: u16 = slot::IDLE => copy,
+}
 }
 
 pub const ACTOR_CONTACT_HEIGHT: f32 = 150.;
@@ -239,6 +271,7 @@ pub enum ActorContact {
     Cylinder,
 }
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Enemy {
     pub event: u16,
     pub behavior: u8,
@@ -250,7 +283,7 @@ pub struct Enemy {
     pub sight_distance: f32,
     /// Result of the field's most recent native sight query (property 49).
     pub alerted: bool,
-    pub event_parameters: [symphonia_script_vm::NativeValue; 2],
+    pub event_parameters: [symphonia_script::vm::NativeValue; 2],
     /// Ring/script stun timer (property 54); negatives pause indefinitely.
     pub pause_ticks: i16,
     pub pause_outside_view: bool,
@@ -590,96 +623,15 @@ impl Actor {
     }
 
     pub fn new(resource: u32, position: [f32; 3]) -> Self {
-        Self::with_model(Some(resource), position)
+        Self {
+            resource: Some(resource),
+            ..Self::empty(position)
+        }
     }
     pub fn empty(position: [f32; 3]) -> Self {
-        Self::with_model(None, position)
-    }
-    fn with_model(resource: Option<u32>, position: [f32; 3]) -> Self {
         Self {
-            role: ActorRole::Ordinary,
-            operation: None,
-            instance: 0,
-            authored_handle: None,
-            resource,
-            character: None,
-            party_member: false,
-            costume_override: None,
-            native_resource: None,
             position,
-            sampled_field_model: None,
-            visual_lift: None,
-            chain_impulses: BTreeMap::new(),
-            visible: true,
-            visible_from: 0,
-            first_update_tick: 0,
-            update_order: 0,
-            interaction_anchor: false,
-            depth_write: true,
-            blend: None,
-            emitter_blend: None,
-            animation: None,
-            scenery_animations: BTreeMap::new(),
-            scale_percent: [100; 3],
-            rendered_scale: None,
-            rendered_heading: None,
-            rendered_tilt: None,
-            tilt: [0; 2],
-            tint: [crate::effect::NEUTRAL_TINT; 3],
-            script_tint: [crate::effect::NEUTRAL_TINT; 3],
-            opacity: 255,
-            ambient_modulation: true,
-            heading_lock: 0,
-            movement_rotation_lock: false,
-            interaction_label: 2,
-            pushable: false,
-            ring_contact_disabled: false,
-            ring_bounds: None,
-            interaction_disabled: false,
-            footstep_contact: None,
-            footstep_sound_consumed: false,
-            unlit: false,
-            toon_lighting: None,
-            draw_layer: 1,
-            heading: 0.,
-            target_heading: 0.,
-            turn_speed: 5.,
-            appearance: Appearance::default(),
-            rendered_eye_frame: None,
-            wings: None,
-            retiring: false,
-            cull_outside_view: true,
-            culling_flags: [None; 2],
-            animation_culled: false,
-            grounded: true,
-            ground_attributes: 0,
-            collidable: true,
-            overlap_repulsion_disabled: false,
-            contact: ActorContact::Cylinder,
-            contact_event: false,
-            model_collision: None,
-            model_bounds: None,
-            collision_parent: None,
-            radius: Self::DEFAULT_RADIUS,
-            path: Default::default(),
-            casts_shadow: true,
-            shadow_alpha: 64,
-            light: None,
-            ambient_sound: None,
-            enemy: None,
-            enemy_source: None,
-            emitter: None,
-            ring_station: false,
-            attachment: None,
-            attachment_uses_model_axes: false,
-            field_weapon: None,
-            field_weapon_owner: None,
-            motion: None,
-            motion_control: MotionControl::Scenario,
-            movement_speed: 0.,
-            autonomy: None,
-            scripted_animation: false,
-            idle_animation: slot::IDLE,
+            ..Self::default()
         }
     }
     pub fn face(&mut self, heading: f32) {
@@ -1081,128 +1033,129 @@ pub struct CameraTrack {
     pub(crate) target_actor: i32,
     pub(crate) target_offset: [f32; 3],
 }
-#[derive(Default)]
+world_state! {
 pub struct GameWorld {
     /// Distinct nonfatal lookup failures, retained for diagnostics and logged once.
-    pub warnings: std::collections::BTreeSet<String>,
-    pub(crate) authored_actors: BTreeMap<i32, i32>,
-    pub(crate) ring: crate::ring::Controller,
-    pub(crate) fog_effects: BTreeMap<i32, crate::camera::FogEffect>,
-    pub tick: u32,
+    pub warnings: std::collections::BTreeSet<String> => clone,
+    pub(crate) authored_actors: BTreeMap<i32, i32> => clone,
+    pub(crate) ring: crate::ring::Controller => fork,
+    pub(crate) fog_effects: BTreeMap<i32, crate::camera::FogEffect> => fork,
+    pub tick: u32 => copy,
     /// Published by the scene owner; includes time spent in menus and movies.
-    pub played_ticks: u64,
-    pub reset_play_time: bool,
-    pub effect_tick: u32,
+    pub played_ticks: u64 => copy,
+    pub reset_play_time: bool => copy,
+    pub effect_tick: u32 => copy,
     /// The owning scene's map, also available to its nested skit scripts.
-    pub current_field: Option<resonance_content::field::document::Key>,
-    pub ring_scenery: resonance_content::field::RingScenery,
+    pub current_field: Option<resonance_content::field::document::Key> => clone,
+    pub ring_scenery: resonance_content::field::RingScenery => copy,
     /// Debug sessions are disabled for ordinary starts and New Game Plus.
-    pub debug_session: bool,
-    pub skit: Option<crate::skit::Scene>,
-    pub skit_request: Option<crate::skit::Request>,
-    pub menu_request: Option<crate::menu::Request>,
-    pub screen_request: Option<crate::session_screen::Request>,
-    pub actors: BTreeMap<i32, Actor>,
+    pub debug_session: bool => copy,
+    pub skit: Option<crate::skit::Scene> => clone,
+    pub skit_request: Option<crate::skit::Request> => fork,
+    pub menu_request: Option<crate::menu::Request> => fork,
+    pub screen_request: Option<crate::session_screen::Request> => fork,
+    pub actors: BTreeMap<i32, Actor> => fork,
     /// Model instances retained across script edits until the next field model update.
-    pub(crate) retained_field_models: BTreeMap<i32, Actor>,
+    pub(crate) retained_field_models: BTreeMap<i32, Actor> => fork,
     /// Incoming instances as configured on the update that still displayed their predecessors.
-    pub(crate) field_model_starts: BTreeMap<i32, FieldModelStart>,
-    pub(crate) sampled_angel_progress: Option<i32>,
-    pub(crate) duplicate_actors: BTreeMap<i32, i32>,
-    pub(crate) automatic_wings: Option<(u64, u64)>,
-    pub(crate) actor_order: Vec<i32>,
-    pub(crate) next_actor_instance: u64,
-    pub camera: Option<CameraTrack>,
-    pub fade: Option<Fade>,
-    pub scene_dissolve: Option<SceneDissolve>,
+    pub(crate) field_model_starts: BTreeMap<i32, FieldModelStart> => clone,
+    pub(crate) sampled_angel_progress: Option<i32> => copy,
+    pub(crate) duplicate_actors: BTreeMap<i32, i32> => clone,
+    pub(crate) automatic_wings: Option<(u64, u64)> => copy,
+    pub(crate) actor_order: Vec<i32> => clone,
+    pub(crate) next_actor_instance: u64 => copy,
+    pub camera: Option<CameraTrack> => clone,
+    pub fade: Option<Fade> => clone,
+    pub scene_dissolve: Option<SceneDissolve> => clone,
     /// Nonzero applies the field's monochrome flashback treatment and border.
-    pub frame_feedback: u8,
+    pub frame_feedback: u8 => copy,
     /// Nonzero skips distant unattached model-contact candidates; reset per field.
-    pub model_contact_distance_cull: i8,
-    pub next_transition_white: Option<bool>,
-    pub overlays: BTreeMap<i32, Overlay>,
-    pub effect_settings: BTreeMap<(i32, i32), [i32; 3]>,
-    pub character_lights: BTreeMap<i32, crate::effect::CharacterLight>,
-    pub texture_bindings: BTreeMap<i32, i32>,
-    pub texture_animation_enabled: bool,
+    pub model_contact_distance_cull: i8 => copy,
+    pub next_transition_white: Option<bool> => copy,
+    pub overlays: BTreeMap<i32, Overlay> => clone,
+    pub effect_settings: BTreeMap<(i32, i32), [i32; 3]> => clone,
+    pub character_lights: BTreeMap<i32, crate::effect::CharacterLight> => clone,
+    pub texture_bindings: BTreeMap<i32, i32> => clone,
+    pub texture_animation_enabled: bool => copy,
     /// Texture clock, held while texture animation is disabled.
-    pub texture_animation_tick: u64,
+    pub texture_animation_tick: u64 => copy,
     /// Running clock sampled by the last enabled field texture callback.
-    pub texture_animation_effect_tick: u32,
-    pub texture_animation_states: Vec<resonance_content::field::TextureAnimationState>,
-    pub environment_wind: BTreeMap<u32, [f32; 3]>,
+    pub texture_animation_effect_tick: u32 => copy,
+    pub texture_animation_states: Vec<resonance_content::field::TextureAnimationState> => clone,
+    pub environment_wind: BTreeMap<u32, [f32; 3]> => clone,
     /// Two enlarged framebuffer copies, selected by their native depth test.
     /// Zero disables a pass; values are orthographic screen depths.
-    pub screen_copy_depth: [f32; 2],
-    pub dialogue: BTreeMap<u8, crate::dialogue::Dialogue>,
-    pub choices: BTreeMap<u8, crate::dialogue::Choice>,
-    pub party: Option<crate::party::Party>,
-    pub field_transition: Option<FieldTransition>,
-    pub world_transition: Option<WorldTransition>,
-    pub(crate) field_exit: Option<crate::field_exit::DoorExit>,
-    pub preload_field: Option<resonance_content::field::document::Key>,
-    pub movie: Option<crate::dialogue::Movie>,
+    pub screen_copy_depth: [f32; 2] => copy,
+    pub dialogue: BTreeMap<u8, crate::dialogue::Dialogue> => fork,
+    pub choices: BTreeMap<u8, crate::dialogue::Choice> => fork,
+    pub party: Option<crate::party::Party> => clone,
+    pub field_transition: Option<FieldTransition> => fork,
+    pub world_transition: Option<WorldTransition> => fork,
+    pub(crate) field_exit: Option<crate::field_exit::DoorExit> => fork,
+    pub preload_field: Option<resonance_content::field::document::Key> => clone,
+    pub movie: Option<crate::dialogue::Movie> => fork,
     /// Spoken dialogue duration is supplied by the game audio adapter.
-    pub voice: Option<VoicePlayback>,
-    pub voice_durations: std::sync::Arc<BTreeMap<u32, u32>>,
-    pub voice_key_durations: std::sync::Arc<BTreeMap<resonance_content::sound::Key, u32>>,
-    pub field_camera: Option<crate::camera::CameraRig>,
+    pub voice: Option<VoicePlayback> => fork,
+    pub voice_durations: std::sync::Arc<BTreeMap<u32, u32>> => clone,
+    pub voice_key_durations: std::sync::Arc<BTreeMap<resonance_content::sound::Key, u32>> => clone,
+    pub field_camera: Option<crate::camera::CameraRig> => clone,
     /// Present only in the encounter-owned event runtime.
-    pub battle_event: Option<crate::battle_event::State>,
-    pub input_enabled: bool,
-    pub menu_disabled: bool,
-    pub input: crate::input::Input,
+    pub battle_event: Option<crate::battle_event::State> => clone,
+    pub input_enabled: bool => copy,
+    pub menu_disabled: bool => copy,
+    pub input: crate::input::Input => copy,
     /// Native event pause, independent of an authored task's input ownership.
-    pub mapped_input_disabled: bool,
-    pub(crate) mapped_input_foreground: Option<i32>,
-    pub controlled_actor: i32,
+    pub mapped_input_disabled: bool => copy,
+    pub(crate) mapped_input_foreground: Option<i32> => copy,
+    pub controlled_actor: i32 => copy,
     /// Block retained by the player's grab action, independent of script targets.
-    pub grabbed_block: Option<i32>,
-    pub player_size: PlayerSize,
-    pub event_flags: std::collections::BTreeSet<u16>,
-    pub script_state: symphonia_script::authored::ScriptState,
-    pub event_records: BTreeMap<u8, EventRecord>,
+    pub grabbed_block: Option<i32> => copy,
+    pub player_size: PlayerSize => copy,
+    pub event_flags: std::collections::BTreeSet<u16> => clone,
+    pub script_state: symphonia_script::authored::ScriptState => clone,
+    pub event_records: BTreeMap<u8, EventRecord> => clone,
     /// Optional Unix time supplied by a replay; live events use the system clock.
-    pub calendar_time: Option<i64>,
-    pub triggers: Vec<Trigger>,
-    pub save_points: Vec<SavePoint>,
-    pub treasures: Vec<TreasureChest>,
-    pub(crate) treasure_models: [Option<ActorModel>; 2],
+    pub calendar_time: Option<i64> => copy,
+    pub triggers: Vec<Trigger> => clone,
+    pub save_points: Vec<SavePoint> => clone,
+    pub treasures: Vec<TreasureChest> => clone,
+    pub(crate) treasure_models: [Option<ActorModel>; 2] => copy,
     /// Search distance for automatic scenery-door interactions; absent uses 250.
-    pub door_interaction_radius: Option<f32>,
+    pub door_interaction_radius: Option<f32> => copy,
     /// Explicit scenery door for scripted exits, independent of proximity.
-    pub exit_door: Option<u16>,
-    pub audio_commands: Vec<AudioCommand>,
-    pub rumble: Option<crate::rumble::Rumble>,
-    pub(crate) ambient_voices: [Option<crate::ambient::Voice>; 2],
-    pub voice_banks: [Option<u16>; 2],
+    pub exit_door: Option<u16> => copy,
+    pub audio_commands: Vec<AudioCommand> => clone,
+    pub rumble: Option<crate::rumble::Rumble> => copy,
+    pub(crate) ambient_voices: [Option<crate::ambient::Voice>; 2] => clone,
+    pub voice_banks: [Option<u16>; 2] => copy,
     /// Independent emote instances in first-free draw-slot order. Script IDs may repeat.
-    pub emotes: BTreeMap<usize, Emote>,
-    pub damage_numbers: crate::field_damage::DamageNumbers,
-    pub paralysis: Option<crate::effect::Paralysis>,
-    pub billboards: BTreeMap<i32, crate::effect::BillboardEffect>,
-    pub(crate) station_transfers: Vec<crate::effect::station::Transfer>,
-    pub(crate) effect_changes: Vec<(i32, u32, crate::effect::property::Change)>,
-    pub(crate) particles_before_update: i32,
-    pub effect_palette: crate::effect::Palette,
-    pub effect_textures: BTreeMap<u8, (u32, u8)>,
-    pub model_particles: BTreeMap<i32, crate::model_particle::ModelParticle>,
-    pub refractions: BTreeMap<i32, crate::effect::RefractionPulse>,
-    pub random_state: u32,
-    pub gameplay_random: crate::GameplayRandom,
-    pub battle_request: Option<crate::battle::Request>,
+    pub emotes: BTreeMap<usize, Emote> => clone,
+    pub damage_numbers: crate::field_damage::DamageNumbers => clone,
+    pub paralysis: Option<crate::effect::Paralysis> => copy,
+    pub billboards: BTreeMap<i32, crate::effect::BillboardEffect> => fork,
+    pub(crate) station_transfers: Vec<crate::effect::station::Transfer> => fork,
+    pub(crate) effect_changes: Vec<(i32, u32, crate::effect::property::Change)> => clone,
+    pub(crate) particles_before_update: i32 => copy,
+    pub effect_palette: crate::effect::Palette => clone,
+    pub effect_textures: BTreeMap<u8, (u32, u8)> => clone,
+    pub model_particles: BTreeMap<i32, crate::model_particle::ModelParticle> => fork,
+    pub refractions: BTreeMap<i32, crate::effect::RefractionPulse> => fork,
+    pub random_state: u32 => copy,
+    pub gameplay_random: crate::GameplayRandom => copy,
+    pub battle_request: Option<crate::battle::Request> => fork,
     /// Brief contact/movement grace after battle; independent of ring stun and tint.
-    pub(crate) enemy_encounter_cooldown: u8,
-    pub(crate) restore_battle_music: bool,
-    pub(crate) loaded_resources: BTreeMap<i32, (crate::ResourceKind, u32)>,
-    pub resource_requests: Vec<crate::ResourceRequest>,
-    pub(crate) operations: crate::operation::OperationScope,
-    pub(crate) next_particle: i32,
+    pub(crate) enemy_encounter_cooldown: u8 => copy,
+    pub(crate) restore_battle_music: bool => copy,
+    pub(crate) loaded_resources: BTreeMap<i32, (crate::ResourceKind, u32)> => clone,
+    pub resource_requests: Vec<crate::ResourceRequest> => fork,
+    pub(crate) operations: crate::operation::OperationScope => fork,
+    pub(crate) next_particle: i32 => copy,
+}
 }
 
 #[derive(Debug, Clone)]
 pub struct VoicePlayback {
-    pub resource: symphonia_script_vm::NativeValue,
+    pub resource: symphonia_script::vm::NativeValue,
     /// Live dialogue reports playback completion. Silent playback uses the clip clock.
     pub completion: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Unprepared dynamic voices receive their clock before the next simulation update.
@@ -1675,8 +1628,8 @@ pub enum TreasureId {
 }
 
 impl TreasureId {
-    pub(crate) fn from_argument(value: &symphonia_script_vm::NativeValue) -> Result<Self, String> {
-        use symphonia_script_vm::NativeValue;
+    pub(crate) fn from_argument(value: &symphonia_script::vm::NativeValue) -> Result<Self, String> {
+        use symphonia_script::vm::NativeValue;
         match value {
             NativeValue::Scalar(id) if (0..1024).contains(id) => Ok(Self::Original(*id as u16)),
             NativeValue::Asset(flag) => Ok(Self::Named(flag.key.clone())),
@@ -1717,7 +1670,7 @@ impl TreasureReward {
         Ok(match value.checked_sub(1024) {
             Some(amount) => Self::Gald(amount),
             None => Self::Item(
-                resources.item(&symphonia_script_vm::NativeValue::Scalar(i32::from(value)))?,
+                resources.item(&symphonia_script::vm::NativeValue::Scalar(i32::from(value)))?,
             ),
         })
     }
@@ -1856,6 +1809,19 @@ impl GameWorld {
                 );
             }
         }
+        self.actors.retain(|_, actor| {
+            if actor.retiring {
+                return false;
+            }
+            actor.sampled_field_model = None;
+            actor.rendered_eye_frame = None;
+            actor.rendered_scale = None;
+            actor.rendered_heading = None;
+            if !actor.rotation_locked() {
+                actor.rendered_tilt = None;
+            }
+            true
+        });
     }
 
     /// Animation setup to sample when binding a replacement actor's new skeleton.

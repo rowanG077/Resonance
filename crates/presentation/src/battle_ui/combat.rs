@@ -39,7 +39,7 @@ impl Hud {
             .chain(&mut self.marker_layers)
             .chain(&mut self.roster_marker_layers)
         {
-            if layer.is_some_and(|index| images.contains(&self.layers[index].definition.image)) {
+            if layer.is_some_and(|index| images.contains(&self.layers[index].image)) {
                 *layer = None;
             }
         }
@@ -49,25 +49,22 @@ impl Hud {
         art: &Art,
         enemies: &[EnemyHud],
         stack_enemies: bool,
-        palette: &Palette,
-        materials: &mut Assets<Surface>,
-        mut load: impl FnMut(&resonance_content::font::UiTexture, bool, bool) -> Handle<Image>,
+        palette: &mut Palette,
     ) -> Result<Self> {
         art.font.validate_text("0123456789.%")?;
         let mut layers = vec![
-            palette.font.clone().at(Depth::Enemies).offset_depth(1.),
-            palette.solid.clone().at(Depth::Combo),
-            palette.font.clone().at(Depth::Combo).offset_depth(1.),
-            palette.font.clone().at(Depth::TechnicalSmash),
-            palette.solid.clone().at(Depth::Meters),
-            palette.font.clone().at(Depth::Meters).offset_depth(4.),
+            palette.font.at(Depth::Enemies, 1.),
+            palette.solid.at(Depth::Combo, 0.),
+            palette.font.at(Depth::Combo, 1.),
+            palette.font.at(Depth::TechnicalSmash, 0.),
+            palette.solid.at(Depth::Meters, 0.),
+            palette.font.at(Depth::Meters, 4.),
         ];
         for (index, texture) in std::iter::once(&art.feedback.unison_frame)
             .chain(&art.feedback.escape)
             .enumerate()
         {
-            let image = load(&texture.texture, false, true);
-            let mut definition = LayerDefinition::hud(image, texture, Depth::Meters);
+            let mut definition = palette.hud(texture, Depth::Meters, true);
             definition.depth += [1., 2., 3., 1.][index];
             layers.push(definition);
         }
@@ -82,39 +79,34 @@ impl Hud {
             if layer.is_none()
                 && let Some(icon) = &enemy.icon
             {
-                let image = load(&icon.texture, false, false);
                 *layer = Some(layers.len());
-                layers.push(icon.layer(image, Depth::Enemies));
+                layers.push(
+                    palette
+                        .texture(&icon.texture, Depth::Enemies, false, false)
+                        .nearest(),
+                );
             }
         }
         let mut marker_layers = [None; markers::COUNT];
         let mut roster_marker_layers = [None; TARGET_ORNAMENTS];
         for (index, (slot, texture)) in marker_layers.iter_mut().zip(art.targets.iter()).enumerate()
         {
-            let image = load(&texture.texture, false, false);
+            let target = palette.hud(texture, Depth::Labels, false);
             *slot = Some(layers.len());
-            let mut definition = LayerDefinition::hud(image, texture, Depth::Labels);
-            definition.depth += index as f32;
-            layers.push(definition.clone());
+            layers.push(target.at(Depth::Labels, index as f32));
             roster_marker_layers[index] = Some(layers.len());
-            let mut roster = definition.at(Depth::Enemies);
-            roster.depth += 2. + index as f32;
-            layers.push(roster);
+            layers.push(target.at(Depth::Enemies, 2. + index as f32));
         }
         marker_layers[markers::LABELS] = Some(layers.len());
-        let mut labels = palette.font.clone().at(Depth::Labels);
-        labels.depth += markers::LABELS as f32;
-        layers.push(labels);
+        layers.push(palette.font.at(Depth::Labels, markers::LABELS as f32));
         marker_layers[markers::PARALYSIS] = Some(layers.len());
-        let mut paralysis = LayerDefinition::hud(
-            load(&art.stun.texture, false, true),
-            &art.stun,
-            Depth::Labels,
+        layers.push(
+            palette
+                .hud(&art.stun, Depth::Labels, true)
+                .offset_depth(markers::PARALYSIS as f32),
         );
-        paralysis.depth += markers::PARALYSIS as f32;
-        layers.push(paralysis);
         Ok(Self {
-            layers: palette.layers(layers, materials),
+            layers,
             enemies: enemies.to_vec(),
             stack_enemies,
             icon_layers,
@@ -404,9 +396,7 @@ impl Artwork {
         time: HudTime,
         commands: &mut Commands,
     ) -> Result<()> {
-        let mut batches: Vec<_> = (0..self.combat.layers.len())
-            .map(|_| Batch::default())
-            .collect();
+        let mut batches = layers::begin(&mut self.combat.layers);
         self.combat.draw(
             frame,
             &self.art,
@@ -415,26 +405,54 @@ impl Artwork {
             marker_anchors,
             time,
         )?;
-        for (layer, batch) in self.combat.layers.iter_mut().zip(batches) {
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        layers::upload(&mut self.combat.layers, batches, commands)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_battle::Cue;
+
+    fn sample<const N: usize>(
+        hud: &mut Artwork,
+        frame: &BattleFrame,
+        feedback: f32,
+        layers: [usize; N],
+    ) -> Result<[Batch; N]> {
+        let mut batches = vec![Batch::default(); hud.combat.layers.len()];
+        let time = HudTime {
+            feedback,
+            ..Default::default()
+        };
+        hud.combat
+            .draw(frame, &hud.art, &mut batches, None, &[], time)?;
+        Ok(layers.map(|i| std::mem::take(&mut batches[i])))
+    }
+
+    fn enemy(index: usize, group: u8) -> EnemyHud {
+        EnemyHud {
+            actor: ActorId::from_index(index).unwrap(),
+            group,
+            name: String::new(),
+            icon: None,
+        }
+    }
+
+    fn combo(actor: ActorId, hits: i32, damage: i32) -> Cue {
+        Cue::Combo {
+            actor,
+            hits,
+            damage,
+        }
+    }
 
     #[test]
     #[ignore = "requires current HUD assets; CPU layer composition only"]
     fn feedback_layers_preserve_draw_order_in_the_same_frame() -> Result<()> {
         let (mut hud, _, _app) = test_artwork()?;
 
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        let mut enemy = frame.actors[0].clone();
-        enemy.side = Side::Enemy;
-        frame.actors.push(enemy);
+        let mut frame = fixtures::frame(1, 1);
         frame.cues.push(resonance_battle::Cue::TechnicalSmash {
             bonuses: resonance_battle::TechnicalSmash::default(),
             total_percent: 5,
@@ -442,59 +460,25 @@ mod tests {
         hud.combat.advance(&frame, 0)?;
         frame.cues.clear();
         hud.combat.advance(&frame, 16)?;
-        let mut batches = vec![Batch::default(); hud.combat.layers.len()];
-        hud.combat.draw(
-            &frame,
-            &hud.art,
-            &mut batches,
-            None,
-            &[],
-            HudTime::default(),
-        )?;
-        assert!(
-            batches[TECHNICAL_SMASH]
-                .colors
-                .iter()
-                .any(|color| color[3] > 0.)
-        );
-        assert!(batches[COMBO_TEXT].indices.is_empty());
-        let smash_depth = hud.combat.layers[TECHNICAL_SMASH].definition.depth;
+        let [smash, combo] = sample(&mut hud, &frame, 0., [TECHNICAL_SMASH, COMBO_TEXT])?;
+        assert!(smash.colors.iter().any(|color| color[3] > 0.));
+        assert!(combo.is_empty());
+        let smash_depth = hud.combat.layers[TECHNICAL_SMASH].depth;
         assert!(smash_depth > Depth::Results.value());
 
-        let mut world = World::new();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        hud.prepare(
-            &mut Commands::new(&mut queue, &world),
-            crate::Resolution::default(),
-        );
-        queue.apply(&mut world);
+        let mut world = hud.prepare_world();
+
         let cover = resonance_battle::TransitionFrame {
             color: [255; 3],
             alpha: 255,
             wipe: None,
         };
         for victory_fade in [false, true, false] {
-            hud.render_transition(
-                Some(&cover),
-                victory_fade,
-                0,
-                None,
-                &mut Commands::new(&mut queue, &world),
-            )?;
-            queue.apply(&mut world);
-            let entity = hud.ui.transition.rendered.as_ref().unwrap().entity;
-            let depth = world
-                .get::<GlobalTransform>(entity)
-                .unwrap()
-                .translation()
-                .z;
+            hud.render_transition(Some(&cover), victory_fade, 0, None, &mut world.commands())?;
+            world.flush();
+            let depth = hud.ui.transition.depth(&world);
             assert_eq!(depth < smash_depth, victory_fade);
-            assert!(
-                hud.ui
-                    .results
-                    .iter()
-                    .all(|layer| layer.definition.depth < depth)
-            );
+            assert!(hud.ui.results.iter().all(|layer| layer.depth < depth));
         }
         let party = PartyHudInput {
             characters: &fixtures::party_keys(&hud, &[Character::Lloyd])?,
@@ -504,16 +488,11 @@ mod tests {
         // Depth must update in the same frame, without transform propagation.
         for actor in [0, 1, 0] {
             hud.notice_request(ActorId::from_index(actor)?, "Fire Ball", 90, &frame)?;
-            hud.render_notices(&frame, party, 0., &mut Commands::new(&mut queue, &world))?;
-            queue.apply(&mut world);
+            hud.render_notices(&frame, party, 0., &mut world.commands())?;
+            world.flush();
             for layer in &hud.ui.notice {
-                let entity = layer.rendered.as_ref().unwrap().entity;
-                let global = world
-                    .get::<GlobalTransform>(entity)
-                    .unwrap()
-                    .translation()
-                    .z;
-                assert_eq!(global, layer.definition.depth);
+                let global = layer.depth(&world);
+                assert_eq!(global, layer.depth);
                 assert!(smash_depth > global);
             }
         }
@@ -524,16 +503,10 @@ mod tests {
     fn combined_enemy_portraits_count_survivors_and_follow_individual_targets() -> Result<()> {
         use resonance_battle::{ActorAvailability, ActorId};
 
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        frame.actors = vec![frame.actors[0].clone(); 14];
+        let mut frame = fixtures::frame(14, 0);
         // Interleave two enemy types, as when their formations are combined.
         let enemies = (0..14)
-            .map(|actor| EnemyHud {
-                actor: ActorId::from_index(actor).unwrap(),
-                group: u8::from(actor % 7 == 1),
-                name: String::new(),
-                icon: None,
-            })
+            .map(|actor| enemy(actor, u8::from(actor % 7 == 1)))
             .collect::<Vec<_>>();
         let selected = Some(ActorId::from_index(13)?);
         let roster = |frame: &BattleFrame| {
@@ -562,22 +535,16 @@ mod tests {
     #[test]
     #[ignore = "requires current HUD assets; CPU feedback integration only"]
     fn feedback_draws_replaces_holds_and_expires() -> Result<()> {
-        use resonance_battle::{ActorId, Affinity, BattleResult, Cue};
+        use resonance_battle::{Affinity, BattleResult};
         use resonance_game::battle::lifecycle::Request;
 
         let (mut hud, _, _app) = test_artwork()?;
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        let mut enemy = frame.actors[0].clone();
-        enemy.side = Side::Enemy;
-        frame.actors.extend([enemy.clone(), enemy]);
-        frame.targets = vec![None; frame.actors.len()];
+        let mut frame = fixtures::frame(1, 2);
         frame.camera = None;
         hud.combat.enemies = (1..=2)
-            .map(|actor| EnemyHud {
-                actor: ActorId::from_index(actor).unwrap(),
-                group: 0,
-                name: format!("Slime {actor} %s"),
-                icon: None,
+            .map(|i| EnemyHud {
+                name: format!("Slime {i} %s"),
+                ..enemy(i, 0)
             })
             .collect();
         hud.combat.icon_layers = vec![None];
@@ -586,76 +553,36 @@ mod tests {
             queued_techniques: &[false],
             names: &[Some("R%s")],
         };
-        let combos = |hud: &mut Artwork, frame: &BattleFrame, fraction| -> Result<[Batch; 2]> {
-            let mut batches = (0..hud.combat.layers.len())
-                .map(|_| Batch::default())
-                .collect::<Vec<_>>();
-            hud.combat.draw(
-                frame,
-                &hud.art,
-                &mut batches,
-                None,
-                &[],
-                HudTime {
-                    feedback: fraction,
-                    ..Default::default()
-                },
-            )?;
-            Ok([
-                std::mem::take(&mut batches[COMBO_PANEL]),
-                std::mem::take(&mut batches[COMBO_TEXT]),
-            ])
+        let combos = |hud: &mut Artwork, frame: &BattleFrame, t| {
+            sample(hud, frame, t, [COMBO_PANEL, COMBO_TEXT])
         };
-        hud.item_notice_request(ActorId::from_index(0)?, 1, 12, &frame)?;
+        let hero = ActorId::from_index(0)?;
+        let enemy = ActorId::from_index(1)?;
+        hud.item_notice_request(hero, 1, 12, &frame)?;
         assert_eq!(
             hud.party_notice_text(),
             Some(hud.menu_data.item_ui_text(1)?.name.as_str())
         );
-        hud.notice_request(ActorId::from_index(0)?, "Indignation Judgment", 12, &frame)?;
-        hud.notice_request(ActorId::from_index(1)?, "Enemy action", 12, &frame)?;
-        frame.cues = vec![
-            Cue::Combo {
-                actor: ActorId::from_index(1)?,
-                hits: 3,
-                damage: 27,
-            },
-            Cue::Combo {
-                actor: ActorId::from_index(0)?,
-                hits: 2,
-                damage: 10,
-            },
-        ];
+        hud.notice_request(hero, "Indignation Judgment", 12, &frame)?;
+        hud.notice_request(enemy, "Enemy action", 12, &frame)?;
+        frame.cues = vec![combo(enemy, 3, 27), combo(hero, 2, 10)];
         hud.advance(&frame, true)?;
         let notices = hud.draw_notices(&frame, party, 0.)?;
         let first = combos(&mut hud, &frame, 0.)?;
-        assert!(notices.iter().any(|b| !b.indices.is_empty()));
-        assert!(
-            notices
-                .iter()
-                .flat_map(|b| &b.positions)
-                .all(|p| (-320. ..=320.).contains(&p[0]) && (109. ..=240.).contains(&p[1]))
-        );
+        assert!(!fixtures::blank(&notices));
+        fixtures::assert_bounds(&notices, [-320., 109., 320., 240.]);
         assert_eq!(
             first[0].positions.len(),
             8,
             "both corners have a hit-count strip"
         );
-        assert!(!first[1].indices.is_empty());
-        assert!(
-            first
-                .iter()
-                .flat_map(|b| &b.positions)
-                .all(|p| (-320. ..=320.).contains(&p[0]) && (128. ..=232.).contains(&p[1]))
-        );
+        assert!(!first[1].is_empty());
+        fixtures::assert_bounds(&first, [-320., 128., 320., 232.]);
         assert!(
             combos(&mut hud, &frame, 0.)? == first,
             "drawing consumes no time"
         );
-        frame.cues = vec![Cue::Combo {
-            actor: ActorId::from_index(1)?,
-            hits: 12,
-            damage: 140,
-        }];
+        frame.cues = vec![combo(enemy, 12, 140)];
         hud.advance(&frame, true)?;
         frame.cues.clear();
         let replaced = combos(&mut hud, &frame, 0.)?;
@@ -663,9 +590,7 @@ mod tests {
             first != replaced,
             "the count and its strip expand for another digit"
         );
-        for _ in 0..100 {
-            hud.advance(&frame, true)?;
-        }
+        hud.advance_ticks(&frame, 100, true)?;
         assert!(hud.draw_notices(&frame, party, 0.)? == notices);
         assert!(combos(&mut hud, &frame, 0.)? == replaced);
         hud.advance(&frame, false)?; // Completed damage starts travelling from the victim.
@@ -677,57 +602,37 @@ mod tests {
         let x = |batches: &[Batch; 2]| batches[1].positions.last().unwrap()[0];
         assert_ne!(x(&start), x(&next));
         assert!((x(&middle) - (x(&start) + x(&next)) * 0.5).abs() < 0.001);
-        for _ in 2..12 {
-            hud.advance(&frame, false)?;
-        }
+        hud.advance_ticks(&frame, 10, false)?;
         let entered = hud.draw_notices(&frame, party, 0.)?;
         assert!(
             entered != notices,
             "notices fade in while the battle advances"
         );
-        for _ in 0..10 {
-            hud.advance(&frame, false)?;
-        }
+        hud.advance_ticks(&frame, 10, false)?;
         let fading = hud.draw_notices(&frame, party, 0.)?;
-        assert!(fading != entered && !fading[1].indices.is_empty());
-        for _ in 0..120 {
-            hud.advance(&frame, false)?;
-        }
-        assert!(
-            hud.draw_notices(&frame, party, 0.)?
-                .iter()
-                .all(|b| b.indices.is_empty())
-        );
-        assert!(
-            combos(&mut hud, &frame, 0.)?
-                .iter()
-                .all(|b| b.indices.is_empty())
-        );
+        assert!(fading != entered && !fading[1].is_empty());
+        hud.advance_ticks(&frame, 120, false)?;
+        assert!(fixtures::blank(&hud.draw_notices(&frame, party, 0.)?));
+        assert!(fixtures::blank(&combos(&mut hud, &frame, 0.)?));
 
-        frame.cues.push(Cue::EnemyScanned {
-            actor: ActorId::from_index(1)?,
-        });
+        frame.cues.push(Cue::EnemyScanned { actor: enemy });
         hud.advance(&frame, false)?;
         frame.cues.clear();
-        for _ in 0..15 {
-            hud.advance(&frame, false)?;
-        }
+        hud.advance_ticks(&frame, 15, false)?;
         let mut scanned = hud.scan_batches(&frame)?;
-        assert!(scanned[..2].iter().all(|b| !b.indices.is_empty()));
-        hud.notice_request(ActorId::from_index(0)?, "Fire Ball", 90, &frame)?;
-        hud.notice_request(ActorId::from_index(1)?, "Poisonous Pollen", 12, &frame)?;
+        assert!(scanned[..2].iter().all(|b| !b.is_empty()));
+        hud.notice_request(hero, "Fire Ball", 90, &frame)?;
+        hud.notice_request(enemy, "Poisonous Pollen", 12, &frame)?;
         hud.advance(&frame, false)?;
         let active_notices = hud.draw_notices(&frame, party, 0.)?;
-        assert!(active_notices.iter().any(|b| !b.indices.is_empty()));
+        assert!(!fixtures::blank(&active_notices));
         let scan = hud.scan.take();
         assert!(
             hud.draw_notices(&frame, party, 0.)? == active_notices,
             "party and enemy artes remain visible during a scan"
         );
         hud.scan = scan;
-        for _ in 0..300 {
-            hud.advance(&frame, true)?;
-        }
+        hud.advance_ticks(&frame, 300, true)?;
         assert!(
             hud.scan_batches(&frame)? == scanned,
             "a five-second hold preserves the scan"
@@ -761,60 +666,24 @@ mod tests {
             hud.scan_batches(&frame)? != scanned,
             "a new target replaces the scan"
         );
-        for _ in 0..4 * 60 + 30 {
-            hud.advance(&frame, false)?;
-        }
-        assert!(
-            hud.scan_batches(&frame)?
-                .iter()
-                .all(|b| b.indices.is_empty())
-        );
+        hud.advance_ticks(&frame, 4 * 60 + 30, false)?;
+        assert!(fixtures::blank(&hud.scan_batches(&frame)?));
 
-        hud.notice_request(ActorId::from_index(0)?, "Victory", 90, &frame)?;
-        frame.cues = vec![
-            Cue::EnemyScanned {
-                actor: ActorId::from_index(1)?,
-            },
-            Cue::Combo {
-                actor: ActorId::from_index(1)?,
-                hits: 2,
-                damage: 8,
-            },
-        ];
+        hud.notice_request(hero, "Victory", 90, &frame)?;
+        frame.cues = vec![Cue::EnemyScanned { actor: enemy }, combo(enemy, 2, 8)];
         hud.advance(&frame, false)?;
         frame.cues.clear();
         frame.recognized_result = Some(BattleResult::Victory);
         hud.advance(&frame, false)?;
-        assert!(
-            hud.scan_batches(&frame)?
-                .iter()
-                .all(|b| b.indices.is_empty())
-        );
-        assert!(
-            combos(&mut hud, &frame, 0.)?
-                .iter()
-                .all(|b| b.indices.is_empty())
-        );
-        assert!(
-            hud.draw_notices(&frame, party, 0.)?
-                .iter()
-                .all(|b| b.indices.is_empty())
-        );
+        assert!(fixtures::blank(&hud.scan_batches(&frame)?));
+        assert!(fixtures::blank(&combos(&mut hud, &frame, 0.)?));
+        assert!(fixtures::blank(&hud.draw_notices(&frame, party, 0.)?));
         frame.recognized_result = Some(BattleResult::Escaped);
-        hud.overlay_request(Request::EscapeNotice)?;
-        hud.notices.advance(&frame, 8);
-        assert!(
-            hud.draw_notices(&frame, party, 0.)?
-                .iter()
-                .any(|batch| !batch.indices.is_empty())
-        );
-        hud.overlay_request(Request::DefeatNotice)?;
-        hud.notices.advance(&frame, 8);
-        assert!(
-            hud.draw_notices(&frame, party, 0.)?
-                .iter()
-                .any(|batch| !batch.indices.is_empty())
-        );
+        for request in [Request::EscapeNotice, Request::DefeatNotice] {
+            hud.overlay_request(request)?;
+            hud.notices.advance(&frame, 8);
+            assert!(!fixtures::blank(&hud.draw_notices(&frame, party, 0.)?));
+        }
         Ok(())
     }
 
@@ -823,19 +692,8 @@ mod tests {
         use resonance_battle::ActorId;
         use resonance_content::battle_effect::EffectImage;
 
-        let digit = resonance_content::font::Glyph {
-            rect: [0, 0, 12, 12],
-            advance: 12,
-        };
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 12,
-            height: 12,
-            line_height: 12,
-            glyphs: [('1', digit.clone()), ('2', digit)].into(),
-        };
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        frame.actors = vec![frame.actors[0].clone(); 3];
+        let font = fixtures::font("12", 12, 12, 12);
+        let mut frame = fixtures::frame(3, 0);
         let bytes = resonance_formats::ktx2::encode_rgba8(128, 64, &[255; 128 * 64 * 4])?;
         let mut page = EffectImage {
             path: "enemy/sprites#icon".into(),
@@ -844,22 +702,24 @@ mod tests {
             region: Some([8, 16, 96, 16]),
         };
         let packed = EnemyIcon::prepare(&page, &bytes)?;
-        assert_eq!(packed.layer(default(), Depth::Notice).size, [128, 64]);
+        assert_eq!(
+            HudLayer::texture(default(), &packed.texture, Depth::Notice).size,
+            [128, 64]
+        );
         assert_eq!(packed.notice_uv, [8., 16., 104., 32.]);
         page.region = None;
         let whole = EnemyIcon::prepare(&page, &bytes)?;
-        assert_eq!(whole.layer(default(), Depth::Notice).size, [64, 32]);
+        assert_eq!(
+            HudLayer::texture(default(), &whole.texture, Depth::Notice).size,
+            [64, 32]
+        );
         assert_eq!(whole.notice_uv, [0., 0., 64., 32.]);
-        let enemies = (0..3)
-            .map(|actor| EnemyHud {
-                actor: ActorId::from_index(actor).unwrap(),
-                group: if actor < 2 { 0 } else { 1 },
-                name: String::new(),
-                icon: Some(if actor < 2 {
-                    packed.clone()
-                } else {
-                    whole.clone()
-                }),
+        let enemies = [packed.clone(), packed, whole]
+            .into_iter()
+            .enumerate()
+            .map(|(i, icon)| EnemyHud {
+                icon: Some(icon),
+                ..enemy(i, u8::from(i == 2))
             })
             .collect::<Vec<_>>();
         let owner = ActorId::from_index(frame.actors.len())?;
@@ -890,7 +750,7 @@ mod tests {
             [[8., 16.], [56., 16.], [56., 32.], [8., 32.]]
         );
         assert_eq!(all[2].uv, [[0., 0.], [32., 0.], [32., 32.], [0., 32.]]);
-        assert!(all[3..].iter().all(|batch| batch.indices.is_empty()));
+        assert!(fixtures::blank(&all[3..]));
         frame.target_selector = Some(owner);
         frame.targets[owner.index()] = Some(ActorId::from_index(1)?);
         let selected = draw(&frame, None)?;
@@ -905,9 +765,7 @@ mod tests {
         );
         frame.target_selector = None;
         assert!(
-            draw(&frame, None)?[3..]
-                .iter()
-                .all(|batch| batch.indices.is_empty()),
+            fixtures::blank(&draw(&frame, None)?[3..]),
             "release hides the ornament"
         );
         let recipient = Some((owner, ActorId::from_index(2)?));
@@ -918,9 +776,7 @@ mod tests {
         let hp = frame.actors[2].hp;
         frame.actors[2].hp = 0;
         assert!(
-            draw(&frame, recipient)?[3..]
-                .iter()
-                .all(|batch| batch.indices.is_empty()),
+            fixtures::blank(&draw(&frame, recipient)?[3..]),
             "a defeated recipient has no target ornament"
         );
         frame.actors[2].hp = hp;
@@ -929,11 +785,7 @@ mod tests {
         assert_eq!(remaining[1].positions, all[1].positions[4..]);
         assert_eq!(remaining[2].positions, all[2].positions);
         frame.recognized_result = Some(resonance_battle::BattleResult::Victory);
-        assert!(
-            draw(&frame, recipient)?
-                .iter()
-                .all(|batch| batch.indices.is_empty())
-        );
+        assert!(fixtures::blank(&draw(&frame, recipient)?));
         Ok(())
     }
 
@@ -948,9 +800,9 @@ mod tests {
             meters::draw(frame, time, &art, &mut batches)?;
             Ok(batches)
         };
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(1, 0);
         let draw = |frame: &BattleFrame| sample(frame, HudTime::default());
-        assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+        assert!(fixtures::blank(&draw(&frame)?));
         frame.item_cooldown = ITEM_COOLDOWN_TICKS / 2;
         frame.escape = Some(EscapeFrame {
             requested: true,
@@ -959,7 +811,7 @@ mod tests {
         frame.unison_available = true;
         frame.unison_gauge = MAX_UNISON_GAUGE / 2;
         let half = draw(&frame)?;
-        assert!(half.iter().all(|batch| !batch.indices.is_empty()));
+        assert!(half.iter().all(|batch| !batch.is_empty()));
         assert!(draw(&frame)? == half, "drawing does not advance meters");
         let mut next = crate::battle::prediction::Endpoint {
             frame: frame.clone(),
@@ -1001,23 +853,19 @@ mod tests {
             "ready caption is added"
         );
         frame.escape.as_mut().unwrap().gauge = 0;
-        assert!(
-            draw(&frame)?[3..6]
-                .iter()
-                .all(|batch| batch.indices.is_empty())
-        );
+        assert!(fixtures::blank(&draw(&frame)?[3..6]));
         frame.unison_available = false;
-        assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+        assert!(fixtures::blank(&draw(&frame)?));
         frame.unison_available = true;
         frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame {
             hide_combat_indicators: true,
             ..Default::default()
         });
-        assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+        assert!(fixtures::blank(&draw(&frame)?));
         frame.enemy_presentation = None;
         frame.enemy_defeat_started = true;
         assert!(
-            draw(&frame)?.iter().all(|batch| batch.indices.is_empty()),
+            fixtures::blank(&draw(&frame)?),
             "the ready gauge clears when the final boss falls"
         );
         frame.enemy_defeat_started = false;
@@ -1027,7 +875,7 @@ mod tests {
             BattleResult::Escaped,
         ] {
             frame.recognized_result = Some(result);
-            assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+            assert!(fixtures::blank(&draw(&frame)?));
         }
         Ok(())
     }

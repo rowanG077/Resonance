@@ -1,7 +1,7 @@
 //! Ground contact effects selected by the supporting surface.
 use super::{
-    BILLBOARD_LIMIT, BillboardEffect, Blend, Fade, GLOW_SPRITE, RefractionImage, RefractionPulse,
-    RotationOrder, STATION_GLOW_SPRITE, SpriteOrientation,
+    BILLBOARD_LIMIT, BillboardEffect, Blend, Fade, GLOW_SPRITE, RefractionPulse, RotationOrder,
+    STATION_GLOW_SPRITE, SpriteOrientation,
 };
 use crate::GameWorld;
 
@@ -99,26 +99,10 @@ impl GameWorld {
         }
         if matches!(water, 1 | 2) && room > 0 {
             self.emit_refraction(RefractionPulse {
-                draw_order: 0,
-                operation: None,
-                owner: None,
-                image: RefractionImage::Ripple,
-                palette: 0,
-                tint: [None; 3],
-                orientation: SpriteOrientation::World,
-                rotation: [0.; 3],
-                rotation_order: RotationOrder::default(),
-                angular_velocity: [0.; 3],
-                position,
-                velocity: [0.; 3],
-                speed: 0.,
-                normalize_velocity: false,
-                born,
-                lifetime: 121,
                 size: 20.,
                 growth: 1.6,
                 alpha: 224.,
-                fade: Fade::tail(121),
+                ..RefractionPulse::ripple(position, born, 121)
             })?;
         }
         Ok(())

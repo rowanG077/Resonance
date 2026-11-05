@@ -20,29 +20,25 @@ pub const SYNOPSIS_MONTHS: [&str; 12] = [
     "december",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct SynopsisData {
     pub mappings: Mappings,
     pub entries: BTreeMap<String, SynopsisEntry>,
     pub months: BTreeMap<String, String>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct SynopsisEntry {
     pub heading: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<SynopsisLocation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text: Vec<SynopsisLine>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updates: BTreeMap<u8, Vec<SynopsisLine>>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, PartialEq, Eq)]
 pub struct SynopsisLocation {
     pub world: World,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<[i16; 2]>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, symphonia_script::AssetSchema)]

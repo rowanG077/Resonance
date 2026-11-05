@@ -1,3 +1,4 @@
+use super::{Observation, Witness};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{ActorId, Battle, BattleFrame, Pose, WeaponPlayback};
 use serde::Deserialize;
@@ -22,12 +23,7 @@ struct Ready {
 }
 
 pub(super) fn admit(setup: &Value, core: &Battle) -> Result<Vec<Binding>> {
-    let bindings: Vec<Binding> = setup
-        .get("secondary_bodies")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default();
+    let bindings: Vec<Binding> = setup.list("secondary_bodies")?;
     let mut count = 0;
     for actor in 0..core.actors().len() {
         let definition = core
@@ -40,15 +36,11 @@ pub(super) fn admit(setup: &Value, core: &Battle) -> Result<Vec<Binding>> {
             .filter_map(|weapon| weapon.body_layers())
         {
             count += 1;
-            let observed = bindings
+            let binding = bindings
                 .iter()
                 .filter(|binding| binding.actor == actor)
-                .collect::<Vec<_>>();
-            ensure!(
-                observed.len() == 1,
-                "secondary rig has no unique independent ready registration"
-            );
-            let binding = observed[0];
+                .only()
+                .context("secondary rig has no unique independent ready registration")?;
             for layer in layers {
                 ensure!(
                     matches!(layer.playback, WeaponPlayback::Body {offset, ..} if offset == binding.motion_offset),

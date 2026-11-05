@@ -26,7 +26,8 @@ mod menu_fixture;
 #[cfg(test)]
 mod test_support;
 #[global_allocator]
-static ALLOCATOR: resonance_simulation_memory::Allocator = resonance_simulation_memory::Allocator;
+static ALLOCATOR: resonance_game::simulation_memory::Allocator =
+    resonance_game::simulation_memory::Allocator;
 
 use anyhow::{Context as ContextExt, Result};
 #[cfg(test)]

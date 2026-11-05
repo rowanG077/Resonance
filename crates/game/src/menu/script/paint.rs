@@ -1,10 +1,13 @@
 //! A paint pass starts from scratch with a snapshot of script state,
 //! read-only gameplay queries and the drawing primitives below.
-use super::{Assets, Draw, Reply, equip, painting, painting::Surface, read};
+use super::{Assets, Draw, Reply, ScriptResult, equip, painting, painting::Surface, read};
 use crate::menu::equipment;
 use anyhow::{Context, Result, ensure};
 use resonance_content::font::BitmapFont;
 use std::{collections::BTreeMap, fmt::Write, sync::Arc};
+use symphonia_script::vm::{
+    AuthoredBindings as NativeBindings, Host, Memory, NativeResult, RunEvent, Vm,
+};
 use symphonia_script::{
     Program,
     authored::{AssetDeclaration, AssetReference, NativeDeclaration, State, Type},
@@ -12,9 +15,6 @@ use symphonia_script::{
 use symphonia_script::{
     authored::Type::{Bool, F32, I32},
     stdlib::{TEXT, TextStore},
-};
-use symphonia_script_vm::{
-    AuthoredBindings as NativeBindings, Host, Memory, NativeResult, RunEvent, Vm,
 };
 
 pub mod art;
@@ -40,9 +40,6 @@ pub struct Interpolation<'a> {
     pub alpha: f32,
     pub reverse: bool,
 }
-
-const INTERPOLATION: Type =
-    record!("game::paint::Interpolation", alpha: Type::F32, reverse: Type::Bool);
 
 pub fn menu_label<'a>(labels: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {
     labels
@@ -147,18 +144,12 @@ impl painting::Surface for Painter<'_> {
     fn caption_override(&self, key: &str) -> Option<String> {
         self.canvas.caption_override(key)
     }
-    fn measure(&mut self, args: &[i32]) -> Reply {
-        self.invoke(
-            "game::paint::measure",
-            Operation::Measure(args.try_into().unwrap()),
-            true,
-        )
+    fn measure(&mut self, args: [i32; 2]) -> Reply {
+        self.invoke("game::paint::measure", Operation::Measure(args), true)
     }
     fn draw(&mut self, command: Draw) -> super::Reply {
         self.charge()?;
-        self.canvas
-            .draw(command)
-            .map_err(|error| error.to_string())?;
+        self.canvas.draw(command).script()?;
         Ok(super::DONE)
     }
 }
@@ -191,52 +182,46 @@ impl read::Read for Painter<'_> {
         self.canvas.experience()
     }
     fn session(&self) -> Result<&resonance_content::session::SessionData, String> {
-        self.canvas.session().map_err(|e| e.to_string())
+        self.canvas.session().script()
     }
     fn projection(&self) -> crate::menu::stats::Projection<'_> {
         self.canvas.projection()
     }
     fn roster(&self) -> Result<crate::menu::techniques::Page<'_>, String> {
-        self.canvas.tech_page().map_err(|e| e.to_string())
+        self.canvas.tech_page().script()
     }
     fn equipment(
         &mut self,
         require_access: bool,
     ) -> Result<(equipment::Page<'_>, &mut equip::Cache), String> {
-        let page = self
-            .canvas
-            .equipment(require_access)
-            .map_err(|error| error.to_string())?;
+        let page = self.canvas.equipment(require_access).script()?;
         Ok((page, &mut self.cache.equipment))
     }
     fn charge_read(&mut self) -> Result<(), String> {
         self.charge()
     }
     fn menu(&self) -> Result<&crate::menu::Menu, String> {
-        self.canvas.menu().map_err(|e| e.to_string())
+        self.canvas.menu().script()
     }
     fn party(&self) -> Result<&resonance_events::party::Party, String> {
-        self.canvas.party().map_err(|e| e.to_string())
+        self.canvas.party().script()
     }
     fn data(&self) -> Result<&resonance_content::menu_data::MenuData, String> {
-        self.canvas.data().map_err(|e| e.to_string())
+        self.canvas.data().script()
     }
     fn service_view(&self) -> Result<super::ServiceView<'_>, String> {
-        self.canvas.service_view().map_err(|e| e.to_string())
+        self.canvas.service_view().script()
     }
     fn tech(
         &mut self,
     ) -> Result<(crate::menu::techniques::Page<'_>, &mut super::tech::Cache), String> {
-        Ok((
-            self.canvas.tech_page().map_err(|e| e.to_string())?,
-            &mut self.cache.tech,
-        ))
+        Ok((self.canvas.tech_page().script()?, &mut self.cache.tech))
     }
     fn unison(&self) -> Result<crate::menu::unison::Page<'_>, String> {
-        self.canvas.unison_page().map_err(|e| e.to_string())
+        self.canvas.unison_page().script()
     }
     fn strategy(&self) -> Result<crate::menu::strategy::Page<'_>, String> {
-        self.canvas.strategy_page().map_err(|e| e.to_string())
+        self.canvas.strategy_page().script()
     }
     fn battle_items(&self) -> Option<&[crate::menu::items::ItemRow]> {
         self.canvas.battle_items()
@@ -252,10 +237,7 @@ impl read::Read for Painter<'_> {
         Ok(menu)
     }
     fn menu_and_cache(&mut self) -> Result<(&crate::menu::Menu, &mut read::Cache), String> {
-        Ok((
-            self.canvas.menu().map_err(|e| e.to_string())?,
-            &mut self.cache,
-        ))
+        Ok((self.canvas.menu().script()?, &mut self.cache))
     }
 }
 
@@ -302,10 +284,10 @@ macro_rules! canvas_api {
         }
         impl Painter<'_> {
             const fn bindings(api: NativeBindings<Self>) -> NativeBindings<Self> {
-                menu_api! { @register api;
-                    $($module::$name($($arg: $ty),*) $(-> $ret)? => |host, args| {
+                menu_calls! { update api;
+                    $($module::$name($($arg: ($ty)),*) $(-> $ret)? => packed |host, args| {
                         const NAME: &str = concat!("game::", stringify!($module), "::", stringify!($name));
-                        const RESULT: Option<Type> = menu_api!(@result $($ret)?);
+                        const RESULT: Option<Type> = menu_calls!(@result $($ret)?);
                         // The declaration above fixes the exact VM slot count.
                         host.invoke(NAME, Operation::$op(args.try_into().unwrap()), RESULT.is_some())
                     };)*
@@ -354,20 +336,21 @@ impl Host for Painter<'_> {
 
     const AUTHORED_NATIVES: NativeBindings<Self> = {
         let api = Self::bindings(painting::shared(read::bindings::<Self>()));
-        let api = menu_api! { @register api;
-            paint::texture(source: art::TEXTURE, x: F32, y: F32, w: F32, h: F32) => |h,a| {
-                let (source, rect) = art::Texture::decode(a).map_err(|e| e.to_string())?;
+        let api = menu_calls! { update api;
+            paint::texture(source: art::TEXTURE, x: F32, y: F32, w: F32, h: F32) => packed |h, a| {
+                let (source, rect) = art::Texture::decode(a).script()?;
                 if matches!(source, art::Texture::Screenshot(_)) {
                     super::slots::browser(h)?;
                 }
                 h.draw(Draw::Texture(source,rect))
             };
-            paint::prediction(enabled: Bool) -> INTERPOLATION => |host,args| {
+            paint::prediction(enabled: Bool) => |host| {
                 host.charge()?;
-                host.predicted = args[0] != 0;
+                host.predicted = enabled;
                 let (alpha, reverse) = host.canvas.prediction()
                     .map_or((0., false), |p| (p.alpha, p.reverse));
-                Ok(NativeResult::Values(vec![alpha.to_bits() as i32, reverse.into()]))
+            } -> Interpolation {
+                alpha: F32, reverse: Bool,
             };
         };
         query::bindings(api)
@@ -423,7 +406,8 @@ pub(super) fn run_with_ui(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::super::catalog::tests::{expect_error, library, main_screen, prepare};
     use super::*;
     use std::collections::BTreeMap;
 
@@ -454,8 +438,8 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Probe {
-        draws: usize,
+    pub(in crate::menu::script) struct Probe {
+        pub(in crate::menu::script) draws: Vec<Draw>,
         bindings: Vec<art::BindingSource>,
         texts: TextStore,
     }
@@ -465,8 +449,8 @@ mod tests {
         fn text_store(&mut self) -> Option<&mut TextStore> {
             Some(&mut self.texts)
         }
-        fn draw(&mut self, _: Draw) -> Result<()> {
-            self.draws += 1;
+        fn draw(&mut self, command: Draw) -> Result<()> {
+            self.draws.push(command);
             Ok(())
         }
         fn call(&mut self, op: Operation) -> Result<i32> {
@@ -482,8 +466,6 @@ mod tests {
 
     #[test]
     fn declared_items_and_links_survive_frame_replay_without_a_live_menu() -> Result<()> {
-        use super::super::catalog::tests::{library, prepare};
-        use crate::menu::{Menu, Page};
         let files = [
             (
                 "menus/main/screen.jsonc",
@@ -515,21 +497,18 @@ mod tests {
             ("items/apple/item.jsonc", r#"{"category":"gel"}"#),
             ("items/orange/item.jsonc", r#"{"category":"gel"}"#),
         ];
-        let missing = prepare(&library(&files[..files.len() - 1])?).unwrap_err();
-        assert!(
-            format!("{missing:#}").contains("items/orange"),
-            "{missing:#}"
+        expect_error(
+            prepare(&library(&files[..files.len() - 1])?),
+            &["items/orange"],
         );
-
-        let mut menu = Menu::new(Page::Main, None, false);
-        menu.install_scripts(Arc::new(prepare(&library(&files)?)?))?;
+        let mut menu = main_screen(&files)?;
         menu.prime_page()?;
         let frame = menu.script_frame().unwrap().clone();
         drop(menu);
         let mut probe = Probe::default();
         frame.run_paint(&mut probe)?;
         frame.run_paint(&mut probe)?;
-        assert_eq!(probe.draws, 2);
+        assert_eq!(probe.draws.len(), 2);
         Ok(())
     }
 
@@ -691,13 +670,10 @@ mod tests {
 
     #[test]
     fn canvas_failures_report_native_and_script() -> Result<()> {
-        let err = run(program("paint::opacity(200);")?, &mut Probe::default()).unwrap_err();
-        let message = err.to_string();
-        assert!(
-            message.contains("game::paint::opacity: unexpected canvas call"),
-            "{message}"
+        expect_error(
+            run(program("paint::opacity(200);")?, &mut Probe::default()),
+            &["game::paint::opacity: unexpected canvas call", "fixture"],
         );
-        assert!(message.contains("fixture"), "{message}");
         Ok(())
     }
 
@@ -711,23 +687,26 @@ mod tests {
         let sources = BTreeMap::from([("fixture".to_owned(), source.to_owned())]);
         let compiled =
             symphonia_script_compiler::compile("fixture", &sources, &native_declarations())?;
-        let err = run(Arc::new(compiled.program), &mut Probe::default()).unwrap_err();
-        assert!(err.to_string().contains("persistent script state"), "{err}");
+        expect_error(
+            run(Arc::new(compiled.program), &mut Probe::default()),
+            &["persistent script state"],
+        );
         Ok(())
     }
 
     #[test]
     fn bounds_both_script_and_canvas_work() -> Result<()> {
         let mut probe = Probe::default();
-        let err = run(program("while true {}")?, &mut probe).unwrap_err();
-        assert!(err.to_string().contains("instruction budget"), "{err}");
-        let err = run(
-            program("while true { paint::cursor(1.0,1.0,paint::Cursor::Animated); }")?,
-            &mut probe,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("paint call budget"), "{err}");
-        assert_eq!(probe.draws, super::super::MAX_COMMANDS);
+        for (body, reason) in [
+            ("while true {}", "instruction budget"),
+            (
+                "while true { paint::cursor(1.0,1.0,paint::Cursor::Animated); }",
+                "paint call budget",
+            ),
+        ] {
+            expect_error(run(program(body)?, &mut probe), &[reason]);
+        }
+        assert_eq!(probe.draws.len(), super::super::MAX_COMMANDS);
         Ok(())
     }
 }

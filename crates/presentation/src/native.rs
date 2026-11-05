@@ -12,9 +12,7 @@
 //! the native frame owns those tasks.
 use crate::{
     draw_order::DrawOrder,
-    materials::{
-        GeometryData, GeometryFrame, GeometryVertex, SurfaceKey, SurfaceRecords, WorldRecords,
-    },
+    materials::{GeometryData, GeometryFrame, GeometryVertex, SurfaceKey, SurfaceRecords},
 };
 use bevy::{
     asset::AssetId,
@@ -219,7 +217,7 @@ impl Material {
             Self::Composite { .. } => Prepare::Composite,
             Self::Glow { .. } => Prepare::Glow,
             Self::Water { .. } => Prepare::Water,
-            Self::Refraction { .. } => Prepare::Refraction,
+            Self::Refraction { .. } => Prepare::Refraction { ripple: false },
             Self::SceneSample { mask, depth_test } => Prepare::SceneSample {
                 masked: mask.is_some(),
                 depth_test: *depth_test,
@@ -240,8 +238,17 @@ pub(crate) enum Prepare {
     Composite,
     Glow,
     Water,
-    Refraction,
-    SceneSample { masked: bool, depth_test: bool },
+    /// Copy the kept scene image under the overlay pass.
+    Blit,
+    /// Alpha-blend the performance panel into the output pass.
+    Panel,
+    Refraction {
+        ripple: bool,
+    },
+    SceneSample {
+        masked: bool,
+        depth_test: bool,
+    },
 }
 
 impl From<&crate::materials::TitleSurface> for Prepare {
@@ -252,7 +259,7 @@ impl From<&crate::materials::TitleSurface> for Prepare {
 
 impl From<&crate::materials::WorldSurface> for Prepare {
     fn from(surface: &crate::materials::WorldSurface) -> Self {
-        Self::Surface(SurfaceKey::from(surface))
+        Self::Surface(surface.key)
     }
 }
 
@@ -635,7 +642,6 @@ type Draw3d = (
     Entity,
     &'static Mesh3d,
     &'static GlobalTransform,
-    &'static InheritedVisibility,
     Option<&'static RenderLayers>,
     Option<&'static DrawOrder>,
     (
@@ -645,8 +651,8 @@ type Draw3d = (
         Option<&'static MeshMaterial3d<crate::field_view::water::Surface>>,
         Option<&'static SceneSample>,
     ),
-    Option<&'static SkinnedMesh>,
-    Option<&'static GeometryData>,
+    Has<SkinnedMesh>,
+    Has<GeometryData>,
     Option<&'static MeshTag>,
     Option<&'static Aabb>,
     (
@@ -657,9 +663,8 @@ type Draw3d = (
 type Draw2d = (
     Entity,
     Option<&'static Mesh2d>,
-    Option<&'static crate::field_ui::UiGeometry>,
+    Has<crate::field_ui::UiGeometry>,
     &'static GlobalTransform,
-    &'static InheritedVisibility,
     Option<&'static RenderLayers>,
     Option<&'static MeshMaterial2d<crate::field_ui::Surface>>,
     Option<&'static MeshMaterial2d<crate::TitleOutput>>,
@@ -686,8 +691,8 @@ struct Pending {
     transform: Affine3A,
     ids: [u32; 4],
     params: [f32; 4],
-    skin: Option<Entity>,
-    geometry: Option<Entity>,
+    skinned: bool,
+    streamed: bool,
     coverage: u32,
 }
 
@@ -704,9 +709,8 @@ struct Content<'w, 's> {
     ui_geometry: Query<'w, 's, &'static crate::field_ui::UiGeometry>,
     joints: Query<'w, 's, &'static GlobalTransform>,
     bindposes: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
-    title: Option<ResMut<'w, SurfaceRecords>>,
+    records: Option<ResMut<'w, SurfaceRecords>>,
     world: Res<'w, Assets<crate::materials::WorldSurface>>,
-    world_records: Option<Res<'w, WorldRecords>>,
     ui: Res<'w, Assets<crate::field_ui::Surface>>,
     outputs: Res<'w, Assets<crate::TitleOutput>>,
     texts: Res<'w, Assets<crate::materials::TitleText>>,
@@ -746,12 +750,11 @@ fn collect_3d(
         entity,
         mesh,
         transform,
-        inherited,
         draw_layers,
         order,
         (title, world, glow, water, sample),
-        skin,
-        geometry,
+        skinned,
+        streamed,
         tag,
         aabb,
         (no_culling, morphed),
@@ -760,7 +763,7 @@ fn collect_3d(
         .iter_many(&state.visible3d)
         .filter_map(Result::ok)
     {
-        if !inherited.get() || !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
+        if !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
             continue;
         }
         let model = transform.affine();
@@ -793,14 +796,14 @@ fn collect_3d(
             content.world.get(&world.0).and_then(|surface| {
                 Some((
                     Material::Surface {
-                        key: SurfaceKey::from(surface),
+                        key: surface.key,
                         textures: [
                             surface.color.as_ref().map(Handle::id),
                             surface.color.as_ref().map(Handle::id),
                             surface.multiply.as_ref().map(Handle::id),
                             frame
                                 .shadow
-                                .filter(|_| surface.receives_shadow)
+                                .filter(|_| surface.receives_shadow())
                                 .map(|s| s.0),
                         ],
                     },
@@ -809,7 +812,7 @@ fn collect_3d(
             })
         } else if let Some(title) = title {
             content
-                .title
+                .records
                 .as_mut()
                 .and_then(|records| records.native(title.0.id()))
                 .map(|surface| {
@@ -870,8 +873,8 @@ fn collect_3d(
             transform: model,
             ids,
             params,
-            skin: skin.map(|_| entity),
-            geometry: geometry.map(|_| entity),
+            skinned,
+            streamed,
             coverage: 0,
         });
     }
@@ -908,24 +911,13 @@ fn collect_2d(
     visible: &mut Vec<Entity>,
 ) -> Option<Entity> {
     let mut culprit = None;
-    for (
-        entity,
-        mesh,
-        geometry,
-        transform,
-        inherited,
-        draw_layers,
-        ui,
-        output,
-        text,
-        backdrop,
-        composite,
-    ) in content
-        .draws2d
-        .iter_many(&state.visible2d)
-        .filter_map(Result::ok)
+    for (entity, mesh, streamed, transform, draw_layers, ui, output, text, backdrop, composite) in
+        content
+            .draws2d
+            .iter_many(&state.visible2d)
+            .filter_map(Result::ok)
     {
-        if !inherited.get() || !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
+        if !layers.intersects(draw_layers.unwrap_or(&RenderLayers::layer(0))) {
             continue;
         }
         let mut params = [0.; 4];
@@ -986,8 +978,8 @@ fn collect_2d(
             transform: transform.affine(),
             ids: [0; 4],
             params,
-            skin: None,
-            geometry: geometry.map(|_| entity),
+            skinned: false,
+            streamed,
             coverage,
         });
     }
@@ -1007,11 +999,11 @@ fn append_draws(state: &mut State, frame: &mut Frame, content: &Content) -> Rang
     let start = frame.draws.len() as u32;
     for index in 0..state.order.len() {
         let pending = &state.pending[state.order[index] as usize];
+        let entity = pending.entity;
         let mut ids = pending.ids;
         let mut skinned = false;
-        if let Some((entity, skin)) = pending
-            .skin
-            .and_then(|entity| Some((entity, content.skins.get(entity).ok()?)))
+        if pending.skinned
+            && let Ok(skin) = content.skins.get(entity)
             && let Some(bindposes) = content.bindposes.get(&skin.inverse_bindposes)
         {
             // Primitives of one model share a palette; hash each joint
@@ -1040,21 +1032,21 @@ fn append_draws(state: &mut State, frame: &mut Frame, content: &Content) -> Rang
             ids[1] = base;
             skinned = true;
         }
-        let geometry = pending.geometry.and_then(|entity| {
-            if pending.mesh.is_none() {
-                content
-                    .ui_geometry
-                    .get(entity)
-                    .ok()
-                    .map(|data| data.append_to(&mut frame.ui_vertices))
-            } else {
-                content
-                    .geometry
-                    .get(entity)
-                    .ok()
-                    .map(|data| data.append_to(&mut frame.vertices))
-            }
-        });
+        let geometry = if !pending.streamed {
+            None
+        } else if pending.mesh.is_none() {
+            content
+                .ui_geometry
+                .get(entity)
+                .ok()
+                .map(|data| data.append_to(&mut frame.ui_vertices))
+        } else {
+            content
+                .geometry
+                .get(entity)
+                .ok()
+                .map(|data| data.append_to(&mut frame.vertices))
+        };
         let m = pending.transform;
         frame.records.push(DrawRecord {
             world_from_local: [
@@ -1066,7 +1058,7 @@ fn append_draws(state: &mut State, frame: &mut Frame, content: &Content) -> Rang
             params: pending.params,
         });
         frame.draws.push(Draw {
-            entity: pending.entity,
+            entity,
             mesh: pending.mesh,
             material: pending.material,
             skinned,
@@ -1131,11 +1123,10 @@ fn compile(
         }
         _ => None,
     };
-    frame.title_states = content.title.as_ref().and_then(|r| r.buffer().cloned());
-    frame.world_states = content
-        .world_records
+    (frame.title_states, frame.world_states) = content
+        .records
         .as_ref()
-        .and_then(|r| r.buffer().cloned());
+        .map_or_else(Default::default, |records| records.buffers());
     let mut unsupported = "";
     let mut culprit = None;
     // Hidden draws (pooled effects, resident variants) far outnumber visible

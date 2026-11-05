@@ -1,49 +1,22 @@
 use super::*;
 use crate::sequence::{SOUND_EFFECT_VOICE_BUDGET, shared::Synthesizer};
+use crate::{data::Note, fixtures::*};
 use serde_json::json;
 
 #[test]
 fn synthesized_effects_read_numeric_program_and_sample_ids_through_the_kind_tag() -> Result<()> {
-    let (resources, mut score, tables) = crate::package::tests::playback_data();
-    score.origin = crate::data::ScoreOrigin::SoundEffect;
-    score.initial_bpm_1024 = 120 * 1024;
-    score.loop_start_tick = 0;
-    score.tempos.clear();
-    score.loop_events.clear();
-    score.controls = [crate::music_voice::Controls::default(); 16];
-    score.first_events = vec![crate::data::Event {
-        tick: 0,
-        channel: 0,
-        kind: crate::data::EventKind::Notes {
-            source: crate::data::VoiceSource::SoundEffect { id: 3 },
-            length: 100, // Arrangement lengths are ignored for sound effects.
-            voices: vec![crate::data::Note {
-                macro_id: 1,
-                key: 60,
-                velocity: 127,
-                pan: 64,
-                priority: 10,
-                max_voices: 255,
-            }],
+    let mut case = Scenario::default();
+    // Arrangement lengths are ignored for sound effects.
+    case.sound(
+        3,
+        100,
+        Note {
+            priority: 10,
+            max_voices: 255,
+            ..FULL_VELOCITY
         },
-    }];
-    let mut program = Program {
-        programs: resources.programs,
-        samples: [(
-            2,
-            crate::package::editable::Sample {
-                silence: None,
-                path: "audio/instruments/bell/sample.flac".into(),
-                key: 60,
-                loop_start: 2,
-                loop_length: 2,
-            },
-        )]
-        .into(),
-        score,
-        tables,
-        reverbs: Some([[0., 0., 1., 0., 0.]; 2]),
-    };
+    );
+    let mut program = case.editable("audio/instruments/bell/sample.flac");
     // Runtime output controls do not change what can be represented by a recipe.
     program.score.controls[0].mono = true;
     program.score.controls[0].source_volume = 0.25;
@@ -79,27 +52,22 @@ fn synthesized_effects_read_numeric_program_and_sample_ids_through_the_kind_tag(
     assert_eq!(edited.voices[0].notes[0].pan, 0);
     assert_eq!(edited.voices[0].notes[0].velocity, 96);
     assert_eq!(edited.voices[0].notes[0].key, 60);
-    let command: crate::data::Command =
-        serde_json::from_value(json!({"operation":"wait","sample_end":true}))?;
-    let crate::data::Command::Wait {
-        milliseconds,
-        from_start,
-        key_off,
-        sample_end,
-    } = command
-    else {
-        unreachable!()
-    };
-    assert_eq!(
-        (milliseconds, from_start, key_off, sample_end),
-        (None, false, false, true)
-    );
+    let wait = json!({"operation":"wait","sample_end":true});
+    assert!(matches!(
+        serde_json::from_value(wait)?,
+        crate::data::Command::Wait {
+            milliseconds: None,
+            from_start: false,
+            key_off: false,
+            sample_end: true
+        }
+    ));
     Ok(())
 }
 
 #[test]
 fn shared_programs_expand_current_code_and_reject_conflicting_sample_bindings() -> Result<()> {
-    let (_, _, tables) = crate::package::tests::playback_data();
+    let tables = playback_tables();
     let tables: Arc<[u8]> = serde_json::to_vec(&tables)?.into();
     let shared = json!({"instructions":[{"operation":"start_sample","sample":2},{"operation":"end"}],
         "samples":{"2":{"path":"shared.flac"}}});
@@ -134,10 +102,7 @@ fn shared_programs_expand_current_code_and_reject_conflicting_sample_bindings() 
     duplicate["samples"] = shared["samples"].clone();
     assert!(expand(duplicate.clone(), shared.clone()).is_ok());
     duplicate["samples"]["2"]["key"] = 48.into();
-    assert!(
-        format!("{:#}", expand(duplicate, shared.clone()).err().unwrap())
-            .contains("conflicting sample 2")
-    );
+    expect_error(expand(duplicate, shared.clone()), "conflicting sample 2");
     let mut missing = definition.clone();
     missing["programs"]["1"] = "audio/effects/programs/missing/program.jsonc".into();
     assert!(expand(missing, shared.clone()).is_err());
@@ -161,7 +126,7 @@ fn prepared(bytes: Arc<[u8]>, extra: serde_json::Value) -> Result<Prepared> {
         .extend(extra.as_object().unwrap().clone());
     let definition: Definition = serde_json::from_value(definition)?;
     definition.prepare_in(
-        Some([[0., 0., 1., 0., 0.]; 2]),
+        Some(DRY),
         &mut |path, limit| {
             assert_eq!(path, "audio/effects/door/close.flac");
             assert_eq!(limit, MAX_FLAC_BYTES);
@@ -170,7 +135,14 @@ fn prepared(bytes: Arc<[u8]>, extra: serde_json::Value) -> Result<Prepared> {
         &mut SampleCache::default(),
     )
 }
-fn tick(synth: &Synthesizer, stream: &Stream, controls: LiveControls) -> Result<Option<BusFrame>> {
+fn tick(synth: &Synthesizer, stream: &Stream) -> Result<Option<BusFrame>> {
+    controlled(synth, stream, LiveControls::default())
+}
+fn controlled(
+    synth: &Synthesizer,
+    stream: &Stream,
+    controls: LiveControls,
+) -> Result<Option<BusFrame>> {
     stream.set_shared_controls([controls; CONTROLS_PER_BLOCK])?;
     synth.advance()?;
     Ok(stream.shared_frame())
@@ -200,13 +172,13 @@ fn named_battle_recordings_play_and_finish() -> Result<()> {
         let stream = Stream::in_synthesizer(effect, &synth)?;
         let mut audible = false;
         let mut frames = 0;
-        while let Some(frame) = tick(&synth, &stream, LiveControls::default())? {
+        while let Some(frame) = tick(&synth, &stream)? {
             audible |= frame.iter().flatten().any(|sample| sample.abs() > 100);
             frames += 1;
             assert!(frames < 5 * SOURCE_RATE, "cue {id} did not finish");
         }
         assert!(audible, "cue {id} must contain audible samples");
-        assert_eq!(synth.unread_frame(), [[0; 2]; 3]);
+        assert_eq!(synth.unread_frame(), SILENCE);
     }
     Ok(())
 }
@@ -218,7 +190,7 @@ fn silent_effect_has_the_same_voice_lifetime_as_its_flac_without_a_file() -> Res
         "kind":"silence", "frames":320, "sample_rate":SOURCE_RATE
     }))?;
     let silence = definition.prepare_in(
-        Some([[0., 0., 1., 0., 0.]; 2]),
+        Some(DRY),
         &mut |_, _| anyhow::bail!("silence must not read a file"),
         &mut SampleCache::default(),
     )?;
@@ -226,15 +198,15 @@ fn silent_effect_has_the_same_voice_lifetime_as_its_flac_without_a_file() -> Res
         panic!("missing silence clock")
     };
     assert!(clock.audio.pcm.is_empty());
-    let original_synth = Synthesizer::default();
-    let silent_synth = Synthesizer::default();
-    let original = Stream::in_synthesizer(recorded, &original_synth)?;
-    let silent = Stream::in_synthesizer(silence, &silent_synth)?;
-    for _ in 0..640 {
-        assert_eq!(
-            tick(&original_synth, &original, LiveControls::default())?,
-            tick(&silent_synth, &silent, LiveControls::default())?
-        );
+    let player = |cue| -> Result<_> {
+        let synth = Synthesizer::default();
+        let stream = Stream::in_synthesizer(cue, &synth)?;
+        Ok(move || tick(&synth, &stream))
+    };
+    let original = player(recorded)?;
+    let silent = player(silence)?;
+    for frame in 0..640 {
+        assert_eq!(original()?, silent()?, "frame {frame}");
     }
     Ok(())
 }
@@ -250,7 +222,7 @@ fn wave_alternatives_choose_once_per_play_and_keep_the_selected_loop() -> Result
         "loop":{"start_frame":0, "end_frame":1}
     }))?;
     let effect = definition.prepare_in(
-        Some([[0., 0., 1., 0., 0.]; 2]),
+        Some(DRY),
         &mut |path, _| {
             let sample = match path {
                 "first.flac" => 1000,
@@ -266,11 +238,11 @@ fn wave_alternatives_choose_once_per_play_and_keep_the_selected_loop() -> Result
     let mut heard = std::collections::BTreeSet::new();
     for _ in 0..16 {
         let stream = Stream::in_synthesizer(effect.clone(), &synth)?;
-        let first = tick(&synth, &stream, LiveControls::default())?.unwrap();
+        let first = tick(&synth, &stream)?.unwrap();
         heard.insert(first[0][0]);
         let random = synth.random_state();
         for _ in 1..BLOCK_FRAMES {
-            assert_eq!(tick(&synth, &stream, LiveControls::default())?, Some(first));
+            assert_eq!(tick(&synth, &stream)?, Some(first));
         }
         assert_eq!(synth.random_state(), random);
     }
@@ -293,7 +265,7 @@ fn stereo_recording_keeps_header_clock_and_exact_unblended_loop() -> Result<()> 
         [3000, -4000],
         [5000, -6000],
     ] {
-        let frame = tick(&synth, &stream, LiveControls::default())?.unwrap();
+        let frame = tick(&synth, &stream)?.unwrap();
         assert_eq!(frame, [expected, [0; 2], [0; 2]]);
         assert_eq!(
             stream.shared_frame(),
@@ -308,12 +280,9 @@ fn stereo_recording_keeps_header_clock_and_exact_unblended_loop() -> Result<()> 
     let synth = Synthesizer::default();
     let stream = Stream::in_synthesizer(sound, &synth)?;
     for expected in [[1000, -1000], [2000, -2000], [3000, -3000], [3000, -3000]] {
-        assert_eq!(
-            tick(&synth, &stream, LiveControls::default())?.unwrap()[0],
-            expected
-        );
+        assert_eq!(tick(&synth, &stream)?.unwrap()[0], expected);
     }
-    assert!(tick(&synth, &stream, LiveControls::default())?.is_none());
+    assert!(tick(&synth, &stream)?.is_none());
     Ok(())
 }
 
@@ -332,28 +301,28 @@ fn cue_controls_pan_source_gain_group_gain_sends_and_release_remain_live() -> Re
         ..Default::default()
     };
     assert_eq!(
-        tick(&synth, &stream, controls)?,
+        controlled(&synth, &stream, controls)?,
         Some([[2000, 0], [4000, 0], [2000, 0]])
     );
     controls.pan = Some(127);
     assert_eq!(
-        tick(&synth, &stream, controls)?,
+        controlled(&synth, &stream, controls)?,
         Some([[0, 2000], [0, 4000], [0, 2000]])
     );
     controls.mono = true;
     assert_eq!(
-        tick(&synth, &stream, controls)?,
+        controlled(&synth, &stream, controls)?,
         Some([[1000; 2], [2000; 2], [1000; 2]])
     );
     controls.release = true;
     let release = (u64::from(SOURCE_RATE)).div_ceil(1000);
     let mut previous = i32::MAX;
     for _ in 0..release {
-        let frame = tick(&synth, &stream, controls)?.unwrap();
+        let frame = controlled(&synth, &stream, controls)?.unwrap();
         assert!(frame[0][0] <= previous);
         previous = frame[0][0];
     }
-    assert!(tick(&synth, &stream, controls)?.is_none());
+    assert!(controlled(&synth, &stream, controls)?.is_none());
     Ok(())
 }
 
@@ -367,16 +336,16 @@ fn recordings_enter_at_queue_boundaries_and_share_effect_priority_limits() -> Re
     synth.advance()?;
     let delayed = Stream::in_synthesizer(sound.clone(), &synth)?;
     for _ in 1..BLOCK_FRAMES {
-        assert_eq!(
-            tick(&synth, &delayed, LiveControls::default())?,
-            Some([[0; 2]; 3])
-        );
+        assert_eq!(tick(&synth, &delayed)?, Some(SILENCE));
     }
-    assert_eq!(
-        tick(&synth, &delayed, LiveControls::default())?.unwrap()[0],
-        [1000; 2]
-    );
+    assert_eq!(tick(&synth, &delayed)?.unwrap()[0], [1000; 2]);
     drop(delayed);
+    expect_one_replacement(sound.clone(), sound)
+}
+
+/// Fill the effect pool with recordings, then admit a higher priority sound
+/// at the next block boundary. Exactly one old stream must stop.
+fn expect_one_replacement(sound: Prepared, new: Prepared) -> Result<()> {
     let synth = Synthesizer::default();
     let mut streams = Vec::new();
     for _ in 0..SOUND_EFFECT_VOICE_BUDGET {
@@ -384,29 +353,24 @@ fn recordings_enter_at_queue_boundaries_and_share_effect_priority_limits() -> Re
         stream.set_shared_controls([LiveControls::default(); CONTROLS_PER_BLOCK])?;
         streams.push(stream);
     }
-    synth.advance()?;
-    for stream in &streams {
-        assert!(stream.shared_frame().is_some());
-    }
-    for _ in 1..BLOCK_FRAMES {
-        synth.advance()?;
-    }
-    let important = Stream::in_synthesizer(sound, &synth)?;
-    important.set_shared_controls(
-        [LiveControls {
-            priority: Some(256),
-            ..Default::default()
-        }; CONTROLS_PER_BLOCK],
-    )?;
-    synth.advance()?;
-    assert!(important.shared_frame().is_some());
-    assert_eq!(
+    let playing = || {
         streams
             .iter()
-            .filter(|stream| stream.shared_frame().is_some())
-            .count(),
-        SOUND_EFFECT_VOICE_BUDGET - 1
-    );
+            .filter(|s| s.shared_frame().is_some())
+            .count()
+    };
+    synth.advance()?;
+    assert_eq!(playing(), SOUND_EFFECT_VOICE_BUDGET);
+    synth.advance_by(BLOCK_FRAMES - 1);
+    let important = Stream::in_synthesizer(new, &synth)?;
+    let priority = LiveControls {
+        priority: Some(256),
+        ..Default::default()
+    };
+    important.set_shared_controls([priority; CONTROLS_PER_BLOCK])?;
+    synth.advance()?;
+    assert!(important.shared_frame().is_some());
+    assert_eq!(playing(), SOUND_EFFECT_VOICE_BUDGET - 1);
     Ok(())
 }
 
@@ -425,7 +389,10 @@ fn malformed_replacements_do_not_fall_back_to_synthesis() -> Result<()> {
         json!({"audio":"../escape.flac"}),
         json!({"unexpected":true}),
     ] {
-        assert!(prepared(bytes.clone(), extra).is_err());
+        assert!(
+            prepared(bytes.clone(), extra.clone()).is_err(),
+            "accepted {extra}"
+        );
     }
     assert!(prepared(flac(3, 44100, &[1, 2, 3])?, json!({})).is_err());
     assert!(prepared(flac(1, 1000, &[1, 2, 3])?, json!({})).is_err());
@@ -441,84 +408,22 @@ fn malformed_replacements_do_not_fall_back_to_synthesis() -> Result<()> {
 
 #[test]
 fn native_programs_and_recordings_compete_for_the_same_effect_slots() -> Result<()> {
-    use crate::data::{Command, Event, EventKind, Interpolation, Note, ScoreOrigin, VoiceSource};
     let sound = prepared(
         flac(2, SOURCE_RATE, &[1000; 64])?,
         json!({"loop":{"start_frame":0,"end_frame":32}}),
     )?;
-    let synth = Synthesizer::default();
-    let mut recordings = Vec::new();
-    for _ in 0..SOUND_EFFECT_VOICE_BUDGET {
-        let stream = Stream::in_synthesizer(sound.clone(), &synth)?;
-        stream.set_shared_controls([LiveControls::default(); CONTROLS_PER_BLOCK])?;
-        recordings.push(stream);
-    }
-    synth.advance()?;
-    for recording in &recordings {
-        assert!(recording.shared_frame().is_some());
-    }
-    for _ in 1..BLOCK_FRAMES {
-        synth.advance()?;
-    }
-    let (mut resources, mut score, tables) = crate::package::tests::playback_data();
-    resources.programs.insert(
+    let mut case = Scenario::default();
+    case.program(1, [DIRECT, START_SAMPLE, WAIT_FOREVER]);
+    case.sound(
         1,
-        vec![
-            Command::Interpolation {
-                mode: Interpolation::Direct,
-                coefficients: 0,
-            },
-            Command::StartSample { sample: 2 },
-            Command::Wait {
-                milliseconds: None,
-                from_start: false,
-                key_off: false,
-                sample_end: false,
-            },
-        ],
-    );
-    score.origin = ScoreOrigin::SoundEffect;
-    score.first_events = vec![Event {
-        tick: 0,
-        channel: 0,
-        kind: EventKind::Notes {
-            source: VoiceSource::SoundEffect { id: 1 },
-            length: u16::MAX,
-            voices: vec![Note {
-                macro_id: 1,
-                key: 60,
-                velocity: 127,
-                pan: 64,
-                priority: 0,
-                max_voices: SOUND_EFFECT_VOICE_BUDGET as u8,
-            }],
+        u16::MAX,
+        Note {
+            priority: 0,
+            max_voices: SOUND_EFFECT_VOICE_BUDGET as u8,
+            ..FULL_VELOCITY
         },
-    }];
-    let native = Stream::in_synthesizer(
-        Prepared::from(Loaded::new(
-            resources,
-            score,
-            tables,
-            [[0., 0., 1., 0., 0.]; 2],
-        )?),
-        &synth,
-    )?;
-    native.set_shared_controls(
-        [LiveControls {
-            priority: Some(256),
-            ..Default::default()
-        }; CONTROLS_PER_BLOCK],
-    )?;
-    synth.advance()?;
-    assert!(native.shared_frame().is_some());
-    assert_eq!(
-        recordings
-            .iter()
-            .filter(|stream| stream.shared_frame().is_some())
-            .count(),
-        SOUND_EFFECT_VOICE_BUDGET - 1
     );
-    Ok(())
+    expect_one_replacement(sound, case.prepare()?.into())
 }
 
 #[test]
@@ -529,7 +434,7 @@ fn plain_flac_mapping_needs_no_descriptor() -> Result<()> {
         anyhow::bail!("a FLAC mapping must not read a JSON descriptor")
     })?;
     let prepared = definition.prepare_in(
-        Some([[0., 0., 1., 0., 0.]; 2]),
+        Some(DRY),
         &mut |path, _| {
             reads.push(path.to_owned());
             Ok(bytes.clone())

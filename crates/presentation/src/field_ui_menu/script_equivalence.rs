@@ -50,9 +50,13 @@ fn signature(menu: &Menu, batches: &DrawBatches) -> Result<String> {
                 hash.update(value.to_le_bytes());
             }
         }
-        hash.update((batch.indices.len() as u64).to_le_bytes());
-        for &index in &batch.indices {
-            hash.update(index.to_le_bytes());
+        // Preserve the recorded stream from before quads became implicit.
+        let quads = batch.positions.len() / 4;
+        hash.update(((quads * Batch::TRIANGLES.len()) as u64).to_le_bytes());
+        for quad in 0..quads {
+            for corner in Batch::TRIANGLES {
+                hash.update(((quad * 4 + corner) as u32).to_le_bytes());
+            }
         }
     }
     let mut digest = String::new();
@@ -106,13 +110,7 @@ fn compare(
             "{screen} at tick {tick}"
         );
         frame.tick = menu.tick;
-        let (page, observed, trail) = art.sample(
-            Source::Title(Some(&menu)),
-            &fixture.font,
-            &fixture.dialogue,
-            frame,
-            &animation,
-        )?;
+        let (page, observed, trail) = art.sample(Source::Title(Some(&menu)), frame, &animation)?;
         frame.previous_page = page;
         animation.trail = trail;
         let digest = signature(&menu, &observed)?;
@@ -163,7 +161,7 @@ fn stock_menu_scripts_match_native_draw_batches() -> Result<()> {
     use Button::{Accept, Down};
     use Page::*;
     let fixture = Fixture::load()?;
-    let art = fixture.artwork(&mut World::new())?;
+    let art = fixture.stage()?.art;
     let mut base = fixture.menu(Page::Main);
     base.at_save_point = true;
     let progress = base.checkpoint.as_mut().unwrap().progress_mut();

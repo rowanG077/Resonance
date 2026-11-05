@@ -29,7 +29,7 @@ pub(crate) fn has_uv(mesh: &Mesh, channel: usize) -> bool {
     }
 }
 
-pub(super) fn load(
+pub(crate) fn load(
     primitive: &gltf::Primitive<'_>,
     buffers: &[Vec<u8>],
     usage: RenderAssetUsages,

@@ -1,4 +1,4 @@
-use super::{Oracle, Trace, compare};
+use super::{Observation, Oracle, Trace, compare};
 use anyhow::{Context as ContextExt, Result, ensure};
 use serde_json::json;
 use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
@@ -9,9 +9,7 @@ pub(super) fn condition_branch(trace: &Trace, attempts: &[serde_json::Value]) ->
         .map(|attempt| {
             trace.events.iter().any(|event| {
                 event["kind"] == "condition_changed"
-                    && ["owner", "target", "clock", "presentation_clock"]
-                        .iter()
-                        .all(|&key| event[key] == attempt[key])
+                    && event.agrees(attempt, &["owner", "target", "clock", "presentation_clock"])
                     && event["after"]
                         .as_array()
                         .is_some_and(|conditions| conditions.contains(&attempt["condition"]))
@@ -218,22 +216,13 @@ fn every_arte_matches_dolphin() -> Result<()> {
                     source.setup.get("random_inputs").is_none(),
                     "observed random inputs cannot be combined with seed selection"
                 );
-                let stun = source
-                    .setup
-                    .get("contact_stun")
-                    .is_some_and(|value| value.as_array().is_some_and(|values| !values.is_empty()));
-                let effects = source
-                    .setup
-                    .get("chance_effects")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let conditions = source
-                    .setup
-                    .get("chance_conditions")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                let observed =
+                    |field: &str| source.setup[field].as_array().cloned().unwrap_or_default();
+                let stun = source.setup["contact_stun"]
+                    .as_array()
+                    .is_some_and(|values| !values.is_empty());
+                let effects = observed("chance_effects");
+                let conditions = observed("chance_conditions");
                 ensure!(
                     stun || !effects.is_empty() || !conditions.is_empty(),
                     "seed selection requires independently witnessed chance branches"
@@ -262,9 +251,10 @@ fn every_arte_matches_dolphin() -> Result<()> {
                             && source.events.iter().any(|event| {
                                 event["kind"] == "hit"
                                     && event["hp_change"].as_i64().is_some_and(|loss| loss < 0)
-                                    && ["owner", "target", "clock", "presentation_clock"]
-                                        .iter()
-                                        .all(|&key| event[key] == attempt[key])
+                                    && event.agrees(
+                                        attempt,
+                                        &["owner", "target", "clock", "presentation_clock"],
+                                    )
                             })
                     }) && condition_branch(&source, &conditions)
                         == conditions
@@ -276,9 +266,7 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 let branch = |trace: &Trace| {
                     json!({
                         "contact_stun": if stun { trace.setup["contact_stun"].clone() } else { serde_json::Value::Null },
-                        "effects": trace.events.iter().filter(|event| event["kind"] == "program_started"
-                            && effects.iter().any(|binding| ["owner", "bank", "program"].iter()
-                                .all(|&key| event[key] == binding[key]))).collect::<Vec<_>>(),
+                        "effects": select!(trace.events, kind = "program_started").filter(|event| effects.iter().any(|binding| event.agrees(binding, &["owner","bank","program"]))).collect::<Vec<_>>(),
                         "conditions": condition_branch(trace, &conditions),
                     })
                 };

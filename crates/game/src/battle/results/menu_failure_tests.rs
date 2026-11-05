@@ -1,7 +1,4 @@
-use super::{
-    menu_trace_tests::fixture_with_effect,
-    test_support::{PreparedFixture, command_visit},
-};
+use super::test_support::{Scenario, fixture_with_effect};
 use crate::{
     battle::command::{Command, Input, View},
     menu::{MenuAction, Page, script::test_controller},
@@ -11,7 +8,7 @@ use resonance_battle::{BattlePhase, Control, item::Effect};
 use resonance_events::input::Button;
 use std::sync::Arc;
 
-fn select_tech(from: &str, to: &str) -> Result<PreparedFixture> {
+fn select_tech(from: &str, to: &str) -> Result<Scenario> {
     let mut f = fixture_with_effect(Effect::Scan, u8::MAX, |_, _| Ok(()))?;
     f.candidate
         .set_menu_scripts(Arc::new(test_controller("tech", from, to)?));
@@ -19,7 +16,7 @@ fn select_tech(from: &str, to: &str) -> Result<PreparedFixture> {
     Ok(f)
 }
 
-fn assert_resumed(mut f: PreparedFixture, failed: bool) -> Result<()> {
+fn assert_resumed(mut f: Scenario, failed: bool) -> Result<()> {
     let error = f.lifecycle.take_menu_failure();
     if failed {
         let error = error.context("missing editor failure")?;
@@ -41,7 +38,7 @@ fn assert_resumed(mut f: PreparedFixture, failed: bool) -> Result<()> {
     assert_eq!(f.battle.actors()[0].control, Control::Manual);
 
     // Continue through the script, close the strip and resume live combat.
-    command_visit(&mut f, Input::step(1))?;
+    f.command(Input::step(1))?;
     let strip = f.candidate.command_script().context("missing strip")?;
     assert_eq!(
         strip.value("menu::battle_state::selected"),
@@ -50,10 +47,10 @@ fn assert_resumed(mut f: PreparedFixture, failed: bool) -> Result<()> {
     if !failed {
         assert_eq!(strip.value("menu::tech::visited"), Some(1));
     }
-    command_visit(&mut f, Input::cancel())?;
+    f.command(Input::cancel())?;
     assert!(f.lifecycle.command_frame().is_none());
     let before = f.battle.ledger().elapsed_ticks;
-    command_visit(&mut f, Input::default())?;
+    f.command(Input::default())?;
     assert_eq!(f.battle.ledger().elapsed_ticks, before + 1);
     assert!(f.lifecycle.take_menu_failure().is_none());
     Ok(())
@@ -93,7 +90,7 @@ fn failed_editor_layout_discards_the_control_change_and_resumes_the_strip() -> R
     )?;
     assert_eq!(f.view(), View::Editor(Page::Tech));
     for action in [MenuAction::Up, MenuAction::Details] {
-        command_visit(&mut f, Input::shared(action))?;
+        f.command(Input::shared(action))?;
     }
     assert_resumed(f, true)
 }
@@ -108,11 +105,9 @@ fn battle_editor_reads_holds_and_position_taps_alongside_the_resolved_action() -
     )?;
     let mut input = Input::shared(MenuAction::Down);
     input.raw_menu.held_buttons = [Button::Menu].into();
-    input.raw_menu.position_pressed[0] = true;
-    command_visit(&mut f, input)?;
-    assert_eq!(f.candidate.editor_value("menu::tech_state::slot"), 1);
-    input.raw_menu.position_pressed[0] = false;
-    command_visit(&mut f, input)?;
-    assert_eq!(f.candidate.editor_value("menu::tech_state::slot"), 1);
-    Ok(())
+    f.check_steps([(true, 1), (false, 1)], |f, pressed| {
+        input.raw_menu.position_pressed[0] = pressed;
+        f.command(input)?;
+        Ok(f.ui_value("menu::tech_state::slot"))
+    })
 }

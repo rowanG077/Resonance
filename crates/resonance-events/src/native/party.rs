@@ -1,5 +1,7 @@
 //! Native argument adaptation for persistent party services.
-use super::{NativeHost, NativeResult, Wait, require};
+use super::{NativeHost, NativeResult, ResourceLibrary, Wait, require};
+use crate::party::{Member, Party};
+use resonance_content::resources::{Key, Resource};
 use resonance_content::{
     arte::document as artes, characters, cooking, ex_skills, session::MAX_FORMATION_SIZE, titles,
 };
@@ -9,11 +11,59 @@ use symphonia_constants::{
     SessionToggle, SorcerersRingMode, TitleLookup, TitleSelection,
 };
 use symphonia_script::NativeCall;
-use symphonia_script_vm::{Memory, NativeValue};
+use symphonia_script::vm::{Memory, NativeValue};
+use symphonia_script::vm::{NativeResult::Continue, NativeValue::Scalar};
 
 pub(super) fn is_party_property(property: ActorProperty) -> bool {
     use ActorProperty::*;
     matches!(property, RerollLuck | Conditions | Level | Hp | Tp | Luck)
+}
+
+fn resource<T: Resource>(key: Option<&Key<T>>) -> NativeResult {
+    NativeResult::Resource(key.map_or(Scalar(0), ResourceLibrary::asset))
+}
+
+/// The high word requests a resource in a slot. Otherwise the low byte
+/// identifies a character, with a special search for the first vacant slot.
+fn find_party_member(
+    party: &Party,
+    resources: &ResourceLibrary,
+    value: &NativeValue,
+) -> Result<NativeResult, String> {
+    let owner = match value {
+        Scalar(n) if n & !0xffff != 0 => {
+            let slot = (n & 0xffff) as usize;
+            return Ok(resource(
+                party
+                    .formation
+                    .get(slot)
+                    .filter(|_| slot < MAX_FORMATION_SIZE),
+            ));
+        }
+        Scalar(0) => None,
+        Scalar(n) if *n as u8 == 0 => {
+            let count = party.formation.len();
+            return Ok(Continue(Some(if count < MAX_FORMATION_SIZE {
+                count as i32 + 1
+            } else {
+                0
+            })));
+        }
+        Scalar(n) => resources.key_if_bound(&Scalar(i32::from(*n as u8)))?,
+        _ => Some(resources.key(value)?),
+    };
+    let slot =
+        owner.and_then(|key: characters::Key| party.formation.iter().position(|p| p == &key));
+    Ok(Continue(Some(slot.map_or(0, |i| i as i32 + 1))))
+}
+
+fn update_flag<T: Ord>(flags: &mut std::collections::BTreeSet<T>, key: T, mode: i32) -> i32 {
+    let owned = match FigurineOperation::try_from(mode) {
+        Ok(FigurineOperation::SetOwned) => !flags.insert(key),
+        Ok(FigurineOperation::ClearOwned) => flags.remove(&key),
+        _ => flags.contains(&key),
+    };
+    i32::from(owned)
 }
 
 impl NativeHost<'_> {
@@ -30,15 +80,14 @@ impl NativeHost<'_> {
         if property == ActorProperty::Luck && value.is_some() {
             return Err("derived luck is read-only".into());
         }
-        let Some(index) = self
+        let Some(member) = self
             .world
             .party
-            .as_ref()
-            .and_then(|party| party.member_index(owner).ok())
+            .as_mut()
+            .and_then(|p| p.members.iter_mut().find(|m| &m.character == owner))
         else {
             return Ok(Some(0));
         };
-        let member = &mut self.world.party.as_mut().unwrap().members[index];
         Ok(Some(match property {
             ActorProperty::Conditions => {
                 let previous = script_conditions(member) as i32;
@@ -59,13 +108,8 @@ impl NativeHost<'_> {
                 }
                 previous
             }
-            ActorProperty::Level => {
-                if value.is_none() {
-                    i32::from(member.level)
-                } else {
-                    0
-                }
-            }
+            ActorProperty::Level if value.is_none() => i32::from(member.level),
+            ActorProperty::Level => 0,
             ActorProperty::Luck => i32::from(
                 member
                     .stats(
@@ -76,14 +120,11 @@ impl NativeHost<'_> {
                     )
                     .luck,
             ),
-            ActorProperty::RerollLuck => {
-                if value.is_some() && live {
-                    member.luck = (crate::world::random(&mut self.world.random_state) % 100) as u8;
-                    i32::from(member.luck) * 10
-                } else {
-                    0
-                }
+            ActorProperty::RerollLuck if value.is_some() && live => {
+                member.luck = (crate::world::random(&mut self.world.random_state) % 100) as u8;
+                i32::from(member.luck) * 10
             }
+            ActorProperty::RerollLuck => 0,
             _ => unreachable!(),
         }))
     }
@@ -96,8 +137,7 @@ impl NativeHost<'_> {
     ) -> Result<NativeResult, String> {
         let scalar = |index: usize| a[index].as_scalar();
         let resources = self.resources;
-        let data = self
-            .resources
+        let data = resources
             .session_data
             .as_ref()
             .ok_or("session definitions are missing")?;
@@ -111,12 +151,7 @@ impl NativeHost<'_> {
                 };
                 name.push_str(&text);
             }
-            require(
-                !name.is_empty()
-                    && name.chars().count() <= 12
-                    && !name.chars().any(char::is_control),
-                "invalid character name",
-            )?;
+            require(Member::valid_name(&name), "invalid character name")?;
             let party = self
                 .world
                 .party
@@ -124,22 +159,13 @@ impl NativeHost<'_> {
                 .ok_or("party is not initialized")?;
             let index = party.member_index(&owner)?;
             party.members[index].name = Some(name);
-            return Ok(NativeResult::Continue(None));
+            return Ok(Continue(None));
         }
-        let controlled_owner = self
-            .world
-            .actors
-            .get(&self.world.controlled_actor)
-            .and_then(|actor| actor.character.clone());
-        let character = |value: &NativeValue| -> Result<characters::Key, String> {
-            if value == &NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
-                controlled_owner
-                    .clone()
-                    .ok_or_else(|| "controlled actor has no playable owner".into())
-            } else {
-                resources.key(value)
-            }
-        };
+        // Resolve the live selector once, before mutably borrowing the party.
+        // Commands that expect raw character keys still use the resource table.
+        let controlled =
+            (a.first() == Some(&Scalar(crate::CONTROLLED_ACTOR))).then(|| self.character(&a[0]));
+        let character = || controlled.clone().unwrap_or_else(|| resources.key(&a[0]));
         let party = self
             .world
             .party
@@ -147,98 +173,15 @@ impl NativeHost<'_> {
             .ok_or("party is not initialized")?;
         let random = &mut self.world.gameplay_random;
         let mut value = None;
-        let member = || -> Result<usize, String> { party.member_index(&character(&a[0])?) };
+        let member = || -> Result<usize, String> { party.member_index(&character()?) };
         match op {
-            NativeCall::ConfigureBattleRules => {
-                use std::mem::replace;
-                let rules = &mut party.battle_rules;
-                value = Some(match BattleRule::try_from(scalar(0)?) {
-                    Ok(BattleRule::Modifiers) => {
-                        let previous = party
-                            .exchange_battle_flags(scalar(1)?)
-                            .map_err(|error| error.to_string())?;
-                        i32::from(previous)
-                    }
-                    Ok(BattleRule::DisabledCommands) => {
-                        i32::from(replace(&mut rules.disabled_commands, scalar(1)? as u8))
-                    }
-                    Ok(BattleRule::Coliseum) => {
-                        i32::from(replace(&mut rules.coliseum, scalar(1)? != 0))
-                    }
-                    Ok(BattleRule::AttackPercent) => {
-                        i32::from(replace(&mut rules.attack_adjustment, scalar(1)? as i8))
-                    }
-                    Ok(BattleRule::DefensePercent) => {
-                        i32::from(replace(&mut rules.defense_adjustment, scalar(1)? as i8))
-                    }
-                    Ok(BattleRule::IntelligencePercent) => i32::from(replace(
-                        &mut rules.intelligence_adjustment,
-                        scalar(1)? as i8,
-                    )),
-                    _ => return Err("unknown battle rule".into()),
-                });
-            }
-            NativeCall::ConfigureMonsterKnowledge => {
-                let id = resources.key::<resonance_content::monster::Monster>(&a[0])?;
-                require(
-                    (-1..64).contains(&scalar(1)?),
-                    "invalid monster knowledge flags",
-                )?;
-                let previous = party
-                    .monsters
-                    .get(&id)
-                    .map_or(0, |knowledge| knowledge.script_flags());
-                value = Some(i32::from(previous));
-                if scalar(1)? != -1 {
-                    let flags = if scalar(1)? == 0 {
-                        0
-                    } else {
-                        previous | scalar(1)? as u8
-                    };
-                    party
-                        .monsters
-                        .entry(id)
-                        .or_default()
-                        .set_script_flags(flags);
-                }
-            }
-            NativeCall::ConfigureFigurine => {
-                fn update<T: Ord>(
-                    flags: &mut std::collections::BTreeSet<T>,
-                    key: T,
-                    mode: i32,
-                ) -> i32 {
-                    let previous = i32::from(flags.contains(&key));
-                    match FigurineOperation::try_from(mode) {
-                        Ok(FigurineOperation::SetOwned) => {
-                            flags.insert(key);
-                        }
-                        Ok(FigurineOperation::ClearOwned) => {
-                            flags.remove(&key);
-                        }
-                        _ => {}
-                    }
-                    previous
-                }
-                // Steam assigns figurines to some of the GameCube bank's spare bits.
-                let key = resources.key_if_bound::<resonance_content::figurine::Figurine>(&a[1])?;
-                value = Some(match key {
-                    Some(key) => update(&mut party.figurines, key, scalar(0)?),
-                    None => match scalar(1)? {
-                        id @ 288..328 => {
-                            update(&mut party.figurine_reserved_flags, id as u16, scalar(0)?)
-                        }
-                        328.. => 0,
-                        id => return Err(format!("unbound figurine resource {id}")),
-                    },
-                });
-            }
             NativeCall::RecipeProficiency => {
                 let index = member()?;
                 let key = resources.key::<cooking::Recipe>(&a[1])?;
                 let skill = party.members[index].cooking.entry(key).or_default();
-                if scalar(2)? > 0 {
-                    *skill = (i64::from(*skill) + i64::from(scalar(2)?) * 3).min(8) as u8;
+                let increase = scalar(2)?;
+                if increase > 0 {
+                    *skill = (i64::from(*skill) + i64::from(increase) * 3).min(8) as u8;
                 }
                 value = Some(i32::from(if *skill == 8 { 3 } else { *skill / 3 }));
             }
@@ -254,15 +197,7 @@ impl NativeHost<'_> {
                     )?;
                     party.members[index].title = key;
                 }
-                return Ok(NativeResult::Resource(super::ResourceLibrary::asset(
-                    &previous,
-                )));
-            }
-            NativeCall::ForgetTitle => {
-                let key = resources.key::<titles::Entry>(&a[0])?;
-                let owner = &resources.entry(&key)?.character;
-                let index = party.member_index(owner)?;
-                party.members[index].titles.remove(&key);
+                return Ok(resource(Some(&previous)));
             }
             NativeCall::AddGrade => {
                 party.grade_hundredths = (i64::from(party.grade_hundredths)
@@ -280,16 +215,15 @@ impl NativeHost<'_> {
                 let level = scalar(2)?;
                 if level < ExGemUpdate::Clear.raw() {
                     let target = &party.members[index];
-                    self.registers[0] = NativeValue::Scalar(i32::from(target.ex_gems[slot]));
+                    self.registers[0] = Scalar(i32::from(target.ex_gems[slot]));
                     self.registers[1] = target.ex_skills[slot]
                         .as_ref()
-                        .map_or(NativeValue::Scalar(0), super::ResourceLibrary::asset);
+                        .map_or(Scalar(0), ResourceLibrary::asset);
                 } else {
                     require(level <= 5, "invalid EX gem level")?;
-                    let skill = (level > ExGemUpdate::Clear.raw()
-                        && a[3] != NativeValue::Scalar(0))
-                    .then(|| resources.key::<ex_skills::Skill>(&a[3]))
-                    .transpose()?;
+                    let skill = (level > ExGemUpdate::Clear.raw() && a[3] != Scalar(0))
+                        .then(|| resources.key::<ex_skills::Skill>(&a[3]))
+                        .transpose()?;
                     require(
                         party.assign_ex_slot(data, index, slot, level as u8, skill)?,
                         "EX skill does not match gem",
@@ -297,12 +231,12 @@ impl NativeHost<'_> {
                 }
             }
             // Retail events query and restore costumes for all eight formation slots.
-            NativeCall::SetCharacterCostume if a[0] == NativeValue::Scalar(0) => value = Some(0),
+            NativeCall::SetCharacterCostume if a[0] == Scalar(0) => value = Some(0),
             NativeCall::SetCharacterCostume => {
-                let owner = character(&a[0])?;
+                let owner = character()?;
                 let index = party.member_index(&owner)?;
                 let previous = party.members[index].costume.clone();
-                if a[1] != NativeValue::Scalar(-1) {
+                if a[1] != Scalar(-1) {
                     let selected = resources.costume(&owner, &a[1])?;
                     let visible_owner = self.world.actors.values().any(|actor| {
                         actor.party_member && actor.character.as_ref() == Some(&owner)
@@ -333,22 +267,19 @@ impl NativeHost<'_> {
                             let operation = self
                                 .world
                                 .request_resource(selection, crate::ResourceAction::Prepare)?;
-                            *self.wait = Some(crate::operation::Wait::CostumeChange {
+                            return self.suspend(Wait::CostumeChange {
                                 operation,
                                 character: owner,
                                 previous,
                                 selected,
                             });
-                            return Ok(NativeResult::Suspend);
                         }
                     }
                     self.world
                         .change_costume(resources, &owner, &previous, selected)
                         .map_err(|e| e.to_string())?;
                 }
-                return Ok(NativeResult::Resource(super::ResourceLibrary::asset(
-                    &previous,
-                )));
+                return Ok(resource(Some(&previous)));
             }
             NativeCall::SetRingTimer => party.travel.ring_timer = scalar(0)? as u32,
             NativeCall::GetRingTimer => value = Some(party.travel.ring_timer as i32),
@@ -365,8 +296,7 @@ impl NativeHost<'_> {
                     .filter(|&role| role != PartyCharacterId::Lloyd)
                 {
                     if scalar(original.index())? as u8 != 0 {
-                        let owner = resources
-                            .key::<characters::Entry>(&NativeValue::Scalar(original.into()))?;
+                        let owner = resources.key::<characters::Entry>(&Scalar(original.into()))?;
                         let index = party.member_index(&owner)?;
                         candidates.push((index, original));
                     }
@@ -376,14 +306,12 @@ impl NativeHost<'_> {
                 });
                 require(!candidates.is_empty(), "affinity ranking has no candidates")?;
                 let rank = (scalar(0)?.max(1) as usize).min(candidates.len()) - 1;
-                return Ok(NativeResult::Resource(super::ResourceLibrary::asset(
-                    &party.members[candidates[rank].0].character,
-                )));
+                return Ok(resource(Some(&party.members[candidates[rank].0].character)));
             }
             NativeCall::ConfigureSorcerersRing => {
                 let old: [u8; 2] = party.travel.sorcerers_ring.into();
-                self.registers[0] = NativeValue::Scalar(i32::from(old[0]));
-                self.registers[1] = NativeValue::Scalar(i32::from(old[1]));
+                self.registers[0] = Scalar(i32::from(old[0]));
+                self.registers[1] = Scalar(i32::from(old[1]));
                 if scalar(0)? != SorcerersRingMode::Query.raw() {
                     party.travel.sorcerers_ring =
                         [scalar(0)? as u8, scalar(1)? as u8].try_into()?;
@@ -412,7 +340,7 @@ impl NativeHost<'_> {
                     _ => {
                         value = Some(if party.cooking.known.contains(&key) {
                             match &a[0] {
-                                NativeValue::Scalar(id) => 1i32.wrapping_shl(*id as u32 & 31),
+                                Scalar(id) => 1i32.wrapping_shl(*id as u32 & 31),
                                 _ => 1,
                             }
                         } else {
@@ -421,75 +349,35 @@ impl NativeHost<'_> {
                     }
                 }
             }
-            NativeCall::FindPartyMember => {
-                if let NativeValue::Scalar(number) = &a[0] {
-                    if number & !0xffff != 0 {
-                        let slot = (*number & 0xffff) as usize;
-                        return Ok(NativeResult::Resource(
-                            party
-                                .formation
-                                .get(slot)
-                                .filter(|_| slot < 8)
-                                .map_or(NativeValue::Scalar(0), super::ResourceLibrary::asset),
-                        ));
-                    }
-                    if *number == 0 {
-                        value = Some(0);
-                    } else if *number as u8 == 0 {
-                        value = Some(if party.formation.len() < MAX_FORMATION_SIZE {
-                            party.formation.len() as i32 + 1
-                        } else {
-                            0
-                        });
-                    } else {
-                        let key = resources.key_if_bound::<characters::Entry>(
-                            &NativeValue::Scalar(i32::from(*number as u8)),
-                        )?;
-                        value = Some(
-                            key.as_ref()
-                                .and_then(|key| party.formation.iter().position(|p| p == key))
-                                .map_or(0, |index| index as i32 + 1),
-                        );
-                    }
-                } else {
-                    let key = character(&a[0])?;
-                    value = Some(
-                        party
-                            .formation
-                            .iter()
-                            .position(|p| p == &key)
-                            .map_or(0, |index| index as i32 + 1),
-                    );
-                }
-            }
-            NativeCall::GetTitle if a[1] == NativeValue::Scalar(TitleLookup::Equipped.into()) => {
+            NativeCall::FindPartyMember => return find_party_member(party, resources, &a[0]),
+            NativeCall::GetTitle if a[1] == Scalar(TitleLookup::Equipped.into()) => {
                 let index = party.member_index(&resources.key(&a[0])?)?;
-                return Ok(NativeResult::Resource(super::ResourceLibrary::asset(
-                    &party.members[index].title,
-                )));
+                return Ok(resource(Some(&party.members[index].title)));
             }
-            NativeCall::LearnTitle | NativeCall::GetTitle => {
+            NativeCall::LearnTitle | NativeCall::GetTitle | NativeCall::ForgetTitle => {
                 let key =
                     resources.key::<titles::Entry>(&a[usize::from(op == NativeCall::GetTitle)])?;
-                let owner = &resources.entry(&key)?.character;
-                let index = party.member_index(owner)?;
-                if op == NativeCall::GetTitle {
-                    value = Some(i32::from(party.members[index].titles.contains(&key)));
-                } else {
-                    party.members[index].titles.insert(key);
+                let index = party.member_index(&resources.entry(&key)?.character)?;
+                let titles = &mut party.members[index].titles;
+                match op {
+                    NativeCall::LearnTitle => {
+                        titles.insert(key);
+                    }
+                    NativeCall::ForgetTitle => {
+                        titles.remove(&key);
+                    }
+                    _ => value = Some(i32::from(titles.contains(&key))),
                 }
             }
-            NativeCall::AddPartyMember | NativeCall::RemovePartyMember
-                if a[0] == NativeValue::Scalar(0) =>
-            {
+            NativeCall::AddPartyMember | NativeCall::RemovePartyMember if a[0] == Scalar(0) => {
                 value = Some(1)
             }
             NativeCall::AddPartyMember => {
-                let owner = character(&a[0])?;
+                let owner = character()?;
                 value = Some(i32::from(!party.add_member(data, &owner)?));
             }
             NativeCall::RemovePartyMember => {
-                let owner = character(&a[0])?;
+                let owner = character()?;
                 value = Some(
                     if let Some(index) = party.formation.iter().position(|key| key == &owner) {
                         party.formation.remove(index);
@@ -506,12 +394,10 @@ impl NativeHost<'_> {
                 *affinity = affinity.saturating_add(scalar(1)?).clamp(-10000, 10000);
                 value = Some(*affinity);
             }
-            NativeCall::GetItemCount | NativeCall::ChangeItemCount
-                if a[0] == NativeValue::Scalar(0) =>
-            {
+            NativeCall::GetItemCount | NativeCall::ChangeItemCount if a[0] == Scalar(0) => {
                 value = Some(0);
             }
-            NativeCall::EquipItem if a[1] == NativeValue::Scalar(0) => {}
+            NativeCall::EquipItem if a[1] == Scalar(0) => {}
             NativeCall::GetItemCount => {
                 let key = resources.item(&a[0])?;
                 value = Some(i32::from(party.items.get(&key).copied().unwrap_or(0)));
@@ -533,13 +419,8 @@ impl NativeHost<'_> {
             }
             NativeCall::GetEquippedItem => {
                 let slot = usize::try_from(scalar(1)?).map_err(|_| "invalid equipment slot")?;
-                return Ok(NativeResult::Resource(
-                    party.members[member()?]
-                        .equipment
-                        .get(slot)
-                        .and_then(Option::as_ref)
-                        .map_or(NativeValue::Scalar(0), super::ResourceLibrary::asset),
-                ));
+                let equipment = &party.members[member()?].equipment;
+                return Ok(resource(equipment.get(slot).and_then(Option::as_ref)));
             }
             NativeCall::EquipItem => {
                 let index = member()?;
@@ -584,29 +465,20 @@ impl NativeHost<'_> {
                     Rest => party.heal(|| random.next_u32()),
                     ReviveIncapacitated => party.revive_incapacitated(),
                     mode => {
-                        let change: [i16; 2] = match mode {
-                            RestoreHp100Percent => [100, 0],
-                            RestoreHp50Percent => [50, 0],
-                            RestoreHp10Percent => [10, 0],
-                            RestoreHp5Percent => [5, 0],
-                            RestoreHp1Percent => [1, 0],
-                            RestoreTp100Percent => [0, 100],
-                            RestoreTp50Percent => [0, 50],
-                            RestoreTp10Percent => [0, 10],
-                            RestoreTp5Percent => [0, 5],
-                            RestoreTp1Percent => [0, 1],
-                            DamageHp100Percent => [-100, 0],
-                            DamageHp50Percent => [-50, 0],
-                            DamageHp10Percent => [-10, 0],
-                            DamageHp5Percent => [-5, 0],
-                            DamageHp1Percent => [-1, 0],
-                            DrainTp100Percent => [0, -100],
-                            DrainTp50Percent => [0, -50],
-                            DrainTp10Percent => [0, -10],
-                            DrainTp5Percent => [0, -5],
-                            DrainTp1Percent => [0, -1],
-                            DamageHp20Percent => [-20, 0],
-                            Rest | ReviveIncapacitated => unreachable!(),
+                        // Four consecutive five-entry banks encode recovery or
+                        // damage, alternating HP then TP. The 20% hazard follows.
+                        let change: [i16; 2] = if mode == DamageHp20Percent {
+                            [-20, 0]
+                        } else {
+                            let index = (mode.raw() - RestoreHp100Percent.raw()) as usize;
+                            let percent = [100, 50, 10, 5, 1][index % 5];
+                            let mut change = [0; 2];
+                            change[index / 5 % 2] = if mode >= DamageHp100Percent {
+                                -percent
+                            } else {
+                                percent
+                            };
+                            change
                         };
                         if change[0] < 0 {
                             let leader = party
@@ -633,15 +505,14 @@ impl NativeHost<'_> {
             NativeCall::RaisePartyMemberLevel => {
                 let index = member()?;
                 let level = if scalar(1)? == -1 {
-                    let others: Vec<_> = party
-                        .formation
-                        .iter()
-                        .filter_map(|key| party.member(key))
-                        .filter(|m| m.character != party.members[index].character)
-                        .collect();
-                    require(!others.is_empty(), "cannot average an empty party")?;
-                    (others.iter().map(|m| u32::from(m.level)).sum::<u32>() / others.len() as u32)
-                        as u8
+                    let others = party
+                        .active_members()
+                        .filter(|m| m.character != party.members[index].character);
+                    let (sum, count) = others.fold((0, 0), |(sum, count), m| {
+                        (sum + u32::from(m.level), count + 1)
+                    });
+                    require(count > 0, "cannot average an empty party")?;
+                    (sum / count) as u8
                 } else {
                     u8::try_from(scalar(1)?).map_err(|_| "invalid target level")?
                 };
@@ -652,108 +523,184 @@ impl NativeHost<'_> {
                     .map(|title| title.growth);
                 party.raise_level(data, index, level, growth, || random.next_u32())?;
             }
+            _ => return Err("unknown party operation".into()),
+        }
+        Ok(Continue(value))
+    }
+    pub(crate) fn party_settings(
+        &mut self,
+        op: NativeCall,
+        a: &[NativeValue],
+        memory: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        let scalar = |index: usize| a[index].as_scalar();
+        let resources = self.resources;
+        let data = resources
+            .session_data
+            .as_ref()
+            .ok_or("session definitions are missing")?;
+        let party = self
+            .world
+            .party
+            .as_mut()
+            .ok_or("party is not initialized")?;
+        let value;
+        match op {
+            NativeCall::ConfigureBattleRules => {
+                use BattleRule::*;
+                use std::mem::replace;
+                let rule = BattleRule::try_from(scalar(0)?).map_err(|_| "unknown battle rule")?;
+                let next = scalar(1)?;
+                let rules = &mut party.battle_rules;
+                value = Some(match rule {
+                    Modifiers => i32::from(
+                        party
+                            .exchange_battle_flags(next)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    DisabledCommands => {
+                        i32::from(replace(&mut rules.disabled_commands, next as u8))
+                    }
+                    Coliseum => i32::from(replace(&mut rules.coliseum, next != 0)),
+                    AttackPercent => i32::from(replace(&mut rules.attack_adjustment, next as i8)),
+                    DefensePercent => i32::from(replace(&mut rules.defense_adjustment, next as i8)),
+                    IntelligencePercent => {
+                        i32::from(replace(&mut rules.intelligence_adjustment, next as i8))
+                    }
+                });
+            }
+            NativeCall::ConfigureMonsterKnowledge => {
+                let id = resources.key::<resonance_content::monster::Monster>(&a[0])?;
+                let flags = scalar(1)?;
+                require((-1..64).contains(&flags), "invalid monster knowledge flags")?;
+                let previous = party.monsters.get(&id).map_or(0, |m| m.script_flags());
+                value = Some(i32::from(previous));
+                if flags != -1 {
+                    let next = if flags == 0 {
+                        0
+                    } else {
+                        previous | flags as u8
+                    };
+                    party.monsters.entry(id).or_default().set_script_flags(next);
+                }
+            }
+            NativeCall::ConfigureFigurine => {
+                // Steam assigns figurines to some of the GameCube bank's spare bits.
+                let key = resources.key_if_bound::<resonance_content::figurine::Figurine>(&a[1])?;
+                value = Some(match key {
+                    Some(key) => update_flag(&mut party.figurines, key, scalar(0)?),
+                    None => match scalar(1)? {
+                        id @ 288..328 => {
+                            update_flag(&mut party.figurine_reserved_flags, id as u16, scalar(0)?)
+                        }
+                        328.. => 0,
+                        id => return Err(format!("unbound figurine resource {id}")),
+                    },
+                });
+            }
             NativeCall::ConfigureSession => {
+                use SessionCommand::*;
                 let command = SessionCommand::try_from(scalar(0)?)
                     .map_err(|_| "unsupported session setting")?;
-                if command == SessionCommand::ReplayMovie {
-                    *self.wait = Some(Wait::ReturnZero(self.play_movie(&a[1])?));
-                    return Ok(NativeResult::Suspend);
-                }
-                if command == SessionCommand::Casino {
-                    use crate::menu::{Request, Target};
-                    let target = match scalar(1)? {
-                        0 => Target::Blackjack,
-                        1 => Target::Slots,
-                        _ => return Err("unknown casino game".into()),
-                    };
-                    require(self.world.menu_request.is_none(), "nested menu request")?;
-                    let operation = self.world.operations.begin()?;
-                    // ConfigureSession returns zero without clearing the choice registers.
-                    *self.wait = Some(Wait::ReturnZero(operation.clone()));
-                    self.world.menu_request = Some(Request { target, operation });
-                    return Ok(NativeResult::Suspend);
-                }
-                if matches!(
-                    command,
-                    SessionCommand::ReturnToTitle
-                        | SessionCommand::GameOver
-                        | SessionCommand::Credits
-                ) {
-                    use crate::session_screen::{Request, Target};
-                    require(
-                        self.world.screen_request.is_none(),
-                        "session screen already requested",
-                    )?;
-                    let operation = self.world.operations.begin()?;
-                    self.world.screen_request = Some(Request {
-                        target: match command {
-                            SessionCommand::ReturnToTitle => Target::Title,
-                            SessionCommand::GameOver => Target::GameOver,
-                            _ => Target::Credits,
-                        },
-                        operation: operation.clone(),
-                    });
-                    *self.wait = Some(if command == SessionCommand::Credits {
-                        self.world
-                            .audio_commands
-                            .push(crate::AudioCommand::Music(crate::MusicCommand::Stop));
-                        Wait::Result(operation)
-                    } else {
-                        Wait::Complete(operation)
-                    });
-                    return Ok(NativeResult::Suspend);
-                }
-                if command == SessionCommand::StartNewGamePlus {
-                    self.world
-                        .start_new_game_plus(memory, data)
-                        .map_err(|e| e.to_string())?;
-                    return Ok(NativeResult::Continue(Some(0)));
-                }
-                if command == SessionCommand::RecordGameClear {
-                    let shop = &self
-                        .resources
-                        .menu_data
-                        .as_ref()
-                        .ok_or("Grade Shop is not cooked")?
-                        .grade_shop;
-                    return Ok(NativeResult::Continue(Some(i32::from(
-                        party.record_clear(shop).map_err(|e| e.to_string())?,
-                    ))));
-                }
-                if command == SessionCommand::GameClearCount {
-                    // This query ignores its second argument, including zero.
-                    return Ok(NativeResult::Continue(Some(i32::from(party.game_clears))));
-                }
-                if command == SessionCommand::MenuDisabled {
-                    let previous = self.world.menu_blocked();
-                    if scalar(1)? != SessionToggle::Query.raw() {
-                        self.world.menu_disabled = scalar(1)? & 1 != 0;
-                    }
-                    return Ok(NativeResult::Continue(Some(i32::from(previous))));
-                }
-                if command == SessionCommand::EventVoiceover {
-                    let previous = party.event_voiceover();
-                    let value = scalar(1)?;
-                    if value != SessionToggle::Query.raw() {
-                        let enabled = value & 1 != 0;
-                        let preference = party.settings.preferences.event_voiceover;
-                        party.event_voiceover_override = (enabled != preference).then_some(enabled);
-                    }
-                    return Ok(NativeResult::Continue(Some(i32::from(previous))));
-                }
-                let setting = match command {
-                    SessionCommand::Rumble => &mut party.settings.preferences.rumble,
-                    SessionCommand::SkitNotifications => {
-                        &mut party.settings.preferences.skit_notifications
-                    }
-                    SessionCommand::Stereo => &mut party.settings.preferences.stereo,
-                    SessionCommand::LeaderLocked => &mut party.leader_locked,
-                    _ => return Err("unsupported session setting".into()),
+                // Only toggle commands interpret argument 1 as a low-bit setter.
+                let toggle = || -> Result<Option<bool>, String> {
+                    let raw = scalar(1)?;
+                    Ok((raw != SessionToggle::Query.raw()).then_some(raw & 1 != 0))
                 };
-                value = Some(i32::from(*setting));
-                if scalar(1)? != SessionToggle::Query.raw() {
-                    *setting = scalar(1)? & 1 != 0;
-                }
+                value = Some(match command {
+                    ReplayMovie => {
+                        let operation = self.play_movie(&a[1])?;
+                        return self.suspend(Wait::ReturnZero(operation));
+                    }
+                    Casino => {
+                        use crate::menu::{Request, Target};
+                        let target = match scalar(1)? {
+                            0 => Target::Blackjack,
+                            1 => Target::Slots,
+                            _ => return Err("unknown casino game".into()),
+                        };
+                        require(self.world.menu_request.is_none(), "nested menu request")?;
+                        let operation = self.world.operations.begin()?;
+                        // ConfigureSession returns zero without clearing the choice registers.
+                        self.world.menu_request = Some(Request {
+                            target,
+                            operation: operation.clone(),
+                        });
+                        return self.suspend(Wait::ReturnZero(operation));
+                    }
+                    ReturnToTitle | GameOver | Credits => {
+                        use crate::session_screen::{Request, Target};
+                        require(
+                            self.world.screen_request.is_none(),
+                            "session screen already requested",
+                        )?;
+                        let operation = self.world.operations.begin()?;
+                        let target = match command {
+                            ReturnToTitle => Target::Title,
+                            GameOver => Target::GameOver,
+                            _ => Target::Credits,
+                        };
+                        self.world.screen_request = Some(Request {
+                            target,
+                            operation: operation.clone(),
+                        });
+                        let wait = if command == Credits {
+                            self.world
+                                .audio_commands
+                                .push(crate::AudioCommand::Music(crate::MusicCommand::Stop));
+                            Wait::Result(operation)
+                        } else {
+                            Wait::Complete(operation)
+                        };
+                        return self.suspend(wait);
+                    }
+                    StartNewGamePlus => {
+                        self.world
+                            .start_new_game_plus(memory, data)
+                            .map_err(|e| e.to_string())?;
+                        0
+                    }
+                    RecordGameClear => {
+                        let shop = &resources
+                            .menu_data
+                            .as_ref()
+                            .ok_or("Grade Shop is not cooked")?
+                            .grade_shop;
+                        i32::from(party.record_clear(shop).map_err(|e| e.to_string())?)
+                    }
+                    GameClearCount => i32::from(party.game_clears),
+                    MenuDisabled => {
+                        let previous = self.world.menu_blocked();
+                        if let Some(next) = toggle()? {
+                            self.world.menu_disabled = next;
+                        }
+                        i32::from(previous)
+                    }
+                    EventVoiceover => {
+                        let previous = party.event_voiceover();
+                        if let Some(enabled) = toggle()? {
+                            let preference = party.settings.preferences.event_voiceover;
+                            party.event_voiceover_override =
+                                (enabled != preference).then_some(enabled);
+                        }
+                        i32::from(previous)
+                    }
+                    _ => {
+                        let prefs = &mut party.settings.preferences;
+                        let setting = match command {
+                            Rumble => &mut prefs.rumble,
+                            SkitNotifications => &mut prefs.skit_notifications,
+                            Stereo => &mut prefs.stereo,
+                            LeaderLocked => &mut party.leader_locked,
+                            _ => return Err("unsupported session setting".into()),
+                        };
+                        let previous = *setting;
+                        if let Some(next) = toggle()? {
+                            *setting = next;
+                        }
+                        i32::from(previous)
+                    }
+                });
             }
             NativeCall::ConfigureBattleControl => {
                 let slot = BattleControlSlot::try_from(scalar(0)?).ok();
@@ -765,9 +712,9 @@ impl NativeHost<'_> {
                     party.settings.battle_controls[index] = (scalar(1)? & 7) as u8;
                 }
             }
-            _ => return Err("unknown party operation".into()),
+            _ => return Err(format!("unimplemented native {op:?}")),
         }
-        Ok(NativeResult::Continue(value))
+        Ok(Continue(value))
     }
 }
 
@@ -778,7 +725,7 @@ const PARALYSIS: u32 = 0x80;
 const PETRIFIED: u32 = 0x100;
 const CURSE: u32 = 0x200;
 const KNOCKED_OUT: u32 = 0x8000_0000;
-pub(super) fn script_conditions(member: &crate::party::Member) -> u32 {
+pub(super) fn script_conditions(member: &Member) -> u32 {
     let ailments = member.ailments;
     (u32::from(ailments.poison.has_mild()) * MILD_POISON)
         | (u32::from(ailments.poison.has_severe()) * SEVERE_POISON)
@@ -787,10 +734,7 @@ pub(super) fn script_conditions(member: &crate::party::Member) -> u32 {
         | (u32::from(ailments.curse) * CURSE)
         | (u32::from(member.knocked_out()) * KNOCKED_OUT)
 }
-pub(super) fn set_script_conditions(
-    member: &mut crate::party::Member,
-    bits: u32,
-) -> Result<(), String> {
+pub(super) fn set_script_conditions(member: &mut Member, bits: u32) -> Result<(), String> {
     use crate::party::{Ailments, Poison};
     require(
         bits & !(MILD_POISON | SEVERE_POISON | PARALYSIS | PETRIFIED | CURSE | KNOCKED_OUT) == 0,
@@ -818,7 +762,7 @@ pub(super) fn set_script_conditions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::party::{Ailments, Party, Poison};
+    use crate::party::{Ailments, Poison};
 
     #[test]
     fn field_condition_operands_roundtrip_named_ailments() {

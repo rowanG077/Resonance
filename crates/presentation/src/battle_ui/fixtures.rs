@@ -1,13 +1,7 @@
 //! Condition priorities and prepared HUD rendering.
 use super::*;
-use resonance_battle::conditions::{Conditions, Layers};
 
-pub(super) fn asset_root() -> std::path::PathBuf {
-    std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-        Into::into,
-    )
-}
+pub(super) use crate::test_support::asset_root;
 
 pub(super) fn party_keys(
     artwork: &Artwork,
@@ -51,10 +45,10 @@ pub(super) fn battle_font() -> Result<BitmapFont> {
     Ok(art.font)
 }
 
-pub(super) fn actor(layers: Layers) -> resonance_battle::ActorFrame {
+pub(super) fn actor() -> resonance_battle::ActorFrame {
     let mut actor = crate::test_support::actor(Side::Party, 800, 100);
     actor.tp = 7;
-    actor.conditions = Conditions::new(layers);
+    actor.conditions = Default::default();
     actor.position = [100., 4., 20.];
     actor.heading = 90.;
     actor.facing_direction = [1., 0., 0.];
@@ -72,11 +66,15 @@ pub(super) fn actor(layers: Layers) -> resonance_battle::ActorFrame {
     }
 }
 
-pub(super) fn frame(actor: resonance_battle::ActorFrame) -> BattleFrame {
+pub(super) fn frame(party: usize, enemies: usize) -> BattleFrame {
+    let mut actors = vec![actor(); party + enemies];
+    for enemy in &mut actors[party..] {
+        enemy.side = Side::Enemy;
+    }
     BattleFrame {
         update: 99,
-        targets: vec![None],
-        actors: vec![actor],
+        targets: vec![None; actors.len()],
+        actors,
         camera: Some(resonance_battle::CameraPose {
             eye: [0., 100., 500.],
             focus: [0.; 3],
@@ -85,5 +83,79 @@ pub(super) fn frame(actor: resonance_battle::ActorFrame) -> BattleFrame {
             radius: 500.,
         }),
         ..Default::default()
+    }
+}
+
+/// Reuse one bitmap cell for tests that only depend on glyph dimensions.
+pub(super) fn font(text: &str, side: u32, width: u32, height: u32) -> BitmapFont {
+    let glyph = resonance_content::font::Glyph {
+        rect: [0, 0, width, height],
+        advance: width,
+    };
+    BitmapFont {
+        texture: String::new(),
+        width: side,
+        height: side,
+        line_height: height,
+        glyphs: text.chars().map(|ch| (ch, glyph.clone())).collect(),
+    }
+}
+
+impl Artwork {
+    pub(super) fn advance_ticks(
+        &mut self,
+        frame: &BattleFrame,
+        ticks: u32,
+        paused: bool,
+    ) -> Result<()> {
+        for _ in 0..ticks {
+            self.advance(frame, paused)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_world(&mut self) -> World {
+        let mut world = World::new();
+        self.prepare(&mut world.commands(), crate::Resolution::default());
+        world.flush();
+        world
+    }
+}
+
+impl HudLayer {
+    #[track_caller]
+    pub(super) fn batch(&self) -> &Batch {
+        &self
+            .rendered
+            .as_ref()
+            .expect("unprepared HUD layer")
+            .uploaded
+            .as_ref()
+            .expect("no batch uploaded")
+            .0
+    }
+
+    pub(super) fn depth(&self, world: &World) -> f32 {
+        world
+            .get::<GlobalTransform>(self.rendered.as_ref().unwrap().entity)
+            .unwrap()
+            .translation()
+            .z
+    }
+}
+
+pub(super) fn blank(batches: &[Batch]) -> bool {
+    batches.iter().all(|b| b.is_empty())
+}
+
+#[track_caller]
+pub(super) fn assert_bounds(batches: &[Batch], [left, bottom, right, top]: [f32; 4]) {
+    for (layer, batch) in batches.iter().enumerate() {
+        for &[x, y, _] in &batch.positions {
+            assert!(
+                (left..=right).contains(&x) && (bottom..=top).contains(&y),
+                "layer {layer} vertex ({x}, {y}) outside [{left}, {bottom}] to [{right}, {top}]"
+            );
+        }
     }
 }

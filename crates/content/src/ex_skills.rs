@@ -1,23 +1,16 @@
 //! Named EX skills declare capabilities independently of native numeric selectors.
 use crate::{diagnostics::Diagnostics, menu_data as runtime};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const PATH: &str = "game/ex-skills.jsonc";
-pub type Key = crate::resources::Key<Skill>;
+resource_paths!(Skill as Key; "ex-skill", "ex-skills", "skill.jsonc");
 
 impl crate::characters::CharacterBound for Skill {
     const BINDINGS: &'static str = "bindings/compound-ex-skills.jsonc";
 }
-impl crate::resources::Resource for Skill {
-    const FAMILY: &'static str = "ex-skill";
-    const ROOT: &'static str = "ex-skills";
-    const ENTRY: &'static str = "skill.jsonc";
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Skill {
     #[serde(default)]
     pub text: Value,
@@ -25,9 +18,7 @@ pub struct Skill {
     pub effects: BTreeSet<runtime::ExEffect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stat_bonuses: Vec<runtime::ExStatBonus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_point_tp_cost: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tendency: Option<runtime::ExTendency>,
     #[serde(default = "constant", skip_serializing_if = "is_constant")]
     pub activation: runtime::ExActivation,
@@ -53,21 +44,18 @@ fn is_constant(value: &runtime::ExActivation) -> bool {
     *value == constant()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Combination {
     pub characters: BTreeSet<crate::characters::Key>,
     pub requires: Vec<Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Character {
     pub levels: BTreeMap<u8, [Key; 4]>,
     /// Compound skills in menu order.
     pub compounds: Vec<Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Configuration {
     pub gem_items: [crate::items::Key; 5],
     #[serde(default)]

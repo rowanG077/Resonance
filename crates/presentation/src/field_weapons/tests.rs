@@ -1,6 +1,6 @@
 use super::*;
 use resonance_content::prepared::Files;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 const SCRIPTED_PROP_RESOURCES: &[u32] = &[
     68197,      // Classroom buckets.
@@ -253,16 +253,7 @@ fn readiness_uses_current_equipment_after_a_swap() -> Result<()> {
         Some(&first)
     );
     let mut artwork = EquipmentCache::default();
-    artwork.equipment.insert(
-        first,
-        Equipment {
-            shield: false,
-            layers: vec![],
-            ready: true,
-            started: Instant::now(),
-            _loads: Default::default(),
-        },
-    );
+    artwork.equipment.insert(first, Equipment::ready(vec![]));
     assert!(artwork.assets_ready(&world));
     let party = world.party.as_mut().unwrap();
     let index = party.member_index(&character).map_err(anyhow::Error::msg)?;
@@ -385,26 +376,10 @@ fn fixture(
 fn published(owner: Entity, item: ItemKey, layer: usize, active: bool) -> (Instance, Visibility) {
     (
         Instance {
-            owner,
-            actor: 120,
-            item,
-            slot: 0,
-            layer,
-            birth: 0,
-            binding: None,
-            clip_ages: None,
-            clip_poses: vec![],
-            camera_facing: vec![],
-            materials: vec![],
-            winding: Default::default(),
-            geometry: vec![],
-            dynamics: None,
-            future: None,
-            choreography: None,
             prepared: true,
             sampled: true,
             active,
-            rope: None,
+            ..Instance::new((owner, item, 0, layer), 120, 0, vec![])
         },
         Visibility::Inherited,
     )
@@ -480,16 +455,7 @@ fn cold_swap_keeps_old_model_until_all_new_layers_are_ready() -> Result<()> {
     app.world_mut()
         .resource_mut::<EquipmentCache>()
         .equipment
-        .insert(
-            current.clone(),
-            Equipment {
-                shield: false,
-                layers,
-                ready: true,
-                started: Instant::now(),
-                _loads: Default::default(),
-            },
-        );
+        .insert(current.clone(), Equipment::ready(layers));
     let first = app
         .world_mut()
         .spawn(published(owner, current.clone(), 0, false))

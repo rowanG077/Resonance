@@ -2,20 +2,69 @@
 //! receives this session: renderers sample continuous visual endpoints only.
 use super::*;
 
+// Like the event world's state declaration, each field names how it crosses
+// the prediction boundary. All operation owners share one fork, in field order.
+// Scene constructors default transient state unless an initializer is given.
+macro_rules! scene_state {
+    (@initial) => { Default::default() };
+    (@initial $value:expr) => { $value };
+    (@snapshot $source:expr, $fork:ident, copy) => { $source };
+    (@snapshot $source:expr, $fork:ident, clone) => { $source.clone() };
+    (@snapshot $source:expr, $fork:ident, fork) => { $source.fork_for_prediction($fork) };
+    (@snapshot $source:expr, $fork:ident, optional) => {
+        $source.as_ref().map(|value| value.fork_for_prediction($fork))
+    };
+    (@snapshot $source:expr, $fork:ident, players) => {
+        $source.iter().map(|(&slot, player)| (slot, player.fork_for_prediction($fork))).collect()
+    };
+    (@snapshot $source:expr, $fork:ident, operation) => {
+        $source.as_ref().map(|op| $fork.fork(op))
+    };
+    (@snapshot $source:expr, $fork:ident, transition) => {
+        $source.as_ref().map(|value| resonance_events::FieldTransition {
+            operation: $fork.fork(&value.operation),
+            ..value.clone()
+        })
+    };
+    (@constructor [] $($fields:tt)*) => {};
+    (@constructor [$new:ident($($args:tt)*)] $($field:ident $(= $value:expr)?,)*) => {
+        fn $new($($args)*) -> Self {
+            Self { $($field: $crate::field::scene_state!(@initial $($value)?),)* }
+        }
+    };
+    ($(#[$attr:meta])* $vis:vis struct $name:ident {
+        $($(#[$doc:meta])* $scope:vis $field:ident: $ty:ty $(= $value:expr)? => $policy:ident,)*
+    } $(fn $new:ident($($args:tt)*))?) => {
+        $(#[$attr])*
+        $vis struct $name {
+            $($(#[$doc])* $scope $field: $ty,)*
+        }
+        impl $name {
+            $crate::field::scene_state!(@constructor [$($new($($args)*))?] $($field $(= $value)?,)*);
+            pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
+                Self {
+                    $($field: $crate::field::scene_state!(@snapshot self.$field, fork, $policy),)*
+                }
+            }
+        }
+    };
+}
+pub(crate) use scene_state;
+
 /// Separate preallocated regions for a retained endpoint and transient work.
 /// Ordinary nested Rust containers use these regions through the application
 /// allocator. A region is rewound only after its previous result is dropped.
 pub struct PredictionBuffer {
-    scene: resonance_simulation_memory::Arena,
-    scratch: resonance_simulation_memory::Arena,
+    scene: crate::simulation_memory::Arena,
+    scratch: crate::simulation_memory::Arena,
 }
 impl PredictionBuffer {
     pub const CAPACITY_PER_SLOT: usize = 64 * 1024 * 1024;
 
     pub fn new() -> Result<Self> {
         Ok(Self {
-            scene: resonance_simulation_memory::Arena::new(Self::CAPACITY_PER_SLOT)?,
-            scratch: resonance_simulation_memory::Arena::new(Self::CAPACITY_PER_SLOT)?,
+            scene: crate::simulation_memory::Arena::new(Self::CAPACITY_PER_SLOT)?,
+            scratch: crate::simulation_memory::Arena::new(Self::CAPACITY_PER_SLOT)?,
         })
     }
 
@@ -92,51 +141,5 @@ impl FieldSession {
             state,
             sources: fork,
         })
-    }
-
-    pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        Self {
-            diagnostics: self.diagnostics.clone(),
-            player_movement: self.player_movement.clone(),
-            allow_incomplete_scripts: self.allow_incomplete_scripts,
-            entered_control: self.entered_control,
-            entry_wait_ticks: self.entry_wait_ticks,
-            play_time: self.play_time,
-            effect_clock: self.effect_clock,
-            field: self.field.clone(),
-            events: self.events.fork_for_prediction(fork),
-            authored_entry: self.authored_entry.clone(),
-            menu: self.menu.clone(),
-            menu_memory: self.menu_memory.clone(),
-            shop: self.shop.as_ref().map(|s| s.fork_for_prediction(fork)),
-            crafting: self.crafting.as_ref().map(|s| s.fork_for_prediction(fork)),
-            casino: self.casino.clone(),
-            menu_caller: self
-                .menu_caller
-                .as_ref()
-                .map(|request| request.fork_for_prediction(fork)),
-            menu_resources: self.menu_resources.clone(),
-            dialogue: self
-                .dialogue
-                .iter()
-                .map(|(slot, player)| (*slot, player.fork_for_prediction(fork)))
-                .collect(),
-            choices: self.choices.clone(),
-            walkmesh: self.walkmesh.clone(),
-            player_fall: self.player_fall.clone(),
-            light_regions: self.light_regions.clone(),
-            conversation_facing: self.conversation_facing,
-            save_points: self.save_points.clone(),
-            treasures: self.treasures.clone(),
-            blocks: self.blocks.clone(),
-            action_hints: self.action_hints.clone(),
-            skits: self.skits.clone(),
-            active_skit: self
-                .active_skit
-                .as_ref()
-                .map(|s| s.fork_for_prediction(fork)),
-            voice_feedback: self.voice_feedback,
-            talking: self.talking.clone(),
-        }
     }
 }

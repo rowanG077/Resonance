@@ -58,7 +58,6 @@ fn sync_hidden_inner(world: &mut World, state: &mut HiddenState) {
         state
             .instances
             .iter(world)
-            .filter(|(_, instance, _, _)| instance.prepared)
             .map(|(entity, _, visibility, sleeping)| {
                 (entity, *visibility == Visibility::Hidden, sleeping)
             }),
@@ -261,18 +260,15 @@ mod tests {
             resource: None,
             model: super::super::Model::Actor(1),
             part: 0,
-            landmark: None,
-            enemy: None,
-            flight: None,
-            wake: None,
-            barrier: None,
-            prepared: true,
+            placement: super::super::Placement::Single,
             materials: vec![material.clone()],
             draws: vec![(draw, 0)],
             motion_draws: vec![],
-            binding: crate::sparse_animation::Binding(vec![(bone, Transform::IDENTITY)]),
             clip: Some((0, 0)),
-            render: Default::default(),
+            render: super::super::interpolation::Cache {
+                bones: crate::sparse_animation::Binding(vec![(bone, Transform::IDENTITY)]).clip(),
+                ..default()
+            },
         });
         let mut hidden = HiddenState::from_world(&mut world);
         sync_hidden_inner(&mut world, &mut hidden);

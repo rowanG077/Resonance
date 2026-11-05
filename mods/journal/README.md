@@ -17,7 +17,7 @@ applies the change and **Cancel** returns to the same quest and page.
 Pins survive closing and reopening the menu in this session. They leave
 the game save unchanged.
 
-Use a [current Steam import](../../crates/steam-importer/README.md#rebuild-the-library)
+Use a [current Steam import](../../crates/importer/README.md#rebuild-the-library)
 and run this from the checkout.
 
 ```sh

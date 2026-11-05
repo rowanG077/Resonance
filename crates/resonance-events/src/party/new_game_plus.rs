@@ -1,5 +1,5 @@
 use super::{Member, Party, SessionData};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use resonance_content::grade::{Benefit, MAX_GRADE, Shop};
 use std::collections::BTreeSet;
 
@@ -10,6 +10,17 @@ pub struct State {
     pub cleared: bool,
 }
 
+// Grade Shop purchases copy only the listed fields into fresh starting state.
+// Keep conditional choices and quantities with limits outside this list.
+macro_rules! carry_fields {
+    ($selected:ident, $from:ident => $to:ident, $( $benefit:ident($($($field:ident).+),+) ),+ $(,)?) => {
+        $( if $selected.contains(&Benefit::$benefit) {
+            $( $to.$($field).+.clone_from(&$from.$($field).+); )+
+        } )+
+    };
+}
+pub(super) use carry_fields;
+
 impl Member {
     pub(super) fn inherit(
         &mut self,
@@ -17,43 +28,27 @@ impl Member {
         selected: &BTreeSet<Benefit>,
         data: &SessionData,
     ) {
-        let has = |benefit| selected.contains(&benefit);
-        self.name = previous.name.clone();
-        if has(Benefit::ExSkills) {
-            self.ex_skills = previous.ex_skills.clone();
-            self.ex_gems = previous.ex_gems;
-            self.compound_ex_skills = previous.compound_ex_skills.clone();
+        self.name.clone_from(&previous.name);
+        carry_fields!(selected, previous => self,
+            Affection(affinity),
+            CookingAbility(cooking),
+            ExSkills(ex_gems, ex_skills, compound_ex_skills),
+            Tech(techniques),
+            TechUsage(technique_uses),
+            Titles(title, titles),
+        );
+        // A carried title must unlock the outfit. Story variants restart with the run.
+        if selected.contains(&Benefit::Titles)
+            && let Some(rules) = &data.rules
+            && previous.costume_title(&rules.titles).is_some()
+        {
+            self.costume.clone_from(&previous.costume);
         }
-        if has(Benefit::Affection) {
-            self.affinity = previous.affinity;
-        }
-        if has(Benefit::CookingAbility) {
-            self.cooking = previous.cooking.clone();
-        }
-        if has(Benefit::Titles) {
-            self.title = previous.title.clone();
-            self.titles = previous.titles.clone();
-            // Carry the independently selected outfit only when a carried
-            // title unlocks it. Story variants restart with the new run.
-            if data
-                .rules
-                .as_ref()
-                .is_some_and(|rules| previous.costume_title(&rules.titles).is_some())
-            {
-                self.costume = previous.costume.clone();
-            }
-        }
-        if has(Benefit::Tech) {
-            self.techniques = previous.techniques.clone();
+        if selected.contains(&Benefit::Tech) {
             self.arte_bindings
-                .retain(|binding| self.techniques.contains(&binding.technique));
-            self.unison_arte = self
-                .unison_arte
-                .take()
-                .filter(|key| self.techniques.contains(key));
-        }
-        if has(Benefit::TechUsage) {
-            self.technique_uses = previous.technique_uses.clone();
+                .retain(|b| self.techniques.contains(&b.technique));
+            self.unison_arte
+                .take_if(|key| !self.techniques.contains(key));
         }
     }
 
@@ -99,27 +94,39 @@ impl Party {
             .new_game_plus
             .purchases
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("New Game Plus purchases are missing"))?;
+            .context("New Game Plus purchases are missing")?;
         let has = |benefit| selected.contains(&benefit);
         let mut next = Self::new(data, self.settings.clone())?;
-        // Keep a progress record for returning recruits. Only the new game's
-        // starting formation is available until a script adds them again.
-        for previous in &self.members {
-            next.acquire_member(data, &previous.character)
-                .map_err(anyhow::Error::msg)?;
-        }
         next.inactive = self.inactive.carry_over(selected).into();
         next.game_clears = self.game_clears;
         next.grade_hundredths = self.grade_hundredths;
         next.new_game_plus.benefits = selected.clone();
-        if has(Benefit::Gald) {
-            next.gald = self.gald;
+        carry_fields!(selected, self => next,
+            Gald(gald),
+            Recipes(cooking.known),
+            Figurines(figurines, figurine_book_complete),
+            MonsterList(monsters, monster_book_complete),
+            CollectorsBook(collectors_book_complete),
+            WorldMap(travel.visited_locations, travel.visited_shops),
+        );
+        // Recruits outside the starting formation retain their purchased progress.
+        // acquire_member applies starting HP once when creating a later recruit.
+        for member in &mut next.members {
+            member.apply_starting_hp(selected);
+        }
+        for previous in &self.members {
+            let index = next
+                .acquire_member(data, &previous.character)
+                .map_err(anyhow::Error::msg)?;
+            let member = &mut next.members[index];
+            member.inherit(previous, selected, data);
+            [member.hp, member.tp] = member.maximum_vitals();
         }
         if has(Benefit::ExGems) {
             let rules = data
                 .rules
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("EX gem definitions are missing"))?;
+                .context("EX gem definitions are missing")?;
             for id in &rules.ex_skills.gem_items {
                 if let Some(&count) = self.items.get(id) {
                     next.change_item(data, id, i32::from(count))
@@ -128,38 +135,15 @@ impl Party {
             }
         }
         if has(Benefit::Recipes) {
-            next.cooking.known = self.cooking.known.clone();
-            next.cooking.recipe = next
-                .cooking
+            next.cooking
                 .recipe
-                .filter(|key| next.cooking.known.contains(key));
-        }
-        if has(Benefit::Figurines) {
-            next.figurines = self.figurines.clone();
-            next.figurine_book_complete = self.figurine_book_complete;
-        }
-        if has(Benefit::MonsterList) {
-            next.monsters = self.monsters.clone();
-            next.monster_book_complete = self.monster_book_complete;
+                .take_if(|key| !next.cooking.known.contains(key));
         }
         if has(Benefit::CollectorsBook) {
             next.found_items.extend(self.found_items.iter().cloned());
-            next.collectors_book_complete = self.collectors_book_complete;
-        }
-        if has(Benefit::WorldMap) {
-            next.travel.visited_locations = self.travel.visited_locations.clone();
-            next.travel.visited_shops = self.travel.visited_shops.clone();
         }
         if has(Benefit::BattleInfo) {
             next.battles = self.battles.for_new_game_plus();
-        }
-        for member in &mut next.members {
-            member.apply_starting_hp(selected);
-            let Some(previous) = self.member(&member.character) else {
-                continue;
-            };
-            member.inherit(previous, selected, data);
-            [member.hp, member.tp] = member.maximum_vitals();
         }
         // Worn dolls return to inventory in a new run. Apply the same independent
         // Grade Shop purchases to their progress as to a permanent party member.
@@ -176,17 +160,9 @@ impl Party {
                     continue;
                 };
                 let mut progress = super::DollProgress::new(form);
-                if has(Benefit::Tech) {
-                    progress.learned.clone_from(&previous.learned);
-                }
-                if has(Benefit::TechUsage) {
-                    progress.uses.clone_from(&previous.uses);
-                }
-                if has(Benefit::ExSkills) {
-                    progress.skills.clone_from(&previous.skills);
-                    progress.gems = previous.gems;
-                    progress.compounds.clone_from(&previous.compounds);
-                }
+                carry_fields!(selected, previous => progress,
+                    Tech(learned), TechUsage(uses), ExSkills(skills, gems, compounds),
+                );
                 next.stored_dolls.insert(id.clone(), progress);
             }
         }
@@ -215,13 +191,10 @@ impl Party {
 impl crate::GameWorld {
     pub(crate) fn start_new_game_plus(
         &mut self,
-        memory: &mut symphonia_script_vm::Memory,
+        memory: &mut symphonia_script::vm::Memory,
         data: &SessionData,
     ) -> Result<()> {
-        let party = self
-            .party
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("party is missing"))?;
+        let party = self.party.as_mut().context("party is missing")?;
         const START: u16 = crate::persistent::STORY_GLOBALS_START;
         const END: u16 = crate::persistent::GLOBAL_BYTES;
         const MINIGAME_GLOBALS: std::ops::Range<u16> = 0x188..0x1b8;
@@ -248,7 +221,7 @@ impl crate::GameWorld {
             has(Benefit::MemoryCircles) && MEMORY_CIRCLE_FLAGS.contains(flag)
                 || has(Benefit::WorldMap) && WORLD_MAP_FLAGS.contains(flag)
         });
-        let zero = symphonia_script_vm::Memory::default();
+        let zero = symphonia_script::vm::Memory::default();
         for range in cleared {
             memory.copy_from(&zero, range.clone())?;
         }
@@ -265,13 +238,13 @@ impl crate::GameWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::party::tests::key;
+    use crate::party::tests::{data, key, roster, round_trip, sample};
     use resonance_content::grade::Purchase;
+    use symphonia_script::{Width::S32, vm::Memory};
 
     #[test]
     fn battle_info_preserves_records_without_disqualifying_new_run_titles() {
-        let data = crate::party::tests::data();
-        let mut party = Party::new(&data, Default::default()).unwrap();
+        let (data, mut party) = sample();
         party.battles.total = 500;
         party.battles.maximum_combo = 99;
         party.battles.record_actor_result(&key(0), 0, 250, 0);
@@ -283,8 +256,7 @@ mod tests {
         assert!(party.battles.death_this_run);
         party.new_game_plus.purchases = Some([Benefit::BattleInfo].into());
         party.start_new_game_plus(&data).unwrap();
-        let mut party: Party =
-            serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
+        let mut party = round_trip(&party);
         party.validate(&data).unwrap();
         assert_eq!(party.battles.total, 500);
         assert_eq!(party.battles.maximum_combo, 99);
@@ -306,142 +278,109 @@ mod tests {
         use crate::party::native_test_source as source;
         use resonance_content::{costumes, titles};
         let owner = source::character(1);
-        let default = costumes::Key::new("costumes/test-1").unwrap();
-        let alternate = costumes::Key::new("costumes/title-carry").unwrap();
-        let unowned = costumes::Key::new("costumes/title-unowned").unwrap();
-        let second_story = costumes::Key::new("costumes/story-second").unwrap();
-        let presea_story = costumes::Key::new("costumes/presea-new-run").unwrap();
+        let costume = |id: &str| costumes::Key::new(format!("costumes/{id}")).unwrap();
+        let default = costume("test-1");
+        let alternate = costume("title-carry");
+        let unowned = costume("title-unowned");
+        let second_story = costume("story-second");
+        let presea_story = costume("presea-new-run");
         let default_title = titles::Key::new("titles/test-1").unwrap();
         let unlock = titles::Key::new("titles/carry-unlock").unwrap();
         let (_root,library)=source::library_with(|root| {
-            for (key,character) in [(&alternate,owner.clone()),(&unowned,owner.clone()),(&second_story,source::character(2)),(&presea_story,source::character(7))] {
-                source::write(root,&key.entry_path(),&serde_json::json!({"character":character}))?;
+            use serde_json::json;
+            for (key,id) in [(&alternate,1),(&unowned,1),(&second_story,2),(&presea_story,7)]{
+                source::write(root,&key.entry_path(),&json!({"character":source::character(id)}))?;
             }
-            source::write(root,&unlock.entry_path(),&serde_json::json!({"character":owner,"costume":alternate,"text":{"name":"Outfit","description":""}}))?;
+            let title=json!({"character":owner,"costume":alternate,"text":{"name":"Outfit","description":""}});
+            source::write(root,&unlock.entry_path(),&title)?;
             let path=source::character(7).entry_path();
-            let mut character:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
-            character["title_carry_reset_costume"]=serde_json::to_value(&presea_story)?;
+            let bytes=std::fs::read(root.join(&path))?;
+            let mut character:serde_json::Value=serde_json::from_slice(&bytes)?;
+            character["title_carry_reset_costume"]=json!(presea_story);
             source::write(root,&path,&character)
         }).unwrap();
         let data = SessionData::load(&source::files(&library).unwrap()).unwrap();
-        for (carry, equipped, costume, owns_costume) in [
-            (false, 1, 2, true),
-            (true, 1, 2, true),
-            (true, 2, 0, true),
-            (true, 1, 2, false),
-            (true, 2, 1, true),
+        for (carry, equipped, outfit, owns, expected) in [
+            (false, &default_title, &alternate, true, &default),
+            (true, &default_title, &alternate, true, &alternate),
+            (true, &unlock, &default, true, &default),
+            (true, &default_title, &alternate, false, &default),
+            (true, &unlock, &unowned, true, &default),
         ] {
-            let mut party = Party::new(&data, Default::default()).unwrap();
+            let mut party = roster(&data);
             assert_eq!(party.members[6].costume, presea_story);
-            let equipped = if equipped == 1 {
-                default_title.clone()
-            } else {
-                unlock.clone()
-            };
-            party.members[0].title = equipped.clone();
-            if owns_costume {
-                party.members[0].titles.insert(unlock.clone());
+            let wearer = &mut party.members[0];
+            wearer.title = equipped.clone();
+            if owns {
+                wearer.titles.insert(unlock.clone());
             }
-            party.members[0].costume = match costume {
-                0 => default.clone(),
-                1 => unowned.clone(),
-                _ => alternate.clone(),
-            };
+            wearer.costume = outfit.clone();
             party.members[1].costume = second_story.clone();
-            party.members[6].costume = costumes::Key::new("costumes/test-7").unwrap();
-            party.new_game_plus.purchases = Some(if carry {
-                [Benefit::Titles].into()
-            } else {
-                Default::default()
-            });
+            party.members[6].costume = costume("test-7");
+            party.new_game_plus.purchases =
+                Some(carry.then_some(Benefit::Titles).into_iter().collect());
             party.start_new_game_plus(&data).unwrap();
+            let wearer = &party.members[0];
+            assert_eq!(&wearer.title, if carry { equipped } else { &default_title });
             assert_eq!(
-                party.members[0].title,
-                if carry {
-                    equipped
-                } else {
-                    default_title.clone()
-                }
+                &wearer.costume, expected,
+                "carry={carry} equipped={equipped} outfit={outfit} owns={owns}"
             );
-            assert_eq!(
-                party.members[0].costume,
-                if carry && owns_costume && costume == 2 {
-                    alternate.clone()
-                } else {
-                    default.clone()
-                }
-            );
-            assert_eq!(
-                party.members[1].costume,
-                costumes::Key::new("costumes/test-2").unwrap()
-            );
+            assert_eq!(party.members[1].costume, costume("test-2"));
             assert_eq!(party.members[6].costume, presea_story);
-            let loaded: Party =
-                serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
-            assert_eq!(loaded.members[0].costume, party.members[0].costume);
+            assert_eq!(round_trip(&party).members[0].costume, wearer.costume);
         }
     }
 
     #[test]
     fn a_new_run_keeps_only_purchased_progress_and_resets_story_and_vitals() {
         for carry in [false, true] {
-            let mut data = crate::party::tests::data();
-            let mut party = Party::new(&data, Default::default()).unwrap();
+            let (mut data, mut party) = sample();
             party.game_clears = 2;
             party.grade_hundredths = 12345;
             party.gald = 789;
-            party.members[0].name = Some("Player".into());
-            party.members[0].hp = 1;
-            party.members[0].ailments.paralysis = true;
-            party.members[0].affinity = 42;
-            party.members[0].techniques.insert(key(10));
-            party.members[0].technique_uses.insert(key(10), 123);
+            let member = &mut party.members[0];
+            member.name = Some("Player".into());
+            member.hp = 1;
+            member.ailments.paralysis = true;
+            member.affinity = 42;
+            member.techniques.insert(key(10));
+            member.technique_uses.insert(key(10), 123);
             party.change_item(&data, &key(1), 10).unwrap();
-            party.new_game_plus.purchases = Some(if carry {
-                [
-                    Benefit::Gald,
-                    Benefit::Affection,
-                    Benefit::TechUsage,
-                    Benefit::IncreasedHp,
-                    Benefit::PlayTime,
-                    Benefit::MemoryCircles,
-                    Benefit::MiniGames,
-                    Benefit::ThirtyItems,
-                    Benefit::CollectorsBook,
-                ]
-                .into()
-            } else {
-                Default::default()
-            });
+            use Benefit::*;
+            let benefits = [
+                Gald,
+                Affection,
+                TechUsage,
+                IncreasedHp,
+                PlayTime,
+                MemoryCircles,
+                MiniGames,
+                ThirtyItems,
+                CollectorsBook,
+            ];
+            party.new_game_plus.purchases = Some(benefits.into_iter().filter(|_| carry).collect());
             let mut world = crate::GameWorld {
                 party: Some(party),
                 played_ticks: 900,
                 event_flags: [850, 900, 2000].into(),
                 ..Default::default()
             };
-            let mut memory = symphonia_script_vm::Memory::default();
-            memory
-                .write(0x40, symphonia_script::Width::S32, 99_999_999)
-                .unwrap();
-            memory
-                .write(0x188, symphonia_script::Width::S32, 200)
-                .unwrap();
+            let mut memory = Memory::default();
+            memory.write(0x40, S32, 99_999_999).unwrap();
+            memory.write(0x188, S32, 200).unwrap();
             data.initial.items.insert(key(3), 1);
             world.start_new_game_plus(&mut memory, &data).unwrap();
-            assert_eq!(memory.read(0x40, symphonia_script::Width::S32).unwrap(), 0);
+            assert_eq!(memory.read(0x40, S32).unwrap(), 0);
             assert_eq!(
-                memory.read(0x188, symphonia_script::Width::S32).unwrap(),
+                memory.read(0x188, S32).unwrap(),
                 if carry { 200 } else { 0 }
             );
             assert_eq!(world.played_ticks, if carry { 900 } else { 0 });
             assert_eq!(world.reset_play_time, !carry);
             assert_eq!(
                 world.event_flags,
-                if carry {
-                    [850].into()
-                } else {
-                    Default::default()
-                }
+                carry.then_some(850).into_iter().collect()
             );
             let party = world.party.as_mut().unwrap();
             assert_eq!((party.game_clears, party.grade_hundredths), (2, 12345));
@@ -471,17 +410,14 @@ mod tests {
 
     #[test]
     fn later_recruits_get_the_purchased_progress_and_starting_hp_once() {
-        let mut data = crate::party::tests::data();
+        let mut data = data();
         data.initial.members.truncate(7);
         data.initial.recipes.insert(key(0));
-        data.characters
-            .get_mut(&key(7))
-            .unwrap()
-            .techniques
-            .insert(key(10));
-        data.characters.get_mut(&key(7)).unwrap().shortcuts[0] = Some(key(10));
+        let recruit = data.characters.get_mut(&key(7)).unwrap();
+        recruit.techniques.insert(key(10));
+        recruit.shortcuts[0] = Some(key(10));
         for (benefit, starting_hp) in [(Benefit::IncreasedHp, 600), (Benefit::MinimumHp, 160)] {
-            let mut party = Party::new(&data, Default::default()).unwrap();
+            let mut party = roster(&data);
             assert!(party.add_member(&data, &key(7)).unwrap());
             let index = party.member_index(&key(7)).unwrap();
             party.remove_technique(index, &key(10));
@@ -518,27 +454,20 @@ mod tests {
             }],
             labels: Default::default(),
         };
-        let mut party = Party::new(&crate::party::tests::data(), Default::default()).unwrap();
+        let mut party = roster(&data());
         party.grade_hundredths = 250;
         party.new_game_plus.benefits.insert(Benefit::Gald);
         assert_eq!(party.record_clear(&shop).unwrap(), 0);
         party.record_clear(&shop).unwrap();
         assert_eq!((party.game_clears, party.grade_hundredths), (1, 1250));
-        assert!(
-            party
-                .buy_new_game_plus(&shop, [Benefit::Tech].into())
-                .is_err()
-        );
-        assert_eq!(party.grade_hundredths, 1250);
-        party
-            .buy_new_game_plus(&shop, [Benefit::Gald].into())
-            .unwrap();
-        assert_eq!(party.grade_hundredths, 250);
-        assert!(
-            party
-                .buy_new_game_plus(&shop, [Benefit::Gald].into())
-                .is_err()
-        );
-        assert_eq!(party.grade_hundredths, 250);
+        for (benefit, allowed, balance) in [
+            (Benefit::Tech, false, 1250),
+            (Benefit::Gald, true, 250),
+            (Benefit::Gald, false, 250),
+        ] {
+            let result = party.buy_new_game_plus(&shop, [benefit].into());
+            assert_eq!(result.is_ok(), allowed, "purchase {benefit:?}");
+            assert_eq!(party.grade_hundredths, balance);
+        }
     }
 }

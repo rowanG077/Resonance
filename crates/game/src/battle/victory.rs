@@ -445,7 +445,7 @@ pub(crate) fn prepare_with_motions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::rewards::tests::key;
+    use crate::battle::results::test_support::key;
     use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track, Transform};
 
     #[test]
@@ -556,8 +556,8 @@ mod tests {
         Ok(())
     }
 
-    use crate::battle::results::item_tests::native_fixture;
-    use resonance_battle::{ActorAvailability, BattleInput, ModelRequest, PreparedBattle, Side};
+    use crate::battle::results::test_support::{defeat, native_battle, native_fixture};
+    use resonance_battle::{BattleInput, ModelRequest, Side, VoiceTiming};
 
     #[test]
     fn result_timeline_holds_when_paused_and_emits_delayed_pose_once() -> Result<()> {
@@ -607,27 +607,13 @@ mod tests {
                         (4, Event::Idle { blend: 4 }),
                     ]),
                 });
-                for actor in &mut actors {
-                    if actor.side == Side::Enemy {
-                        actor.hp = 0;
-                        actor.availability = ActorAvailability::Dead;
-                    }
-                }
-                PreparedBattle::new(
-                    actors
-                        .into_iter()
-                        .map(|actor| (actor, Default::default()))
-                        .collect(),
-                    Default::default(),
-                    1,
-                )?
-                .finish()
+                defeat(&mut actors, Side::Enemy);
+                native_battle(actors)
             },
         )?;
+        fixture.victory()?;
         let battle = &mut fixture.battle;
         let candidate = &mut fixture.candidate;
-        battle.recognize_result();
-        battle.retire_combat()?;
         candidate.select_victory(
             battle,
             crate::battle::lifecycle::victory_selection::Selection::Solo(0),
@@ -636,35 +622,26 @@ mod tests {
         battle.publish(Vec::new());
         candidate.start_victory_performance(battle)?;
         let opening = battle.publish(Vec::new());
-        let voices = |cues: &[Cue]| {
-            cues.iter()
-                .filter(|cue| {
-                    matches!(
-                        cue,
-                        Cue::Voice {
-                            sound: Sound::Stream(30877),
-                            timing: resonance_battle::VoiceTiming::Victory,
-                            ..
-                        }
-                    )
-                })
-                .count()
+        let cue_counts = |cues: &[Cue]| {
+            let mut voice = 0;
+            let mut effect = 0;
+            for cue in cues {
+                match cue {
+                    Cue::Voice {
+                        sound: Sound::Stream(30877),
+                        timing: VoiceTiming::Victory,
+                        ..
+                    } => voice += 1,
+                    Cue::Sound {
+                        sound: Sound::Cue(60),
+                        ..
+                    } => effect += 1,
+                    _ => {}
+                }
+            }
+            (voice, effect)
         };
-        let effects = |cues: &[Cue]| {
-            cues.iter()
-                .filter(|cue| {
-                    matches!(
-                        cue,
-                        Cue::Sound {
-                            sound: Sound::Cue(60),
-                            ..
-                        }
-                    )
-                })
-                .count()
-        };
-        assert_eq!(voices(&opening.cues), 0);
-        assert_eq!(effects(&opening.cues), 0);
+        assert_eq!(cue_counts(&opening.cues), (0, 0));
         assert!(opening.model_requests.iter().any(|request| matches!(
             request,
             ModelRequest::Expression {
@@ -672,45 +649,58 @@ mod tests {
                 ..
             }
         )));
-        for paused in [true, true, false] {
-            let cues = candidate.world_update(
-                battle,
-                BattleInput {
+        #[derive(Debug, PartialEq)]
+        enum Pose {
+            Held,
+            Delayed,
+            Expression,
+            Idle,
+        }
+        use Pose::*;
+        // Paused visits do not advance the authored timeline. Its second
+        // live tick owns both audio cues and the delayed pose.
+        fixture.check_steps(
+            [
+                (true, (Held, (0, 0))),
+                (true, (Held, (0, 0))),
+                (false, (Held, (0, 0))),
+                (false, (Delayed, (1, 1))),
+                (false, (Expression, (0, 0))),
+                (false, (Idle, (0, 0))),
+                (false, (Held, (0, 0))),
+            ],
+            |f, paused| {
+                let frame = f.world(BattleInput {
                     paused,
                     ..Default::default()
-                },
-            )?;
-            let frame = battle.publish(cues);
-            assert!(frame.model_requests.is_empty());
-            assert_eq!(voices(&frame.cues), 0);
-            assert_eq!(effects(&frame.cues), 0);
-        }
-        let cues = candidate.world_update(battle, BattleInput::default())?;
-        let second = battle.publish(cues);
-        assert_eq!(voices(&second.cues), 1);
-        assert_eq!(effects(&second.cues), 1);
-        assert!(matches!(second.model_requests.as_slice(),
-            [ModelRequest::Play { pose, .. }] if pose.frame == 3. && pose.rate == 1. && pose.repeat
-        ));
-        let cues = candidate.world_update(battle, BattleInput::default())?;
-        let third = battle.publish(cues);
-        assert_eq!(voices(&third.cues), 0);
-        assert_eq!(effects(&third.cues), 0);
-        assert!(matches!(
-            third.model_requests.as_slice(),
-            [ModelRequest::Expression {
-                layers: [0, 1, 0, 0],
-                ..
-            }]
-        ));
-        let cues = candidate.world_update(battle, BattleInput::default())?;
-        assert!(matches!(battle.publish(cues).model_requests.as_slice(),
-            [ModelRequest::Play { motion, pose, .. }]
-                if motion.clip == super::super::model::MotionRole::Idle.id()
-                    && pose.frame == 0. && pose.rate == 0.5 && pose.repeat && pose.blend == 4
-        ));
-        let cues = candidate.world_update(battle, BattleInput::default())?;
-        assert!(battle.publish(cues).model_requests.is_empty());
+                })?;
+                let pose = match frame.model_requests.as_slice() {
+                    [] => Held,
+                    [ModelRequest::Play { pose, .. }]
+                        if pose.frame == 3. && pose.rate == 1. && pose.repeat =>
+                    {
+                        Delayed
+                    }
+                    [
+                        ModelRequest::Expression {
+                            layers: [0, 1, 0, 0],
+                            ..
+                        },
+                    ] => Expression,
+                    [ModelRequest::Play { motion, pose, .. }]
+                        if motion.clip == super::super::model::MotionRole::Idle.id()
+                            && pose.frame == 0.
+                            && pose.rate == 0.5
+                            && pose.repeat
+                            && pose.blend == 4 =>
+                    {
+                        Idle
+                    }
+                    requests => anyhow::bail!("unexpected pose {requests:?}"),
+                };
+                Ok((pose, cue_counts(&frame.cues)))
+            },
+        )?;
         Ok(())
     }
 }

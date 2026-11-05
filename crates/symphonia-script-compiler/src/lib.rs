@@ -72,26 +72,7 @@ pub fn script_kind(module: &str, source: &str) -> Result<ScriptKind, Diagnostic>
         .map_or(ScriptKind::Scenario, |module| module.kind))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Location {
-    pub file: String,
-    pub line: u32,
-    pub column: u32,
-}
-impl Location {
-    pub(crate) fn error(&self, message: impl Into<String>) -> Diagnostic {
-        Diagnostic {
-            location: self.clone(),
-            message: message.into(),
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}:{}:{}: {message}", .location.file, .location.line, .location.column)]
-pub struct Diagnostic {
-    pub location: Location,
-    pub message: String,
-}
+pub use symphonia_script::authored::{Diagnostic, SourceLocation as Location};
 
 /// Logical module IDs use `::`; callers choose their own filesystem or archive.
 pub trait SourceResolver {

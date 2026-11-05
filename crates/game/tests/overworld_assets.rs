@@ -2,11 +2,13 @@
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     library::Library,
-    overworld::{Package, TerrainSurface, document},
+    overworld::{TerrainSurface, document},
 };
+use resonance_events::{PersistentState, party::Party};
 use resonance_game::overworld::{
-    Position, Rules, TileCoordinate, World,
+    Position, Prepared, Rules, Session, TileCoordinate, World,
     collision::{Mesh, Mode, Terrain},
+    travel::{Mount, State},
 };
 use std::path::{Path, PathBuf};
 
@@ -19,7 +21,7 @@ fn root() -> PathBuf {
 #[test]
 #[ignore = "requires a current named library; set RESONANCE_ASSETS"]
 fn original_world_script_initializes_and_routes_all_landmark_handlers() -> Result<()> {
-    use resonance_events::{EventRuntime, GameWorld, party::Party};
+    use resonance_events::{EventRuntime, GameWorld};
     use symphonia_script::Width;
     let prepared = prepare_world(&root())?;
     let library = prepared
@@ -30,20 +32,19 @@ fn original_world_script_initializes_and_routes_all_landmark_handlers() -> Resul
         .resources
         .session_data
         .as_ref()
-        .context("missing session data")?
-        .clone();
+        .context("missing session data")?;
     let bytes = resonance_content::scenario::read(&prepared.files, &prepared.definition.script)?;
     let program =
         resonance_content::scenario::program(&prepared.files, &prepared.definition.script)?;
     let resources = prepared.resources.clone();
-    let mut party = Party::new(&data, Default::default())?;
+    let mut party = Party::new(data, Default::default())?;
     party.items.insert(library.native_key(55)?, 1);
     party.travel.sorcerers_ring = resonance_events::ring::SorcerersRing::Lightning(
         resonance_events::ring::LightningColor::Red,
     );
     party.travel.saved_formation = vec![library.native_key(1)?];
     let start = |story| -> Result<EventRuntime> {
-        let mut memory = symphonia_script_vm::Memory::default();
+        let mut memory = symphonia_script::vm::Memory::default();
         memory.write(0x40, Width::S32, story)?;
         let mut world = GameWorld::default();
         world.input_enabled = true;
@@ -78,39 +79,32 @@ fn original_world_script_initializes_and_routes_all_landmark_handlers() -> Resul
         for record in &records {
             for direction in [0, 2, 4, 6] {
                 let mut runtime = start(story)?;
+                let landmark = record.key;
+                let reached_boundary = |r: &EventRuntime| {
+                    r.world.field_transition.is_some()
+                        || r.world.skit_request.is_some()
+                        || r.player_has_control()
+                };
                 ensure!(
-                    runtime.enter_landmark(&library.native_key(record.key)?, direction)?,
-                    "landmark {} unavailable",
-                    record.key
+                    runtime.enter_landmark(&library.native_key(landmark)?, direction)?,
+                    "landmark {landmark} unavailable at story {story}, direction {direction}"
                 );
                 for _ in 0..8 {
                     runtime.step().with_context(|| {
-                        format!(
-                            "landmark {} direction {direction} story {story}",
-                            record.key
-                        )
+                        format!("landmark {landmark} direction {direction} story {story}")
                     })?;
-                    if runtime.world.field_transition.is_some()
-                        || runtime.world.skit_request.is_some()
-                        || runtime.player_has_control()
-                    {
+                    if reached_boundary(&runtime) {
                         break;
                     }
                 }
                 ensure!(
-                    runtime.world.field_transition.is_some()
-                        || runtime.world.skit_request.is_some()
-                        || runtime.player_has_control(),
-                    "landmark {} did not reach a scene boundary",
-                    record.key
+                    reached_boundary(&runtime),
+                    "landmark {landmark} did not reach a scene boundary at story {story}, direction {direction}"
                 );
             }
         }
     }
     Ok(())
-}
-fn world_package(root: &Path) -> Result<Package> {
-    Ok(document::capture(&mut Library::open(root, &[])?.snapshot(), &|| false)?.1)
 }
 
 #[test]
@@ -190,7 +184,9 @@ fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
 fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> Result<()> {
     let root = root();
     let library = Library::open(&root, &[])?;
-    let tables = world_package(&root)?.encounters;
+    let tables = document::capture(&mut library.snapshot(), &|| false)?
+        .1
+        .encounters;
     let region_zero = tables
         .definition()
         .tethe_alla
@@ -206,122 +202,81 @@ fn original_encounters_select_iselia_groups_and_the_later_tethealla_table() -> R
         .context("missing Tethe'alla region zero")?;
     let encounters = Rules::new(tables)?;
     let iselia = Position::from_map([9600., 24600., 0.])?;
-    let first = encounters
-        .lookup(
-            World::Sylvarant,
-            iselia,
-            Some(TerrainSurface::Grassland),
-            0,
-            0,
-        )
-        .unwrap();
-    let second = encounters
-        .lookup(
-            World::Sylvarant,
-            iselia,
-            Some(TerrainSurface::Grassland),
-            1,
-            0,
-        )
-        .unwrap();
-    assert_eq!(
-        (first.group, second.group, first.arena, first.area),
-        (
-            library.native_key(501)?,
-            library.native_key(502)?,
-            library.native_key(1)?,
-            0
-        )
-    );
-    assert!(
-        encounters
-            .lookup(World::Sylvarant, iselia, Some(TerrainSurface::Water), 0, 0)
-            .is_none()
-    );
-    assert!(
-        encounters
-            .lookup(World::Sylvarant, iselia, None, 0, 0)
-            .is_none()
-    );
-    assert!(
-        encounters
-            .lookup(
-                World::Sylvarant,
-                iselia,
-                Some(TerrainSurface::Grassland),
-                2,
-                0
-            )
-            .is_none()
-    );
-    // The authored fallback group 500 is a group, not the no-encounter sentinel.
-    assert_eq!(
-        encounters
-            .lookup(
-                World::Sylvarant,
-                iselia,
-                Some(TerrainSurface::Wasteland),
-                0,
-                0
-            )
-            .unwrap()
-            .group,
-        library.native_key(500)?
-    );
+    use TerrainSurface::{Grassland, Wasteland, Water};
+    use World::{Sylvarant, TetheAlla};
     let position = Position::from_map(region_zero)?;
-    let before = encounters
-        .lookup(
-            World::TetheAlla,
-            position,
-            Some(TerrainSurface::Grassland),
-            0,
-            10_404_999,
-        )
-        .unwrap();
-    let after = encounters
-        .lookup(
-            World::TetheAlla,
-            position,
-            Some(TerrainSurface::Grassland),
-            0,
-            10_405_000,
-        )
-        .unwrap();
-    assert_eq!(
-        (before.group, after.group, before.arena, after.arena),
-        (
-            library.native_key(631)?,
-            library.native_key(646)?,
-            library.native_key(7)?,
-            library.native_key(7)?
-        )
-    );
+    // The fallback group 500 is an actual group. The Tethe'alla story switch keeps its arena.
+    for (world, point, story, surface, variant, group, arena) in [
+        (Sylvarant, iselia, 0, Grassland, 0, 501, Some(1)),
+        (Sylvarant, iselia, 0, Grassland, 1, 502, None),
+        (Sylvarant, iselia, 0, Wasteland, 0, 500, None),
+        (TetheAlla, position, 10_404_999, Grassland, 0, 631, Some(7)),
+        (TetheAlla, position, 10_405_000, Grassland, 0, 646, Some(7)),
+    ] {
+        let row = encounters
+            .lookup(world, point, Some(surface), variant, story)
+            .with_context(|| format!("missing group {group} at story {story}"))?;
+        assert_eq!(
+            row.group,
+            library.native_key(group)?,
+            "{world:?} story {story} variant {variant}"
+        );
+        if let Some(arena) = arena {
+            assert_eq!(row.arena, library.native_key(arena)?, "group {group}");
+            assert_eq!(row.area, 0, "group {group}");
+        }
+    }
+    for (surface, variant) in [(Some(Water), 0), (None, 0), (Some(Grassland), 2)] {
+        assert_eq!(
+            encounters.lookup(Sylvarant, iselia, surface, variant, 0),
+            None,
+            "{surface:?}, variant {variant}"
+        );
+    }
     Ok(())
+}
+
+fn prepared_world() -> Result<Prepared> {
+    let path = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
+    prepare_world(Path::new(&path))
+}
+
+fn progress(prepared: &Prepared, story: i32) -> Result<PersistentState> {
+    let data = prepared
+        .resources
+        .session_data
+        .as_ref()
+        .context("missing session data")?;
+    let mut entry = PersistentState::default();
+    entry.party = Some(Party::new(data, Default::default())?);
+    entry
+        .memory
+        .write(0x40, symphonia_script::Width::S32, story)?;
+    Ok(entry)
+}
+
+fn on_foot(world: World, position: Position) -> State {
+    State {
+        world,
+        position,
+        heading: 0.,
+        camera_yaw: 0.,
+        alternate_perspective: false,
+        map_display: Default::default(),
+        mount: Mount::Foot,
+        altitude: 0.,
+    }
 }
 
 #[test]
 #[ignore = "requires a prepared world package; set RESONANCE_TEST_ASSETS"]
 fn original_world_package_enters_towns_and_restores_travel_without_filesystem_reads() -> Result<()>
 {
-    use resonance_events::{PersistentState, party::Party};
-    use resonance_game::overworld::{
-        Checkpoint, Input, Prompt, Session,
-        travel::{Mount, State},
-    };
-    let root = PathBuf::from(
-        std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
-    );
-    let prepared = prepare_world(&root)?;
+    use resonance_game::overworld::{Checkpoint, Input, Prompt};
+    let prepared = prepared_world()?;
     for world in [World::Sylvarant, World::TetheAlla] {
         for story in [900000, 10405000, 20201000, 22601000] {
-            let data = prepared.resources.session_data.as_ref().unwrap();
-            let mut persistent = PersistentState {
-                party: Some(Party::new(data, Default::default())?),
-                ..Default::default()
-            };
-            persistent
-                .memory
-                .write(0x40, symphonia_script::Width::S32, story)?;
+            let persistent = progress(&prepared, story)?;
             let selected = prepared.terrain(world, &persistent)?;
             assert_eq!(selected.len(), 108);
             let assets = prepared.assets(world, &persistent)?;
@@ -331,16 +286,7 @@ fn original_world_package_enters_towns_and_restores_travel_without_filesystem_re
                 landmark.position[1],
                 0.,
             ])?;
-            let state = State {
-                world,
-                position,
-                heading: 0.,
-                camera_yaw: 0.,
-                alternate_perspective: false,
-                map_display: Default::default(),
-                mount: Mount::Foot,
-                altitude: 0.,
-            };
+            let state = on_foot(world, position);
             let mut session = Session::enter(assets, state, persistent, Default::default())?;
             let checkpoint = session.checkpoint()?;
             let bytes = serde_json::to_vec(&checkpoint)?;
@@ -365,18 +311,8 @@ fn original_world_package_enters_towns_and_restores_travel_without_filesystem_re
                 .context("town did not request a field")?;
             assert!(destination.operation.is_pending());
             let entry = session.field_entry()?;
-            assert_eq!(
-                entry
-                    .persistent
-                    .party
-                    .as_ref()
-                    .unwrap()
-                    .travel
-                    .overworld
-                    .as_ref()
-                    .unwrap(),
-                session.travel.state()
-            );
+            let travel = entry.persistent.party.unwrap().travel;
+            assert_eq!(travel.overworld.as_ref(), Some(session.travel.state()));
             assert!(destination.operation.is_pending());
         }
     }
@@ -386,31 +322,11 @@ fn original_world_package_enters_towns_and_restores_travel_without_filesystem_re
 #[test]
 #[ignore = "requires a prepared world package; set RESONANCE_TEST_ASSETS"]
 fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<()> {
-    use resonance_events::{
-        PersistentState,
-        battle::Outcome,
-        party::{EncounterModifier, Party},
-    };
-    use resonance_game::overworld::{
-        Session,
-        travel::{Mount, State},
-    };
-    let root = PathBuf::from(
-        std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
-    );
-    let prepared = prepare_world(&root)?;
+    use resonance_events::{battle::Outcome, party::EncounterModifier};
+    let prepared = prepared_world()?;
+    let story = 14_000_000;
     for world in [World::Sylvarant, World::TetheAlla] {
-        let mut persistent = PersistentState {
-            party: Some(Party::new(
-                prepared.resources.session_data.as_ref().unwrap(),
-                Default::default(),
-            )?),
-            ..Default::default()
-        };
-        let story = 14_000_000;
-        persistent
-            .memory
-            .write(0x40, symphonia_script::Width::S32, story)?;
+        let persistent = progress(&prepared, story)?;
         let assets = prepared.assets(world, &persistent)?;
         let mut found = None;
         'search: for z in (1600..57600).step_by(3200) {
@@ -441,26 +357,10 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
                 {
                     continue;
                 }
-                let mut entry = PersistentState {
-                    party: persistent.party.clone(),
-                    ..Default::default()
-                };
-                entry
-                    .memory
-                    .write(0x40, symphonia_script::Width::S32, story)?;
                 let mut session = Session::enter(
                     assets.clone(),
-                    State {
-                        world,
-                        position,
-                        heading: 0.,
-                        camera_yaw: 0.,
-                        alternate_perspective: false,
-                        map_display: Default::default(),
-                        mount: Mount::Foot,
-                        altitude: 0.,
-                    },
-                    entry,
+                    on_foot(world, position),
+                    progress(&prepared, story)?,
                     Default::default(),
                 )?;
                 for _ in 0..61 {
@@ -489,16 +389,15 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
                 story,
             )
             .unwrap();
-        session
-            .events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .encounter_modifier = Some(EncounterModifier {
+        let party = session.events.world.party.as_mut().unwrap();
+        party.encounter_modifier = Some(EncounterModifier {
             rate: 1,
             remaining: 100,
         });
+        let remaining = |s: &Session| {
+            let party = s.events.world.party.as_ref().unwrap();
+            party.encounter_modifier.as_ref().unwrap().remaining
+        };
         assert!(session.encounter_symbol(symbol.position, symbol.variant)?);
         let request = session.events.world.battle_request.take().unwrap();
         assert_eq!(
@@ -513,19 +412,7 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
             session.step(Default::default())?;
         }
         assert_eq!(session.events.tick(), tick);
-        assert_eq!(
-            session
-                .events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .encounter_modifier
-                .as_ref()
-                .unwrap()
-                .remaining,
-            100
-        );
+        assert_eq!(remaining(&session), 100);
         request
             .complete(Outcome::Victory)
             .map_err(anyhow::Error::msg)?;
@@ -533,19 +420,7 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
         assert!(session.player_has_control());
         assert_eq!(session.enemies.iter().count(), 0);
         session.step(Default::default())?;
-        assert_eq!(
-            session
-                .events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .encounter_modifier
-                .as_ref()
-                .unwrap()
-                .remaining,
-            100
-        );
+        assert_eq!(remaining(&session), 100);
         session.step(resonance_game::overworld::Input {
             travel: resonance_game::overworld::travel::Input {
                 stick: [1., 0.],
@@ -553,26 +428,14 @@ fn original_world_enemy_symbols_spawn_and_publish_native_encounters() -> Result<
             },
             ..Default::default()
         })?;
-        assert_eq!(
-            session
-                .events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .encounter_modifier
-                .as_ref()
-                .unwrap()
-                .remaining,
-            99
-        );
+        assert_eq!(remaining(&session), 99);
         session.checkpoint()?;
     }
     Ok(())
 }
 
 /// Semantic world checks use the current public documents and dependency discovery.
-fn prepare_world(root: &std::path::Path) -> Result<resonance_game::overworld::Prepared> {
+fn prepare_world(root: &Path) -> Result<Prepared> {
     use resonance_content::{
         diagnostics::Diagnostics, library::Library, preparation, prepared::Files,
     };
@@ -598,5 +461,5 @@ fn prepare_world(root: &std::path::Path) -> Result<resonance_game::overworld::Pr
         &files.script_sources()?,
     )?;
     let menus = std::sync::Arc::new(resonance_game::menu::script::Catalog::prepare(&files)?);
-    resonance_game::overworld::Prepared::from_prepared(world, files, skits, fields, programs, menus)
+    Prepared::from_prepared(world, files, skits, fields, programs, menus)
 }

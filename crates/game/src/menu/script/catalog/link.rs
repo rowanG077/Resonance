@@ -136,10 +136,19 @@ impl Catalog {
 mod tests {
     use super::super::{
         Caller, check,
-        tests::{library, prepare, rejected},
+        tests::{expect_error, library, prepare, rejected},
     };
     use anyhow::Result;
     use resonance_content::{library::Library, menu_screen::Key, preparation};
+
+    fn field_library(entries: &[(&str, &str)]) -> Result<Library> {
+        let mut files = vec![
+            ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+            ("scripts/screen.sym", "script menu; pub task run() {}"),
+        ];
+        files.extend_from_slice(entries);
+        library(&files)
+    }
 
     fn check_field_links(files: &Library) -> Result<()> {
         let mut snapshot = files.snapshot();
@@ -156,9 +165,7 @@ mod tests {
     #[test]
     fn checker_follows_authored_skit_imports_outside_the_scripts_directory() -> Result<()> {
         let path = "skits/lookout/scene.sym";
-        let files = library(&[
-            ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-            ("scripts/screen.sym", "script menu; pub task run() {}"),
+        let files = field_library(&[
             (
                 "skits/lookout/skit.jsonc",
                 r#"{"script":"skits/lookout/scene.sym"}"#,
@@ -172,10 +179,9 @@ mod tests {
                 "script library; use game::ui; pub task show() { await ui::main_menu(); }",
             ),
         ])?;
-        let error = format!("{:#}", check(&files).unwrap_err());
-        assert!(
-            error.contains(path) && error.contains("game::ui::main_menu is unavailable in skit"),
-            "{error}"
+        expect_error(
+            check(&files),
+            &[path, "game::ui::main_menu is unavailable in skit"],
         );
         Ok(())
     }
@@ -190,9 +196,7 @@ mod tests {
                 "actors": "fields/inn/actors.jsonc",
                 "interactions": [{"actors": actors, "task": task}]
             });
-            library(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", "script menu; pub task run() {}"),
+            field_library(&[
                 (path, &field.to_string()),
                 (
                     "fields/inn/scenario.sym",
@@ -225,13 +229,10 @@ mod tests {
             (greet, &[42, 43], "no scenario callback for actor 43"),
             (greet, &[42, 42], "duplicate interaction actor 42"),
         ] {
-            let error = format!(
-                "{:#}",
-                build(task, actors)
-                    .and_then(|files| check(&files))
-                    .unwrap_err()
+            expect_error(
+                build(task, actors).and_then(|files| check(&files)),
+                &[path, reason],
             );
-            assert!(error.contains(path) && error.contains(reason), "{error}");
         }
         Ok(())
     }
@@ -245,9 +246,7 @@ mod tests {
                 "must take game::treasure::Chest",
             ),
         ] {
-            let files = library(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", "script menu; pub task run() {}"),
+            let files = field_library(&[
                 (
                     "fields/inn/field.jsonc",
                     r#"{"script":"fields/inn/scenario.sym",
@@ -258,10 +257,9 @@ mod tests {
                     &format!("script field; {replacement}"),
                 ),
             ])?;
-            let message = format!("{:#}", check_field_links(&files).unwrap_err());
-            assert!(
-                message.contains("field::treasure::open") && message.contains(reason),
-                "{message}"
+            expect_error(
+                check_field_links(&files),
+                &["field::treasure::open", reason],
             );
         }
         Ok(())
@@ -276,9 +274,7 @@ mod tests {
                 "actors":"fields/inn/actors.jsonc",
                 "entry":{"module":"camp", "task":"arrive", "arguments":arguments}
             });
-            library(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", "script menu; pub task run() {}"),
+            field_library(&[
                 ("scripts/camp.sym", &format!("script field; {script}")),
                 ("fields/inn/field.jsonc", &field.to_string()),
             ])
@@ -316,8 +312,7 @@ mod tests {
                 "game::actors::Actor",
             ),
         ] {
-            let error = format!("{:#}", check(&build(script, args)?).unwrap_err());
-            assert!(error.contains(reason), "{error}");
+            expect_error(check(&build(script, args)?), &[reason]);
         }
         Ok(())
     }
@@ -347,14 +342,8 @@ mod tests {
                 "field::choose",
             ),
         ] {
-            let files = library(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", "script menu; pub task run() {}"),
-                ("scripts/camp.sym", script),
-                (path, document),
-            ])?;
-            let error = format!("{:#}", check(&files).unwrap_err());
-            assert!(error.contains(path) && error.contains(reason), "{error}");
+            let files = field_library(&[("scripts/camp.sym", script), (path, document)])?;
+            expect_error(check(&files), &[path, reason]);
         }
         Ok(())
     }
@@ -413,19 +402,14 @@ mod tests {
             rejected(&build(access, plain, caller)?, "screen interface mismatch");
         }
         let files = build("scene", plain, caller)?;
-        let why = format!("{:#}", check(&files).unwrap_err());
-        assert!(why.contains("menus/gear requires script access"), "{why}");
+        expect_error(check(&files), &["menus/gear requires script access"]);
         assert!(
             prepare(&files)?
                 .controller(&key, Caller::Event, None)
                 .is_err()
         );
         let files = build("script", typed, caller)?;
-        let why = format!("{:#}", check(&files).unwrap_err());
-        assert!(
-            why.contains("caller") && why.contains("screen interface mismatch"),
-            "{why}"
-        );
+        expect_error(check(&files), &["caller", "screen interface mismatch"]);
 
         let caller = caller
             .replace("script field", "script menu")

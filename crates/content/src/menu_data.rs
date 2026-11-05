@@ -43,10 +43,7 @@ pub const SYNOPSIS_PATH: &str = "game/menu/synopsis.jsonc";
 pub const CUSTOMIZE_PATH: &str = crate::options::PATH;
 pub const RENAME_PATH: &str = "game/menu/rename.jsonc";
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ItemView {
     CollectorsBook,
     MonsterList,
@@ -161,9 +158,7 @@ pub struct Technique {
     pub field_use: Option<TechniqueUse>,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TechniqueUse {
     Recover { hp: u8, party: bool },
@@ -211,8 +206,7 @@ pub struct Item {
     pub model: Option<crate::battle_model::document::EquipmentKey>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum ItemAttention {
     LowHp,
     LowTp,
@@ -224,7 +218,7 @@ pub enum ItemAttention {
     MagicalAilment,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemUse {
     Recover {

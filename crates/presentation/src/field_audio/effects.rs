@@ -18,11 +18,8 @@ struct Input {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field_audio::named_tests::{fixture, flac, write};
-    use resonance_audio::effect::{
-        Definition,
-        recipe::{ProgramSource, SharedProgram},
-    };
+    use crate::field_audio::fixtures::fixture;
+    use resonance_audio::effect::Definition;
     use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
 
     const PATH: &str = "audio/sounds/test-cue/recipe.jsonc";
@@ -51,24 +48,9 @@ mod tests {
     #[test]
     fn prepared_cues_share_exact_inputs_and_invalidate_nested_edits_and_reverbs() -> Result<()> {
         let root = fixture()?;
-        let mut definition: Definition =
-            serde_json::from_slice(&std::fs::read(root.path().join(PATH))?)?;
-        let Definition::Synthesized(recipe) = &mut definition else {
-            unreachable!()
-        };
-        let ProgramSource::Inline(instructions) = recipe.programs.remove(&1).unwrap() else {
-            unreachable!()
-        };
-        let mut shared = SharedProgram {
-            instructions,
-            samples: BTreeMap::new(),
-        };
-        recipe
-            .programs
-            .insert(1, ProgramSource::Shared(SHARED.into()));
-        write(root.path(), PATH, &serde_json::to_vec(&definition)?)?;
-        write(root.path(), SHARED, &serde_json::to_vec(&shared)?)?;
-        let mut library = Library::open(root.path(), &[])?;
+        let mut shared = root.share_program(PATH, SHARED, false)?;
+        let mut definition: Definition = root.read(PATH)?;
+        let mut library = root.library()?;
         let mut cache = Cache::default();
         let mut owners = Vec::new();
         let (mut previous, files) = prepare(&mut cache, &library, REVERBS)?;
@@ -87,27 +69,26 @@ mod tests {
                         0,
                         resonance_audio::data::Command::VolumeControl { value: 16380 },
                     );
-                    write(root.path(), SHARED, &serde_json::to_vec(&shared)?)?;
+                    root.save(SHARED, &shared)?;
                 }
-                1 => write(root.path(), SAMPLE, &flac(&[8192, 4096], 22050)?)?,
+                1 => root.mono(SAMPLE, &[8192, 4096], 22050)?,
                 2 => {
                     let path = resonance_audio::effect::recipe::TABLES;
-                    let mut tables: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(root.path().join(path))?)?;
+                    let mut tables: serde_json::Value = root.read(path)?;
                     let previous = tables["mix"]["volume_16_scale"].as_f64().unwrap();
                     tables["mix"]["volume_16_scale"] = serde_json::json!(previous * 0.5);
-                    write(root.path(), path, &serde_json::to_vec(&tables)?)?;
+                    root.save(path, &tables)?;
                 }
                 3 => {
                     let Definition::Synthesized(recipe) = &mut definition else {
                         unreachable!()
                     };
                     recipe.duration_ticks += 1;
-                    write(root.path(), PATH, &serde_json::to_vec(&definition)?)?;
+                    root.save(PATH, &definition)?;
                 }
                 _ => unreachable!(),
             }
-            library = Library::open(root.path(), &[])?;
+            library = root.library()?;
             let (current, files) = prepare(&mut cache, &library, REVERBS)?;
             owners.push(files);
             assert!(
@@ -128,12 +109,11 @@ mod tests {
             "warm cue hid a missing sample"
         );
         // Editing the root to remove that sample must not replay obsolete reads.
-        write(
-            root.path(),
+        root.write(
             PATH,
             br#"{"kind":"silence","frames":128,"sample_rate":32000}"#,
         )?;
-        library = Library::open(root.path(), &[])?;
+        library = root.library()?;
         let (_, files) = prepare(&mut cache, &library, REVERBS)?;
         assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), [PATH]);
         Ok(())

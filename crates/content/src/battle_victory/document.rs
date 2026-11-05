@@ -24,36 +24,28 @@ pub fn selector_name(id: u8) -> Result<&'static str> {
 }
 pub const GROUPS: &str = "battle/victory/groups.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Selection {
     pub file: String,
     pub costume: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct Definition<C = BTreeMap<String, Performance>, T = Timeline> {
     pub costumes: BTreeMap<String, C>,
     pub timelines: BTreeMap<String, T>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct Performance {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     pub timeline: String,
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default, PartialEq)]
 pub struct Timeline {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Vec<(u16, NamedEvent)>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
 

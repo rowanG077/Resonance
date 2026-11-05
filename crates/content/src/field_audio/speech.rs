@@ -1,18 +1,14 @@
 //! Voices use named takes, standalone FLAC files or exact silence clocks.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Source {
     Wave(#[asset_schema(as = "crate::media::links::Voice")] String),
     Silence { silence: Clock },
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct Clock {
     pub frames: u32,
     pub sample_rate: u32,

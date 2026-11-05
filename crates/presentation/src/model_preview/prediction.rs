@@ -68,7 +68,7 @@ pub(super) fn present(
             let mut locals = BTreeMap::new();
             let authored = Locals::default();
             let mut poses = Vec::new();
-            for (index, part) in viewer.parts.iter().enumerate().filter(|(_, p)| p.ready) {
+            for (index, part) in viewer.parts.iter().enumerate() {
                 let Some(root) = part.root else {
                     continue;
                 };
@@ -85,13 +85,11 @@ pub(super) fn present(
             let empty = BTreeMap::new();
             let mut dynamics = BTreeMap::new();
             let mut driven = BTreeMap::new();
-            if let Some(primary) = viewer.parts.first().filter(|p| p.ready)
+            if let Some(primary) = viewer.parts.first()
                 && let Some(root) = primary.root
                 && let Ok(rig) = rigs.get(root)
             {
-                let roots = primary.clip.map_or(&[][..], |i| {
-                    primary.spec.scene.clips[i].pose_chains.as_slice()
-                });
+                let roots = primary.art.pose_chains(primary.clip);
                 let mut actor = resonance_events::Actor::new(0, [0.; 3]);
                 actor.heading = next.yaw;
                 let mut world = resonance_events::GameWorld::default();
@@ -106,11 +104,7 @@ pub(super) fn present(
                         ))
                     })
                 {
-                    for part in viewer
-                        .parts
-                        .iter()
-                        .filter(|p| p.ready && p.spec.attached_to.is_none())
-                    {
+                    for part in viewer.parts.iter().filter(|p| p.attached_to.is_none()) {
                         if let Some(rig) = part.root.and_then(|root| rigs.get(root).ok()) {
                             pose.bind(rig, &mut dynamics, &mut driven);
                         }
@@ -149,15 +143,10 @@ pub(super) fn present(
     if let Ok(mut transform) = nodes.get_mut(viewer.camera) {
         *transform = camera;
     }
-    for part in viewer.parts.iter().filter(|p| p.ready) {
+    for part in viewer.parts.iter().filter(|p| p.root.is_some()) {
         for (i, handle) in part.materials.iter().enumerate() {
             if let Some(mut s) = surfaces.get_mut(handle) {
-                s.tint.w = opacity
-                    * part
-                        .spec
-                        .scene
-                        .outline_color_for(&part.spec.scene.materials[i])
-                        .map_or(1., |c| f32::from(c[3]) / 255.);
+                s.tint.w = opacity * part.art.outline_tint(&part.art.spec.materials[i]).w;
             }
         }
     }

@@ -2,53 +2,28 @@
 //! (load), with every MSAA sample count.
 use super::*;
 use crate::native::MeshMaterial2d;
+use crate::test_support::gpu;
 use bevy::camera::visibility::RenderLayers;
 
 #[test]
 #[ignore = "requires a GPU; verifies encoded alpha blending before final display conversion"]
 fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow::Result<()> {
     use crate::materials::TitleOutput;
-    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureUsages};
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins())
-        .add_plugins(crate::materials::install_output_materials);
+
+    let mut app = gpu::app(default());
+    app.add_plugins(crate::materials::install_output_materials);
     let mut image = Image::new_target_texture(32, 32, TextureFormat::Bgra8UnormSrgb, None);
     image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
     let target = app.world_mut().resource_mut::<Assets<Image>>().add(image);
     // The output camera draws into `target`, as the game's into its window.
-    let scene = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            1,
-            1,
-            TextureFormat::Bgra8Unorm,
-            None,
-        ));
-    crate::test_support::native_scene(&mut app, scene.clone());
+    let scene = gpu::scene(&mut app, 1, 1);
     crate::set_display_targets(
         app.world_mut(),
         scene,
         RenderTarget::Image(target.clone().into()),
     );
     crate::test_support::finish_app(&mut app)?;
-    let mut pixel = || {
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::new_fill(
-                Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                &[0; 4],
-                TextureFormat::Rgba8Unorm,
-                default(),
-            ))
-    };
-    let source = pixel();
-    let overlay = pixel();
+    let [source, overlay] = [(); 2].map(|_| gpu::rgba(&mut app, 1, 1, vec![0; 4]));
     let material = app
         .world_mut()
         .resource_mut::<Assets<TitleOutput>>()
@@ -57,10 +32,7 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
             overlay: None,
             brightness: Vec4::X,
         });
-    let mesh = app
-        .world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Rectangle::new(64., 64.));
+    let mesh = gpu::square(&mut app, 64.);
     app.world_mut().spawn((
         Mesh2d(mesh),
         MeshMaterial2d(material.clone()),
@@ -104,29 +76,21 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
         ),
         ([64, 128, 192, 255], None, Vec4::X, [64, 128, 192, 255]),
     ] {
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .get_mut(&source)
-            .unwrap()
-            .data = Some(background.to_vec());
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .get_mut(&overlay)
-            .unwrap()
-            .data = Some(ui.unwrap_or([0; 4]).to_vec());
+        for (handle, color) in [(&source, background), (&overlay, ui.unwrap_or([0; 4]))] {
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .get_mut(handle)
+                .unwrap()
+                .data = Some(color.to_vec());
+        }
         {
             let mut outputs = app.world_mut().resource_mut::<Assets<TitleOutput>>();
             let mut output = outputs.get_mut(&material).unwrap();
             output.brightness = brightness;
             output.overlay = ui.map(|_| overlay.clone());
         }
-        for _ in 0..10 {
-            app.update();
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let pixels = crate::test_support::capture_image(&mut app, target.clone())?
-            .try_into_dynamic()?
-            .to_rgba8();
+        gpu::advance(&mut app, 10, 2)?;
+        let pixels = gpu::capture(&mut app, &target)?;
         assert!(
             pixels.pixels().all(|pixel| pixel
                 .0
@@ -143,43 +107,17 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
 #[test]
 #[ignore = "requires a GPU with MSAA"]
 fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> {
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins())
-        .add_plugins(AntiAliasingPlugin)
+    let mut app = gpu::app(default());
+    app.add_plugins(AntiAliasingPlugin)
         .insert_resource(ClearColor(Color::srgb(1., 1., 0.)));
-    let target = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            64,
-            64,
-            TextureFormat::Bgra8Unorm,
-            None,
-        ));
-    crate::test_support::native_scene(&mut app, target.clone());
+    let target = gpu::scene(&mut app, 64, 64);
     crate::field_dissolve::install(&mut app);
     crate::test_support::finish_app(&mut app)?;
     app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
         std::time::Duration::ZERO,
     ));
     app.update();
-    let modes = app
-        .world()
-        .resource::<AntiAliasingCapabilities>()
-        .available_modes()
-        .iter()
-        .copied()
-        .filter(|mode| {
-            matches!(
-                mode,
-                AntiAliasing::Off | AntiAliasing::Msaa2 | AntiAliasing::Msaa4 | AntiAliasing::Msaa8
-            )
-        })
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        modes.iter().any(|mode| mode.samples() > 1),
-        "this test requires native MSAA support"
-    );
+    let modes = gpu::msaa_modes(&app)?;
     let render_target = RenderTarget::Image(target.clone().into());
     let scene = app
         .world_mut()
@@ -218,25 +156,13 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
         ))
         .id();
     // Opaque rectangles: an image fully covered by the backdrop's color.
-    let white = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_fill(
-            bevy::render::render_resource::Extent3d::default(),
-            bevy::render::render_resource::TextureDimension::D2,
-            &[255; 4],
-            TextureFormat::Rgba8Unorm,
-            default(),
-        ));
+    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
     let [panel, _] = [
         (1, Color::srgb(0., 0., 1.), Vec3::ZERO, 16.),
         (2, Color::srgb(1., 0., 0.), Vec3::new(-20., 20., 0.), 8.),
     ]
     .map(|(layer, color, position, width)| {
-        let mesh = app
-            .world_mut()
-            .resource_mut::<Assets<Mesh>>()
-            .add(Rectangle::new(width, width));
+        let mesh = gpu::square(&mut app, width);
         let material = app
             .world_mut()
             .resource_mut::<Assets<crate::menu_backdrop::Material>>()
@@ -311,15 +237,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
 
     // The previous frame has a blue panel. Opening a menu must freeze the green
     // field behind it, even when the panel samples that capture in this frame.
-    let frozen = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            32,
-            32,
-            TextureFormat::Bgra8Unorm,
-            None,
-        ));
+    let frozen = gpu::target(&mut app, 32, 32);
     let green = [0, 255, 0, 255];
     let mut capture = crate::menu_backdrop::Capture::once(frozen.clone());
     app.world_mut().entity_mut(scene).insert(capture.clone());
@@ -356,20 +274,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
     )?;
     // Left uses the opaque border, right the transparent interior. The second
     // source's red channel exercises the five-bit monochrome conversion.
-    let mask = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new(
-            bevy::render::render_resource::Extent3d {
-                width: 2,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            bevy::render::render_resource::TextureDimension::D2,
-            vec![255, 255, 255, 255, 255, 255, 255, 0],
-            TextureFormat::Rgba8Unorm,
-            default(),
-        ));
+    let mask = gpu::rgba(&mut app, 2, 1, vec![255, 255, 255, 255, 255, 255, 255, 0]);
     for (tick, feedback, color, expected) in [
         (
             1,
@@ -467,14 +372,8 @@ fn check_corners(
     context: String,
 ) -> anyhow::Result<()> {
     // Allow camera extraction and shader preparation to settle.
-    for _ in 0..20 {
-        app.update();
-        crate::playthrough::check_exit(app)?;
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    let image = crate::test_support::capture_image(app, target.clone())?
-        .try_into_dynamic()?
-        .to_rgba8();
+    gpu::advance(app, 20, 2)?;
+    let image = gpu::capture(app, target)?;
     let (width, height) = image.dimensions();
     assert_eq!(
         [image.get_pixel(0, 0).0, image.get_pixel(width - 1, 0).0],

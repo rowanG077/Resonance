@@ -1,10 +1,10 @@
 //! The event VM is shared, but each scene drives different services to completion.
 use anyhow::{Context, Result, ensure};
+use symphonia_script::vm::{NativeValue, Vm};
 use symphonia_script::{
     Op, Program,
     authored::{Function, NativeDeclaration, Type, ValueLayout},
 };
-use symphonia_script_vm::{NativeValue, Vm};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Scene {

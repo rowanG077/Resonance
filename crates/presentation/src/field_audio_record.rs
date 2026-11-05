@@ -1,7 +1,7 @@
 //! Bounded evidence recording through the actual field audio adapter.
 use super::{Assets, AudioCommand, RATE};
 use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_playback::Decodable;
+use resonance_audio::playback::Decodable;
 use std::path::Path;
 
 /// Schedule ordinary audio requests at PCM frame boundaries, without an audio

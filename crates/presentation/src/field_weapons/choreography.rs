@@ -239,7 +239,7 @@ pub(crate) fn apply<const VISIT: u8>(
     actors: Query<(&ActorPart, &crate::field_animation::Rig)>,
     attachments: crate::field_pose::AttachedActors,
     parents: Query<&ChildOf>,
-    mut roots: Query<(Entity, &mut Instance), With<crate::model_asset::Instance>>,
+    mut roots: Query<(Entity, &mut Instance)>,
     mut visibility: Query<&mut Visibility, Without<Instance>>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut transforms: ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>,
@@ -259,9 +259,7 @@ pub(crate) fn apply<const VISIT: u8>(
             if !root.sampled {
                 continue;
             }
-            let Some(binding) = &root.binding else {
-                continue;
-            };
+            let binding = &root.playback.binding;
             let Ok((owner, rig)) = actors.get(root.owner) else {
                 continue;
             };
@@ -285,7 +283,7 @@ pub(crate) fn apply<const VISIT: u8>(
                         root.owner,
                         source,
                         &layer.art.spec,
-                        layer.preview.additive,
+                        layer.additive,
                         cache.props.grip(owner.resource),
                         binding,
                         rig,
@@ -312,7 +310,7 @@ pub(crate) fn apply<const VISIT: u8>(
                     .global_with(root.owner, &attached_roots, None)?
                     .affine();
                 let translation =
-                    Affine3A::from_translation(Vec3::from_array(layer.preview.scene.translation));
+                    Affine3A::from_translation(Vec3::from_array(layer.art.spec.translation));
                 let deltas: BTreeMap<_, _> = map
                     .source_inverse
                     .iter()
@@ -401,7 +399,7 @@ pub(crate) fn apply<const VISIT: u8>(
                         material,
                         &root.choreography.as_ref().unwrap().bones,
                         &actor.appearance.hidden_nodes,
-                        layer.preview.additive,
+                        layer.additive,
                     );
                     if let Ok(mut visible) = visibility.get_mut(mesh) {
                         *visible = if hidden {

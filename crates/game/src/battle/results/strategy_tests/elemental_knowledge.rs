@@ -1,5 +1,5 @@
 use super::*;
-use resonance_battle::{ActionRequest, Affinity, BattleInput, Control, Cue, Element, Side};
+use resonance_battle::{ActionRequest, Affinity, Control, Cue, Element, Side};
 
 #[test]
 #[ignore = "requires cooked battle and save assets; CPU only"]
@@ -9,85 +9,51 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
         (Affinity::Weak, true, false),
         (Affinity::Immune, false, true),
     ] {
-        let LoadedFixture {
-            inputs,
-            modification: _modification,
-            party,
-            session,
-            menus,
-            scripts,
-            catalogue,
+        let Scenario {
+            mut candidate,
+            mut battle,
+            ..
         } = load_fixture(
             &[1, 3],
             0,
             &[(3, 66)],
             Diagnostics::default(),
             |_, _, _, _, _| Ok(()),
-        )?;
-        let prepared = inputs.prepare_fixture(
-            &menus,
-            PrepareOptions {
-                hunting_symbol: None,
-                event_flags: Default::default(),
-                random_seed: 0x2345,
-                field: Some(native_key(&session, 332)?),
-                world_music: 0,
-                story: 2500,
-                colette_state: 0,
-                devils_arms_unlocked: false,
-                victory_story_flags: [true; 2],
-                overlimit_boost: false,
-            },
-            |sound| Ok(Some(sound)),
-            |participants| {
-                for (index, (actor, setup)) in participants.iter_mut().enumerate() {
-                    actor.control = Control::Manual;
-                    actor.position = [[-300., 0., -100.], [-200., 0., 0.], [200., 0., 0.]][index];
-                    if actor.side == Side::Enemy {
-                        actor.equipment.max_hp = 30000;
-                        actor.hp = 30000;
-                        actor.equipment.affinities[Element::Fire as usize + 1] = affinity;
-                        setup.enemy_decision = None;
-                        setup.recovery_return = None;
-                    }
+        )?
+        .with_actors(|participants| {
+            for (index, (actor, setup)) in participants.iter_mut().enumerate() {
+                actor.control = Control::Manual;
+                actor.position = [[-300., 0., -100.], [-200., 0., 0.], [200., 0., 0.]][index];
+                if actor.side == Side::Enemy {
+                    actor.equipment.max_hp = 30000;
+                    actor.hp = 30000;
+                    actor.equipment.affinities[Element::Fire as usize + 1] = affinity;
+                    setup.enemy_decision = None;
+                    setup.recovery_return = None;
                 }
-                Ok(())
-            },
-        )?;
-        let monster = prepared.results.enemies[0].reward.monster.clone();
+            }
+            Ok(())
+        })?;
+        let enemy = &candidate.setup.enemies[0];
+        let monster = enemy.reward.monster.clone();
         monster_for_scan = Some(monster.clone());
-        let target = prepared.results.enemies[0].actor;
-        let mut battle = prepared.core;
-        let mut candidate = Candidate::new(
-            prepared.results,
-            battle.actors(),
-            party,
-            Default::default(),
-            session,
-            menus,
-            catalogue,
-        )?;
-        candidate.set_menu_scripts(scripts);
+        let target = enemy.actor;
         enter_battle(&mut candidate, &mut battle)?;
         assert!(!battle.actors()[target.index()].weakness_known);
         assert!(!battle.actors()[target.index()].resistance_known);
         let caster = ActorId::from_index(1)?;
         let action = battle
-            .prepared_techniques(caster)
-            .iter()
-            .find(|row| {
-                row.catalogue.0 == native_handle::<ArteEntry>(&candidate.session, 66).unwrap()
-            })
+            .prepared_technique(caster, technique(&candidate.session, 66)?)
             .context("missing Fire Ball")?
             .action;
-        battle.step(BattleInput {
-            actions: vec![ActionRequest {
+        battle.step(
+            ActionRequest {
                 actor: caster,
                 action,
                 target,
-            }],
-            ..Default::default()
-        })?;
+            }
+            .into(),
+        )?;
         let mut contact = false;
         for _ in 0..1600 {
             let frame = step(&mut candidate, &mut battle)?;
@@ -99,9 +65,7 @@ fn cooked_elemental_contact_knowledge_survives_save_and_next_encounter() -> Resu
         ensure!(contact, "spell never reached the enemy");
         assert_eq!(battle.actors()[target.index()].weakness_known, weak);
         assert_eq!(battle.actors()[target.index()].resistance_known, resistant);
-        let outcome = escape(&mut candidate, &mut battle)?;
-        let completed = candidate.finish(&battle, &outcome)?;
-        let restored: Party = serde_json::from_slice(&serde_json::to_vec(&completed.party)?)?;
+        let restored = candidate.escape_save(&mut battle)?;
         assert_eq!(restored.monsters[&monster].weakness_known, weak);
         assert_eq!(restored.monsters[&monster].resistance_known, resistant);
         assert_eq!(

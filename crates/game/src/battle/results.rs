@@ -38,7 +38,7 @@ mod editor;
 use crate::menu::script::EditorVisit;
 pub(super) use editor::{Cast, EditorFault};
 #[cfg(test)]
-mod condition_refresh_tests;
+mod conditions_tests;
 mod cooking;
 #[cfg(test)]
 mod cooking_lifecycle_tests;
@@ -48,19 +48,13 @@ mod escape;
 #[cfg(test)]
 mod escape_tests;
 #[cfg(test)]
-pub(crate) mod item_tests;
+mod item_tests;
 #[cfg(test)]
 mod menu_failure_tests;
 #[cfg(test)]
 mod menu_link_tests;
 #[cfg(test)]
 mod menu_trace_tests;
-#[cfg(test)]
-mod overlimit_tests;
-#[cfg(test)]
-mod petrify_tests;
-#[cfg(test)]
-mod poison_tests;
 #[cfg(test)]
 mod reward_tests;
 #[cfg(test)]
@@ -77,7 +71,7 @@ mod tech_connections_tests;
 mod technique_use_tests;
 mod technique_uses;
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 mod titles;
 #[cfg(test)]
 mod unison_tests;
@@ -1736,8 +1730,7 @@ mod return_tests {
 
     #[test]
     fn successful_return_fades_on_field_visits_and_preserves_requested_fades() {
-        use resonance_events::{EventRuntime, Fade, GameWorld, ResourceLibrary};
-        use symphonia_script::{NativeCall, Program};
+        use resonance_events::{Fade, GameWorld};
         for (retained, transition_white) in [
             None,
             Some((0., false)),
@@ -1765,35 +1758,8 @@ mod return_tests {
                 white,
             });
             let old_fade = format!("{:?}", world.fade);
-            let mut words = vec![4u16, 0, 0, 0];
-            for arg in [1i32, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
-                words.extend([
-                    0x0200,
-                    arg as u16,
-                    (arg as u32 >> 16) as u16,
-                    0x3000,
-                    0x4000,
-                ]);
-            }
-            words.extend([0x2000 | NativeCall::StartBattle as u16, 0x3000, 0x20ff]);
-            let mut events = EventRuntime::with_state(
-                Arc::new(
-                    Program::decode(
-                        &words
-                            .into_iter()
-                            .flat_map(u16::to_be_bytes)
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(ResourceLibrary {
-                    library: Some(test_support::native_library().clone()),
-                    ..Default::default()
-                }),
-                world,
-                Default::default(),
-            )
-            .unwrap();
+            let mut events =
+                test_support::field_call(world, test_support::native_library().clone()).unwrap();
             let request = events.world.battle_request.take().unwrap();
             let mut meal_random = resonance_events::GameplayRandom::default();
             for _ in 0..3 {

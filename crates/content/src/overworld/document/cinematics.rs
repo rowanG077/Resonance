@@ -8,16 +8,13 @@ use crate::{
     sound::{self, Role},
 };
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Key = ResourceKey<Presentation>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Presentation {
     pub world: World,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_state: Option<crate::overworld::TravelState>,
     pub presentation: CinematicPresentation,
     #[asset_schema(as = "crate::media::links::CameraFile")]
@@ -28,7 +25,6 @@ pub struct Presentation {
     #[serde(default = "visible_sky")]
     pub sky: bool,
     /// Start of the deterministic cosmetic camera shake, on the scene's 60 Hz clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_shake: Option<u32>,
     #[serde(default)]
     pub completion: Completion,
@@ -37,15 +33,13 @@ fn visible_sky() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default)]
 pub struct Completion {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<CompletionEffect>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CompletionEffect {
     SetGlobal { index: u16, value: i32 },
@@ -53,9 +47,7 @@ pub enum CompletionEffect {
 }
 
 impl Resource for Presentation {
-    const FAMILY: &'static str = "world_cinematic";
-    const ROOT: &'static str = "world/cinematics";
-    const ENTRY: &'static str = "cinematic.jsonc";
+    resource_paths!("world_cinematic", "world/cinematics", "cinematic.jsonc");
 
     fn validate(&self) -> Result<()> {
         if let Some(state) = &self.return_state {

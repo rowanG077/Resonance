@@ -1,6 +1,6 @@
 //! Stereo sample rate conversion for movie playback and device output.
 use anyhow::{Result, ensure};
-use resonance_playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
+use resonance_audio::playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
 use rubato::{
     Async, FixedAsync, Resampler as _, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,

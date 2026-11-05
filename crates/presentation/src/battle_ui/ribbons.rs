@@ -100,6 +100,7 @@ impl State {
     }
 
     /// Batches use the solid surface, dialogue font, and existing battle font atlas.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         input: Input,
@@ -108,8 +109,8 @@ impl State {
         frame: &BattleFrame,
         order_label: &str,
         bounds: [f32; 4],
+        [mut panels, mut labels, mut arrows]: [Batch; 3],
     ) -> Result<[Batch; 3]> {
-        let [mut panels, mut labels, mut arrows] = std::array::from_fn(|_| Batch::default());
         if frame.recognized_result.is_some() {
             *self = Self::default();
             return Ok([panels, labels, arrows]);
@@ -319,13 +320,13 @@ fn label(
     color: [u8; 4],
 ) -> Result<()> {
     for (offset, color) in [(1., SHADOW), (0., color)] {
-        command_strip::label(
+        text::italic(
             batch,
             font,
             value,
             [x + offset, y + offset],
             size,
-            size[0],
+            text::Advance::Dialogue(size[0]),
             0.,
             [color; 2],
         )?;
@@ -345,7 +346,7 @@ mod tests {
     #[ignore = "requires the dialogue font"]
     fn opening_names_group_the_starting_enemies_and_leave_in_order() -> Result<()> {
         let font = fixtures::dialogue_font()?;
-        let mut actor = fixtures::actor(Default::default());
+        let mut actor = fixtures::actor();
         actor.side = Side::Enemy;
         let mut enemies = Vec::new();
         for (slot, (name, group)) in [
@@ -408,11 +409,11 @@ mod tests {
             initial.positions[4 * second_row]
         );
         frame.update = 168;
-        assert!(draw(&frame)?.0.indices.is_empty());
+        assert!(draw(&frame)?.0.is_empty());
         frame.update = 10;
         frame.actors.iter_mut().for_each(|actor| actor.hp = 0);
         let (panels, labels) = draw(&frame)?;
-        assert!(panels.indices.is_empty() && labels.indices.is_empty());
+        assert!(panels.is_empty() && labels.is_empty());
         Ok(())
     }
 

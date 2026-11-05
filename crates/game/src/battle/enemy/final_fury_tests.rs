@@ -3,10 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires current source-cooked enemy226, martial and skill200 owners"]
 fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Result<()> {
-    use crate::battle::{
-        encounter::PrepareOptions,
-        results::item_tests::{capture_fixture, fixture_base, fixture_session, native_handle},
-    };
+    use crate::battle::results::test_support::{Source, fixture_base, fixture_options, technique};
     use resonance_content::{diagnostics::Diagnostics, library::Library, preparation::JSON_LIMIT};
     use resonance_events::party::Party;
     let (root, library) = fixture_base()?;
@@ -76,16 +73,19 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     drop(library);
     let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
-    let (session, menus, _) = fixture_session(&library, &diagnostics)?;
-    let mut party = Party::new(&session, Default::default())?;
+    let source = Source::load(&library, &diagnostics)?;
+    source.scripts()?;
+    let session = &source.session;
+    let menus = &source.menus;
+    let mut party = Party::new(session, Default::default())?;
     let regal = library.native_key::<resonance_content::characters::Entry>(8)?;
     party
-        .acquire_member(&session, &regal)
+        .acquire_member(session, &regal)
         .map_err(anyhow::Error::msg)?;
     party.formation = vec![regal.clone()];
     party.field_leader = Some(regal);
-    let inputs = capture_fixture(&library, &menus, &session, &party, 42, diagnostics.clone())?;
-    let final_fury = native_handle::<resonance_content::arte::document::Entry>(&session, 200)?;
+    let inputs = source.capture(&party, 42)?;
+    let final_fury = technique(session, 200)?.0;
     use resonance_battle::ArteScene;
     let cutins = inputs.cutins();
     let portrait = |scene| -> Result<&str> {
@@ -99,16 +99,9 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
         portrait(ArteScene::Skill(final_fury))?,
         portrait(ArteScene::Spell(final_fury))?,
     );
-    let prepared = inputs.prepare(
-        &menus,
-        PrepareOptions {
-            random_seed: 1234,
-            field: Some(library.native_key(332)?),
-            story: 2500,
-            ..Default::default()
-        },
-        |request| Ok(Some(request)),
-    )?;
+    let prepared = inputs.prepare(menus, fixture_options(&library, 1234)?, |request| {
+        Ok(Some(request))
+    })?;
     assert!(
         prepared
             .feedback

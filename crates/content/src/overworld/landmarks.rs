@@ -1,6 +1,5 @@
 use super::{WORLD_DEPTH, WORLD_WIDTH, World};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, num::NonZeroU16};
 
 pub use symphonia_constants::WorldInteraction as Interaction;
@@ -13,10 +12,7 @@ fn is_active_interaction(value: &Interaction) -> bool {
     *value == Interaction::Active
 }
 
-#[derive(
-    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Default, PartialEq, Eq)]
 pub enum Marker {
     #[default]
     None,
@@ -31,7 +27,7 @@ impl Marker {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 pub struct ShipCameraClearance {
     /// Distances beyond the landmark's footprint where camera clearance applies.
     pub near_margin: f32,
@@ -39,8 +35,7 @@ pub struct ShipCameraClearance {
     pub height: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct FlightFloor {
     /// Extends the landmark footprint by this distance.
     pub margin: f32,
@@ -55,15 +50,13 @@ fn is_active_only(value: &bool) -> bool {
     *value
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct Landmark {
     pub world: World,
     #[serde(default)]
     pub order: i32,
     pub position: [f32; 2],
     /// None follows terrain; Some(0) is an authored sea-level placement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<f32>,
     pub radius: f32,
     #[serde(
@@ -73,22 +66,15 @@ pub struct Landmark {
     pub interaction: Interaction,
     #[serde(default, skip_serializing_if = "Marker::is_none")]
     pub marker: Marker,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ship_camera_clearance: Option<ShipCameraClearance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight_floor: Option<FlightFloor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub airborne: Option<AirborneContact>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_to: Option<World>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<LocationEvent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle: Option<LocationBattle>,
     pub name: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map_listed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visit_alias: Option<Key>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shops: Vec<crate::menu_data::world_map::ShopKey>,
@@ -98,24 +84,21 @@ pub struct Landmark {
     pub automatic: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_overrides: Vec<EntryOverride>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reward_item: Option<crate::items::Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_character: Option<crate::characters::Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidepost: Option<Guidepost>,
 }
 
 pub type Key = crate::resources::Key<Landmark>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AirborneContact {
     Always,
     Height { tolerance: f32 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LocationEvent {
     Task {
@@ -127,21 +110,17 @@ pub enum LocationEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct LocationBattle {
     pub formation: crate::battle_rules::FormationKey,
     pub arena: crate::battle_stage::document::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reward: Option<crate::items::Key>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<u16>,
 }
 
 impl crate::resources::Resource for Landmark {
-    const FAMILY: &'static str = "world_location";
-    const ROOT: &'static str = "world/locations";
-    const ENTRY: &'static str = "location.jsonc";
+    resource_paths!("world_location", "world/locations", "location.jsonc");
 
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -206,8 +185,7 @@ impl crate::resources::Resource for Landmark {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct ShopVariant {
     /// Word index in saved script_globals.
     pub global: usize,
@@ -238,21 +216,16 @@ impl Landmark {
 }
 
 /// Authored field-return placement. Directional perimeter geometry stays native.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct EntryOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<u8>,
     pub placement: EntryPlacement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<super::Mount>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_yaw: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntryPlacement {
     Fixed { position: [f32; 3] },
@@ -292,7 +265,7 @@ impl EntryOverride {
 }
 
 /// A prepared location carries the identity selected by the shared namespace.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct Located {
     pub key: Key,
     #[serde(flatten)]
@@ -310,7 +283,7 @@ impl std::ops::DerefMut for Located {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct Landmarks {
     pub worlds: [Vec<Located>; 2],
 }
@@ -359,8 +332,7 @@ impl Landmarks {
 }
 
 /// A landmark's displayed region and the flags set when it is discovered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Guidepost {
     #[serde(rename = "region")]
     pub name: String,

@@ -1,20 +1,17 @@
 //! UV motion with an explicit scene or effect clock.
 use super::RenderValue;
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct FieldTextureAnimation {
     pub actor: RenderValue,
     pub texture: RenderValue,
     pub clock: TextureClock,
     pub motion: TextureMotion,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<TextureControl>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case)]
 pub enum TextureClock {
     Field,
     Effect,
@@ -36,14 +33,14 @@ pub enum TextureClock {
         actors: Vec<RenderValue>,
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureControl {
     ResetUnless { setting: u8 },
     FinishWhen { setting: u8, tick: u32 },
     ClearWhenDisabled,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TextureMotion {
     /// Explicit frames support pauses, held endings and irregular atlas layouts.
@@ -54,9 +51,7 @@ pub enum TextureMotion {
     },
     Scroll {
         velocity: [f32; 2],
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         wave: Option<FieldTextureWave>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         restart_ticks: Option<u32>,
     },
     Atlas {
@@ -65,7 +60,7 @@ pub enum TextureMotion {
         step: [f32; 2],
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct FieldTextureWave {
     pub degrees_per_tick: f32,
     pub amplitude: f32,

@@ -9,10 +9,7 @@ use std::{collections::BTreeSet, fs, sync::Arc};
 mod encounter;
 
 fn named_library() -> Result<Library> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .context("set RESONANCE_TEST_ASSETS to a current named library")?;
-    Library::open(&root, &[])
+    Library::open(&crate::test_support::installed_assets()?, &[])
 }
 
 #[test]
@@ -356,14 +353,21 @@ fn victory_definition(
 #[test]
 fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Result<()> {
     use resonance_content::{
-        animation::{Bone, Motion, Skeleton},
+        animation::{Motion, Skeleton},
         battle_victory::document as victories,
     };
     use resonance_game::battle::victory;
+    use serde_json::json;
     let work = tempfile::tempdir()?;
-    fs::write(
-        work.path().join(resonance_content::library::DESCRIPTOR),
-        &serde_json::to_vec(&resonance_content::library::Descriptor {
+    let write = |path: &str, value: serde_json::Value| -> Result<()> {
+        let path = work.path().join(path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&value)?)?;
+        Ok(())
+    };
+    write(
+        resonance_content::library::DESCRIPTOR,
+        serde_json::to_value(resonance_content::library::Descriptor {
             version: resonance_content::library::VERSION,
             game: resonance_content::library::GAME.into(),
         })?,
@@ -372,66 +376,45 @@ fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Resul
     let costume_key =
         |owner, id| resonance_content::costumes::Key::new(format!("costumes/test-{owner}/{id}"));
     for id in [1, 2] {
-        let key = character(id)?;
-        let path = work.path().join(key.entry_path());
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(
-            path,
-            serde_json::to_vec(&serde_json::json!({"name":format!("Owner {id}")}))?,
+        write(
+            &character(id)?.entry_path(),
+            json!({"name":format!("Owner {id}")}),
         )?;
     }
     for (owner, id) in [(1, 0), (1, 1), (1, 2), (2, 0)] {
-        let path = work.path().join(costume_key(owner, id)?.entry_path());
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(
-            path,
-            serde_json::to_vec(&serde_json::json!({"character":character(owner)?}))?,
+        write(
+            &costume_key(owner, id)?.entry_path(),
+            json!({"character":character(owner)?}),
         )?;
     }
-    fs::create_dir_all(work.path().join("battle/victory"))?;
-    fs::write(work.path().join(victories::GROUPS), br#"[]"#)?;
-    for (name, frames) in [("default", 30.), ("costume", 60.), ("other", 90.)] {
-        fs::create_dir_all(work.path().join(format!("battle/party/{name}")))?;
-        let definition = serde_json::json!({
-            "costumes":{"test":{"healthy-party":{"motion":format!("battle/party/{name}/victory.glb"),"timeline":"celebration"}}},
-            "timelines":{"celebration":{}}
-        });
-        fs::write(
-            work.path()
-                .join(format!("battle/party/{name}/victory.jsonc")),
-            serde_json::to_vec(&definition)?,
-        )?;
-        fs::write(
-            work.path().join(format!("battle/party/{name}/victory.glb")),
-            Motion {
-                duration_frames: frames,
-                tracks: vec![],
-            }
-            .encode(&Skeleton::single("root"))?,
-        )?;
-    }
-    let library = Library::open(work.path(), &[])?;
-    let skeleton = Skeleton {
-        bones: vec![Bone {
-            name: "root".into(),
-            parent: None,
-            parent_transform: None,
-            shadow_bounds: true,
-            bind: Default::default(),
-        }],
+    write(victories::GROUPS, json!([]))?;
+    let motion = |duration_frames| Motion {
+        duration_frames,
+        tracks: vec![],
     };
     let model = victory_definition(
-        skeleton,
-        [(
-            0,
-            Arc::new(Motion {
-                duration_frames: 30.,
-                tracks: vec![],
-            }),
-        )]
-        .into(),
+        Skeleton::single("root"),
+        [(0, Arc::new(motion(30.)))].into(),
         1,
     );
+    let clip = |name: &str, frames| -> Result<()> {
+        fs::write(
+            work.path().join(format!("battle/party/{name}/victory.glb")),
+            motion(frames).encode(&model.skeleton)?,
+        )?;
+        Ok(())
+    };
+    for (name, frames) in [("default", 30.), ("costume", 60.), ("other", 90.)] {
+        write(
+            &format!("battle/party/{name}/victory.jsonc"),
+            json!({
+                "costumes":{"test":{"healthy-party":{"motion":format!("battle/party/{name}/victory.glb"),"timeline":"celebration"}}},
+                "timelines":{"celebration":{}}
+            }),
+        )?;
+        clip(name, frames)?;
+    }
+    let library = Library::open(work.path(), &[])?;
     let selection = |name: &str| victories::Selection {
         file: format!("battle/party/{name}/victory.jsonc"),
         costume: "test".into(),
@@ -455,58 +438,32 @@ fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Resul
         let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
         Ok((files, performances))
     };
-    let (files, performances) = capture()?;
-    for (owner, costume, duration) in [(1, 0, 30.), (1, 1, 60.), (2, 0, 90.)] {
+    let duration = |files: &Files, performances: &_, owner, costume| -> Result<Option<f32>> {
         let (prepared, selected) = victory::prepare(
-            &files,
-            &performances,
+            files,
+            performances,
             character(owner)?,
             costume_key(owner, costume)?,
             &model,
         )?;
-        assert_eq!(selected.len(), 1);
-        assert_eq!(
-            prepared.motions[&selected[0].motion.clip].duration_frames,
-            duration
-        );
+        assert!(selected.len() <= 1);
+        Ok(selected
+            .first()
+            .map(|p| prepared.motions[&p.motion.clip].duration_frames))
+    };
+    let (files, performances) = capture()?;
+    for (owner, costume, expected) in [
+        (1, 0, Some(30.)),
+        (1, 1, Some(60.)),
+        (2, 0, Some(90.)),
+        (1, 2, None),
+    ] {
+        assert_eq!(duration(&files, &performances, owner, costume)?, expected);
     }
-    assert!(
-        victory::prepare(
-            &files,
-            &performances,
-            character(1)?,
-            costume_key(1, 2)?,
-            &model
-        )?
-        .1
-        .is_empty()
-    );
-    fs::write(
-        work.path().join("battle/party/costume/victory.glb"),
-        Motion {
-            duration_frames: 120.,
-            tracks: vec![],
-        }
-        .encode(&Skeleton::single("root"))?,
-    )?;
+    clip("costume", 120.)?;
     let (fresh, changed) = capture()?;
-    let (prepared, selected) =
-        victory::prepare(&fresh, &changed, character(1)?, costume_key(1, 1)?, &model)?;
-    assert_eq!(
-        prepared.motions[&selected[0].motion.clip].duration_frames,
-        120.
-    );
-    let (prepared, selected) = victory::prepare(
-        &files,
-        &performances,
-        character(1)?,
-        costume_key(1, 1)?,
-        &model,
-    )?;
-    assert_eq!(
-        prepared.motions[&selected[0].motion.clip].duration_frames,
-        60.
-    );
+    assert_eq!(duration(&fresh, &changed, 1, 1)?, Some(120.));
+    assert_eq!(duration(&files, &performances, 1, 1)?, Some(60.));
     assert!(
         victories::capture(
             &mut library.snapshot(),
@@ -528,19 +485,15 @@ fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Resul
         )
         .is_err()
     );
-    let mut definition: serde_json::Value = serde_json::from_slice(&fs::read(
-        work.path().join("battle/party/default/victory.jsonc"),
-    )?)?;
-    definition["costumes"]["test"]["injured-leader"] =
-        serde_json::json!("malformed optional performance");
-    fs::write(
-        work.path().join("battle/party/default/victory.jsonc"),
-        serde_json::to_vec(&definition)?,
-    )?;
+    let file = "battle/party/default/victory.jsonc";
+    let original = fs::read(work.path().join(file))?;
+    let mut definition: serde_json::Value = serde_json::from_slice(&original)?;
+    definition["costumes"]["test"]["injured-leader"] = json!("malformed optional performance");
+    write(file, definition)?;
     let error = Library::open(work.path(), &[])
         .err()
         .context("malformed unused victory was admitted")?;
-    assert!(format!("{error:#}").contains("battle/party/default/victory.jsonc"));
+    assert!(format!("{error:#}").contains(file));
     // Existing generations retain their validated metadata even after source edits.
     let diagnostics = Diagnostics::default();
     let selected = victories::capture(
@@ -555,15 +508,8 @@ fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Resul
     assert_eq!(selected.ordinary.len(), 2);
     assert!(selected.groups.is_empty());
     assert!(diagnostics.entries().is_empty());
-    definition["costumes"]["test"]
-        .as_object_mut()
-        .unwrap()
-        .remove("injured-leader");
-    fs::write(
-        work.path().join("battle/party/default/victory.jsonc"),
-        serde_json::to_vec(&definition)?,
-    )?;
-    fs::write(work.path().join(victories::GROUPS), br#"[false]"#)?;
+    fs::write(work.path().join(file), original)?;
+    write(victories::GROUPS, json!([false]))?;
     let error = Library::open(work.path(), &[])
         .err()
         .context("malformed victory group was admitted")?;

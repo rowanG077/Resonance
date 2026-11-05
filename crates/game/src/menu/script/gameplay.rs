@@ -27,34 +27,25 @@ const ITEM_TEXT: Type = Type::TextReference {
 const CHARACTER: Type = Type::Asset("game::characters::Character");
 pub(super) const ITEM: Type = Type::Asset("game::items::Item");
 
-const SUMMARY: Type =
-    record!("game::party::Summary", members, inventory, locked: Bool, gald, battles, combo, active);
 pub(super) const ACTOR: Type = variants!(
     "game::party::Actor",
     Formation(I32) = 0,
     Member(I32) = 1,
     BattleActor(I32) = 2
 );
-pub(super) const MEMBER: Type = record! {
-    "game::party::Member", position, level, leader: Bool, hp, max_hp, tp, max_tp,
-    name: TEXT, balance, experience, to_next, role, dual: Bool, battle_form: Bool, index, can_lead: Bool,
-};
-const EQUIPMENT: Type = record! {
-    "game::party::Equipment", offers_thrust: Bool, doll: Bool, stats: STATS, slots, equipped: Type::Array { element: &I32, len: 7 }
-};
-pub(super) const ELEMENTS: Type = record! {
-    "game::party::ElementTraits", attack, water, wind, fire, earth, lightning, ice, light, darkness,
-};
-
-pub(super) fn elements(attack: Option<Element>, resistance: [i32; 8]) -> [i32; 9] {
-    let mut result = [attack.map_or(-1, |e| e as i32); 9];
-    result[1..].copy_from_slice(&resistance);
-    result
+menu_record! {
+    pub(super) ELEMENTS = party::ElementTraits;
+    fn elements(attack: Option<Element>, resistance: [i32; 8]) {
+        let [water, wind, fire, earth, lightning, ice, light, darkness] = resistance;
+    } -> {
+        attack = attack.map_or(-1, |e| e as i32),
+        water, wind, fire, earth, lightning, ice, light, darkness,
+    }
 }
 
 // A shortcut can name an off-roster member. Battle actor order is independent
 // of field formation and its stats use the encounter's equipment snapshot.
-pub(super) fn actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a Member, String> {
+pub(super) fn resolve_actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a Member, String> {
     let slot = a[1] as usize;
     let party = h.party()?;
     match a[0] {
@@ -65,7 +56,7 @@ pub(super) fn actor<'a>(h: &'a impl read::Read, a: &[i32]) -> Result<&'a Member,
             if !page.battle() {
                 return Err("not a battle roster".into());
             }
-            return page.target_member(slot).map_err(|e| e.to_string());
+            return page.target_member(slot).script();
         }
         _ => None,
     }
@@ -77,7 +68,7 @@ fn actor_stats(h: &impl read::Read, a: &[i32], member: &Member) -> Result<Stats,
         return h
             .roster()?
             .target_stats(a[1] as usize, h.projection())
-            .map_err(|e| e.to_string());
+            .script();
     }
     Ok(h.projection().member(h.data()?, member))
 }
@@ -89,73 +80,57 @@ fn next(h: &impl read::Read, m: &Member) -> u32 {
         .unwrap_or(m.experience)
 }
 
-pub(super) fn member(
-    h: &impl read::Read,
-    t: &mut symphonia_script::stdlib::TextStore,
-    party: &Party,
-    m: &Member,
-) -> Reply {
-    let [max_hp, max_tp] = m.maximum_vitals();
-    let library = h.library();
-    let characters = library.and_then(|l| l.catalogue::<characters::Entry>().ok());
-    let role = characters.and_then(|entries| entries.get(&m.character).ok()?.native_role);
-    // The title browser has artwork but no live party. Data-only hosts can
-    // still provide the localized name from the character catalogue.
-    let name = if let Some(name) = m.saved_name(h.font()) {
-        name.into_owned()
-    } else {
-        characters
-            .and_then(|entries| {
-                let i = entries.resolve(&m.character).ok()?;
-                h.art()?.sprites.names.get(i)
-            })
-            .or_else(|| h.text_data().ok()?.initial_names.get(&m.character))
-            .cloned()
-            .unwrap_or_else(|| m.character.to_string())
-    };
-    let position = party.formation.iter().position(|key| key == &m.character);
-    Ok(NativeResult::Values(vec![
-        position.map_or(-1, |i| i as i32),
-        m.level.into(),
-        (party.field_leader.as_ref() == Some(&m.character)).into(),
-        m.hp.into(),
-        max_hp.into(),
-        m.tp.into(),
-        max_tp.into(),
-        t.insert(name)?,
-        m.active_balance().into(),
-        m.experience as i32,
-        next(h, m).saturating_sub(m.experience) as i32,
-        role.map_or(-1, |r| r.index() as i32),
-        (role == Some(PartyCharacter::Lloyd)).into(),
-        m.battle_form().is_some().into(),
-        party.member_index(&m.character)? as i32,
-        (position.is_some() && m.can_lead_field()).into(),
-    ]))
+menu_record! {
+    pub(super) MEMBER = party::Member;
+    fn member(
+        h: &impl read::Read, t: &mut symphonia_script::stdlib::TextStore,
+        party: &Party, m: &Member,
+    ) {
+        let [max_hp, max_tp] = m.maximum_vitals();
+        let library = h.library();
+        let characters = library.and_then(|l| l.catalogue::<characters::Entry>().ok());
+        let role = characters.and_then(|entries| entries.get(&m.character).ok()?.native_role);
+        // The title browser has artwork but no live party. Data-only hosts can
+        // still provide the localized name from the character catalogue.
+        let name = if let Some(name) = m.saved_name(h.font()) {
+            name.into_owned()
+        } else {
+            characters
+                .and_then(|entries| {
+                    let i = entries.resolve(&m.character).ok()?;
+                    h.art()?.sprites.names.get(i)
+                })
+                .or_else(|| h.text_data().ok()?.initial_names.get(&m.character))
+                .cloned()
+                .unwrap_or_else(|| m.character.to_string())
+        };
+        let position = party.formation.iter().position(|key| key == &m.character);
+    } -> {
+        position = position.map_or(-1, |i| i as i32),
+        level = m.level, leader: Bool = party.field_leader.as_ref() == Some(&m.character),
+        hp = m.hp, max_hp, tp = m.tp, max_tp,
+        name: TEXT = t.insert(name)?, balance = m.active_balance(),
+        experience = m.experience as i32,
+        to_next = next(h, m).saturating_sub(m.experience) as i32,
+        role = role.map_or(-1, |r| r.index() as i32),
+        dual: Bool = role == Some(PartyCharacter::Lloyd),
+        battle_form: Bool = m.battle_form().is_some(),
+        index = party.member_index(&m.character)? as i32,
+        can_lead: Bool = position.is_some() && m.can_lead_field(),
+    }
 }
 
-pub(super) const STATS: Type = record! {
-    "game::party::Stats",
-    max_hp, max_tp, strength, slash, thrust, defense, intelligence, accuracy, evasion, luck,
-};
-
-pub(super) fn stats(value: Stats) -> NativeResult {
-    NativeResult::Values(stat_fields(value).into())
+menu_record! {
+    pub(super) STATS = party::Stats;
+    fn stat_fields(s: Stats) {} -> {
+        max_hp = s.hp, max_tp = s.tp, strength = s.strength,
+        slash = s.slash, thrust = s.thrust, defense = s.defense,
+        intelligence = s.intelligence, accuracy = s.accuracy, evasion = s.evasion, luck = s.luck,
+    }
 }
 
-pub fn stat_fields(value: Stats) -> [i32; 10] {
-    [
-        value.hp.into(),
-        value.tp.into(),
-        value.strength.into(),
-        value.slash.into(),
-        value.thrust.into(),
-        value.defense.into(),
-        value.intelligence.into(),
-        value.accuracy.into(),
-        value.evasion.into(),
-        value.luck.into(),
-    ]
+pub(super) fn stats(value: Stats) -> Reply {
+    values(stat_fields(value)?)
 }
 
 fn asset<T: Resource>(key: &ResourceKey<T>) -> Result<NativeResult, String> {
@@ -187,80 +162,75 @@ pub(super) trait PartyRead: read::Read {
         if asset.family != T::FAMILY {
             return Err(format!("expected {}", T::FAMILY));
         }
-        ResourceKey::new(asset.key.clone()).map_err(|error| error.to_string())
-    }
-
-    fn formation_member(&self, value: &NativeValue) -> Result<(usize, &Member), String> {
-        let key = self.game_key::<characters::Entry>(value)?;
-        let party = self.party()?;
-        let position = party
-            .formation
-            .iter()
-            .position(|k| k == &key)
-            .ok_or_else(|| format!("{key} is not in the formation"))?;
-        Ok((position, &party.members[party.member_index(&key)?]))
+        ResourceKey::new(asset.key.clone()).script()
     }
 
     fn game_character(&self, value: &NativeValue) -> Result<&Member, String> {
-        Ok(self.formation_member(value)?.1)
+        let key = self.game_key::<characters::Entry>(value)?;
+        let party = self.party()?;
+        if !party.formation.contains(&key) {
+            return Err(format!("{key} is not in the formation"));
+        }
+        Ok(&party.members[party.member_index(&key)?])
     }
 }
 
 impl<T: read::Read> PartyRead for T {}
 
 menu_reads! {
-    text::character(character: CHARACTER) -> CHARACTER_TEXT => values |_, a| {
-        Ok(NativeResult::Resource(a[0].clone()))
+    text::character(character: CHARACTER) -> CHARACTER_TEXT => values |_| {
+        Ok(NativeResult::Resource(character.clone()))
     };
-    text::item(item: ITEM) -> ITEM_TEXT => values |_, a| Ok(NativeResult::Resource(a[0].clone()));
-    party::formation_at(position) -> CHARACTER => |h, a| {
-        asset(h.party()?.formation.get(a[0] as usize).ok_or("invalid formation index")?)
+    text::item(item: ITEM) -> ITEM_TEXT => values |_| { Ok(NativeResult::Resource(item.clone())) };
+    party::formation_at(position: usize) -> CHARACTER => |h| {
+        asset(h.party()?.formation.get(position).ok_or("invalid formation index")?)
     };
-    party::position(character: CHARACTER) -> I32 => values |h, a| {
-        let key = h.game_key::<characters::Entry>(&a[0])?;
-        scalar(h.party()?.formation.iter().position(|k| k == &key).map_or(-1, |i|i as i32))
+    party::position(character: CHARACTER) -> I32 => values |h| {
+        let key = h.game_key::<characters::Entry>(character)?;
+        scalar(h.party()?.formation.iter().position(|k| k == &key).map_or(-1, |i| i as i32))
     };
-    party::member(actor: ACTOR) -> MEMBER => |h, a, t| {
-        let who = actor(h,a)?;
+    party::member(actor: [ACTOR]) -> MEMBER => |h, t| {
+        let who = resolve_actor(h, actor)?;
         let party = h.party()?;
-        member(h,t,party,who)
+        values(member(h, t, party, who)?)
     };
-    party::stats(actor: ACTOR) -> STATS => |h, a| {
-        Ok(stats(actor_stats(h, a, actor(h, a)?)?))
+    party::stats(actor: [ACTOR]) -> STATS => |h| {
+        stats(actor_stats(h, actor, resolve_actor(h, actor)?)?)
     };
-    party::equipment(actor: ACTOR) -> EQUIPMENT => |h, a| {
+    party::equipment(actor: [ACTOR]) => |h| {
         use crate::menu::equipment::{offers_thrust, slot_count};
-        let m = actor(h,a)?;
+        let m = resolve_actor(h, actor)?;
         let data = h.data()?;
         let session = h.session()?;
-        let mut fields = vec![
-            offers_thrust(session,m).map_err(|e| e.to_string())?.into(),m.narikiri_doll.is_some().into()
-        ];
-        fields.extend(stat_fields(actor_stats(h, a, m)?));
-        fields.push(slot_count(session,false) as i32);
-        for slot in 0..7 {
-            fields.push(items::optional_id(data, m.equipped(slot))?);
+        let thrust = offers_thrust(session, m).script()?;
+        let stats = actor_stats(h, actor, m)?;
+        let mut equipped = [0; 7];
+        for (slot, item) in equipped.iter_mut().enumerate() {
+            *item = items::optional_id(data, m.equipped(slot))?;
         }
-        Ok(NativeResult::Values(fields))
+    } -> Equipment {
+        offers_thrust: Bool = thrust,
+        doll: Bool = m.narikiri_doll.is_some(),
+        stats: STATS = stat_fields(stats)?,
+        slots = slot_count(session, false) as i32, equipped: [I32; 7],
     };
-    party::summary() -> SUMMARY => |h, _| {
+    party::summary() => |h| {
         let party = h.party()?;
-        Ok(NativeResult::Values(vec![
-            i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
-            i32::try_from(party.items.len()).map_err(|_| "inventory too large")?,
-            party.leader_locked.into(),
-            i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
-            party.battles.total.into(),
-            party.battles.maximum_combo.into(),
-            party.formation.len().min(crate::menu::VISIBLE_PARTY) as i32,
-        ]))
+    } -> Summary {
+        members = i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
+        inventory = i32::try_from(party.items.len()).map_err(|_| "inventory too large")?,
+        locked: Bool = party.leader_locked,
+        gald = i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
+        battles = party.battles.total,
+        combo = party.battles.maximum_combo,
+        active = party.formation.len().min(crate::menu::VISIBLE_PARTY) as i32,
     };
-    party::inventory_at(index) -> ITEM => |h, a| {
+    party::inventory_at(index: usize) -> ITEM => |h| {
         asset(
             h.party()?
                 .items
                 .keys()
-                .nth(a[0] as usize)
+                .nth(index)
                 .ok_or("invalid inventory index")?,
         )
     };
@@ -296,23 +266,23 @@ impl Host<'_> {
 }
 
 menu_api! {
-    story::flag(id) -> Bool => values |h, a| {
-        let id = u16::try_from(a[0].as_scalar()?).map_err(|_| "invalid event flag")?;
+    story::flag(id) -> Bool => |h| {
+        let id = u16::try_from(id).map_err(|_| "invalid event flag")?;
         scalar(h.saved()?.event_flags.contains(&id))
     };
-    story::named_flag(name: Type::String) -> Bool => values |h, a| {
+    story::named_flag(name: Type::String) -> Bool => values |h| {
         scalar(
             h.live_party()?
                 .travel
                 .named_flags
-                .contains(h.string(&a[0])?),
+                .contains(h.string(name)?),
         )
     };
-    story::global(index) -> I32 => values |h, a| {
-        scalar(story_global(h.saved()?, a[0].as_scalar()?)?)
+    story::global(index) -> I32 => |h| {
+        scalar(story_global(h.saved()?, index)?)
     };
-    story::synopsis(id) -> I32 => values |h, a| {
-        let id = u8::try_from(a[0].as_scalar()?)
+    story::synopsis(id) -> I32 => |h| {
+        let id = u8::try_from(id)
             .ok()
             .filter(|id| *id <= 200)
             .ok_or("invalid synopsis record")?;
@@ -323,8 +293,7 @@ menu_api! {
                 .map_or(0, |record| record.value),
         )
     };
-    party::exchange(first, second) -> Bool => |h, a| {
-        let (first, second) = (a[0] as usize, a[1] as usize);
+    party::exchange(first: usize, second: usize) -> Bool => |h| {
         let count = h.saved()?.party.formation.len();
         if first == second || first >= count || second >= count {
             return scalar(false);
@@ -333,9 +302,9 @@ menu_api! {
         h.menu.party_changed = true;
         scalar(true)
     };
-    party::set_leader(position) -> Bool => |h, a| {
+    party::set_leader(position: usize) -> Bool => |h| {
         let party = &h.saved()?.party;
-        let Some(who) = party.formation.get(a[0] as usize) else {
+        let Some(who) = party.formation.get(position) else {
             return scalar(false);
         };
         if party.leader_locked || !party.member(who).is_some_and(Member::can_lead_field)
@@ -346,7 +315,7 @@ menu_api! {
         h.menu.party_changed = true;
         scalar(true)
     };
-    party::selecting() -> Bool => |h, _| {
+    party::selecting() -> Bool => |h| {
         scalar(matches!(h.menu.page(), Page::Character | Page::Party))
     };
 }

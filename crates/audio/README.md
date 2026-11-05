@@ -1,8 +1,16 @@
 # Musical synthesis
 
 `resonance-audio` renders typed scores and instrument operations into stereo PCM.
-The importer, player and offline recorder share this core. It owns no device,
-thread, original bank reader or window.
+The importer, player and offline recorder share the synthesis core. Cargo
+features keep extra dependencies local to the consumers that need them.
+
+| Feature | Module | Consumer |
+|---|---|---|
+| `cook` | `cook` | The importer reads original sound banks |
+| `playback` | `playback` | Movie playback and offline mixing share a PCM clock |
+| `device` | `playback::device` | Presentation drains the mixer through CPAL |
+
+Run `cargo test --locked -p resonance-audio --all-features` to cover all three paths.
 
 `package` validates versioned JSON and mono sample FLAC files, including hashes, loop
 ranges and references. Voices borrow shared samples. The resumable sequencer
@@ -48,6 +56,6 @@ change keeps the current tail deadline, while a dry-only preset clears the effec
 Idle effects skip filter work. Completion is a countdown, without scanning filter
 buffers or deriving a mathematical silence bound.
 
-See [audio compilation](../audio-cook/README.md),
+See [audio compilation](COOKING.md),
 [modding audio](../../apps/website/modding/src/audio.md) and
 [offline comparisons](../../tools/oracle/README.md).

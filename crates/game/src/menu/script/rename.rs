@@ -3,12 +3,6 @@
 use super::*;
 
 const EDIT: Type = variants!("game::rename::Edit", Key(I32) = 0, Erase = 1);
-const DRAFT: Type = record! {
-    "game::rename::Draft",
-    value: TEXT, keyboard: TEXT, letter,
-    heading: TEXT, delete: TEXT, default: TEXT,
-    commands: Type::Array { element: &TEXT, len: 3 },
-};
 
 impl Host<'_> {
     fn require_editor(&self) -> Result<(), String> {
@@ -18,46 +12,48 @@ impl Host<'_> {
 }
 
 menu_reads! {
-    rename::draft(position) -> DRAFT => |h, a, t| {
+    rename::draft(position: usize) => |h, t| {
         let menu = h.page(Page::Rename)?;
-        let data = menu.rename_data().map_err(|e| e.to_string())?;
+        let data = menu.rename_data().script()?;
         let draft = &menu.drafts().rename;
         // Match the draft character even when the font substitutes a glyph.
-        let letter = draft.matching_key(a[0] as usize, &data.keyboard);
+        let letter = draft.matching_key(position, &data.keyboard);
         let value = draft.value.as_str();
         let name = h.font().map_or_else(|| value.into(), |font| font.player_text(value));
         let [save, restore, cancel] = &data.commands;
-        Ok(NativeResult::Values(vec![
-            t.insert(name)?, t.insert(&data.keyboard)?, letter.map_or(-1, |i| i as i32),
-            t.insert(&data.heading)?, t.insert(&data.delete)?, t.insert(&data.default)?,
-            t.insert(save)?, t.insert(restore)?, t.insert(cancel)?,
-        ]))
+    } -> Draft {
+        value: TEXT = t.insert(name)?,
+        keyboard: TEXT = t.insert(&data.keyboard)?,
+        letter = letter.map_or(-1, |i| i as i32),
+        heading: TEXT = t.insert(&data.heading)?,
+        delete: TEXT = t.insert(&data.delete)?,
+        default: TEXT = t.insert(&data.default)?,
+        commands: [TEXT; 3] = [t.insert(save)?, t.insert(restore)?, t.insert(cancel)?],
     };
 }
 
 menu_api! {
-    rename::replace(position, edit: EDIT) => |h, a| {
+    rename::replace(position: usize, edit: [EDIT]) => |h| {
         h.require_editor()?;
-        let glyph = if a[1] == 0 {
-            let data = h.menu.rename_data().map_err(|e| e.to_string())?;
-            Some(data.keyboard.chars().nth(a[2] as usize).ok_or("missing keyboard cell")?)
+        let glyph = if edit[0] == 0 {
+            let data = h.menu.rename_data().script()?;
+            Some(data.keyboard.chars().nth(edit[1] as usize).ok_or("missing keyboard cell")?)
         } else {
             None
         };
-        h.menu.drafts_mut().rename.replace_cell(a[0] as usize, glyph)?;
+        h.menu.drafts_mut().rename.replace_cell(position, glyph)?;
         Ok(DONE)
     };
-    rename::reset(preset: Bool) -> I32 => |h, a| {
+    rename::reset(preset: Bool) -> I32 => |h| {
         h.require_editor()?;
         h.menu
-            .restore_rename(a[0] != 0)
-            .map_err(|e| e.to_string())?;
+            .restore_rename(preset).script()?;
         scalar(h.menu.drafts().rename.value.chars().count() as i32)
     };
-    rename::save() -> Bool => |h, _| {
+    rename::save() -> Bool => |h| {
         h.require_editor()?;
         h.stage_party()?;
-        let saved = h.menu.save_rename().map_err(|e| e.to_string())?;
+        let saved = h.menu.save_rename().script()?;
         scalar(saved)
     };
 }
@@ -76,7 +72,7 @@ mod tests {
         party.recent_items = vec![item(3)];
         party.members[0].name = Some("Génis".into());
         let mut menu = field_menu(page, (session, data, party), Some(Catalog::stock()?));
-        menu.rename_data = Some(Arc::new(resonance_content::menu_data::RenameData {
+        menu.optional.rename_data = Some(Arc::new(resonance_content::menu_data::RenameData {
             defaults: [(character(1), "Gény".into())].into(),
             keyboard: format!("Gé{}Z", "a".repeat(101)),
             heading: "Name".into(),

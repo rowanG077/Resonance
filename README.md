@@ -27,7 +27,9 @@ follow its bundled README. Older versions require both GameCube discs.
 
 ## Development setup
 
-Install Git and follow the steps for your platform.
+Install Git and follow the steps for your platform. The
+[architecture guide](docs/architecture.md) covers package boundaries,
+shared test fixtures and the checks to run when changing the engine.
 
 ### macOS
 

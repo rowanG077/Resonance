@@ -1,12 +1,131 @@
-//! Native package sections and field collision meshes.
+//! Native field scripts with localized dialogue and optional collision meshes.
+
 use crate::dol;
-use anyhow::{Result, ensure};
+use crate::{
+    audio_fields, corrections::messages, field_directory, package::Package, script, script::Script,
+    source::Source,
+};
+use crate::{authoring, field_actors, output};
+use anyhow::{Context, Result, ensure};
 use resonance_content::field::{
     CollisionGroup, collision_mesh,
-    document::{Collision, Key},
+    document::{Collision, Definition, Key},
 };
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 use symphonia_constants::FieldId;
+use symphonia_script::{NativeCall, scenario};
+use symphonia_script_compiler::scenario::Context as ScriptContext;
+
+/// Keep only the normalized scenario's resource selections for later field passes.
+pub(crate) struct Field {
+    pub id: u32,
+    pub key: Key,
+    pub declared: BTreeSet<u32>,
+    pub dynamic: bool,
+    pub services: Vec<u32>,
+    pub media: audio_fields::Selectors,
+}
+
+fn selections(id: u32, key: &Key, script: &Script) -> Result<Field> {
+    let (program, analysis) = (&script.program, &script.analysis);
+    let call = NativeCall::ResolveScriptResource;
+    let arguments = scenario::calls::analyzed_arguments(program, analysis, call)?;
+    let finite = if arguments.values().any(|args| args[0].is_none()) {
+        scenario::calls::finite_arguments(program, analysis, call)
+    } else {
+        BTreeMap::new()
+    };
+    let mut declared = BTreeSet::new();
+    let mut dynamic = false;
+    // Packed field-local selectors use the signed VM argument's full bit pattern.
+    for (pc, args) in arguments {
+        if let Some(resource) = args[0] {
+            declared.insert(resource as u32);
+        } else if let Some(possible) = finite.get(&pc) {
+            declared.extend(possible.iter().map(|id| *id as u32));
+        } else {
+            dynamic = true;
+        }
+    }
+    Ok(Field {
+        id,
+        key: key.clone(),
+        declared,
+        dynamic,
+        services: field_actors::service_models(program, analysis),
+        media: audio_fields::Selectors::read(script)?,
+    })
+}
+
+pub(crate) fn cook(
+    source: &Source,
+    inputs: &Path,
+    library: &Path,
+    selected: Option<u32>,
+) -> Result<(Vec<Field>, Vec<String>)> {
+    let fields = field_directory::bindings(inputs)?;
+    let mut selections_by_field = Vec::new();
+    let mut retired = Vec::new();
+    if let Some(id) = selected {
+        fields.target(id)?;
+    }
+    for (id, key) in fields
+        .iter()
+        .filter(|(id, _)| selected.is_none_or(|only| only == *id))
+    {
+        eprintln!("  Field source: {key} ({id})");
+        let bytes = field_directory::archive(source, id)?;
+        let package = Package::parse(bytes.as_ref())?;
+        let native = package.name(6, "field has no scenario member")?;
+        let mut original_voices = BTreeSet::new();
+        let (path, mut scenario) = script::cook(
+            source,
+            library,
+            key.as_str(),
+            ScriptContext::FieldScene(u16::try_from(id)?),
+            |source| messages::scenario(source, id, native, &mut original_voices),
+        )
+        .with_context(|| format!("field {id} scenario {native}"))?;
+        scenario.voices.extend(original_voices);
+        let member = |index| -> Result<Vec<CollisionGroup>> {
+            package
+                .reference(index)?
+                .map(|name| {
+                    collision_groups(&source.require(name)?, false)
+                        .with_context(|| format!("field {id} collision {name}"))
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+        };
+        let collision = Collision {
+            ground: member(4)?,
+            regions: member(5)?,
+        };
+        let collision = write_collision(library, key, &collision)?;
+        let definition = if inputs != library {
+            // A focused recook retains the field's authored entry task, media
+            // selections and scene overrides. Only our collision file can retire.
+            let mut field: Definition = authoring::read_json(inputs, &key.entry_path())?;
+            field.script = path;
+            if collision.is_none() {
+                retired.push(format!("{key}/collision.glb"));
+            }
+            field.collision = collision;
+            field
+        } else {
+            selections_by_field.push(
+                selections(id, key, &scenario)
+                    .with_context(|| format!("field {id} resource selections"))?,
+            );
+            base(id, key, collision)
+        };
+        output::resource(library, key, &definition)?;
+    }
+    Ok((selections_by_field, retired))
+}
 
 pub(crate) fn optional_section(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> {
     let count = dol::u32(bytes, 0)? as usize;
@@ -42,13 +161,9 @@ pub fn field_name(id: usize) -> String {
         .unwrap_or_else(|| format!("field-{id:04}"))
 }
 
-/// Field, world and actor collision tables differ only in source byte order.
-pub fn decode_collision_groups(
-    bytes: &[u8],
-    short_indices: bool,
-    word: impl Fn(&[u8], usize) -> Result<u32>,
-    half: impl Fn(&[u8], usize) -> Result<u16>,
-) -> Result<Vec<CollisionGroup>> {
+/// Field and world meshes may use compact indices. Actor meshes use halfwords.
+pub(crate) fn collision_groups(bytes: &[u8], short_indices: bool) -> Result<Vec<CollisionGroup>> {
+    use crate::le::{half, word};
     // Actor packages use short triangle indices even when the first header
     // word is nonzero. Field ground/region sections encode that choice there.
     let compact = !short_indices && word(bytes, 0)? != 0;
@@ -131,4 +246,24 @@ pub fn write_collision(
         crate::output::write(&library.join(path), &collision_mesh::encode(collision)?)?;
     }
     Ok(path)
+}
+
+fn base(id: u32, key: &Key, collision: Option<String>) -> Definition {
+    Definition {
+        entry: None,
+        interactions: Vec::new(),
+        script: format!("{key}/scenario.sym"),
+        scene: format!("{key}/scene.jsonc"),
+        actors: format!("{key}/actors.jsonc"),
+        collision,
+        audio: Default::default(),
+        movies: Default::default(),
+        battle_music: None,
+        ring_scenery: match id {
+            412..=415 => resonance_content::field::RingScenery::Bomb,
+            492..=498 => resonance_content::field::RingScenery::Bubble,
+            511..=518 => resonance_content::field::RingScenery::Sunlight,
+            _ => resonance_content::field::RingScenery::None,
+        },
+    }
 }

@@ -1,8 +1,6 @@
 //! Ordered title awards over the same key-based party and item rules.
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct TitleAwardRules {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub priorities: std::collections::BTreeMap<crate::titles::Key, i32>,
@@ -12,7 +10,7 @@ pub struct TitleAwardRules {
     pub battle: Vec<BattleTitleAward>,
     pub equipment: Vec<EquipmentTitleAward>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct BattleTitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
@@ -22,19 +20,19 @@ pub struct BattleTitleAward {
     pub formation: Option<crate::battle_rules::FormationKey>,
     pub check: crate::titles::BattleCheck,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct LevelTitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
     pub minimum: u8,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ComboTitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
     pub minimum: u16,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct EquipmentTitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
@@ -44,7 +42,7 @@ pub struct EquipmentTitleAward {
     pub check_leader: bool,
     pub requirements: Vec<EquipmentRequirement>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct EquipmentRequirement {
     pub slots: Vec<crate::titles::Slot>,
     pub items: Vec<crate::items::Key>,

@@ -3,85 +3,59 @@ use super::*;
 pub const RECIPE_COUNT: usize = 24;
 pub const RECIPE_ROWS: usize = 14;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum MealEffect {
-    HpRecovery,
-    TpRecovery,
-    CurePoison,
-    CureParalysis,
-    CurePetrify,
-    CureCurse,
-    Revive,
-    AttackBoost,
-    DefenseBoost,
-    AccuracyBoost,
-    MagicAttackBoost,
-    MagicDefenseBoost,
-}
-impl MealEffect {
-    pub const ALL: [Self; 12] = [
-        Self::HpRecovery,
-        Self::TpRecovery,
-        Self::CurePoison,
-        Self::CureParalysis,
-        Self::CurePetrify,
-        Self::CureCurse,
-        Self::Revive,
-        Self::AttackBoost,
-        Self::DefenseBoost,
-        Self::AccuracyBoost,
-        Self::MagicAttackBoost,
-        Self::MagicDefenseBoost,
-    ];
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MealEffect {
+        HpRecovery,
+        TpRecovery,
+        CurePoison,
+        CureParalysis,
+        CurePetrify,
+        CureCurse,
+        Revive,
+        AttackBoost,
+        DefenseBoost,
+        AccuracyBoost,
+        MagicAttackBoost,
+        MagicDefenseBoost,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, PartialEq, Eq)]
 pub enum Ingredient {
     None,
     Item(crate::items::Key),
     Any(crate::cooking::GroupKey),
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct IngredientGroup {
     pub category: u8,
     pub items: Vec<crate::items::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct RecipeGrade {
     pub effects: Vec<MealEffect>,
     pub recovery: u8,
     pub extras: Vec<Ingredient>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct RecipeCook {
     pub base_stars: u8,
     pub grades: [RecipeGrade; 3],
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Recipe {
     pub order: i32,
     pub required: Vec<Ingredient>,
     pub cooks: BTreeMap<crate::characters::Key, RecipeCook>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct FoodPreferences {
     pub likes: Vec<crate::items::Key>,
     pub dislikes: Vec<crate::items::Key>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct CookingData {
     pub recipes: BTreeMap<crate::cooking::Key, Recipe>,
     pub groups: BTreeMap<crate::cooking::GroupKey, IngredientGroup>,

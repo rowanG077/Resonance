@@ -540,7 +540,10 @@ mod tests {
     #[test]
     #[ignore = "requires current cooked encounter and equipment assets; CPU only"]
     fn prepared_profile_conditions_survive_live_equipment_changes() -> Result<()> {
-        use crate::battle::encounter::fixtures::native_formation;
+        use crate::battle::results::test_support::{
+            Source, asset_root, native_battle, native_member,
+        };
+        use crate::menu_fixture::write;
         use resonance_battle::conditions::{
             Condition::{
                 AilmentResistance, AttackUp, CastingSpeed, Curse, Paralysis, PoisonMild,
@@ -548,17 +551,10 @@ mod tests {
             },
             ConditionSet,
         };
-        use resonance_battle::{
-            ActorId, BattleInput, EquipmentReplacement, Playback, PreparedBattle,
-        };
-        use resonance_content::{battle_profile, session::SessionData};
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked")
-            });
-
-        let base = resonance_content::library::Library::open(&root, &[])?;
+        use resonance_battle::{ActorId, BattleInput, EquipmentReplacement, Playback};
+        use resonance_content::{battle_profile, diagnostics::Diagnostics, library::Library};
+        let root = asset_root("cooked");
+        let base = Library::open(&root, &[])?;
         let owner = base.native_key::<resonance_content::characters::Entry>(1)?;
         let weapon = base.native_key::<resonance_content::items::Entry>(135)?;
         let accessory = base.native_key::<resonance_content::items::Entry>(367)?;
@@ -590,54 +586,23 @@ mod tests {
             ..Default::default()
         };
         let modification = tempfile::tempdir()?;
-        for (path, value) in [
-            (profile_key.entry_path(), serde_json::to_vec(&lloyd)?),
-            (accessory.entry_path(), serde_json::to_vec(&item)?),
-        ] {
-            let path = modification.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(path, value)?;
-        }
-        let library = resonance_content::library::Library::open(
-            &root,
-            &[resonance_content::library::Mod {
-                name: "profile fixture".into(),
-                root: modification.path().into(),
-            }],
-        )?;
-        let files = resonance_content::preparation::capture(
-            &library,
-            &[],
-            || false,
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?;
-        let menus = MenuData::load(&files)?;
-        let mut data = SessionData::load(&files)?;
-        data.rules = Some(Arc::new(menus.clone()));
-        let mut party = Party::new(&data, Default::default())?;
-        party.formation = vec![owner.clone()];
-        let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+        resonance_content::library::init_mod(modification.path())?;
+        write(modification.path(), &profile_key.entry_path(), &lloyd)?;
+        write(modification.path(), &accessory.entry_path(), &item)?;
+        let library = Library::open_paths(&root, &[modification.path().to_owned()])?;
+        let source = Source::load(&library, &Diagnostics::new(true))?;
+        let menus = source.menus.as_ref();
+        let data = source.session.as_ref();
+        let mut party = source.party(&[1])?;
+        let index = native_member(&party, data, 1)?;
         party.members[index].equipment = [Some(weapon), None, None, None, None, Some(accessory)];
         party.members[index].ailments.poison = resonance_events::party::Poison::Mild;
         party.members[index].ex_skills = std::array::from_fn(|_| None);
-        let inputs = crate::battle::encounter::Assets::capture(
-            &mut library.snapshot(),
-            &menus,
-            &data,
-            &party,
-            native_formation(
-                &library,
-                1,
-                13,
-                resonance_events::battle::DefeatPolicy::ResumeEvent,
-            )?,
-            files.diagnostics().clone(),
-            &|| false,
-        )?;
+        let inputs = source.capture(&party, 1)?;
         let member = inputs.prepare_party_member(
-            &menus,
+            menus,
             0,
-            loadout(&menus, &party.members[index], &data)?,
+            loadout(menus, &party.members[index], data)?,
             Setup {
                 position: [0.; 3],
                 heading: 0.,
@@ -662,12 +627,7 @@ mod tests {
         );
         assert_eq!(member.actor.body_radius(), 42. * member.actor.body.scale);
         assert_eq!(member.actor.body_top(), 180. * member.actor.body.scale);
-        let mut battle = PreparedBattle::new(
-            vec![(member.actor, Default::default())],
-            Default::default(),
-            1,
-        )?
-        .finish()?;
+        let mut battle = native_battle(vec![member.actor])?;
         let profile = ConditionSet::of(&[CastingSpeed, AilmentResistance]);
         assert_eq!(
             battle.actors()[0].conditions.effective(),
@@ -684,7 +644,7 @@ mod tests {
                 .is_some_and(|remaining| remaining < initial_duration)
         );
         party.members[index].equipment[5] = None;
-        let (attributes, conditions) = loadout(&menus, &party.members[index], &data)?
+        let (attributes, conditions) = loadout(menus, &party.members[index], data)?
             .equipment_attributes(&party.members[index], &before, false)?;
         battle.replace_equipment_batch(vec![EquipmentReplacement {
             actor: ActorId::from_index(0)?,

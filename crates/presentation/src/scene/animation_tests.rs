@@ -48,9 +48,7 @@ fn title_pose_cache_reuses_endpoints_and_invalidates_for_new_predictions_and_com
             Visibility::Inherited,
             AnimatedPart {
                 index: 0,
-                binding: Binding(vec![(animated, Transform::IDENTITY), (unanimated, rest)]),
-                pose_key: None,
-                poses: vec![],
+                clip: Binding(vec![(animated, Transform::IDENTITY), (unanimated, rest)]).clip(),
             },
         ))
         .id();
@@ -63,20 +61,14 @@ fn title_pose_cache_reuses_endpoints_and_invalidates_for_new_predictions_and_com
     world.insert_resource(FieldAssets {
         parts: vec![TitlePart {
             art: Part {
-                spec,
-                has_eye_material: false,
-                gltf: Default::default(),
-                layout: None,
-                scene: Default::default(),
                 motions: vec![Arc::new(motion)],
-                materials: vec![],
+                ..Part::fixture(spec)
             },
             root,
             resource: 0,
             texture_actor: 0,
             order: 0,
             materials: vec![],
-            spawned: true,
             bound: true,
         }],
         ready: true,
@@ -115,7 +107,7 @@ fn title_pose_cache_reuses_endpoints_and_invalidates_for_new_predictions_and_com
         assert!((x - (5. + alpha * 0.5)).abs() < 0.00001);
         assert_eq!(*world.get::<Transform>(unanimated).unwrap(), rest);
         assert_eq!(
-            world.get::<AnimatedPart>(root).unwrap().pose_key.unwrap().1,
+            world.get::<AnimatedPart>(root).unwrap().clip.key.unwrap().1,
             Some(1)
         );
     }

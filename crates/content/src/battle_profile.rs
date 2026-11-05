@@ -1,7 +1,7 @@
 //! Actor templates. Session statistics and equipment are applied on loading.
 use crate::{battle_conditions::ConditionSet, battle_normal::document::Role, battle_voice::Sound};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
 mod casting;
@@ -62,31 +62,23 @@ impl Table {
 }
 
 /// Choices made by an automatic fighter in addition to the player's strategy.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, Default, PartialEq)]
 pub struct CompanionTactics {
     /// Prefer a normal opening at or above this HP percentage in melee positions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_opening_min_hp_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_melee_openers: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overlimit_summons_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throws: Option<CompanionThrows>,
     /// Preferred continuation after a neutral attack, except on a rising roll.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_followup: Option<Role>,
     /// Replace a neutral attack's finisher fallback for automatic control only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutral_finisher_fallback: Option<Role>,
 }
 
 /// Throws used at range and eligible for extra attempts to chain an arte.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CompanionThrows {
     pub ground: Role,
     pub flying: Role,
@@ -120,8 +112,7 @@ impl CompanionTactics {
 }
 
 /// Shared target-height limit for normal selection.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CompanionNormalSelection {
     pub airborne_target_height: f32,
 }
@@ -137,8 +128,7 @@ impl CompanionNormalSelection {
 }
 
 /// Shared automatic party movement limits, editable in the party rules document.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CompanionPositioning {
     pub idle_arrival_distance: f32,
     pub formation_radius: f32,
@@ -185,8 +175,7 @@ pub fn marker_units(name: &str, prefixes: &[&[u8; 2]]) -> Result<Option<u8>> {
 }
 
 /// Fixed actor-local body envelope; posed reception markers remain authoritative for hits.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct StandingCollider {
     pub radius: f32,
     pub height: f32,
@@ -229,18 +218,7 @@ fn standing_colliders_reject_non_finite_or_inverted_capsules() -> Result<()> {
     Ok(())
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, Default, PartialEq, Eq)]
 pub struct CompanionLimits {
     pub tp_reserve_percent: u8,
     pub healing_threshold_percent: u8,
@@ -263,17 +241,14 @@ impl CompanionLimits {
 }
 
 /// Artwork settings for battle entry; gameplay owns the introduction duration.
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default, PartialEq)]
 pub struct Entry {
     pub replacement_motion_rate: f32,
     /// RGB used by result fades.
     pub fade_color: [u8; 3],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(bound(deserialize = "A:Deserialize<'de>,K:Deserialize<'de>"))]
 pub struct VoicePolicy<A = Sound, K: Ord = u16> {
     pub default: VoiceSequence<A>,
@@ -284,9 +259,7 @@ pub struct VoicePolicy<A = Sound, K: Ord = u16> {
 /// Quiet time between an incantation and the end of the cast, in battle ticks.
 pub const INCANTATION_TAIL_TICKS: u16 = 20;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(bound(deserialize = "A:Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct VoiceSequence<A = Sound> {
@@ -354,21 +327,9 @@ impl VoicePolicy {
 }
 
 /// Actor capabilities resolved during asset import. False leaves ordinary behavior enabled.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, Default, PartialEq, Eq)]
 pub struct ProfileTraits {
     /// One point per damaging or absorbed hit, with resistance to forced flinches from ordinary hits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_damage_per_hit: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initial_weakness_known: bool,
@@ -437,17 +398,7 @@ pub struct ProfileTraits {
     pub fixed_height: bool,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, Default, PartialEq, Eq)]
 pub struct WeaponStyle {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_body: bool,
@@ -457,17 +408,14 @@ pub struct WeaponStyle {
     pub additive: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum TargetAnchor {
     Reference(TargetOrigin),
     Joint(HeadAnchor),
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum TargetOrigin {
     Head,
     Center,
@@ -490,8 +438,7 @@ impl TargetAnchor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct HeadAnchor {
     /// Joint name in the selected model's GLB, resolved for each costume.
     pub bone: String,
@@ -501,10 +448,7 @@ pub struct HeadAnchor {
 }
 
 /// A participant carried on its formation leader until that leader releases it.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct HostedBody {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release_on_hurt: bool,
@@ -516,14 +460,13 @@ pub struct HostedBody {
     pub launch_on_release: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(deny_unknown_fields, bound(deserialize = "A:Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Profile<A = Sound> {
     #[serde(flatten)]
     pub body: ProfileBody,
     /// Named speech; absence denotes an unvoiced actor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voices: Option<crate::battle_voice::Voices<A>>,
 }
 
@@ -538,8 +481,7 @@ impl<A> std::ops::DerefMut for Profile<A> {
         &mut self.body
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct ProfileBody {
     /// Actor-local collision radii for markers whose names encode a different size.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -670,7 +612,7 @@ pub struct ProfileBody {
     pub casting: Casting,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 pub struct RecurringEffect {
     pub program: u16,
     pub interval: u16,

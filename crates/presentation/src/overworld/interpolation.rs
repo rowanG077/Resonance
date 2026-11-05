@@ -43,8 +43,7 @@ pub(super) struct Cache {
     pub key: Option<Key>,
     pub from: ModelPose,
     pub to: ModelPose,
-    pub bones_key: Option<Key>,
-    pub bones: Vec<crate::sparse_animation::affine::PoseEndpoint>,
+    pub bones: sparse_animation::Clip<Key>,
 }
 
 #[derive(Default)]
@@ -85,38 +84,6 @@ pub(super) fn continuous(current: &Scene, next: &Scene) -> bool {
             .position
             .distance_to(next.session.travel.state().position)
             < 1024.
-}
-
-pub(super) fn scroll(
-    scene: &Scene,
-    instance: &Instance,
-    part: &Part,
-    stage: usize,
-    texture: Option<usize>,
-) -> bool {
-    let Some(texture) = texture else { return false };
-    match instance.model {
-        Model::Sky(_) => true,
-        Model::Tile(..) => part
-            .spec
-            .texture_animations
-            .iter()
-            .find(|a| a.texture == texture)
-            .is_some_and(|a| a.is_scroll()),
-        Model::Cinematic(actor) => scene
-            .session
-            .cinematic
-            .as_ref()
-            .is_some_and(|playback| cinematic::uv_scrolls(playback, actor, texture)),
-        Model::Marker(_) => {
-            scene.marker_policy(&instance.model) == super::MarkerPresentation::FieldPoint
-        }
-        Model::Actor(effects::PORTAL_MODEL) => matches!(texture, 1 | 2),
-        // The impact moves the primary UVs regardless of which texture they sample.
-        Model::Actor(effects::BARRIER_MODEL) => stage == 0,
-        Model::Actor(super::RHEAIRD_EXHAUST | super::SHIP_TRAVEL_EFFECT) => texture == 0,
-        _ => instance.wake.is_some() && texture == 0,
-    }
 }
 
 #[cfg(test)]

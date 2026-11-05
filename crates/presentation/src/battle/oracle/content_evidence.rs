@@ -1,6 +1,6 @@
 //! Oracle-only input pins. Current cooked documents use the production readers;
 //! original byte identities belong to independent evidence, never to mod files.
-use super::random_inputs::Pin;
+use super::{Observation, Witness, random_inputs::Pin};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_content::{
     action, arte, battle_effect, battle_scene, diagnostics::Diagnostics, media,
@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Current rules and their selected dependencies retain separate identities.
 pub(super) struct EnemyEvidence {
     pub rules: resonance_content::battle_enemy::document::Rules,
-    pub actions: BTreeMap<action::Key, action::Definition>,
+    pub actions: resonance_content::resources::Catalogue<action::Definition>,
     spells: BTreeMap<arte::document::Key, action::Key>,
 }
 
@@ -38,7 +38,7 @@ impl EnemyEvidence {
             .execution
             .as_ref()?
             .spell()?;
-        let action = self.actions.get(self.spells.get(spell)?)?;
+        let action = self.actions.get(self.spells.get(spell)?).ok()?;
         let action::Execution::Cast { release } = &action.execution else {
             return None;
         };
@@ -184,13 +184,12 @@ impl Evidence {
             .effect_templates
             .as_ref()
             .context("missing observed template bindings")?;
-        let (index, _) = super::exactly_one(
-            templates
-                .iter()
-                .enumerate()
-                .filter(|(_, aliases)| aliases.contains(&original)),
-        )
-        .context("missing unique current template for observed behavior")?;
+        let (index, _) = templates
+            .iter()
+            .enumerate()
+            .filter(|(_, aliases)| aliases.contains(&original))
+            .only()
+            .context("missing unique current template for observed behavior")?;
         Ok(index as u64)
     }
 
@@ -258,7 +257,6 @@ impl Evidence {
     )> {
         use resonance_content::{
             battle_enemy::document as enemy, battle_model, model_preview::document as previews,
-            resources::Resource,
         };
         let mappings: resonance_content::resources::NativeBindings<enemy::Entry> =
             self.json(enemy::MAPPINGS)?;
@@ -281,12 +279,11 @@ impl Evidence {
             keys.insert(arte.action.clone());
             spells.insert(key.clone(), arte.action);
         }
-        let mut actions = BTreeMap::new();
-        for key in keys {
-            let action: action::Definition = self.json(&key.entry_path())?;
-            action.validate()?;
-            actions.insert(key, action);
-        }
+        let actions = resonance_content::resources::Catalogue::new(
+            keys.into_iter()
+                .map(|key| Ok((key.clone(), self.json(&key.entry_path())?)))
+                .collect::<Result<Vec<_>>>()?,
+        )?;
         let mut preview = previews::read(&artwork.model.entry_path(), |path| self.read(path))?;
         previews::prepare(&mut preview, self)?;
         preview.validate()?;
@@ -384,9 +381,8 @@ pub(super) fn registered_spell(
     let Some(slot) = source.setup["source_actor_map"]
         .as_array()
         .and_then(|actors| {
-            actors
-                .iter()
-                .find(|actor| actor["actor"] == source.setup["owner"])
+            select!(actors, actor = source.setup["owner"])
+                .next()
                 .and_then(|actor| actor["source_slot"].as_u64())
         })
     else {
@@ -396,9 +392,7 @@ pub(super) fn registered_spell(
         .as_array()
         .is_some_and(|actors| {
             actors.iter().any(|actor| {
-                actor["slot"] == slot
-                    && actor["address"] == registration["owner"]
-                    && actor["address"].is_u64()
+                observes!(actor, slot, address = registration["owner"]) && actor["address"].is_u64()
             })
         })
     {
@@ -476,21 +470,22 @@ pub(super) fn template_member(trace: &super::Trace, bank: &str, original: usize)
     let receipts = trace.setup["effect_inputs"]
         .as_object()
         .context("missing effect observations")?;
-    let receipt = super::exactly_one(
-        receipts
-            .values()
-            .filter(|value| value["source"]["sha256"] == bank),
-    )
-    .context("missing unique effect observation")?;
-    let templates = receipt["effect_templates"]
-        .as_array()
-        .context("missing observed template bindings")?;
-    let index = super::exactly_one(templates.iter().enumerate().filter(|(_, aliases)| {
-        aliases
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(original as u64)))
-    }))
-    .context("missing unique current template for observed behavior")?
-    .0;
+    let receipt = receipts
+        .values()
+        .filter(|value| value["source"]["sha256"] == bank)
+        .only()
+        .context("missing unique effect observation")?;
+    let templates = receipt.rows("effect_templates")?;
+    let index = templates
+        .iter()
+        .enumerate()
+        .filter(|(_, aliases)| {
+            aliases
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(original as u64)))
+        })
+        .only()
+        .context("missing unique current template for observed behavior")?
+        .0;
     Ok(index as u64)
 }

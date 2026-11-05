@@ -10,15 +10,12 @@ use crate::{
     resources::property,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 pub const BINDINGS: &str = "bindings/artes.jsonc";
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "arte";
-    const ROOT: &'static str = "battle/artes";
-    const ENTRY: &'static str = "arte.jsonc";
+    resource_paths!("arte", "battle/artes");
     fn validate_links(&self, _: &Key, library: &Library) -> Result<()> {
         let action = library
             .catalogue::<action::Definition>()?
@@ -238,12 +235,10 @@ pub(crate) fn require_periodic_spell(library: &Library, key: &Key) -> Result<()>
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub action: crate::action::Key,
     /// Artwork shared by party and enemy timelines for this arte.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<crate::battle_scene::document::Key>,
     pub rules: Definition,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -251,9 +246,7 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text: Value,
 }
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(omit_none, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Menu {
     /// Selects the optional technique-menu marker sprite; zero means no marker.
@@ -267,7 +260,6 @@ pub struct Menu {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field_use: Option<TechniqueUse>,
     /// The base link enables elemental substitution and optional permanent learning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elemental_base: Option<Key>,
     /// Number of uses of the base arte needed to trigger this alternative.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]

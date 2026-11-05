@@ -3,7 +3,7 @@ use crate::{
     AudioChunk, MovieDecoder, MovieEvent, Mpeg1, Track, VideoFrame, decoder, output::Resampler,
 };
 use anyhow::{Context, Result, ensure};
-use resonance_playback::{Converter, Pcm, SOURCE_BLOCK};
+use resonance_audio::playback::{Converter, Pcm, SOURCE_BLOCK};
 use std::{
     collections::VecDeque,
     sync::{

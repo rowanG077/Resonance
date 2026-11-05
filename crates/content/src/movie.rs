@@ -5,7 +5,6 @@ use crate::{
     startup,
 };
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 
 pub const BINDINGS: &str = "bindings/movies.jsonc";
 
@@ -22,22 +21,18 @@ pub fn alternate_opening(library: &Library) -> Result<Option<u32>> {
 
 pub type Key = ResourceKey<Definition>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[asset_schema(as = "crate::media::links::VideoFile")]
     pub file: String,
     /// The selected audio language resolves this FLAC independently of subtitles.
     #[asset_schema(as = "crate::media::links::AudioFile")]
     pub audio: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitles: Option<crate::font::MovieSubtitles>,
 }
 
 impl Resource for Definition {
-    const FAMILY: &'static str = "movie";
-    const ROOT: &'static str = "movies";
-    const ENTRY: &'static str = "movie.jsonc";
+    resource_paths!("movie", "movies");
 
     fn validate(&self) -> Result<()> {
         crate::library::validate_path(&self.file)?;

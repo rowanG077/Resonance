@@ -4,14 +4,6 @@ use super::*;
 use crate::menu::{Command, MAX_SLOT_PAGE, Slot};
 use symphonia_script::stdlib::TextStore;
 
-const PLAY_TIME: Type = record!("game::party::PlayTime", hours: TEXT, minutes, phase, seconds);
-const DATE_TIME: Type = record!("game::slots::DateTime", year, month, day, hour, minute);
-const ENTRY: Type = record! {
-    "game::slots::Entry", status: STATUS, time: PLAY_TIME, members, gald, battles, combo,
-    location: TEXT, synopsis: TEXT, screenshot: Bool, saved_at: DATE_TIME,
-};
-const DIRECTORY: Type =
-    record!("game::slots::Directory", ready: Bool, saving: Bool, occupied, latest);
 menu_enum!(
     STATUS,
     "game::slots::Status",
@@ -23,15 +15,24 @@ menu_enum!(
     }
 );
 
-fn play_time(texts: &mut TextStore, ticks: u64) -> Result<[i32; 4], String> {
-    let seconds = ticks / 60;
-    // Keep the full hour count even when the script's seconds counter saturates.
-    Ok([
-        texts.insert((seconds / 3600).to_string())?,
-        (seconds / 60 % 60) as i32,
-        (ticks % 60) as i32,
-        i32::try_from(seconds).unwrap_or(i32::MAX),
-    ])
+menu_record! {
+    PLAY_TIME = party::PlayTime;
+    fn play_time(texts: &mut TextStore, ticks: u64) {
+        let seconds = ticks / 60;
+    } -> {
+        // Keep the full hour count even when the script's seconds counter saturates.
+        hours: TEXT = texts.insert((seconds / 3600).to_string())?,
+        minutes = (seconds / 60 % 60) as i32, phase = (ticks % 60) as i32,
+        seconds = i32::try_from(seconds).unwrap_or(i32::MAX),
+    }
+}
+
+menu_record! {
+    DATE_TIME = slots::DateTime;
+    fn date_time(date: time::OffsetDateTime) {} -> {
+        year = date.year(), month = date.month() as i32, day = date.day(),
+        hour = date.hour(), minute = date.minute(),
+    }
 }
 
 pub(super) fn browser(h: &impl read::Read) -> Result<(&Menu, Mode), String> {
@@ -87,12 +88,12 @@ impl Host<'_> {
 }
 
 menu_reads! {
-    party::play_time(session: Bool) -> PLAY_TIME => |h, a, t| {
+    party::play_time(session: Bool) -> PLAY_TIME => |h, t| {
         let time = h.menu()?.play_time;
-        let ticks = if a[0] != 0 { time.session() } else { time.total() };
-        Ok(NativeResult::Values(play_time(t, ticks)?.into()))
+        let ticks = if session { time.session() } else { time.total() };
+        values(play_time(t, ticks)?)
     };
-    slots::directory() -> DIRECTORY => |h, _| {
+    slots::directory() => |h| {
         let (menu, mode) = browser(h)?;
         let directory = menu.slots.as_deref();
         let occupied = directory.map_or(0, |slots| slots.by_time.len());
@@ -100,13 +101,14 @@ menu_reads! {
             Some((Some(_), std::cmp::Reverse(row))) => *row as i32,
             _ => -1,
         };
-        Ok(NativeResult::Values(vec![
-            directory.is_some().into(), (mode == Mode::Save).into(), occupied as i32, latest,
-        ]))
+    } -> Directory {
+        ready: Bool = directory.is_some(),
+        saving: Bool = mode == Mode::Save,
+        occupied = occupied as i32, latest,
     };
-    slots::entry(row) -> ENTRY => |h, a, t| {
+    slots::entry(row) => |h, t| {
         let (menu, _) = browser(h)?;
-        let slot = menu.save_slot(a[0])?;
+        let slot = menu.save_slot(row)?;
         let Slot::Saved { party, played_ticks, location, synopsis, screenshot, saved_at, .. } = slot else {
             let status = match slot {
                 Slot::Empty => Status::Empty,
@@ -115,53 +117,46 @@ menu_reads! {
             };
             let empty = t.insert("")?;
             // Hours are optional. Location and synopsis are always plain text.
-            let fields: [i32; ENTRY.slots()] = [
+            let missing: Entry = [
                 status as i32, -1, 0, 0, 0, 0, 0, 0, 0, empty, empty, 0, 0, 0, 0, 0, 0,
             ];
-            return Ok(NativeResult::Values(fields.into()));
+            return values(missing);
         };
-        let [hours, minutes, phase, seconds] = play_time(t, *played_ticks)?;
-        let [year, month, day, hour, minute] = saved_at.map_or([0; 5], |date| {
-            [date.year(), date.month() as i32, date.day().into(), date.hour().into(), date.minute().into()]
-        });
+        let time = play_time(t, *played_ticks)?;
+        let date = saved_at.map(date_time).transpose()?.unwrap_or_default();
         // A mod's field key or title can outlive the font that rendered it.
         let mut caption = |s: &str| t.insert(h.font().map_or_else(|| s.into(), |f| f.player_text(s)));
-        Ok(NativeResult::Values(vec![
-            Status::Saved as i32, hours, minutes, phase, seconds,
-            i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
-            i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
-            party.battles.total.into(),
-            party.battles.maximum_combo.into(),
-            caption(location)?,
-            caption(synopsis)?,
-            screenshot.is_some().into(), year, month, day, hour, minute,
-        ]))
+    } -> Entry {
+        status: STATUS = Status::Saved as i32, time: PLAY_TIME,
+        members = i32::try_from(party.formation.len()).map_err(|_| "formation too large")?,
+        gald = i32::try_from(party.gald).map_err(|_| "invalid gald value")?,
+        battles = party.battles.total, combo = party.battles.maximum_combo,
+        location: TEXT = caption(location)?, synopsis: TEXT = caption(synopsis)?,
+        screenshot: Bool = screenshot.is_some(), saved_at: DATE_TIME = date,
     };
-    slots::saved_member(row, position) -> gameplay::MEMBER => |h, a, t| {
+    slots::saved_member(row, position: usize) -> gameplay::MEMBER => |h, t| {
         let (menu, _) = browser(h)?;
-        let Slot::Saved { party, .. } = menu.save_slot(a[0])? else {
+        let Slot::Saved { party, .. } = menu.save_slot(row)? else {
             return Err("no save in this slot".into());
         };
-        let position = a[1] as usize;
         let key = party.formation.get(position).ok_or("unknown formation slot")?;
         let member = party.member(key).ok_or("missing formation member")?;
-        gameplay::member(h, t, party, member)
+        values(gameplay::member(h, t, party, member)?)
     };
 }
 
 menu_api! {
-    slots::preview(first, rows) => |h, a| {
+    slots::preview(first, rows: usize) => |h| {
         let (menu, _) = browser(h)?;
-        menu.save_slot(a[0])?;
-        let first = a[0] as usize;
-        let rows = a[1] as usize;
+        menu.save_slot(first)?;
+        let first = first as usize;
         if h.pass == Pass::Update || !(1..=MAX_SLOT_PAGE).contains(&rows) || first + rows > i32::MAX as usize {
             return Err(format!("preview requires a visible page of 1 to {MAX_SLOT_PAGE} slots during layout"));
         }
         h.frame.slot_page = first..first + rows;
         Ok(DONE)
     };
-    slots::retry() => |h, _| {
+    slots::retry() => |h| {
         h.slot_update()?;
         if h.menu.slots.is_some() {
             return Err("slot listing already available".into());
@@ -171,27 +166,27 @@ menu_api! {
         h.menu.busy = true;
         Ok(DONE)
     };
-    slots::prepare(row) -> Bool => |h, a| {
+    slots::prepare(row) -> Bool => |h| {
         let mode = h.slot_update()?;
-        let eligible = h.file_command(mode, a[0])?.is_some();
+        let eligible = h.file_command(mode, row)?.is_some();
         if mode == Mode::Load
-            && let Slot::Invalid(message) = h.menu.save_slot(a[0])?
+            && let Slot::Invalid(message) = h.menu.save_slot(row)?
         {
             h.menu.notice = Some(message.clone());
         }
-        h.menu.slot_consent = eligible.then_some(a[0] as usize);
+        h.menu.slot_consent = eligible.then_some(row as usize);
         h.slot_confirmation = None;
         scalar(eligible)
     };
-    slots::withdraw() => |h, _| {
+    slots::withdraw() => |h| {
         h.slot_update()?;
         h.menu.slot_consent = None;
         h.slot_confirmation = None;
         Ok(DONE)
     };
-    slots::submit(row) => |h, a| {
+    slots::submit(row) => |h| {
         let mode = h.slot_update()?;
-        let index = a[0] as usize;
+        let index = row as usize;
         // Check both the request that predated this VM pass and its
         // current validity. Choosing Yes cannot also submit it.
         if h.action != Some(MenuAction::Confirm)
@@ -201,7 +196,7 @@ menu_api! {
             return Err("file request requires an explicit confirmation".into());
         }
         let command = h
-            .file_command(mode, a[0])?
+            .file_command(mode, row)?
             .ok_or("slot operation unavailable")?;
         h.menu.command = Some(command);
         h.menu.busy = true;

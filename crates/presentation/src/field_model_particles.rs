@@ -4,7 +4,7 @@ use super::{
     field_audit::{Applied, Request},
     field_effects::effect_rotation,
     field_view::{Art, State},
-    materials::{MaterialSlot, TitleSurface},
+    materials::TitleSurface,
 };
 use crate::native::MeshMaterial3d;
 use bevy::prelude::*;
@@ -24,14 +24,9 @@ pub(super) struct Part {
     handle: i32,
     resource: u32,
     index: usize,
-    prepared: bool,
+    scene_roots: Vec<Entity>,
+    captured: bool,
     materials: Vec<Handle<TitleSurface>>,
-}
-
-impl Part {
-    pub(super) fn prepared(&self) -> bool {
-        self.prepared
-    }
 }
 
 pub(super) fn spawn(
@@ -53,28 +48,46 @@ pub(super) fn spawn(
             if retained.contains(&(handle, index)) {
                 continue;
             }
-            let materials = part
+            let materials: Vec<_> = part
                 .surfaces()
-                .into_iter()
                 .map(|mut surface| {
                     material(&mut surface, particle.blend);
                     surfaces.add(surface)
                 })
                 .collect();
-            let root = commands
-                .spawn((
-                    Transform::default(),
-                    Visibility::Hidden,
-                    Part {
-                        handle,
-                        resource: particle.resource,
-                        index,
-                        prepared: false,
-                        materials,
-                    },
-                ))
-                .id();
-            crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
+            let (root, model) =
+                part.spawn(&mut commands, (Transform::default(), Visibility::Hidden));
+            let scene_roots = orientable_roots(&model, &mut commands);
+            for (_, child, slot) in model.draws() {
+                let spec = &part.spec.materials[slot];
+                if spec.image == resonance_content::SceneImage::Capture {
+                    commands.entity(child).insert((
+                        super::field_capture::Part {
+                            request: Request::ModelParticle(handle, index),
+                            particle: handle,
+                            vertex_color: spec.vertex_color,
+                        },
+                        crate::native::SceneSample::default(),
+                    ));
+                } else {
+                    commands.entity(child).insert((
+                        MeshMaterial3d(materials[slot].clone()),
+                        DrawOrder(Layer::ModelEffects(spec.draw_order), handle as usize, 0),
+                    ));
+                }
+            }
+            commands.entity(root).insert(Part {
+                handle,
+                resource: particle.resource,
+                index,
+                scene_roots,
+                captured: part
+                    .spec
+                    .materials
+                    .iter()
+                    .any(|m| m.image == resonance_content::SceneImage::Capture),
+                materials,
+            });
         }
     }
 }
@@ -89,38 +102,28 @@ pub(super) fn retire(world: &mut World) {
     }
 }
 
-type ModelNodes<'w, 's> = Query<
-    'w,
-    's,
-    (
-        &'static mut Transform,
-        &'static ChildOf,
-        Option<&'static bevy::gltf::GltfExtras>,
-    ),
-    Without<Part>,
->;
-
-fn orient_model_roots(
-    root: Entity,
-    rotation: Quat,
-    children: &Query<&Children>,
-    nodes: &mut ModelNodes,
-) {
-    // Face the camera inside the particle's transform, so its stretch stays
-    // on world axes. Authored child transforms retain multipart layouts.
-    for child in children.iter_descendants(root) {
-        let Ok((_, parent, Some(_))) = nodes.get(child) else {
-            continue;
-        };
-        if !nodes
-            .get(parent.parent())
-            .is_ok_and(|(_, _, extras)| extras.is_some())
-        {
-            *nodes.get_mut(child).unwrap().0 = Transform::IDENTITY;
+/// Reset the authored origin once. Rotating the scene beneath the particle
+/// keeps its stretch on world axes and preserves multipart child transforms.
+fn orientable_roots(model: &crate::model_asset::Instance, commands: &mut Commands) -> Vec<Entity> {
+    let mut roots = Vec::new();
+    for (node, &entity) in model.data.nodes.iter().zip(&model.nodes) {
+        if node.particle_origin {
+            commands.entity(entity).insert(Transform::IDENTITY);
+        }
+        if node.parent.is_none() {
+            roots.push(entity);
         }
     }
-    for &child in children.get(root).into_iter().flatten() {
-        if let Ok((mut transform, _, _)) = nodes.get_mut(child) {
+    roots
+}
+
+fn orient_model_roots(
+    roots: &[Entity],
+    rotation: Quat,
+    nodes: &mut Query<&mut Transform, Without<Part>>,
+) {
+    for &root in roots {
+        if let Ok(mut transform) = nodes.get_mut(root) {
             transform.rotation = rotation;
         }
     }
@@ -132,10 +135,8 @@ pub(super) fn sync(
     state: State,
     art: Res<Art>,
     mut commands: Commands,
-    mut roots: Query<(Entity, &mut Part, &mut Transform, &mut Visibility)>,
-    mut nodes: ModelNodes,
-    children: Query<&Children>,
-    slots: Query<&MaterialSlot>,
+    mut roots: Query<(Entity, &Part, &mut Transform, &mut Visibility)>,
+    mut nodes: Query<&mut Transform, Without<Part>>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut applied: ResMut<Applied>,
 ) {
@@ -155,7 +156,7 @@ pub(super) fn sync(
                 )
                 .rotation
         });
-    for (entity, mut part, mut transform, mut visibility) in &mut roots {
+    for (entity, part, mut transform, mut visibility) in &mut roots {
         let Some(particle) = world
             .model_particles
             .get(&part.handle)
@@ -164,7 +165,6 @@ pub(super) fn sync(
             commands.entity(entity).despawn();
             continue;
         };
-        let model = &art.models[&part.resource][part.index];
         *visibility = if world.tick >= particle.born {
             Visibility::Inherited
         } else {
@@ -172,40 +172,10 @@ pub(super) fn sync(
         };
         let request = Request::ModelParticle(part.handle, part.index);
         orient_model_roots(
-            entity,
+            &part.scene_roots,
             effect_rotation(particle.orientation, [0.; 3], Default::default(), camera),
-            &children,
             &mut nodes,
         );
-        if !part.prepared {
-            for child in children.iter_descendants(entity) {
-                let Ok(slot) = slots.get(child) else { continue };
-                let index = slot
-                    .index(part.materials.len())
-                    .expect("model particle material slot");
-                let spec = &model.spec.materials[index];
-                if spec.image == resonance_content::SceneImage::Capture {
-                    commands.entity(child).insert((
-                        super::field_capture::Part {
-                            request: request.clone(),
-                            particle: part.handle,
-                            vertex_color: spec.vertex_color,
-                        },
-                        crate::native::SceneSample::default(),
-                    ));
-                    continue;
-                }
-                commands.entity(child).insert((
-                    MeshMaterial3d(part.materials[index].clone()),
-                    DrawOrder(
-                        Layer::ModelEffects(spec.draw_order),
-                        part.handle as usize,
-                        0,
-                    ),
-                ));
-            }
-            part.prepared = true;
-        }
         transform.translation = Vec3::from_array(particle.position);
         transform.scale = Vec3::from_array(particle.scale);
         transform.rotation = effect_rotation(
@@ -245,25 +215,17 @@ pub(super) fn sync(
             ambient_color = ambient_color.lerp(Vec4::from_array(n.rgba.map(f32::from)), a);
         }
         for handle in &part.materials {
-            let material = surfaces
-                .get(handle)
+            let mut material = surfaces
+                .get_mut(handle)
                 .expect("retained model particle material");
-            if material.tint != tint
-                || material.ambient_color != ambient_color
-                || material.blend != Some(particle.blend)
-            {
-                let mut material = surfaces.get_mut(handle).unwrap();
-                material.tint = tint;
-                material.ambient_color = ambient_color;
-                material.blend = Some(particle.blend);
-            }
+            crate::materials::update_surface!(
+                material,
+                tint: tint,
+                ambient_color: ambient_color,
+                blend: Some(particle.blend),
+            );
         }
-        let captured = model
-            .spec
-            .materials
-            .iter()
-            .any(|m| m.image == resonance_content::SceneImage::Capture);
-        if part.prepared() && !captured {
+        if !part.captured {
             applied.ack(request);
         } else {
             applied.loading(request);
@@ -286,10 +248,7 @@ mod tests {
             ),
         ] {
             let mut world = World::new();
-            let particle = world
-                .spawn(Transform::from_xyz(10., 20., 30.).with_scale(Vec3::new(0.5, 0.5, 2.)))
-                .id();
-            let scene = world.spawn((ChildOf(particle), Transform::IDENTITY)).id();
+            let scene = world.spawn(Transform::IDENTITY).id();
             let model = world
                 .spawn((
                     ChildOf(scene),
@@ -304,9 +263,19 @@ mod tests {
                     Transform::from_xyz(4., 0., 0.),
                 ))
                 .id();
+            let model = crate::model_asset::Instance::skeleton(&world, scene).unwrap();
+            let particle = world
+                .spawn(Transform::from_xyz(10., 20., 30.).with_scale(Vec3::new(0.5, 0.5, 2.)))
+                .id();
+            let roots = world
+                .run_system_once(move |mut commands: Commands| {
+                    commands.entity(scene).insert(ChildOf(particle));
+                    orientable_roots(&model, &mut commands)
+                })
+                .unwrap();
             world
-                .run_system_once(move |children: Query<&Children>, mut nodes: ModelNodes| {
-                    orient_model_roots(particle, rotation, &children, &mut nodes);
+                .run_system_once(move |mut nodes: Query<&mut Transform, Without<Part>>| {
+                    orient_model_roots(&roots, rotation, &mut nodes);
                 })
                 .unwrap();
             world

@@ -1,5 +1,5 @@
 //! Atomic inventory operations shared by item and equipment menus.
-use super::{ItemKey, Party, stats::recover};
+use super::{ItemKey, Member, Party, stats::recover};
 use anyhow::{Context, bail};
 use resonance_content::{
     menu_data::{ItemUse, MenuData},
@@ -29,7 +29,7 @@ pub struct EncounterModifier {
 impl EncounterModifier {
     pub const DURATION: u16 = 3600;
 }
-impl super::Member {
+impl Member {
     pub fn equipped(&self, slot: usize) -> Option<&ItemKey> {
         if slot == NARIKIRI_SLOT {
             self.narikiri_doll.as_ref()
@@ -43,6 +43,14 @@ impl super::Member {
     }
     pub fn has_curable_ailment(&self) -> bool {
         !self.knocked_out() && !self.ailments.is_empty()
+    }
+
+    pub(super) fn cure(&mut self) -> bool {
+        if !self.has_curable_ailment() {
+            return false;
+        }
+        self.ailments = Default::default();
+        true
     }
 
     pub fn can_lead_field(&self) -> bool {
@@ -113,6 +121,25 @@ impl Party {
             .is_some_and(|member| self.formation.contains(&member.character))
     }
 
+    /// Group items and spells apply in formation order, including reserves.
+    /// Every eligible target gets a turn even after the first success.
+    pub(super) fn apply_to_targets(
+        &mut self,
+        target: usize,
+        group: bool,
+        mut apply: impl FnMut(&mut Member) -> bool,
+    ) -> Result<bool, String> {
+        if !group {
+            return Ok(apply(&mut self.members[target]));
+        }
+        let mut changed = false;
+        for key in &self.formation {
+            let i = self.member_index(key)?;
+            changed |= apply(&mut self.members[i]);
+        }
+        Ok(changed)
+    }
+
     /// Improve weapon and armor by their attack/defense values. Accessories
     /// have situational effects, so automatic selection leaves them alone.
     pub fn optimize_equipment(
@@ -145,25 +172,23 @@ impl Party {
                 2
             };
             let wearer = &next.members[member];
-            let equipped = wearer.equipment[slot]
-                .as_ref()
-                .map_or(0, |key| menus.items[key].equipment_stats[stat]);
+            let value = |key: &ItemKey| menus.items[key].equipment_stats[stat];
+            let equipped = wearer.equipment[slot].as_ref().map_or(0, value);
             let upgrade = next
                 .items
                 .keys()
                 .filter(|key| {
-                    data.items[*key].fits_slot(&wearer.character, slot)
-                        && menus.items[*key].equipment_stats[stat] > equipped
+                    data.items[*key].fits_slot(&wearer.character, slot) && value(key) > equipped
                 })
                 .min_by_key(|key| {
                     (
-                        std::cmp::Reverse(menus.items[*key].equipment_stats[stat]),
+                        std::cmp::Reverse(value(key)),
                         menus.items[*key].sort_priority(),
                     )
                 })
                 .cloned();
             if let Some(key) = upgrade {
-                changed |= next.equip_slot(data, member, slot, Some(&key))?;
+                changed |= next.replace_equipment(data, member, slot, Some(&key))?;
             }
         }
         if changed {
@@ -173,6 +198,23 @@ impl Party {
     }
 
     pub fn equip_slot(
+        &mut self,
+        data: &SessionData,
+        member: usize,
+        slot: usize,
+        id: Option<&ItemKey>,
+    ) -> anyhow::Result<bool> {
+        let mut next = self.clone();
+        let changed = next.replace_equipment(data, member, slot, id)?;
+        if changed {
+            *self = next;
+        }
+        Ok(changed)
+    }
+
+    /// Apply an exchange to a candidate party. Multi-slot upgrades and doll
+    /// transfers share that candidate and commit only after every swap succeeds.
+    fn replace_equipment(
         &mut self,
         data: &SessionData,
         member: usize,
@@ -202,26 +244,25 @@ impl Party {
                 bail!(EquipmentInventoryFull);
             }
         }
-        let mut next = self.clone();
         if let Some(source) = transfer {
-            next.equip_slot(data, source, slot, None)?;
+            self.replace_equipment(data, source, slot, None)?;
         }
         if let Some(id) = id
-            && !next.change_item(data, id, -1).map_err(anyhow::Error::msg)?
+            && !self.change_item(data, id, -1).map_err(anyhow::Error::msg)?
         {
             bail!("equipped item is no longer in the inventory");
         }
         if slot == NARIKIRI_SLOT {
-            next.swap_doll(data, member, old.as_ref(), id)?;
+            self.swap_doll(data, member, old.as_ref(), id)?;
         } else {
-            next.members[member].equipment[slot] = id.cloned();
+            self.members[member].equipment[slot] = id.cloned();
         }
         if let Some(old) = &old
-            && !next.change_item(data, old, 1).map_err(anyhow::Error::msg)?
+            && !self.change_item(data, old, 1).map_err(anyhow::Error::msg)?
         {
             bail!("equipped item cannot be returned to the inventory");
         }
-        let character = &mut next.members[member];
+        let character = &mut self.members[member];
         if let Some(rules) = &character.rules {
             for item in character.equipment.iter().flatten() {
                 if !rules.items.contains_key(item) {
@@ -230,7 +271,6 @@ impl Party {
             }
         }
         character.clamp_vitals();
-        *self = next;
         Ok(true)
     }
 
@@ -251,8 +291,8 @@ impl Party {
             .is_none_or(|key| self.member(key).is_some_and(|member| !member.knocked_out()))
             && self.formation.iter().any(|id| {
                 let member = self.member(id).expect("validated formation");
-                let stats = member.stats(menus);
-                hp != 0 && member.hp != stats.hp || tp != 0 && member.tp != stats.tp
+                let [max_hp, max_tp] = member.vitals_with_rules(Some(menus));
+                hp != 0 && member.hp != max_hp || tp != 0 && member.tp != max_tp
             })
     }
 
@@ -273,73 +313,57 @@ impl Party {
         let Some(action) = menus.items.get(id).ok_or("unknown item")?.field_use else {
             return Ok(None);
         };
-        let group = matches!(action, ItemUse::Recover { party: true, .. });
-        if group && !self.can_use_group_item(menus, id) {
-            return Ok(None);
-        }
-        let targets = match action {
-            ItemUse::Recover { party: true, .. } => self
-                .formation
-                .iter()
-                .map(|id| self.member_index(id).expect("validated formation"))
-                .collect(),
-            _ => vec![member],
-        };
-        let mut changed = group;
-        let mut cue = ServiceCue::Recovery;
-        if let ItemUse::EncounterRate { rate } = action {
-            self.encounter_modifier = Some(EncounterModifier {
-                rate,
-                remaining: EncounterModifier::DURATION,
-            });
-            changed = true;
-            cue = ServiceCue::Remedy;
-        }
-        for index in targets {
-            let member = &mut self.members[index];
-            let stats = member.stats(menus);
-            let dead = member.knocked_out();
-            match action {
-                ItemUse::Recover { hp, tp, .. } if !dead => {
-                    changed |= recover(&mut member.hp, stats.hp, hp.into());
-                    changed |= recover(&mut member.tp, stats.tp, tp.into());
+        let target = &mut self.members[member];
+        let (changed, cue) = match action {
+            ItemUse::Recover { hp, tp, party } => {
+                if party && !self.can_use_group_item(menus, id) {
+                    return Ok(None);
                 }
-                ItemUse::Revive if member.revive(30) => {
-                    recover(&mut member.tp, stats.tp, 15);
-                    changed = true;
-                    cue = ServiceCue::Remedy;
-                }
-                ItemUse::Cure if member.has_curable_ailment() => {
-                    member.ailments = Default::default();
-                    changed = true;
-                    cue = ServiceCue::Remedy;
-                }
-                ItemUse::Herb {
-                    stat,
-                    amount,
-                    percent,
-                } if !dead => {
-                    let value = member
-                        .base_stats
-                        .get_mut(stat)
-                        .ok_or("unknown growth statistic")?;
-                    let gain = if percent {
-                        u32::from(*value) * u32::from(amount) / 100
-                    } else {
-                        u32::from(amount)
-                    };
-                    let next = (u32::from(*value) + gain).min(match stat {
-                        0 => 9999,
-                        1 => 999,
-                        2 | 3 => 30000,
-                        _ => 9990,
-                    }) as u16;
-                    changed |= next != *value;
-                    *value = next;
-                }
-                _ => {}
+                let changed = self.apply_to_targets(member, party, |m| {
+                    if m.knocked_out() {
+                        return false;
+                    }
+                    let [max_hp, max_tp] = m.vitals_with_rules(Some(menus));
+                    let healed = recover(&mut m.hp, max_hp, hp.into());
+                    recover(&mut m.tp, max_tp, tp.into()) || healed
+                })?;
+                // Eligible group recovery consumes an item even when the only
+                // missing vitals belong to a knocked-out member.
+                (party || changed, ServiceCue::Recovery)
             }
-        }
+            ItemUse::Revive if target.revive(30) => {
+                let tp = target.vitals_with_rules(Some(menus))[1];
+                recover(&mut target.tp, tp, 15);
+                (true, ServiceCue::Remedy)
+            }
+            ItemUse::Cure => (target.cure(), ServiceCue::Remedy),
+            ItemUse::Herb {
+                stat,
+                amount,
+                percent,
+            } if !target.knocked_out() => {
+                let value = target
+                    .base_stats
+                    .get_mut(stat)
+                    .ok_or("unknown growth statistic")?;
+                let gain = if percent {
+                    u32::from(*value) * u32::from(amount) / 100
+                } else {
+                    u32::from(amount)
+                };
+                let cap = [9999, 999, 30000, 30000, 9990, 9990, 9990][stat];
+                let next = (u32::from(*value) + gain).min(cap) as u16;
+                (std::mem::replace(value, next) != next, ServiceCue::Recovery)
+            }
+            ItemUse::EncounterRate { rate } => {
+                self.encounter_modifier = Some(EncounterModifier {
+                    rate,
+                    remaining: EncounterModifier::DURATION,
+                });
+                (true, ServiceCue::Remedy)
+            }
+            _ => return Ok(None),
+        };
         if changed {
             self.change_item(data, id, -1)?;
         }
@@ -353,13 +377,8 @@ impl Party {
         bottle: &ItemKey,
         id: &ItemKey,
     ) -> Result<bool, String> {
-        let target = menus
-            .items
-            .get(id)
-            .ok_or("unknown item")?
-            .transforms_to
-            .as_ref();
-        let Some(target) = target else {
+        let item = menus.items.get(id).ok_or("unknown item")?;
+        let Some(target) = &item.transforms_to else {
             return Ok(false);
         };
         if !matches!(

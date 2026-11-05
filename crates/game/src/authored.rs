@@ -18,7 +18,7 @@ pub struct Entry<'a> {
     pub module: &'a str,
     /// Unqualified function name in the entry module.
     pub task: &'a str,
-    pub arguments: &'a [symphonia_script_vm::NativeValue],
+    pub arguments: &'a [symphonia_script::vm::NativeValue],
 }
 
 /// The scene owner resolves every static asset and message before activation.
@@ -34,7 +34,7 @@ pub trait Resources {
 pub struct PreparedEvent {
     program: Arc<Program>,
     task: String,
-    arguments: Vec<symphonia_script_vm::NativeValue>,
+    arguments: Vec<symphonia_script::vm::NativeValue>,
 }
 
 impl PreparedEvent {
@@ -69,7 +69,7 @@ impl PreparedEvent {
     pub fn start_with_arguments(
         &self,
         events: &mut EventRuntime,
-        arguments: &[symphonia_script_vm::NativeValue],
+        arguments: &[symphonia_script::vm::NativeValue],
     ) -> Result<i32> {
         events.start_authored(self.program.clone(), &self.task, arguments)
     }

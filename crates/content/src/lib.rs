@@ -1,7 +1,74 @@
 //! Cooked asset contracts shared by the importer and game.
+
+// Keep table order and the list used for validation, iteration and lookups
+// in lockstep. Explicit discriminants (native IDs) need not be consecutive.
+macro_rules! asset_choices {
+    // Associate menu labels or native selectors with their actual cases.
+    (mapped $method:ident -> $value:ty;
+        $(#[$attr:meta])* pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident => $label:literal),+ $(,)?
+        }
+    ) => {
+        asset_choices! {
+            $(#[$attr])* pub enum $name { $($(#[$variant_attr])* $variant),+ }
+        }
+        impl $name {
+            pub fn $method(self) -> $value {
+                match self { $(Self::$variant => $label),+ }
+            }
+        }
+    };
+    // When the same cases are visible to scripts, use the Rust discriminants
+    // and names for their tags. Serde naming applies only to the asset format.
+    (script; $(#[$attr:meta])* pub enum $name:ident { $($variant:ident),+ $(,)? }) => {
+        asset_choices! { $(#[$attr])* pub enum $name { $($variant),+ } }
+        impl $name {
+            pub const SCRIPT_VARIANTS: &'static [symphonia_script::authored::NativeVariant] = &[
+                $(symphonia_script::authored::NativeVariant {
+                    name: stringify!($variant), tag: Self::$variant as i32, payload: &[],
+                }),+
+            ];
+        }
+    };
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident $(= $id:literal)?),+ $(,)?
+        }
+    ) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+                 symphonia_script::AssetSchema)]
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$variant_attr])* $variant $(= $id)?),+
+        }
+        impl $name {
+            pub const ALL: [Self; [$(stringify!($variant)),+].len()] = [$(Self::$variant),+];
+        }
+    };
+}
+
+// A resource's normal entry is named after its family. An explicit filename
+// handles shared directories and families with a different wire name.
+macro_rules! resource_paths {
+    ($family:literal, $root:literal) => {
+        resource_paths!($family, $root, concat!($family, ".jsonc"));
+    };
+    ($family:literal, $root:literal, $entry:expr) => {
+        const FAMILY: &'static str = $family;
+        const ROOT: &'static str = $root;
+        const ENTRY: &'static str = $entry;
+    };
+    ($record:ident as $key:ident; $($paths:tt)+) => {
+        pub type $key = $crate::resources::Key<$record>;
+        impl $crate::resources::Resource for $record {
+            resource_paths!($($paths)+);
+        }
+    };
+}
+
 pub(crate) mod defaults;
 pub mod diagnostics;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub mod action;
 pub mod animation;
@@ -110,7 +177,7 @@ fn script_identifier(name: &str) -> bool {
 
 pub type TitleAssets = Vec<startup::Artwork>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct ScenePart {
     #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub resource: u16,
@@ -152,7 +219,6 @@ pub struct ScenePart {
     #[serde(skip)]
     pub material_nodes: Vec<Vec<u16>>,
     /// Color for untextured draws in this layer's inverted outline hull.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline_color: Option<[u8; 4]>,
     #[serde(
         default,
@@ -356,15 +422,11 @@ impl ScenePart {
 }
 
 /// Optional vertical atlas channels supplied by character model metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 pub struct AppearanceTextures {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eyes: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouth: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<AtlasChannel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub costume: Option<usize>,
 }
 impl AppearanceTextures {
@@ -377,16 +439,14 @@ impl AppearanceTextures {
         })
     }
 }
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 pub struct AtlasChannel {
     pub texture: usize,
     pub frames: u8,
 }
 
 /// Sampled UV translations at the scene's 60 Hz clock, with an optional intro.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct TextureAnimation<Texture = usize> {
     #[serde(default, skip_serializing_if = "texture_timeline::no_target")]
     pub texture: Texture,
@@ -403,10 +463,7 @@ pub struct TextureAnimation<Texture = usize> {
     pub interpolation: TextureInterpolation,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum TextureInterpolation {
     Step,
     Scroll,
@@ -453,8 +510,7 @@ impl<Texture> TextureAnimation<Texture> {
 /// Joint maps are immutable across aliases; editors copy only when changing one.
 pub type JointMap = Arc<std::collections::BTreeMap<String, Option<String>>>;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct SceneClip {
     /// Shared authored curves, independent of the geometry and scene instance.
     #[asset_schema(as = "crate::media::links::Motion")]
@@ -467,7 +523,6 @@ pub struct SceneClip {
     /// Prepared from the current motion file. Editable bindings omit this value.
     #[serde(default, skip_serializing_if = "SceneClip::duration_is_derived")]
     pub duration_seconds: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_resource: Option<u32>,
     /// Named hair/cloth chains that use their pose-attraction setting for this clip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -525,13 +580,11 @@ impl SceneClip {
 }
 
 /// Ordinary material recipes. Original GPU command words stay in the importer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, PartialEq, Eq)]
 pub struct SceneMaterial {
     #[serde(default, skip_serializing_if = "SceneImage::is_palette")]
     pub image: SceneImage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<TextureBinding>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiply: Option<TextureBinding>,
     #[serde(
         default = "defaults::enabled",
@@ -578,18 +631,7 @@ fn is_default_alpha_cutoff(value: &u8) -> bool {
     *value == default_alpha_cutoff()
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum SceneImage {
     #[default]
     Palette,
@@ -601,19 +643,7 @@ impl SceneImage {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CullFace {
     #[default]
     Back,
@@ -624,7 +654,7 @@ fn is_back_cull(cull: &CullFace) -> bool {
     *cull == CullFace::Back
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct TextureBinding {
     pub texture: usize,
     #[serde(default, skip_serializing_if = "defaults::is_default")]
@@ -661,18 +691,7 @@ impl TextureBinding {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum TextureWrap {
     Clamp,
     #[default]
@@ -680,7 +699,7 @@ pub enum TextureWrap {
     Mirror,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct CameraKey {
     pub time: f32,
     pub position: [f32; 3],

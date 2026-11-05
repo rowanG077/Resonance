@@ -17,8 +17,7 @@ pub const STANDALONE_MODELS: &str = "bindings/standalone-models.jsonc";
 pub const ANIMATIONS: &str = "bindings/animations.jsonc";
 pub const ANIMATION_BINDINGS: &str = "bindings/animation-targets.jsonc";
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct Actors {
     /// Resolve script-computed IDs at an explicit preparation boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -42,7 +41,7 @@ pub struct Actors {
 
 /// A named shared model, a reusable roster, or a field-specific actor. One list
 /// preserves actor order while letting fields override any shared model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum ModelBinding {
     Shared(ModelKey),
@@ -50,19 +49,16 @@ pub enum ModelBinding {
     Local(Actor),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct Actor {
     pub model: ModelKey,
     /// Omit to use the model's default visibility. An empty override shows all nodes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_geometry: Option<Vec<String>>,
 }
 
 /// One GLB and gameplay slot can serve several actors and model parts. Keep
 /// genuinely different rigs as separate bindings; never infer sharing from names.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct AnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
@@ -78,8 +74,7 @@ pub struct AnimationBinding {
 
 /// Shared bank targets refer to one reusable joint map. Local field motions
 /// keep their joint overrides directly in `AnimationBinding`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct SharedBankBindings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rigs: BTreeMap<String, Vec<AnimationJoint>>,
@@ -89,14 +84,12 @@ pub struct SharedBankBindings {
     pub banks: BTreeMap<u32, Vec<SharedAnimationBinding>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct SharedAnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
     #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joint_map: Option<String>,
     #[serde(default = "default_slot", skip_serializing_if = "is_default_slot")]
     pub resource_slot: u16,
@@ -317,8 +310,9 @@ impl Actors {
         let mut selected = BTreeMap::new();
         for binding in models {
             read.read(&binding.model.entry_path())?;
-            let mut model = catalogue.get(&binding.model)?.clone();
-            let resource = u32::try_from(catalogue.resolve(&binding.model)?)?;
+            let (handle, model) = catalogue.lookup(&binding.model)?;
+            let mut model = model.clone();
+            let resource = u32::try_from(handle)?;
             selected.insert(binding.model.clone(), resource);
             for part in &mut model.parts {
                 Common::prepare_geometry(part, read.read(&part.mesh)?, common)

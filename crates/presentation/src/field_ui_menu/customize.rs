@@ -182,11 +182,11 @@ fn keymap_scrolls_with_one_visible_cursor() -> Result<()> {
     set(&mut menu, "button", 19);
     set(&mut menu, "button_first", 11);
     menu.step(Default::default());
-    let mut world = World::new();
-    let mut art = fixture.artwork(&mut world)?;
-    fixture.render(&mut art, &mut world, Some(&menu), 0, None)?;
+    let mut stage = fixture.stage()?;
+    stage.render(Some(&menu), 0, None)?;
     let mut stream = crate::materials::GeometryFrame::default();
-    let cursor_vertices: usize = art
+    let cursor_vertices: usize = stage
+        .art
         .layers
         .iter()
         .filter(|((_, role, _), layer)| *role == DrawRole::Cursor && layer.visible)

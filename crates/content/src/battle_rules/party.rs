@@ -6,12 +6,10 @@ use crate::{
     sound,
 };
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub type ProfileKey = Key<Character>;
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Party {
     pub technique_strategies: BTreeMap<TechniqueStrategy, Limits>,
     pub target_strategies: BTreeMap<TargetPolicy, TargetPolicy>,
@@ -19,7 +17,6 @@ pub struct Party {
     pub companion_normal_selection: profile::CompanionNormalSelection,
     pub entry: profile::Entry,
     pub death_voice_pairs: Vec<[crate::characters::Key; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub affinity_voice: Option<AffinityVoice>,
     pub elemental_contact_sounds: ContactSounds<sound::Key>,
     /// Equipped weapon overrides for neutral, non-projectile hits.
@@ -27,15 +24,13 @@ pub struct Party {
     pub weapon_contact_sounds: BTreeMap<crate::items::Key, sound::Key>,
     pub lethal_rescue_names: RescueNames,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct AffinityVoice {
     pub center: crate::characters::Key,
     /// Order breaks equal-affinity ties.
     pub among: Vec<crate::characters::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Character {
     pub profile: profile::Profile<sound::Key>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -45,7 +40,6 @@ pub struct Character {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub companion_tactics: profile::CompanionTactics,
     pub normal_attacks: BTreeMap<crate::battle_normal::document::Role, Normal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub special_guard: Option<SpecialGuard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chant_sequence: Vec<(u16, ActionPose)>,
@@ -54,33 +48,26 @@ pub struct Character {
     pub finishers: Vec<Finisher>,
     pub casting_voices: profile::VoicePolicy<sound::Key, crate::arte::document::Key>,
     pub contact_sound: sound::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlimit_voice: Option<sound::Key>,
     pub item_use_offset: [f32; 3],
 }
 
 /// The character's defensive arte and its startup feedback.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct SpecialGuard {
     pub arte: crate::arte::document::Key,
     /// Program in the shared technique effect bank.
     pub effect: u16,
     pub sound: sound::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<sound::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Finisher {
     pub output: crate::arte::document::Key,
     pub trigger: FinisherTrigger,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_flag: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_story: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learn_on_victory: Option<crate::arte::document::Key>,
 }
 
@@ -104,7 +91,7 @@ impl Finisher {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FinisherTrigger {
     ChanceCast {
@@ -124,17 +111,13 @@ pub enum FinisherTrigger {
     /// Hold Attack, Technique and Guard together.
     Buttons {
         hp_below_percent: u8,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon: Option<crate::items::Key>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         item: Option<crate::items::Key>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         unless_equipped: Option<(crate::characters::Key, crate::items::Key)>,
     },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy)]
 pub enum FinisherCondition {
     Charged,
     LastSurvivorStrongCharge { maximum_hp_percent: u8 },
@@ -142,8 +125,7 @@ pub enum FinisherCondition {
     GroundAntiAirAerialCombo,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Normal {
     pub action: crate::action::Key,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -153,7 +135,6 @@ pub struct Normal {
     pub buffer_aerial_input: bool,
     pub reach: [u16; 2],
     /// A second combo decision on the same attack timeline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_retry_at: Option<u16>,
 }
 impl Resource for Character {
@@ -307,8 +288,7 @@ impl Resource for Character {
 }
 use crate::strategy::{PositionStrategy, TechniqueStrategy};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct Strategy {
     pub target: TargetPolicy,
     pub techniques: TechniqueStrategy,
@@ -347,8 +327,7 @@ impl Strategy {
 pub use profile::CompanionLimits as Limits;
 
 /// Eight element-specific contact cues; neutral contacts belong to each character.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct ContactSounds<A = u8> {
     pub water: A,
     pub wind: A,
@@ -390,8 +369,7 @@ impl<A> From<ContactSounds<A>> for [A; 8] {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct RescueNames {
     pub angel_tear: String,
     pub revive: String,

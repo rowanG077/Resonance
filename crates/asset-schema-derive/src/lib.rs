@@ -347,6 +347,21 @@ pub fn asset_schema(input: TokenStream) -> TokenStream {
         .into()
 }
 
+mod asset;
+
+/// Declare one editable asset type for both Serde and the script schema.
+///
+/// The argument list accepts extra derives alongside three wire policies.
+/// `strict` rejects unknown fields, `snake_case` names enum variants, and
+/// `omit_none` defaults missing Option fields and omits absent values.
+/// Field-specific Serde annotations take precedence over `omit_none`.
+#[proc_macro_attribute]
+pub fn asset(attr: TokenStream, input: TokenStream) -> TokenStream {
+    asset::expand(attr.into(), input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 mod try_map;
 
 #[proc_macro_derive(TryMap)]

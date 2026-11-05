@@ -131,16 +131,8 @@ fn mana_flames_stand_at_the_lamps_and_follow_camera_changes() -> anyhow::Result<
     }
     let flame_bone = skeleton.bone("FIRE_12").unwrap();
     let expected = Vec3::from_array(skeleton.sample_point(&motion, 0., flame_bone, [0.; 3])?);
-    let count = skeleton.bones.len();
-    let rig = app
-        .world_mut()
-        .run_system_once(
-            move |children: Query<&Children>,
-                  nodes: Query<(&Transform, &bevy::gltf::GltfExtras)>| {
-                Rig::from_scene(root, count, &children, &nodes)
-            },
-        )
-        .unwrap()?;
+    let model = crate::model_asset::Instance::skeleton(app.world(), root)?;
+    let rig = Rig::from_scene(&model, skeleton.bones.len())?;
     assert!(!rig.camera_facing.is_empty());
     let binding = crate::sparse_animation::Binding(rig.bones.clone());
     let mut poses = Vec::new();

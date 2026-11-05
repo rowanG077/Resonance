@@ -226,14 +226,15 @@ fn world_map_draws_shared_location_names_positions_and_visibility() -> Result<()
 fn system_handoff_interpolates_with_retained_world_notices() -> Result<()> {
     use crate::field_view::prediction::{Endpoint, Key, Prediction};
     let fixture = Fixture::load()?;
-    let mut world = World::new();
-    let mut artwork = fixture.artwork(&mut world)?;
+    let mut stage = fixture.stage()?;
     // A previously displayed overworld label remains in the retained UI state.
-    artwork
+    stage
+        .art
         .animation
         .world_notice
         .step(1, Some(("Iselia", false)));
-    artwork
+    stage
+        .art
         .animation
         .ship_notice
         .step(1, Some(("Embark", false)));
@@ -264,25 +265,22 @@ fn system_handoff_interpolates_with_retained_world_notices() -> Result<()> {
         || Ok(Endpoint::Menu(next)),
     );
     prediction.alpha = 0.5;
-    let mut render = |artwork: &mut MenuArtwork, prediction: &mut Prediction| {
-        fixture.render(artwork, &mut world, Some(&menu), 1, Some(prediction))
-    };
     // A second draw must be able to reuse the same scratch slot.
-    render(&mut artwork, &mut prediction)?;
-    render(&mut artwork, &mut prediction)?;
+    for _ in 0..2 {
+        stage.render(Some(&menu), 1, Some(&mut prediction))?;
+    }
     assert!(prediction.endpoint().is_some());
-    let header = &artwork.layers[&(1, DrawRole::Text, MaterialKey::Font)];
-    let alpha = header.uploaded.as_ref().unwrap().0.colors[0][3];
+    let alpha = stage.alpha(1, DrawRole::Text);
     assert!(
         (alpha - expected_alpha).abs() < 0.001,
         "handoff alpha {alpha}"
     );
     assert_eq!(
-        artwork.animation.world_notice.value(),
+        stage.art.animation.world_notice.value(),
         Some(("Iselia", false, 16))
     );
     assert_eq!(
-        artwork.animation.ship_notice.value(),
+        stage.art.animation.ship_notice.value(),
         Some(("Embark", false, 16))
     );
 
@@ -293,10 +291,9 @@ fn system_handoff_interpolates_with_retained_world_notices() -> Result<()> {
         Key::Menu(bevy::ecs::change_detection::Tick::new(2), default()),
         || Ok(Endpoint::Menu(broken)),
     );
-    render(&mut artwork, &mut prediction)?;
+    stage.render(Some(&menu), 1, Some(&mut prediction))?;
     assert!(prediction.endpoint().is_none());
-    let header = &artwork.layers[&(1, DrawRole::Text, MaterialKey::Font)];
-    assert_eq!(header.uploaded.as_ref().unwrap().0.colors[0][3], 1.);
+    assert_eq!(stage.alpha(1, DrawRole::Text), 1.);
     Ok(())
 }
 
@@ -416,11 +413,10 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
 #[ignore = "requires locally cooked menus; CPU geometry/visibility preparation only"]
 fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
     let fixture = Fixture::load()?;
-    let mut world = World::new();
-    let mut artwork = fixture.artwork(&mut world)?;
-    let canvases = artwork.canvas_bindings();
-    artwork.prepare_windows(crate::Resolution::default());
-    assert!(artwork.layers.is_empty());
+    let mut stage = fixture.stage()?;
+    let canvases = stage.art.canvas_bindings();
+    stage.art.prepare_windows(crate::Resolution::default());
+    assert!(stage.art.layers.is_empty());
     let mut menu = fixture.menu(Page::Strategy);
     let strategy = fixture.editor_frame(
         Page::Strategy,
@@ -430,30 +426,30 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
             ("menu::strategy_state::view.rename_opacity", 255),
         ],
     )?;
-    fixture.battle(
-        &mut artwork,
-        &mut world,
+    stage.battle(
         BattlePage::Editor(&menu, menu.tech_page()),
         100,
         (None, Some(&strategy)),
         None,
     )?;
     assert!(
-        artwork
+        stage
+            .art
             .layers
             .values()
-            .all(|layer| world.get::<RenderLayers>(layer.entity)
+            .all(|layer| stage.world.get::<RenderLayers>(layer.entity)
                 == Some(&RenderLayers::layer(crate::battle_view::LAYER)))
     );
     menu.start_at(Page::Tech);
     menu.character = 3;
     menu.at_save_point = true;
     menu.prime_page()?;
-    fixture.render(&mut artwork, &mut world, Some(&menu), 101, None)?;
-    let text = &artwork.layers[&(1, DrawRole::Text, FONT)];
+    stage.render(Some(&menu), 101, None)?;
+    let text = &stage.art.layers[&(1, DrawRole::Text, FONT)];
     assert!(text.visible);
     assert_eq!(
-        world
+        stage
+            .world
             .get::<GlobalTransform>(text.entity)
             .unwrap()
             .translation()
@@ -469,9 +465,9 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
         for page in [Page::Main, Page::Status, Page::WorldMap] {
             menu.start_at(page);
             menu.prime_page()?;
-            fixture.render(&mut artwork, &mut world, Some(&menu), 101, None)?;
+            stage.render(Some(&menu), 101, None)?;
             assert!(
-                artwork.layers.keys().all(|key| canvases.contains(key)),
+                stage.art.layers.keys().all(|key| canvases.contains(key)),
                 "unwarmed menu binding for {page:?}, window {window}"
             );
         }
@@ -479,56 +475,52 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
     let list = resonance_game::battle::command::ListFrame { rows: vec![] };
     let items = fixture.editor_frame(Page::Items, &[])?;
     let next = fixture.editor_frame(Page::Items, &[("menu::items_state::page_fade", 32)])?;
-    fixture.battle(
-        &mut artwork,
-        &mut world,
+    stage.battle(
         BattlePage::Items(&list, &fixture.data),
         101,
         (None, Some(&items)),
         Some((&next, 0.5)),
     )?;
-    let shade = &artwork.layers[&(0, DrawRole::Background, FONT)];
     let top = u16::from(fixture.party.settings.preferences.colors.shade_top[3]);
     let expected = f32::from(top + top * 223 / 255) / 510.;
-    assert!((shade.uploaded.as_ref().unwrap().0.colors[0][3] - expected).abs() < 1e-5);
+    assert!((stage.alpha(0, DrawRole::Background) - expected).abs() < 1e-5);
     assert!(
-        artwork
+        stage
+            .art
             .layers
             .range((2, DrawRole::Background, MaterialKey::Texture(0))..)
             .map(|(_, layer)| layer)
             .all(|layer| !layer.visible)
     );
-    let mut images = world.remove_resource::<Assets<Image>>().unwrap();
-    for image in artwork.drawn_images() {
+    let mut images = stage.world.remove_resource::<Assets<Image>>().unwrap();
+    for image in stage.art.drawn_images() {
         images.insert(image.id(), Image::default())?;
     }
     use std::sync::atomic::Ordering;
     let completion = |art: &MenuArtwork| art.draws.0.lock().unwrap().completed.clone();
-    let previous_completion = completion(&artwork);
+    let previous_completion = completion(&stage.art);
     previous_completion.store(true, Ordering::Release);
-    assert!(artwork.ready(&images));
-    fixture.render(&mut artwork, &mut world, None, 102, None)?;
-    assert!(artwork.layers.values().all(|layer| !layer.visible
-        && world.get::<Visibility>(layer.entity) == Some(&Visibility::Hidden)));
-    fixture.battle(
-        &mut artwork,
-        &mut world,
+    assert!(stage.art.ready(&images));
+    stage.render(None, 102, None)?;
+    assert!(stage.art.layers.values().all(|layer| !layer.visible
+        && stage.world.get::<Visibility>(layer.entity) == Some(&Visibility::Hidden)));
+    stage.battle(
         BattlePage::Items(&list, &fixture.data),
         103,
         (None, Some(&items)),
         None,
     )?;
     assert!(
-        !artwork.ready(&images),
+        !stage.art.ready(&images),
         "reopening must wait for its own drawing"
     );
     previous_completion.store(true, Ordering::Release);
     assert!(
-        !artwork.ready(&images),
+        !stage.art.ready(&images),
         "a late old callback must not admit the new visit"
     );
-    completion(&artwork).store(true, Ordering::Release);
-    assert!(artwork.ready(&images));
+    completion(&stage.art).store(true, Ordering::Release);
+    assert!(stage.art.ready(&images));
     Ok(())
 }
 
@@ -536,23 +528,18 @@ fn menu_submission_retires_layers_and_requires_a_new_draw() -> Result<()> {
 #[ignore = "requires cooked item/menu artwork; CPU drawing only"]
 fn battle_inventory_matches_stock_when_field_items_has_no_paint_task() -> Result<()> {
     use resonance_game::{battle::command, menu::script::External};
-    let layer = tempfile::tempdir()?;
-    resonance_content::library::init_mod(layer.path())?;
-    std::fs::create_dir_all(layer.path().join("menus/items"))?;
-    std::fs::write(
-        layer.path().join("menus/items/screen.jsonc"),
+    let layer = test_support::Mod::new()?;
+    layer.write(
+        "menus/items/screen.jsonc",
         r#"{"module":"field_items","access":"items"}"#,
     )?;
-    std::fs::create_dir_all(layer.path().join("scripts"))?;
-    std::fs::write(
-        layer.path().join("scripts/field_items.sym"),
-        "script menu; use game::paint; use menu::editor; pub task run(request: editor::Request) -> editor::Result {
+    layer.write("scripts/field_items.sym", "script menu; use game::paint; use menu::editor; pub task run(request: editor::Request) -> editor::Result {
             paint::frame(32.0, 32.0, 160.0, 64.0, false, false, paint::WindowStyle::Normal);
             await game::ui::next_tick();
             return editor::Result::Closed(0);
         }",
     )?;
-    let fixture = Fixture::load_with_mods(&[layer.path().to_owned()])?;
+    let fixture = layer.fixture()?;
     let items = resonance_content::menu_screen::Key::new(Page::Items.screen())?;
     assert!(!fixture.scripts.paints.contains_key(&items));
 
@@ -588,7 +575,7 @@ fn battle_inventory_matches_stock_when_field_items_has_no_paint_task() -> Result
     assert!(stock.batches.keys().any(|key| key.1 == DrawRole::Cursor));
     let mut actual = fixture.drawing(30);
     actual.plane = 0;
-    Canvas::new(&mut actual, frame).battle(page).run()?;
+    Canvas::new(&mut actual, frame, Owner::Battle(page)).run()?;
     assert!(actual.batches == stock.batches);
     Ok(())
 }
@@ -597,30 +584,28 @@ fn battle_inventory_matches_stock_when_field_items_has_no_paint_task() -> Result
 #[ignore = "requires locally cooked menus; CPU drawing only"]
 fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
     let fixture = Fixture::load()?;
-    let mut world = World::new();
-    let mut artwork = fixture.artwork(&mut world)?;
-    artwork.prepare_windows(crate::Resolution::default());
-    artwork.animation.trail.slots(0, [0, 0], 128);
+    let mut stage = fixture.battle_stage()?;
+    stage.art.animation.trail.slots(0, [0, 0], 128);
     let mut cursor = |page: BattlePage<'_>,
                       editor: &ScriptFrame,
                       fraction: Option<f32>,
                       tick|
      -> Result<Batch> {
-        fixture.battle(
-            &mut artwork,
-            &mut world,
+        stage.battle(
             page,
             tick,
             (None, Some(editor)),
             fraction.map(|a| (editor, a)),
         )?;
-        artwork
+        stage
+            .art
             .layers
             .iter()
             .find_map(|((_, role, _), layer)| {
                 (*role == DrawRole::Cursor
                     && layer.visible
-                    && world
+                    && stage
+                        .world
                         .get::<Visibility>(layer.entity)
                         .is_some_and(|v| *v != Visibility::Hidden))
                 .then(|| layer.uploaded.as_ref().unwrap().0.clone())
@@ -707,17 +692,13 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
         for key in ["confirm_discard", "discarded", "transformed"] {
             document.labels.as_object_mut().unwrap().remove(key);
         }
-        let layer = tempfile::tempdir()?;
-        resonance_content::library::init_mod(layer.path())?;
-        let path = layer
-            .path()
-            .join(resonance_content::menu_data::PRESENTATION_PATH);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec(&document)?)?;
-        let library = resonance_content::library::Library::open_paths(
-            &fixture.root,
-            &[layer.path().to_owned()],
+        let layer = test_support::Mod::new()?;
+        layer.write(
+            resonance_content::menu_data::PRESENTATION_PATH,
+            serde_json::to_vec(&document)?,
         )?;
+        let library =
+            resonance_content::library::Library::open_paths(&fixture.root, &[layer.path()])?;
         let diagnostics = Diagnostics::new(false);
         let mut snapshot = library.snapshot();
         resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
@@ -864,38 +845,44 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
         .image = "missing-unselected-gold-cursor.ktx2".into();
     document.images.get_mut("lloyd_portrait").unwrap().image =
         "missing-status-portrait.ktx2".into();
-    let mut world = World::new();
-    let mut artwork = fixture.artwork_with(&mut world, Some(&document))?;
-    let atlas = artwork.spec.textures[&MenuArt::ATLAS_TEXTURE].clone();
-    artwork.spec.textures.insert(usize::MAX, atlas);
+    let mut stage = fixture.stage_with(Some(&document))?;
+    let spec = &mut Arc::make_mut(&mut stage.art.sheets).spec;
+    let atlas = spec.textures[&MenuArt::ATLAS_TEXTURE].clone();
+    spec.textures.insert(usize::MAX, atlas);
     // Catalogue preparation rebuilds these slots from the item and recipe owners.
     for group in [Sprite::Recipes, Sprite::ItemImages] {
-        artwork.spec.sprites.rects.remove(&group);
+        spec.sprites.rects.remove(&group);
     }
-    artwork.spec.sprites.names.clear();
-    artwork.spec.sprites.number_colors.clear();
-    artwork.spec.sprites.bar_colors.clear();
+    spec.sprites.names.clear();
+    spec.sprites.number_colors.clear();
+    spec.sprites.bar_colors.clear();
     // Model completed uploads for healthy textures; unavailable optional images
     // must remain errors only for the page that actually selects them.
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()));
-    world.insert_resource(app.world().resource::<AssetServer>().clone());
-    world.init_resource::<Assets<Mesh>>();
-    for material in artwork
+    stage
+        .world
+        .insert_resource(app.world().resource::<AssetServer>().clone());
+    stage.world.init_resource::<Assets<Mesh>>();
+    for material in stage
+        .art
+        .sheets
         .materials
         .values()
         .filter(|material| !material.size.contains(&0))
     {
-        world
+        stage
+            .world
             .resource_mut::<Assets<Image>>()
             .insert(material.image.id(), Image::default())?;
-        world
+        stage
+            .world
             .resource_mut::<Assets<Image>>()
             .insert(material.sampling.id(), Image::default())?;
     }
     let resident = crate::field_ui::Resident::default();
-    assert!(artwork.warm_canvases(&resident, &mut world)?);
-    world.flush();
+    assert!(stage.art.warm_canvases(&resident, &mut stage.world)?);
+    stage.world.flush();
     assert!(
         resident
             .menu_canvas(
@@ -912,10 +899,10 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
     slots.prime_page()?;
     slots.take_command();
     slots.finish(None);
-    fixture.render(&mut artwork, &mut world, Some(&slots), 0, None)?;
-    assert!(!artwork.layers.is_empty());
+    stage.render(Some(&slots), 0, None)?;
+    assert!(!stage.art.layers.is_empty());
     let status = fixture.menu(Page::Status);
-    let draw = || artwork.begin_drawing(&fixture.font, &fixture.dialogue, None, 0);
+    let draw = || stage.art.begin_drawing(None, 0);
     assert!(draw()?.paint_menu_test(&status).is_err());
     let id = fixture.apple_gel()?;
     let items = inventory_menu(&fixture, &id)?;
@@ -943,21 +930,21 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
         let error = fixture.drawing(0).portrait(&member, [0., 0.]).unwrap_err();
         assert!(error.to_string().contains(missing));
     }
-    let window = artwork.spec.windows.get_mut(&1).unwrap();
+    let window = Arc::make_mut(&mut stage.art.sheets)
+        .spec
+        .windows
+        .get_mut(&1)
+        .unwrap();
     window.heading = Some(usize::MAX - 1);
     window.slices.as_mut().unwrap()[9] = usize::MAX - 1;
-    let mut frame = artwork.begin_drawing(&fixture.font, &fixture.dialogue, None, 0)?;
+    let mut frame = stage.art.begin_drawing(None, 0)?;
     frame.frame([16., 60., 200., 100.])?;
     assert!(frame.heading_mark([16., 16.], 32.).is_err());
     assert!(frame.framed([16., 60., 200., 100.], true).is_err());
-    artwork.spec.windows.clear();
-    fixture.render(&mut artwork, &mut world, None, 1, None)?;
-    assert!(artwork.layers.values().all(|layer| !layer.visible));
-    assert!(
-        artwork
-            .begin_drawing(&fixture.font, &fixture.dialogue, None, 1)
-            .is_err()
-    );
+    Arc::make_mut(&mut stage.art.sheets).spec.windows.clear();
+    stage.render(None, 1, None)?;
+    assert!(stage.art.layers.values().all(|layer| !layer.visible));
+    assert!(stage.art.begin_drawing(None, 1).is_err());
     Ok(())
 }
 
@@ -1130,19 +1117,14 @@ fn doll_badge_leaves_ailments_visible() -> Result<()> {
     use resonance_content::session::NARIKIRI_SLOT;
     let stock = Fixture::load()?;
     let levels = &stock.data.ex_skills.characters[&stock.party.members[0].character].levels;
-    let layer = tempfile::tempdir()?;
-    resonance_content::library::init_mod(layer.path())?;
+    let layer = test_support::Mod::new()?;
     let doll = resonance_content::items::Key::new("items/test-doll")?;
-    std::fs::create_dir_all(layer.path().join(doll.as_str()))?;
-    std::fs::write(
-        layer.path().join(doll.entry_path()),
-        doll_definition(levels).to_string(),
-    )?;
+    layer.write(doll.entry_path(), doll_definition(levels).to_string())?;
     let (pixels, broken) = doll_pixels()?;
     let (sheet, icon) = (DOLL_FACE, DOLL_ICON);
-    std::fs::write(layer.path().join(sheet), &pixels)?;
-    std::fs::write(layer.path().join(icon), &pixels)?;
-    let mut fixture = Fixture::load_with_mods(&[layer.path().to_owned()])?;
+    layer.write(sheet, &pixels)?;
+    layer.write(icon, &pixels)?;
+    let mut fixture = layer.fixture()?;
     // The EX owner is in formation slot zero but at roster index one.
     fixture.party.formation.swap(0, 1);
     fixture.party.items.insert(doll.clone(), 1);
@@ -1154,23 +1136,22 @@ fn doll_badge_leaves_ailments_visible() -> Result<()> {
     let (rect, slot) = fixture.art.sprites.doll_portraits[&doll];
     assert_eq!(rect, [0, 0, 64, 64]);
     assert_eq!(fixture.art.texture(slot)?.path, sheet);
-    let mut world = World::new();
     // The status page references the same file with different logical dimensions.
     let mut document: resonance_content::menu::document::Definition =
         fixture.files.json("ui/menu.jsonc")?;
     document.images.get_mut("lloyd_portrait").unwrap().image = sheet.into();
-    let mut artwork = fixture.artwork_with(&mut world, Some(&document))?;
+    let mut stage = fixture.stage_with(Some(&document))?;
     let status = MaterialKey::Texture(MenuArt::PORTRAIT_TEXTURES.start);
     let face = MaterialKey::Texture(slot);
     assert_ne!(
-        artwork.materials[&status].size,
-        artwork.materials[&face].size
+        stage.art.sheets.materials[&status].size,
+        stage.art.sheets.materials[&face].size
     );
     assert_eq!(
-        artwork.materials[&status].image,
-        artwork.materials[&face].image
+        stage.art.sheets.materials[&status].image,
+        stage.art.sheets.materials[&face].image
     );
-    let original = artwork.spec.clone();
+    let original = stage.art.sheets.spec.clone();
     let mut menu = fixture.menu(Page::ExSkills);
     menu.prime_page()?;
     // Audio only, broken localized face, then a repaired face at the same path.
@@ -1186,7 +1167,7 @@ fn doll_badge_leaves_ailments_visible() -> Result<()> {
             fixture.library(),
             &resonance_content::diagnostics::Diagnostics::default(),
             bevy::image::CompressedImageFormats::NONE,
-            Some(artwork.retained_images(&media)),
+            Some(stage.art.retained_images(&media)),
             |path| {
                 if damaged && path == sheet {
                     Ok(Arc::from(broken.as_slice()))
@@ -1203,31 +1184,31 @@ fn doll_badge_leaves_ailments_visible() -> Result<()> {
                 .collect::<Vec<_>>(),
             uploads
         );
-        artwork.change_language(
-            &mut world,
+        stage.art.change_language(
+            &mut stage.world,
             fixture.library(),
             art,
             images,
             (
                 &fixture.font,
-                &fixture.dialogue.cursor,
-                artwork.input_atlas.clone(),
+                &fixture.dialogue,
+                stage.art.sheets.input_atlas.clone(),
             ),
             &BTreeMap::new(),
         );
         if damaged {
-            assert!(!artwork.materials.contains_key(&status));
+            assert!(!stage.art.sheets.materials.contains_key(&status));
         } else {
             assert_eq!(
-                artwork.materials[&status].image,
-                artwork.materials[&face].image
+                stage.art.sheets.materials[&status].image,
+                stage.art.sheets.materials[&face].image
             );
         }
-        let active = artwork.spec.sprites.doll_portraits[&doll].1;
-        assert_eq!(artwork.spec.texture(active)?.path, selected);
-        let image = &artwork.materials[&MaterialKey::Texture(active)].image;
-        assert!(world.resource::<Assets<Image>>().contains(image));
-        fixture.art.clone_from(&artwork.spec);
+        let active = stage.art.sheets.spec.sprites.doll_portraits[&doll].1;
+        assert_eq!(stage.art.sheets.spec.texture(active)?.path, selected);
+        let image = &stage.art.sheets.materials[&MaterialKey::Texture(active)].image;
+        assert!(stage.world.resource::<Assets<Image>>().contains(image));
+        fixture.art.clone_from(&stage.art.sheets.spec);
         let key = (1, DrawRole::PortraitBadge, MaterialKey::Texture(active));
         let ex = fixture.paint(&menu)?;
         let full = &ex.batches[&key];

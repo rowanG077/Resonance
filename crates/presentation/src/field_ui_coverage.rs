@@ -1,8 +1,8 @@
 //! Pixel coverage for translucent sliced frames, independent of scene depth.
-use super::Batch;
+use super::{Batch, layer};
 use anyhow::{Result, ensure};
-use bevy::{prelude::*, render::render_resource::ShaderType};
 use resonance_content::font::DialogueArt;
+use std::sync::Arc;
 
 #[cfg(test)]
 #[path = "field_ui_coverage_gpu_tests.rs"]
@@ -10,69 +10,84 @@ mod gpu_tests;
 
 const LIMIT: usize = 64;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, ShaderType)]
-pub(super) struct Quad {
-    rect: Vec4,
-    uv: Vec4,
-    // Atlas index and the vertex alpha after the window's opening opacity.
-    properties: Vec4,
+// WGSL uniform layout: vec4<u32> count followed by 64 three-vec4 quads.
+const HEADER: usize = size_of::<[u32; 4]>();
+const _: () = assert!(size_of::<Quad>() == 48);
+impl super::Surface {
+    pub(crate) const COVERAGE_BYTES: usize = HEADER + LIMIT * size_of::<Quad>();
+
+    pub(crate) fn native_coverage(&self, bytes: &mut Vec<u8>) -> bool {
+        let quads = self.coverage.active();
+        if quads.is_empty() {
+            return false;
+        }
+        let end = bytes.len() + Self::COVERAGE_BYTES;
+        bytes.extend_from_slice(bytemuck::bytes_of(&[quads.len() as u32, 0, 0, 0]));
+        bytes.extend_from_slice(bytemuck::cast_slice(quads));
+        bytes.resize(end, 0);
+        true
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, ShaderType)]
-pub(super) struct Coverage {
-    count: UVec4,
-    quads: [Quad; LIMIT],
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct Quad {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    // Atlas index and the vertex alpha after the window's opening opacity.
+    properties: [f32; 4],
 }
-impl Default for Coverage {
-    fn default() -> Self {
-        Self {
-            count: UVec4::ZERO,
-            quads: [Quad::default(); LIMIT],
-        }
+
+/// Each window owns one quad list. Its layers only need different prefix lengths.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Coverage {
+    count: usize,
+    quads: Arc<[Quad]>,
+}
+impl PartialEq for Coverage {
+    fn eq(&self, other: &Self) -> bool {
+        self.active() == other.active()
     }
 }
 impl Coverage {
-    /// Whether any quad can discard fragments.
-    pub(super) fn is_active(&self) -> bool {
-        self.count.x != 0
+    fn active(&self) -> &[Quad] {
+        &self.quads[..self.count]
     }
-    pub(super) fn frame(batch: &Batch, art: &DialogueArt, opening: bool) -> Result<Self> {
-        let mut result = Self::default();
-        result.append(batch, art, 0, opening)?;
-        Ok(result)
-    }
-    pub(super) fn with_color(
-        &self,
-        batch: &Batch,
+
+    /// One front-to-back pass. Each sliced layer masks the ones below it.
+    /// Record prefix lengths so inactive layers need no copies of the quad table.
+    pub(super) fn masks(
+        batches: &[Batch; layer::TEXTURES.len()],
         art: &DialogueArt,
         opening: bool,
-    ) -> Result<Self> {
-        let mut result = self.clone();
-        result.append(batch, art, 1, opening)?;
-        Ok(result)
+    ) -> Result<impl Fn(usize) -> Self + use<>> {
+        let mut all = Vec::new();
+        let mut counts = [0; layer::TOP_FRAME];
+        for i in (layer::BEVEL..=layer::TOP_FRAME).rev() {
+            // The bevel occludes the backing with solid pixels, independent
+            // of the window's chosen fill pattern.
+            let atlas = if i == layer::BEVEL {
+                2
+            } else {
+                layer::TEXTURES[i]
+            };
+            Self::append(&mut all, &batches[i], art, atlas, opening)?;
+            counts[i - 1] = all.len();
+        }
+        let quads: Arc<[Quad]> = all.into();
+        Ok(
+            move |index| match counts.get(index).copied().unwrap_or_default() {
+                0 => Self::default(),
+                count => Self {
+                    count,
+                    quads: quads.clone(),
+                },
+            },
+        )
     }
-    pub(super) fn with_frame(
-        &self,
-        batch: &Batch,
-        art: &DialogueArt,
-        opening: bool,
-    ) -> Result<Self> {
-        let mut result = self.clone();
-        result.append(batch, art, 0, opening)?;
-        Ok(result)
-    }
-    pub(super) fn with_solid(
-        &self,
-        batch: &Batch,
-        art: &DialogueArt,
-        opening: bool,
-    ) -> Result<Self> {
-        let mut result = self.clone();
-        result.append(batch, art, 2, opening)?;
-        Ok(result)
-    }
+
     fn append(
-        &mut self,
+        quads: &mut Vec<Quad>,
         batch: &Batch,
         art: &DialogueArt,
         atlas: usize,
@@ -85,8 +100,10 @@ impl Coverage {
             if a[0] == b[0] || a[1] == b[1] {
                 continue;
             }
-            let count = self.count.x as usize;
-            ensure!(count < LIMIT, "dialogue frame exceeds coverage budget");
+            ensure!(
+                quads.len() < LIMIT,
+                "dialogue frame exceeds coverage budget"
+            );
             let uv0 = batch.uv[first];
             let uv1 = batch.uv[first + 2];
             let alpha = batch.colors[first][3];
@@ -96,22 +113,21 @@ impl Coverage {
                 alpha
             };
             let [sx, sy] = art.layout.scale;
-            self.quads[count] = Quad {
-                rect: Vec4::new(
+            quads.push(Quad {
+                rect: [
                     a[0] * sx + 320.,
                     240. - a[1] * sy,
                     b[0] * sx + 320.,
                     240. - b[1] * sy,
-                ),
-                uv: Vec4::new(
+                ],
+                uv: [
                     uv0[0] / texture.width as f32,
                     uv0[1] / texture.height as f32,
                     uv1[0] / texture.width as f32,
                     uv1[1] / texture.height as f32,
-                ),
-                properties: Vec4::new(atlas as f32, alpha, 0., 0.),
-            };
-            self.count.x += 1;
+                ],
+                properties: [atlas as f32, alpha, 0., 0.],
+            });
         }
         Ok(())
     }

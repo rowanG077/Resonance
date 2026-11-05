@@ -17,6 +17,35 @@ struct ActorColors {
     pulse: Option<([u8; 3], u8)>,
 }
 
+fn can_flash(actor: &Actor) -> bool {
+    !actor.conditions.effective().intersects(PHYSICAL_AILMENTS)
+}
+
+impl ActorColors {
+    fn advance(&mut self, actor: &Actor, base: [u8; 4], hit_stop: bool) {
+        // Pulses keep advancing through a local hit stop. Flashes hold their color.
+        if let Some(pulse) = self.pending_pulse.take() {
+            self.pulse = Some(pulse);
+        } else if let Some((_, remaining)) = &mut self.pulse {
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.pulse = None;
+            }
+        }
+        if hit_stop {
+            return;
+        }
+        if !can_flash(actor) {
+            self.flash = None;
+        } else if let Some(color) = &mut self.flash {
+            fade_color(color, base);
+            if color[..] == base[..3] {
+                self.flash = None;
+            }
+        }
+    }
+}
+
 impl Appearance {
     pub fn advance(
         &mut self,
@@ -28,44 +57,23 @@ impl Appearance {
         let combat = frame.recognized_result.is_none() && frame.outcome.is_none();
         self.colors
             .resize(frame.actors.len(), ActorColors::default());
-        if !paused {
-            for model in &frame.models {
-                let index = model.actor.index();
-                let actor = &frame.actors[index];
-                if actor.time_stop != 0 {
-                    continue;
-                }
-                let colors = &mut self.colors[index];
-                if let Some((_, remaining)) = &mut colors.pulse {
-                    *remaining -= 1;
-                    if *remaining == 0 {
-                        colors.pulse = None;
-                    }
-                }
-                if let Some(pulse) = colors.pending_pulse.take() {
-                    colors.pulse = Some(pulse);
-                }
-                if frame.paused_actors.contains(&model.actor) {
-                    continue;
-                }
-                let base = body_tint(actor, model.tint, actor_ticks.get(index).copied());
-                let flash = &mut colors.flash;
-                if actor.conditions.effective().intersects(PHYSICAL_AILMENTS) {
-                    *flash = None;
-                    continue;
-                }
-                if let Some(color) = flash {
-                    fade_color(color, base);
-                    if color[..] == base[..3] {
-                        *flash = None;
-                    }
-                }
+        // The base tint is shared by deferred cues, ongoing fades and the final draw.
+        for model in &mut frame.models {
+            let index = model.actor.index();
+            let actor = &frame.actors[index];
+            model.tint = body_tint(actor, model.tint, actor_ticks.get(index).copied());
+            if !paused && actor.time_stop == 0 {
+                self.colors[index].advance(
+                    actor,
+                    model.tint,
+                    frame.paused_actors.contains(&model.actor),
+                );
             }
         }
         for (colors, actor) in self.colors.iter_mut().zip(&frame.actors) {
             if let Some(color) = colors.pending_flash.take()
                 && combat
-                && !actor.conditions.effective().intersects(PHYSICAL_AILMENTS)
+                && can_flash(actor)
             {
                 colors.flash = Some(color);
             }
@@ -73,12 +81,7 @@ impl Appearance {
         if combat {
             for cue in &frame.cues {
                 match *cue {
-                    Cue::ActorFlash { actor, color }
-                        if !frame.actors[actor.index()]
-                            .conditions
-                            .effective()
-                            .intersects(PHYSICAL_AILMENTS) =>
-                    {
+                    Cue::ActorFlash { actor, color } if can_flash(&frame.actors[actor.index()]) => {
                         self.colors[actor.index()].flash = Some(color);
                         self.colors[actor.index()].pending_flash = None;
                     }
@@ -91,14 +94,7 @@ impl Appearance {
                             && let Some(model) =
                                 frame.models.iter().find(|model| model.actor == actor)
                         {
-                            fade_color(
-                                &mut color,
-                                body_tint(
-                                    &frame.actors[actor.index()],
-                                    model.tint,
-                                    actor_ticks.get(actor.index()).copied(),
-                                ),
-                            );
+                            fade_color(&mut color, model.tint);
                         }
                         self.colors[actor.index()].pending_flash = Some(color);
                     }
@@ -126,27 +122,27 @@ impl Appearance {
             }
         }
         let selector = frame.target_selector.map(|actor| actor.index());
-        let selected = combat
-            .then(|| {
-                selector
-                    .or_else(|| {
-                        frame
-                            .actors
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, actor)| {
-                                actor.side == Side::Party && actor.control != Control::Auto
-                            })
-                            .min_by_key(|(_, actor)| actor.control_slot.index())
-                            .map(|(index, _)| index)
-                    })
-                    .and_then(|index| frame.targets[index])
-            })
-            .flatten();
+        let selected = if combat {
+            selector
+                .or_else(|| {
+                    frame
+                        .actors
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, actor)| {
+                            actor.side == Side::Party && actor.control != Control::Auto
+                        })
+                        .min_by_key(|(_, actor)| actor.control_slot.index())
+                        .map(|(index, _)| index)
+                })
+                .and_then(|index| frame.targets[index])
+        } else {
+            None
+        };
         for model in &mut frame.models {
             let index = model.actor.index();
             let actor = &frame.actors[index];
-            let mut tint = body_tint(actor, model.tint, actor_ticks.get(index).copied());
+            let mut tint = model.tint;
             let material = if actor.time_stop != 0
                 || actor.conditions.effective().contains(Condition::Petrified)
             {
@@ -240,43 +236,17 @@ mod tests {
         frame.models = ids
             .iter()
             .map(|&actor| ModelFrame {
-                actor,
-                visible: true,
-                depth_write: true,
                 tint: [0; 4],
-                material: ModelMaterial::Normal,
-                texture_layers: [0; 4],
-                texture_tick: 0,
-                light: None,
-                shadow: None,
                 resource: resonance_battle::ResourceId(0),
-                clip: 0,
-                frame: 0.,
                 blend_weight: 0.,
-                root_translation: [0.; 3],
                 world: [[0.; 4]; 4],
                 particle_world: [[0.; 4]; 4],
-                sole_points: None,
-                sole_lift: 0.,
-                grounded_host: None,
-                bones: Default::default(),
+                ..crate::battle::fixtures::model(actor)
             })
             .collect();
         frame.weapons.push(WeaponFrame {
-            normal_draw_override: None,
-            attachment: None,
-            texture: None,
-            owner: ids[0],
-            slot: Some(resonance_battle::WeaponSlot(0)),
-            visible: true,
-            tint: [0; 4],
-            material: ModelMaterial::Normal,
             resource: resonance_battle::ResourceId(1),
-            clip: None,
-            frame: 0.,
-            world: [[0.; 4]; 4],
-            bones: Default::default(),
-            links: vec![],
+            ..crate::battle::fixtures::weapon(ids[0])
         });
         frame.targets[0] = Some(ids[1]);
         frame.actors[1].conditions =

@@ -1,5 +1,6 @@
 //! Restore the captured-mesh regression against native draw compilation and encoding.
 use super::*;
+use crate::test_support::gpu;
 use bevy::{
     asset::RenderAssetUsages,
     camera::{RenderTarget, visibility::NoFrustumCulling},
@@ -17,56 +18,36 @@ fn fragment(@builtin(position) position:vec4<f32>,@builtin(sample_index) sample:
 }
 "#;
 
+fn assert_steady(app: &mut App, vertices: usize) {
+    for _ in 0..4 {
+        app.update();
+    }
+    let stats = gpu::drawn(app).geometry;
+    assert_eq!(stats.surface_vertices, vertices);
+    assert_eq!(stats.surface_copied_vertices, 0);
+    assert_eq!(stats.surface_upload_bytes, 0);
+}
+
 #[test]
 #[ignore = "requires a GPU; checks native captured-mesh depth, culling, and masked battle samples"]
 fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()> {
     use crate::anti_aliasing::{AntiAliasingCapabilities, AntiAliasingSettings};
-    let mut app = App::new();
-    app.add_plugins(crate::test_support::render_plugins_with_features(
-        wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-    ));
-    let scene = super::tests::image(&mut app, 12);
-    let output = super::tests::image(&mut app, 12);
+    let mut app = gpu::app(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let scene = gpu::scene(&mut app, 12, 12);
+    let output = gpu::target(&mut app, 12, 12);
     app.world_mut()
         .resource_mut::<Assets<Image>>()
         .get_mut(&output)
         .unwrap()
         .texture_descriptor
         .usage |= TextureUsages::COPY_SRC;
-    crate::test_support::native_scene(&mut app, scene.clone());
     crate::gpu_prepare::install(&mut app);
-    let white = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_fill(
-            Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            &[255; 4],
-            TextureFormat::Rgba8Unorm,
-            RenderAssetUsages::default(),
-        ));
+    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
     // Sample the corner of one opaque mask surrounded by transparent pages.
     // Every bilinear tap must stay inside the selected texel.
     let mut pixels = vec![0; 4 * 3 * 4];
     pixels[(4 + 2) * 4 + 3] = 255;
-    let sheet = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new(
-            Extent3d {
-                width: 4,
-                height: 3,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            pixels,
-            TextureFormat::Rgba8Unorm,
-            RenderAssetUsages::default(),
-        ));
+    let sheet = gpu::rgba(&mut app, 4, 3, pixels);
     let shader = app
         .world_mut()
         .resource_mut::<Assets<Shader>>()
@@ -108,15 +89,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
         RenderTarget::Image(scene.into()),
     ));
     crate::test_support::finish_app(&mut app)?;
-    crate::test_support::render_until(&mut app, "capture layouts did not prewarm", |_| {
-        preparation
-            .0
-            .lock()
-            .unwrap()
-            .completed
-            .load(std::sync::atomic::Ordering::Acquire)
-    })?;
-    let warmed = preparation.0.lock().unwrap().pipelines.clone();
+    let warmed = gpu::warm(&mut app, &preparation, "capture layouts did not prewarm")?;
     assert_eq!(warmed.len(), 2);
     // No draw entity existed during preparation. Its first use, including
     // after an AA change, must select one of those completed pipelines.
@@ -219,7 +192,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                     .entity_mut(entity)
                     .remove::<crate::materials::GeometryData>();
             }
-            crate::test_support::render_until(
+            gpu::render_until(
                 &mut app,
                 "scene-sample test pipelines did not prepare",
                 |app| {
@@ -344,30 +317,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                         },
                     );
                 }
-                let readback = device.create_buffer(&BufferDescriptor {
-                    label: None,
-                    size: 256 * u64::from(size.height),
-                    usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                encoder.copy_texture_to_buffer(
-                    images.get(&output).unwrap().texture.as_image_copy(),
-                    TexelCopyBufferInfo {
-                        buffer: &readback,
-                        layout: TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(256),
-                            rows_per_image: None,
-                        },
-                    },
-                    size,
-                );
-                queue.submit([encoder.finish()]);
-                readback
-                    .slice(..)
-                    .map_async(MapMode::Read, |result| result.unwrap());
-                device.poll(wgpu::PollType::wait_indefinitely())?;
-                Ok(readback.slice(..).get_mapped_range()?.to_vec())
+                gpu::read_rows(world, encoder, &images.get(&output).unwrap().texture)
             };
             let pixels = capture(&app)?;
             let culled = reversed && !masked;
@@ -396,13 +346,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 // Both reusable CPU frames and the GPU stream must stay current.
                 // Use real draws and pixel readback through edits and visibility,
                 // with the upload counters guarding the steady-frame cost.
-                for _ in 0..4 {
-                    app.update();
-                }
-                let stats = app.sub_app(RenderApp).world().resource::<Drawn>().geometry;
-                assert_eq!(stats.surface_vertices, 6);
-                assert_eq!(stats.surface_copied_vertices, 0);
-                assert_eq!(stats.surface_upload_bytes, 0);
+                assert_steady(&mut app, 6);
                 let geometry = app
                     .world()
                     .get::<crate::materials::GeometryData>(entity)
@@ -415,70 +359,31 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                     color: [1.; 4],
                 };
                 geometry.replace(std::iter::repeat_n(vertex([2., 2., 0.5]), 6));
-                crate::test_support::render_until(
-                    &mut app,
-                    "edited stream was not uploaded",
-                    |app| {
-                        app.sub_app(RenderApp)
-                            .world()
-                            .resource::<Drawn>()
-                            .geometry
-                            .surface_upload_bytes
-                            == 6 * 64
-                    },
-                )?;
+                gpu::render_until(&mut app, "edited stream was not uploaded", |app| {
+                    gpu::drawn(app).geometry.surface_upload_bytes == 6 * 64
+                })?;
                 let changed = capture(&app)?;
                 assert_eq!(&changed[4 * 256 + 10 * 4..4 * 256 + 10 * 4 + 4], &[255; 4]);
                 app.world_mut()
                     .entity_mut(entity)
                     .insert(Visibility::Hidden);
-                crate::test_support::render_until(
-                    &mut app,
-                    "hidden stream remained visible",
-                    |app| {
-                        app.sub_app(RenderApp)
-                            .world()
-                            .resource::<Drawn>()
-                            .draws
-                            .is_empty()
-                    },
-                )?;
-                assert_eq!(
-                    app.sub_app(RenderApp)
-                        .world()
-                        .resource::<Drawn>()
-                        .geometry
-                        .surface_vertices,
-                    0
-                );
+                gpu::render_until(&mut app, "hidden stream remained visible", |app| {
+                    gpu::drawn(app).draws.is_empty()
+                })?;
+                assert_eq!(gpu::drawn(&app).geometry.surface_vertices, 0);
                 geometry.replace(positions.into_iter().map(vertex));
                 app.world_mut()
                     .entity_mut(entity)
                     .insert(Visibility::Inherited);
-                crate::test_support::render_until(
-                    &mut app,
-                    "restored stream was not uploaded",
-                    |app| {
-                        app.sub_app(RenderApp)
-                            .world()
-                            .resource::<Drawn>()
-                            .geometry
-                            .surface_upload_bytes
-                            == 3 * 64
-                    },
-                )?;
+                gpu::render_until(&mut app, "restored stream was not uploaded", |app| {
+                    gpu::drawn(app).geometry.surface_upload_bytes == 3 * 64
+                })?;
                 let restored = capture(&app)?;
                 assert_eq!(
                     &restored[4 * 256 + 10 * 4..4 * 256 + 10 * 4 + 4],
                     &[0, 0, 0, 255]
                 );
-                for _ in 0..4 {
-                    app.update();
-                }
-                let stats = app.sub_app(RenderApp).world().resource::<Drawn>().geometry;
-                assert_eq!(stats.surface_vertices, 3);
-                assert_eq!(stats.surface_copied_vertices, 0);
-                assert_eq!(stats.surface_upload_bytes, 0);
+                assert_steady(&mut app, 3);
             }
         }
     }

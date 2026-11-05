@@ -1,5 +1,5 @@
 //! Shared block controls; room scripts retain ownership of puzzle responses.
-use super::{FieldInput, navigation::WalkMesh};
+use super::{FieldInput, movement, navigation::WalkMesh};
 use anyhow::{Context, Result};
 use resonance_content::field::ServiceMotion;
 use resonance_events::input::Button;
@@ -15,8 +15,6 @@ const BLEND_UPDATES: u32 = 2;
 const HOLD_CLIP: u16 = ServiceMotion::HoldBlock as u16;
 #[cfg(test)]
 const PUSH_CLIP: u16 = ServiceMotion::PushBlock as u16;
-#[cfg(test)]
-const PULL_CLIP: u16 = ServiceMotion::PullBlock as u16;
 
 #[derive(Clone, Copy)]
 enum Direction {
@@ -100,7 +98,7 @@ impl Blocks {
             world.actors.get(id).is_some_and(|block| {
                 // Visibility only controls drawing; radar-hidden blocks still
                 // accept the same grab controls as visible blocks.
-                block.pushable && super::within_interaction_reach(player, block)
+                block.pushable && super::interaction_distance(player, block).is_some()
             })
         })
     }
@@ -134,16 +132,11 @@ impl Blocks {
                 .resources()
                 .actor_model(player)
                 .context("block player model is not prepared")?;
+            let motion = |kind| model.service_animation(kind, 0).map_err(anyhow::Error::msg);
             let motions = [
-                model
-                    .service_animation(ServiceMotion::HoldBlock, 0)
-                    .map_err(anyhow::Error::msg)?,
-                model
-                    .service_animation(ServiceMotion::PushBlock, 0)
-                    .map_err(anyhow::Error::msg)?,
-                model
-                    .service_animation(ServiceMotion::PullBlock, 0)
-                    .map_err(anyhow::Error::msg)?,
+                motion(ServiceMotion::HoldBlock)?,
+                motion(ServiceMotion::PushBlock)?,
+                motion(ServiceMotion::PullBlock)?,
             ];
             let world = &mut events.world;
             let block = &world.actors[&id];
@@ -218,15 +211,8 @@ impl Blocks {
         world.input_enabled = false;
         let mut motion = 0;
         if let Some(mesh) = holding_mesh {
-            let forward = world.field_camera.as_ref().map_or([0., 1.], |c| {
-                [c.target[0] - c.position[0], c.target[1] - c.position[1]]
-            });
-            let forward = Direction::nearest(forward).vector();
-            let stick = input.direction;
-            let intent = [
-                forward[1] * stick[0] + forward[0] * stick[1],
-                -forward[0] * stick[0] + forward[1] * stick[1],
-            ];
+            let forward = Direction::nearest(movement::camera_forward(world)).vector();
+            let intent = movement::rotate_stick(forward, input.direction);
             let direction = grip.facing.vector();
             let along = intent[0] * direction[0] + intent[1] * direction[1];
             let movement = if along > STICK_THRESHOLD {
@@ -303,265 +289,239 @@ impl Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::field::{
-        CollisionGroup, FIELD_SERVICE_MOTION_RESOURCE_BASE, ModelCollision,
+    use crate::field::{
+        FieldSession,
+        tests::{empty_program, flat_floor, press, session, timeline, triangle_floor},
     };
-    use resonance_events::{Actor, ActorRole, AnimationClip, ModelResource, ResourceLibrary};
+    use resonance_content::field::{FIELD_SERVICE_MOTION_RESOURCE_BASE, ModelCollision};
+    use resonance_content::test_support::{cuboid, solid_box};
+    use resonance_events::{
+        Actor, ActorRole, AnimationClip, ModelResource, ResourceLibrary, animation::AnimationSource,
+    };
     use std::sync::Arc;
 
-    fn room() -> (EventRuntime, WalkMesh, Blocks) {
+    const PUSH: [f32; 2] = [0., -1.];
+    const PULL: [f32; 2] = [0., 1.];
+
+    fn room() -> FieldSession {
         room_with_model_source(false)
     }
-    fn room_with_model_source(own: bool) -> (EventRuntime, WalkMesh, Blocks) {
+    fn room_with_model_source(own: bool) -> FieldSession {
         let mut resources = ResourceLibrary::default();
-        resources.animations.insert(
-            FIELD_SERVICE_MOTION_RESOURCE_BASE + 1,
-            [HOLD_CLIP, PUSH_CLIP, PULL_CLIP]
-                .into_iter()
-                .map(|slot| {
-                    (
-                        slot,
-                        AnimationClip {
-                            duration_ticks: 60,
-                            attachments: None,
-                        },
-                    )
-                })
-                .collect(),
-        );
-        resources.models.insert(
-            0,
-            ModelResource {
-                key: Some(
-                    resonance_content::field::document::ModelKey::new("models/field/room-player")
-                        .unwrap(),
-                ),
-                service_motions: [
-                    ServiceMotion::HoldBlock,
-                    ServiceMotion::PushBlock,
-                    ServiceMotion::PullBlock,
-                ]
-                .into_iter()
-                .map(|role| {
-                    let mut binding = Animation::new(
-                        if own {
-                            0
-                        } else {
-                            FIELD_SERVICE_MOTION_RESOURCE_BASE + 1
-                        },
-                        role as u16 + if own { 100 } else { 0 },
-                        60,
-                        0,
-                    );
-                    binding.source = if own {
-                        resonance_events::animation::AnimationSource::Model
-                    } else {
-                        resonance_events::animation::AnimationSource::Resource
-                    };
-                    (role, binding)
-                })
-                .collect(),
-                clips: [HOLD_CLIP, PUSH_CLIP, PULL_CLIP]
-                    .into_iter()
-                    .map(|slot| {
-                        (
-                            slot + 100,
-                            AnimationClip {
-                                duration_ticks: 60,
-                                attachments: None,
-                            },
-                        )
-                    })
-                    .collect(),
-                ..Default::default()
-            },
-        );
-        let program =
-            symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap();
-        let mut events = EventRuntime::new(Arc::new(program), Arc::new(resources)).unwrap();
+        let mut model = ModelResource {
+            key: Some(
+                resonance_content::field::document::ModelKey::new("models/field/room-player")
+                    .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let bank = FIELD_SERVICE_MOTION_RESOURCE_BASE + 1;
+        let clips = resources.animations.entry(bank).or_default();
+        for role in [
+            ServiceMotion::HoldBlock,
+            ServiceMotion::PushBlock,
+            ServiceMotion::PullBlock,
+        ] {
+            let slot = role as u16;
+            let clip = AnimationClip {
+                duration_ticks: 60,
+                attachments: None,
+            };
+            clips.insert(slot, clip.clone());
+            model.clips.insert(slot + 100, clip);
+            let mut binding = if own {
+                Animation::new(0, slot + 100, 60, 0)
+            } else {
+                Animation::new(bank, slot, 60, 0)
+            };
+            binding.source = if own {
+                AnimationSource::Model
+            } else {
+                AnimationSource::Resource
+            };
+            model.service_motions.insert(role, binding);
+        }
+        resources.models.insert(0, model);
+        let mut events = EventRuntime::new(empty_program(), Arc::new(resources)).unwrap();
         events.world.controlled_actor = 1;
         events.world.input_enabled = true;
         events.world.insert_actor(1, Actor::new(0, [0., 120., 0.]));
         let mut block = Actor::new(2, [0.; 3]);
         block.pushable = true;
         block.radius = 50.;
-        let cube = resonance_content::test_support::cuboid([-75., -75., 0.], [75., 75., CELL]);
+        let cube = cuboid([-75., -75., 0.], [75., 75., CELL]);
         block.model_collision = Some(Arc::new(ModelCollision {
             floors: vec![cube.clone()],
             solids: vec![cube],
         }));
         events.world.insert_actor(2, block);
-        (events, floor(1000.), Blocks::default())
+        let mut room = session(events);
+        room.walkmesh = floor(1000.);
+        room
     }
     fn floor(edge: f32) -> WalkMesh {
-        WalkMesh::new(&[CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [-1000., -1000., 0.],
-                [1000., -1000., 0.],
-                [1000., edge, 0.],
-                [-1000., edge, 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        }])
-        .unwrap()
+        WalkMesh::new(&[flat_floor(0, [-1000., 1000.], [-1000., edge], 0.)]).unwrap()
     }
-    fn step(events: &mut EventRuntime, mesh: &WalkMesh, blocks: &mut Blocks, input: FieldInput) {
-        events
-            .world
-            .input
-            .sample(input.held_buttons, input.pressed_buttons);
-        blocks.step(events, mesh, input).unwrap();
-        events.step().unwrap();
+    // A block update samples input, applies the grip, then runs the room event.
+    // Settling is explicit because several cases interrupt a cell mid-move.
+    impl FieldSession {
+        #[track_caller]
+        fn block_step(&mut self, input: FieldInput) -> Result<()> {
+            self.events
+                .world
+                .input
+                .sample(input.held_buttons, input.pressed_buttons);
+            self.blocks.step(&mut self.events, &self.walkmesh, input)?;
+            self.events.step()
+        }
+
+        #[track_caller]
+        fn grab(&mut self) {
+            self.block_step(press(Button::Accept)).unwrap();
+        }
+
+        #[track_caller]
+        fn hold_cell(&mut self, direction: [f32; 2]) {
+            timeline! { MOVE_UPDATES, self.block_step(held(direction)); }
+        }
+
+        #[track_caller]
+        fn push(&mut self, expected: [f32; 3]) {
+            self.grab();
+            self.hold_cell(PUSH);
+            assert_eq!(self.actor(2).position, expected);
+        }
+
+        fn neighbor(&mut self, position: [f32; 3], pushable: bool) -> &mut Actor {
+            let mut other = self.actor(2).clone();
+            other.position = position;
+            other.pushable = pushable;
+            self.events.world.insert_actor(3, other);
+            self.actor_mut(3)
+        }
+
+        fn wall(&mut self, id: i32, low: [f32; 3], high: [f32; 3]) {
+            let mut wall = Actor::new(id as u32, [0.; 3]);
+            wall.model_collision = Some(solid_box(low, high));
+            self.events.world.insert_actor(id, wall);
+        }
+
+        fn settle(&mut self) {
+            self.blocks.settle(&mut self.events.world, &self.walkmesh);
+        }
     }
+
     fn held(direction: [f32; 2]) -> FieldInput {
         FieldInput {
-            held_buttons: [Button::Accept].into_iter().collect(),
+            held_buttons: [Button::Accept].into(),
             direction,
             ..Default::default()
         }
     }
-    fn grab(events: &mut EventRuntime, mesh: &WalkMesh, blocks: &mut Blocks) {
-        step(
-            events,
-            mesh,
-            blocks,
-            FieldInput {
-                pressed_buttons: [Button::Accept].into(),
-                ..Default::default()
-            },
-        );
-    }
-    fn hold_cell(
-        events: &mut EventRuntime,
-        mesh: &WalkMesh,
-        blocks: &mut Blocks,
-        direction: [f32; 2],
-    ) {
-        for _ in 0..MOVE_UPDATES {
-            step(events, mesh, blocks, held(direction));
-        }
-    }
     #[test]
     fn anchored_followers_stay_centred_while_pushing_and_releasing_blocks() {
-        for direction in [[0., -1.], [0., 1.]] {
-            let (mut events, mesh, mut blocks) = room();
+        for direction in [PUSH, PULL] {
+            let mut room = room();
             let mut follower = Actor::new(3, [50., 100., 0.]);
             follower.autonomy = Some(resonance_events::Autonomy::new(
                 resonance_events::Behavior::AnchoredToPlayer,
                 0.,
                 follower.position,
             ));
-            events.world.insert_actor(3, follower);
-            grab(&mut events, &mesh, &mut blocks);
-            assert_eq!(events.world.grabbed_block, Some(2));
-            assert_eq!(
-                events.world.actors[&3].position,
-                events.world.actors[&1].position
-            );
-            let start = events.world.actors[&1].position;
-            for _ in 0..MOVE_UPDATES {
-                step(&mut events, &mesh, &mut blocks, held(direction));
-                assert_eq!(
-                    events.world.actors[&3].position,
-                    events.world.actors[&1].position
-                );
+            room.events.world.insert_actor(3, follower);
+            room.grab();
+            assert_eq!(room.events.world.grabbed_block, Some(2));
+            assert_eq!(room.actor(3).position, room.actor(1).position);
+            let start = room.actor(1).position;
+            timeline! {
+                MOVE_UPDATES, room.block_step(held(direction)),
+                    each [room.actor(3).position => room.actor(1).position]
+                    => [room.actor(1).position != start];
+                1, room.block_step(FieldInput::default()) => [
+                    room.events.world.grabbed_block => None,
+                    room.actor(3).position => room.actor(1).position,
+                ];
             }
-            assert_ne!(events.world.actors[&1].position, start);
-            step(&mut events, &mesh, &mut blocks, FieldInput::default());
-            assert_eq!(events.world.grabbed_block, None);
-            assert_eq!(
-                events.world.actors[&3].position,
-                events.world.actors[&1].position
-            );
         }
     }
 
     #[test]
     fn pushing_and_pulling_select_the_declared_motion_bindings() {
         for (own, direction, slot, displacement) in [
-            (false, [0., -1.], 36, -150.),
-            (false, [0., 1.], 40, 150.),
-            (true, [0., -1.], 136, -150.),
-            (true, [0., 1.], 140, 150.),
+            (false, PUSH, 36, -150.),
+            (false, PULL, 40, 150.),
+            (true, PUSH, 136, -150.),
+            (true, PULL, 140, 150.),
         ] {
-            let (mut events, mesh, mut blocks) = room_with_model_source(own);
-            grab(&mut events, &mesh, &mut blocks);
-            hold_cell(&mut events, &mesh, &mut blocks, direction);
-            assert_eq!(events.world.actors[&2].position, [0., displacement, 0.]);
-            let animation = events.world.actors[&1].animation.as_ref().unwrap();
-            assert_eq!(
-                animation.resource,
-                if own {
-                    0
-                } else {
-                    FIELD_SERVICE_MOTION_RESOURCE_BASE + 1
-                }
-            );
+            let mut room = room_with_model_source(own);
+            room.grab();
+            room.hold_cell(direction);
+            assert_eq!(room.actor(2).position, [0., displacement, 0.]);
+            let animation = room.actor(1).animation.as_ref().unwrap();
+            let (resource, source) = if own {
+                (0, AnimationSource::Model)
+            } else {
+                (
+                    FIELD_SERVICE_MOTION_RESOURCE_BASE + 1,
+                    AnimationSource::Resource,
+                )
+            };
+            assert_eq!(animation.resource, resource);
             assert_eq!(animation.slot, slot);
-            assert_eq!(
-                animation.source,
-                if own {
-                    resonance_events::animation::AnimationSource::Model
-                } else {
-                    resonance_events::animation::AnimationSource::Resource
-                }
-            );
+            assert_eq!(animation.source, source);
         }
     }
     #[test]
     fn property_enabled_block_can_be_grabbed_moved_and_disabled() {
         for visible in [true, false] {
-            let (mut events, mesh, mut blocks) = room();
-            let block = events.world.actors.get_mut(&2).unwrap();
+            let mut room = room();
+            let block = room.actor_mut(2);
             block.role = ActorRole::Ordinary;
             block.pushable = true;
             block.visible = visible;
-            grab(&mut events, &mesh, &mut blocks);
-            assert_eq!(events.world.grabbed_block, Some(2));
-            hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-            assert_eq!(events.world.actors[&2].position, [0., -150., 0.]);
-            events.world.actors.get_mut(&2).unwrap().pushable = false;
-            step(&mut events, &mesh, &mut blocks, held([0.; 2]));
-            assert_eq!(events.world.grabbed_block, None);
-            assert!(events.player_has_control());
+            room.grab();
+            assert_eq!(room.events.world.grabbed_block, Some(2));
+            room.hold_cell(PUSH);
+            assert_eq!(room.actor(2).position, [0., -150., 0.]);
+            room.actor_mut(2).pushable = false;
+            room.block_step(held([0.; 2])).unwrap();
+            assert_eq!(room.events.world.grabbed_block, None);
+            assert!(room.events.player_has_control());
         }
     }
 
     #[test]
     fn gripping_uses_the_closest_face() {
         for (offset, direction) in [
-            ([89., -90.], [0., -1.]),
+            ([89., -90.], PUSH),
             ([90., -89.], [1., 0.]),
             ([-90., 89.], [-1., 0.]),
-            ([89., 90.], [0., 1.]),
+            ([89., 90.], PULL),
         ] {
             assert_eq!(Direction::nearest(offset).vector(), direction);
         }
     }
     #[test]
     fn released_button_finishes_the_cell_then_returns_control() {
-        let (mut events, mesh, mut blocks) = room();
-        grab(&mut events, &mesh, &mut blocks);
-        assert_eq!(events.world.actors[&1].position, [0., 125., 0.]);
-        step(&mut events, &mesh, &mut blocks, held([0., -1.]));
-        let started = events.world.actors[&1]
-            .animation
-            .as_ref()
-            .unwrap()
-            .start_tick;
-        for _ in 0..49 {
-            step(&mut events, &mesh, &mut blocks, FieldInput::default());
+        let mut room = room();
+        room.grab();
+        assert_eq!(room.actor(1).position, [0., 125., 0.]);
+        room.block_step(held(PUSH)).unwrap();
+        let started = room.actor(1).animation.as_ref().unwrap().start_tick;
+        timeline! {
+            49, room.block_step(FieldInput::default()) => [
+                room.actor(2).position => [0., -150., 0.],
+                room.actor(1).position => [0., -25., 0.],
+                room.events.world.grabbed_block => Some(2),
+                room.actor(1).animation.as_ref().unwrap().slot => PUSH_CLIP,
+                room.actor(1).animation.as_ref().unwrap().start_tick => started,
+                !room.events.player_has_control(),
+            ];
+            1, room.block_step(FieldInput::default()) => [
+                room.events.world.grabbed_block => None,
+                room.events.player_has_control(),
+            ];
         }
-        assert_eq!(events.world.actors[&2].position, [0., -150., 0.]);
-        assert_eq!(events.world.actors[&1].position, [0., -25., 0.]);
-        assert_eq!(events.world.grabbed_block, Some(2));
-        let animation = events.world.actors[&1].animation.as_ref().unwrap();
-        assert_eq!((animation.slot, animation.start_tick), (PUSH_CLIP, started));
-        assert!(!events.player_has_control());
-        step(&mut events, &mesh, &mut blocks, FieldInput::default());
-        assert_eq!(events.world.grabbed_block, None);
-        assert!(events.player_has_control());
     }
     #[test]
     fn pulling_checks_the_players_body_and_actual_retreat_position() {
@@ -571,279 +531,189 @@ mod tests {
             (1000., Some(([-50., 230., 0.], [50., 240., 50.])), false),
             (1000., Some(([-50., 230., 160.], [50., 240., 250.])), true),
         ] {
-            let (mut events, _, mut blocks) = room();
-            let mesh = floor(floor_edge);
+            let mut room = room();
+            room.walkmesh = floor(floor_edge);
             if let Some((low, high)) = obstacle {
-                let mut wall = Actor::new(3, [0.; 3]);
-                wall.model_collision = Some(resonance_content::test_support::solid_box(low, high));
-                events.world.insert_actor(3, wall);
+                room.wall(3, low, high);
             }
-            grab(&mut events, &mesh, &mut blocks);
-            hold_cell(&mut events, &mesh, &mut blocks, [0., 1.]);
+            room.grab();
+            room.hold_cell(PULL);
             let moved = if moves { CELL } else { 0. };
-            assert_eq!(events.world.actors[&2].position, [0., moved, 0.]);
-            assert_eq!(
-                events.world.actors[&1].position,
-                [0., GRIP_DISTANCE + moved, 0.]
-            );
+            assert_eq!(room.actor(2).position, [0., moved, 0.]);
+            assert_eq!(room.actor(1).position, [0., GRIP_DISTANCE + moved, 0.]);
         }
     }
 
     #[test]
     fn blocks_slide_past_neighbors_without_using_padded_walking_bounds() {
         for (floors, movable) in [(true, true), (false, true), (true, false)] {
-            let (mut events, mesh, mut blocks) = room();
-            let block = events.world.actors.get_mut(&2).unwrap();
+            let mut room = room();
+            let block = room.actor_mut(2);
             block.model_bounds = Some([[-75., -75., 0.], [75., 75., CELL]]);
             let collision = Arc::make_mut(block.model_collision.as_mut().unwrap());
-            collision.solids = vec![resonance_content::test_support::cuboid(
-                [-115., -115., 0.],
-                [115., 115., CELL],
-            )];
+            collision.solids = vec![cuboid([-115., -115., 0.], [115., 115., CELL])];
             if !floors {
                 collision.floors.clear();
             }
-            let mut neighbor = block.clone();
-            neighbor.pushable = movable;
-            neighbor.position[0] = CELL;
-            events.world.insert_actor(3, neighbor);
-            grab(&mut events, &mesh, &mut blocks);
-            hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-            assert_eq!(events.world.actors[&2].position, [0., -CELL, 0.]);
-            hold_cell(&mut events, &mesh, &mut blocks, [0., 1.]);
-            assert_eq!(events.world.actors[&2].position, [0.; 3]);
-            let world = &events.world;
-            assert!(!mesh.with_world_actors(world).can_move_block(
-                &world.actors[&2],
-                &world.actors[&1],
-                [CELL, 0.],
-            ));
+            room.neighbor([CELL, 0., 0.], movable);
+            room.push([0., -CELL, 0.]);
+            room.hold_cell(PULL);
+            assert_eq!(room.actor(2).position, [0.; 3]);
+            assert!(
+                !room
+                    .collision()
+                    .can_move_block(room.actor(2), room.actor(1), [CELL, 0.])
+            );
         }
     }
 
     #[test]
     fn blocks_cannot_be_pushed_into_each_other() {
-        let (mut events, mesh, mut blocks) = room();
-        let mut obstacle = events.world.actors[&2].clone();
-        obstacle.position = [0., -150., 0.];
-        events.world.insert_actor(3, obstacle);
-        grab(&mut events, &mesh, &mut blocks);
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0., 0., 0.]);
-        events.world.actors.get_mut(&3).unwrap().model_collision = None;
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0., -150., 0.]);
+        let mut room = room();
+        room.neighbor([0., -150., 0.], true);
+        room.push([0., 0., 0.]);
+        room.actor_mut(3).model_collision = None;
+        room.hold_cell(PUSH);
+        assert_eq!(room.actor(2).position, [0., -150., 0.]);
     }
 
     #[test]
     fn blocks_cross_a_slightly_raised_filled_pit_and_leave_it_again() {
-        let (mut events, mesh, mut blocks) = room();
-        let mut filled = events.world.actors[&2].clone();
-        filled.pushable = false;
-        filled.position = [0., -2. * CELL, 1. - CELL];
+        let mut room = room();
+        let filled = room.neighbor([0., -2. * CELL, 1. - CELL], false);
         // Scenery solids already include clearance for a walking character.
         let collision = Arc::make_mut(filled.model_collision.as_mut().unwrap());
         for vertex in &mut collision.solids[0].vertices {
             vertex[0] *= 115. / 75.;
             vertex[1] *= 115. / 75.;
         }
-        events.world.insert_actor(3, filled);
-        grab(&mut events, &mesh, &mut blocks);
+        room.grab();
         for cell in 1..=3 {
             if cell == 2 {
-                let mut ceiling = Actor::new(4, [0.; 3]);
-                ceiling.model_collision = Some(resonance_content::test_support::solid_box(
-                    [-75., -375., CELL + 0.5],
-                    [75., -225., 2. * CELL],
-                ));
-                events.world.insert_actor(4, ceiling);
-                hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-                assert_eq!(events.world.actors[&2].position[1], -CELL);
-                events.world.actors.remove(&4);
+                room.wall(4, [-75., -375., CELL + 0.5], [75., -225., 2. * CELL]);
+                room.hold_cell(PUSH);
+                assert_eq!(room.actor(2).position[1], -CELL);
+                room.events.world.actors.remove(&4);
             }
             for _ in 0..MOVE_UPDATES {
-                blocks.settle(&mut events.world, &mesh);
-                step(&mut events, &mesh, &mut blocks, held([0., -1.]));
+                room.settle();
+                room.block_step(held(PUSH)).unwrap();
             }
-            blocks.settle(&mut events.world, &mesh);
-            assert_eq!(events.world.actors[&2].position[1], -CELL * cell as f32);
+            room.settle();
+            assert_eq!(room.actor(2).position[1], -CELL * cell as f32);
         }
-        assert_eq!(events.world.actors[&2].position[2], 0.);
+        assert_eq!(room.actor(2).position[2], 0.);
     }
 
     #[test]
     fn a_pit_allows_a_push_and_then_a_fall_onto_the_floor_below() {
-        let (mut events, _, mut blocks) = room();
-        let lower = events.world.actors[&2].clone();
-        events.world.insert_actor(3, lower);
+        let mut room = room();
+        room.neighbor([0.; 3], true);
         for id in [1, 2] {
-            events.world.actors.get_mut(&id).unwrap().position[2] = CELL;
+            room.actor_mut(id).position[2] = CELL;
         }
-        let mesh = WalkMesh::new(
+        room.walkmesh = WalkMesh::new(
             &[
                 (resonance_content::field::CollisionQuery::Block as u32, 0.),
                 ((1 << 19) | (1 << 22), CELL),
             ]
-            .map(|(surface, z)| CollisionGroup {
-                surface,
-                vertices: vec![
-                    [-1000., -1000., z],
-                    [1000., -1000., z],
-                    [1000., 1000., z],
-                    [-1000., 1000., z],
-                ],
-                triangles: vec![[0, 1, 2], [0, 2, 3]],
-            }),
+            .map(|(surface, z)| flat_floor(surface, [-1000., 1000.], [-1000., 1000.], z)),
         )
         .unwrap();
-        grab(&mut events, &mesh, &mut blocks);
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0., -CELL, CELL]);
+        room.push([0., -CELL, CELL]);
         for _ in 0..20 {
-            blocks.settle(&mut events.world, &mesh);
-            step(&mut events, &mesh, &mut blocks, held([0., -1.]));
+            room.settle();
+            room.block_step(held(PUSH)).unwrap();
         }
-        assert_eq!(events.world.actors[&2].position, [0., -CELL, 0.]);
-        assert!(events.player_has_control());
+        assert_eq!(room.actor(2).position, [0., -CELL, 0.]);
+        assert!(room.events.player_has_control());
     }
 
     #[test]
     fn a_forbidden_surface_cannot_be_bypassed_using_the_floor_below() {
-        let (mut events, _, mut blocks) = room();
-        let mut ground = CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [-1000., -1000., 0.],
-                [1000., -1000., 0.],
-                [1000., 1000., 0.],
-                [-1000., 1000., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
+        let mut room = room();
+        let floors = |height| {
+            WalkMesh::new(&[
+                flat_floor(0, [-1000., 1000.], [-1000., 1000.], height),
+                flat_floor(
+                    resonance_content::field::CollisionQuery::Block as u32,
+                    [-100., 100.],
+                    [-225., -75.],
+                    20.,
+                ),
+            ])
+            .unwrap()
         };
-        let mut tile = ground.clone();
-        tile.surface = resonance_content::field::CollisionQuery::Block as u32;
-        tile.vertices = vec![
-            [-100., -225., 20.],
-            [100., -225., 20.],
-            [100., -75., 20.],
-            [-100., -75., 20.],
-        ];
-        let mesh = WalkMesh::new(&[ground.clone(), tile.clone()]).unwrap();
-        grab(&mut events, &mesh, &mut blocks);
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0.; 3]);
+        room.walkmesh = floors(0.);
+        room.push([0.; 3]);
 
         // An allowed platform above the tile supplies the actual supporting floor.
-        for vertex in &mut ground.vertices {
-            vertex[2] = 30.;
-        }
-        let mesh = WalkMesh::new(&[ground, tile]).unwrap();
+        room.walkmesh = floors(30.);
         for id in [1, 2] {
-            events.world.actors.get_mut(&id).unwrap().position[2] = 30.;
+            room.actor_mut(id).position[2] = 30.;
         }
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0., -CELL, 30.]);
+        room.hold_cell(PUSH);
+        assert_eq!(room.actor(2).position, [0., -CELL, 30.]);
     }
 
     #[test]
     fn the_moving_block_cannot_supply_the_players_floor_over_a_gap() {
-        let (mut events, _, mut blocks) = room();
-        let platform = CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [-1000., 0., 0.],
-                [1000., 0., 0.],
-                [1000., 1000., 0.],
-                [-1000., 1000., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        };
-        let mut pit = platform.clone();
-        for vertex in &mut pit.vertices {
-            vertex[1] -= 1000.;
-            vertex[2] -= CELL;
-        }
-        let mesh = WalkMesh::new(&[platform, pit]).unwrap();
-        grab(&mut events, &mesh, &mut blocks);
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0.; 3]);
-        assert_eq!(events.world.actors[&1].position, [0., GRIP_DISTANCE, 0.]);
+        let mut room = room();
+        let platform = flat_floor(0, [-1000., 1000.], [0., 1000.], 0.);
+        let pit = flat_floor(0, [-1000., 1000.], [-1000., 0.], -CELL);
+        room.walkmesh = WalkMesh::new(&[platform, pit]).unwrap();
+        room.push([0.; 3]);
+        assert_eq!(room.actor(1).position, [0., GRIP_DISTANCE, 0.]);
     }
 
     #[test]
     fn pushing_cannot_cross_a_thin_wall() {
-        let (mut events, mesh, mut blocks) = room();
-        let mut wall = events.world.actors[&2].clone();
-        wall.position = [0., -100., 0.];
+        let mut room = room();
+        let wall = room.neighbor([0., -100., 0.], true);
         let geometry = Arc::make_mut(wall.model_collision.as_mut().unwrap());
         geometry.floors.clear();
         for vertex in &mut geometry.solids[0].vertices {
             vertex[1] *= 0.02;
         }
-        events.world.insert_actor(3, wall);
-        grab(&mut events, &mesh, &mut blocks);
-        hold_cell(&mut events, &mesh, &mut blocks, [0., -1.]);
-        assert_eq!(events.world.actors[&2].position, [0.; 3]);
+        room.push([0.; 3]);
     }
 
     #[test]
     fn model_support_overrides_pit_planes_but_disabled_collision_does_not() {
         for plane in [149., 150., 151.] {
-            let (mut events, _, mut blocks) = room();
-            let mesh = WalkMesh::new(&[CollisionGroup {
-                surface: (1 << 19) | (1 << 22),
-                vertices: vec![
-                    [-100., -100., plane],
-                    [100., -100., plane],
-                    [0., 100., plane],
-                ],
-                triangles: vec![[0, 1, 2]],
-            }])
-            .unwrap();
-            let lower = events.world.actors.get_mut(&2).unwrap();
-            lower.pushable = false;
-            let mut upper = lower.clone();
-            upper.pushable = true;
-            upper.position[2] = 149.;
-            events.world.insert_actor(3, upper);
-            blocks.settle(&mut events.world, &mesh);
-            assert_eq!(events.world.actors[&3].position[2], 150.);
-            assert!(
-                mesh.with_world_actors(&events.world)
-                    .block_supported(&events.world.actors[&3])
-            );
-            events.world.actors.get_mut(&2).unwrap().model_collision = None;
-            events.world.actors.get_mut(&3).unwrap().position[2] = plane;
-            assert!(
-                !mesh
-                    .with_world_actors(&events.world)
-                    .block_supported(&events.world.actors[&3])
-            );
-            blocks.settle(&mut events.world, &mesh);
-            assert_eq!(events.world.actors[&3].position[2], plane - 9.);
+            let mut room = room();
+            room.walkmesh =
+                WalkMesh::new(&[triangle_floor((1 << 19) | (1 << 22), 100., plane)]).unwrap();
+            room.actor_mut(2).pushable = false;
+            room.neighbor([0., 0., 149.], true);
+            room.settle();
+            assert_eq!(room.actor(3).position[2], 150.);
+            assert!(room.collision().block_supported(room.actor(3)));
+            room.actor_mut(2).model_collision = None;
+            room.actor_mut(3).position[2] = plane;
+            assert!(!room.collision().block_supported(room.actor(3)));
+            room.settle();
+            assert_eq!(room.actor(3).position[2], plane - 9.);
         }
     }
 
     #[test]
     fn falling_blocks_land_without_overshoot_and_ignore_model_undersides() {
-        let (mut events, mesh, mut blocks) = room();
-        events.world.actors.get_mut(&2).unwrap().position[2] = 70.;
+        let mut room = room();
+        room.actor_mut(2).position[2] = 70.;
         for tick in 0..10 {
-            blocks.settle(&mut events.world, &mesh);
-            assert!(events.world.actors[&2].position[2] >= 0.);
+            room.settle();
+            assert!(room.actor(2).position[2] >= 0.);
             if tick == 1 {
-                grab(&mut events, &mesh, &mut blocks);
-                assert_eq!(events.world.grabbed_block, None);
+                room.grab();
+                assert_eq!(room.events.world.grabbed_block, None);
             }
         }
-        assert_eq!(events.world.actors[&2].position[2], 0.);
-        let mut ceiling = events.world.actors[&2].clone();
-        ceiling.position[2] = 50.;
-        ceiling.pushable = false;
-        events.world.insert_actor(3, ceiling);
-        events.world.actors.get_mut(&2).unwrap().position[2] = 5.;
-        blocks.settle(&mut events.world, &mesh);
-        assert_eq!(events.world.actors[&2].position[2], 0.);
+        assert_eq!(room.actor(2).position[2], 0.);
+        room.neighbor([0., 0., 50.], false);
+        room.actor_mut(2).position[2] = 5.;
+        room.settle();
+        assert_eq!(room.actor(2).position[2], 0.);
     }
 
     #[test]
@@ -874,83 +744,81 @@ mod tests {
         );
         assert!(!collision.floors.is_empty());
         assert!(!collision.solids.is_empty());
-        let mesh = WalkMesh::new(&field.ground)?;
-        let (mut events, _, mut blocks) = room();
-        let z = mesh.height([-1190., -1375., -800.], 10.).unwrap();
-        let block = events.world.actors.get_mut(&2).unwrap();
+        let mut room = room();
+        room.walkmesh = WalkMesh::new(&field.ground)?;
+        let z = room.walkmesh.height([-1190., -1375., -800.], 10.).unwrap();
+        let block = room.actor_mut(2);
         block.position = [-1190., -1375., z];
         block.model_collision = Some(collision.clone());
-        let player = events.world.actors.get_mut(&1).unwrap();
+        let player = room.actor_mut(1);
         player.position = [-1065., -1375., z];
         player.face(270.);
         // The west pit is filled at this progression checkpoint.
         let mut filled = Actor::new(block_model, [-1340., -1375., -949.]);
         filled.model_collision = Some(collision);
-        events.world.insert_actor(5001, filled);
-        grab(&mut events, &mesh, &mut blocks);
-        assert_eq!(events.world.grabbed_block, Some(2));
+        room.events.world.insert_actor(5001, filled);
+        room.grab();
+        assert_eq!(room.events.world.grabbed_block, Some(2));
         for _ in 0..50 {
-            blocks.settle(&mut events.world, &mesh);
-            step(&mut events, &mesh, &mut blocks, held([-1., 0.]));
+            room.settle();
+            room.block_step(held([-1., 0.])).unwrap();
         }
-        assert_eq!(events.world.actors[&2].position[..2], [-1340., -1375.]);
+        assert_eq!(room.actor(2).position[..2], [-1340., -1375.]);
         for _ in 0..60 {
-            blocks.settle(&mut events.world, &mesh);
-            let z = events.world.actors[&2].position[2];
+            room.settle();
+            let z = room.actor(2).position[2];
             assert!(
                 (z + 799.).abs() < 0.01,
                 "block sank into the filled pit: {z}"
             );
         }
-        hold_cell(&mut events, &mesh, &mut blocks, [1., 0.]);
-        assert_eq!(events.world.actors[&2].position[..2], [-1190., -1375.]);
+        room.hold_cell([1., 0.]);
+        assert_eq!(room.actor(2).position[..2], [-1190., -1375.]);
         Ok(())
     }
     #[test]
     fn pause_or_replaced_block_releases_the_grip() {
         for replace in [false, true] {
-            let (mut events, mesh, mut blocks) = room();
-            grab(&mut events, &mesh, &mut blocks);
-            step(&mut events, &mesh, &mut blocks, held([0.; 2]));
-            assert_eq!(
-                events.world.actors[&1].animation.as_ref().unwrap().slot,
-                HOLD_CLIP
-            );
+            let mut room = room();
+            room.grab();
+            room.block_step(held([0.; 2])).unwrap();
+            assert_eq!(room.actor(1).animation.as_ref().unwrap().slot, HOLD_CLIP);
             if replace {
-                let replacement = events.world.actors[&2].clone();
-                events.world.insert_actor(2, replacement);
+                let replacement = room.actor(2).clone();
+                room.events.world.insert_actor(2, replacement);
             } else {
-                events.world.mapped_input_disabled = true;
+                room.events.world.mapped_input_disabled = true;
             }
-            step(&mut events, &mesh, &mut blocks, held([0., -1.]));
-            assert_eq!(events.world.grabbed_block, None);
-            assert!(!blocks.active());
-            assert_eq!(events.world.input_enabled, replace);
+            room.block_step(held(PUSH)).unwrap();
+            assert_eq!(room.events.world.grabbed_block, None);
+            assert!(!room.blocks.active());
+            assert_eq!(room.events.world.input_enabled, replace);
         }
     }
 
     #[test]
     fn room_hit_interrupts_a_moving_grip_and_preserves_script_recovery() {
-        let (mut events, mesh, mut blocks) = room();
-        grab(&mut events, &mesh, &mut blocks);
-        step(&mut events, &mesh, &mut blocks, held([0., -1.]));
-        let block_position = events.world.actors[&2].position;
-        events.world.mapped_input_disabled = true;
-        events.world.input_enabled = false;
-        let player = events.world.actors.get_mut(&1).unwrap();
-        player.animation = Some(Animation::new(1, 44, 30, events.world.tick));
+        let mut room = room();
+        room.grab();
+        room.block_step(held(PUSH)).unwrap();
+        let block_position = room.actor(2).position;
+        room.events.world.mapped_input_disabled = true;
+        room.events.world.input_enabled = false;
+        let tick = room.events.world.tick;
+        let player = room.actor_mut(1);
+        player.animation = Some(Animation::new(1, 44, 30, tick));
         player.scripted_animation = true;
         player.motion = Some(resonance_events::ActorMotion {
             target: [0., 222., 0.],
             speed: 12.,
         });
         let retreat = player.position;
-        step(&mut events, &mesh, &mut blocks, held([0., -1.]));
-        assert!(!blocks.active());
-        assert_eq!(events.world.grabbed_block, None);
-        assert!(!events.world.input_enabled);
-        assert_eq!(events.world.actors[&2].position, block_position);
-        let player = &events.world.actors[&1];
+        room.block_step(held(PUSH)).unwrap();
+        assert!(!room.blocks.active());
+        assert_eq!(room.events.world.grabbed_block, None);
+        assert!(!room.events.world.input_enabled);
+        assert_eq!(room.actor(2).position, block_position);
+        let player = room.actor(1);
         assert!(player.position[1] > retreat[1]);
         assert!(player.motion.is_some());
         assert!(player.scripted_animation);

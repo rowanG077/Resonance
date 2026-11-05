@@ -1,510 +1,419 @@
 use super::*;
-use crate::scenario::{compile, decode::decompile_with_profiles};
+use crate::scenario::{Decompilation, compile, decode::decompile_with_profiles};
+use Context::*;
+use symphonia_script::{
+    message::TextEncoding,
+    scenario::{Encoding, analyze},
+};
 
-fn definitions(lightning: &str, actors: &str) -> Definitions {
+const ALIAS: &str = "memory::global_alias";
+const FLAG: &str = "memory::flag_constant32";
+const LIGHTNING: &str = "story::DebugLightningFlag";
+
+fn story(source: &str) -> Definitions {
+    let source = format!("script library; {source}");
+    Definitions::from_sources(&BTreeMap::from([("std::story".into(), source)])).unwrap()
+}
+
+fn flags(lightning: &str, actors: &str) -> Definitions {
+    let story =
+        format!("script library; pub enum StoryFlag {{ Unrelated = 999 }} {lightning} {actors}");
+    let items = "script library; pub enum ItemId { Item150 = 150 }";
     Definitions::from_sources(&BTreeMap::from([
-        (
-            "std::story".into(),
-            format!(
-                "script library; pub enum StoryFlag {{ Unrelated = 999 }}
-                    {lightning} {actors}"
-            ),
-        ),
-        (
-            "std::items".into(),
-            "script library; pub enum ItemId { Item150 = 150 }".into(),
-        ),
+        ("std::story".into(), story),
+        ("std::items".into(), items.into()),
     ]))
     .unwrap()
 }
 
-fn original_definitions() -> Definitions {
-    definitions(
-        "pub enum DebugLightningFlag { BlueSelected = 150 }",
-        "pub enum DebugActorSlotFlag { Actor32InUse = 150 }",
+fn debug_flags(lightning: &str, actors: &str, value: i32) -> Definitions {
+    flags(
+        &format!("pub enum DebugLightningFlag {{ {lightning} = {value} }}"),
+        &format!("pub enum DebugActorSlotFlag {{ {actors} = {value} }}"),
     )
 }
 
-fn fixture(body: &str) -> Vec<u8> {
+fn original() -> Definitions {
+    debug_flags("BlueSelected", "Actor32InUse", 150)
+}
+
+fn compile_body(body: &str) -> Vec<u8> {
     let source = format!(
         "script scenario; code_base = 4;
             data {{ word(4); pc(entry); offset(auxiliary); word(0); }}
             task entry() {{ {body} end; }}
             auxiliary: data {{ hex(\"AABB\"); }}"
     );
-    compile("profile", &source, &original_definitions()).unwrap()
+    compile("profile", &source, &original()).unwrap()
 }
 
-fn entries(bytes: &[u8]) -> Vec<Entry> {
-    let digest = Sha256::digest(bytes).into();
-    symphonia_script::scenario::analyze(bytes)
-        .unwrap()
-        .instructions
-        .values()
-        .filter(|i| i.encoding.mnemonic == "proc")
-        .map(|i| Entry {
-            digest,
-            host: Host::Field,
-            pc: i.pc,
-            native: "set_event_bit",
-            parameter: "bit",
-            value: 150,
-            domain: "story::DebugLightningFlag",
-        })
-        .collect()
+#[derive(Clone)]
+struct Fixture {
+    bytes: Vec<u8>,
+    entries: Vec<Entry>,
 }
 
-fn decompile(
-    bytes: &[u8],
-    definitions: &Definitions,
-    context: Context,
-    catalog: &[Entry],
-) -> super::super::Decompilation {
-    let result = decompile_with_profiles(
-        bytes,
-        definitions,
-        context,
-        OperandProfiles::from_catalog(bytes, context, catalog),
-        symphonia_script::message::TextEncoding::ShiftJis,
-    )
-    .unwrap();
-    assert_eq!(
-        compile("profile", &result.source, definitions).unwrap(),
-        bytes
-    );
+impl Fixture {
+    // Record reviewed word PCs separately from the decoder. A change to its
+    // instruction boundaries must not silently update the test's profile.
+    fn new(
+        body: &str,
+        native: &'static str,
+        parameter: &'static str,
+        domain: &'static str,
+        sites: &[(u32, i32)],
+    ) -> Self {
+        let bytes = compile_body(body);
+        let digest = Sha256::digest(&bytes).into();
+        let entries = sites
+            .iter()
+            .map(|&(pc, value)| Entry {
+                digest,
+                host: Host::Field,
+                pc,
+                native,
+                parameter,
+                value,
+                domain,
+            })
+            .collect();
+        Self { bytes, entries }
+    }
+
+    fn paired_flags(value: i32) -> Self {
+        let body = format!("native::set_event_bit({value}); native::set_event_bit({value});");
+        Self::new(
+            &body,
+            "set_event_bit",
+            "bit",
+            LIGHTNING,
+            &[(4, value), (9, value)],
+        )
+    }
+
+    fn globals() -> Self {
+        // Only the first two counter reads and the first room read are aliases.
+        Self::new(
+            "result = (memory::i32[0x00E8] == 1000);
+            result = (memory::i32[0x0810] = memory::i32[0x00E8]);
+            result = (memory::i32[0x0810] == 1000);
+            result = (memory::i32[0x00E8] == 1000);
+            result = (memory::i32[0x012C] = 7);
+            result = (memory::i32[0x012C] == 1000);",
+            ALIAS,
+            "address",
+            "story::PalmacostaGlobalId",
+            &[(0, 0xe8), (8, 0xe8), (24, 0x12c)],
+        )
+    }
+
+    fn profiles(&self, context: Context) -> OperandProfiles {
+        OperandProfiles::from_catalog(&self.bytes, context, &self.entries)
+    }
+
+    #[track_caller]
+    fn render(&self, context: Context, definitions: &Definitions) -> Decompilation {
+        let result = decompile_with_profiles(
+            &self.bytes,
+            definitions,
+            context,
+            self.profiles(context),
+            TextEncoding::ShiftJis,
+        )
+        .unwrap();
+        assert_eq!(
+            compile("profile", &result.source, definitions).unwrap(),
+            self.bytes,
+            "{context:?}"
+        );
+        result
+    }
+
+    fn changed_data(&self) -> Self {
+        let mut changed = self.clone();
+        *changed.bytes.last_mut().unwrap() ^= 1;
+        changed
+    }
+
+    #[track_caller]
+    fn check_field(&self, defs: &Definitions, scene: u16, native: &str, marker: &str) {
+        for context in [Unspecified, Field, FieldScene(scene)] {
+            let result = self.render(context, defs);
+            assert_eq!(uses(&result, native).count(), 3, "{native} in {context:?}");
+        }
+        for context in [World, Battle, Skit] {
+            self.absent(context, defs, marker);
+        }
+        self.changed_data().absent(Field, defs, marker);
+    }
+
+    #[track_caller]
+    fn absent(&self, context: Context, defs: &Definitions, marker: &str) {
+        let result = self.render(context, defs);
+        assert!(
+            !result.source.contains(marker),
+            "unexpected {marker} in {context:?}: {}",
+            result.source
+        );
+    }
+
+    #[track_caller]
+    fn check_mismatches(
+        &self,
+        defs: &Definitions,
+        parameter: &'static str,
+        delta: i32,
+        native: &'static str,
+        marker: &str,
+    ) {
+        let mut wrong = self.clone();
+        wrong.entries[0].parameter = parameter;
+        wrong.entries[1].value += delta;
+        wrong.entries[2].native = native;
+        wrong.absent(Field, defs, marker);
+    }
+}
+
+#[track_caller]
+fn generic(result: &Decompilation) {
+    for id in &result.identities {
+        assert_eq!(id.domain, "story::StoryFlag", "{}", result.source);
+    }
+}
+
+#[track_caller]
+fn named(result: &Decompilation, names: &[&str]) {
+    for name in names {
+        assert!(
+            result.source.contains(&format!("story::{name}")),
+            "missing {name} in {}",
+            result.source
+        );
+    }
+}
+
+fn uses<'a>(result: &'a Decompilation, native: &'a str) -> impl Iterator<Item = u32> + 'a {
     result
+        .identities
+        .iter()
+        .filter(move |id| id.native == native)
+        .map(|id| id.pc)
 }
 
 #[test]
 fn identical_bits_get_operand_specific_names_from_the_supplied_definitions() {
-    let bytes = fixture("native::set_event_bit(150); native::set_event_bit(150);");
-    let mut catalog = entries(&bytes);
-    catalog[1].domain = "story::DebugActorSlotFlag";
-    for context in [
-        Context::Unspecified,
-        Context::Field,
-        Context::FieldScene(123),
-    ] {
-        let result = decompile(&bytes, &original_definitions(), context, &catalog);
-        assert!(
-            result
-                .source
-                .contains("story::DebugLightningFlag::BlueSelected")
-        );
-        assert!(
-            result
-                .source
-                .contains("story::DebugActorSlotFlag::Actor32InUse")
-        );
+    let mut case = Fixture::paired_flags(150);
+    case.entries[1].domain = "story::DebugActorSlotFlag";
+    let before = [
+        "DebugLightningFlag::BlueSelected",
+        "DebugActorSlotFlag::Actor32InUse",
+    ];
+    for context in [Unspecified, Field, FieldScene(123)] {
+        named(&case.render(context, &original()), &before);
     }
-    let renamed = definitions(
-        "pub enum DebugLightningFlag { ModdedBlueName = 150 }",
-        "pub enum DebugActorSlotFlag { ModdedActorName = 150 }",
-    );
-    let result = decompile(&bytes, &renamed, Context::Field, &catalog);
-    assert!(
-        result
-            .source
-            .contains("story::DebugLightningFlag::ModdedBlueName")
-    );
-    assert!(
-        result
-            .source
-            .contains("story::DebugActorSlotFlag::ModdedActorName")
+    let renamed = debug_flags("ModdedBlueName", "ModdedActorName", 150);
+    let result = case.render(Field, &renamed);
+    named(
+        &result,
+        &[
+            "DebugLightningFlag::ModdedBlueName",
+            "DebugActorSlotFlag::ModdedActorName",
+        ],
     );
     assert!(!result.source.contains("BlueSelected"));
     assert!(!result.source.contains("Actor32InUse"));
-
-    for (lightning, actors) in [
-        ("", ""),
-        (
-            "pub enum DebugLightningFlag { DifferentValue = 151 }",
-            "pub enum DebugActorSlotFlag { DifferentValue = 151 }",
-        ),
-        (
+    for defs in [
+        flags("", ""),
+        debug_flags("DifferentValue", "DifferentValue", 151),
+        flags(
             "pub enum UnrelatedLightningFlag { BlueSelected = 150 }",
             "pub enum UnrelatedActorFlag { Actor32InUse = 150 }",
         ),
     ] {
-        let result = decompile(
-            &bytes,
-            &definitions(lightning, actors),
-            Context::Field,
-            &catalog,
-        );
-        assert!(
-            result
-                .identities
-                .iter()
-                .all(|id| id.domain == "story::StoryFlag")
-        );
+        let result = case.render(Field, &defs);
+        generic(&result);
         assert!(result.identities.iter().all(|id| !id.symbolic));
     }
 }
 
 #[test]
 fn any_binary_change_or_nonfield_host_disables_the_profile() {
-    let bytes = fixture("native::set_event_bit(150); native::set_event_bit(150);");
-    let catalog = entries(&bytes);
-    let definitions = original_definitions();
-    for context in [Context::World, Context::Battle, Context::Skit] {
-        let result = decompile(&bytes, &definitions, context, &catalog);
-        assert!(
-            result
-                .identities
-                .iter()
-                .all(|id| id.domain == "story::StoryFlag")
-        );
+    let case = Fixture::paired_flags(150);
+    let defs = original();
+    for context in [World, Battle, Skit] {
+        generic(&case.render(context, &defs));
     }
-    let mut changed_data = bytes.clone();
-    *changed_data.last_mut().unwrap() ^= 1;
-    let changed_code = fixture("native::set_event_bit(151); native::set_event_bit(150);");
-    for changed in [&changed_data, &changed_code] {
-        assert!(
-            OperandProfiles::from_catalog(changed, Context::Field, &catalog)
-                .entries
-                .is_empty()
-        );
-        let result = decompile(changed, &definitions, Context::Field, &catalog);
-        assert!(
-            result
-                .identities
-                .iter()
-                .all(|id| id.domain == "story::StoryFlag")
-        );
+    let mut code = case.clone();
+    code.bytes = compile_body("native::set_event_bit(151); native::set_event_bit(150);");
+    for changed in [case.changed_data(), code] {
+        assert!(changed.profiles(Field).entries.is_empty());
+        let result = changed.render(Field, &defs);
+        generic(&result);
         assert!(!result.source.contains("DebugLightningFlag"));
     }
 }
 
 #[test]
 fn world_profiles_distinguish_two_destination_meanings_of_the_same_bit() {
-    let bytes = fixture("native::set_event_bit(199); native::set_event_bit(199);");
-    let definitions = definitions(
+    let defs = flags(
         "pub enum Field0300Flag { PietroInnReminderEnabled = 199 }",
         "pub enum Field0243Flag { PalmacostaCaravanReturnSelected = 199 }",
     );
-    let mut catalog = entries(&bytes);
-    for entry in &mut catalog {
+    let mut case = Fixture::paired_flags(199);
+    for entry in &mut case.entries {
         entry.host = Host::World;
-        entry.value = 199;
     }
-    catalog[0].domain = "story::Field0300Flag";
-    catalog[1].domain = "story::Field0243Flag";
-    for context in [Context::Unspecified, Context::World] {
-        let result = decompile(&bytes, &definitions, context, &catalog);
-        assert!(
-            result
-                .source
-                .contains("story::Field0300Flag::PietroInnReminderEnabled")
-        );
-        assert!(
-            result
-                .source
-                .contains("story::Field0243Flag::PalmacostaCaravanReturnSelected")
+    case.entries[0].domain = "story::Field0300Flag";
+    case.entries[1].domain = "story::Field0243Flag";
+    for context in [Unspecified, World] {
+        let result = case.render(context, &defs);
+        named(
+            &result,
+            &[
+                "Field0300Flag::PietroInnReminderEnabled",
+                "Field0243Flag::PalmacostaCaravanReturnSelected",
+            ],
         );
         assert_eq!(result.identities[0].domain, "story::Field0300Flag");
         assert_eq!(result.identities[1].domain, "story::Field0243Flag");
     }
-    for context in [
-        Context::Field,
-        Context::FieldScene(123),
-        Context::Battle,
-        Context::Skit,
-    ] {
-        let result = decompile(&bytes, &definitions, context, &catalog);
-        assert!(
-            result
-                .identities
-                .iter()
-                .all(|id| id.domain == "story::StoryFlag")
-        );
+    for context in [Field, FieldScene(123), Battle, Skit] {
+        generic(&case.render(context, &defs));
     }
 }
 
 #[test]
 fn matching_hash_and_pc_still_require_the_exact_flag_signature_and_value() {
-    let bytes = fixture(
+    let mut case = Fixture::new(
         "native::set_event_bit(150); native::set_event_bit(150);
             native::set_event_bit(150); result = native::get_item_count(150);
             native::set_event_bit(memory::i32[0x0810]);",
+        "set_event_bit",
+        "bit",
+        LIGHTNING,
+        &[(4, 150), (9, 150), (14, 150), (19, 150), (25, 150)],
     );
-    let mut catalog = entries(&bytes);
-    catalog[0].native = "clear_event_bit";
-    catalog[1].parameter = "wrong_parameter";
-    catalog[2].value = 151;
-    catalog[3].native = "get_item_count";
-    catalog[3].parameter = "item_id";
-    let result = decompile(&bytes, &original_definitions(), Context::Field, &catalog);
+    case.entries[0].native = "clear_event_bit";
+    case.entries[1].parameter = "wrong_parameter";
+    case.entries[2].value = 151;
+    case.entries[3].native = "get_item_count";
+    case.entries[3].parameter = "item_id";
+    let result = case.render(Field, &original());
     assert!(!result.source.contains("DebugLightningFlag"));
     assert!(result.source.contains("items::ItemId::Item150"));
-    assert_eq!(
-        result
-            .identities
-            .iter()
-            .filter(|id| id.domain == "story::StoryFlag")
-            .count(),
-        3
-    );
+    let flags = result
+        .identities
+        .iter()
+        .filter(|id| id.domain == "story::StoryFlag");
+    assert_eq!(flags.count(), 3);
 }
+
 fn global_definitions(aliases: &str) -> Definitions {
-    Definitions::from_sources(&BTreeMap::from([(
-        "std::story".into(),
-        format!(
-            "script library; pub enum GlobalId {{ Ice = 42, Herb = 59 }}
+    story(&format!(
+        "pub enum GlobalId {{ Ice = 42, Herb = 59 }}
              pub enum CelsiusPactStage {{ QuestPhase = 1000 }}
              pub enum ManaLeafHerbStage {{ HerbPhase = 1000 }} {aliases}"
-        ),
-    )]))
-    .unwrap()
-}
-
-fn global_fixture() -> Vec<u8> {
-    fixture(
-        "result = (memory::i32[0x00E8] == 1000);
-            result = (memory::i32[0x0810] = memory::i32[0x00E8]);
-            result = (memory::i32[0x0810] == 1000);
-            result = (memory::i32[0x00E8] == 1000);
-            result = (memory::i32[0x012C] = 7);
-            result = (memory::i32[0x012C] == 1000);",
-    )
-}
-
-fn global_entries(bytes: &[u8]) -> Vec<Entry> {
-    let digest = Sha256::digest(bytes).into();
-    let mut counters = 0;
-    let mut rooms = 0;
-    symphonia_script::scenario::analyze(bytes)
-        .unwrap()
-        .instructions
-        .values()
-        .filter(|i| i.encoding.mnemonic == "load.s32")
-        .filter(|i| match i.operand {
-            0xe8 => {
-                counters += 1;
-                counters <= 2
-            }
-            0x12c => {
-                rooms += 1;
-                rooms == 1
-            }
-            _ => false,
-        })
-        .map(|i| Entry {
-            digest,
-            host: Host::Field,
-            pc: i.pc,
-            native: "memory::global_alias",
-            parameter: "address",
-            value: i.operand,
-            domain: "story::PalmacostaGlobalId",
-        })
-        .collect()
+    ))
 }
 
 #[test]
 fn global_roles_keep_shared_words_and_copies_out_of_unrelated_quest_domains() {
-    let bytes = global_fixture();
-    let catalog = global_entries(&bytes);
-    assert_eq!(catalog.len(), 3);
+    let case = Fixture::globals();
+    assert_eq!(case.profiles(Field).entries.len(), 3);
     for (aliases, expected) in [
         (
-            "pub enum PalmacostaGlobalId { WarpBattleCount = 42, WarpRoomState = 59 }",
+            "WarpBattleCount = 42, WarpRoomState = 59",
             Some("WarpBattleCount"),
         ),
-        (
-            "pub enum PalmacostaGlobalId { CustomCounter = 42, CustomRoom = 59 }",
-            Some("CustomCounter"),
-        ),
-        (
-            "pub enum PalmacostaGlobalId { MovedCounter = 43, MovedRoom = 60 }",
-            None,
-        ),
+        ("CustomCounter = 42, CustomRoom = 59", Some("CustomCounter")),
+        ("MovedCounter = 43, MovedRoom = 60", None),
         ("", None),
     ] {
-        let definitions = global_definitions(aliases);
-        let result = decompile(&bytes, &definitions, Context::Field, &catalog);
+        let alias_enum = if aliases.is_empty() {
+            String::new()
+        } else {
+            format!("pub enum PalmacostaGlobalId {{ {aliases} }}")
+        };
+        let result = case.render(Field, &global_definitions(&alias_enum));
+        let source = &result.source;
+        for stage in [
+            "CelsiusPactStage::QuestPhase",
+            "ManaLeafHerbStage::HerbPhase",
+        ] {
+            assert_eq!(source.matches(stage).count(), 1, "{source}");
+        }
+        assert!(source.contains("memory::i32[0x0810] == 1000"));
         assert_eq!(
-            result
-                .source
-                .matches("CelsiusPactStage::QuestPhase")
-                .count(),
-            1,
-            "{}",
-            result.source
+            uses(&result, ALIAS).count(),
+            if expected.is_some() { 3 } else { 0 }
         );
-        assert_eq!(
-            result
-                .source
-                .matches("ManaLeafHerbStage::HerbPhase")
-                .count(),
-            1
-        );
-        assert!(result.source.contains("memory::i32[0x0810] == 1000"));
-        let uses: Vec<_> = result
-            .identities
-            .iter()
-            .filter(|id| id.native == "memory::global_alias")
-            .collect();
-        assert_eq!(uses.len(), if expected.is_some() { 3 } else { 0 });
-        if let Some(expected) = expected {
-            assert!(result.source.contains(&format!(
-                "globals[story::PalmacostaGlobalId::{expected}] == 1000"
+        if let Some(name) = expected {
+            assert!(source.contains(&format!(
+                "globals[story::PalmacostaGlobalId::{name}] == 1000"
             )));
         } else {
-            assert!(
-                result
-                    .source
-                    .contains("globals[story::GlobalId::Ice] == 1000")
-            );
-            assert!(!result.source.contains("PalmacostaGlobalId::"));
+            assert!(source.contains("globals[story::GlobalId::Ice] == 1000"));
+            assert!(!source.contains("PalmacostaGlobalId::"));
         }
     }
 }
 
-/// A field profile accepts the original bytes with or without a scene number.
-/// Another host or even a change in auxiliary data must disable it.
-#[track_caller]
-fn check_field_profile(
-    bytes: &[u8],
-    definitions: &Definitions,
-    catalog: &[Entry],
-    scene: u16,
-    native: &str,
-    marker: &str,
-) {
-    for context in [
-        Context::Unspecified,
-        Context::Field,
-        Context::FieldScene(scene),
-    ] {
-        let result = decompile(bytes, definitions, context, catalog);
-        let matches = result
-            .identities
-            .iter()
-            .filter(|id| id.native == native)
-            .count();
-        assert_eq!(matches, 3, "{native} in {context:?}");
-    }
-    let absent = |input: &[u8], context| {
-        let result = decompile(input, definitions, context, catalog);
-        assert!(
-            !result.source.contains(marker),
-            "unexpected {marker} in {context:?}: {}",
-            result.source
-        );
-    };
-    for context in [Context::Battle, Context::Skit, Context::World] {
-        absent(bytes, context);
-    }
-    let mut changed = bytes.to_vec();
-    *changed.last_mut().unwrap() ^= 1;
-    absent(&changed, Context::Field);
-}
-
 #[test]
 fn global_roles_require_original_hash_host_word_width_address_and_parameter() {
-    let bytes = global_fixture();
-    let definitions = global_definitions("pub enum PalmacostaGlobalId { Counter = 42, Room = 59 }");
-    let catalog = global_entries(&bytes);
-    check_field_profile(
-        &bytes,
-        &definitions,
-        &catalog,
-        206,
-        "memory::global_alias",
-        "PalmacostaGlobalId::",
-    );
-    let profile = OperandProfiles::from_catalog(&bytes, Context::Field, &catalog);
-    let analysis = symphonia_script::scenario::analyze(&bytes).unwrap();
-    let instruction = analysis.instructions[&catalog[0].pc];
+    let case = Fixture::globals();
+    let defs = global_definitions("pub enum PalmacostaGlobalId { Counter = 42, Room = 59 }");
+    case.check_field(&defs, 206, ALIAS, "PalmacostaGlobalId::");
+    let profile = case.profiles(Field);
+    let analysis = analyze(&case.bytes).unwrap();
+    let instruction = analysis.instructions[&case.entries[0].pc];
     assert!(profile.global_role(&instruction).is_some());
     let mut narrow = instruction;
-    narrow.encoding = symphonia_script::scenario::Encoding::named("load.s16").unwrap();
+    narrow.encoding = Encoding::named("load.s16").unwrap();
     assert!(profile.global_role(&narrow).is_none());
-    let mut other_address = instruction;
-    other_address.operand += 4;
-    assert!(profile.global_role(&other_address).is_none());
-    let mut misplaced = catalog.clone();
-    misplaced[0].pc += 1; // The operand word is not an instruction start.
-    let result = decompile(&bytes, &definitions, Context::Field, &misplaced);
-    let aliases: Vec<_> = result
-        .identities
-        .iter()
-        .filter(|id| id.native == "memory::global_alias")
-        .map(|id| id.pc)
-        .collect();
-    assert_eq!(aliases, [catalog[1].pc, catalog[2].pc]);
+    let mut other = instruction;
+    other.operand += 4;
+    assert!(profile.global_role(&other).is_none());
 
-    let mut wrong = catalog.clone();
-    wrong[0].parameter = "not_address";
-    wrong[1].value += 4;
-    wrong[2].native = "memory::load32";
-    assert!(
-        !decompile(&bytes, &definitions, Context::Field, &wrong)
-            .source
-            .contains("PalmacostaGlobalId::")
+    let mut misplaced = case.clone();
+    misplaced.entries[0].pc += 1; // An operand word cannot start an instruction.
+    let result = misplaced.render(Field, &defs);
+    assert_eq!(uses(&result, ALIAS).collect::<Vec<_>>(), [8, 24]);
+    case.check_mismatches(
+        &defs,
+        "not_address",
+        4,
+        "memory::load32",
+        "PalmacostaGlobalId::",
     );
-}
-fn flag_request_entries(bytes: &[u8]) -> Vec<Entry> {
-    let digest = Sha256::digest(bytes).into();
-    let analysis = symphonia_script::scenario::analyze(bytes).unwrap();
-    analysis
-        .instructions
-        .values()
-        .filter(|i| i.encoding.mnemonic == "load.s32" && i.operand == 0x810)
-        .filter(|i| {
-            analysis
-                .instructions
-                .get(&i.end_pc())
-                .is_some_and(|lit| lit.encoding.mnemonic.starts_with("push.") && lit.operand == 150)
-        })
-        .map(|i| Entry {
-            digest,
-            host: Host::Field,
-            pc: i.pc,
-            native: "memory::flag_constant32",
-            parameter: "0x810/0x10",
-            value: 150,
-            domain: "story::StoryFlag",
-        })
-        .collect()
 }
 
 #[test]
 fn flag_request_constants_name_only_exact_profiled_assignments_and_selected_members() {
-    let bytes = fixture(
+    let case = Fixture::new(
         "result = (memory::i32[0x0810] = s32(150)); result = (memory::i32[0x0814] = 150);
             result = (memory::i32[0x0810] == 150); result = (memory::i32[0x0810] = 0);
             result = (memory::i16[0x0810] = 150); result = 150;",
+        FLAG,
+        "0x810/0x10",
+        "story::StoryFlag",
+        &[(0, 150), (13, 150)],
     );
-    let catalog = flag_request_entries(&bytes);
-    assert_eq!(catalog.len(), 2); // assignment and comparison, only assignment is consumed
+    // Both assignment and comparison are profiled. Only the assignment consumes a flag.
+    assert_eq!(case.profiles(Field).entries.len(), 2);
     for (member, expected) in [
         ("NamedFlag = 150", Some("NamedFlag")),
         ("ModFlag = 150", Some("ModFlag")),
         ("MovedFlag = 151", None),
         ("", None),
     ] {
-        let definitions = Definitions::from_sources(&BTreeMap::from([(
-            "std::story".into(),
-            format!("script library;pub enum StoryFlag{{ {member} }}"),
-        )]))
-        .unwrap();
-        let result = decompile(&bytes, &definitions, Context::Field, &catalog);
-        let uses: Vec<_> = result
-            .identities
-            .iter()
-            .filter(|id| id.native == "memory::flag_constant32")
-            .collect();
-        assert_eq!(uses.len(), usize::from(expected.is_some()));
-        if let Some(name) = expected {
-            assert!(result.source.contains(&format!(
-                "memory::i32[0x0810] = s32(story::StoryFlag::{name})"
-            )));
-        } else {
-            assert!(result.source.contains("memory::i32[0x0810] = s32(150)"));
-        }
+        let defs = story(&format!("pub enum StoryFlag{{ {member} }}"));
+        let result = case.render(Field, &defs);
+        assert_eq!(uses(&result, FLAG).count(), usize::from(expected.is_some()));
+        let assigned = expected.map_or("150".to_string(), |name| {
+            format!("story::StoryFlag::{name}")
+        });
         for raw in [
+            &format!("memory::i32[0x0810] = s32({assigned})"),
             "memory::i32[0x0814] = 150",
             "memory::i32[0x0810] == 150",
             "memory::i32[0x0810] = 0",
@@ -518,61 +427,36 @@ fn flag_request_constants_name_only_exact_profiled_assignments_and_selected_memb
 
 #[test]
 fn flag_request_profiles_require_hash_host_address_width_value_and_assignment() {
-    let bytes = fixture(
-        "result = (memory::i32[0x0810]=150);result = (memory::i32[0x0810]=150);result = (memory::i32[0x0810]=150);",
+    let case = Fixture::new(
+        &"result = (memory::i32[0x0810]=150);".repeat(3),
+        FLAG,
+        "0x810/0x10",
+        "story::StoryFlag",
+        &[(0, 150), (6, 150), (12, 150)],
     );
-    let catalog = flag_request_entries(&bytes);
-    let defs = Definitions::from_sources(&BTreeMap::from([(
-        "std::story".into(),
-        "script library;pub enum StoryFlag{NamedFlag=150}".into(),
-    )]))
-    .unwrap();
-    check_field_profile(
-        &bytes,
+    let defs = story("pub enum StoryFlag{NamedFlag=150}");
+    case.check_field(&defs, 493, FLAG, "StoryFlag::NamedFlag");
+    case.check_mismatches(
         &defs,
-        &catalog,
-        493,
-        "memory::flag_constant32",
+        "0x814/0x10",
+        1,
+        "memory::constant32",
         "StoryFlag::NamedFlag",
     );
-    let mut wrong = catalog.clone();
-    wrong[0].parameter = "0x814/0x10";
-    wrong[1].value = 151;
-    wrong[2].native = "memory::constant32";
-    assert!(
-        !decompile(&bytes, &defs, Context::Field, &wrong)
-            .source
-            .contains("StoryFlag::NamedFlag")
-    );
-    let profiles = OperandProfiles::from_catalog(&bytes, Context::Field, &catalog);
-    let a = symphonia_script::scenario::analyze(&bytes).unwrap();
-    let load = a.instructions[&catalog[0].pc];
+    let profiles = case.profiles(Field);
+    let a = analyze(&case.bytes).unwrap();
+    let load = a.instructions[&case.entries[0].pc];
     let lit = a.instructions[&load.end_pc()];
     let calc = a.instructions[&lit.end_pc()];
-    assert!(
-        profiles
-            .flag_constant_domain(&load, &lit, &calc, &defs)
-            .is_some()
-    );
+    let domain = |load, lit, calc| profiles.flag_constant_domain(&load, &lit, &calc, &defs);
+    assert!(domain(load, lit, calc).is_some());
     let mut narrow = load;
-    narrow.encoding = symphonia_script::scenario::Encoding::named("load.s16").unwrap();
-    assert!(
-        profiles
-            .flag_constant_domain(&narrow, &lit, &calc, &defs)
-            .is_none()
-    );
+    narrow.encoding = Encoding::named("load.s16").unwrap();
     let mut different = calc;
     different.operand = 0x20;
-    assert!(
-        profiles
-            .flag_constant_domain(&load, &lit, &different, &defs)
-            .is_none()
-    );
     let mut separated = lit;
     separated.pc += 1;
-    assert!(
-        profiles
-            .flag_constant_domain(&load, &separated, &calc, &defs)
-            .is_none()
-    );
+    assert!(domain(narrow, lit, calc).is_none());
+    assert!(domain(load, lit, different).is_none());
+    assert!(domain(load, separated, calc).is_none());
 }

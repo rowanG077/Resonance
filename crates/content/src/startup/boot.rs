@@ -1,15 +1,11 @@
 //! Ordered, editable startup logos. Timing uses presentation updates.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq)]
 #[serde(transparent)]
 pub struct Sequence(pub Vec<Logo>);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct Logo {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
@@ -18,7 +14,6 @@ pub struct Logo {
     pub fade_out_at: u32,
     #[serde(default = "fade_ticks", skip_serializing_if = "is_default_fade")]
     pub fade_ticks: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_after: Option<u32>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub background: [u8; 3],

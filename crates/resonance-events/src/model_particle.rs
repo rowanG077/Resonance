@@ -291,56 +291,26 @@ impl crate::GameWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytecode::{decode, scenario, script};
     use crate::{Actor, EventRuntime, GameWorld, ResourceKind, ResourceLibrary};
     use std::sync::Arc;
-    use symphonia_script::{NativeCall, Program};
+    use symphonia_script::NativeCall::*;
 
     #[test]
     fn native_lifetime_setter_retires_live_particles_and_keeps_other_owners() {
-        fn native(code: &mut Vec<u16>, op: NativeCall, args: &[i32]) {
-            for &arg in args {
-                code.extend([
-                    0x0200,
-                    arg as u16,
-                    (arg as u32 >> 16) as u16,
-                    0x3000,
-                    0x4000,
-                ]);
-            }
-            code.push(0x2000 | u16::from(op as u8));
-        }
-        let mut code = Vec::new();
-        for lifetime in [i32::from(i16::MAX), 4, i32::from(i16::MAX)] {
-            native(
-                &mut code,
-                NativeCall::CreateModelParticle,
-                &[9, lifetime, 10, 20, 30, 0, 0, 0, 100, 255, 0],
-            );
-        }
-        native(&mut code, NativeCall::YieldCommand, &[0, 2]);
-        native(
-            &mut code,
-            NativeCall::SetModelParticleProperty,
-            &[1, 450, 2],
-        );
-        native(
-            &mut code,
-            NativeCall::SetModelParticleProperty,
-            &[2, 450, i32::from(i16::MAX)],
-        );
-        native(&mut code, NativeCall::YieldCommand, &[0, 8]);
-        native(
-            &mut code,
-            NativeCall::SetModelParticleProperty,
-            &[2, 450, 0],
-        );
-        code.push(0x20ff);
-        let bytes = [4, 0, 0, 0]
-            .into_iter()
-            .chain(code)
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>();
-        let program = Arc::new(Program::decode(&bytes).unwrap());
+        let infinite = i32::from(i16::MAX);
+        let particle = |lifetime| [9, lifetime, 10, 20, 30, 0, 0, 0, 100, 255, 0];
+        let calls = script(&[
+            (CreateModelParticle, &particle(infinite)),
+            (CreateModelParticle, &particle(4)),
+            (CreateModelParticle, &particle(infinite)),
+            (YieldCommand, &[0, 2]),
+            (SetModelParticleProperty, &[1, 450, 2]),
+            (SetModelParticleProperty, &[2, 450, infinite]),
+            (YieldCommand, &[0, 8]),
+            (SetModelParticleProperty, &[2, 450, 0]),
+        ]);
+        let program = decode(scenario(&calls, &[])).unwrap();
         let mut world = GameWorld::default();
         world.insert_actor(1, Actor::new(9, [99.; 3]));
         let mut events = EventRuntime::with_state(

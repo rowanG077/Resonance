@@ -39,15 +39,6 @@ menu_enum!(
 
 const PROMPT: Type = variants!("game::items::Prompt", Group = 0, BottleCount = 1);
 
-const ENTRY: Type = record! {
-    "game::items::Entry",
-    count, id, discardable: Bool, link: LINK, action: USE, transforms_to,
-    quantity, recent: Bool, urgent: Bool, supported: Bool,
-};
-const INFO: Type = record! {
-    "game::items::Info", name: TEXT, icon, key_item: Bool, food: Bool, dual_blades: Bool,
-};
-const BOTTLE_SPAN: Type = record!("game::items::BottleSpan", count, text: TEXT, color);
 const WEARER: Type = variants!("game::items::Wearer", Base = 0, Formation(I32) = 1);
 const KIND: Type = variants! {
     "game::items::Kind",
@@ -58,13 +49,6 @@ const KIND: Type = variants! {
     Arm = EquipmentClass::Arm as i32,
     Accessory = EquipmentClass::Accessory as i32,
     Narikiri = EquipmentClass::Narikiri as i32,
-};
-const FIT: Type = record! {
-    "game::items::Fit", kind: KIND, allowed: Bool, wearing: Bool, slot, replaced, split_attack: Bool,
-};
-const STATS: Type = record! {
-    "game::items::Stats",
-    slash, thrust, defense, intelligence, accuracy, evasion, luck, elements: gameplay::ELEMENTS,
 };
 
 #[derive(Default)]
@@ -83,7 +67,7 @@ pub(super) fn optional_id(
     key: Option<&resonance_content::items::Key>,
 ) -> Result<i32, String> {
     key.map_or(Ok(0), |key| data.item_ui_handle(key).map(i32::from))
-        .map_err(|e| e.to_string())
+        .script()
 }
 
 pub(super) fn item_key(
@@ -94,13 +78,13 @@ pub(super) fn item_key(
         .ok_or_else(|| "unknown inventory item".into())
 }
 
-fn wearer<'a>(
+fn resolve_wearer<'a>(
     h: &'a impl read::Read,
     args: &[i32],
 ) -> Result<Option<&'a resonance_events::party::Member>, String> {
     match args {
         [0, _] => Ok(None),
-        [1, position] => gameplay::actor(h, &[0, *position]).map(Some),
+        [1, position] => gameplay::resolve_actor(h, &[0, *position]).map(Some),
         _ => Err("invalid equipment wearer".into()),
     }
 }
@@ -150,7 +134,7 @@ fn field_action(menu: &Menu, id: u16, transforming: bool) -> Result<(bool, i32, 
         if party.items.get(key).copied().unwrap_or(0) >= party.item_limit(rule) {
             -1
         } else {
-            data.item_ui_handle(key).map_err(|e| e.to_string())?.into()
+            data.item_ui_handle(key).script()?.into()
         }
     } else {
         0
@@ -160,31 +144,31 @@ fn field_action(menu: &Menu, id: u16, transforming: bool) -> Result<(bool, i32, 
 
 // Keep the length available when the last use removed the selected row.
 // Battle supplies its own ordered snapshot and has no field actions.
-fn entry(menu: Option<&Menu>, rows: &[ItemRow], index: usize, transforming: bool) -> Reply {
-    let row = rows.get(index);
-    let (discardable, link, action, result) = match (menu, row) {
-        (Some(menu), Some(row)) => field_action(menu, row.id, transforming)?,
-        _ => (false, 0, Use::None, 0),
-    };
-    let supported = if menu.is_none() {
-        row.is_some_and(|r| r.battle_supported)
-    } else if transforming {
-        result > 0
-    } else {
-        action != Use::None || link != 0
-    };
-    Ok(NativeResult::Values(vec![
-        rows.len() as i32,
-        row.map_or(0, |r| r.id.into()),
-        discardable.into(),
-        link,
-        action as i32,
-        result,
-        row.map_or(0, |r| r.count.into()),
-        row.is_some_and(|r| r.recent).into(),
-        row.is_some_and(|r| r.urgent).into(),
-        supported.into(),
-    ]))
+menu_record! {
+    ENTRY = items::Entry;
+    fn entry(menu: Option<&Menu>, rows: &[ItemRow], index: usize, transforming: bool) {
+        let row = rows.get(index);
+        let (discardable, link, action, result) = match (menu, row) {
+            (Some(menu), Some(row)) => field_action(menu, row.id, transforming)?,
+            _ => (false, 0, Use::None, 0),
+        };
+        let supported = if menu.is_none() {
+            row.is_some_and(|r| r.battle_supported)
+        } else if transforming {
+            result > 0
+        } else {
+            action != Use::None || link != 0
+        };
+    } -> {
+        count = rows.len() as i32,
+        id = row.map_or(0, |r| r.id),
+        discardable: Bool, link: LINK, action: USE = action as i32,
+        transforms_to = result,
+        quantity = row.map_or(0, |r| r.count),
+        recent: Bool = row.is_some_and(|r| r.recent),
+        urgent: Bool = row.is_some_and(|r| r.urgent),
+        supported: Bool,
+    }
 }
 
 fn destination(
@@ -235,7 +219,7 @@ fn transaction(
             ServiceCue::Error
         }
     };
-    Ok(NativeResult::Continue(Some(cue.raw().into())))
+    scalar(cue.raw())
 }
 
 // Optional localized resources are validated before the script consumes an item.
@@ -248,59 +232,59 @@ fn check_text(
     let data = &inventory(host)?.resources.as_ref().unwrap().data;
     if let Err(error) = check(data) {
         host.menu.report_failure(context, error);
-        return Ok(NativeResult::Continue(Some(0)));
+        return scalar(false);
     }
-    Ok(NativeResult::Continue(Some(1)))
+    scalar(true)
 }
 
 menu_reads! {
-    items::entry(category, transforming: Bool, row) -> ENTRY => |h, a| {
-        let index = a[2] as usize;
+    items::entry(category: usize, transforming: Bool, row: usize) -> ENTRY => |h| {
         if let Some(rows) = h.battle_items() {
-            return entry(None, rows, index, false);
+            return values(entry(None, rows, row, false)?);
         }
         let (menu, cache) = h.cached_service(Service::Items)?;
         if menu.resources.is_none() || menu.checkpoint.is_none() {
             return Err("missing field inventory".into());
         }
-        let category = a[0] as usize;
         if category >= InventoryTab::ALL.len() {
             return Err("invalid inventory category".into());
         }
-        let transforming = a[1] != 0;
         let rows = cache.items.rows.entry((category, transforming))
             .or_insert_with(|| menu.inventory_rows(category, transforming));
-        entry(Some(menu), rows, index, transforming)
+        values(entry(Some(menu), rows, row, transforming)?)
     };
-    items::bottle_span(index) -> BOTTLE_SPAN => |h, a, t| {
-        let spans = h.data()?.item_bottle_count().map_err(|e| e.to_string())?;
-        let Some(MenuSpan::Text { text, color }) = spans.get(a[0] as usize) else {
+    items::bottle_span(index: usize) => |h, t| {
+        let spans = h.data()?.item_bottle_count().script()?;
+        let Some(MenuSpan::Text { text, color }) = spans.get(index) else {
             return Err("unknown bottle count span".into());
         };
-        Ok(NativeResult::Values(vec![spans.len() as i32, t.insert(text)?, (*color).into()]))
+    } -> BottleSpan {
+        count = spans.len() as i32,
+        text: TEXT = t.insert(text)?,
+        color = *color,
     };
     // The battle inventory has a catalogue even without a field session or party.
-    items::info(item_id) -> INFO => |h, a, t| {
+    items::info(item_id) => |h, t| {
         let data = h.text_data()?;
-        let id = handle(a[0])?;
+        let id = handle(item_id)?;
         let category = data.item_ui(id).ok_or("unknown item UI handle")?.category;
-        let text = data.item_ui_text(id).map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![
-            t.insert(&text.name)?, category.index() as i32 - 1,
-            (category == ItemCategory::KeyItem).into(),
-            (category.inventory_tab() == Some(InventoryTab::Food)).into(),
-            (category == ItemCategory::DualBlades).into(),
-        ]))
+        let text = data.item_ui_text(id).script()?;
+    } -> Info {
+        name: TEXT = t.insert(&text.name)?,
+        icon = category.index() as i32 - 1,
+        key_item: Bool = category == ItemCategory::KeyItem,
+        food: Bool = category.inventory_tab() == Some(InventoryTab::Food),
+        dual_blades: Bool = category == ItemCategory::DualBlades,
     };
-    items::fit(item_id, wearer: WEARER) -> FIT => |h, a| {
+    items::fit(item_id, wearer: [WEARER]) => |h| {
         let battle_forms = h.cache().items.battle_forms;
         let data = h.data()?;
-        let key = item_key(data, a[0])?;
+        let key = item_key(data, item_id)?;
         let session = h.session()?;
         let rule = session.items.get(key).ok_or("missing equipment rules")?;
         let kind = rule.equipment_kind;
         let (allowed, wearing, slot, replaced) = if let Some(kind) = kind
-            && let Some(member) = wearer(h, &a[1..])?
+            && let Some(member) = resolve_wearer(h, wearer)?
         {
             let slot = member.preferred_equipment_slot(kind);
             let wearing = member.equipment.iter().flatten().any(|k| k == key)
@@ -318,86 +302,86 @@ menu_reads! {
             split = battle_forms.unwrap_or_else(|| equipment::has_battle_forms(session));
             h.cache().items.battle_forms = Some(split);
         }
-        Ok(NativeResult::Values(vec![
-            kind.map_or(-1, |kind| kind as i32), allowed.into(), wearing.into(), slot,
-            replaced, split.into(),
-        ]))
+    } -> Fit {
+        kind: KIND = kind.map_or(-1, |kind| kind as i32), allowed: Bool, wearing: Bool,
+        slot, replaced, split_attack: Bool = split,
     };
-    items::stats(item_id, wearer: WEARER) -> STATS => |h, a| {
-        let item = h.data()?.item_ui(handle(a[0])?).ok_or("unknown item UI handle")?;
-        let owner = wearer(h, &a[1..])?.map(|member| &member.character);
-        let mut fields = Vec::with_capacity(STATS.slots());
-        fields.extend(h.projection().equipment(item, owner));
+    items::stats(item_id, wearer: [WEARER]) => |h| {
+        let item = h.data()?.item_ui(handle(item_id)?).ok_or("unknown item UI handle")?;
+        let owner = resolve_wearer(h, wearer)?.map(|member| &member.character);
         let properties = &item.properties;
-        fields.extend(gameplay::elements(properties.attack_element, Element::ALL.map(|element| {
+        let resistance = Element::ALL.map(|element| {
             properties.resistance.get(&element).copied().unwrap_or_default().into()
-        })));
-        Ok(NativeResult::Values(fields))
+        });
+        let [slash, thrust, defense, intelligence, accuracy, evasion, luck] =
+            h.projection().equipment(item, owner);
+    } -> Stats {
+        slash, thrust, defense, intelligence, accuracy, evasion, luck,
+        elements: gameplay::ELEMENTS = gameplay::elements(properties.attack_element, resistance)?,
     };
-    items::key(item_id) -> gameplay::ITEM => |h, a| {
-        Ok(NativeResult::Resource(resonance_events::ResourceLibrary::asset(item_key(h.text_data()?, a[0])?)))
+    items::key(item_id) -> gameplay::ITEM => |h| {
+        Ok(NativeResult::Resource(resonance_events::ResourceLibrary::asset(item_key(h.text_data()?, item_id)?)))
     };
-    items::id(item: gameplay::ITEM) -> I32 => values |h, a| {
-        let key = h.game_key::<resonance_content::items::Entry>(&a[0])?;
-        scalar(h.text_data()?.item_ui_handle(&key).map_err(|e| e.to_string())?)
+    items::id(item: gameplay::ITEM) -> I32 => values |h| {
+        let key = h.game_key::<resonance_content::items::Entry>(item)?;
+        scalar(h.text_data()?.item_ui_handle(&key).script()?)
     };
-    items::owned(item_id) -> I32 => |h, a| {
-        let key = item_key(h.data()?, a[0])?;
+    items::owned(item_id) -> I32 => |h| {
+        let key = item_key(h.data()?, item_id)?;
         scalar(h.party()?.items.get(key).copied().unwrap_or(0))
     };
 }
 
 menu_api! {
-    items::prepare(item_id, link: LINK, target_slot) -> Bool => |h, a| {
+    items::prepare(item_id, link: LINK, target_slot: usize) -> Bool => |h| {
         h.require_page(h.menu.page() == Page::Items)?;
         inventory(h)?;
         h.require_update()?;
         let admitted =
-            destination(h.menu, handle(a[0])?, a[2] as usize, Some(a[1]))?.is_some();
+            destination(h.menu, handle(item_id)?, target_slot, Some(link))?.is_some();
         scalar(admitted)
     };
-    items::open(item_id, target_slot) => |h, a| {
+    items::open(item_id, target_slot: usize) => |h| {
         h.require_page(h.menu.page() == Page::Items)?;
         inventory(h)?;
         h.require_update()?;
-        let page = destination(h.menu, handle(a[0])?, a[1] as usize, None)?
+        let page = destination(h.menu, handle(item_id)?, target_slot, None)?
             .ok_or("item page unavailable")?;
         h.navigate(Transition::Show(Key::new(page.screen()).unwrap(), Some(page)))?;
         Ok(DONE)
     };
-    items::apply(item_id, target_slot) -> I32 => |h, a| {
-        transaction(h, |menu| menu.apply_item(handle(a[0])?, a[1] as usize))
+    items::apply(item_id, target_slot: usize) -> I32 => |h| {
+        transaction(h, |menu| menu.apply_item(handle(item_id)?, target_slot))
     };
-    items::discard(item_id) -> I32 => |h, a| {
-        transaction(h, |menu| menu.discard_item(handle(a[0])?))
+    items::discard(item_id) -> I32 => |h| {
+        transaction(h, |menu| menu.discard_item(handle(item_id)?))
     };
-    items::transform(bottle_id, ingredient_id) -> I32 => |h, a| {
-        transaction(h, |menu| menu.transform_item(handle(a[0])?, handle(a[1])?))
+    items::transform(bottle_id, ingredient_id) -> I32 => |h| {
+        transaction(h, |menu| menu.transform_item(handle(bottle_id)?, handle(ingredient_id)?))
     };
-    items::check_notice(caption: paint::CAPTION, item_id) -> Bool => values |h, a| {
-        if a[0].as_scalar()? != 0 {
+    items::check_notice(caption: [paint::CAPTION], item_id) -> Bool => values |h| {
+        if caption[0].as_scalar()? != 0 {
             return Err("item notices require a caption key".into());
         }
-        let key = h.string(&a[1])?
+        let key = h.string(&caption[1])?
             .strip_prefix("data.")
             .ok_or("item notices require a menu data caption")?;
-        let id = a[paint::CAPTION.slots()].as_scalar()?;
-        let context = if id > 0 {
+        let context = if item_id > 0 {
             "Item description unavailable"
         } else {
             "Item notice unavailable"
         };
         check_text(h, context, |data| {
             data.label(key)?;
-            if id > 0 {
-                data.item_ui_text(id.try_into()?)?;
+            if item_id > 0 {
+                data.item_ui_text(item_id.try_into()?)?;
             }
             Ok(())
         })
     };
-    items::check_prompt(prompt: PROMPT) -> Bool => |h, a| {
+    items::check_prompt(prompt: PROMPT) -> Bool => |h| {
         check_text(h, "Item prompt unavailable", |data| {
-            match a[0] {
+            match prompt {
                 0 => data.item_group_prompt()?,
                 1 => data.item_bottle_count()?,
                 _ => anyhow::bail!("unknown item prompt"),

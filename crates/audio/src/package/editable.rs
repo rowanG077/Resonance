@@ -1,6 +1,7 @@
 //! Expanded effect playback data and ordinary FLAC sample bindings.
 //! Cooked effects enter through the compact recipe reader.
 use super::*;
+use crate::data::{default_u8, is_default, is_u8};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -69,13 +70,13 @@ pub struct Sample {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silence: Option<Silence>,
     /// MIDI root note; changing it changes the instrument's tuning.
-    #[serde(default = "root_note", skip_serializing_if = "standard_root")]
+    #[serde(default = "default_u8::<60>", skip_serializing_if = "is_u8::<60>")]
     pub key: u8,
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub loop_start: u32,
     /// Native repeated-loop PCM follows the first-pass PCM in the FLAC. Keeping
     /// these frames separately preserves the original decoder's loop history.
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub loop_length: u32,
 }
 
@@ -85,16 +86,6 @@ pub struct Sample {
 pub struct Silence {
     pub frames: u32,
     pub sample_rate: u16,
-}
-
-fn root_note() -> u8 {
-    60
-}
-fn standard_root(value: &u8) -> bool {
-    *value == 60
-}
-fn zero(value: &u32) -> bool {
-    *value == 0
 }
 
 impl Program {

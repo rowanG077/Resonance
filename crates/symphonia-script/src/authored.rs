@@ -247,72 +247,109 @@ impl NativeDeclaration {
     }
 }
 
-/// Validate native call signatures and resolve their shared, possibly nested named types.
+/// A checked host ABI. Type resolution, call emission and final linkage use
+/// the same declarations, including the accessors of read-only collections.
+pub struct NativeCatalog<'a> {
+    pub(crate) declarations: &'a [NativeDeclaration],
+    pub(crate) by_opcode: BTreeMap<u16, &'a NativeDeclaration>,
+    by_name: BTreeMap<&'static str, &'a NativeDeclaration>,
+    types: BTreeMap<&'static str, Type>,
+}
+
+impl<'a> NativeCatalog<'a> {
+    pub fn new(natives: &'a [NativeDeclaration]) -> Result<Self, String> {
+        let mut by_name = BTreeMap::new();
+        let mut by_opcode = BTreeMap::new();
+        let mut types = BTreeMap::new();
+        for native in natives {
+            for ty in native.parameters.iter().copied().chain(native.result) {
+                validate_type(ty, &mut Vec::new(), &mut types)?;
+            }
+            if native.argument_slots() > 64 {
+                return Err(format!(
+                    "native '{}' exceeds 64 argument slots",
+                    native.name
+                ));
+            }
+            if native.result.is_some_and(Type::contains_message) {
+                return Err(format!(
+                    "native '{}' cannot return a Message; construct messages in source",
+                    native.name
+                ));
+            }
+            if native.suspends && native.result.is_some_and(|ty| ty.slots() != 1) {
+                return Err(format!(
+                    "native '{}' cannot suspend with a multi-slot result",
+                    native.name
+                ));
+            }
+            if by_name.insert(native.name, native).is_some()
+                || by_opcode.insert(native.opcode, native).is_some()
+            {
+                return Err(format!("duplicate native declaration '{}'", native.name));
+            }
+        }
+        for &ty in types.values() {
+            if let Type::Collection {
+                name,
+                element,
+                count,
+                get,
+            } = ty
+            {
+                if count == get
+                    || element.slots() != 1
+                    || element.aggregate()
+                    || matches!(element, Type::Collection { .. })
+                {
+                    return Err(format!(
+                        "collection '{name}' has an invalid element or accessor collision"
+                    ));
+                }
+                let valid_count = by_name.get(count).is_some_and(|native| {
+                    !native.suspends
+                        && native.parameters == [ty]
+                        && native.result == Some(Type::I32)
+                });
+                let valid_get = by_name.get(get).is_some_and(|native| {
+                    !native.suspends
+                        && native.parameters == [ty, Type::I32]
+                        && native.result == Some(*element)
+                });
+                if !valid_count || !valid_get {
+                    return Err(format!(
+                        "collection '{name}' requires count(collection) -> i32 and get(collection, i32) -> element without suspension"
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            declarations: natives,
+            by_name,
+            by_opcode,
+            types,
+        })
+    }
+    pub fn types(&self) -> &BTreeMap<&'static str, Type> {
+        &self.types
+    }
+    pub fn get(&self, name: &str) -> Option<&'a NativeDeclaration> {
+        self.by_name.get(name).copied()
+    }
+    pub fn imports(&self, import: &str) -> bool {
+        let prefix = format!("{import}::");
+        self.by_name
+            .keys()
+            .chain(self.types.keys())
+            .any(|&name| name == import || name.starts_with(&prefix))
+    }
+}
+
+/// Named types reachable through a checked set of native signatures.
 pub fn validate_natives(
     natives: &[NativeDeclaration],
 ) -> Result<BTreeMap<&'static str, Type>, String> {
-    let mut by_name = BTreeMap::new();
-    let mut ids = std::collections::BTreeSet::new();
-    let mut types = BTreeMap::new();
-    for native in natives {
-        for ty in native.parameters.iter().copied().chain(native.result) {
-            validate_type(ty, &mut Vec::new(), &mut types)?;
-        }
-        if native.argument_slots() > 64 {
-            return Err(format!(
-                "native '{}' exceeds 64 argument slots",
-                native.name
-            ));
-        }
-        if native.result.is_some_and(Type::contains_message) {
-            return Err(format!(
-                "native '{}' cannot return a Message; construct messages in source",
-                native.name
-            ));
-        }
-        if native.suspends && native.result.is_some_and(|ty| ty.slots() != 1) {
-            return Err(format!(
-                "native '{}' cannot suspend with a multi-slot result",
-                native.name
-            ));
-        }
-        if by_name.insert(native.name, native).is_some() || !ids.insert(native.opcode) {
-            return Err(format!("duplicate native declaration '{}'", native.name));
-        }
-    }
-    for &ty in types.values() {
-        if let Type::Collection {
-            name,
-            element,
-            count,
-            get,
-        } = ty
-        {
-            if count == get
-                || element.slots() != 1
-                || element.aggregate()
-                || matches!(element, Type::Collection { .. })
-            {
-                return Err(format!(
-                    "collection '{name}' has an invalid element or accessor collision"
-                ));
-            }
-            let valid_count = by_name.get(count).is_some_and(|native| {
-                !native.suspends && native.parameters == [ty] && native.result == Some(Type::I32)
-            });
-            let valid_get = by_name.get(get).is_some_and(|native| {
-                !native.suspends
-                    && native.parameters == [ty, Type::I32]
-                    && native.result == Some(*element)
-            });
-            if !valid_count || !valid_get {
-                return Err(format!(
-                    "collection '{name}' requires count(collection) -> i32 and get(collection, i32) -> element without suspension"
-                ));
-            }
-        }
-    }
-    Ok(types)
+    Ok(NativeCatalog::new(natives)?.types)
 }
 
 fn identifier(name: &str) -> bool {
@@ -413,6 +450,21 @@ pub struct SourceLocation {
     pub column: u32,
 }
 
+impl SourceLocation {
+    pub fn error(&self, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            location: self.clone(),
+            message: message.into(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}:{}:{}: {message}", .location.file, .location.line, .location.column)]
+pub struct Diagnostic {
+    pub location: SourceLocation,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueLayout {
     Managed(crate::schema::TypeId),
@@ -426,6 +478,17 @@ pub enum ValueLayout {
     Variants(BTreeMap<i32, Self>),
 }
 impl ValueLayout {
+    /// Text handles refer to the current VM, including inside single-slot wrappers.
+    pub fn contains_text(&self) -> bool {
+        match self {
+            Self::Scalar(ty) => *ty == crate::stdlib::TEXT,
+            Self::Sequence(fields) => fields.iter().any(Self::contains_text),
+            Self::Variants(cases) => cases.values().any(Self::contains_text),
+            Self::Array { element, len } => *len != 0 && element.contains_text(),
+            Self::Managed(_) => false,
+        }
+    }
+
     pub(crate) fn validated_slots(
         &self,
         graph: Option<&crate::schema::Graph>,
@@ -674,6 +737,71 @@ pub enum BinaryOp {
     LeF32,
     GtF32,
     GeF32,
+}
+
+impl BinaryOp {
+    /// Select the opcode from the authored spelling. Integer-only operators
+    /// are unavailable on ticks, even though both occupy an integer slot.
+    pub fn resolve(symbol: &str, operand: Option<Type>) -> Option<Self> {
+        let integer = operand == Some(Type::I32);
+        use BinaryOp::*;
+        let (word, real) = match symbol {
+            "+" => (AddI32, AddF32),
+            "-" => (SubI32, SubF32),
+            "*" => (MulI32, MulF32),
+            "/" => (DivI32, DivF32),
+            "%" => (RemI32, RemF32),
+            "==" => (Eq, EqF32),
+            "!=" => (Ne, NeF32),
+            "<" => (LtI32, LtF32),
+            "<=" => (LeI32, LeF32),
+            ">" => (GtI32, GtF32),
+            ">=" => (GeI32, GeF32),
+            "&" if integer => return Some(BitAnd),
+            "|" if integer => return Some(BitOr),
+            "^" if integer => return Some(BitXor),
+            "<<" if integer => return Some(Shl),
+            ">>" if integer => return Some(Shr),
+            _ => return None,
+        };
+        Some(if operand == Some(Type::F32) {
+            real
+        } else {
+            word
+        })
+    }
+
+    /// Comparison semantics apply equally to numbers, strings and tags.
+    pub(crate) fn compare<T: PartialOrd>(self, a: T, b: T) -> Option<bool> {
+        use BinaryOp::*;
+        Some(match self {
+            Eq | EqF32 => a == b,
+            Ne | NeF32 => a != b,
+            LtI32 | LtF32 => a < b,
+            LeI32 | LeF32 => a <= b,
+            GtI32 | GtF32 => a > b,
+            GeI32 | GeF32 => a >= b,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn floating(self) -> bool {
+        use BinaryOp::*;
+        matches!(
+            self,
+            AddF32
+                | SubF32
+                | MulF32
+                | DivF32
+                | RemF32
+                | EqF32
+                | NeF32
+                | LtF32
+                | LeF32
+                | GtF32
+                | GeF32
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

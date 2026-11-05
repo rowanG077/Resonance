@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// A bounded continuous range, or evenly spaced choices when `step` is positive.
 /// Fixed settings have equal endpoints and consume no randomness.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(from = "StoredRange", into = "StoredRange")]
 pub struct ValueRange {
     pub min: f32,
@@ -40,6 +40,19 @@ impl ValueRange {
         );
         Ok(())
     }
+    /// On a validated range, both endpoints and every possible step must
+    /// be whole numbers. A fixed endpoint never uses the step.
+    pub(super) fn is_integer_choice(self, maximum: f32) -> bool {
+        self.min >= 0.
+            && self.max <= maximum
+            && self.min.fract() == 0.
+            && self.max.fract() == 0.
+            && (self.min == self.max
+                || (self.step >= 1.
+                    && self.step.fract() == 0.
+                    && (self.max - self.min) % self.step == 0.))
+    }
+
     /// `unit` is a cosmetic sample in [0, 1).
     pub fn sample(self, unit: f32) -> f32 {
         let delta = if self.step > 0. {

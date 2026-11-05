@@ -1,6 +1,8 @@
 //! Exercise live resizing and recovery through a real field menu and GPU.
 use super::*;
+use crate::test_support::gpu;
 use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
+use resonance_events::input::Button;
 use resonance_game::{
     field::FieldInput,
     menu::{Menu, customize::DisplayPreview},
@@ -9,9 +11,7 @@ use resonance_game::{
 #[test]
 #[ignore = "requires cooked assets and native 2x MSAA; checks live resolution preview, popup, Keep and timeout"]
 fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .expect("set RESONANCE_TEST_ASSETS");
+    let root = crate::test_support::installed_assets()?;
     let library = Library::open(&root, &[])?;
     let mut snapshot = library.snapshot();
     resonance_content::preparation::scripts(&mut snapshot, &|| false)?;
@@ -26,8 +26,8 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     // Desktop settings are deliberately omitted from game saves. Load a real
     // temporary user configuration so session activation mirrors interactive play.
     let config = work.path().join("config.toml");
-    let initial = resonance_content::menu_data::CustomizeSettings {
-        anti_aliasing: resonance_content::menu_data::AntiAliasing::SmaaS2x,
+    let initial = CustomizeSettings {
+        anti_aliasing: AntiAliasing::SmaaS2x,
         ..default()
     };
     std::fs::write(&config, toml::to_string_pretty(&initial)?)?;
@@ -66,40 +66,18 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
         OnMonitor(monitor),
     ));
     app.insert_resource(crate::config::Preferences::load(config.clone())?);
-    let began = std::time::Instant::now();
-    crate::test_support::finish_app(&mut app)?;
-    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-        std::time::Duration::ZERO,
-    ));
-    loop {
-        anyhow::ensure!(began.elapsed().as_secs() < 180, "field warmup timed out");
-        app.update();
-        crate::playthrough::check_exit(&app)?;
-        if app
-            .world()
-            .get_resource::<crate::new_game::Session>()
-            .is_some_and(|s| s.is_field() && s.ready_for_field)
-            && app
-                .world()
-                .resource::<crate::loading::Resident>()
-                .active
-                .load(std::sync::atomic::Ordering::Acquire)
-            && crate::new_game::scene_ready(app.world_mut())
-        {
-            break;
-        }
-    }
+    gpu::warm_field(&mut app, 0)?;
     anyhow::ensure!(
         app.world()
             .resource::<crate::anti_aliasing::AntiAliasingCapabilities>()
-            .supports(resonance_content::menu_data::AntiAliasing::SmaaS2x),
+            .supports(AntiAliasing::SmaaS2x),
         "native S2x is required"
     );
     assert_eq!(
         app.world()
             .resource::<crate::anti_aliasing::AntiAliasingSettings>()
             .0,
-        resonance_content::menu_data::AntiAliasing::SmaaS2x,
+        AntiAliasing::SmaaS2x,
     );
     let preferences = app
         .world()
@@ -136,10 +114,7 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
     {
         let mut session = app.world_mut().resource_mut::<crate::new_game::Session>();
         let menu = session.menu_mut().unwrap();
-        menu.step(FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Accept].into(),
-            ..default()
-        });
+        menu.step(button(Button::Accept));
         menu.step(default());
         menu.step(FieldInput {
             direction: [0., 1.],
@@ -154,15 +129,12 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             .confirmation
             .is_none()
     );
-    capture(&mut app, &output.join("resolution-dropdown.png"))?;
+    gpu::capture_held(&mut app, output.join("resolution-dropdown.png"))?;
     app.world_mut()
         .resource_mut::<crate::new_game::Session>()
         .menu_mut()
         .unwrap()
-        .step(FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Cancel].into(),
-            ..default()
-        });
+        .step(button(Button::Cancel));
     change_resolution(&mut app);
     settle(&mut app)?;
     assert_resolution(&app, [800, 600]);
@@ -179,13 +151,8 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             .resolution,
         [640, 480]
     );
-    capture(&mut app, &output.join("resolution-preview.png"))?;
-    app.world_mut()
-        .resource_mut::<InteractiveDisplay>()
-        .confirmation
-        .as_mut()
-        .unwrap()
-        .2 = std::time::Instant::now() - std::time::Duration::from_secs(14);
+    gpu::capture_held(&mut app, output.join("resolution-preview.png"))?;
+    elapse_confirmation(&mut app, 14);
     app.update();
     assert!(matches!(
         app.world()
@@ -199,12 +166,7 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             ..
         })
     ));
-    app.world_mut()
-        .resource_mut::<InteractiveDisplay>()
-        .confirmation
-        .as_mut()
-        .unwrap()
-        .2 = std::time::Instant::now() - std::time::Duration::from_secs(15);
+    elapse_confirmation(&mut app, 15);
     settle(&mut app)?;
     assert_resolution(&app, [640, 480]);
     assert_eq!(
@@ -216,17 +178,14 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             .display_preview,
         None
     );
-    capture(&mut app, &output.join("resolution-reverted.png"))?;
+    gpu::capture_held(&mut app, output.join("resolution-reverted.png"))?;
     change_resolution(&mut app);
     settle(&mut app)?;
     app.world_mut()
         .resource_mut::<crate::new_game::Session>()
         .menu_mut()
         .unwrap()
-        .step(FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Accept].into(),
-            ..default()
-        });
+        .step(button(Button::Accept));
     settle(&mut app)?;
     assert_resolution(&app, [800, 600]);
     assert!(
@@ -235,7 +194,7 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             .confirmation
             .is_none()
     );
-    capture(&mut app, &output.join("resolution-kept.png"))?;
+    gpu::capture_held(&mut app, output.join("resolution-kept.png"))?;
     {
         let mut session = app.world_mut().resource_mut::<crate::new_game::Session>();
         let state = &mut session.menu_mut().unwrap().customize;
@@ -246,21 +205,32 @@ fn live_resolution_preview_recovers_in_an_open_field_menu() -> Result<()> {
             remaining_secs: resonance_game::menu::customize::DISPLAY_CONFIRMATION_SECONDS,
             revision: 3,
         });
-        state.draft.display_mode = resonance_content::menu_data::DisplayMode::Fullscreen;
+        state.draft.display_mode = DisplayMode::Fullscreen;
         state.draft.resolution = native;
     }
     settle(&mut app)?;
     assert_resolution(&app, native);
-    capture(&mut app, &output.join("resolution-native.png"))?;
+    gpu::capture_held(&mut app, output.join("resolution-native.png"))?;
+    elapse_confirmation(&mut app, 15);
+    settle(&mut app)?;
+    assert_resolution(&app, [800, 600]);
+    Ok(())
+}
+
+fn elapse_confirmation(app: &mut App, seconds: u64) {
     app.world_mut()
         .resource_mut::<InteractiveDisplay>()
         .confirmation
         .as_mut()
         .unwrap()
-        .2 = std::time::Instant::now() - std::time::Duration::from_secs(15);
-    settle(&mut app)?;
-    assert_resolution(&app, [800, 600]);
-    Ok(())
+        .2 = std::time::Instant::now() - std::time::Duration::from_secs(seconds);
+}
+
+fn button(button: Button) -> FieldInput {
+    FieldInput {
+        pressed_buttons: [button].into(),
+        ..default()
+    }
 }
 
 fn change_resolution(app: &mut App) {
@@ -268,18 +238,12 @@ fn change_resolution(app: &mut App) {
     let menu = session.menu_mut().unwrap();
     menu.step(default());
     for input in [
-        FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Accept].into(),
-            ..default()
-        },
+        button(Button::Accept),
         FieldInput {
             direction: [0., -1.],
             ..default()
         },
-        FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Accept].into(),
-            ..default()
-        },
+        button(Button::Accept),
     ] {
         menu.step(input);
         menu.step(default());
@@ -287,20 +251,11 @@ fn change_resolution(app: &mut App) {
     assert!(menu.customize.display_preview.is_some());
 }
 fn settle(app: &mut App) -> Result<()> {
-    for _ in 0..40 {
-        app.update();
-        crate::playthrough::check_exit(app)?;
-    }
-    Ok(())
+    gpu::advance(app, 40, 0)
 }
 fn assert_resolution(app: &App, resolution: [u32; 2]) {
-    assert_eq!(
-        [
-            app.world().resource::<Display>().0.width,
-            app.world().resource::<Display>().0.height
-        ],
-        resolution
-    );
+    let display = app.world().resource::<Display>().0;
+    assert_eq!([display.width, display.height], resolution);
     let target = &app.world().resource::<Targets>().source;
     let size = app
         .world()
@@ -308,28 +263,5 @@ fn assert_resolution(app: &App, resolution: [u32; 2]) {
         .get(target)
         .unwrap()
         .size();
-    assert_eq!(
-        size,
-        UVec2::new(
-            resolution[0],
-            Resolution {
-                width: resolution[0],
-                height: resolution[1]
-            }
-            .scene_height()
-        )
-    );
-}
-fn capture(app: &mut App, path: &std::path::Path) -> Result<()> {
-    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let written = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    crate::new_game_capture::screenshot_held(
-        app,
-        path.to_owned(),
-        failed.clone(),
-        written.clone(),
-    )?;
-    assert!(!failed.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(written.load(std::sync::atomic::Ordering::Acquire), 1);
-    Ok(())
+    assert_eq!(size, UVec2::new(display.width, display.scene_height()));
 }

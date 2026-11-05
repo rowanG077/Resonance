@@ -5,13 +5,7 @@ use super::*;
 fn offline_restore_preserves_artes_while_user_config_applies_explicit_preferences() -> Result<()> {
     use resonance_content::input::{InputChord, PhysicalInput};
 
-    let root = asset_root();
-    let package = Arc::new(FieldPackage::prepare(
-        &root,
-        &native_field(&root, 332),
-        &mut Default::default(),
-        || false,
-    )?);
+    let package = Arc::new(iselia_package(&asset_root())?);
     let files = package.files.clone();
     let data = resonance_content::session::SessionData::load(&files)?;
     let mut checkpoint = field_checkpoint(&files)?;

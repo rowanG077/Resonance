@@ -264,11 +264,7 @@ impl Batch {
                     .flatten()
                     .map(Handle::id),
             );
-            uploads.images.extend(
-                part.materials
-                    .iter()
-                    .flat_map(|material| material.sampled.iter().flatten().map(Handle::id)),
-            );
+            uploads.images.extend(part.sampled_images());
         }
         uploads.images.extend(self.images.iter().map(Handle::id));
         info!(

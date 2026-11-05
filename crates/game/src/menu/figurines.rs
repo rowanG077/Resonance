@@ -2,17 +2,21 @@ use super::*;
 use resonance_content::figurine::{Figurine, Key};
 
 impl Menu {
-    pub fn figurines_data(&self) -> anyhow::Result<&resonance_content::figurine::FigurineBook> {
-        self.figurines_data
-            .as_ref()
-            .context("figurines page has not been prepared")
-    }
-
     pub(super) fn owned_figurines(&self) -> impl Iterator<Item = (&Key, &Figurine)> {
         self.checkpoint
             .iter()
             .flat_map(|c| &c.progress().party.figurines)
-            .filter_map(|key| Some((key, self.figurines_data.as_ref()?.records.get(key).ok()?)))
+            .filter_map(|key| {
+                Some((
+                    key,
+                    self.optional
+                        .figurines_data
+                        .as_ref()?
+                        .records
+                        .get(key)
+                        .ok()?,
+                ))
+            })
     }
 
     pub(super) fn figurine_entries(&self) -> Vec<(&Key, &Figurine)> {

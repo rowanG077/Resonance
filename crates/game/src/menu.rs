@@ -43,24 +43,7 @@ pub struct Resources {
 /// One resolved menu action per update; input producers own edges and repeat clocks.
 pub type Input = Option<MenuAction>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuAction {
-    Cancel,
-    Confirm,
-    Alternate,
-    Menu,
-    Details,
-    PreviousTab,
-    NextTab,
-    PreviousPosition,
-    NextPosition,
-    PageUp,
-    PageDown,
-    Up,
-    Down,
-    Left,
-    Right,
-}
+pub use script::controls::MenuAction;
 
 impl MenuAction {
     fn controls(self) -> &'static [StandardAction] {
@@ -75,26 +58,6 @@ impl MenuAction {
                 .find(|(button, _)| Some(*button) == self.button())
                 .map_or(&[], |(_, actions)| actions),
         }
-    }
-
-    fn button(self) -> Option<resonance_events::input::Button> {
-        use resonance_events::input::Button;
-        Some(match self {
-            Self::Cancel => Button::Cancel,
-            Self::Confirm => Button::Accept,
-            Self::Alternate => Button::Ring,
-            Self::Menu => Button::Menu,
-            Self::Details => Button::Start,
-            Self::PreviousTab => Button::PreviousPage,
-            Self::NextTab => Button::NextPage,
-            Self::Up => Button::Up,
-            Self::Down => Button::Down,
-            Self::Left => Button::Left,
-            Self::Right => Button::Right,
-            Self::PreviousPosition | Self::NextPosition | Self::PageUp | Self::PageDown => {
-                return None;
-            }
-        })
     }
 
     fn pressed(self, input: FieldInput) -> bool {
@@ -127,26 +90,17 @@ impl MenuAction {
 fn resolve_input(input: FieldInput, directions: [bool; 6]) -> Input {
     use MenuAction::*;
     // Button edges take priority over held navigation; cancel wins simultaneous presses.
-    [
-        Cancel,
-        Confirm,
-        Alternate,
-        Menu,
-        Details,
-        PreviousTab,
-        NextTab,
-        PreviousPosition,
-        NextPosition,
-    ]
-    .into_iter()
-    .find(|a| a.pressed(input))
-    .or_else(|| {
-        let [left, right, up, down, page_up, page_down] = directions;
-        [PageUp, PageDown, Up, Down, Left, Right]
-            .into_iter()
-            .zip([page_up, page_down, up, down, left, right])
-            .find_map(|(action, active)| active.then_some(action))
-    })
+    MenuAction::EDGES
+        .iter()
+        .copied()
+        .find(|a| a.pressed(input))
+        .or_else(|| {
+            let [left, right, up, down, page_up, page_down] = directions;
+            [PageUp, PageDown, Up, Down, Left, Right]
+                .into_iter()
+                .zip([page_up, page_down, up, down, left, right])
+                .find_map(|(action, active)| active.then_some(action))
+        })
 }
 
 /// A browser can request and draw one screenshot for every slot on a page.
@@ -158,32 +112,54 @@ pub enum Mode {
     Save,
     Load,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
-    GradeShop,
-    Main,
-    Party,
-    Character,
-    Status,
-    Equip,
-    Tech,
-    ExSkills,
-    Titles,
-    Rename,
-    Unison,
-    Strategy,
-    Synopsis,
-    Cooking,
-    Customize,
-    Items,
-    Collection,
-    WorldMap,
-    Monsters,
-    Figurines,
-    Manual,
-    System,
-    Slots(Mode),
+// A stock page has one screen key. Only the marked services accept typed
+// editor requests, including on modded screens with a different key.
+macro_rules! pages {
+    ($($page:ident => $screen:literal $(, $service:ident)?;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Page { $($page,)+ Slots(Mode) }
+
+        impl Page {
+            const EDITORS: &'static [(resonance_content::menu_screen::Access, Self)] = &[
+                $($((resonance_content::menu_screen::Access::$service, Self::$page),)?)+
+            ];
+
+            pub const fn screen(self) -> &'static str {
+                match self {
+                    $(Self::$page => concat!("menus/", $screen),)+
+                    Self::Slots(Mode::Save) => "menus/save",
+                    Self::Slots(Mode::Load) => "menus/load",
+                }
+            }
+        }
+    };
 }
+
+pages! {
+    GradeShop => "grade-shop";
+    Main => "main";
+    Party => "party";
+    Character => "character";
+    Status => "status", Status;
+    Equip => "equip", Equip;
+    Tech => "tech", Tech;
+    ExSkills => "ex-skill", ExSkills;
+    Titles => "titles";
+    Rename => "rename";
+    Unison => "unison", Unison;
+    Strategy => "strategy", Strategy;
+    Synopsis => "synopsis", Synopsis;
+    Cooking => "cooking", Cooking;
+    Customize => "customize";
+    Items => "items", Items;
+    Collection => "collection";
+    WorldMap => "world-map";
+    Monsters => "monsters";
+    Figurines => "figurines";
+    Manual => "manual";
+    System => "system", System;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     ReadSlots,
@@ -263,17 +239,52 @@ pub struct Drafts {
     pub binding_error: Option<String>,
 }
 
+// An optional page owns its loader, public accessor and failure diagnostic.
+// Only successful loads are shared by menu clones. A language switch discards
+// every cached page together, and a failed admission can always be retried.
+macro_rules! optional_pages {
+    (|$files:ident| $($page:ident => $field:ident: $ty:ty, $label:literal, $load:expr;)+) => {
+        #[derive(Default, Clone)]
+        struct OptionalPages {
+            $($field: Option<Arc<$ty>>,)+
+        }
+        impl OptionalPages {
+            fn prepare(&mut self, page: Page, $files: &Files) -> anyhow::Result<()> {
+                match page {
+                    $(Page::$page if self.$field.is_none() => self.$field = Some($load?.into()),)+
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        impl Menu {
+            $(pub fn $field(&self) -> anyhow::Result<&$ty> {
+                self.optional.$field.as_deref().context(concat!($label, " page has not been prepared"))
+            })+
+        }
+    };
+}
+
+optional_pages! { |files|
+    Manual => manual_data: menu_data::TrainingManual, "manual",
+        files.validated_document(menu_data::MANUAL_PATH, menu_data::TrainingManual::validate);
+    Figurines => figurines_data: resonance_content::figurine::FigurineBook, "figurines",
+        resonance_content::figurine::FigurineBook::load(files);
+    Synopsis => synopsis_data: menu_data::SynopsisData, "synopsis",
+        files.validated_document(menu_data::SYNOPSIS_PATH, menu_data::SynopsisData::validate);
+    Customize => customize_data: resonance_content::options::Prepared, "customization",
+        resonance_content::options::load(files);
+    Rename => rename_data: menu_data::RenameData, "name editor",
+        files.validated_document(menu_data::RENAME_PATH, menu_data::RenameData::validate);
+}
+
 #[derive(Clone)]
 pub struct Menu {
     scripts: script::Runtime,
     /// Opaque script memory follows this visit, including predicted frames.
     pub ui: script::UiState,
     pub resources: Option<Arc<Resources>>,
-    manual_data: Option<Arc<menu_data::TrainingManual>>,
-    figurines_data: Option<resonance_content::figurine::FigurineBook>,
-    synopsis_data: Option<Arc<menu_data::SynopsisData>>,
-    customize_data: Option<resonance_content::options::Prepared>,
-    rename_data: Option<Arc<menu_data::RenameData>>,
+    optional: OptionalPages,
     failure: Option<Arc<anyhow::Error>>,
     /// Index into the party's formation, independent of the current list row.
     pub character: usize,
@@ -313,51 +324,15 @@ impl Menu {
         self.scripts = script::Runtime::default();
         self.start_at(Page::Main);
         self.resources = Some(resources);
-        self.manual_data = None;
-        self.figurines_data = None;
-        self.synopsis_data = None;
-        self.customize_data = None;
-        self.rename_data = None;
+        self.optional = Default::default();
     }
 
-    /// Optional pages decode their own verified bytes only when selected.
     fn admit_page(&mut self, page: Page) -> bool {
-        let result = (|| -> anyhow::Result<()> {
-            let resources = self
-                .resources
-                .as_ref()
-                .context("menu resources are unavailable")?;
-            match page {
-                Page::Manual if self.manual_data.is_none() => {
-                    self.manual_data = Some(resources.files.validated_document(
-                        menu_data::MANUAL_PATH,
-                        menu_data::TrainingManual::validate,
-                    )?);
-                }
-                Page::Figurines if self.figurines_data.is_none() => {
-                    self.figurines_data = Some(resonance_content::figurine::FigurineBook::load(
-                        &resources.files,
-                    )?);
-                }
-                Page::Synopsis if self.synopsis_data.is_none() => {
-                    self.synopsis_data = Some(resources.files.validated_document(
-                        menu_data::SYNOPSIS_PATH,
-                        menu_data::SynopsisData::validate,
-                    )?);
-                }
-                Page::Customize if self.customize_data.is_none() => {
-                    self.customize_data = Some(resonance_content::options::load(&resources.files)?);
-                }
-                Page::Rename if self.rename_data.is_none() => {
-                    self.rename_data = Some(resources.files.validated_document(
-                        menu_data::RENAME_PATH,
-                        menu_data::RenameData::validate,
-                    )?);
-                }
-                _ => {}
-            }
-            Ok(())
-        })();
+        let result = self
+            .resources
+            .as_ref()
+            .context("menu resources are unavailable")
+            .and_then(|resources| self.optional.prepare(page, &resources.files));
         match result {
             Ok(()) => true,
             Err(error) => {
@@ -398,11 +373,7 @@ impl Menu {
             scripts: script::Runtime::at(page),
             ui: Default::default(),
             resources: None,
-            manual_data: None,
-            figurines_data: None,
-            synopsis_data: None,
-            customize_data: None,
-            rename_data: None,
+            optional: Default::default(),
             failure: None,
             character: 0,
             tech_connected: [true, false, false, false],
@@ -541,7 +512,7 @@ impl Menu {
         }
         let drafts = self.scripts.drafts_mut();
         if drafts.key_capture.is_some() || drafts.binding_error.is_some() {
-            let labels = self.customize_data.as_ref().map_or_else(
+            let labels = self.optional.customize_data.as_ref().map_or_else(
                 || &resonance_content::options::engine().labels,
                 |data| &data.document.labels,
             );
@@ -572,6 +543,7 @@ mod tests {
     use super::*;
     use crate::field::FieldInput;
     use resonance_events::input::Button;
+    use script::press;
 
     #[test]
     #[ignore = "requires prepared menu/session data; no devices"]
@@ -627,11 +599,14 @@ mod tests {
                         snapshot.insert(path.into(), bytes.into());
                     }
                     let diagnostics = snapshot.diagnostics().clone();
-                    let before = diagnostics
-                        .entries()
-                        .iter()
-                        .map(|entry| entry.occurrences)
-                        .sum::<u64>();
+                    let occurrences = || {
+                        diagnostics
+                            .entries()
+                            .iter()
+                            .map(|entry| entry.occurrences)
+                            .sum::<u64>()
+                    };
+                    let before = occurrences();
                     let mut menu = Menu::new(Page::Items, None, false);
                     menu.resources = Some(Arc::new(Resources {
                         session: session.clone(),
@@ -643,14 +618,7 @@ mod tests {
                     assert_eq!(menu.page(), Page::Items);
                     assert!(menu.notice.take().is_some());
                     assert_eq!(menu.take_failure().is_some(), paranoid);
-                    assert_eq!(
-                        diagnostics
-                            .entries()
-                            .iter()
-                            .map(|entry| entry.occurrences)
-                            .sum::<u64>(),
-                        before + 1
-                    );
+                    assert_eq!(occurrences(), before + 1);
                     let resources = Arc::get_mut(menu.resources.as_mut().unwrap()).unwrap();
                     Arc::get_mut(&mut resources.files)
                         .unwrap()
@@ -706,11 +674,7 @@ mod tests {
         main.prepare_scripts().unwrap();
         main.select_main(Page::System);
         main.step(FieldInput {
-            pressed_buttons: [
-                resonance_events::input::Button::Accept,
-                resonance_events::input::Button::NextPage,
-            ]
-            .into(),
+            pressed_buttons: [Button::Accept, Button::NextPage].into(),
             direction: [-1., 1.],
             ..Default::default()
         });
@@ -734,11 +698,7 @@ mod tests {
         menu.step(down);
         assert_eq!(menu.ui.get("menu::main_state::selected", 0), 0);
         menu.step(FieldInput {
-            pressed_buttons: [
-                resonance_events::input::Button::Cancel,
-                resonance_events::input::Button::Accept,
-            ]
-            .into(),
+            pressed_buttons: [Button::Cancel, Button::Accept].into(),
             ..down
         });
         assert_eq!(menu.ui.get("menu::system_state::closing", 0), 1);
@@ -747,7 +707,7 @@ mod tests {
         slots.slots = Some(Default::default());
         slots.finish(None);
         slots.step(FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Accept].into(),
+            pressed_buttons: [Button::Accept].into(),
             direction: [1., 0.],
             ..Default::default()
         });
@@ -761,10 +721,7 @@ mod tests {
         assert_eq!(menu.take_command(), Some(Command::ReadSlots));
         menu.slots = Some(Default::default());
         menu.finish(None);
-        let accept = FieldInput {
-            pressed_buttons: [Button::Accept].into(),
-            ..Default::default()
-        };
+        let accept = press(Button::Accept);
         menu.step(accept);
         assert_eq!(menu.ui.get("menu::slots_state::answer", -1), 1);
         assert!(menu.take_command().is_none());
@@ -780,18 +737,12 @@ mod tests {
             ..accept
         });
         assert_eq!(menu.take_command(), Some(Command::Save(0)));
-        menu.step(FieldInput {
-            pressed_buttons: [Button::Cancel].into(),
-            ..Default::default()
-        });
+        menu.step(press(Button::Cancel));
         assert!(!menu.closed);
         menu.finish(Some("Save successful.".into()));
         menu.step(accept);
         assert!(menu.notice.is_none());
-        menu.step(FieldInput {
-            pressed_buttons: [Button::Cancel].into(),
-            ..Default::default()
-        });
+        menu.step(press(Button::Cancel));
         assert!(menu.closed);
     }
 
@@ -803,10 +754,7 @@ mod tests {
         slots.insert(0, Slot::Invalid("Invalid save".into()));
         menu.slots = Some(slots.into());
         menu.finish(None);
-        let accept = FieldInput {
-            pressed_buttons: [Button::Accept].into(),
-            ..Default::default()
-        };
+        let accept = press(Button::Accept);
         menu.step(accept);
         assert_eq!(menu.ui.get("menu::slots_state::answer", -1), 0);
         assert_eq!(

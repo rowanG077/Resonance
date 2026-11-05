@@ -1,25 +1,89 @@
 //! Persistent native fixture publication is separate from repeated encounter
 //! checks, so a playback failure never requires rendering the soundtrack again.
 use super::*;
+use crate::test_support::installed_assets;
+use resonance_content::{battle_audio::Selection, library::Snapshot};
 use resonance_content::{menu_data::MenuData, session::SessionData};
 use resonance_events::{
     battle::{DefeatPolicy, Setup},
     party::Party,
 };
+use resonance_game::battle::encounter::Prepared;
 use resonance_game::battle::encounter::{Assets, PrepareOptions, fixtures::native_formation};
-use std::path::PathBuf;
 
-fn directory(variable: &str) -> Result<PathBuf> {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .with_context(|| format!("set {variable}"))
+struct Fixture {
+    library: Library,
+    diagnostics: Diagnostics,
+    files: Files,
+    data: SessionData,
+    menus: MenuData,
+}
+
+impl Fixture {
+    fn new(library: Library) -> Result<Self> {
+        let diagnostics = Diagnostics::new(true);
+        let mut snapshot = library.snapshot();
+        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
+        let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
+        let data = SessionData::load(&files)?;
+        let menus = MenuData::load(&files)?;
+        Ok(Self {
+            library,
+            diagnostics,
+            files,
+            data,
+            menus,
+        })
+    }
+
+    fn party(&self, members: &[u32]) -> Result<Party> {
+        let mut party = Party::new(&self.data, Default::default()).map_err(anyhow::Error::msg)?;
+        party.formation = members
+            .iter()
+            .map(|&id| self.library.native_key(id))
+            .collect::<Result<_>>()?;
+        party.field_leader = party.formation.first().cloned();
+        Ok(party)
+    }
+
+    fn prepare(
+        &self,
+        snapshot: &mut Snapshot,
+        party: &Party,
+        formation: u16,
+    ) -> Result<(Assets, Prepared, Selection)> {
+        let library = &self.library;
+        let event = formation == 4;
+        let mut setup = native_formation(
+            library,
+            u32::from(formation),
+            if event { 26 } else { 13 },
+            DefeatPolicy::GameOver,
+        )?;
+        if event {
+            setup.route = [2, 3, 600, 0, 3];
+            setup.music = Some(library.native_key(91)?);
+        }
+        Assets::capture(
+            snapshot,
+            &self.menus,
+            &self.data,
+            party,
+            setup,
+            self.diagnostics.clone(),
+            &|| false,
+        )?
+        .prepare_named(&self.menus, options(library, formation)?)
+    }
 }
 
 #[test]
 #[ignore = "publishes title fields to a new RESONANCE_NAMED_TITLE_FIELDS mod directory; uses shared resources from the named battle fixture"]
 fn publish_named_title_fields_fixture() -> Result<()> {
-    let source = directory("RESONANCE_TEST_ASSETS")?;
-    let output = directory("RESONANCE_NAMED_TITLE_FIELDS")?;
+    let source = installed_assets()?;
+    let output = std::env::var_os("RESONANCE_NAMED_TITLE_FIELDS")
+        .map(std::path::PathBuf::from)
+        .context("set RESONANCE_NAMED_TITLE_FIELDS")?;
     fs::create_dir(&output).context("title fixture destination must be new")?;
     resonance_content::library::init_mod(&output)?;
     let mut snapshot = resonance_content::library::Library::open(&source, &[])?.snapshot();
@@ -65,37 +129,10 @@ fn options(library: &Library, formation: u16) -> Result<PrepareOptions> {
 #[test]
 #[ignore = "requires installed assets; prepares event actors using shared field settings without PCM"]
 fn named_event_actors_capture_shared_field_settings() -> Result<()> {
-    let library = named_library()?;
-    let diagnostics = Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
-    let data = SessionData::load(&files)?;
-    let menus = MenuData::load(&files)?;
-    let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-    party.formation = [1, 2, 3, 9]
-        .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-    party.field_leader = party.formation.first().cloned();
-    let mut snapshot = library.snapshot();
-    let catalogue =
-        resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
-    let inputs = Assets::capture(
-        &mut snapshot,
-        &menus,
-        &data,
-        &party,
-        Setup {
-            route: [2, 3, 600, 0, 3],
-            music: Some(library.native_key::<resonance_content::music::Definition>(91)?),
-            ..native_formation(&library, 4, 26, DefeatPolicy::GameOver)?
-        },
-        diagnostics.clone(),
-        &|| false,
-    )?;
-    let (assets, mut prepared, _) =
-        inputs.prepare_named(&menus, options(&library, 4)?, &catalogue)?;
+    let fixture = Fixture::new(named_library()?)?;
+    let party = fixture.party(&[1, 2, 3, 9])?;
+    let mut snapshot = fixture.library.snapshot();
+    let (assets, mut prepared, _) = fixture.prepare(&mut snapshot, &party, 4)?;
     assert!(
         assets
             .files
@@ -174,7 +211,7 @@ fn named_event_actors_capture_shared_field_settings() -> Result<()> {
     }
     assert!(playback.events.main_finished());
     assert!(checked_controllers);
-    assert!(!diagnostics.has_errors());
+    assert!(!fixture.diagnostics.has_errors());
     Ok(())
 }
 
@@ -184,7 +221,7 @@ fn named_world_battle_worker_prepares_its_own_toon_ramp() -> Result<()> {
     use crate::{battle::Entry, loading};
     use resonance_content::model_preview::document::TOON_RAMP;
 
-    let root = directory("RESONANCE_TEST_ASSETS")?;
+    let root = installed_assets()?;
     let work = tempfile::tempdir()?;
     let save = work.path().join("world.json");
     crate::prepare_overworld_test_fixture(&root, &[], &save)?;
@@ -221,7 +258,7 @@ fn named_world_battle_worker_prepares_its_own_toon_ramp() -> Result<()> {
 #[ignore = "requires complete RESONANCE_TEST_ASSETS; exercises the production battle worker with a mod-owned recording"]
 fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> {
     use crate::{battle::Entry, loading, new_game};
-    let root = directory("RESONANCE_TEST_ASSETS")?;
+    let root = installed_assets()?;
     let modification = tempfile::tempdir()?;
     resonance_content::library::init_mod(modification.path())?;
     let owner = modification.path().join("audio/music");
@@ -321,25 +358,19 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
 #[test]
 #[ignore = "requires complete RESONANCE_TEST_ASSETS; prepares native encounters and their FLAC audio"]
 fn named_complete_encounters_prepare_from_current_library() -> Result<()> {
-    let root = directory("RESONANCE_TEST_ASSETS")?;
-    verify_encounters(Library::open(&root, &[])?, true)
+    verify_encounters(true)
 }
 
 #[test]
 #[ignore = "requires complete RESONANCE_TEST_ASSETS; CPU preparation without PCM"]
 fn named_encounter_models_and_simulation_prepare_all_costumes() -> Result<()> {
-    let root = directory("RESONANCE_TEST_ASSETS")?;
-    verify_encounters(Library::open(&root, &[])?, false)
+    verify_encounters(false)
 }
 
-fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
-    let diagnostics = Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
+fn verify_encounters(with_audio: bool) -> Result<()> {
+    let fixture = Fixture::new(named_library()?)?;
+    let library = &fixture.library;
     let mut cache = crate::loading::Cache::default();
-    let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
-    let data = Arc::new(SessionData::load(&files)?);
-    let menus = Arc::new(MenuData::load(&files)?);
     let mut cases = vec![(1, vec![1, 2, 3], 0), (2, vec![1, 2, 3], 0)];
     for costume in 0..5 {
         for members in [vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![9]] {
@@ -353,12 +384,7 @@ fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
     cases.push((4, vec![1, 2, 3, 9], 0));
     for (formation, members, costume) in cases {
         let started = std::time::Instant::now();
-        let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-        party.formation = members
-            .iter()
-            .map(|&id| library.native_key::<resonance_content::characters::Entry>(id))
-            .collect::<Result<Vec<_>>>()?;
-        party.field_leader = party.formation.first().cloned();
+        let mut party = fixture.party(&members)?;
         for owner in &party.formation {
             let member = party
                 .members
@@ -366,12 +392,12 @@ fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
                 .find(|member| &member.character == owner)
                 .context("missing selected member")?;
             member.costume = owned_key::<resonance_content::costumes::Entry>(
-                &library,
+                library,
                 "bindings/costumes.jsonc",
                 owner,
                 costume,
             )?;
-            if let Some((title, _)) = menus.titles.iter().find(|(_, title)| {
+            if let Some((title, _)) = fixture.menus.titles.iter().find(|(_, title)| {
                 title.character == *owner && title.costume.as_ref() == Some(&member.costume)
             }) {
                 member.title = title.clone();
@@ -380,43 +406,17 @@ fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
         }
         for (index, level) in [(0, 3), (1, 1), (2, 2)] {
             party
-                .raise_level(&data, index, level, None, || 7)
+                .raise_level(&fixture.data, index, level, None, || 7)
                 .map_err(anyhow::Error::msg)?;
         }
-        let event = formation == 4;
-        let mut snapshot = library.snapshot();
-        let catalogue =
-            resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| {
-                false
-            })?;
-        let inputs = Assets::capture(
-            &mut snapshot,
-            &menus,
-            &data,
-            &party,
-            Setup {
-                route: if event { [2, 3, 600, 0, 3] } else { [0; 5] },
-                music: event
-                    .then(|| library.native_key::<resonance_content::music::Definition>(91))
-                    .transpose()?,
-                ..native_formation(
-                    &library,
-                    u32::from(formation),
-                    if event { 26 } else { 13 },
-                    DefeatPolicy::GameOver,
-                )?
-            },
-            diagnostics.clone(),
-            &|| false,
-        )?;
-        let (assets, mut prepared, selected) =
-            inputs.prepare_named(&menus, options(&library, formation)?, &catalogue)?;
+        let mut snapshot = fixture.library.snapshot();
+        let (assets, mut prepared, selected) = fixture.prepare(&mut snapshot, &party, formation)?;
         let audio = if with_audio {
             Some(crate::battle_audio::Assets::capture_named(
-                &catalogue,
+                &assets.audio,
                 &selected,
                 &mut snapshot,
-                diagnostics.clone(),
+                fixture.diagnostics.clone(),
                 &mut cache.audio,
                 &|| false,
             )?)
@@ -437,11 +437,14 @@ fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
             let current = prepared.core.step(Default::default())?;
             combat |= current.combat_active;
         }
-        assert!(event || combat, "ordinary encounter never entered combat");
+        assert!(
+            formation == 4 || combat,
+            "ordinary encounter never entered combat"
+        );
         // Capturing the selected stream proves current FLAC bounds and ownership;
         // the field/battle audio tests exercise its mixer and handoff clocks.
         drop(audio);
-        assert!(!diagnostics.has_errors());
+        assert!(!fixture.diagnostics.has_errors());
         eprintln!(
             "Named formation {formation}, party {members:?}, costume {costume} (recorded audio={with_audio}): 600 simulation frames advanced, {} render models, {} effect banks, {} songs, {} cues, {} voices, checked in {:.2}s",
             prepared.models.len(),
@@ -462,33 +465,16 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
         ActorId, BattleInput, BattlePhase, ButtonInput, Control, ControlInput, Cue, WeaponSlot,
         WeaponTrailDuration,
     };
-    let library = named_library()?;
-    let diagnostics = Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
-    let data = SessionData::load(&files)?;
-    let menus = MenuData::load(&files)?;
-    let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-    party.formation = vec![library.native_key::<resonance_content::characters::Entry>(1)?];
-    party.field_leader = party.formation.first().cloned();
-    let mut snapshot = library.snapshot();
-    let catalogue =
-        resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
-    let inputs = Assets::capture(
-        &mut snapshot,
-        &menus,
-        &data,
-        &party,
-        native_formation(&library, 1, 13, DefeatPolicy::GameOver)?,
-        diagnostics.clone(),
-        &|| false,
-    )?;
-    let (_, mut prepared, _) = inputs.prepare_named(&menus, options(&library, 1)?, &catalogue)?;
+    let fixture = Fixture::new(named_library()?)?;
+    let party = fixture.party(&[1])?;
+    let mut snapshot = fixture.library.snapshot();
+    let (_, mut prepared, _) = fixture.prepare(&mut snapshot, &party, 1)?;
     let owner = ActorId::from_index(0)?;
     // Learning Demon Fang on the first swing would replace the normal attack.
-    let demon_fang =
-        crate::battle::native_technique(&files, symphonia_constants::TechniqueId::DemonFangLloyd)?;
+    let demon_fang = crate::battle::native_technique(
+        &fixture.files,
+        symphonia_constants::TechniqueId::DemonFangLloyd,
+    )?;
     prepared
         .core
         .record_technique_acquisition(owner, demon_fang)?;
@@ -541,7 +527,7 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
     }
     // The contact requests its full duration before presentation counts down the first update.
     assert_eq!(trails, [(WeaponSlot(0), WeaponTrailDuration::AtLeast(40))]);
-    assert!(!diagnostics.has_errors());
+    assert!(!fixture.diagnostics.has_errors());
     Ok(())
 }
 
@@ -556,22 +542,15 @@ fn check_boss_defeat_voices(dub: &str) -> Result<()> {
     use resonance_battle::{
         ActionRequest, ActorId, BattleInput, BattlePhase, BattleResult, Cue, VoicePriority,
     };
-    let root = directory("RESONANCE_TEST_ASSETS")?;
+    let root = installed_assets()?;
     let library = Library::open_with_languages(&root, &[], "english", dub)?;
     assert_eq!(library.audio_language(), dub);
-    let diagnostics = Diagnostics::new(true);
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
-    let demon_fang =
-        crate::battle::native_technique(&files, symphonia_constants::TechniqueId::DemonFangLloyd)?;
-    let data = SessionData::load(&files)?;
-    let menus = MenuData::load(&files)?;
-    let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-
-    let mut snapshot = library.snapshot();
-    let catalogue =
-        resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
+    let fixture = Fixture::new(library)?;
+    let demon_fang = crate::battle::native_technique(
+        &fixture.files,
+        symphonia_constants::TechniqueId::DemonFangLloyd,
+    )?;
+    let mut snapshot = fixture.library.snapshot();
     let mut cache = crate::loading::Cache::default();
     // Steam BTLSTR rows and elapsed updates from the fatal hit to full cover.
     for (formation, stream, english, japanese) in [
@@ -587,40 +566,13 @@ fn check_boss_defeat_voices(dub: &str) -> Result<()> {
         (4, Some(798), 289, 206),  // Vidarr
     ] {
         let ticks = if dub == "japanese" { japanese } else { english };
-        let event = formation == 4;
-        let members: &[u32] = if event { &[1, 2, 3, 9] } else { &[1] };
-        party.formation = members
-            .iter()
-            .map(|&id| library.native_key(id))
-            .collect::<Result<_>>()?;
-        party.field_leader = party.formation.first().cloned();
-        let inputs = Assets::capture(
-            &mut snapshot,
-            &menus,
-            &data,
-            &party,
-            Setup {
-                route: if event { [2, 3, 600, 0, 3] } else { [0; 5] },
-                music: event
-                    .then(|| library.native_key::<resonance_content::music::Definition>(91))
-                    .transpose()?,
-                ..native_formation(
-                    &library,
-                    u32::from(formation),
-                    if event { 26 } else { 13 },
-                    DefeatPolicy::GameOver,
-                )?
-            },
-            diagnostics.clone(),
-            &|| false,
-        )?;
-        let (_, mut prepared, selected) =
-            inputs.prepare_named(&menus, options(&library, formation)?, &catalogue)?;
+        let party = fixture.party(if formation == 4 { &[1, 2, 3, 9] } else { &[1] })?;
+        let (assets, mut prepared, selected) = fixture.prepare(&mut snapshot, &party, formation)?;
         let audio = crate::battle_audio::Assets::capture_named(
-            &catalogue,
+            &assets.audio,
             &selected,
             &mut snapshot,
-            diagnostics.clone(),
+            fixture.diagnostics.clone(),
             &mut cache.audio,
             &|| false,
         )?;
@@ -640,8 +592,8 @@ fn check_boss_defeat_voices(dub: &str) -> Result<()> {
         let mut defeat = None;
         let defeat_cry = stream
             .map(|id| {
-                catalogue.bind(
-                    catalogue.bindings.voices.target(id)?,
+                assets.audio.bind(
+                    assets.audio.bindings.voices.target(id)?,
                     resonance_content::sound::Role::RecordedVoice,
                 )
             })

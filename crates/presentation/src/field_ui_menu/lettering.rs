@@ -1,7 +1,6 @@
 //! Text formatting and bitmap glyph operations shared by menu paint programs.
 use super::shapes::{at, dimension};
 use super::*;
-use resonance_content::input::Keymap;
 use resonance_game::menu::script::paint::Operation;
 
 impl Canvas<'_, '_> {
@@ -49,7 +48,7 @@ impl Canvas<'_, '_> {
                 let position = at(x, y)?;
                 let size = dimension(size)?;
                 let map = if default_keys != 0 {
-                    &Keymap::default()
+                    &DEFAULT_UI.keymap
                 } else if let Some(settings) = self.draw.preferences {
                     &settings.keymap
                 } else {

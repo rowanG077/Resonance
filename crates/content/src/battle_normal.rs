@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 pub mod document;
 
 /// One continuous shot on the attacker's timeline. The last key ends the shot.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct CameraShot {
     pub vertical_fov_degrees: f32,
     pub keys: Vec<CameraKey>,
@@ -62,8 +61,7 @@ impl CameraShot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CameraKey {
     /// Gameplay ticks since the camera event.
     pub tick: u16,
@@ -75,30 +73,26 @@ pub struct CameraKey {
     pub pitch: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq)]
 pub struct Attack {
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
     /// Inclusive input deadline for this attack when earlier than its end.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combo_input_until: Option<u16>,
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_pose: Option<ActionPose>,
     pub events: Vec<(u16, Event)>,
 }
 
 /// A resident member uses the timeline's hit. A named projectile owns its hit and rebounds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum ProjectileRef {
     Resident(u8),
     Named(crate::action::ProjectileKey),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, PartialEq)]
 #[serde(
     rename_all = "snake_case",
     bound(
@@ -123,9 +117,7 @@ pub enum Event<
     /// Release a shared projectile.
     Projectile {
         member: P,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         hit: Option<H>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<F>,
     },
     /// A callback-owned launch normalized to the same projectile recipe as the
@@ -133,14 +125,12 @@ pub enum Event<
     EmitProjectile {
         definition: Box<crate::battle_projectile::Projectile>,
         hit: H,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<F>,
     },
     /// Recover living allies within horizontal range, excluding the action owner.
     HealOtherAllies {
         radius: f32,
         percent: u8,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         tint: Option<[u8; 3]>,
     },
     Throw {
@@ -179,7 +169,6 @@ pub enum Event<
         distance: f32,
         duration: u16,
         /// Local point on the attacker, sampled once when the shot starts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         focus_offset: Option<[f32; 3]>,
     },
     PassThrough(bool),
@@ -208,10 +197,8 @@ pub enum Event<
     /// change from a direct request for the same technique.
     VoiceChoice {
         options: Vec<V>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         elemental_change: Option<bool>,
         /// A shorter take for a call held behind a previous line.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         short_if_delayed: Option<V>,
     },
 }
@@ -300,7 +287,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 pub struct WeaponFlight {
     pub outbound_ticks: u16,
     pub speed: f32,

@@ -66,12 +66,12 @@ impl NativeHost<'_> {
             )?;
         }
         let operation = self.world.operations.begin()?;
-        *self.wait = Some(if matches!(target, crate::menu::Target::Script { .. }) {
+        let wait = if matches!(target, crate::menu::Target::Script { .. }) {
             Wait::Result(operation.clone())
         } else {
             Wait::Menu(operation.clone())
-        });
+        };
         self.world.menu_request = Some(crate::menu::Request { target, operation });
-        Ok(NativeResult::Suspend)
+        self.suspend(wait)
     }
 }

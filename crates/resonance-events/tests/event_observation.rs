@@ -1,17 +1,16 @@
+#[path = "common/bytecode.rs"]
+pub mod bytecode;
 use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
 use std::sync::Arc;
-use symphonia_script::{NativeCall, Program};
+use symphonia_script::NativeCall;
 
 #[test]
 fn owner_observation_borrows_call_and_service_state_without_polling_or_resuming() {
     // A scenario Call enters a real YieldCommand(2, 0); no VM seek or stack seed.
-    let mut words = vec![4, 0, 0, 0, 0x2002, 3, 0x20ff];
-    for value in [2_u16, 0] {
-        words.extend([0x0200, value, 0, 0x3000, 0x4000]);
-    }
-    words.extend([0x2000 | NativeCall::YieldCommand as u16, 0x2003]);
-    let code: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
-    let program = Arc::new(Program::decode(&code).unwrap());
+    let mut main = vec![0x2002, 3, 0x20ff];
+    bytecode::native(&mut main, NativeCall::YieldCommand, &[2, 0]);
+    main.push(0x2003);
+    let program = bytecode::decode(bytecode::scenario(&main, &[])).unwrap();
     let mut world = GameWorld::default();
     let dialogue = world
         .show_notice(

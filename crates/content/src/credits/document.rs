@@ -3,22 +3,18 @@
 use super::{Credits, Manifest, Operation, Scroll, Style};
 use crate::{field_audio::Voice, font::UiTexture, library::Snapshot, preparation};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const PATH: &str = "ui/credits/credits.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Recording {
     #[asset_schema(as = "crate::media::links::AudioFile")]
     pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Definition {
     pub style: Style,
     pub scroll: Scroll,
@@ -33,14 +29,13 @@ pub struct Definition {
 
 /// Text advances one normal line after its last line. Images do not advance;
 /// an explicit gap positions the following block. All distances are pixels.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Block {
     Text {
         lines: Vec<String>,
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         align: Alignment,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         line_spacing: Option<u16>,
     },
     Gap {
@@ -55,18 +50,7 @@ pub enum Block {
     },
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq)]
 pub enum Alignment {
     #[default]
     Center,

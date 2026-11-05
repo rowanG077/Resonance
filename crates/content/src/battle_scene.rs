@@ -1,7 +1,7 @@
 //! Artwork and contact metadata for stored battle scenes.
 use crate::battle_model::Weapon;
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 
 pub mod document;
@@ -12,42 +12,33 @@ mod summon;
 pub use spell::*;
 pub use summon::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(deny_unknown_fields, bound(deserialize = "W: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Scene<W = Weapon> {
     /// Standard source bank, consumed by the shared effect preparation path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutin: Option<Texture>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon: Option<W>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projectiles: Vec<SceneProjectile>,
     /// Participant action tracks, in the scene's authored variant order.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub actions: BTreeMap<u8, SceneAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions_error: Option<String>,
     pub duration: u16,
     /// Scenery RGB uses 64 as neutral; actor lighting is independent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_color: Option<[u8; 3]>,
     /// Active-scene framing constrains ordinary tracking after the caster close-up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraBounds>,
     /// Applied once at scene initialization, independently of party reservations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caster_protection: Option<CasterProtection>,
     /// Timed healing, support or status changes, independent of projectile choreography.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery: Vec<Recovery>,
     /// Native strategies consume these parameters after resolving all dependencies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_recipe: Option<SpellRecipe>,
     /// Reserve actions and grant protection when a stored spell initializes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_reservation: Option<SpellReservation>,
     /// Sampled scene-local emitter anchors, beginning with initialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -108,16 +99,14 @@ impl<W> Scene<W> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum CasterProtection {
     Armor(u16),
     Transition(u16),
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy)]
 pub struct SpellReservation {
     pub party_protection: u16,
     /// The active scene tick that releases the action reservation.
@@ -135,8 +124,7 @@ impl SpellReservation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct EffectPath {
     pub member: u16,
     pub positions: Vec<[f32; 3]>,
@@ -160,14 +148,11 @@ impl EffectPath {
 }
 
 /// A stored participant track. The Unison role supplies its callbacks and equipment.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default)]
 pub struct UnisonTrack {
     pub duration: u16,
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_pose: Option<crate::battle_action::ActionPose>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub manual_trails: bool,
@@ -176,7 +161,7 @@ pub struct UnisonTrack {
     pub events: Vec<(u16, crate::battle_normal::Event)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SceneAction {
     Prepared(Box<UnisonTrack>),
@@ -192,7 +177,7 @@ impl SceneAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 pub struct CameraBounds {
     pub minimum_distance: f32,
     pub minimum_elevation: f32,
@@ -211,12 +196,10 @@ impl CameraBounds {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct SceneProjectile {
     pub projectile: crate::battle_projectile::Projectile,
     /// Index in `hits` for contacts that omit `hit_variant`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_hit: Option<usize>,
     /// Authored contact variants, bound to this template's damage kind and recoil.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -241,7 +224,7 @@ impl SceneProjectile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Texture {
     /// Palette pages retain their original order.
     pub images: Vec<crate::font::UiTexture>,

@@ -117,24 +117,9 @@ impl Value {
         right: Self,
     ) -> Result<Self, String> {
         use crate::authored::BinaryOp::*;
-        let compare = |order: std::cmp::Ordering| {
-            Self::Bool(match operation {
-                Eq | EqF32 => order.is_eq(),
-                Ne | NeF32 => !order.is_eq(),
-                LtI32 | LtF32 => order.is_lt(),
-                LeI32 | LeF32 => !order.is_gt(),
-                GtI32 | GtF32 => order.is_gt(),
-                GeI32 | GeF32 => !order.is_lt(),
-                _ => unreachable!(),
-            })
-        };
-        let comparison = matches!(
-            operation,
-            Eq | Ne | LtI32 | LeI32 | GtI32 | GeI32 | EqF32 | NeF32 | LtF32 | LeF32 | GtF32 | GeF32
-        );
         if let (Self::String(a), Self::String(b)) = (&left, &right) {
-            if comparison {
-                return Ok(compare(a.cmp(b)));
+            if let Some(value) = operation.compare(a, b) {
+                return Ok(Self::Bool(value));
             }
             if operation == AddI32 {
                 if a.len()
@@ -146,23 +131,11 @@ impl Value {
                 return Self::string(format!("{a}{b}"));
             }
         }
-        let floating = matches!(
-            operation,
-            AddF32
-                | SubF32
-                | MulF32
-                | DivF32
-                | RemF32
-                | EqF32
-                | NeF32
-                | LtF32
-                | LeF32
-                | GtF32
-                | GeF32
-        );
-        if !floating && let (Some(a), Some(b)) = (left.integer(), right.integer()) {
-            if comparison {
-                return Ok(compare(a.cmp(&b)));
+        if !operation.floating()
+            && let (Some(a), Some(b)) = (left.integer(), right.integer())
+        {
+            if let Some(value) = operation.compare(a, b) {
+                return Ok(Self::Bool(value));
             }
             let value = match operation {
                 AddI32 | AddF32 => a.checked_add(b),
@@ -191,8 +164,8 @@ impl Value {
         }
         if matches!((&left, &right), (Self::Number(_), Self::Number(_))) {
             let (a, b) = (left.exact_float()?, right.exact_float()?);
-            if comparison {
-                return Ok(compare(a.partial_cmp(&b).ok_or("nonfinite comparison")?));
+            if let Some(value) = operation.compare(a, b) {
+                return Ok(Self::Bool(value));
             }
             let value = match operation {
                 AddI32 | AddF32 => a + b,

@@ -34,47 +34,25 @@ pub const WORLD_DEPTH: f32 = TILE_SIZE * TILE_ROWS as f32;
 pub const AREA_COLUMNS: usize = 24;
 pub const AREA_ROWS: usize = 18;
 pub const SURFACES: usize = TerrainSurface::ALL.len();
-pub const TERRAINS: usize = 10;
+pub const TERRAINS: usize = Terrain::ALL.len();
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Terrain {
-    Grassland,
-    Road,
-    Wasteland,
-    Snowfield,
-    Desert,
-    Forest,
-    DeepForest,
-    Beach,
-    Bridge,
-    Mountains,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Terrain {
+        Grassland,
+        Road,
+        Wasteland,
+        Snowfield,
+        Desert,
+        Forest,
+        DeepForest,
+        Beach,
+        Bridge,
+        Mountains,
+    }
 }
 impl Terrain {
-    pub const ALL: [Self; TERRAINS] = [
-        Self::Grassland,
-        Self::Road,
-        Self::Wasteland,
-        Self::Snowfield,
-        Self::Desert,
-        Self::Forest,
-        Self::DeepForest,
-        Self::Beach,
-        Self::Bridge,
-        Self::Mountains,
-    ];
-
     pub fn index(self) -> usize {
         self as usize
     }

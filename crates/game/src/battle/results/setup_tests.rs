@@ -1,6 +1,7 @@
-use super::test_support::{native_handle, native_key, prepared_fixture_with_party};
+use super::test_support::{
+    Scenario, native_item_with_id, native_key, prepared_fixture_with_party, technique, use_on_self,
+};
 use super::*;
-use resonance_battle::TechniqueId;
 use resonance_content::menu_data::ex_effect as ex;
 use resonance_events::party::StatBuff;
 
@@ -35,10 +36,7 @@ fn startup_normalizes_formation_identities_and_preserves_reserve_and_absent_memb
     assert_eq!(fixture.field.members[2].technique_balance, -99);
     assert_eq!(fixture.candidate.party.members[2].technique_balance, -100);
     assert_eq!(
-        fixture.battle.actors()[genis.index()]
-            .equipment
-            .contact
-            .technique_balance,
+        fixture.actor(genis).equipment.contact.technique_balance,
         -100
     );
     for (index, member) in fixture.candidate.party.members.iter().enumerate() {
@@ -68,7 +66,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
     use resonance_content::diagnostics::Diagnostics;
     const UNSUPPORTED: &str = "test unsupported native victory capability";
     let load = |paranoid| -> Result<super::test_support::LoadedFixture> {
-        let mut fixture = super::item_tests::load_fixture(
+        let mut fixture = super::test_support::load_fixture(
             &[1],
             2,
             &[],
@@ -79,7 +77,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
         Ok(fixture)
     };
     for paranoid in [false, true] {
-        let healthy = load(paranoid)?.prepare(2500, |sound| Ok(Some(sound)))?;
+        let healthy = load(paranoid)?.prepare(2500)?;
         assert!(!healthy.candidate.setup.performances.is_empty());
         let mut fixture = load(paranoid)?;
         let owner = native_key::<CharacterEntry>(&fixture.session, 1)?;
@@ -88,7 +86,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
                 row.unsupported_reason = Some(UNSUPPORTED.into());
             }
         }
-        let unsupported = fixture.prepare(2500, |sound| Ok(Some(sound)));
+        let unsupported = fixture.prepare(2500);
         if paranoid {
             let error = unsupported
                 .err()
@@ -121,7 +119,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
             fixture.inputs.files.remove(path);
         }
         let error = fixture
-            .prepare(2500, |sound| Ok(Some(sound)))
+            .prepare(2500)
             .err()
             .context("missing selected victory unexpectedly prepared")?;
         let error = format!("{error:#}");
@@ -139,7 +137,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
 #[test]
 #[ignore = "requires current battle, item and progression publications; CPU only"]
 fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
-    use resonance_battle::{Control, Side, item::Release};
+    use resonance_battle::{Control, Side};
     const REGAL: usize = 7;
     const HEALER: u32 = 192;
     let mut fixture = prepared_fixture_with_party(&[8], 2, &[(8, 176)], |party, session, _| {
@@ -157,9 +155,8 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     })?;
     let session = &fixture.candidate.session;
     let healer = native_key::<ArteEntry>(session, HEALER)?;
-    let healer_id = TechniqueId(native_handle::<ArteEntry>(session, HEALER)?);
-    let item = super::item_tests::native_item(session, 1)?;
-    let item_id = fixture.candidate.menus.item_ui_handle(&item)?;
+    let healer_id = technique(session, HEALER)?;
+    let (item, item_id) = native_item_with_id(session, 1)?;
     let actor = fixture.candidate.setup.actors[0].0;
     assert_eq!(
         fixture.battle.technique_is_current(actor, healer_id),
@@ -174,21 +171,12 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     let mut outcome = None;
     for _ in 0..4000 {
         if !item_started && fixture.battle.phase() != BattlePhase::Entry {
-            fixture.battle.queue_item(Release {
-                user: actor,
-                target: actor,
-                item: item_id,
-            })?;
+            fixture.battle.queue_item(use_on_self(actor, item_id))?;
             item_started = true;
         }
-        let frame = fixture.lifecycle.step(
-            &mut fixture.battle,
-            crate::battle::lifecycle::Input {
-                confirm: result_updates >= 30,
-                ..Default::default()
-            },
-            &mut fixture.candidate,
-            &mut super::item_tests::Display,
+        let frame = fixture.visit(
+            crate::battle::lifecycle::Input::with_confirm(result_updates >= 30),
+            &mut super::test_support::Display,
         )?;
         if !item_used && fixture.battle.ledger().items[actor.index()] == 1 {
             item_used = true;
@@ -229,12 +217,7 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     assert!(item_used && result_updates >= 30);
     assert_eq!(fixture.battle.phase(), BattlePhase::Finished);
     assert!(fixture.candidate.pending_results().unwrap().accepted);
-    let library = fixture
-        .candidate
-        .session
-        .namespace
-        .clone()
-        .context("fixture namespace is missing")?;
+    let session = fixture.candidate.session.clone();
     let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
     assert_eq!(completed.result, BattleResult::Victory);
     assert_eq!(
@@ -248,27 +231,13 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     assert_eq!(completed.party.items[&item], before_items - 1);
     let techniques = completed.party.members[REGAL].techniques.clone();
     let shortcuts = completed.party.members[REGAL].active_shortcuts();
-    let mut field = super::strategy_tests::field_call(fixture.field, library)?;
-    let request = field
-        .world
-        .battle_request
-        .take()
-        .context("missing field caller")?;
-    completed.commit(&mut field.world, &request)?;
-    let saved: Party =
-        serde_json::from_slice(&serde_json::to_vec(field.world.party.as_ref().unwrap())?)?;
+    let saved = super::test_support::commit_once(fixture.field, &session, completed)?;
     assert_eq!(saved.items[&item], before_items - 1);
     assert_eq!(saved.members[REGAL].techniques, techniques);
     assert_eq!(saved.members[REGAL].active_shortcuts(), shortcuts);
-    let next = prepared_fixture_with_party(&[8], 2, &[], |party, _, _| {
-        *party = saved;
-        Ok(())
-    })?;
+    let next = Scenario::reload(&[8], 2, saved)?;
     let actor = next.candidate.setup.actors[0].0;
-    let catalogue = next.candidate.session.catalogue::<ArteEntry>()?;
-    let id = |key: &ArteKey| -> Result<TechniqueId> {
-        Ok(TechniqueId(u16::try_from(catalogue.resolve(key)?)?))
-    };
+    let id = |key| next.candidate.technique_handle(key);
     let expected = techniques
         .iter()
         .map(id)

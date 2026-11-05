@@ -1,59 +1,49 @@
 //! Shared saved strategy choice identities and decoding.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
-/// Names follow the selectable strategy choices. Their numeric values are only
-/// used at the existing save/menu and prepared-gameplay boundaries.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-#[repr(u8)]
-pub enum TechniqueStrategy {
-    AtOnce = 1,
-    KeepReserve,
-    Retain,
-    Save,
-    DoNotUse,
-    Moderation,
-    Heal,
-    Support,
+asset_choices! {
+    /// Names follow the selectable strategy choices. Their numeric values are only
+    /// used at the existing save/menu and prepared-gameplay boundaries.
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "kebab-case")]
+    #[repr(u8)]
+    pub enum TechniqueStrategy {
+        AtOnce = 1,
+        KeepReserve,
+        Retain,
+        Save,
+        DoNotUse,
+        Moderation,
+        Heal,
+        Support,
+    }
 }
 
-impl TechniqueStrategy {
-    pub const ALL: [Self; 8] = [
-        Self::AtOnce,
-        Self::KeepReserve,
-        Self::Retain,
-        Self::Save,
-        Self::DoNotUse,
-        Self::Moderation,
-        Self::Heal,
-        Self::Support,
-    ];
+asset_choices! {
+    #[serde(rename_all = "kebab-case")]
+    #[repr(u8)]
+    pub enum PositionStrategy {
+        Frontlines = 1,
+        DontPursue,
+        HoldPosition,
+        LongRangeSkills,
+        LongRangeMagic,
+        SkillsAndMagic,
+    }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-#[repr(u8)]
-pub enum PositionStrategy {
-    Frontlines = 1,
-    DontPursue,
-    HoldPosition,
-    LongRangeSkills,
-    LongRangeMagic,
-    SkillsAndMagic,
+/// Order slots include choice zero, which selects the character default.
+pub const STRATEGY_COUNTS: [usize; 3] = [
+    crate::battle_action::TargetPolicy::PARTY.len() + 1,
+    TechniqueStrategy::ALL.len() + 1,
+    PositionStrategy::ALL.len() + 1,
+];
+
+pub(crate) fn valid_choices(choices: &[u8; 3]) -> bool {
+    choices
+        .iter()
+        .zip(STRATEGY_COUNTS)
+        .all(|(&id, count)| usize::from(id) < count)
 }
 
 impl TryFrom<u8> for TechniqueStrategy {
@@ -67,15 +57,6 @@ impl TryFrom<u8> for TechniqueStrategy {
 }
 
 impl PositionStrategy {
-    pub const ALL: [Self; 6] = [
-        Self::Frontlines,
-        Self::DontPursue,
-        Self::HoldPosition,
-        Self::LongRangeSkills,
-        Self::LongRangeMagic,
-        Self::SkillsAndMagic,
-    ];
-
     pub fn is_ranged(self) -> bool {
         matches!(self, Self::LongRangeSkills | Self::LongRangeMagic)
     }
@@ -104,11 +85,7 @@ pub struct ResolvedChoices {
 impl ResolvedChoices {
     pub fn resolve(raw: [u8; 3], defaults: [u8; 3]) -> Result<Self> {
         ensure!(
-            defaults
-                .into_iter()
-                .zip([8, 8, 6])
-                .all(|(id, max)| (1..=max).contains(&id))
-                && raw.into_iter().zip([8, 8, 6]).all(|(id, max)| id <= max),
+            !defaults.contains(&0) && valid_choices(&defaults) && valid_choices(&raw),
             "invalid companion strategy choices"
         );
         let [target, techniques, position] =

@@ -30,8 +30,7 @@ impl Layer {
         source: Option<Entity>,
     ) -> Result<Self> {
         Ok(Self {
-            rig: Rig::new(root, part, &model.named_bones())
-                .context("cannot bind world secondary motion")?,
+            rig: Rig::new(root, part, model).context("cannot bind world secondary motion")?,
             source,
             origin: None,
             overlay: Vec::new(),
@@ -81,10 +80,7 @@ impl Layer {
             let locals = cache
                 .bones
                 .iter()
-                .map(|bone| {
-                    let pose = if next { bone.poses.to } else { bone.poses.from };
-                    (bone.entity, pose)
-                })
+                .map(|(entity, pair)| (entity, if next { pair.to } else { pair.from }))
                 .collect();
             rig.advance_sample(helper, root, scene.session.events.tick(), chains, locals)
                 .context("missing world secondary motion joint")

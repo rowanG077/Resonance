@@ -6,10 +6,6 @@ use resonance_content::menu_data::ShopTrade;
 use resonance_events::party::Party;
 use service::{Request, number};
 
-const LINE: Type = record!("game::shop::Line", item, limit, quantity, price);
-const BASKET: Type =
-    record!("game::shop::Basket", selling: Bool, empty: Bool, members, total, gald);
-
 impl<'a> ServiceView<'a> {
     fn shop(self) -> Result<(&'a Shop, &'a Party), String> {
         match self {
@@ -39,7 +35,7 @@ impl Host<'_> {
                 category as usize,
                 browse.is_none(),
             )
-            .map_err(|e| e.to_string())?;
+            .script()?;
         let first = items::optional_id(&shop.resources.data, ids.first())?;
         self.shop_order(match browse {
             Some(trade) => Order::Browse(trade, ids),
@@ -52,33 +48,36 @@ impl Host<'_> {
 // Keep the full u32 bit pattern of modded prices and totals for
 // std::format::unsigned_decimal. Affordability is already reflected in limit.
 menu_reads! {
-    shop::line(row) -> LINE => |h, a| {
+    shop::line(row: usize) => |h| {
         let (shop, party) = h.service_view()?.shop()?;
-        let row = shop.rows.get(a[0] as usize).ok_or("invalid shop row")?;
-        let id = shop.resources.data.item_ui_handle(&row.id).map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![
-            id.into(), shop.quantity_limit(party, row).into(), row.quantity.into(),
-            shop.unit_price(&row.id, party) as i32,
-        ]))
+        let row = shop.rows.get(row).ok_or("invalid shop row")?;
+        let id = shop.resources.data.item_ui_handle(&row.id).script()?;
+    } -> Line {
+        item = id,
+        limit = shop.quantity_limit(party, row),
+        quantity = row.quantity,
+        price = shop.unit_price(&row.id, party) as i32,
     };
-    shop::basket() -> BASKET => |h, _| {
+    shop::basket() => |h| {
         let (shop, party) = h.service_view()?.shop()?;
-        Ok(NativeResult::Values(vec![
-            (shop.trade() == ShopTrade::Sell).into(), shop.basket_empty().into(),
-            number(party.formation.len())?, shop.total(party) as i32, number(party.gald)?,
-        ]))
+    } -> Basket {
+        selling: Bool = shop.trade() == ShopTrade::Sell,
+        empty: Bool = shop.basket_empty(),
+        members = number(party.formation.len())?,
+        total = shop.total(party) as i32,
+        gald = number(party.gald)?,
     };
 }
 
 menu_api! {
-    shop::browse(sell: Bool, category) -> I32 => |h, a| {
-        let trade = if a[0] != 0 { ShopTrade::Sell } else { ShopTrade::Buy };
-        h.shop_offering(Some(trade), a[1])
+    shop::browse(sell: Bool, category) -> I32 => |h| {
+        let trade = if sell { ShopTrade::Sell } else { ShopTrade::Buy };
+        h.shop_offering(Some(trade), category)
     };
-    shop::set_quantity(row, quantity) => |h, a| {
-        let amount = u8::try_from(a[1]).map_err(|_| "invalid shop quantity")?;
-        h.shop_order(Order::Quantity(a[0] as usize, amount))
+    shop::set_quantity(row: usize, quantity) => |h| {
+        let amount = u8::try_from(quantity).map_err(|_| "invalid shop quantity")?;
+        h.shop_order(Order::Quantity(row, amount))
     };
-    shop::checkout(category) -> I32 => |h, a| h.shop_offering(None, a[0]);
-    shop::equipment() => |h, _| h.shop_order(Order::Equipment);
+    shop::checkout(category) -> I32 => |h| { h.shop_offering(None, category) };
+    shop::equipment() => |h| { h.shop_order(Order::Equipment) };
 }

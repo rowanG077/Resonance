@@ -166,31 +166,56 @@ mod tests {
     };
     use std::sync::Arc;
 
-    fn culling_scene() -> EventRuntime {
+    fn model(translation: [f32; 3], motion: Option<Motion>) -> ResourceLibrary {
         let skeleton = Arc::new(Skeleton {
             bones: vec![Bone {
                 name: "socket".into(),
                 parent: None,
                 parent_transform: None,
                 shadow_bounds: true,
-                bind: Transform::default(),
-            }],
-        });
-        let resources = Arc::new(ResourceLibrary {
-            models: [(
-                1,
-                ModelResource {
-                    names: vec!["socket".into()],
-                    attachments: crate::ModelAttachments {
-                        skeleton: Some(skeleton),
-                        ..Default::default()
-                    },
+                bind: Transform {
+                    translation,
                     ..Default::default()
                 },
-            )]
-            .into(),
-            ..Default::default()
+            }],
         });
+        let mut model = ModelResource {
+            names: vec!["socket".into()],
+            attachments: crate::ModelAttachments {
+                skeleton: Some(skeleton.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if let Some(motion) = motion {
+            model.clips.insert(
+                12,
+                AnimationClip {
+                    duration_ticks: 4,
+                    attachments: Some(AttachmentPose::new(skeleton, Arc::new(motion)).unwrap()),
+                },
+            );
+        }
+        ResourceLibrary {
+            models: [(1, model)].into(),
+            ..Default::default()
+        }
+    }
+
+    fn socket(actor: i32) -> Attachment {
+        Attachment {
+            actor,
+            bone: "socket".into(),
+        }
+    }
+
+    fn runtime(world: GameWorld, resources: ResourceLibrary) -> EventRuntime {
+        use crate::bytecode::{decode, scenario, script};
+        let program = decode(scenario(&script(&[]), &[])).unwrap();
+        EventRuntime::with_state(program, Arc::new(resources), world, Default::default()).unwrap()
+    }
+
+    fn culling_scene() -> EventRuntime {
         let mut world = GameWorld {
             field_camera: Some(crate::camera::CameraRig {
                 position: [0.; 3],
@@ -204,19 +229,14 @@ mod tests {
         for (id, parent) in [(10, None), (20, Some(10)), (30, Some(20))] {
             let mut actor = Actor::new(1, [0.; 3]);
             actor.grounded = false;
-            actor.attachment = parent.map(|actor| Attachment {
-                actor,
-                bone: "socket".into(),
-            });
+            actor.attachment = parent.map(socket);
             if parent.is_none() {
                 actor.position = [0., -1000., 0.];
                 actor.appearance.model_hidden = true;
             }
             world.insert_actor(id, actor);
         }
-        let program =
-            symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap();
-        EventRuntime::with_state(Arc::new(program), resources, world, Default::default()).unwrap()
+        runtime(world, model([0.; 3], None))
     }
 
     #[test]
@@ -254,31 +274,17 @@ mod tests {
     #[test]
     fn culling_still_rejects_invalid_bones_and_attachment_cycles() {
         let mut events = culling_scene();
-        let attachment = events
-            .world
-            .actors
-            .get_mut(&20)
-            .unwrap()
-            .attachment
-            .as_mut()
-            .unwrap();
-        attachment.bone = "missing".into();
+        events.world.actors.get_mut(&20).unwrap().attachment = Some(Attachment {
+            actor: 10,
+            bone: "missing".into(),
+        });
         assert!(
             events
                 .world
                 .try_attached_position(&events.resources, 30)
                 .is_err()
         );
-        let attachment = events
-            .world
-            .actors
-            .get_mut(&20)
-            .unwrap()
-            .attachment
-            .as_mut()
-            .unwrap();
-        attachment.bone = "socket".into();
-        attachment.actor = 30;
+        events.world.actors.get_mut(&20).unwrap().attachment = Some(socket(30));
         assert!(
             events
                 .world
@@ -291,32 +297,7 @@ mod tests {
 
     #[test]
     fn locked_model_heading_keeps_nested_attachments_aligned_during_backwards_motion() {
-        let resources = ResourceLibrary {
-            models: [(
-                1,
-                ModelResource {
-                    names: vec!["socket".into()],
-                    attachments: crate::ModelAttachments {
-                        skeleton: Some(Arc::new(Skeleton {
-                            bones: vec![Bone {
-                                name: "socket".into(),
-                                parent: None,
-                                parent_transform: None,
-                                shadow_bounds: true,
-                                bind: Transform {
-                                    translation: [10., 0., 0.],
-                                    ..Default::default()
-                                },
-                            }],
-                        })),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )]
-            .into(),
-            ..Default::default()
-        };
+        let resources = model([10., 0., 0.], None);
         let mut owner = Actor::new(1, [100., 200., 0.]);
         owner.appearance.fixed_heading = Some(0.);
         owner.turn_speed = 90.;
@@ -332,15 +313,9 @@ mod tests {
         let mut child = Actor::new(1, [2., 0., 0.]);
         child.face(270.);
         child.appearance.fixed_heading = Some(90.);
-        child.attachment = Some(Attachment {
-            actor: 10,
-            bone: "socket".into(),
-        });
+        child.attachment = Some(socket(10));
         let mut emitter = Actor::empty([3., 0., 0.]);
-        emitter.attachment = Some(Attachment {
-            actor: 20,
-            bone: "socket".into(),
-        });
+        emitter.attachment = Some(socket(20));
         let mut world = GameWorld::default();
         world.insert_actor(10, owner);
         world.insert_actor(20, child);
@@ -374,18 +349,6 @@ mod tests {
 
     #[test]
     fn nested_collision_follows_animated_bones_and_detaches_without_moving_script_coordinates() {
-        let skeleton = Arc::new(Skeleton {
-            bones: vec![Bone {
-                name: "socket".into(),
-                parent: None,
-                parent_transform: None,
-                shadow_bounds: true,
-                bind: Transform {
-                    translation: [0., 5., 2.],
-                    ..Default::default()
-                },
-            }],
-        });
         use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track};
         let motion = Motion {
             duration_frames: 2.0,
@@ -415,28 +378,6 @@ mod tests {
                 })],
             }],
         };
-        let model = ModelResource {
-            names: vec!["socket".into()],
-            clips: [(
-                12,
-                AnimationClip {
-                    duration_ticks: 4,
-                    attachments: Some(
-                        AttachmentPose::new(skeleton.clone(), Arc::new(motion)).unwrap(),
-                    ),
-                },
-            )]
-            .into(),
-            attachments: crate::ModelAttachments {
-                skeleton: Some(skeleton),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let resources = Arc::new(ResourceLibrary {
-            models: [(1, model)].into(),
-            ..Default::default()
-        });
         let mut world = GameWorld::default();
         for (id, position, parent) in [
             (10, [100., 200., 0.], None),
@@ -448,10 +389,7 @@ mod tests {
             actor.grounded = false;
             actor.scripted_animation = true;
             actor.animation = Some(Animation::new(1, 12, 4, 0));
-            actor.attachment = parent.map(|actor| Attachment {
-                actor,
-                bone: "socket".into(),
-            });
+            actor.attachment = parent.map(socket);
             if parent.is_some() {
                 actor.scale_percent[0] = 400;
             }
@@ -460,11 +398,7 @@ mod tests {
         world.actors.get_mut(&30).unwrap().model_collision = Some(
             resonance_content::test_support::solid_box([-1.; 3], [1.; 3]),
         );
-        let program =
-            symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap();
-        let mut events =
-            EventRuntime::with_state(Arc::new(program), resources, world, Default::default())
-                .unwrap();
+        let mut events = runtime(world, model([0., 5., 2.], Some(motion)));
         let child = &events.world.actors[&30];
         assert!(child.contains_solid([90., 173., 10.], CollisionQuery::All));
         assert!(!child.contains_solid([91.5, 170., 10.], CollisionQuery::All));

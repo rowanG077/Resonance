@@ -211,12 +211,6 @@ impl External {
     }
 }
 
-const SAMPLE: Type = record! {
-    "game::battle::Sample",
-    step, left: Bool, right: Bool, confirm: Bool, cancel: Bool, open: Bool, cancel_y: Bool,
-    change_character: Bool, control_mode: Bool, formation: Bool, count, target, page: PAGE, enabled,
-};
-
 const COMMAND: Type = variants! {
     "game::battle::Command",
     Command, Tech, Unison, Strategy, Equipment, Items, Escape,
@@ -268,46 +262,46 @@ impl Host<'_> {
             return Err("duplicate battle menu decision".into());
         }
         state.submission = Some(order);
-        Ok(NativeResult::Continue(None))
+        Ok(DONE)
     }
 }
 
 menu_api! {
-    battle::sample() -> SAMPLE => |h, _| {
+    battle::sample() => |h| {
         let state = h.command_state()?;
         let input = state.input.unwrap_or_default();
-        Ok(NativeResult::Values(vec![
-            input.step.signum().into(),
-            (input.picker_directions & 1 != 0).into(),
-            (input.picker_directions & 2 != 0).into(),
-            input.confirm_a.pressed.into(),
-            input.cancel_b.pressed.into(),
-            input.open.pressed.into(),
-            input.cancel_y.pressed.into(),
-            input.change_character.into(),
-            input.control_mode.into(),
-            input.formation.into(),
-            match &state.view {
+    } -> Sample {
+        step = input.step.signum(),
+        left: Bool = input.picker_directions & 1 != 0,
+        right: Bool = input.picker_directions & 2 != 0,
+        confirm: Bool = input.confirm_a.pressed,
+        cancel: Bool = input.cancel_b.pressed,
+        open: Bool = input.open.pressed,
+        cancel_y: Bool = input.cancel_y.pressed,
+        change_character: Bool = input.change_character,
+        control_mode: Bool = input.control_mode,
+        formation: Bool = input.formation,
+        count = match &state.view {
                 View::Inventory(list) => list.rows.len() as i32,
                 View::User(actors) | View::Ally(actors) => actors.len() as i32,
                 _ => state.targets.len() as i32,
             },
-            match state.view {
+        target = match state.view {
                 View::Enemy { target }
                 | View::TechTarget {
                     target: Some(target),
                 } => target.index() as i32,
                 _ => -1,
             },
-            state.view.page()? as i32, state.enabled.into(),
-        ]))
+        page: PAGE = state.view.page()? as i32,
+        enabled = state.enabled,
     };
-    battle::submit(order: ORDER) => |h, a| {
+    battle::submit(order: [ORDER]) => |h| {
         let state = h.command_state()?;
-        let order = match (a[0], state.view.page()?) {
+        let order = match (order[0], state.view.page()?) {
             (0, Active::Strip) => {
-                let selected = *Command::ALL.get(a[1] as usize).ok_or("invalid battle command")?;
-                let request = request(a[2])?;
+                let selected = *Command::ALL.get(order[1] as usize).ok_or("invalid battle command")?;
+                let request = request(order[2])?;
                 match (selected, request) {
                     (_, Request::Stay) | (Command::Items, Request::User | Request::Inventory) => {}
                     (Command::Items, _) => return Err("expected an initial item picker".into()),
@@ -315,28 +309,28 @@ menu_api! {
                     _ => return Err("invalid battle strip request".into()),
                 }
                 MenuOrder::Strip {
-                    selected, request, cancel: a[3] != 0, change_character: a[4] != 0,
-                    control_mode: a[5] != 0, formation: a[6] != 0,
+                    selected, request, cancel: order[3] != 0, change_character: order[4] != 0,
+                    control_mode: order[5] != 0, formation: order[6] != 0,
                 }
             }
             (1, Active::TechTarget) => MenuOrder::Target {
-                actor: state.enemy(a[1])?, confirm: a[2] != 0, cancel: a[3] != 0,
+                actor: state.enemy(order[1])?, confirm: order[2] != 0, cancel: order[3] != 0,
             },
             (2, Active::Tech | Active::Strategy | Active::Unison | Active::Equipment) =>
-                MenuOrder::Submenu { action: controls::action(a[1]) },
+                MenuOrder::Submenu { action: controls::action(order[1]) },
             (3, _) => {
-                let request = request(a[1])?;
-                MenuOrder::Items { request, selection: state.item_selection(request, a[2])? }
+                let request = request(order[1])?;
+                MenuOrder::Items { request, selection: state.item_selection(request, order[2])? }
             }
             _ => return Err("battle order unavailable in the active phase".into()),
         };
         h.battle_submit(order)
     };
-    battle::enemy(row) -> I32 => |h, a| {
+    battle::enemy(row: usize) -> I32 => |h| {
         let id = h
             .command_state()?
             .targets
-            .get(a[0] as usize)
+            .get(row)
             .ok_or("invalid enemy row")?;
         scalar(id.index() as i32)
     };

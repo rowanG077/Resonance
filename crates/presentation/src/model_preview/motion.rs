@@ -14,17 +14,14 @@ pub(super) fn apply(
     let Some(preview) = menu.preview() else {
         return;
     };
-    let Some(primary) = viewer.parts.first().filter(|p| p.ready) else {
+    let Some(primary) = viewer.parts.first() else {
         return;
     };
     let Some(root) = primary.root else { return };
     let Ok(mut rig) = rigs.get_mut(root) else {
         return;
     };
-    let roots = primary
-        .clip
-        .map(|index| primary.spec.scene.clips[index].pose_chains.as_slice())
-        .unwrap_or_default();
+    let roots = primary.art.pose_chains(primary.clip);
     let helper = transforms.p0();
     let Some(()) = rig.advance(
         &helper,
@@ -38,11 +35,7 @@ pub(super) fn apply(
     };
     let pose = &rigs.get(root).unwrap().pose;
     let mut locals = Vec::new();
-    for part in viewer
-        .parts
-        .iter()
-        .filter(|p| p.ready && p.spec.attached_to.is_none())
-    {
+    for part in viewer.parts.iter().filter(|p| p.attached_to.is_none()) {
         if let Some(root) = part.root
             && let Ok(rig) = rigs.get(root)
         {

@@ -8,6 +8,10 @@ use resonance_content::{
     menu_screen::{Access as Service, Key},
 };
 use std::sync::Arc;
+use symphonia_script::vm::{
+    AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, NativeValue,
+    RunEvent, Vm,
+};
 use symphonia_script::{
     Program,
     authored::{
@@ -17,65 +21,233 @@ use symphonia_script::{
     },
     stdlib::TEXT,
 };
-use symphonia_script_vm::{
-    AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, NativeValue,
-    RunEvent, Vm,
-};
 
 // Declare parameter names and types once for both the compiler and the VM.
 // As in the paint API, unannotated parameters are i32. Resource operands
 // use the value handler so the VM retains their identity.
 macro_rules! menu_api {
-    (@suspends) => { false };
-    (@suspends suspends) => { true };
-    (@type) => { I32 };
-    (@type $ty:expr) => { $ty };
-    (@result) => { None };
-    (@result $ty:expr) => { Some($ty) };
-    (@add $api:ident [] $($args:expr),*) => { $api.named_function($($args),*) };
-    (@add $api:ident [values] $($args:expr),*) => { $api.named_function_values($($args),*) };
-    (@register $api:ident;
-        $($(#[$suspends:ident])?
-          $module:ident :: $name:ident ($($param:ident $(: $ty:expr)?),*)
-          $(-> $result:expr)? => $($values:ident)? |$host:tt, $args:tt| $body:expr;)*
-    ) => {{
-        $(
-            let $api = menu_api!(@add $api [$($values)?]
-                concat!("game::", stringify!($module), "::", stringify!($name)),
-                &[$(stringify!($param)),*],
-                &[$(menu_api!(@type $($ty)?)),*],
-                menu_api!(@result $($result)?),
-                menu_api!(@suspends $($suspends)?),
-                |$host, $args, _| $body
-            );
-        )*
-        $api
-    }};
-    (@$($bad:tt)*) => { compile_error!("invalid menu binding") };
     ($($items:tt)*) => {
         pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'_>> {
-            menu_api!(@register api; $($items)*)
+            menu_calls!(update api; $($items)*)
         }
     };
 }
 
+// The VM validates each argument against its declared type. Bind it here in
+// declaration order, so handlers never count preceding fields or enum padding.
+// usize denotes a script i32 used for indexing (negative indices miss). Brackets
+// borrow all the slots of one compound operand, including any resource keys.
+macro_rules! menu_calls {
+    (@suspends) => { false };
+    (@suspends suspends) => { true };
+    (@result) => { None };
+    (@result $ty:expr) => { Some($ty) };
+    (@add $api:ident [] $($args:expr),*) => { $api.named_function($($args),*) };
+    (@add $api:ident [values] $($args:expr),*) => { $api.named_function_values($($args),*) };
+    (@add $api:ident [packed] $($args:expr),*) => { $api.named_function($($args),*) };
+    (@type usize) => { I32 };
+    (@type Bits) => { Type::F32 };
+    (@type ($ty:expr)) => { $ty };
+    (@type [$ty:path; $size:expr]) => { const { array(&$ty, $size) } };
+    (@type [$ty:path]) => { $ty };
+    (@type) => { I32 };
+    (@type $ty:expr) => { $ty };
+    (@take $rest:ident $kind:tt [$ty:path]) => { $rest.split_off(..$ty.slots()).unwrap() };
+    (@take $rest:ident [] Bits) => { menu_calls!(@take $rest []) };
+    (@take $rest:ident [] ($ty:expr)) => { menu_calls!(@take $rest [] $ty) };
+    (@take $rest:ident [] usize) => { menu_calls!(@take $rest []) as usize };
+    (@take $rest:ident [] Bool) => { menu_calls!(@take $rest []) != 0 };
+    (@take $rest:ident [] F32) => { f32::from_bits(menu_calls!(@take $rest []) as u32) };
+    (@take $rest:ident [] $($ty:expr)?) => {{
+        $(const { assert!($ty.slots() == 1) };)?
+        *$rest.split_off_first().unwrap()
+    }};
+    (@take $rest:ident [values]) => { $rest.split_off_first().unwrap().as_scalar()? };
+    (@take $rest:ident [values] $ty:expr) => {{
+        const { assert!($ty.slots() == 1) };
+        $rest.split_off_first().unwrap()
+    }};
+    // A render command whose destination is itself a flat buffer can take
+    // the validated packet directly, without unpacking and rebuilding it.
+    (@invoke [packed] update $reader:ident $args:ident |$host:tt, $packet:tt| { $($body:tt)* }; $($decl:tt)*) => {{
+        let ($host, $packet) = ($reader, $args);
+        $($body)*
+    }};
+    (@invoke $kind:tt $mode:ident $reader:ident $args:ident |$host:tt $(, $texts:tt)?|
+        { $($body:tt)* } $(-> $module:ident::$reply:ident $fields:tt)?;
+        $($param:ident $(: $ty:tt $(::$part:ident)?)?),*) => {{
+        let rest = &mut &$args[..];
+        $(let $param = menu_calls!(@take rest $kind $($ty $(::$part)?)?);)*
+        debug_assert!(rest.is_empty());
+        menu_calls!(@call $mode $reader, $host $(, $texts)?, {
+            // The same layout checks early replies (empty or missing rows).
+            $(type $reply = [i32; menu_record!(@type $module::$reply $fields).slots()];)?
+            $($body)*
+            $(menu_record!(@write $reply $fields))?
+        })
+    }};
+    (@call update $reader:ident, $host:tt, { $($body:tt)* }) => {{
+        let $host = $reader;
+        $($body)*
+    }};
+    (@call read $reader:ident, $host:tt, { $($body:tt)* }) => {{
+        $reader.charge_read()?;
+        let $host = $reader;
+        $($body)*
+    }};
+    (@call read $reader:ident, $host:tt, $texts:tt, $body:block) => {{
+        $reader.charge_read()?;
+        read::with_text($reader, |$host, $texts| $body)
+    }};
+    ($mode:ident $api:ident;
+        $($(#[$suspends:ident])?
+          $module:ident :: $name:ident ($($param:ident $(: $ty:tt $(::$part:ident)?)?),*)
+          $(-> $result:expr)? => $($values:ident)? |$host:tt $(, $texts:tt)?| $body:tt
+          $(-> $reply:ident $fields:tt)?;)*
+    ) => {{
+        $(
+            let $api = menu_calls!(@add $api [$($values)?]
+                concat!("game::", stringify!($module), "::", stringify!($name)),
+                &[$(stringify!($param)),*],
+                &[$(menu_calls!(@type $($ty $(::$part)?)?)),*],
+                menu_calls!(@result $($result)? $(menu_record!(@type $module::$reply $fields))?),
+                menu_calls!(@suspends $($suspends)?),
+                |reader, args, _| menu_calls!(@invoke [$($values)?] $mode reader args
+                    |$host $(, $texts)?| $body $(-> $module::$reply $fields)?;
+                    $($param $(: $ty $(::$part)?)?),*)
+            );
+        )*
+        $api
+    }};
+}
+
 // Shared queries have no access to the controller's mutation API.
 macro_rules! menu_reads {
-    (@call $reader:ident, $host:tt, $body:expr) => {{ let $host = $reader; $body }};
-    (@call $reader:ident, $host:tt, $body:expr, $texts:tt) => {
-        read::with_text($reader, |$host, $texts| $body)
-    };
-    ($($module:ident :: $name:ident ($($params:tt)*) $(-> $result:expr)?
-        => $($values:ident)? |$host:tt, $args:tt $(, $texts:tt)?| $body:expr;)*) => {
+    ($($items:tt)*) => {
         pub(in crate::menu::script) const fn reads<H: read::Read>(api: NativeBindings<H>) -> NativeBindings<H> {
-            menu_api! { @register api;
-                $($module::$name($($params)*) $(-> $result)? => $($values)? |reader, $args| {
-                    reader.charge_read()?;
-                    menu_reads!(@call reader, $host, $body $(, $texts)?)
-                };)*
-            }
+            menu_calls!(read api; $($items)*)
         }
     };
+}
+
+// Paint and gameplay use the same fixed layouts. Every field has a
+// compile-time width, including nested records and arrays.
+trait WriteSlots: Sized {
+    const WIDTH: usize = 1;
+
+    fn write(self, dest: &mut &mut [i32]);
+
+    fn result(self) -> NativeResult {
+        let mut words = vec![0; Self::WIDTH];
+        self.write(&mut words.as_mut_slice());
+        NativeResult::Values(words)
+    }
+}
+
+impl WriteSlots for i32 {
+    fn result(self) -> NativeResult {
+        NativeResult::Continue(Some(self))
+    }
+
+    fn write(self, dest: &mut &mut [i32]) {
+        *dest.split_off_first_mut().unwrap() = self;
+    }
+}
+
+macro_rules! integer_slots {
+    ($($ty:ty),+) => {
+        $(impl WriteSlots for $ty {
+            fn write(self, dest: &mut &mut [i32]) { i32::from(self).write(dest); }
+        })+
+    };
+}
+integer_slots!(bool, u8, u16, i8, i16);
+
+impl WriteSlots for f32 {
+    fn write(self, dest: &mut &mut [i32]) {
+        (self.to_bits() as i32).write(dest);
+    }
+}
+
+impl<T: WriteSlots, const N: usize> WriteSlots for [T; N] {
+    const WIDTH: usize = T::WIDTH * N;
+    fn write(self, dest: &mut &mut [i32]) {
+        for element in self {
+            element.write(dest);
+        }
+    }
+}
+
+fn write_field<const N: usize, T: WriteSlots>(value: T, dest: &mut &mut [i32]) {
+    const { assert!(N == T::WIDTH, "wrong menu result field width") }
+    value.write(dest);
+}
+
+// Declare each field with the expression that supplies it. Inline replies
+// write directly into the VM result. A reused or nested record gets a
+// fixed-size constructor so embedding it needs no intermediate allocation.
+macro_rules! menu_record {
+    (@value $field:ident) => { $field };
+    (@value $field:ident = $value:expr) => { $value };
+    (@type $module:ident::$name:ident {
+        $($field:ident $(: $ty:tt $(::$part:ident)?)? $(= $value:expr)?),+ $(,)?
+    }) => {
+        const { record!(concat!("game::", stringify!($module), "::", stringify!($name)),
+            $($field: menu_calls!(@type $($ty $(::$part)?)?)),+) }
+    };
+    (@fill $words:ident {
+        $($field:ident $(: $ty:tt $(::$part:ident)?)? $(= $value:expr)?),+ $(,)?
+    }) => {{
+        let mut tail = $words.as_mut_slice();
+        $( $crate::menu::script::write_field::<{menu_calls!(@type $($ty $(::$part)?)?).slots()}, _>(
+            menu_record!(@value $field $(= $value)?), &mut tail
+        );)+
+    }};
+    (@write $name:ident $fields:tt) => {{
+        let mut words = vec![0; <$name as $crate::menu::script::WriteSlots>::WIDTH];
+        menu_record!(@fill words $fields);
+        $crate::menu::script::values(words)
+    }};
+    ($vis:vis $kind:ident = $module:ident::$name:ident;
+        fn $function:ident($($args:tt)*) { $($setup:tt)* } -> $fields:tt
+    ) => {
+        $vis const $kind: Type = menu_record!(@type $module::$name $fields);
+        $vis fn $function($($args)*) -> Result<[i32; $kind.slots()], String> {
+            $($setup)*
+            let mut words = [0; $kind.slots()];
+            menu_record!(@fill words $fields);
+            Ok(words)
+        }
+    };
+}
+
+fn map_array<T, U: Copy + Default, const N: usize>(
+    input: [T; N],
+    mut f: impl FnMut(T) -> Result<U, String>,
+) -> Result<[U; N], String> {
+    let mut output = [U::default(); N];
+    for (slot, value) in output.iter_mut().zip(input) {
+        *slot = f(value)?;
+    }
+    Ok(output)
+}
+
+fn indexed<const N: usize, T: Copy + Default>(
+    f: impl FnMut(usize) -> Result<T, String>,
+) -> Result<[T; N], String> {
+    map_array(std::array::from_fn(|i| i), f)
+}
+
+fn values(words: impl Into<Vec<i32>>) -> Reply {
+    Ok(NativeResult::Values(words.into()))
+}
+
+const fn array(element: &'static Type, len: usize) -> Type {
+    assert!(len <= u16::MAX as usize);
+    Type::Array {
+        element,
+        len: len as u16,
+    }
 }
 
 macro_rules! record {
@@ -83,7 +255,7 @@ macro_rules! record {
         Type::Record {
             name: $name,
             fields: &[$(symphonia_script::authored::NativeField {
-                name: stringify!($field), ty: menu_api!(@type $($ty)?)
+                name: stringify!($field), ty: menu_calls!(@type $($ty)?)
             }),+],
         }
     };
@@ -119,6 +291,26 @@ fn scalar(value: impl Into<i32>) -> Reply {
     Ok(NativeResult::Continue(Some(value.into())))
 }
 
+// Preserve registration order for each VM, including shared reads.
+macro_rules! menu_modules {
+    ($api:ident.$method:ident; $($module:ident),*) => {{
+        $(let $api = $crate::menu::script::$module::$method($api);)*
+        $api
+    }};
+}
+
+// Errors cross the VM boundary as strings. Convert only on failure, leaving
+// the VM to attach the native name and script location.
+trait ScriptResult<T> {
+    fn script(self) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> ScriptResult<T> for Result<T, E> {
+    fn script(self) -> Result<T, String> {
+        self.map_err(|error| error.to_string())
+    }
+}
+
 mod battle;
 #[cfg(test)]
 mod battle_links_tests;
@@ -126,7 +318,7 @@ mod casino;
 mod catalog;
 mod catalogue;
 mod collection;
-mod controls;
+pub(super) mod controls;
 mod cooking;
 mod crafting;
 mod customize;
@@ -184,7 +376,7 @@ fn field_menu(
     page: Page,
     (session, data, party): (
         Arc<resonance_content::session::SessionData>,
-        resonance_content::menu_data::MenuData,
+        impl Into<Arc<resonance_content::menu_data::MenuData>>,
         resonance_events::party::Party,
     ),
     scripts: Option<Arc<Catalog>>,
@@ -194,7 +386,7 @@ fn field_menu(
     let mut menu = Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), false);
     menu.resources = Some(Arc::new(super::Resources {
         session,
-        data: Arc::new(data),
+        data: data.into(),
         files: Default::default(),
         scripts,
     }));
@@ -202,7 +394,7 @@ fn field_menu(
 }
 
 #[cfg(test)]
-fn press(button: resonance_events::input::Button) -> FieldInput {
+pub(super) fn press(button: resonance_events::input::Button) -> FieldInput {
     FieldInput {
         pressed_buttons: [button].into(),
         ..Default::default()
@@ -317,13 +509,13 @@ impl Assets<'_> {
     fn resolve(&self, declaration: &AssetDeclaration) -> Result<AssetReference, String> {
         self.library(&declaration.kind)?
             .asset_reference(&declaration.kind, &declaration.path)
-            .map_err(|e| e.to_string())
+            .script()
     }
 
     fn validate(&self, reference: &AssetReference, kind: &str) -> Result<(), String> {
         self.library(kind)?
             .validate_asset_type(kind, reference)
-            .map_err(|e| e.to_string())
+            .script()
     }
 }
 
@@ -477,13 +669,6 @@ impl Menu {
     }
 }
 
-macro_rules! menu_modules {
-    ($api:ident; $($module:ident),*) => {{
-        $(let $api = $module::bind($api);)*
-        $api
-    }};
-}
-
 impl VmHost for Host<'_> {
     fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
         Some(&mut self.texts)
@@ -491,7 +676,7 @@ impl VmHost for Host<'_> {
 
     const AUTHORED_NATIVES: NativeBindings<Self> = {
         let api = read::bindings();
-        menu_modules!(api;
+        menu_modules!(api.bind;
             controls, page, ui, gameplay, painting, service, navigation, slots,
             items, tech, status, ex_skill, cooking, unison, strategy, rename,
             customize, catalogue, synopsis, grade_shop,
@@ -512,7 +697,7 @@ impl VmHost for Host<'_> {
         screen: &AssetReference,
         request: ScreenRequest,
     ) -> Result<(), String> {
-        let key = Key::new(&screen.key).map_err(|error| error.to_string())?;
+        let key = Key::new(&screen.key).script()?;
         self.navigate(Transition::Push(key, Some(request)))
     }
 

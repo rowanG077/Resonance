@@ -7,7 +7,7 @@ use resonance_content::{
     titles,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script_vm::NativeValue;
+use symphonia_script::vm::NativeValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
@@ -745,7 +745,7 @@ fn native_selector(family: &str, number: i32) -> Option<u32> {
     }
 }
 
-impl symphonia_script_vm::NativeAssetResolver for ResourceLibrary {
+impl symphonia_script::vm::NativeAssetResolver for ResourceLibrary {
     fn matches_native(
         &self,
         asset: &symphonia_script::authored::AssetReference,

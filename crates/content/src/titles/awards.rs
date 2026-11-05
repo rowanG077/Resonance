@@ -1,46 +1,27 @@
 use super::*;
 
-/// Saved equipment order; these are physical slots, not resource identities.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Slot {
-    Weapon,
-    Body,
-    Head,
-    Accessory1,
-    Accessory2,
-    Arm,
-}
-impl Slot {
-    pub const ALL: [Self; 6] = [
-        Self::Weapon,
-        Self::Body,
-        Self::Head,
-        Self::Accessory1,
-        Self::Accessory2,
-        Self::Arm,
-    ];
+asset_choices! {
+    /// Saved equipment order; these are physical slots, not resource identities.
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Slot {
+        Weapon,
+        Body,
+        Head,
+        Accessory1,
+        Accessory2,
+        Arm,
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 // The schema closes this flattened record before Serde decodes its tagged condition.
 pub struct Award {
     pub order: i32,
     #[serde(flatten)]
     pub condition: Condition,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
     Level {
@@ -54,7 +35,6 @@ pub enum Condition {
         manual: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         at_entry: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         formation: Option<crate::battle_rules::FormationKey>,
         check: BattleCheck,
     },
@@ -67,7 +47,7 @@ pub enum Condition {
 
 /// One condition on the recipient, party or encounter. Multiple awards on the
 /// same title are alternatives, including different qualifying party rosters.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BattleCheck {
     WoodenBladeOnly,

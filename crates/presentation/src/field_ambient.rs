@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(ambient.future[0].sprites[0].position, next_position);
         let width = 2. * (fire.size[0] / 2.).trunc();
         assert_eq!(fire.size[0], width);
-        let calls = resonance_simulation_memory::system_calls();
+        let calls = resonance_game::simulation_memory::system_calls();
         for alpha in [0.1, 0.5, 0.9] {
             quads.clear();
             ambient.render(&source, Some((&next, alpha, 1)), Quat::IDENTITY, &mut quads);
@@ -391,7 +391,7 @@ mod tests {
             assert_eq!(ambient.emitters[0].random, random);
             assert_eq!(ambient.emitters[0].sprites[0].position, [0.; 3]);
         }
-        assert_eq!(resonance_simulation_memory::system_calls(), calls);
+        assert_eq!(resonance_game::simulation_memory::system_calls(), calls);
         quads.clear();
         ambient.render(&next, None, Quat::IDENTITY, &mut quads);
         assert_eq!(ambient.emitters[0].sprites[0].position, next_position);

@@ -1,7 +1,7 @@
 use super::{NativeHost, require};
 use crate::camera::CameraRig;
 use symphonia_constants::CameraPathCommand;
-use symphonia_script_vm::NativeValue;
+use symphonia_script::vm::NativeValue;
 impl NativeHost<'_> {
     pub(super) fn camera_path(&mut self, a: &[i32]) -> Result<(), String> {
         let rig = self

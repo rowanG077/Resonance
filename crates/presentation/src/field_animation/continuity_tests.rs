@@ -49,13 +49,8 @@ fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow:
         .parts[0];
     let skeleton = Skeleton::from_glb(&package.files.read(&spec.mesh)?)?;
     let model = Part {
-        spec: spec.clone(),
         motions: spec.prepared_motion_snapshot().unwrap(),
-        has_eye_material: false,
-        gltf: default(),
-        scene: default(),
-        layout: None,
-        materials: vec![],
+        ..Part::fixture(spec.clone())
     };
     let mut rig = rig(&skeleton);
     let tube = usize::from(skeleton.bone("TUBE25").unwrap());

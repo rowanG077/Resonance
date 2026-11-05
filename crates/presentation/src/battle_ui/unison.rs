@@ -35,28 +35,19 @@ fn rows_visible(frame: &UnisonFrame) -> bool {
     !matches!(frame.phase, UnisonPhase::Windup | UnisonPhase::Opening)
 }
 
-pub(super) fn layers(
-    input_image: Handle<Image>,
-    size: [u32; 2],
-    palette: &Palette,
-    notices: &[HudLayer],
-    materials: &mut Assets<Surface>,
-) -> Vec<HudLayer> {
+pub(super) fn layers(palette: &mut Palette, notices: &[HudLayer]) -> Vec<HudLayer> {
     let mut definitions = vec![
-        palette.solid.clone().at(Depth::Unison),
-        palette.solid.clone().at(Depth::Unison).offset_depth(1.),
-        palette.main_font.clone().at(Depth::Unison).offset_depth(3.),
+        palette.solid.at(Depth::Unison, 0.),
+        palette.solid.at(Depth::Unison, 1.),
+        palette.main_font.at(Depth::Unison, 3.),
     ];
-    for _ in 0..2 {
-        definitions
-            .push(LayerDefinition::new(input_image.clone(), size, Depth::Unison).offset_depth(2.));
-    }
+    definitions.extend(std::iter::repeat_n(palette.prompt.at(Depth::Unison, 2.), 2));
     definitions.extend(
         notice::face_layers(notices)
             .iter()
-            .map(|layer| layer.definition.clone().at(Depth::Unison).offset_depth(3.)),
+            .map(|layer| layer.at(Depth::Unison, 3.)),
     );
-    palette.layers(definitions, materials)
+    definitions
 }
 
 impl Artwork {
@@ -181,9 +172,7 @@ impl Artwork {
         time: HudTime,
         commands: &mut Commands,
     ) -> Result<()> {
-        let mut batches = (0..self.ui.unison.len())
-            .map(|_| Batch::default())
-            .collect::<Vec<_>>();
+        let mut batches = layers::begin(&mut self.ui.unison);
         if let Some(unison) = frame.unison.as_ref().filter(|frame| rows_visible(frame)) {
             if unison.phase == UnisonPhase::Selecting {
                 batches[0].quad(
@@ -300,10 +289,7 @@ impl Artwork {
                 );
             }
         }
-        for (layer, batch) in self.ui.unison.iter_mut().zip(batches) {
-            layer.upload(batch, commands)?;
-        }
-        Ok(())
+        layers::upload(&mut self.ui.unison, batches, commands)
     }
 }
 

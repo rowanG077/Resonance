@@ -1,13 +1,12 @@
 //! Cooked effect recipes. Binary controller layouts belong to the importer.
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
 
 use super::{
     ModelBinding, ParticleTemplate,
     visual::{ModelVisual, ParticleVisual},
 };
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 #[derive(symphonia_script::TryMap)]

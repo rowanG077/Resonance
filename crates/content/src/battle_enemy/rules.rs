@@ -7,12 +7,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Rules {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variant_changes: Vec<VariantChange>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periodic_spell: Option<PeriodicSpell>,
     pub body_collider: crate::battle_profile::StandingCollider,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -33,7 +31,7 @@ pub struct Rules {
 
 /// Direct actions supply their own track. Spells follow an arte's current action,
 /// using its release and default TP cost. The enemy row still chooses the target.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Execution {
     Action(crate::action::Key),
@@ -81,7 +79,7 @@ impl Rules {
 }
 
 /// Cumulative adjustments for earlier statistics variants of the same enemy.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct VariantChange {
     /// Apply only to variants below this zero-based index.
     pub before_variant: u8,
@@ -96,7 +94,7 @@ pub struct VariantChange {
 
 /// Starting with this statistics variant, release a random support spell
 /// through the secondary slot at each interval on the battle clock.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct PeriodicSpell {
     pub from_variant: u8,
     pub interval_ticks: u32,
@@ -168,11 +166,11 @@ pub(crate) mod tests {
             &projectile_key.entry_path(),
             serde_json::to_value(&projectile)?,
         );
-        f.publish(
-            "base",
-            "battle/artes/test/action.jsonc",
-            action(json!(projectile_key)),
-        );
+        let action_key = keyed::Key::new("battle/artes/test")?;
+        let unused = keyed::Key::new("battle/artes/earlier")?;
+        for id in [&unused, &action_key] {
+            f.publish("base", &id.entry_path(), action(json!(projectile_key)));
+        }
         let original = f.open(&[])?;
         let mut previous = original.snapshot();
         enemy::capture(&mut previous, &key, &Diagnostics::new(true), &|| false)?;
@@ -186,6 +184,19 @@ pub(crate) mod tests {
         let selected = f.open(&["mod"])?;
         let mut snapshot = selected.snapshot();
         let captured = enemy::capture(&mut snapshot, &key, &Diagnostics::new(true), &|| false)?;
+        // A selected view has dense local handles and shares the original definition.
+        let all = selected.catalogue::<keyed::Definition>()?;
+        let subset = captured
+            .actions
+            .select([action_key.clone(), action_key.clone()])?;
+        assert_eq!(subset.len(), 1);
+        assert_eq!(subset.key(0)?, &action_key);
+        assert!(subset.entry(1).is_err());
+        assert!(subset.select([unused]).is_err());
+        assert!(std::ptr::eq(
+            subset.get(&action_key)?,
+            all.get(&action_key)?
+        ));
         assert_eq!(
             (
                 captured.actions.len(),
@@ -195,11 +206,12 @@ pub(crate) mod tests {
         );
         assert_eq!(captured.definition.actions.rows.len(), 2);
         for row in &captured.definition.actions.rows {
-            let action = &captured.actions[row
-                .execution
-                .as_ref()
-                .and_then(Execution::action)
-                .context("missing action")?];
+            let action = captured.actions.get(
+                row.execution
+                    .as_ref()
+                    .and_then(Execution::action)
+                    .context("missing action")?,
+            )?;
             let keyed::Execution::Martial(attack) = &action.execution else {
                 panic!("missing attack")
             };
@@ -233,7 +245,6 @@ pub(crate) mod tests {
             "events":[[2,{"projectile":shot.clone()}],[5,{"projectile":shot}],
                 [8,{"contact":contact.clone()}],[9,{"continue_contact":contact}]]
         }});
-        let action_key = keyed::Key::new("battle/artes/test")?;
         f.publish(
             "override",
             &action_key.entry_path(),
@@ -251,13 +262,16 @@ pub(crate) mod tests {
             serde_json::to_value(&actual)?
         );
         for row in &captured.definition.actions.rows {
-            let execution = captured.actions[row
-                .execution
-                .as_ref()
-                .and_then(Execution::action)
-                .context("missing enemy action")?]
-            .enemy()
-            .context("missing enemy track")?;
+            let execution = captured
+                .actions
+                .get(
+                    row.execution
+                        .as_ref()
+                        .and_then(Execution::action)
+                        .context("missing enemy action")?,
+                )?
+                .enemy()
+                .context("missing enemy track")?;
             let EnemyExecution::Attack(attack) = execution else {
                 panic!("missing enemy attack")
             };

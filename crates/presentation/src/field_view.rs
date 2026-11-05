@@ -1,5 +1,5 @@
 //! Field scene instances: shared cooked assets, independent actor state.
-use crate::native::{DistanceFog, MeshMaterial3d};
+use crate::native::DistanceFog;
 #[path = "field_backdrop.rs"]
 mod backdrop;
 #[cfg(test)]
@@ -27,7 +27,6 @@ use bevy::{
         render_resource::TextureUsages,
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
-    window::ExitCondition,
 };
 use bevy::{
     ecs::system::SystemParam,
@@ -98,6 +97,10 @@ impl Failures<'_, '_> {
             return false;
         }
         true
+    }
+
+    fn require<T>(&mut self, scope: &str, result: Result<T>) -> Option<T> {
+        result.map_err(|error| self.fatal(scope, error)).ok()
     }
 
     pub(super) fn fatal(&mut self, scope: &str, error: anyhow::Error) {
@@ -237,16 +240,7 @@ impl Plugin for FieldRendering {
             )
             .add_systems(
                 PostUpdate,
-                // Scene children arrive after Update. Bind their materials and
-                // skeletons before the first rendered pose, including actors
-                // replaced by a script in the same simulation tick.
-                (
-                    pose,
-                    super::field_animation::bind,
-                    super::secondary_motion::bind,
-                )
-                    .chain()
-                    .before(super::field_animation::sample)
+                pose.before(super::field_animation::sample)
                     .run_if(field_art_ready)
                     .run_if(has_session)
                     .run_if(super::battle::field_presenting),
@@ -469,6 +463,36 @@ impl ActorPart {
         self.instance == actor.instance && Some(self.resource) == actor.model_resource()
     }
 
+    fn binding<'a>(
+        &self,
+        world: &resonance_events::GameWorld,
+        actor: &resonance_events::Actor,
+        art: &'a Art,
+        surfaces: &Assets<TitleSurface>,
+    ) -> Result<(usize, &'a Part)> {
+        let order = world
+            .actor_order()
+            .iter()
+            .position(|&id| id == self.actor)
+            .with_context(|| format!("actor {} has no submission order", self.actor))?;
+        let part = art
+            .models
+            .get(&self.resource)
+            .and_then(|parts| parts.get(self.part))
+            .filter(|_| Some(self.resource) == actor.model_resource())
+            .with_context(|| format!("actor {} has an unavailable model binding", self.actor))?;
+        ensure!(
+            self.materials.len() == part.spec.materials.len()
+                && self
+                    .materials
+                    .iter()
+                    .all(|material| surfaces.contains(material)),
+            "actor {} has an unavailable material",
+            self.actor
+        );
+        Ok((order, part))
+    }
+
     /// Local clips belong to the bound model, which a costume can replace.
     pub(super) fn clip_index(
         &self,
@@ -486,67 +510,6 @@ impl ActorPart {
         self.active_clip = None;
     }
 }
-/// Warmup and live actors must use the same textures and shader features.
-pub(super) fn model_surfaces<'a>(
-    models: &'a BTreeMap<u32, Vec<Part>>,
-    toon_ramp: &'a Handle<Image>,
-    unlit: bool,
-    resource: u32,
-    index: usize,
-    save_point: bool,
-) -> impl Iterator<Item = TitleSurface> + 'a {
-    let part = &models[&resource][index];
-    part.materials
-        .iter()
-        .zip(&part.spec.materials)
-        .map(move |(material, spec)| {
-            TitleSurface {
-                field_fog: true,
-                vertex_color: spec.vertex_color,
-                alpha_cutoff: spec.alpha_cutoff,
-                multiply: material.sampled[1].clone(),
-                toon_ramp: (!unlit)
-                    .then(|| model_toon_ramp(models, toon_ramp, resource, index, spec, None))
-                    .flatten(),
-                constant_color: part.spec.outline_color_for(spec).is_some(),
-                blend: if save_point {
-                    Some(Blend::Additive)
-                } else {
-                    crate::materials::scene_blend(spec, false)
-                },
-                depth_write: spec.depth_write,
-                // The circle's translucent shell is visible from both sides.
-                cull: if save_point {
-                    resonance_content::CullFace::None
-                } else {
-                    spec.cull
-                },
-                ..TitleSurface::textured(material.sampled[0].clone())
-            }
-        })
-}
-
-pub(super) fn model_toon_ramp(
-    models: &BTreeMap<u32, Vec<Part>>,
-    toon_ramp: &Handle<Image>,
-    resource: u32,
-    index: usize,
-    material: &resonance_content::SceneMaterial,
-    enabled: Option<i32>,
-) -> Option<Handle<Image>> {
-    (index == 0
-        && material.color.is_some()
-        && enabled.map_or_else(
-            || {
-                models[&resource]
-                    .iter()
-                    .any(|part| part.spec.outline_color.is_some())
-            },
-            |value| value != 0,
-        ))
-    .then(|| toon_ramp.clone())
-}
-
 impl Art {
     /// Re-entering the same map can capture a different script and set of models.
     pub(super) fn belongs_to(&self, session: &super::new_game::Session) -> bool {
@@ -591,14 +554,17 @@ impl Art {
         material: &resonance_content::SceneMaterial,
         enabled: Option<i32>,
     ) -> Option<Handle<Image>> {
-        model_toon_ramp(
-            &self.models,
-            &self.toon_ramp,
-            resource,
-            index,
-            material,
-            enabled,
-        )
+        (index == 0
+            && material.color.is_some()
+            && enabled.map_or_else(
+                || {
+                    self.models[&resource]
+                        .iter()
+                        .any(|part| part.spec.outline_color.is_some())
+                },
+                |value| value != 0,
+            ))
+        .then(|| self.toon_ramp.clone())
     }
 
     pub(super) fn shadow_binding(&self) -> Option<(Handle<Mesh>, Handle<TitleSurface>)> {
@@ -712,41 +678,39 @@ pub(super) fn camera_transform(camera: &resonance_events::camera::CameraRig) -> 
     transform
 }
 
+/// A predicted field and a live field need the same actor and particle bindings.
+#[derive(SystemParam)]
+struct Models<'w, 's> {
+    art: Option<Res<'w, Art>>,
+    parts: Query<'w, 's, &'static ActorPart>,
+    particles: Query<'w, 's, &'static crate::field_model_particles::Part>,
+}
+impl Models<'_, '_> {
+    fn ready(&self, session: &super::new_game::Session) -> bool {
+        let Some(art) = &self.art else { return false };
+        let world = &session.field().events.world;
+        art.ready
+            && art.belongs_to(session)
+            && art.has_actor_instances(world)
+            && self.parts.iter().all(|part| part.prepared)
+            && self.particles.iter().count()
+                == world
+                    .model_particles
+                    .values()
+                    .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
+                    .sum::<usize>()
+    }
+}
+
 pub(super) fn ready(world: &mut World) -> bool {
-    let Some(session) = world.get_resource::<super::new_game::Session>() else {
-        return false;
-    };
-    if !session.is_field() {
-        return false;
-    }
-    if !super::field_weapons::ready(world) {
-        return false;
-    }
-    let session = world.resource::<super::new_game::Session>();
-    let Some(art) = world.get_resource::<Art>() else {
-        return false;
-    };
-    let particle_parts = session
-        .field()
-        .events
-        .world
-        .model_particles
-        .values()
-        .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
-        .sum::<usize>();
-    art.ready
-        && art.belongs_to(session)
-        && art.has_actor_instances(&session.field().events.world)
-        && world
-            .query::<&ActorPart>()
-            .iter(world)
-            .all(|part| part.prepared)
-        && world
-            .query::<&super::field_model_particles::Part>()
-            .iter(world)
-            .filter(|part| part.prepared())
-            .count()
-            == particle_parts
+    let mut system =
+        bevy::ecs::system::SystemState::<(State, Models, super::field_weapons::Readiness)>::new(
+            world,
+        );
+    let (state, models, weapons) = system.get(world).expect("field readiness resources");
+    state.live.as_ref().is_some_and(|session| {
+        session.is_field() && weapons.ready(&state.get().events.world) && models.ready(session)
+    })
 }
 
 pub(super) fn retire_live(world: &mut World) {
@@ -793,7 +757,6 @@ fn load_live(
     mut commands: Commands,
     session: Option<Res<super::new_game::Session>>,
     art: Option<Res<Art>>,
-    prefetch: Option<Res<super::loading::FieldPrefetch>>,
     server: Res<AssetServer>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     ui_resident: Res<super::field_ui::Resident>,
@@ -814,20 +777,19 @@ fn load_live(
         return;
     }
     let files = session.files();
-    let mut ui = match super::field_ui::Artwork::load_with(
-        session.field_assets(),
-        &server,
-        &mut materials,
-        &mut images,
-        formats.map_or(CompressedImageFormats::NONE, |formats| formats.0),
-        &files,
-        &ui_resident,
-    ) {
-        Ok(ui) => ui,
-        Err(error) => {
-            failures.fatal("field artwork preparation", error);
-            return;
-        }
+    let Some(mut ui) = failures.require(
+        "field artwork preparation",
+        super::field_ui::Artwork::load_with(
+            session.field_assets(),
+            &server,
+            &mut materials,
+            &mut images,
+            formats.map_or(CompressedImageFormats::NONE, |formats| formats.0),
+            &files,
+            &ui_resident,
+        ),
+    ) else {
+        return;
     };
     ui.prepare(&mut commands, &mut materials);
     let cached = session.field_package().graphics.clone();
@@ -839,51 +801,32 @@ fn load_live(
         controls.input = Default::default();
         return;
     }
-    let effects = match super::field_effects::Artwork::load(
-        session.field_assets(),
-        &server,
-        &mut meshes,
-        &mut surfaces,
-        &files,
-        shared_effects.as_deref(),
-    ) {
-        Ok(effects) => effects,
-        Err(error) => {
-            failures.fatal("field effect preparation", error);
-            return;
-        }
+    let Some(effects) = failures.require(
+        "field effect preparation",
+        super::field_effects::Artwork::load(
+            session.field_assets(),
+            &server,
+            &mut meshes,
+            &mut surfaces,
+            &files,
+            shared_effects.as_deref(),
+        ),
+    ) else {
+        return;
     };
     commands.insert_resource(effects);
     commands.insert_resource(ui);
-    let (selected, deferred) = match costume_selection(&session.events().world, &files) {
-        Ok(selection) => selection,
-        Err(error) => {
-            failures.fatal("field costume selection", error);
-            return;
-        }
+    let Some((selected, deferred)) = failures.require(
+        "field costume selection",
+        costume_selection(&session.events().world, &files),
+    ) else {
+        return;
     };
     let mut art = load_art_selected(session.field_assets(), &server, |resource| {
         !deferred.contains(&resource) || selected.contains(&resource)
     });
     if let Some(shared) = shared_shadows.as_deref() {
         art.shadows.reuse(shared);
-    }
-    // Transfer any sampler views already resolved by the early upload.
-    if let Some(prefetch) = prefetch.filter(|prefetch| prefetch.map == art.map) {
-        for (resource, parts) in &mut art.models {
-            if let Some(early) = prefetch.models.get(resource) {
-                for (part, early) in parts.iter_mut().zip(early) {
-                    if part.spec.mesh == early.spec.mesh {
-                        for (material, early) in part.materials.iter_mut().zip(&early.materials) {
-                            if material.color == early.color && material.multiply == early.multiply
-                            {
-                                material.sampled.clone_from(&early.sampled);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
     art.cache = Arc::downgrade(&cached);
     commands.insert_resource(art);
@@ -996,196 +939,6 @@ pub(super) fn gather_controls(
     controls.input.pressed_buttons = controls.input.pressed_buttons.union(tapped);
     controls.input.held_buttons = held;
     controls.input.run = !physical.down(&map, A::Walk);
-}
-
-#[cfg(test)]
-mod control_tests {
-    use super::*;
-    use bevy::ecs::system::RunSystemOnce;
-
-    #[test]
-    fn movement_follows_the_stick_and_walks_only_with_the_modifier() {
-        let mut world = World::new();
-        world.init_resource::<Controls>();
-        world.init_resource::<ButtonInput<KeyCode>>();
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::ArrowRight);
-        world.run_system_once(gather_controls).unwrap();
-        assert!(world.resource::<Controls>().input.run);
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::ShiftLeft);
-        world.run_system_once(gather_controls).unwrap();
-        assert!(!world.resource::<Controls>().input.run);
-        world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
-        let pad = world.spawn(Gamepad::default()).id();
-        for (x, y, length) in [
-            (0.2, 0., 0.),
-            (0.4, 0., 0.25),
-            (0.36, 0.48, 0.5),
-            (1., 0., 1.),
-            (-0.8, 0., 0.75),
-        ] {
-            let mut gamepad = world.get_mut::<Gamepad>(pad).unwrap();
-            gamepad.analog_mut().set(GamepadAxis::LeftStickX, x);
-            gamepad.analog_mut().set(GamepadAxis::LeftStickY, y);
-            world.run_system_once(gather_controls).unwrap();
-            let input = &world.resource::<Controls>().input;
-            assert!(input.run, "stick {x}, {y}");
-            let direction = Vec2::from_array(input.direction);
-            assert!((direction.length() - length).abs() < 1e-5, "stick {x}, {y}");
-            assert!(
-                length == 0. || direction.angle_to(Vec2::new(x, y)).abs() < 1e-5,
-                "stick {x}, {y}"
-            );
-        }
-        world
-            .get_mut::<Gamepad>(pad)
-            .unwrap()
-            .analog_mut()
-            .set(GamepadAxis::LeftStickX, 1.);
-        world
-            .get_mut::<Gamepad>(pad)
-            .unwrap()
-            .digital_mut()
-            .press(GamepadButton::LeftTrigger2);
-        world.run_system_once(gather_controls).unwrap();
-        assert!(!world.resource::<Controls>().input.run);
-        world
-            .get_mut::<Gamepad>(pad)
-            .unwrap()
-            .digital_mut()
-            .reset_all();
-        world.init_resource::<crate::config::Preferences>();
-        world
-            .resource_mut::<crate::config::Preferences>()
-            .settings
-            .keymap
-            .assign(
-                resonance_content::input::StandardAction::Walk,
-                resonance_content::input::PhysicalInput::Key("KeyM".into()),
-            );
-        world
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyM);
-        world.run_system_once(gather_controls).unwrap();
-        assert!(!world.resource::<Controls>().input.run);
-        world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
-        world.run_system_once(gather_controls).unwrap();
-        assert!(world.resource::<Controls>().input.run);
-    }
-
-    #[test]
-    fn pause_menu_consumes_a_tap_after_many_render_frames_without_a_tick() {
-        let mut world = World::new();
-        world.init_resource::<Controls>();
-        world.init_resource::<ButtonInput<KeyCode>>();
-        let mut menu =
-            resonance_game::menu::Menu::new(resonance_game::menu::Page::Main, None, false);
-        menu.ui.set("menu::main_state::selected", 2);
-        for _ in 0..2 {
-            world
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(KeyCode::ArrowLeft);
-            world.run_system_once(gather_controls).unwrap();
-            let mut predicted = menu.clone();
-            predicted.step(world.resource::<Controls>().current());
-            world
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .release(KeyCode::ArrowLeft);
-            for _ in 0..60 {
-                world.resource_mut::<ButtonInput<KeyCode>>().clear();
-                world.run_system_once(gather_controls).unwrap();
-            }
-            let input = world.resource_mut::<Controls>().consume();
-            assert_eq!(input.direction, [0.; 2]);
-            menu.step(input);
-            assert_eq!(
-                menu.ui.get("menu::main_state::selected", -1),
-                predicted.ui.get("menu::main_state::selected", -1)
-            );
-            menu.step(world.resource_mut::<Controls>().consume());
-            assert_eq!(
-                menu.ui.get("menu::main_state::selected", -1),
-                predicted.ui.get("menu::main_state::selected", -1)
-            );
-        }
-        assert_eq!(menu.ui.get("menu::main_state::selected", -1), 0);
-    }
-
-    #[test]
-    fn pause_menu_retains_short_tilts_without_retriggering_at_full_tilt() {
-        let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<Controls>()
-            .add_systems(Update, gather_controls);
-        let pad = app.world_mut().spawn(Gamepad::default()).id();
-        let mut menu =
-            resonance_game::menu::Menu::new(resonance_game::menu::Page::Main, None, false);
-        menu.ui.set("menu::main_state::selected", 2);
-        let mut step = |tilts: &[f32]| {
-            for &tilt in tilts {
-                app.world_mut()
-                    .get_mut::<Gamepad>(pad)
-                    .unwrap()
-                    .analog_mut()
-                    .set(GamepadAxis::LeftStickX, tilt);
-                app.update();
-            }
-            menu.step(app.world_mut().resource_mut::<Controls>().consume());
-            menu.ui.get("menu::main_state::selected", -1)
-        };
-        // A short deflection can end before the next menu tick.
-        assert_eq!(step(&[-1., 0., 0., 0.]), 1);
-        assert_eq!(step(&[0.]), 1);
-        for (tilt, selected) in [(0.65, 2), (1., 2), (0.65, 2), (1., 2), (0., 2), (1., 3)] {
-            assert_eq!(step(&[tilt]), selected, "stick at {tilt}");
-        }
-    }
-
-    #[test]
-    fn field_buttons_survive_short_taps_without_repeating_after_pause() {
-        let mut world = World::new();
-        world.init_resource::<Controls>();
-        world.init_resource::<ButtonInput<KeyCode>>();
-        world.init_resource::<crate::testing::Controls>();
-        let mut input = resonance_events::input::Input::default();
-        let sample = |world: &mut World, input: &mut resonance_events::input::Input| {
-            let next = world.resource_mut::<Controls>().consume();
-            input.sample(next.held_buttons, next.pressed_buttons);
-            input.pressed
-        };
-        let buttons = [Button::Accept, Button::Ring].into();
-        for key in [KeyCode::Space, KeyCode::KeyX] {
-            world.resource_mut::<ButtonInput<KeyCode>>().press(key);
-        }
-        world.run_system_once(gather_controls).unwrap();
-        assert_eq!(sample(&mut world, &mut input), buttons);
-        world.resource_mut::<ButtonInput<KeyCode>>().clear();
-
-        world.resource_mut::<crate::testing::Controls>().paused = true;
-        world.run_system_once(gather_controls).unwrap();
-        world.resource_mut::<crate::testing::Controls>().paused = false;
-        world.run_system_once(gather_controls).unwrap();
-        assert_eq!(sample(&mut world, &mut input), Buttons::default());
-
-        // Release, press and release again before the next simulation update.
-        for down in [false, true, false] {
-            let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
-            keys.clear();
-            for key in [KeyCode::Space, KeyCode::KeyX] {
-                if down {
-                    keys.press(key);
-                } else {
-                    keys.release(key);
-                }
-            }
-            world.run_system_once(gather_controls).unwrap();
-        }
-        assert_eq!(sample(&mut world, &mut input), buttons);
-        assert_eq!(sample(&mut world, &mut input), Buttons::default());
-    }
 }
 
 #[allow(clippy::too_many_arguments)] // The fixed update waits for CPU and GPU preparation.
@@ -1678,12 +1431,11 @@ fn load_costumes(
         return;
     };
     let files = session.files();
-    let (selected, deferred) = match costume_selection(&session.events().world, &files) {
-        Ok(selection) => selection,
-        Err(error) => {
-            failures.fatal("field costume selection", error);
-            return;
-        }
+    let Some((selected, deferred)) = failures.require(
+        "field costume selection",
+        costume_selection(&session.events().world, &files),
+    ) else {
+        return;
     };
     for actor in &session.field_assets().actors {
         if deferred.contains(&actor.resource)
@@ -1903,56 +1655,38 @@ fn prepare(
     if stopped {
         return;
     }
-    if let Some(panorama) = &art.panorama {
-        let result =
-            asset_ready(&assets.server, panorama.image.id().untyped()).and_then(|loaded| {
-                let loaded = loaded && assets.images.contains(&panorama.image);
-                ensure!(
-                    loaded || !timed_out,
-                    "field panorama did not load within 30 seconds"
-                );
-                Ok(loaded)
-            });
-        match result {
-            Ok(loaded) => ready &= loaded,
-            Err(error) => {
-                if !failures.skip("field panorama", error) {
-                    return;
-                }
-                art.panorama = None;
-            }
-        }
-    }
-    for (index, (handle, disabled)) in [
-        (art.toon_ramp.clone(), art.unlit),
-        (art.shadows.texture.clone(), art.disabled_shadows),
-    ]
-    .into_iter()
-    .enumerate()
+    let Art {
+        panorama,
+        unlit,
+        disabled_shadows,
+        toon_ramp,
+        shadows,
+        ..
+    } = &mut *art;
+    let mut check = |image: &Handle<Image>, description: &str| -> Result<()> {
+        let loaded =
+            asset_ready(&assets.server, image.id().untyped())? && assets.images.contains(image);
+        ensure!(
+            loaded || !timed_out,
+            "{description} did not load within 30 seconds"
+        );
+        ready &= loaded;
+        Ok(())
+    };
+    if let Some(artwork) = panorama
+        && let Err(error) = check(&artwork.image, "field panorama")
     {
-        if disabled {
-            continue;
+        if !failures.skip("field panorama", error) {
+            return;
         }
-        let result = asset_ready(&assets.server, handle.id().untyped()).and_then(|loaded| {
-            let loaded = loaded && assets.images.contains(&handle);
-            ensure!(
-                loaded || !timed_out,
-                "shared field image did not load within 30 seconds"
-            );
-            Ok(loaded)
-        });
-        match result {
-            Ok(loaded) => ready &= loaded,
-            Err(error) => {
-                if !failures.skip("field shared image", error) {
-                    return;
-                }
-                if index == 0 {
-                    art.unlit = true;
-                } else {
-                    art.disabled_shadows = true;
-                }
+        *panorama = None;
+    }
+    for (image, disabled) in [(&*toon_ramp, unlit), (&shadows.texture, disabled_shadows)] {
+        if !*disabled && let Err(error) = check(image, "shared field image") {
+            if !failures.skip("field shared image", error) {
+                return;
             }
+            *disabled = true;
         }
     }
     art.ready = ready && (art.loads.complete() || timed_out);
@@ -2010,23 +1744,40 @@ fn instances(
             .enumerate()
             .flat_map(|(index, part)| (0..passes).map(move |pass| (index, part, pass)))
             .map(|(index, part, pass)| {
-                let materials = model_surfaces(
-                    &art.models,
-                    &art.toon_ramp,
-                    art.unlit,
-                    resource,
-                    index,
-                    save_point,
-                )
-                .map(|surface| surfaces.add(surface))
-                .collect();
-                let root = commands
-                    .spawn((
-                        Transform::default(),
-                        ActorPart::new(id, actor, index, pass, materials),
-                    ))
-                    .id();
-                crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
+                let materials = part
+                    .surfaces()
+                    .zip(&part.spec.materials)
+                    .map(|(mut surface, spec)| {
+                        // Field lighting and tint are applied by the pose system.
+                        surface.additive_light = false;
+                        surface.tint = Vec4::ONE;
+                        if !art.unlit {
+                            surface.toon_ramp = art.toon_ramp_for(resource, index, spec, None);
+                        }
+                        if save_point {
+                            surface.blend = Some(Blend::Additive);
+                            // The circle's translucent shell is visible from both sides.
+                            surface.cull = resonance_content::CullFace::None;
+                        }
+                        surfaces.add(surface)
+                    })
+                    .collect();
+                let mut actor_part = ActorPart::new(id, actor, index, pass, materials);
+                let (root, model) = part.spawn(&mut commands, Transform::default());
+                if index == 0 {
+                    // Single-node props use their root as the shadow anchor.
+                    let names = &part.spec.bone_names;
+                    let anchor = names
+                        .get(usize::from(art.shadows.spec.anchor_node))
+                        .or_else(|| names.first());
+                    actor_part.shadow_anchor = anchor.and_then(|name| model.named_entity(name));
+                }
+                model.bind_materials(&mut commands, &actor_part.materials, |mut draw, node, _| {
+                    actor_part.geometry.push((node, draw.id()));
+                    draw.insert(ActorGeometry(id));
+                });
+                super::field_animation::bind(&mut commands, world, root, &actor_part, part, &model);
+                commands.entity(root).insert(actor_part);
                 root
             })
             .collect();
@@ -2090,24 +1841,20 @@ fn pose(
     prediction: Option<Res<Prediction>>,
     session: State,
     art: Res<Art>,
-    mut roots: Query<(
-        &mut ActorPart,
-        &mut Transform,
-        &mut Visibility,
-        &crate::model_asset::Instance,
-    )>,
+    mut roots: Query<(&mut ActorPart, &mut Transform, &mut Visibility)>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut node_visibility: Query<&mut Visibility, Without<ActorPart>>,
     mut draw_orders: Query<&mut DrawOrder>,
     mut applied: ResMut<Applied>,
     effects: Res<super::field_effects::Artwork>,
     mut failures: Failures,
+    mut tracks: Local<crate::scene::TextureTracks>,
 ) {
     profile_span!("field pose");
     let session = session.get();
     let world = &session.events.world;
     let tick = session.events.tick();
-    for (mut instance, mut transform, mut visibility, model) in &mut roots {
+    for (mut instance, mut transform, mut visibility) in &mut roots {
         if instance.disabled {
             *visibility = Visibility::Hidden;
             continue;
@@ -2115,46 +1862,15 @@ fn pose(
         let Some(actor) = world.field_model_actor(instance.actor) else {
             continue;
         };
-        let Some(actor_order) = world
-            .actor_order()
-            .iter()
-            .position(|id| *id == instance.actor)
-        else {
-            failures.skip(
-                "field actor rendering",
-                anyhow::anyhow!("actor {} has no submission order", instance.actor),
-            );
-            instance.disable();
-            *visibility = Visibility::Hidden;
-            continue;
+        let (actor_order, part) = match instance.binding(world, actor, &art, &surfaces) {
+            Ok(binding) => binding,
+            Err(error) => {
+                failures.skip("field actor rendering", error);
+                instance.disable();
+                *visibility = Visibility::Hidden;
+                continue;
+            }
         };
-        let part = art
-            .models
-            .get(&instance.resource)
-            .and_then(|parts| parts.get(instance.part));
-        let Some(part) = part.filter(|_| Some(instance.resource) == actor.model_resource()) else {
-            failures.skip(
-                "field actor rendering",
-                anyhow::anyhow!("actor {} has an unavailable model binding", instance.actor),
-            );
-            instance.disable();
-            *visibility = Visibility::Hidden;
-            continue;
-        };
-        if instance.materials.len() != part.spec.materials.len()
-            || instance
-                .materials
-                .iter()
-                .any(|material| !surfaces.contains(material))
-        {
-            failures.skip(
-                "field actor rendering",
-                anyhow::anyhow!("actor {} has an unavailable material", instance.actor),
-            );
-            instance.disable();
-            *visibility = Visibility::Hidden;
-            continue;
-        }
         let pose = actor.field_model_pose();
         let save_point = save_point_for_actor(world, instance.actor);
         let sealed = save_point.is_some_and(|(_, p)| !p.is_open(&world.event_flags));
@@ -2189,42 +1905,28 @@ fn pose(
         let reaction_tint = world
             .pose_tint(instance.actor)
             .or_else(|| actor.enemy.as_ref()?.stun_effect()?.tint(tick))
-            .map_or(Vec4::ONE, |color| {
-                Vec4::new(
-                    color[0] as f32 / f32::from(resonance_events::effect::NEUTRAL_TINT),
-                    color[1] as f32 / f32::from(resonance_events::effect::NEUTRAL_TINT),
-                    color[2] as f32 / f32::from(resonance_events::effect::NEUTRAL_TINT),
-                    1.,
-                )
+            .map_or(Vec3::ONE, |color| {
+                Vec3::from_array(color.map(f32::from))
+                    / f32::from(resonance_events::effect::NEUTRAL_TINT)
             });
-        let mut tint = reaction_tint
-            * Vec4::new(
-                1.,
-                1.,
-                1.,
-                wing_layer.as_ref().map_or(
-                    if actor.ring_station {
-                        64.
-                    } else {
-                        f32::from(pose.opacity)
-                    },
-                    |layer| echo_color.map_or(f32::from(layer.alpha), |rgba| rgba[3]),
-                ) / 255.,
-            )
-            * if save_point.is_some() {
-                if sealed {
-                    Vec4::new(255. / 64., 255. / 64., 255. / 64., 128. / 255.)
-                } else if instance.pass == 0 {
-                    Vec4::new(4. / 64., 4. / 64., 255. / 64., 1.)
-                } else {
-                    Vec4::new(1., 1., 1., 128. / 255.)
-                }
+        let opacity = if let Some(layer) = &wing_layer {
+            echo_color.map_or(f32::from(layer.alpha), |rgba| rgba[3])
+        } else if actor.ring_station {
+            64.
+        } else {
+            f32::from(pose.opacity)
+        };
+        let mut tint = reaction_tint.extend(opacity / 255.);
+        if save_point.is_some() {
+            tint *= if sealed {
+                Vec4::new(255. / 64., 255. / 64., 255. / 64., 128. / 255.)
+            } else if instance.pass == 0 {
+                Vec4::new(4. / 64., 4. / 64., 255. / 64., 1.)
             } else {
-                Vec4::ONE
+                Vec4::new(1., 1., 1., 128. / 255.)
             };
-        if actor.wings.is_none()
+        } else if wing_layer.is_none()
             && !actor.ring_station
-            && save_point.is_none()
             && let Some((_, n, a)) = future
         {
             tint.w += (f32::from(n.field_model_pose().opacity) / 255. - tint.w) * a;
@@ -2237,23 +1939,17 @@ fn pose(
             );
         }
         let ambient_modulation = echo_color.is_some() || actor.ambient_modulation_enabled();
-        let mut ambient_color = if let Some(rgba) = echo_color {
+        let ambient_color = if let Some(rgba) = echo_color {
             Vec4::new(rgba[0], rgba[1], rgba[2], 1.)
         } else if instance.part == 0 && ambient_modulation {
-            Vec3::from_array(pose.tint.map(f32::from)).extend(1.)
+            let from = Vec3::from_array(pose.tint.map(f32::from)).extend(1.);
+            future.map_or(from, |(_, next, alpha)| {
+                let to = Vec3::from_array(next.field_model_pose().tint.map(f32::from)).extend(1.);
+                from.lerp(to, alpha)
+            })
         } else {
             Vec4::new(64., 64., 64., 0.)
         };
-        if ambient_modulation
-            && echo_color.is_none()
-            && instance.part == 0
-            && let Some((_, n, a)) = future
-        {
-            ambient_color = ambient_color.lerp(
-                Vec3::from_array(n.field_model_pose().tint.map(f32::from)).extend(1.),
-                a,
-            );
-        }
         let light = session.character_light(instance.actor);
         let (mut light_position, mut shades) = light_uniforms(&light, actor, world);
         if let Some((s, actor, alpha)) = future {
@@ -2291,106 +1987,67 @@ fn pose(
             glow_scale += (next.glow_scale - glow_scale) * alpha;
         }
         *transform = actor_transform(actor, instance.actor, instance.pass, world, wing_echo);
+        tracks.sample(
+            &art.texture_animations,
+            instance.actor,
+            world,
+            future.map(|(session, _, alpha)| (&session.events.world, alpha)),
+        );
         for (index, material) in part.spec.materials.iter().enumerate() {
-            let tint = tint
-                * part
-                    .spec
-                    .outline_color_for(material)
-                    .map_or(Vec4::ONE, |color| {
-                        Vec4::from_array(color.map(|c| f32::from(c) / 255.))
-                    });
+            let tint = tint * part.outline_tint(material);
             let mut offsets = Vec4::ZERO;
+            let mut uv_scales = Vec4::ONE;
             for (stage, binding) in [&material.color, &material.multiply]
                 .into_iter()
                 .enumerate()
             {
                 let Some(binding) = binding else { continue };
+                let mut uv = [0.; 2];
                 if let Some(layer) = &wing_layer
                     && binding.texture == layer.uv_texture
                 {
-                    offsets[stage * 2] += layer.uv_offset;
+                    uv[0] += layer.uv_offset;
                 }
-                let Some(channels) = &part.spec.appearance else {
-                    continue;
-                };
-                let v = &mut offsets[stage * 2 + 1];
-                if let Some(variant) = &channels.variant
-                    && variant.texture == binding.texture
-                {
-                    *v += pose.texture_variant_offset(variant.frames);
-                }
-                if channels.eyes == Some(binding.texture) {
-                    let frame = match session.events.eye_frame(actor) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            failures.fatal("field eye animation", anyhow::Error::msg(error));
-                            return;
-                        }
-                    };
-                    *v += f32::from(frame) / 16.;
-                    applied.ack(Request::Eyes(instance.actor));
-                }
-                if channels.mouth == Some(binding.texture) {
-                    let frame = match pose.mouth {
-                        Some(Face::Frame(frame)) => frame,
-                        _ if session.talking.contains_key(&instance.actor) => effects
-                            .mouth_frame(tick.saturating_sub(session.talking[&instance.actor])),
-                        Some(Face::Blink) => effects.mouth_frame(tick),
-                        _ => 0,
-                    };
-                    *v += f32::from(frame) / 8.;
-                    applied.ack(Request::Mouth(instance.actor));
-                }
-                if channels.costume == Some(binding.texture) {
-                    *v += f32::from(pose.costume_frame) / 4.;
-                }
-            }
-            for (index, animation) in art.texture_animations.iter().enumerate() {
-                if animation.actor.resolve(&world.texture_bindings) != instance.actor {
-                    continue;
-                }
-                let texture = animation.texture.resolve(&world.texture_bindings);
-                let Some(current) = world.texture_animation_states.get(index) else {
-                    continue;
-                };
-                let next = future.and_then(|(session, _, alpha)| {
-                    Some((
-                        session.events.world.texture_animation_states.get(index)?,
-                        alpha,
-                    ))
-                });
-                let uv = current.render_offset(&animation.motion, next);
-                for (stage, binding) in [&material.color, &material.multiply]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if binding
-                        .as_ref()
-                        .is_some_and(|b| b.texture as i32 == texture)
+                if let Some(channels) = &part.spec.appearance {
+                    let v = &mut uv[1];
+                    if let Some(variant) = &channels.variant
+                        && variant.texture == binding.texture
                     {
-                        offsets[stage * 2] += uv[0];
-                        offsets[stage * 2 + 1] += uv[1];
+                        *v += pose.texture_variant_offset(variant.frames);
+                    }
+                    if channels.eyes == Some(binding.texture) {
+                        let frame = match session.events.eye_frame(actor) {
+                            Ok(frame) => frame,
+                            Err(error) => {
+                                failures.fatal("field eye animation", anyhow::Error::msg(error));
+                                return;
+                            }
+                        };
+                        *v += f32::from(frame) / 16.;
+                        applied.ack(Request::Eyes(instance.actor));
+                    }
+                    if channels.mouth == Some(binding.texture) {
+                        let frame = match pose.mouth {
+                            Some(Face::Frame(frame)) => frame,
+                            _ if session.talking.contains_key(&instance.actor) => effects
+                                .mouth_frame(tick.saturating_sub(session.talking[&instance.actor])),
+                            Some(Face::Blink) => effects.mouth_frame(tick),
+                            _ => 0,
+                        };
+                        *v += f32::from(frame) / 8.;
+                        applied.ack(Request::Mouth(instance.actor));
+                    }
+                    if channels.costume == Some(binding.texture) {
+                        *v += f32::from(pose.costume_frame) / 4.;
                     }
                 }
-            }
-            // Offsets follow the coordinates of a texture stored at another size.
-            for (stage, binding) in [&material.color, &material.multiply]
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(binding) = binding {
-                    let scaled = binding.scaled([offsets[stage * 2], offsets[stage * 2 + 1]]);
-                    (offsets[stage * 2], offsets[stage * 2 + 1]) = (scaled[0], scaled[1]);
+                let [u, v] = tracks.offset(binding, uv);
+                offsets[stage * 2] = u;
+                offsets[stage * 2 + 1] = v;
+                if binding.texture == 1 {
+                    uv_scales[stage * 2 + 1] = glow_scale;
                 }
             }
-            let scales = [&material.color, &material.multiply].map(|binding| {
-                if binding.as_ref().is_some_and(|b| b.texture == 1) {
-                    glow_scale
-                } else {
-                    1.
-                }
-            });
-            let uv_scales = Vec4::new(1., scales[0], 1., scales[1]);
             let toon_ramp = art.toon_ramp_for(
                 instance.resource,
                 instance.part,
@@ -2405,35 +2062,23 @@ fn pose(
                     crate::materials::scene_blend(material, tint.w < 1.)
                 }
             });
-            if surfaces.get(&instance.materials[index]).is_some_and(|s| {
-                s.uv_offsets != offsets
-                    || s.uv_scales != uv_scales
-                    || s.tint != tint
-                    || s.ambient_color != ambient_color
-                    || s.ambient_modulation != ambient_modulation
-                    || s.depth_write != depth_write
-                    || s.blend != blend
-                    || s.field_light != light_position
-                    || s.shade_colors != shades
-                    || s.scenery_lighting != scenery_lighting
-                    || s.toon_ramp != toon_ramp
-                    || s.vertex_alpha != actor.ring_station
-                    || s.clamp_color != actor.ring_station
-            }) {
-                let mut surface = surfaces.get_mut(&instance.materials[index]).unwrap();
-                surface.uv_offsets = offsets;
-                surface.uv_scales = uv_scales;
-                surface.tint = tint;
-                surface.ambient_color = ambient_color;
-                surface.ambient_modulation = ambient_modulation;
-                surface.depth_write = depth_write;
-                surface.blend = blend;
-                surface.field_light = light_position;
-                surface.shade_colors = shades;
-                surface.scenery_lighting = scenery_lighting;
-                surface.toon_ramp = toon_ramp;
-                surface.vertex_alpha = actor.ring_station;
-                surface.clamp_color = actor.ring_station;
+            if let Some(mut surface) = surfaces.get_mut(&instance.materials[index]) {
+                crate::materials::update_surface!(
+                    surface,
+                    uv_offsets: offsets,
+                    uv_scales: uv_scales,
+                    tint: tint,
+                    ambient_color: ambient_color,
+                    ambient_modulation: ambient_modulation,
+                    depth_write: depth_write,
+                    blend: blend,
+                    field_light: light_position,
+                    shade_colors: shades,
+                    scenery_lighting: scenery_lighting,
+                    toon_ramp: toon_ramp,
+                    vertex_alpha: actor.ring_station,
+                    clamp_color: actor.ring_station,
+                );
             }
         }
         // Fades can stop at one byte of opacity; omit the whole model so it
@@ -2474,61 +2119,21 @@ fn pose(
                 part.spec.materials[index].draw_order + pass_order,
             )
         };
-        if !instance.prepared {
-            for (node_index, (node, &entity)) in
-                model.data.nodes.iter().zip(&model.nodes).enumerate()
-            {
-                if instance.part == 0
-                    && node.name.as_ref().is_some_and(|name| {
-                        part.spec
-                            .bone_names
-                            .get(usize::from(art.shadows.spec.anchor_node))
-                            // Single-node props use their root as the shadow anchor.
-                            .or_else(|| part.spec.bone_names.first())
-                            .is_some_and(|bone| name.as_str() == bone)
-                    })
-                {
-                    instance.shadow_anchor = Some(entity);
-                }
-                if let Some(draw) = &node.draw {
-                    let index = match draw.slot.index(instance.materials.len()) {
-                        Ok(index) => index,
-                        Err(error) => {
-                            commands.entity(entity).insert(Visibility::Hidden);
-                            if !failures.skip(
-                                "field mesh rendering",
-                                error.context(format!("actor {}", instance.actor)),
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    };
-                    instance.geometry.push((node_index, entity));
-                    commands.entity(entity).insert((
-                        MeshMaterial3d(instance.materials[index].clone()),
-                        ActorGeometry(instance.actor),
-                        draw_order(index),
-                    ));
-                }
-            }
-            instance.prepared = !model.nodes.is_empty();
-        }
+        let model = part.layout.as_ref().expect("resolved actor layout");
         let animated_hidden = super::field_animation::hidden_joints(part, actor, &instance, world);
         let hidden_nodes = &actor.appearance.hidden_nodes;
         for &(node_index, entity) in &instance.geometry {
-            let node = &model.data.nodes[node_index];
+            let node = &model.nodes[node_index];
             let material = node.draw.as_ref().expect("bound model draw").slot.0;
             if let Ok(mut order) = draw_orders.get_mut(entity) {
-                let next = draw_order(material);
-                if *order != next {
-                    *order = next;
-                }
+                order.set_if_neq(draw_order(material));
+            } else {
+                commands.entity(entity).insert(draw_order(material));
             }
             // Check every ancestor because a script can hide a group
             // whose meshes all belong to child joints.
             let hidden = (!hidden_nodes.is_empty() || !animated_hidden.is_empty())
-                && model.data.bone_chain(node).any(|joint| {
+                && model.bone_chain(node).any(|joint| {
                     hidden_nodes.contains(&(joint as u16)) || animated_hidden.contains(&joint)
                 });
             let visibility = if hidden {
@@ -2536,14 +2141,13 @@ fn pose(
             } else {
                 Visibility::Inherited
             };
-            if let Ok(mut current) = node_visibility.get_mut(entity)
-                && *current != visibility
-            {
-                *current = visibility;
+            if let Ok(mut current) = node_visibility.get_mut(entity) {
+                current.set_if_neq(visibility);
             }
         }
         instance.active_clip = animation.map(|(_, index)| index);
-        if instance.prepared && instance.geometry.len() == model.draws().count() {
+        instance.prepared |= !model.nodes.is_empty();
+        if instance.prepared {
             applied.ack(Request::Actor(instance.actor, instance.part));
             if let Some((index, _)) = save_point {
                 applied.ack(Request::SavePoint(index, instance.pass));
@@ -2881,65 +2485,44 @@ fn capture_field_cached(
         assets.water = None;
     }
     let mut app = App::new();
-    super::loading::install(&mut app, files.library());
-    *app.world()
-        .resource::<super::loading::Resident>()
-        .files
-        .write()
-        .unwrap() = Some(files.clone());
+    super::scene::capture_app(
+        &mut app,
+        &renderer.root,
+        &files,
+        resolution,
+        // Capture readiness must observe the completed preceding render.
+        super::renderer::default_plugins()
+            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
+        std::time::Duration::ZERO,
+    );
     app.world()
         .resource::<super::loading::Resident>()
         .active
         .store(true, std::sync::atomic::Ordering::Release);
-    app.add_plugins(
-        super::renderer::default_plugins()
-            .set(AssetPlugin {
-                file_path: renderer.root.to_string_lossy().into_owned(),
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: ExitCondition::DontExit,
-                ..default()
-            })
-            // Capture readiness must observe the completed preceding render.
-            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
-            .disable::<bevy::winit::WinitPlugin>()
-            .disable::<bevy::gilrs::GilrsPlugin>(),
-    )
-    .add_plugins(bevy::app::ScheduleRunnerPlugin::run_loop(
-        std::time::Duration::ZERO,
-    ))
-    .add_plugins((
-        super::materials::install_surface_material,
-        super::materials::install_output_materials,
-    ))
-    .add_plugins(FieldRendering)
-    .init_resource::<super::scene::SampledImages>()
-    .insert_resource(Session(session))
-    .insert_resource(Manifest(assets))
-    .insert_resource(Root { files })
-    .insert_resource(super::display::OutputStage::Framebuffer)
-    .insert_resource(super::display::Display(resolution))
-    .insert_resource(Checkpoint {
-        output: output.into(),
-        since: Instant::now(),
-        settled: 0,
-        requested: false,
-        probe: probe.cloned(),
-        dialogue_hold_ticks,
-    })
-    .insert_resource(ClearColor(Color::BLACK))
-    .add_systems(Startup, (setup, super::display::initialize).chain())
-    .add_systems(
-        Update,
-        (
-            scene_systems().in_set(FieldPreparation),
-            super::skin_bounds,
-            capture.run_if(not(resource_exists::<sequence::Recording>)),
-        )
-            .chain(),
-    );
+    app.add_plugins(FieldRendering)
+        .insert_resource(Session(session))
+        .insert_resource(Manifest(assets))
+        .insert_resource(Root { files })
+        .insert_resource(super::display::OutputStage::Framebuffer)
+        .insert_resource(Checkpoint {
+            output: output.into(),
+            since: Instant::now(),
+            settled: 0,
+            requested: false,
+            probe: probe.cloned(),
+            dialogue_hold_ticks,
+        })
+        .insert_resource(ClearColor(Color::BLACK))
+        .add_systems(Startup, (setup, super::display::initialize).chain())
+        .add_systems(
+            Update,
+            (
+                scene_systems().in_set(FieldPreparation),
+                super::skin_bounds,
+                capture.run_if(not(resource_exists::<sequence::Recording>)),
+            )
+                .chain(),
+        );
     super::renderer::configure(&mut app);
     super::field_warm::install_capture(&mut app);
     let failure = target

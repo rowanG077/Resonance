@@ -5,16 +5,6 @@ use resonance_content::menu_data::{MenuData, STRATEGY_NAME_CHARACTERS};
 use resonance_events::party::Party;
 
 const MAX_CHOICES: usize = 9;
-const CHOICES: Type = record! {
-    "game::strategy::Choices", count, selected, current,
-    ids: Type::Array { element: &I32, len: MAX_CHOICES as u16 },
-};
-const OPTION: Type = record!("game::strategy::Option", label: TEXT, first: TEXT, second: TEXT);
-const KEYBOARD: Type = record! {
-    "game::strategy::Keyboard",
-    buffer: TEXT, keys: TEXT, commands: Type::Array { element: &TEXT, len: 9 },
-};
-
 impl Host<'_> {
     pub(super) fn strategy_page(&self) -> Result<StrategyPage<'_>, String> {
         self.require_service(Service::Strategy)?;
@@ -58,70 +48,34 @@ fn valid_name(name: &str) -> bool {
     name.chars().count() <= STRATEGY_NAME_CHARACTERS && !name.chars().any(char::is_control)
 }
 
-fn replace(h: &mut Host<'_>, a: &[i32]) -> Result<NativeResult, String> {
-    h.require_edit()?;
-    h.strategy_page()?;
-    let data = &h.menu.resources.as_ref().unwrap().data;
-    let name = &mut h.menu.scripts.drafts_mut().strategy_name;
-    let (position, key, limit) = (a[0] as usize, a[1], a[2] as usize);
-    if limit > STRATEGY_NAME_CHARACTERS || position >= limit || position > name.chars().count() {
-        return Err("invalid Strategy editor cell".into());
-    }
-    let mut buffer = [0; 4];
-    let text = if key == -1 {
-        ""
-    } else {
-        data.strategy_text()
-            .and_then(|text| text.keyboard())
-            .map_err(|e| e.to_string())?
-            .chars()
-            .nth(key as usize)
-            .filter(|c| !c.is_control())
-            .ok_or("invalid Strategy keyboard character")?
-            .encode_utf8(&mut buffer)
-    };
-    replace_cell(name, position, text, limit);
-    Ok(NativeResult::Continue(Some(name.chars().count() as i32)))
-}
-
 menu_reads! {
-    strategy::option(group, option_id) -> OPTION => |h, a, t| {
-        let option = h.text_data()?.strategy_option(a[0] as usize, a[1] as usize)
-            .map_err(|e| e.to_string())?;
-        Ok(NativeResult::Values(vec![
-            t.insert(&option.name)?,
-            t.insert(option.description.first().ok_or("missing Strategy description")?)?,
-            option.description.get(1).map_or(Ok(-1), |line| t.insert(line))?,
-        ]))
+    strategy::option(group: usize, option_id: usize) => |h, t| {
+        let option = h.text_data()?.strategy_option(group, option_id).script()?;
+    } -> Option {
+        label: TEXT = t.insert(&option.name)?,
+        first: TEXT = t.insert(option.description.first().ok_or("missing Strategy description")?)?,
+        second: TEXT = option.description.get(1).map_or(Ok(-1), |line| t.insert(line))?,
     };
-    strategy::presets() -> Type::Array { element: &TEXT, len: 3 } => |h, _, t| {
+    strategy::presets() -> array(&TEXT, 3) => |h, t| {
         let page = h.strategy()?;
-        let mut names = Vec::with_capacity(3);
-        for i in 0..3 {
-            let name = page.party.preset_name(page.data, i, h.font()).map_err(|e| e.to_string())?;
-            names.push(t.insert(name)?);
-        }
-        Ok(NativeResult::Values(names))
+        values(indexed::<3, _>(|i| {
+            t.insert(page.party.preset_name(page.data, i, h.font()).script()?)
+        })?)
     };
-    strategy::keyboard() -> KEYBOARD => |h, _, t| {
+    strategy::keyboard() => |h, t| {
         let page = h.strategy()?;
-        let text = page.data.strategy_text().map_err(|e| e.to_string())?;
+        let text = page.data.strategy_text().script()?;
         let name = h.font().map_or_else(|| page.draft_name.into(), |font| font.player_text(page.draft_name));
-        let mut values = Vec::with_capacity(KEYBOARD.slots());
-        values.push(t.insert(name)?);
-        values.push(t.insert(text.keyboard().map_err(|e| e.to_string())?)?);
-        for command in text.keys().map_err(|e| e.to_string())? {
-            values.push(t.insert(command)?);
-        }
-        Ok(NativeResult::Values(values))
+    } -> Keyboard {
+        buffer: TEXT = t.insert(name)?,
+        keys: TEXT = t.insert(text.keyboard().script()?)?,
+        commands: [TEXT; 9] = map_array(text.keys().script()?.each_ref(), |key| t.insert(key))?,
     };
-    strategy::choices(position, group, preset) -> CHOICES => |h, a| {
+    strategy::choices(position: usize, group: usize, preset) => |h| {
         let page = h.strategy()?;
-        let (slot, group) = (a[0] as usize, a[1] as usize);
-        let available = page.options(slot, group).map_err(|e| e.to_string())?;
+        let available = page.options(position, group).script()?;
         let current = page
-            .order(slot, group, target(a[2])?)
-            .map_err(|e| e.to_string())?;
+            .order(position, group, target(preset)?).script()?;
         // Rows are filtered by character. Keep the corresponding rule IDs for
         // the picker and its description, without rescanning the group per row.
         let mut count = 0usize;
@@ -134,16 +88,14 @@ menu_reads! {
             }
             count += 1;
         }
-        let mut values = Vec::with_capacity(CHOICES.slots());
-        values.extend([count as i32, selected as i32, current.into()]);
-        values.extend(ids);
-        Ok(NativeResult::Values(values))
+    } -> Choices {
+        count = count as i32, selected = selected as i32, current,
+        ids: [I32; MAX_CHOICES],
     };
-    strategy::lane(position, preset) -> I32 => |h, a| {
+    strategy::lane(position: usize, preset) -> I32 => |h| {
         let page = h.strategy()?;
-        let slot = a[0] as usize;
-        let order = page.order(slot, 2, target(a[1])?).map_err(|e| e.to_string())?;
-        let id = &page.party.formation[slot];
+        let order = page.order(position, 2, target(preset)?).script()?;
+        let id = &page.party.formation[position];
         let rules = &page.data.strategy;
         if usize::from(order) > rules.positions.len()
             || (order == 0 && !rules.default_positions.contains_key(id))
@@ -155,23 +107,21 @@ menu_reads! {
 }
 
 menu_api! {
-    strategy::apply(position, group, preset, row) => |h, a| {
+    strategy::apply(position: usize, group: usize, preset, row: usize) => |h| {
         let page = h.strategy_page()?;
-        let (slot, group) = (a[0] as usize, a[1] as usize);
-        let target = target(a[2])?;
+        let target = target(preset)?;
         let option = page
-            .option_id(slot, group, a[3] as usize)
-            .map_err(|e| e.to_string())?;
+            .option_id(position, group, row).script()?;
         commit(h, |party, data| {
-            let character = party.formation.get(slot).ok_or("invalid Strategy slot")?;
+            let character = party.formation.get(position).ok_or("invalid Strategy slot")?;
             let member = party.member_index(character)?;
             party.set_strategy(&data.strategy, member, group, option, target)
         })?;
         Ok(DONE)
     };
-    strategy::reset(preset) => |h, a| {
+    strategy::reset(preset) => |h| {
         h.strategy_page()?;
-        let index = preset(a[0])?;
+        let index = self::preset(preset)?;
         commit(h, |party, data| {
             let Some(presets) = &mut party.strategy_presets else {
                 return Ok(false);
@@ -185,13 +135,12 @@ menu_api! {
         })?;
         Ok(DONE)
     };
-    strategy::load_name(preset) -> I32 => |h, a| {
+    strategy::load_name(preset) -> I32 => |h| {
         h.require_edit()?;
         let page = h.strategy_page()?;
         let name = page
             .party
-            .preset_name(page.data, preset(a[0])?, None)
-            .map_err(|e| e.to_string())?
+            .preset_name(page.data, self::preset(preset)?, None).script()?
             .into_owned();
         if !valid_name(&name) {
             return Err("invalid Strategy preset name".into());
@@ -200,18 +149,39 @@ menu_api! {
         h.menu.drafts_mut().strategy_name = name;
         scalar(length as i32)
     };
-    strategy::replace(position, key, limit) -> I32 => |h, a| replace(h, a);
-    strategy::save_name(preset) -> Bool => |h, a| {
+    strategy::replace(position: usize, key, limit: usize) -> I32 => |h| {
+        h.require_edit()?;
         h.strategy_page()?;
-        let index = preset(a[0])?;
+        let data = &h.menu.resources.as_ref().unwrap().data;
+        let name = &mut h.menu.scripts.drafts_mut().strategy_name;
+        if limit > STRATEGY_NAME_CHARACTERS || position >= limit || position > name.chars().count() {
+            return Err("invalid Strategy editor cell".into());
+        }
+        let mut buffer = [0; 4];
+        let text = if key == -1 {
+            ""
+        } else {
+            data.strategy_text()
+                .and_then(|text| text.keyboard()).script()?
+                .chars()
+                .nth(key as usize)
+                .filter(|c| !c.is_control())
+                .ok_or("invalid Strategy keyboard character")?
+                .encode_utf8(&mut buffer)
+        };
+        replace_cell(name, position, text, limit);
+        scalar(name.chars().count() as i32)
+    };
+    strategy::save_name(preset) -> Bool => |h| {
+        h.strategy_page()?;
+        let index = self::preset(preset)?;
         let name = h.menu.drafts().strategy_name.clone();
         if name.is_empty() || !valid_name(&name) {
             return scalar(0);
         }
         commit(h, |party, data| {
             let changed = party
-                .preset_name(data, index, None)
-                .map_err(|e| e.to_string())?
+                .preset_name(data, index, None).script()?
                 != name;
             if changed {
                 party.preset_mut(&data.strategy, index).name = Some(name);
@@ -227,7 +197,7 @@ mod tests {
     use super::*;
     #[test]
     fn invalid_preset_rolls_back_the_strategy_edit_on_both_rosters() -> anyhow::Result<()> {
-        let catalog = Arc::new(super::super::catalog::tests::controller(
+        let catalog = Arc::new(test_controller(
             "strategy",
             "view = update(view, ui::action());",
             "strategy::apply(0, 0, -1, 1); strategy::apply(0, 0, 3, 1);",
@@ -241,10 +211,7 @@ mod tests {
         assert_ne!(original[0], 1);
 
         field.prime_page()?;
-        let cue = field.step(FieldInput {
-            pressed_buttons: [resonance_events::input::Button::Accept].into(),
-            ..Default::default()
-        });
+        let cue = field.step(press(resonance_events::input::Button::Accept));
         assert_eq!(cue, Some(ServiceCue::Error.raw()));
         assert!(field.closed && !field.party_changed);
         assert_eq!(field.party().members[0].strategy, original);

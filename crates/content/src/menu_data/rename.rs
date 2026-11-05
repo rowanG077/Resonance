@@ -1,7 +1,6 @@
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct RenameData {
     /// Native reset presets are independent of ordinary character names.
     pub defaults: BTreeMap<crate::characters::Key, String>,

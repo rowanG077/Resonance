@@ -33,6 +33,10 @@ pub enum EntryKind {
 }
 
 fn normalized<T: AssetSchema + Serialize + ?Sized>(value: &T) -> Result<Value> {
+    normalized_as::<T>(value)
+}
+
+fn normalized_as<T: AssetSchema + ?Sized>(value: impl Serialize) -> Result<Value> {
     let mut graph = Graph::default();
     let root = graph.register::<T>();
     graph
@@ -165,7 +169,9 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
     Ok(json!({
         "entry": key.entry_path(),
         "rules": normalized(&captured.definition)?,
-        "actions": normalized(&captured.actions)?,
+        "actions": normalized_as::<BTreeMap<content::action::Key, content::action::Definition>>(
+            captured.actions.iter().collect::<BTreeMap<_, _>>()
+        )?,
         "motion_slots": motion_slots,
         "body": captured.artwork.as_ref().map(|artwork| &artwork.source),
         "preview": captured.artwork.as_ref().map(|artwork| &artwork.preview),

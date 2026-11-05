@@ -1,7 +1,12 @@
 //! Scene ownership, field preparation and checkpoint entry.
 mod fields;
 mod media;
+mod transitions;
 pub(crate) use media::PreparedSkit;
+use transitions::finish_world_candidate;
+pub(super) use transitions::transition;
+#[cfg(test)]
+use transitions::transition_failed;
 pub(crate) mod scene_fade;
 use super::audio_output::Player as AudioPlayer;
 use super::{Events, PendingAudio, PendingInput, RunOptions, audio, movie};
@@ -20,28 +25,6 @@ pub(super) struct Request(pub Option<Vec<u8>>);
 /// Keep the source and its pending operation alive after preparation fails.
 #[derive(Resource)]
 pub(super) struct TransitionFailure;
-
-fn transition_failed(world: &mut World, error: anyhow::Error) {
-    super::transition_metrics::failed(world);
-    super::diagnostics::remember_failure("area transition", &format_args!("{error:#}"));
-    super::diagnostics::record(world, true);
-    error!("Area transition failed: {error:#}");
-    world.remove_resource::<super::loading::FieldPending>();
-    world.remove_resource::<super::loading::FieldPrefetch>();
-    world.remove_resource::<super::loading::WorldPending>();
-    world.insert_resource(TransitionFailure);
-    let resident = world.resource::<super::loading::Resident>();
-    resident
-        .active
-        .store(true, std::sync::atomic::Ordering::Release);
-    let title = format!(
-        "Resonance — {error:#} — {}",
-        resident.menu_labels()["area_retry"]
-    );
-    for mut window in world.query::<&mut Window>().iter_mut(world) {
-        window.title.clone_from(&title);
-    }
-}
 
 #[derive(Resource)]
 pub(super) struct InitialPreferences(pub resonance_content::menu_data::CustomizeSettings);
@@ -101,14 +84,7 @@ impl Session {
     #[cfg(test)]
     pub(super) fn load(root: &Path) -> Result<Self> {
         let library = resonance_content::library::Library::open(root, &[])?;
-        Self::capture_start(
-            &library,
-            None,
-            None,
-            &mut Default::default(),
-            Default::default(),
-            || false,
-        )
+        Self::start(&library)
     }
 
     pub(super) fn capture_start(
@@ -486,18 +462,9 @@ impl Session {
     }
 
     fn change_field(&mut self, package: Arc<FieldPackage>) -> Result<()> {
-        let request = self
-            .events()
-            .world
-            .field_transition
-            .as_ref()
-            .context("field transition is missing")?;
-        ensure!(
-            package.assets.key == request.map,
-            "prepared field differs from the requested destination"
-        );
         let starting_story = self.opening_sequence;
         let field = if let Some(scene) = self.overworld() {
+            package.destination(&scene.session.events)?;
             let mut entry = scene.session.field_entry()?;
             entry.allow_incomplete_scripts = self.allow_incomplete_scripts;
             let mut field = package.enter(entry)?;
@@ -661,14 +628,12 @@ pub(super) fn enter(world: &mut World) {
     let Some(pending) = world.get_resource::<super::loading::Pending>() else {
         return;
     };
-    let result = match pending.poll() {
-        Ok(None) => return,
-        Ok(Some(result)) => result,
-        Err(error) => Err(error),
+    let Some(result) = pending.poll().transpose() else {
+        return;
     };
     let elapsed = pending.started.elapsed();
     world.remove_resource::<super::loading::Pending>();
-    let session = match result {
+    let session = match result.flatten() {
         Ok(session) => session,
         Err(error) => {
             entry_failed(world, "New Game entry", error);
@@ -738,7 +703,7 @@ pub(super) fn activate(world: &mut World, mut session: Session) {
     // Retain the title for returning sessions and share its output/camera.
     let models: Vec<_> = world
         .query_filtered::<Entity, (
-            Or<(With<WorldAssetRoot>, With<crate::model_asset::Instance>)>,
+            Or<(With<WorldAssetRoot>, With<crate::model_asset::Root>)>,
             Without<super::scene::PartRoot>,
             Without<super::overworld::WorldRoot>,
         )>()
@@ -782,274 +747,6 @@ pub(super) fn skip_test_battles(options: Res<RunOptions>, session: Option<ResMut
         }
         if let Err(error) = session.events_mut().skip_battle_as_victory() {
             error!("Could not finish test battle: {error}");
-        }
-    }
-}
-
-/// The VM requests a field; the scene owner replaces it after validating its
-/// cooked package. Outstanding callbacks are cancelled before actors retire.
-pub(super) fn transition(world: &mut World) {
-    if world.contains_resource::<super::overworld::warm::Candidate>() {
-        return;
-    }
-    if world.contains_resource::<TransitionFailure>() {
-        let retry = world
-            .resource::<ButtonInput<KeyCode>>()
-            .just_pressed(KeyCode::Enter)
-            || world
-                .query::<&Gamepad>()
-                .iter(world)
-                .any(|pad| pad.just_pressed(GamepadButton::South));
-        if !retry {
-            return;
-        }
-        world.remove_resource::<TransitionFailure>();
-    }
-    let Some(session) = world.get_resource::<Session>() else {
-        return;
-    };
-    if session.events().world.world_transition.is_some()
-        || session
-            .overworld()
-            .is_some_and(|s| s.session.world_destination().is_some())
-    {
-        transition_world(world);
-        return;
-    }
-    let Some(request) = session.events().world.field_transition.clone() else {
-        return;
-    };
-    if let Some(from) = super::transition_metrics::Place::current(world) {
-        super::transition_metrics::begin(
-            world,
-            from,
-            super::transition_metrics::Place::Field(request.map.clone()),
-        );
-    }
-    world
-        .resource::<super::loading::Resident>()
-        .active
-        .store(false, std::sync::atomic::Ordering::Release);
-    let result = (|| -> Result<()> {
-        let audio_ready = super::field_audio::leave_field(world)?;
-        let next = if let Some(pending) = world.get_resource::<super::loading::FieldPending>() {
-            if !audio_ready {
-                return Ok(());
-            }
-            profile_span!("field handoff poll");
-            let Some(result) = pending.poll()? else {
-                return Ok(());
-            };
-            let pending = world
-                .remove_resource::<super::loading::FieldPending>()
-                .unwrap();
-            if let Some(graphics) = pending.take_graphics() {
-                world.insert_resource(graphics);
-            }
-            result?
-        } else {
-            info!(
-                "Preparing field transition: {} -> {}; request={request:?}",
-                world.resource::<Session>().scene_name(),
-                request.map
-            );
-            super::diagnostics::record(world, true);
-            let pending = super::loading::FieldPending::prefetch(
-                world.resource::<RunOptions>().assets.clone(),
-                request.map.clone(),
-                world.resource::<super::loading::Resident>(),
-                world.get_resource::<AssetServer>().cloned(),
-                world.resource::<Session>().events().world.party.clone(),
-                world.resource::<Session>().events().persistent_assets()?,
-            )?;
-            world.insert_resource(pending);
-            return Ok(());
-        };
-        profile_span!(profile = "field session activation");
-        world.resource_mut::<Session>().change_field(next)?;
-        profile_span!(end profile);
-        let files = world.resource::<Session>().files();
-        *world
-            .resource::<super::loading::Resident>()
-            .files
-            .write()
-            .unwrap() = Some(files);
-        info!("Entered field {} through SymphoniaScript", request.map);
-        super::diagnostics::record(world, true);
-        Ok(())
-    })();
-    if let Err(error) = result {
-        transition_failed(world, error);
-    }
-}
-
-fn transition_world(world: &mut World) {
-    if let Some(from) = super::transition_metrics::Place::current(world) {
-        super::transition_metrics::begin(world, from, super::transition_metrics::Place::World);
-    }
-    scene_fade::begin(world);
-    if !scene_fade::outgoing(world) {
-        world
-            .resource::<super::loading::Resident>()
-            .active
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
-    let result = (|| -> Result<()> {
-        if let Some(task) = world.resource_mut::<Session>().pending_world.take() {
-            let entry = match task.poll()? {
-                Some(result) => result?,
-                None => {
-                    world.resource_mut::<Session>().pending_world = Some(task);
-                    return Ok(());
-                }
-            };
-            let source = entry.source.clone();
-            let mut candidate = Session::world_session(entry)?;
-            candidate.allow_incomplete_scripts =
-                world.resource::<Session>().allow_incomplete_scripts;
-            super::overworld::warm::Candidate::begin(
-                world,
-                candidate,
-                super::overworld::warm::Commit::Transition(source),
-            )?;
-            return Ok(());
-        }
-        let cinematic = world
-            .resource::<Session>()
-            .events()
-            .world
-            .world_transition
-            .as_ref()
-            .and_then(|request| {
-                if let resonance_events::WorldTarget::Cinematic { key, .. } = &request.target {
-                    Some(key.clone())
-                } else {
-                    None
-                }
-            });
-        let owner = world.resource::<Session>();
-        let files = owner.files();
-        let library = files
-            .library()
-            .context("world transition namespace missing")?;
-        let assets = owner.events().persistent_assets()?;
-        let models = super::overworld::Package::required_models(
-            library,
-            owner
-                .events()
-                .world
-                .party
-                .as_ref()
-                .context("world transition party missing")?,
-            &assets,
-        )?;
-        let cached = world
-            .resource::<Session>()
-            .world_package()
-            .cloned()
-            .filter(|package| match &cinematic {
-                Some(key) => package
-                    .world
-                    .definition
-                    .visuals
-                    .cinematics
-                    .contains_key(key),
-                None => package.world.definition.visuals.cinematics.is_empty(),
-            })
-            .filter(|package| {
-                models
-                    .iter()
-                    .all(|key| package.world.definition.visuals.models.contains_key(key))
-            });
-        let package = if let Some(package) = cached {
-            package
-        } else if let Some(pending) = world.get_resource::<super::loading::WorldPending>() {
-            if scene_fade::outgoing(world) {
-                return Ok(());
-            }
-            let Some(result) = pending.poll()? else {
-                return Ok(());
-            };
-            world.remove_resource::<super::loading::WorldPending>();
-            Arc::new(result?)
-        } else {
-            info!(
-                "Preparing overworld transition from map {}",
-                world.resource::<Session>().scene_name()
-            );
-            super::diagnostics::record(world, true);
-            let pending = super::loading::WorldPending::overworld(
-                library.clone(),
-                world.resource::<super::loading::Resident>(),
-                cinematic,
-                assets,
-                models,
-            )?;
-            world.insert_resource(pending);
-            return Ok(());
-        };
-        let entry = world.resource::<Session>().prepare_world(package)?;
-        let resident = world.resource::<super::loading::Resident>();
-        let cache = resident.cache.clone();
-        world.resource_mut::<Session>().pending_world = Some(super::loading::Task::spawn(
-            "selected world entry",
-            move |stop| {
-                entry.capture(&mut cache.lock().unwrap(), || {
-                    stop.load(std::sync::atomic::Ordering::Relaxed)
-                })
-            },
-        )?);
-        Ok(())
-    })();
-    if let Err(error) = result {
-        transition_failed(world, error);
-    }
-}
-
-fn finish_world_candidate(world: &mut World) {
-    use super::overworld::warm::{Candidate, Commit};
-    let commit = world.resource::<Candidate>().commit().clone();
-    if matches!(commit, Commit::Transition(_)) && !world.contains_resource::<Session>() {
-        Candidate::abort(world);
-        return;
-    }
-    let result = (|| -> Result<()> {
-        if let Commit::Transition(Some(source)) = &commit {
-            ensure!(
-                source.is_pending()
-                    && world
-                        .resource::<Session>()
-                        .events()
-                        .world
-                        .world_transition
-                        .as_ref()
-                        .is_some_and(|request| request.operation.id() == source.id()),
-                "world entry request was cancelled or replaced"
-            );
-        }
-        if !world.resource::<Candidate>().ready(world)? {
-            return Ok(());
-        }
-        if matches!(commit, Commit::Transition(_)) && !super::field_audio::leave_field(world)? {
-            return Ok(());
-        }
-        let (candidate, commit) = Candidate::take(world);
-        match commit {
-            Commit::Loaded => super::saves::install_loaded_ready(world, candidate),
-            Commit::Transition(_) => {
-                scene_fade::cover(world);
-                world.resource_mut::<Session>().replace_loaded(candidate);
-                info!("Entered overworld through SymphoniaScript");
-                super::diagnostics::record(world, true);
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        Candidate::abort(world);
-        match commit {
-            Commit::Loaded => super::saves::load_failed(world, error),
-            Commit::Transition(_) => transition_failed(world, error),
         }
     }
 }

@@ -46,53 +46,7 @@ impl Drawing<'_> {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
-    use resonance_content::menu_screen::Key;
-    use resonance_game::menu::script::{Catalog, paint};
-
-    // Exercise the shipped painter without requiring a cooked font or atlas.
-    struct Growth {
-        menu: resonance_game::menu::Menu,
-        strings: symphonia_script::stdlib::TextStore,
-        bonuses: Vec<(String, i32)>,
-    }
-    impl paint::query::View for Growth {
-        fn frame(&mut self) -> Result<paint::query::Frame> {
-            Ok(Default::default())
-        }
-        fn sprite_size(&mut self, _: i32, _: i32) -> Result<paint::query::SpriteSize> {
-            Ok(Default::default())
-        }
-    }
-    impl paint::Canvas for Growth {
-        fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
-            Some(&mut self.strings)
-        }
-        fn caption_override(&self, key: &str) -> Option<String> {
-            Some(key.to_owned())
-        }
-        fn draw(&mut self, cmd: resonance_game::menu::script::Draw) -> Result<()> {
-            if let resonance_game::menu::script::Draw::Text { text, color, .. } = cmd
-                && text.starts_with('+')
-            {
-                self.bonuses.push((text, color as i32));
-            }
-            Ok(())
-        }
-
-        fn menu(&self) -> Result<&resonance_game::menu::Menu> {
-            Ok(&self.menu)
-        }
-        fn party(&self) -> Result<&resonance_events::party::Party> {
-            Ok(self.menu.party())
-        }
-        fn data(&self) -> Result<&resonance_content::menu_data::MenuData> {
-            Ok(&self.menu.resources.as_ref().unwrap().data)
-        }
-        fn call(&mut self, _: paint::Operation) -> Result<i32> {
-            Ok(0)
-        }
-    }
+    use super::{test_support::Probe, *};
 
     #[test]
     fn title_growth_uses_points_and_colors_changed_bonuses() -> Result<()> {
@@ -110,18 +64,8 @@ mod tests {
         captions.insert(second.clone(), captions[first].clone());
         member.titles.insert(second.clone());
         member.title = second;
-        let mut trace = Growth {
-            menu: crate::menu_fixture::field_menu(
-                resonance_game::menu::Page::Titles,
-                session,
-                data,
-                party,
-            ),
-            strings: Default::default(),
-            bonuses: vec![],
-        };
-        Catalog::stock()?.paints[&Key::new("menus/titles")?]
-            .run(&Default::default(), &mut trace)?;
+        let menu = crate::menu_fixture::field_menu(Page::Titles, session, data, party);
+        let trace = Probe::field(&menu).run(&Default::default(), Page::Titles)?;
         let rows: Vec<_> = trace
             .bonuses
             .iter()

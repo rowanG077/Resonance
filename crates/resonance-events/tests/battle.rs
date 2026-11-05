@@ -1,6 +1,9 @@
+#[path = "common/scene.rs"]
+pub mod scene;
 use resonance_events::{Actor, ActorMotion, EventRuntime, GameWorld, ResourceLibrary, battle};
+use scene::{Scene, bytecode, bytecode::native, checkpoints, commands, formation};
 use std::sync::Arc;
-use symphonia_script::{NativeCall, Program, Width};
+use symphonia_script::NativeCall;
 #[path = "../../game/tests/common/menu_fixture.rs"]
 mod source;
 
@@ -10,26 +13,22 @@ fn resources() -> Arc<ResourceLibrary> {
         .get_or_init(|| {
             let (_, library) = source::library_with(|root| {
                 use serde_json::json;
-                source::write(
-                    root,
-                    "battle/formations/bridge/formation.jsonc",
-                    &json!({"actors":[]}),
-                )?;
-                source::write(
-                    root,
-                    "bindings/formations.jsonc",
-                    &json!({"1":"battle/formations/bridge"}),
-                )?;
-                source::write(
-                    root,
-                    "battle/arenas/bridge/arena.jsonc",
-                    &json!({"light_position":[0.,0.,0.],"layers":[]}),
-                )?;
-                source::write(
-                    root,
-                    "bindings/arenas.jsonc",
-                    &json!({"13":"battle/arenas/bridge"}),
-                )?;
+                let formation = "battle/formations/bridge";
+                let arena = "battle/arenas/bridge";
+                for (file, data) in [
+                    (
+                        "battle/formations/bridge/formation.jsonc",
+                        json!({"actors":[]}),
+                    ),
+                    ("bindings/formations.jsonc", json!({"1":formation})),
+                    (
+                        "battle/arenas/bridge/arena.jsonc",
+                        json!({"light_position":[0.,0.,0.],"layers":[]}),
+                    ),
+                    ("bindings/arenas.jsonc", json!({"13":arena})),
+                ] {
+                    source::write(root, file, &data)?;
+                }
                 Ok(())
             })
             .unwrap();
@@ -43,19 +42,6 @@ fn resources() -> Arc<ResourceLibrary> {
             })
         })
         .clone()
-}
-
-fn native(words: &mut Vec<u16>, call: NativeCall, args: &[i32]) {
-    for &arg in args {
-        words.extend([
-            0x0200,
-            arg as u16,
-            (arg as u32 >> 16) as u16,
-            0x3000,
-            0x4000,
-        ]);
-    }
-    words.push(0x2000 | call as u16);
 }
 
 fn world() -> GameWorld {
@@ -80,20 +66,23 @@ fn world() -> GameWorld {
 }
 
 fn start(args: &[i32], world: GameWorld) -> anyhow::Result<EventRuntime> {
-    let mut words = vec![4, 0, 0, 0];
+    let mut main = Vec::new();
     for bit in [40, 41] {
-        native(&mut words, NativeCall::StartBattle, args);
-        words.push(0x3000);
-        native(&mut words, NativeCall::SetEventBit, &[bit]);
+        native(&mut main, NativeCall::StartBattle, args);
+        main.push(0x3000);
+        native(&mut main, NativeCall::SetEventBit, &[bit]);
     }
-    words.push(0x20ff);
-    let program = Program::decode(
-        &words
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>(),
-    )?;
-    EventRuntime::with_state(Arc::new(program), resources(), world, Default::default())
+    main.push(0x20ff);
+    runtime(&main, &[], world)
+}
+
+fn runtime(
+    main: &[u16],
+    records: &[(u16, u32, &[u16])],
+    world: GameWorld,
+) -> anyhow::Result<EventRuntime> {
+    let program = bytecode::decode(bytecode::scenario(main, records))?;
+    EventRuntime::with_state(program, resources(), world, Default::default())
 }
 
 fn arguments(defeat_allowed: i32) -> [i32; 12] {
@@ -109,23 +98,10 @@ fn battle_entry_holds_the_last_presented_facing_when_a_script_unlocks_it() {
     actor.face(205.);
     actor.heading_lock = 1;
     actor.appearance.fixed_heading = Some(25.);
-    let mut words = vec![4, 0, 0, 0];
-    native(&mut words, NativeCall::SetActorProperty, &[1, 7, 0]);
-    native(&mut words, NativeCall::StartBattle, &arguments(0));
-    words.push(0x20ff);
-    let program = Program::decode(
-        &words
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let mut events =
-        EventRuntime::with_state(Arc::new(program), resources(), world, Default::default())
-            .unwrap();
+    let main = commands![SetActorProperty(1, 7, 0), StartBattle(..arguments(0))];
+    let mut events = runtime(&main, &[], world).unwrap();
     for _ in 0..3 {
-        events.step().unwrap();
-        assert_eq!(events.world.actors[&1].model_heading(), 25.);
+        assert_eq!(events.after(1).actor(1).model_heading(), 25.);
     }
     events
         .world
@@ -134,8 +110,7 @@ fn battle_entry_holds_the_last_presented_facing_when_a_script_unlocks_it() {
         .unwrap()
         .complete(battle::Outcome::Victory)
         .unwrap();
-    events.step().unwrap();
-    assert_eq!(events.world.actors[&1].model_heading(), 205.);
+    assert_eq!(events.after(1).actor(1).model_heading(), 205.);
 }
 
 #[test]
@@ -144,32 +119,20 @@ fn battle_holds_the_field_after_request_transfer_and_resumes_each_caller_once() 
     let first = events.world.battle_request.take().unwrap();
     assert_eq!(
         first.setup,
-        battle::Setup {
-            route: [0; 5],
-            encounter: resonance_events::battle::Encounter::Formation(
-                resources()
-                    .key::<resonance_content::battle_rules::Formation>(
-                        &symphonia_script_vm::NativeValue::Scalar(1)
-                    )
-                    .unwrap()
-            ),
-            arena: resources()
-                .key::<resonance_content::battle_stage::document::Definition>(
-                    &symphonia_script_vm::NativeValue::Scalar(13)
-                )
-                .unwrap(),
-            defeat: battle::DefeatPolicy::GameOver,
-            music: None,
-        }
+        formation::native_formation(
+            resources().library.as_ref().unwrap(),
+            1,
+            13,
+            battle::DefeatPolicy::GameOver
+        )
+        .unwrap()
     );
     for _ in 0..30 {
-        assert!(events.battle_pending());
-        assert!(!events.player_has_control());
-        events.step().unwrap();
-        assert_eq!(events.tick(), 12);
-        assert_eq!(events.world.actors[&1].position, [0.; 3]);
-        assert!(events.world.event_flags.is_empty());
-        assert_eq!(events.world.party.as_ref().unwrap().gald, 500);
+        checkpoints! { events;
+            now: events.battle_pending(), !events.player_has_control();
+            after(1): events.tick() => 12, events.actor(1).position => [0.; 3],
+                events.world.event_flags.is_empty(), events.party().gald => 500;
+        }
     }
     first.complete(battle::Outcome::Victory).unwrap();
     assert!(!events.battle_pending());
@@ -177,43 +140,35 @@ fn battle_holds_the_field_after_request_transfer_and_resumes_each_caller_once() 
         !events.player_has_control(),
         "caller has not consumed its result"
     );
-    assert!(first.complete(battle::Outcome::Victory).is_err());
-    events.step().unwrap();
-    assert_eq!(events.tick(), 13);
-    assert_eq!(events.world.actors[&1].position, [1., 0., 0.]);
-    assert!(events.world.event_flags.is_empty());
-    assert!(events.world.battle_request.is_none());
-    assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 2);
-    events.step().unwrap();
-    assert_eq!(events.tick(), 14);
-    assert_eq!(events.world.actors[&1].position, [2., 0., 0.]);
-    assert_eq!(events.world.event_flags, [40].into());
-    assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 2);
-    assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 2);
-    assert_eq!(events.memory().read(0x28, Width::S32).unwrap(), 0);
+    checkpoints! { events;
+        now: first.complete(battle::Outcome::Victory).is_err();
+        after(1): events.tick() => 13, events.actor(1).position => [1., 0., 0.],
+            events.world.event_flags.is_empty(), events.world.battle_request.is_none(),
+            events.scalar(0x24) => 2;
+        after(1): events.tick() => 14, events.actor(1).position => [2., 0., 0.],
+            events.world.event_flags => [40].into(), events.scalar(0x20) => 2,
+            events.scalar(0x24) => 2, events.scalar(0x28) => 0;
+    }
     let second = events.world.battle_request.take().unwrap();
     assert_ne!(first.id(), second.id());
     assert!(first.complete(battle::Outcome::Escaped).is_err());
-    events.step().unwrap();
-    assert_eq!(events.tick(), 14);
+    assert_eq!(events.after(1).tick(), 14);
     second.complete(battle::Outcome::Escaped).unwrap();
-    events.step().unwrap();
-    assert_eq!(events.world.event_flags, [40].into());
-    assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 1);
-    events.step().unwrap();
-    assert!(events.player_has_control());
-    assert_eq!(events.world.event_flags, [40, 41].into());
-    assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 1);
+    checkpoints! { events;
+        after(1): events.world.event_flags => [40].into(), events.scalar(0x24) => 1;
+        after(1): events.player_has_control(), events.world.event_flags => [40, 41].into(),
+            events.scalar(0x24) => 1;
+    }
 }
 
 #[test]
 fn fatal_defeat_does_not_resume_and_retiring_field_invalidates_late_results() {
     let mut events = start(&arguments(2), world()).unwrap();
     let request = events.world.battle_request.take().unwrap();
-    assert!(request.complete(battle::Outcome::Defeat).is_err());
-    assert!(request.is_pending());
-    events.step().unwrap();
-    assert!(events.world.event_flags.is_empty());
+    checkpoints! { events;
+        now: request.complete(battle::Outcome::Defeat).is_err(), request.is_pending();
+        after(1): events.world.event_flags.is_empty();
+    }
     events.cancel();
     assert!(!request.is_pending());
     assert!(request.complete(battle::Outcome::Victory).is_err());
@@ -227,10 +182,9 @@ fn allowed_defeat_and_dropped_field_have_distinct_completion_paths() {
     let request = events.world.battle_request.take().unwrap();
     assert_eq!(request.setup.defeat, battle::DefeatPolicy::ResumeEvent);
     request.complete(battle::Outcome::Defeat).unwrap();
-    events.step().unwrap();
-    assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 3);
+    assert_eq!(events.after(1).scalar(0x24), 3);
     assert!(events.world.battle_request.is_none());
-    events.step().unwrap();
+    events.after(1);
     let next = events.world.battle_request.take().unwrap();
     drop(events);
     assert!(!next.is_pending());
@@ -251,65 +205,33 @@ fn invalid_setup_fails_before_publishing_a_request() {
 
 #[test]
 fn request_pass_keeps_foreground_dispatch_but_holds_later_background_events() {
-    let mut main = Vec::new();
-    native(&mut main, NativeCall::SpawnEvent, &[42]);
-    main.push(0x3000);
-    native(&mut main, NativeCall::YieldCommand, &[0, 1]);
-    native(&mut main, NativeCall::StartBattle, &arguments(0));
-    main.extend([0x3000, 0x20ff]);
-    let mut background = Vec::new();
-    native(&mut background, NativeCall::YieldCommand, &[0, 1]);
-    native(&mut background, NativeCall::SetEventBit, &[70]);
-    background.push(0x20ff);
-    let mut foreground = Vec::new();
-    native(&mut foreground, NativeCall::SetEventBit, &[71]);
-    foreground.push(0x20ff);
-    let mut words = vec![
-        16,
-        0,
-        0,
-        2,
-        0,
-        2,
-        0,
-        42,
-        0,
-        main.len() as u16,
-        0,
-        1,
-        0,
-        43,
-        0,
-        (main.len() + background.len()) as u16,
+    let main = commands![
+        SpawnEvent(42),
+        evaluate(),
+        YieldCommand(0, 1),
+        StartBattle(..arguments(0)),
+        evaluate(),
     ];
-    words.extend(main);
-    words.extend(background);
-    words.extend(foreground);
-    let program = Arc::new(
-        Program::decode(
-            &words
-                .into_iter()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    );
-    let mut events =
-        EventRuntime::with_state(program, resources(), world(), Default::default()).unwrap();
-    assert!(events.trigger(43, false).unwrap());
-    events.step().unwrap();
-    assert_eq!(events.tick(), 13);
-    assert_eq!(events.world.event_flags, [71].into());
+    let background = commands![YieldCommand(0, 1), SetEventBit(70)];
+    let foreground = commands![SetEventBit(71)];
+    let mut events = runtime(
+        &main,
+        &[(2, 42, &background), (1, 43, &foreground)],
+        world(),
+    )
+    .unwrap();
+    checkpoints! { events;
+        now: events.trigger(43, false).unwrap();
+        after(1): events.tick() => 13, events.world.event_flags => [71].into();
+    }
     let request = events.world.battle_request.take().unwrap();
     assert!(
         !events.trigger(43, false).unwrap(),
         "pending battle owns field input"
     );
-    events.step().unwrap();
-    assert_eq!(events.tick(), 13);
+    assert_eq!(events.after(1).tick(), 13);
     request.complete(battle::Outcome::Victory).unwrap();
-    events.step().unwrap();
-    assert_eq!(events.world.event_flags, [70, 71].into());
+    assert_eq!(events.after(1).world.event_flags, [70, 71].into());
 }
 
 #[test]
@@ -317,40 +239,24 @@ fn battle_result_is_published_before_the_caller_runs_its_reward_once() {
     // Completing the battle wait resumes the caller on the following update.
     // The service visit must publish the result without executing any caller
     // opcode. A non-idempotent reward makes accidental replay observable.
-    let mut words = vec![4, 0, 0, 0];
-    native(&mut words, NativeCall::StartBattle, &arguments(0));
-    words.push(0x3000);
-    native(&mut words, NativeCall::AddGald, &[7]);
-    words.extend([0x3000, 0x20ff]);
-    let program = Arc::new(
-        Program::decode(
-            &words
-                .into_iter()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    );
-    let resources = resources();
-    let mut events =
-        EventRuntime::with_state(program, resources, world(), Default::default()).unwrap();
+    let main = commands![
+        StartBattle(..arguments(0)),
+        evaluate(),
+        AddGald(7),
+        evaluate()
+    ];
+    let mut events = runtime(&main, &[], world()).unwrap();
     let request = events.world.battle_request.take().unwrap();
     request.complete(battle::Outcome::Victory).unwrap();
 
-    events.step().unwrap();
-    assert_eq!(events.tick(), 13);
-    assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 2);
-    assert_eq!(events.world.party.as_ref().unwrap().gald, 500);
-    assert!(!events.battle_pending());
-    assert!(events.world.battle_request.is_none());
-    assert!(request.complete(battle::Outcome::Victory).is_err());
-
-    events.step().unwrap();
-    assert_eq!(events.tick(), 14);
-    assert_eq!(events.world.party.as_ref().unwrap().gald, 507);
+    checkpoints! { events;
+        after(1): events.tick() => 13, events.scalar(0x24) => 2, events.party().gald => 500,
+            !events.battle_pending(), events.world.battle_request.is_none(),
+            request.complete(battle::Outcome::Victory).is_err();
+        after(1): events.tick() => 14, events.party().gald => 507;
+    }
     for _ in 0..3 {
-        events.step().unwrap();
-        assert_eq!(events.world.party.as_ref().unwrap().gald, 507);
+        assert_eq!(events.after(1).party().gald, 507);
         assert!(events.world.battle_request.is_none());
     }
     assert!(request.complete(battle::Outcome::Victory).is_err());

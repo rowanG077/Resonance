@@ -9,9 +9,9 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
+use resonance_audio::playback::{Decodable, SOURCE_RATE};
 use resonance_content::{HEIGHT, WIDTH};
 use resonance_media::{Format, MovieDecoder, MovieEvent, MovieStream, VideoFrame};
-use resonance_playback::{Decodable, SOURCE_RATE};
 use std::{
     collections::VecDeque,
     sync::Arc,
@@ -22,7 +22,7 @@ pub(super) mod pacing;
 #[cfg(test)]
 pub(crate) mod tests;
 
-type AudioBuffer = resonance_playback::Pcm;
+type AudioBuffer = resonance_audio::playback::Pcm;
 
 #[derive(Asset, TypePath, Clone)]
 pub(super) struct MovieAudio {
@@ -32,7 +32,7 @@ pub(super) struct MovieAudio {
 }
 
 impl Decodable for MovieAudio {
-    type Decoder = resonance_playback::PcmSource;
+    type Decoder = resonance_audio::playback::PcmSource;
     fn decoder(&self) -> Self::Decoder {
         self.buffer.source(self.mono, self.gain)
     }

@@ -1,7 +1,6 @@
-use super::{opening_options, opening_setup};
+use super::{ColdEncounter, formation_index, native_arte, native_slots, technique_id};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::Cue;
-use resonance_events::{battle::DefeatPolicy, party::Party};
 
 /// A saved EX29 gem/skill row must retain Fire Ball's spell-charge definition
 /// even when the spell is dormant. The real learning owner activates the
@@ -20,17 +19,10 @@ fn cooked_dormant_ex29_fire_ball_acquires_and_stores_with_prepared_charge() -> R
 fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     use resonance_battle::{BattleInput, ControlInput, Element};
 
-    let (retained, data, menus) = super::installed_session()?;
-    let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-    let owner =
-        super::native_key::<resonance_content::characters::Entry>(&retained, u32::from(character))?;
-    let arte = super::native_key::<resonance_content::arte::document::Entry>(
-        &retained,
-        u32::from(catalogue),
-    )?;
-    let catalogue_id = super::technique_id(&retained, catalogue)?;
-    party.formation = vec![owner.clone()];
-    party.field_leader = Some(owner.clone());
+    let fixture = ColdEncounter::load()?;
+    let mut party = fixture.party(&[character])?;
+    let arte = native_arte(&fixture.files, catalogue)?;
+    let catalogue_id = technique_id(&fixture.files, catalogue)?;
     // Party defaults slot0 to SemiAuto; this fixture explicitly exercises the
     // Manual fresh-Attack store route.
     party.settings.battle_controls[0] = 0;
@@ -38,29 +30,13 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     for member in &mut party.members {
         member.arte_bindings.clear();
     }
-    let member_index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+    let member_index = formation_index(&party, 0)?;
     let member = &mut party.members[member_index];
     member.ex_gems = [0, 0, 0, 4];
-    member.ex_skills = [
-        None,
-        None,
-        None,
-        Some(super::native_key::<resonance_content::ex_skills::Skill>(
-            &retained, 29,
-        )?),
-    ];
+    member.ex_skills = native_slots(&fixture.files, [0, 0, 0, 29])?;
     member.techniques.clear();
     member.disabled_techniques.clear();
-    party.validate(&data)?;
-
-    let (assets, prepared) = super::prepare_encounter(
-        &retained,
-        &menus,
-        &data,
-        &party,
-        opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
-        opening_options(&retained, 0x2345)?,
-    )?;
+    let (assets, prepared) = fixture.prepare_formation(&party, 1)?;
     assert_eq!(
         assets.catalogue.definition(&arte)?.element,
         Some(Element::Fire)

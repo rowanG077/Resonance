@@ -1,14 +1,14 @@
 //! Escape commands and result commits through a prepared CPU encounter.
-use super::test_support::{PreparedFixture, command_visit as visit, edge, prepared_fixture};
+use super::test_support::{Scenario, edge, prepared_fixture, preserves};
 use super::*;
 use crate::battle::command::{Command, Event, Input, View};
 
-fn ready(f: &mut PreparedFixture) -> Result<()> {
+fn ready(f: &mut Scenario) -> Result<()> {
     for _ in 0..600 {
         if f.battle.phase() != resonance_battle::BattlePhase::Entry {
             return Ok(());
         }
-        visit(f, Default::default())?;
+        f.command(Default::default())?;
     }
     anyhow::bail!("ordinary Escape fixture entry did not finish")
 }
@@ -19,10 +19,10 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
     let mut f = prepared_fixture(&[5, 1], 0, &[])?;
     ready(&mut f)?;
     let suspended = serde_json::to_value(&f.field)?;
-    let owner = f.candidate.setup.actors[0].0;
-    visit(&mut f, Input::open())?;
+    let owner = f.leader();
+    f.command(Input::open())?;
     assert_eq!(f.view(), View::Strip);
-    visit(&mut f, Input::step(-1))?;
+    f.command(Input::step(-1))?;
     let strip = f.candidate.command_script().unwrap();
     assert_eq!(
         strip.ui.get("menu::battle_state::selected", 0),
@@ -33,20 +33,14 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
     let before = f.battle.escape_frame().unwrap();
     let mut confirm = Input::confirm();
     confirm.cancel_b = edge();
-    let (frame, events) = visit(&mut f, confirm)?;
+    let (frame, events) = f.command(confirm)?;
     assert!(f.lifecycle.command_frame().is_none());
     assert_eq!(f.candidate.party.members[4].hp, live_hp);
     let after = frame.escape.unwrap();
     assert!(after.requested);
     assert_eq!(after.gauge, before.gauge);
     assert_eq!(f.battle.ledger().escape_cancellations, 0);
-    assert_eq!(
-        events
-            .iter()
-            .filter(|&&event| event == Event::Cue(2))
-            .count(),
-        1
-    );
+    assert_eq!(events.iter().filter(|&&e| e == Event::Cue(2)).count(), 1);
     assert!(!events.contains(&Event::Cue(3)));
     assert_eq!(serde_json::to_value(&f.field)?, suspended);
     assert!(!f.candidate.party.battles.ordinary_escape_used);
@@ -61,13 +55,13 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
         let mut f = prepared_fixture(&[leader], 0, &[])?;
         ready(&mut f)?;
         let suspended = serde_json::to_value(&f.field)?;
-        let actor = f.candidate.setup.actors[0].0;
+        let actor = f.leader();
         f.candidate.party.battles.sheena_escapes = 49;
         assert!(f.candidate.toggle_escape(&mut f.battle, actor)?);
         let mut observed_prefix = false;
         let mut outcome = None;
         for _ in 0..1800 {
-            let (frame, _) = visit(&mut f, Default::default())?;
+            let (frame, _) = f.command(Default::default())?;
             if f.battle.ledger().ordinary_escape.is_some() && !observed_prefix {
                 observed_prefix = true;
                 assert_eq!(f.battle.ledger().ordinary_escape, Some(actor));
@@ -94,9 +88,7 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
         assert!(f.candidate.results.is_none());
         assert_eq!(f.candidate.party.battles.escaped, 1);
         assert_eq!(serde_json::to_value(&f.field)?, suspended);
-        let before_retry = serde_json::to_value(&f.candidate.party)?;
-        assert!(visit(&mut f, Default::default()).is_err());
-        assert_eq!(serde_json::to_value(&f.candidate.party)?, before_retry);
+        assert!(preserves!(f.command(Default::default()); f.party_value()?).is_err());
         let completed = f.candidate.finish(&f.battle, &outcome)?;
         assert_eq!(completed.party.battles.escaped, 1);
         assert_eq!(completed.party.items, f.field.items);
@@ -116,20 +108,15 @@ fn disabled_or_failed_escape_does_not_mutate_core_or_candidate() -> Result<()> {
     for restricted in [true, false] {
         let mut f = prepared_fixture(&[5, 1], if restricted { 1 } else { 0 }, &[])?;
         ready(&mut f)?;
-        let actor = f.candidate.setup.actors[0].0;
+        let actor = f.leader();
         if !restricted {
             Arc::get_mut(&mut f.candidate.setup).unwrap().actors[1].0 =
                 ActorId::from_index(f.battle.actors().len())?;
         }
-        let before = serde_json::to_value(&f.candidate.party)?;
-        let progress = f.battle.escape_frame();
-        let random = f.battle.random_state();
-        let ledger = f.battle.ledger().clone();
-        assert!(f.candidate.toggle_escape(&mut f.battle, actor).is_err());
-        assert_eq!(serde_json::to_value(&f.candidate.party)?, before);
-        assert_eq!(f.battle.escape_frame(), progress);
-        assert_eq!(f.battle.random_state(), random);
-        assert_eq!(f.battle.ledger(), &ledger);
+        let result = preserves!(f.candidate.toggle_escape(&mut f.battle, actor);
+            f.party_value()?, f.battle.escape_frame(), f.battle.random_state(), f.battle.ledger(),
+        );
+        assert!(result.is_err(), "restricted={restricted}");
     }
     Ok(())
 }

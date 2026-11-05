@@ -1,6 +1,5 @@
 use super::*;
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Document {
     pub labels: Labels,
 }

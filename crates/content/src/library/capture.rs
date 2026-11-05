@@ -104,30 +104,18 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-
-    fn library() -> Result<tempfile::TempDir> {
-        let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join(DESCRIPTOR),
-            serde_json::to_vec(&Descriptor {
-                version: VERSION,
-                game: GAME.into(),
-            })?,
-        )?;
-        Ok(dir)
-    }
+    use crate::library::tests::{Fixture, prepare, read_all};
 
     #[test]
     fn concurrent_views_share_first_reads_and_finish_with_the_complete_union() -> Result<()> {
-        let dir = library()?;
-        fs::write(dir.path().join("first.bin"), b"before")?;
-        fs::write(dir.path().join("second.bin"), b"second")?;
-        let library = Library::open(dir.path(), &[])?;
+        let fixture = Fixture::new();
+        fixture.write("base/first.bin", b"before");
+        fixture.write("base/second.bin", b"second");
+        let library = fixture.open(&[])?;
         let capture = library.snapshot().concurrent();
         let mut first = capture.view();
         let original = first.read("first.bin", 64)?;
-        fs::write(dir.path().join("first.bin"), b"after")?;
+        fixture.write("base/first.bin", b"after");
         let (same, second) = std::thread::scope(|scope| -> Result<_> {
             let mut view = capture.view();
             let left = scope.spawn(move || view.read("first.bin", 64));
@@ -137,9 +125,7 @@ mod tests {
         })?;
         assert!(Arc::ptr_eq(&original, &same));
         assert_eq!(second.as_ref(), b"second");
-        let mut stream = Vec::new();
-        first.open_stream("first.bin")?.read_to_end(&mut stream)?;
-        assert_eq!(stream, b"before");
+        assert_eq!(read_all(first.open_stream("first.bin")?)?, b"before");
         assert!(first.read("first.bin", 2).is_err());
         assert!(!first.contains_key("second.bin"));
         drop(first);
@@ -156,13 +142,13 @@ mod tests {
 
     #[test]
     fn simultaneous_reads_capture_each_path_once_and_merge_all_workers() -> Result<()> {
-        let dir = library()?;
+        let fixture = Fixture::new();
         let payload = vec![7; 256 * 1024];
-        fs::write(dir.path().join("shared.bin"), &payload)?;
+        fixture.write("base/shared.bin", &payload);
         for worker in 0..4 {
-            fs::write(dir.path().join(format!("worker-{worker}.bin")), &payload)?;
+            fixture.write(&format!("base/worker-{worker}.bin"), &payload);
         }
-        let library = Library::open(dir.path(), &[])?;
+        let library = fixture.open(&[])?;
         let capture = library.snapshot().concurrent();
         let barrier = std::sync::Barrier::new(4);
         let results = std::thread::scope(|scope| -> Result<Vec<_>> {
@@ -191,7 +177,7 @@ mod tests {
         assert_eq!(snapshot.captured.bytes.len(), 5);
         assert_eq!(snapshot.captured.disk_bytes, 5 * payload.len() as u64);
         assert!(snapshot.read_locks.is_empty());
-        fs::write(dir.path().join("shared.bin"), b"changed")?;
+        fixture.write("base/shared.bin", b"changed");
         assert_eq!(
             snapshot.read("shared.bin", payload.len())?.as_ref(),
             payload
@@ -205,29 +191,26 @@ mod tests {
 
     #[test]
     fn missing_optional_paths_and_stream_selection_are_consistent_between_workers() -> Result<()> {
-        let dir = library()?;
-        fs::write(dir.path().join("stream.bin"), b"original")?;
-        let library = Library::open(dir.path(), &[])?;
+        let fixture = Fixture::new();
+        fixture.write("base/stream.bin", b"original");
+        let library = fixture.open(&[])?;
         let capture = library.snapshot().concurrent();
         let mut first = capture.view();
         assert!(first.read_optional("optional.bin", 64)?.is_none());
-        let mut first_stream = first.open_stream("stream.bin")?;
-        fs::write(dir.path().join("optional.bin"), b"new")?;
-        fs::write(dir.path().join("replacement.bin"), b"replacement")?;
+        let first_stream = first.open_stream("stream.bin")?;
+        fixture.write("base/optional.bin", b"new");
+        fixture.write("base/replacement.bin", b"replacement");
         fs::rename(
-            dir.path().join("replacement.bin"),
-            dir.path().join("stream.bin"),
+            fixture.path("base/replacement.bin"),
+            fixture.path("base/stream.bin"),
         )?;
         let mut second = capture.view();
         assert!(second.read_optional("optional.bin", 64)?.is_none());
         assert!(second.read("optional.bin", 64).is_err());
-        let mut second_stream = second.open_stream("stream.bin")?;
-        let mut a = String::new();
-        let mut b = String::new();
-        first_stream.read_to_string(&mut a)?;
-        second_stream.read_to_string(&mut b)?;
-        assert_eq!(a, "original");
-        assert_eq!(a, b);
+        let second_stream = second.open_stream("stream.bin")?;
+        for stream in [first_stream, second_stream] {
+            assert_eq!(read_all(stream)?, b"original");
+        }
         assert_eq!(&*second.read("stream.bin", 64)?, b"original");
         drop(first);
         drop(second);
@@ -238,46 +221,36 @@ mod tests {
                 .streams
                 .contains_key(&StorageKey::from("stream.bin"))
         );
+        let mut fresh = fixture.open(&[])?.snapshot();
         assert_eq!(
-            Library::open(dir.path(), &[])?
-                .snapshot()
-                .read_optional("optional.bin", 64)?
-                .unwrap()
-                .as_ref(),
-            b"new"
+            fresh.read_optional("optional.bin", 64)?.as_deref(),
+            Some(b"new".as_slice())
         );
         Ok(())
     }
 
     #[test]
     fn workers_reuse_the_same_requested_seed_bytes_without_retaining_its_owner() -> Result<()> {
-        use crate::{diagnostics::Diagnostics, prepared::Files};
-        let dir = library()?;
-        fs::write(dir.path().join("shared.bin"), b"original")?;
-        let library = Library::open(dir.path(), &[])?;
+        let fixture = Fixture::new();
+        fixture.write("base/shared.bin", b"original");
+        let library = fixture.open(&[])?;
         let mut seed = library.snapshot();
         let bytes = seed.read("shared.bin", 64)?;
-        let seed = Arc::new(Files::from_snapshot(
-            seed,
-            || false,
-            Diagnostics::default(),
-        )?);
+        let seed = Arc::new(prepare(seed, false)?);
         let owner = Arc::downgrade(&seed);
         let mut snapshot = library.snapshot();
         snapshot.reuse(seed.clone())?;
         let capture = snapshot.concurrent();
-        fs::write(dir.path().join("shared.bin"), b"edited")?;
+        fixture.write("base/shared.bin", b"edited");
         let mut view = capture.view();
-        let mut streamed = Vec::new();
-        view.open_stream("shared.bin")?.read_to_end(&mut streamed)?;
-        assert_eq!(streamed, b"original");
+        assert_eq!(read_all(view.open_stream("shared.bin")?)?, b"original");
         assert!(Arc::ptr_eq(&bytes, &view.read("shared.bin", 64)?));
         assert!(
             view.reuse(seed.clone()).is_err(),
             "a view cannot choose its own seed"
         );
         drop(view);
-        let output = Files::from_snapshot(capture.finish()?, || false, Diagnostics::default())?;
+        let output = prepare(capture.finish()?, false)?;
         drop(seed);
         assert!(owner.upgrade().is_none());
         assert_eq!(&*output.read("shared.bin")?, b"original");

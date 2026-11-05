@@ -2,15 +2,7 @@
 use super::scenario::Scenario;
 use anyhow::{Result, ensure};
 use bevy::{prelude::*, time::TimeUpdateStrategy};
-use std::{
-    io::Write,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
-    time::Duration,
-};
+use std::{io::Write, path::Path, time::Duration};
 
 #[test]
 #[ignore = "diagnostic tool; run through tools/residency_probe.py"]
@@ -257,13 +249,7 @@ fn capture_scene(scenario: &mut Scenario, output: &Path, map: Option<u32>) -> Re
 }
 
 fn capture(app: &mut App, path: &Path) -> Result<()> {
-    let failed = Arc::new(AtomicBool::new(false));
-    let written = Arc::new(AtomicU32::new(0));
-    crate::new_game_capture::screenshot_held(app, path.into(), failed.clone(), written.clone())?;
-    ensure!(
-        !failed.load(Ordering::Acquire) && written.load(Ordering::Acquire) == 1,
-        "scene readback failed"
-    );
+    crate::test_support::gpu::capture_held(app, path)?;
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     Ok(())
 }

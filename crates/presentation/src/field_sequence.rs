@@ -661,7 +661,9 @@ mod tests {
             "resolution": {"width": 640, "height": 480},
             "scene": story_arrival(&root, 267, 1_101_000, [0.; 3])?,
             "at": {"kind": "dialogue", "prefix": "Gotcha.", "hold_updates": 40},
-            "updates": 53, "renders_per_update": 1, "capture_frames": [43, 47, 52],
+            // After the other soldiers leave and the camera cuts, guard 1000
+            // starts his first visible step on update 365.
+            "updates": 379, "renders_per_update": 1, "capture_frames": [363, 375, 378],
             "inputs": [{"update": 2, "buttons": ["accept"]}, {"update": 3}]
         }))?;
         let directory = tempfile::tempdir()?;
@@ -673,8 +675,8 @@ mod tests {
                 output.join(format!("frame-{frame:04}.png")),
             )?)?;
             // The guard's red boots draw together against the green cell floor.
-            let mut boots = (250..330).filter(|&x| {
-                (250..273).any(|y| {
+            let mut boots = (200..280).filter(|&x| {
+                (198..221).any(|y| {
                     let at = (y * image.width as usize + x) * 4;
                     let rgb = &image.rgba[at..at + 3];
                     rgb[0] > rgb[1].saturating_mul(2) && rgb[0] > rgb[2]

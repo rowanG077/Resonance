@@ -267,13 +267,8 @@ mod tests {
         let joint = usize::from(skeleton.bone("_15").unwrap());
         let mut rig = continuity_tests::rig(&skeleton);
         let model = Part {
-            spec: spec.clone(),
             motions: spec.prepared_motion_snapshot().unwrap(),
-            has_eye_material: false,
-            gltf: default(),
-            scene: default(),
-            layout: None,
-            materials: vec![],
+            ..Part::fixture(spec.clone())
         };
         let mut actor = resonance_events::Actor::new(SCENERY_RESOURCE_BASE, [0.; 3]);
         let part = ActorPart::new(0, &actor, 0, 0, vec![]);

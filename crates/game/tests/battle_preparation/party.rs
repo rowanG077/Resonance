@@ -1,23 +1,18 @@
 use super::*;
 use battle::party::Setup;
-use resonance_battle::{Affinity, Control, Element, PreparedBattle};
+use resonance_battle::{ActorAvailability, Affinity, Control, Element};
 use resonance_content::{menu_data::MenuData, session::SessionData};
 use resonance_events::party::Party;
 
 fn snapshot() -> Result<(Files, MenuData, Party)> {
-    let (files, session, menus) = super::installed_session()?;
-    menus.validate()?;
-    let mut party = Party::new(&session, Default::default())?;
-    party.formation = native_members(&files, &[1, 2, 3, 4, 9])?;
-    Ok((files, (*menus).clone(), party))
+    let fixture = ColdEncounter::load()?;
+    fixture.menus.validate()?;
+    let party = fixture.party(&[1, 2, 3, 4, 9])?;
+    Ok((fixture.files, (*fixture.menus).clone(), party))
 }
 
 fn activate_party(members: Vec<battle::encounter::PreparedPartyMember>) -> Result<Battle> {
-    let actors = members
-        .into_iter()
-        .map(|member| (member.actor, Default::default()))
-        .collect();
-    PreparedBattle::new(actors, Default::default(), 1)?.finish()
+    stage(members.into_iter().map(|member| member.actor))?.finish()
 }
 
 fn setups(count: usize) -> Vec<Setup> {
@@ -37,9 +32,13 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
     let library = files.library().context("missing fixture library")?;
     let item = |id| native_key::<resonance_content::items::Entry>(&files, id);
     let skill = |id| native_key::<resonance_content::ex_skills::Skill>(&files, id);
-    assert_eq!(menus.items[&item(445)?].properties.technique_drift, -1);
-    assert_eq!(menus.items[&item(446)?].properties.technique_drift, 1);
-    assert_eq!(menus.items[&item(476)?].properties.technique_drift, 2);
+    for (id, drift) in [(445, -1), (446, 1), (476, 2)] {
+        assert_eq!(
+            menus.items[&item(id)?].properties.technique_drift,
+            drift,
+            "item {id}"
+        );
+    }
     for member in &mut field.members {
         member.equipment = Default::default();
         member.ex_skills = Default::default();
@@ -47,12 +46,9 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
     }
     field.members[0].equipment[4..].clone_from_slice(&[Some(item(445)?), Some(item(476)?)]);
     field.members[0].ex_skills = native_slots(&files, [1, 2, 3, 5])?; // +1,+1,-1,-1.
-    field.members[0].compound_ex_skills.insert(owned_key(
-        &files,
-        "bindings/compound-ex-skills.jsonc",
-        &native_key(&files, 1)?,
-        0,
-    )?); // EX Attack contributes zero.
+    field.members[0]
+        .compound_ex_skills
+        .insert(owned_key(&files, &native_key(&files, 1)?, 0)?); // EX Attack contributes zero.
     field.members[1].equipment[4] = Some(item(446)?);
     field.members[1].ex_skills[0] = Some(skill(2)?);
     field.members[1].technique_balance = 99;
@@ -61,14 +57,12 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
     field.members[3].technique_balance = 17;
     field.cooking.full = true;
     let mut candidate = field.clone();
-    let active = [1_u8, 2, 3]
-        .map(|id| {
-            Ok((
-                native_key::<resonance_content::characters::Entry>(&files, u32::from(id))?,
-                field.members[usize::from(id - 1)].activated_technique_balance(&menus)?,
-            ))
-        })
-        .into_iter()
+    let keys = native_members(&files, &[1, 2, 3])?;
+    let active = keys
+        .iter()
+        .cloned()
+        .zip(&field.members)
+        .map(|(key, member)| Ok((key, member.activated_technique_balance(&menus)?)))
         .collect::<Result<Vec<_>>>()?;
     candidate.begin_battle(&active, library)?;
     assert_eq!(
@@ -81,10 +75,7 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
     assert_eq!(candidate.battles.total, 1);
     assert_eq!(
         candidate.battles.participation,
-        native_members(&files, &[1, 2, 3])?
-            .into_iter()
-            .map(|key| (key, 1))
-            .collect()
+        keys.into_iter().map(|key| (key, 1)).collect()
     );
     assert!(!candidate.cooking.full);
 
@@ -152,53 +143,32 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
             .collect::<Vec<_>>(),
         native_members(&files, &[1, 2, 3, 4])?
     );
+    use Control::*;
+    // HP, TP, attack/defence stats, recovery bonus, controller and weapon count.
     let expected = [
-        (200, 26, [114, 104, 26, 40, 76, 64], 2),
-        (172, 32, [102, 34, 19, 50, 65, 68], 2),
-        (140, 52, [88, 28, 19, 62, 50, 50], 1),
-        (160, 48, [110, 30, 20, 66, 50, 40], 1),
+        (200, 26, [114, 104, 26, 40, 76, 64], 0, Manual, 2),
+        (172, 32, [102, 34, 19, 50, 65, 68], 5, SemiAuto, 2),
+        (140, 52, [88, 28, 19, 62, 50, 50], 10, Auto, 1),
+        (160, 48, [110, 30, 20, 66, 50, 40], 10, Manual, 1),
     ];
-    for (slot, (value, (hp, tp, stats, weapons))) in prepared.iter().zip(expected).enumerate() {
+    for (value, (hp, tp, stats, bonus, control, weapons)) in prepared.iter().zip(expected) {
         let actor = &value.actor;
-        assert_eq!((actor.equipment.max_hp, actor.equipment.max_tp), (hp, tp));
-        assert_eq!(
-            [
-                actor.equipment.stats.slash,
-                actor.equipment.stats.thrust,
-                actor.equipment.stats.defense,
-                actor.equipment.stats.intelligence,
-                actor.equipment.stats.accuracy,
-                actor.equipment.stats.evasion
-            ],
-            stats
+        let gear = &actor.equipment;
+        let s = &gear.stats;
+        let parts = &value.model.as_ref().unwrap().weapons;
+        observe!(format_args!("party member {}",value.character);
+            (gear.max_hp,gear.max_tp) => (hp,tp);
+            [s.slash,s.thrust,s.defense,s.intelligence,s.accuracy,s.evasion] => stats;
+            (gear.luck,s.level) => (50,1);
+            actor.guard.break_pressure => u32::try_from(hp)? / 100 + 3;
+            actor.guard.recovery_bonus => bonus;
+            actor.guard.auto_chance => 0;
+            actor.control => control;
+            parts.len() => weapons;
         );
-        assert_eq!((actor.equipment.luck, actor.equipment.stats.level), (50, 1));
-        assert_eq!(actor.guard.break_pressure, u32::try_from(hp)? / 100 + 3);
-        assert_eq!(actor.guard.recovery_bonus, [0, 5, 10, 10][slot]);
-        assert_eq!(actor.guard.auto_chance, 0);
-        assert_eq!(
-            actor.control,
-            [
-                Control::Manual,
-                Control::SemiAuto,
-                Control::Auto,
-                Control::Manual
-            ][slot]
-        );
-        assert_eq!(value.model.as_ref().unwrap().weapons.len(), weapons);
-        assert_eq!(
-            value
-                .model
-                .as_ref()
-                .unwrap()
-                .weapons
-                .iter()
-                .map(|part| part.slot)
-                .collect::<Vec<_>>(),
-            (0..weapons as u8)
-                .map(|slot| Some(resonance_battle::WeaponSlot(slot)))
-                .collect::<Vec<_>>()
-        );
+        for (index, part) in parts.iter().enumerate() {
+            assert_eq!(part.slot, Some(resonance_battle::WeaponSlot(index as u8)));
+        }
     }
     assert_eq!((prepared[0].actor.hp, prepared[0].actor.tp), (123, 9));
     // The prepared body and weapon attachments activate together.
@@ -232,61 +202,51 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
     session.field_leader = Some(native_key(&files, 1)?);
     session.members[0].hp = 1;
     session.members[3].hp = 0;
-    session.members[3]
-        .techniques
-        .insert(native_key(&files, 98)?); // First Aid.
-    session.items.insert(native_key(&files, 1)?, 1); // Apple Gel.
-    session.items.insert(native_key(&files, 11)?, 1); // Life Bottle.
+    let first_aid = native_key(&files, 98)?;
+    let apple_gel = native_key(&files, 1)?;
+    let life_bottle = native_key(&files, 11)?;
+    session.members[3].techniques.insert(first_aid.clone());
+    session.items.insert(apple_gel.clone(), 1);
+    session.items.insert(life_bottle.clone(), 1);
     session.validate(&data).map_err(anyhow::Error::msg)?;
     assert!(!session.members[3].can_lead_field());
     let tp = session.members[3].tp;
-    assert_eq!(
-        session
-            .cast_technique(&menus, 3, 0, &native_key(&files, 98)?, false)
-            .map_err(anyhow::Error::msg)?,
-        None
-    );
+    let cast = |party: &mut Party| {
+        party
+            .cast_technique(&menus, 3, 0, &first_aid, false)
+            .map_err(anyhow::Error::msg)
+    };
+    let apply_item = |party: &mut Party, item| {
+        party
+            .use_item(&data, &menus, item, 3)
+            .map_err(anyhow::Error::msg)
+    };
+    assert_eq!(cast(&mut session)?, None);
     assert_eq!(session.members[0].hp, 1);
     assert_eq!(session.members[3].tp, tp);
-    assert_eq!(
-        session
-            .use_item(&data, &menus, &native_key(&files, 1)?, 3)
-            .map_err(anyhow::Error::msg)?,
-        None
+    run_steps!(|item| apply_item(&mut session,item).unwrap();
+        [&apple_gel => None] session.items[&apple_gel] => 1;
     );
-    assert_eq!(session.items[&native_key(&files, 1)?], 1);
-
-    for revived in [false, true] {
+    for (revived, state) in [
+        (false, ActorAvailability::Dead),
+        (true, ActorAvailability::Active),
+    ] {
         if revived {
-            assert!(
-                session
-                    .use_item(&data, &menus, &native_key(&files, 11)?, 3)
-                    .map_err(anyhow::Error::msg)?
-                    .is_some()
-            );
+            assert!(apply_item(&mut session, &life_bottle)?.is_some());
             assert!(session.members[3].hp > 0);
             assert!(session.members[3].can_lead_field());
-            assert!(
-                session
-                    .cast_technique(&menus, 3, 0, &native_key(&files, 98)?, false)
-                    .map_err(anyhow::Error::msg)?
-                    .is_some()
-            );
+            assert!(cast(&mut session)?.is_some());
             assert!(session.members[0].hp > 1);
             session.validate(&data).map_err(anyhow::Error::msg)?;
         }
         let members = prepare_party_fixture(&files, &menus, &session, setups(2))?;
         let live = activate_party(members)?;
-        assert_eq!(live.actors()[1].available(), revived);
-        assert_eq!(
-            live.actors()[1].availability,
-            if revived {
-                resonance_battle::ActorAvailability::Active
-            } else {
-                resonance_battle::ActorAvailability::Dead
-            }
+        let raine = &live.actors()[1];
+        observe!(format_args!("Raine revived={revived}");
+            raine.available() => revived;
+            raine.availability => state;
+            raine.hp => i32::from(session.members[3].hp);
         );
-        assert_eq!(live.actors()[1].hp, i32::from(session.members[3].hp));
     }
     Ok(())
 }
@@ -295,7 +255,6 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
 #[ignore = "requires current cooked party/item publications; no devices"]
 fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_reserves() -> Result<()>
 {
-    use resonance_battle::ActorAvailability;
     let (files, menus, mut session) = snapshot()?;
     session.formation = native_members(&files, &[1])?;
     session.members[0].equipment = native_slots(&files, [135, 0, 0, 0, 0, 0])?;
@@ -303,6 +262,7 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
     session.members[0].ex_gems = [2, 1, 0, 0];
     session.members[0].compound_ex_skills.clear();
     session.members[0].recent_compound_ex_skills.clear();
+    let prepare = |party: &Party| prepare_party_fixture(&files, &menus, party, setups(1));
     for (hp, petrified, availability) in [
         (1, false, ActorAvailability::Active),
         (0, false, ActorAvailability::Dead),
@@ -310,17 +270,13 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
     ] {
         session.members[0].hp = hp;
         session.members[0].ailments.petrified = petrified;
-
-        let prepared = prepare_party_fixture(&files, &menus, &session, setups(1))?;
-        assert!(
-            prepared[0].actor.equipment.quick_escape && prepared[0].actor.equipment.taunt_enabled
-        );
+        let prepared = prepare(&session)?;
+        let equipment = &prepared[0].actor.equipment;
+        assert!(equipment.quick_escape && equipment.taunt_enabled);
         let live = activate_party(prepared)?;
-        assert_eq!(live.actors()[0].availability, availability);
-        assert_eq!(
-            live.actors()[0].available(),
-            availability == ActorAvailability::Active
-        );
+        let actor = &live.actors()[0];
+        assert_eq!(actor.availability, availability);
+        assert_eq!(actor.available(), availability == ActorAvailability::Active);
     }
     session.members[0].hp = 1;
     session.members[0].ailments.petrified = false;
@@ -332,12 +288,12 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
     ] {
         session.members[0].ex_skills = native_slots(&files, skills)?;
         session.members[0].ex_gems = gems;
-        let prepared = prepare_party_fixture(&files, &menus, &session, setups(1))?;
-        assert!(
-            prepared[0].actor.equipment.quick_escape && prepared[0].actor.equipment.taunt_enabled
+        let equipment = &prepare(&session)?[0].actor.equipment;
+        observe!(format_args!("EX loadout {skills:?}");
+            equipment.quick_escape && equipment.taunt_enabled;
+            equipment.quick_turn => quick_turn;
+            equipment.taunt_cancel => taunt_cancel;
         );
-        assert_eq!(prepared[0].actor.equipment.quick_turn, quick_turn);
-        assert_eq!(prepared[0].actor.equipment.taunt_cancel, taunt_cancel);
     }
     for (skills, gems, compound) in [
         ([6, 3, 1, 2], [2, 1, 1, 1], 54),
@@ -345,38 +301,26 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
     ] {
         session.members[0].ex_skills = native_slots(&files, skills)?;
         session.members[0].ex_gems = gems;
-        let rows = prepare_party_fixture(&files, &menus, &session, setups(1))?;
-        assert_eq!(
-            rows[0].actor.equipment.damage.guard_damage_boost,
-            compound == 54
-        );
-        assert_eq!(
-            rows[0].actor.equipment.damage.physical_stability,
-            compound == 55
+        let damage = &prepare(&session)?[0].actor.equipment.damage;
+        observe!(format_args!("compound {compound}");
+            damage.guard_damage_boost => compound == 54;
+            damage.physical_stability => compound == 55;
         );
     }
-    let compound = menus.ex_skills.characters[&session.members[0].character]
-        .compounds
-        .keys()
-        .find(|key| {
-            menus.ex_skills.skills[*key]
-                .effects
-                .contains(&resonance_content::menu_data::ex_effect::QUICK_ESCAPE)
-        })
-        .context("missing Quick Escape recipe")?
-        .clone();
-    session.members[0].compound_ex_skills.insert(compound);
+    let (compound, _) = compound_recipe(
+        &menus,
+        &session.members[0].character,
+        resonance_content::menu_data::ex_effect::QUICK_ESCAPE,
+    )?;
+    session.members[0]
+        .compound_ex_skills
+        .insert(compound.clone());
     session.members[0].ex_skills = Default::default();
-    assert!(
-        !prepare_party_fixture(&files, &menus, &session, setups(1))?[0]
-            .actor
-            .equipment
-            .quick_escape
-    );
+    assert!(!prepare(&session)?[0].actor.equipment.quick_escape);
     session.members[0].ex_skills = native_slots(&files, [6, 3, 0, 0])?;
     session.formation = native_members(&files, &[2])?;
     session.members[1].ex_skills = Default::default();
-    let prepared = prepare_party_fixture(&files, &menus, &session, setups(1))?;
+    let prepared = prepare(&session)?;
     assert_eq!(prepared[0].character, native_key(&files, 2)?);
     assert!(!prepared[0].actor.equipment.quick_escape);
     Ok(())
@@ -396,71 +340,38 @@ fn cold_party_equipment_affinities_ex_stats_and_incapacitation_are_prepared() ->
     session = serde_json::from_value(serde_json::to_value(&session)?)?;
     session.members[2].ailments.petrified = true;
 
-    menus
-        .items
-        .get_mut(&native_key(&files, 135)?)
-        .unwrap()
-        .properties
-        .attack_element = Some(Element::Fire);
-    menus
-        .items
-        .get_mut(&native_key(&files, 398)?)
-        .unwrap()
-        .properties = Default::default();
-    menus
-        .items
-        .get_mut(&native_key(&files, 399)?)
-        .unwrap()
-        .properties = Default::default();
-    menus
-        .items
-        .get_mut(&native_key(&files, 398)?)
-        .unwrap()
-        .properties
-        .attack_element = Some(Element::Water);
-    menus
-        .items
-        .get_mut(&native_key(&files, 399)?)
-        .unwrap()
-        .properties
-        .attack_element = Some(Element::Wind);
-    menus
-        .items
-        .get_mut(&native_key(&files, 398)?)
-        .unwrap()
-        .properties
-        .neutral_resistance = 5;
-    menus
-        .items
-        .get_mut(&native_key(&files, 399)?)
-        .unwrap()
-        .properties
-        .resistance = [(Element::Water, -2), (Element::Wind, 2), (Element::Fire, 7)].into();
+    let weapon = menus.items.get_mut(&native_key(&files, 135)?).unwrap();
+    weapon.properties.attack_element = Some(Element::Fire);
+    let water = menus.items.get_mut(&native_key(&files, 398)?).unwrap();
+    water.properties = Default::default();
+    water.properties.attack_element = Some(Element::Water);
+    water.properties.neutral_resistance = 5;
+    let wind = menus.items.get_mut(&native_key(&files, 399)?).unwrap();
+    wind.properties = Default::default();
+    wind.properties.attack_element = Some(Element::Wind);
+    wind.properties.resistance =
+        [(Element::Water, -2), (Element::Wind, 2), (Element::Fire, 7)].into();
     let prepared = prepare_party_fixture(&files, &menus, &session, setups(2))?;
     let actor = &prepared[0].actor;
     let expected = session.members[0].stats(&menus);
-    assert_eq!(actor.equipment.max_hp, i32::from(expected.hp));
-    assert_eq!(actor.equipment.stats.slash, i32::from(expected.slash));
-    assert_eq!(actor.equipment.stats.defense, i32::from(expected.defense));
-    assert_eq!(actor.guard.reduction, 80);
-    assert_eq!(actor.equipment.base_element, Some(Element::Water));
-    assert_eq!(
-        &actor.equipment.affinities[..4],
-        &[
-            Affinity::Immune,
-            Affinity::Weak,
-            Affinity::Resistant,
-            Affinity::Absorb
-        ]
+    let affinities = [
+        Affinity::Immune,
+        Affinity::Weak,
+        Affinity::Resistant,
+        Affinity::Absorb,
+    ];
+    observe!("saved equipment";
+        actor.equipment.max_hp => i32::from(expected.hp);
+        actor.equipment.stats.slash => i32::from(expected.slash);
+        actor.equipment.stats.defense => i32::from(expected.defense);
+        actor.guard.reduction => 80;
+        actor.equipment.base_element => Some(Element::Water);
+        actor.equipment.affinities[..4] => affinities;
+        prepared[1].actor.is_petrified();
     );
-    assert!(prepared[1].actor.is_petrified());
     for item in [398, 399] {
-        menus
-            .items
-            .get_mut(&native_key(&files, item)?)
-            .unwrap()
-            .properties
-            .neutral_resistance = 64;
+        let gear = menus.items.get_mut(&native_key(&files, item)?).unwrap();
+        gear.properties.neutral_resistance = 64;
     }
     let stacked = prepare_party_fixture(&files, &menus, &session, setups(2))?;
     assert_eq!(stacked[0].actor.equipment.affinities[0], Affinity::Absorb);

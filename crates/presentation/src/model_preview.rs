@@ -1,6 +1,8 @@
 //! Prepared, animated catalogue models. Loading belongs to the paused menu.
 use crate::gpu_prepare as gpu;
-use crate::native::{MeshMaterial2d, MeshMaterial3d};
+use crate::native::MeshMaterial2d;
+#[cfg(test)]
+use crate::native::MeshMaterial3d;
 use crate::sparse_animation::affine::Pose;
 pub(super) mod material;
 mod motion;
@@ -22,10 +24,12 @@ use bevy::{
     },
 };
 use material::{Composite, Surface};
-use resonance_content::model_preview::{ModelPreview, PreviewPart};
+use resonance_content::model_behavior::{PoseOverrides, PreparedBehavior};
+use resonance_content::model_preview::ModelPreview;
+#[cfg(test)]
+use resonance_content::model_preview::PreviewPart;
 use resonance_events::effect::Blend;
 use resonance_game::menu::preview::PreviewId;
-use resonance_model_behavior::{PoseOverrides, PreparedBehavior};
 pub(super) use source::register;
 use std::{
     collections::BTreeMap,
@@ -101,7 +105,8 @@ pub(super) fn synchronize_capture(app: &mut App) -> Result<()> {
 }
 
 struct Part {
-    spec: PreviewPart,
+    attached_to: Option<String>,
+    additive: bool,
     art: crate::model_asset::Part,
     textures: Vec<Handle<Image>>,
     toon: Option<Handle<Image>>,
@@ -109,10 +114,8 @@ struct Part {
     materials: Vec<Handle<Surface>>,
     clip: Option<usize>,
     binding: crate::sparse_animation::Binding,
-    bones: BTreeMap<String, Entity>,
     /// Otherwise visible draws and the ancestor joints with visibility keys.
     animated_draws: Vec<(Entity, Vec<usize>)>,
-    ready: bool,
 }
 impl Part {
     /// Resolve the preview clock to authored 30-Hz frames for both pose evaluators.
@@ -122,7 +125,7 @@ impl Part {
     ) -> Option<(&'a resonance_content::animation::Motion, f32)> {
         let index = self.clip?;
         let motion = &self.art.motions[index];
-        let tick = preview.sample(self.spec.scene.clips[index].duration_ticks());
+        let tick = preview.sample(self.art.spec.clips[index].duration_ticks());
         let frame =
             tick as f32 * resonance_content::animation::FRAME_HZ / resonance_content::ANIMATION_HZ;
         Some((motion, frame.min(motion.duration_frames)))
@@ -191,7 +194,7 @@ impl Part {
                 *pose = pose.with_scale(Vec3::from_array(*scale));
             }
         }
-        Ok(if self.spec.attached_to.is_some() {
+        Ok(if self.attached_to.is_some() {
             // Carried models share their parent bones' Z-up coordinates.
             Transform::IDENTITY
         } else {
@@ -292,11 +295,11 @@ pub(super) fn diagnostic(world: &World) -> Option<serde_json::Value> {
         "page_fade": preview.page_fade,
         "yaw": preview.yaw,
         "distance": preview.distance,
-        "parts": viewer.parts.iter().map(|part| serde_json::json!({
-            "mesh": part.spec.scene.mesh, "ready": part.ready,
-            "materials": part.materials.len(), "animation_slot": part.spec.animation,
-            "animation_duration_ticks": part.clip.map(|i| part.spec.scene.clips[i].duration_ticks()),
-            "animation_sample_ticks": part.clip.map(|i| preview.sample(part.spec.scene.clips[i].duration_ticks())),
+        "parts": viewer.parts.iter().zip(&record.preview.parts).map(|(part,spec)| serde_json::json!({
+            "mesh": part.art.spec.mesh, "ready": part.root.is_some(),
+            "materials": part.materials.len(), "animation_slot": spec.animation,
+            "animation_duration_ticks": part.clip.map(|i| part.art.spec.clips[i].duration_ticks()),
+            "animation_sample_ticks": part.clip.map(|i| preview.sample(part.art.spec.clips[i].duration_ticks())),
         })).collect::<Vec<_>>(),
         "draws": {
             "armed": shared.armed, "expected": shared.expected.len(),
@@ -526,7 +529,7 @@ fn prepare(
             viewer.behavior = None;
             viewer.behavior_tick = None;
             for part in &viewer.parts {
-                if part.spec.attached_to.is_none()
+                if part.attached_to.is_none()
                     && let Some(root) = part.root
                 {
                     commands.entity(root).despawn();
@@ -569,6 +572,14 @@ fn prepare(
             viewer.record = Some(record.clone());
             let path = source.install(prepared.files);
             viewer.job = None;
+            let linear = |texture: &str| {
+                server
+                    .load_builder()
+                    .with_settings(|s: &mut ImageLoaderSettings| {
+                        s.sampler = ImageSampler::linear();
+                    })
+                    .load(path(texture))
+            };
             viewer.parts = record
                 .preview
                 .parts
@@ -584,33 +595,18 @@ fn prepare(
                         .scene
                         .textures
                         .iter()
-                        .map(|texture| {
-                            server
-                                .load_builder()
-                                .with_settings(|s: &mut ImageLoaderSettings| {
-                                    s.sampler = ImageSampler::linear();
-                                })
-                                .load(path(texture))
-                        })
+                        .map(|texture| linear(texture))
                         .collect(),
                     toon: (spec.scene.outline_color.is_none()
                         && spec.scene.materials.iter().any(|m| m.color.is_some()))
-                    .then(|| {
-                        server
-                            .load_builder()
-                            .with_settings(|s: &mut ImageLoaderSettings| {
-                                s.sampler = ImageSampler::linear();
-                            })
-                            .load(path(resonance_content::model_preview::document::TOON_RAMP))
-                    }),
-                    spec: spec.clone(),
+                    .then(|| linear(resonance_content::model_preview::document::TOON_RAMP)),
+                    attached_to: spec.attached_to.clone(),
+                    additive: spec.additive,
                     root: None,
                     materials: Vec::new(),
                     clip: None,
                     binding: Default::default(),
-                    bones: BTreeMap::new(),
                     animated_draws: Vec::new(),
-                    ready: false,
                 })
                 .collect();
         }
@@ -623,8 +619,8 @@ fn prepare(
             return Ok(());
         }
         let record = viewer.record.clone().unwrap();
-        for part in &mut viewer.parts {
-            if !part.art.resolve(&mut assets.models)? {
+        for (index, part) in viewer.parts.iter_mut().enumerate() {
+            if part.root.is_some() || !part.art.resolve(&mut assets.models)? {
                 continue;
             }
             let mut ready = true;
@@ -634,21 +630,16 @@ fn prepare(
             if !ready {
                 continue;
             }
-            if part.root.is_none() {
-                part.instantiate(&mut commands, &mut assets, &record)?;
-            }
-            let root = part.root.unwrap();
-            if part.ready || !entities.instances.contains(root) {
-                continue;
-            }
-            part.bind(root, &mut commands, &entities, &record, shared)?;
+            part.instantiate(&mut commands, &mut assets, &record, index, shared)?;
         }
-        if !viewer.parts.is_empty() && viewer.parts.iter().all(|p| p.ready) {
+        if !viewer.parts.is_empty()
+            && viewer.parts.iter().all(|p| p.root.is_some())
+            && let Ok(primary) = entities.instances.get(viewer.parts[0].root.unwrap())
+        {
             for part in &viewer.parts {
-                if let Some(bone) = &part.spec.attached_to {
-                    let &parent = viewer.parts[0]
-                        .bones
-                        .get(bone)
+                if let Some(bone) = &part.attached_to {
+                    let (parent, _) = primary
+                        .joint(bone)
                         .with_context(|| format!("preview bone {bone} was not instantiated"))?;
                     commands.entity(part.root.unwrap()).insert(ChildOf(parent));
                 }
@@ -678,9 +669,9 @@ fn prepare(
                 .parts
                 .iter()
                 .map(|p| (
-                    &p.spec.scene.mesh,
+                    &p.art.spec.mesh,
                     p.root,
-                    p.ready,
+                    p.root.is_some(),
                     server.get_load_state(p.art.gltf.id())
                 ))
                 .collect::<Vec<_>>(),
@@ -723,12 +714,15 @@ impl Part {
         commands: &mut Commands,
         assets: &mut AssetsForPreview,
         record: &Record,
+        part: usize,
+        shared: &gpu::Shared,
     ) -> Result<()> {
-        for (index, mut base) in self.art.surfaces().into_iter().enumerate() {
+        let spec = &record.preview.parts[part];
+        for (index, mut base) in self.art.surfaces().enumerate() {
             base.field_fog = false;
             base.uv_offsets =
-                Vec4::from_array(self.spec.uv_offsets.get(index).copied().unwrap_or([0.; 4]));
-            base.toon_ramp = self.spec.scene.materials[index]
+                Vec4::from_array(spec.uv_offsets.get(index).copied().unwrap_or([0.; 4]));
+            base.toon_ramp = self.art.spec.materials[index]
                 .color
                 .is_some()
                 .then(|| self.toon.clone())
@@ -737,42 +731,23 @@ impl Part {
             base.shade_colors = [49., 66.].map(|v| Vec3::splat(v / 255.).extend(1.));
             self.materials.push(assets.surfaces.add(base));
         }
-        if let Some((index, _)) = self.spec.selected_clip()? {
-            self.clip = Some(index);
-        }
-        let root = commands
-            .spawn((
-                Visibility::Hidden,
+        self.clip = spec.selected_clip()?.map(|(index, _)| index);
+        let (root, instance) = self.art.spawn(
+            commands,
+            (
+                Visibility::Inherited,
                 RenderLayers::layer(LAYER),
                 Transform::default(),
-            ))
-            .id();
-        crate::model_asset::instantiate(commands, root, self.art.scene.clone());
+            ),
+        );
         self.root = Some(root);
-        Ok(())
-    }
-
-    fn bind(
-        &mut self,
-        root: Entity,
-        commands: &mut Commands,
-        entities: &PreviewEntities,
-        record: &Record,
-        shared: &gpu::Shared,
-    ) -> Result<()> {
-        let scene = &self.spec.scene;
-        let instance = entities.instances.get(root)?;
-        let names = instance.named_bones();
+        let scene = &self.art.spec;
         if scene.secondary_motion.has_active_chains() {
-            let rig = crate::secondary_motion::Rig::new(root, scene, &names)
+            let rig = crate::secondary_motion::Rig::new(root, scene, &instance)
                 .context("preview secondary-motion rig is incomplete")?;
             commands.entity(root).insert(rig);
         }
         self.binding = instance.binding(scene.bone_names.len())?;
-        self.bones = names
-            .into_iter()
-            .map(|(name, (entity, _, _))| (name, entity))
-            .collect();
         let animated = self
             .art
             .motions
@@ -781,57 +756,47 @@ impl Part {
             .filter(|track| track.nodes.iter().any(|node| node.visibility.is_some()))
             .map(|track| usize::from(track.bone))
             .collect::<std::collections::BTreeSet<_>>();
-        for (node, &entity) in instance.data.nodes.iter().zip(&instance.nodes) {
+        for &entity in &instance.nodes {
             commands
                 .entity(entity)
                 .insert((RenderLayers::layer(LAYER), NoFrustumCulling));
-            if let Some(draw) = &node.draw {
-                let i = draw.slot.index(self.materials.len())?;
-                let hidden = self.spec.attached_to.is_none()
-                    && scene.material_nodes.get(i).is_some_and(|indices| {
-                        indices.iter().any(|&n| {
-                            record
-                                .preview
-                                .hidden_geometry
-                                .contains(&scene.bone_names[usize::from(n)])
-                        })
-                    });
-                commands.entity(entity).insert((
-                    MeshMaterial3d(self.materials[i].clone()),
-                    crate::draw_order::DrawOrder(
-                        crate::draw_order::Layer::Scene(scene.materials[i].draw_order),
-                        0,
-                        0,
-                    ),
-                    if hidden {
-                        Visibility::Hidden
-                    } else {
-                        Visibility::Inherited
-                    },
-                ));
-                if !hidden {
-                    if !animated.is_empty() {
-                        let joints = instance
-                            .data
-                            .bone_chain(node)
-                            .filter(|joint| animated.contains(joint))
-                            .collect::<Vec<_>>();
-                        if !joints.is_empty() {
-                            self.animated_draws.push((entity, joints));
-                        }
-                    }
-                    shared
-                        .0
-                        .lock()
-                        .unwrap()
-                        .expected
-                        .insert(MainEntity::from(entity));
-                }
-            }
         }
-
-        self.ready = true;
-        commands.entity(root).insert(Visibility::Inherited);
+        let mut report = shared.0.lock().unwrap();
+        instance.bind_materials(commands, &self.materials, |mut draw, node, i| {
+            let entity = draw.id();
+            let hidden = self.attached_to.is_none()
+                && self
+                    .art
+                    .hides_material(i, |name| record.preview.hidden_geometry.contains(name));
+            draw.insert((
+                crate::draw_order::DrawOrder(
+                    crate::draw_order::Layer::Scene(scene.materials[i].draw_order),
+                    0,
+                    0,
+                ),
+                if hidden {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                },
+            ));
+            if !hidden {
+                if !animated.is_empty() {
+                    let joints = instance
+                        .data
+                        .bone_chain(&instance.data.nodes[node])
+                        .filter(|joint| animated.contains(joint))
+                        .collect::<Vec<_>>();
+                    if !joints.is_empty() {
+                        self.animated_draws.push((entity, joints));
+                    }
+                }
+                report.expected.insert(MainEntity::from(entity));
+            }
+        });
+        if part == 0 {
+            commands.entity(root).insert(instance);
+        }
         Ok(())
     }
 }
@@ -876,22 +841,18 @@ fn animate(
             .parts
             .iter()
             .enumerate()
-            .filter(|(_, part)| part.ready)
+            .filter(|(_, part)| part.root.is_some())
         {
             for (index, handle) in part.materials.iter().enumerate() {
                 let surface = &mut surfaces
                     .get_mut(handle)
                     .context("prepared preview material is missing")?;
                 surface.field_light = preview_light(translation);
-                let material = &part.spec.scene.materials[index];
-                surface.tint.w = f32::from(preview.opacity) / 255.
-                    * part
-                        .spec
-                        .scene
-                        .outline_color_for(material)
-                        .map_or(1., |c| f32::from(c[3]) / 255.);
+                let material = &part.art.spec.materials[index];
+                surface.tint.w =
+                    f32::from(preview.opacity) / 255. * part.art.outline_tint(material).w;
                 // Keep cutouts sharp once the preview has finished fading in.
-                surface.blend = if part.spec.additive {
+                surface.blend = if part.additive {
                     Some(Blend::Additive)
                 } else {
                     crate::materials::scene_blend(
@@ -995,25 +956,16 @@ mod tests {
 
     pub(super) fn part(spec: PreviewPart, binding: Binding) -> Part {
         Part {
-            art: crate::model_asset::Part {
-                spec: spec.scene.clone(),
-                has_eye_material: false,
-                gltf: Default::default(),
-                layout: None,
-                scene: Default::default(),
-                motions: vec![],
-                materials: vec![],
-            },
-            spec,
+            art: crate::model_asset::Part::fixture(spec.scene),
+            attached_to: spec.attached_to,
+            additive: spec.additive,
             textures: vec![],
             toon: None,
             root: None,
             materials: vec![],
             clip: None,
             binding,
-            bones: Default::default(),
             animated_draws: Vec::new(),
-            ready: true,
         }
     }
 
@@ -1176,7 +1128,7 @@ mod tests {
                 );
             }
             for attached in [false, true] {
-                part.spec.attached_to = attached.then(|| "hand".into());
+                part.attached_to = attached.then(|| "hand".into());
                 let root =
                     part.sample_pose(&preview, &prepared, &Default::default(), 0, &mut poses)?;
                 assert_eq!(poses[0].global().translation(), Vec3::X * expected);

@@ -1,10 +1,93 @@
 //! Serialize native contact-time inputs for the shared independent Python envelope.
+use super::Observation;
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{
     Activity, Affinity, DamageKind, GuardResult, HitElement, HitResult, Power, ProtectionMode,
     Side, conditions::Condition, contact_observation::ContactObservation,
 };
 use serde_json::{Value, json};
+
+/// Keep the independently recorded total envelope and both branches. Ordinary
+/// trace comparisons allow fractional limits. Projectile witnesses require
+/// nonnegative integer limits and permit a missing critical branch.
+#[derive(Clone, Copy)]
+pub(super) struct Bounds<T> {
+    total: [T; 2],
+    ordinary: [T; 2],
+    critical: Option<[T; 2]>,
+}
+
+impl<T: serde::de::DeserializeOwned + Copy + Default + PartialOrd + std::fmt::Debug> Bounds<T> {
+    fn parse(hit: &Value, valid: impl Fn(T) -> bool) -> Result<Self> {
+        let range = |value: &Value| -> Result<[T; 2]> {
+            let [lo, hi] = <[T; 2] as serde::Deserialize>::deserialize(value)?;
+            ensure!(
+                valid(lo) && valid(hi) && lo <= hi,
+                "invalid damage bounds {lo:?}..={hi:?}"
+            );
+            Ok([lo, hi])
+        };
+        let branches = &hit["damage_branches"];
+        let critical = &branches["critical"];
+        Ok(Self {
+            total: range(&hit["damage_range"])?,
+            ordinary: range(&branches["ordinary"])?,
+            critical: (!critical.is_null()).then(|| range(critical)).transpose()?,
+        })
+    }
+
+    /// An overlapping pair does not identify which branch the source took.
+    pub fn infer(self, amount: T, protected: bool) -> Result<Option<bool>> {
+        let zero = T::default();
+        if protected {
+            ensure!(
+                self.total == [zero; 2] && self.ordinary == [zero; 2] && self.critical.is_none(),
+                "protected contact lacks exact zero damage bounds"
+            );
+        }
+        let contains = |[lo, hi]: [T; 2]| (lo..=hi).contains(&amount);
+        ensure!(
+            contains(self.total) && (amount > zero || protected && amount == zero),
+            "contact damage {amount:?} outside {:?}",
+            self.total
+        );
+        let ordinary = contains(self.ordinary);
+        let critical = self.critical.is_some_and(contains);
+        ensure!(
+            ordinary || critical,
+            "damage {amount:?} matches neither branch"
+        );
+        Ok((ordinary != critical).then_some(critical))
+    }
+}
+
+impl Bounds<f64> {
+    pub fn observe(hit: &Value) -> Result<Self> {
+        hit["damage_branches"].required("critical")?;
+        Self::parse(hit, f64::is_finite)
+    }
+}
+
+pub(super) fn validate_projectile(hit: &Value) -> Result<()> {
+    let damage = hit
+        .signed("hp_change")?
+        .checked_neg()
+        .context("invalid contact HP change")?;
+    let protected = matches!(
+        hit["protection"].as_str(),
+        Some("recovery" | "down_window_closed")
+    );
+    let inferred = Bounds::parse(hit, |value| value >= 0)?.infer(damage, protected)?;
+    let observed = &hit["critical"];
+    ensure!(
+        match inferred {
+            Some(critical) => observed == critical,
+            None => observed.is_null() || observed.is_boolean(),
+        },
+        "projectile damage disagrees with its independent branch"
+    );
+    Ok(())
+}
 
 fn forced_reaction_keeps_damage(
     forced: bool,

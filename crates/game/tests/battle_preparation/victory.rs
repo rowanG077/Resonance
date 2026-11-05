@@ -15,14 +15,8 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
     let characters = Character::ALL;
     let mut owners = Vec::new();
     for character in characters {
-        let owner =
-            native_key::<resonance_content::characters::Entry>(&metadata, character as u32)?;
-        let costume = owned_key::<resonance_content::costumes::Entry>(
-            &metadata,
-            "bindings/costumes.jsonc",
-            &owner,
-            0,
-        )?;
+        let owner = native_key(&metadata, character as u32)?;
+        let costume = owned_key::<resonance_content::costumes::Entry>(&metadata, &owner, 0)?;
         let model = library
             .catalogue::<resonance_content::costumes::Entry>()?
             .get(&costume)?
@@ -72,14 +66,7 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             enemy.side = Side::Enemy;
             enemy.hp = 0;
             enemy.availability = ActorAvailability::Dead;
-            let prepared = resonance_battle::PreparedBattle::new(
-                vec![
-                    (member.actor.clone(), Default::default()),
-                    (enemy, Default::default()),
-                ],
-                Default::default(),
-                1,
-            )?;
+            let prepared = stage([member.actor.clone(), enemy])?;
             let actor = prepared.actor_ids().next().unwrap();
             let mut live = prepared.finish()?;
             let mut models = resonance_battle::Models::new(

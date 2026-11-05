@@ -6,7 +6,7 @@ use resonance_content::{
     music::Definition as Music,
 };
 use symphonia_constants::BattleMusicSelection;
-use symphonia_script_vm::NativeValue;
+use symphonia_script::vm::NativeValue;
 
 impl NativeHost<'_> {
     pub(super) fn request_enemy_battle(
@@ -43,8 +43,7 @@ impl NativeHost<'_> {
         let request = self
             .world
             .request_symbol_battle(self.resources, symbol, setup)?;
-        *self.wait = Some(Wait::Battle(request.operation));
-        Ok(NativeResult::Suspend)
+        self.suspend(Wait::Battle(request.operation))
     }
 
     pub(super) fn request_battle(
@@ -83,7 +82,6 @@ impl NativeHost<'_> {
             music,
         };
         let request = self.world.request_battle(setup)?;
-        *self.wait = Some(Wait::Battle(request.operation));
-        Ok(NativeResult::Suspend)
+        self.suspend(Wait::Battle(request.operation))
     }
 }

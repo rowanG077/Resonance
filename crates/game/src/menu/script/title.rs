@@ -82,12 +82,6 @@ impl TitleController {
     }
 }
 
-const SAMPLE: Type = record! {
-    "game::title::Sample",
-    tick, has_saves: Bool, sound_test: Bool, replay: Bool, reveal_requested: Bool,
-    reveal: Bool, up: Bool, down: Bool, accept: Bool,
-};
-
 const DESTINATION: Type = variants! {
     "game::title::Destination",
     NewGame = 1, Load = 2, Customize = 3,
@@ -107,22 +101,20 @@ impl Host<'_> {
 }
 
 menu_api! {
-    title::sample() -> SAMPLE => |h, _| {
+    title::sample() => |h| {
         let s = h.title_sample()?;
         let input = s.input.unwrap_or_default();
-        Ok(NativeResult::Values(vec![
-            s.session.tick.min(i32::MAX as u32) as i32,
-            s.session.has_saves.into(),
-            s.session.sound_test.into(),
-            s.session.replay.into(),
-            s.session.reveal_requested.into(),
-            input.reveal.into(),
-            input.up.into(),
-            input.down.into(),
-            input.accept.into(),
-        ]))
+    } -> Sample {
+        tick = s.session.tick.min(i32::MAX as u32) as i32,
+        has_saves: Bool = s.session.has_saves,
+        sound_test: Bool = s.session.sound_test,
+        replay: Bool = s.session.replay,
+        reveal_requested: Bool = s.session.reveal_requested,
+        reveal: Bool = input.reveal,
+        up: Bool = input.up, down: Bool = input.down,
+        accept: Bool = input.accept,
     };
-    title::launch(destination: DESTINATION) => |h, a| {
+    title::launch(destination: DESTINATION) => |h| {
         h.require_writable()?;
         let s = h.title_sample()?;
         if s.input.is_none() {
@@ -131,7 +123,7 @@ menu_api! {
         if s.destination.is_some() {
             return Err("only one title launch is allowed per tick".into());
         }
-        s.destination = Some(match a[0] {
+        s.destination = Some(match destination {
             1 => TitleAction::NewGame,
             2 => TitleAction::Load,
             3 => TitleAction::Customize,

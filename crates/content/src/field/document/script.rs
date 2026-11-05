@@ -7,8 +7,7 @@ use crate::{
     resources::{Key, Resource},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Animation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<AnimationBinding>,
@@ -17,19 +16,7 @@ pub struct Animation {
     pub scenery: BTreeMap<ScenerySection, SceneryMotion>,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i32)]
 pub enum ScenerySection {
     Main = ActorSelector::MainScenery.raw(),
@@ -38,7 +25,7 @@ pub enum ScenerySection {
     Fourth = ActorSelector::FourthScenery.raw(),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct SceneryMotion {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
@@ -47,9 +34,7 @@ pub struct SceneryMotion {
 }
 
 impl Resource for Animation {
-    const FAMILY: &'static str = "animation";
-    const ROOT: &'static str = "animations";
-    const ENTRY: &'static str = "animation.jsonc";
+    resource_paths!("animation", "animations");
 
     fn validate(&self) -> Result<()> {
         for motion in self
@@ -64,16 +49,13 @@ impl Resource for Animation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Camera {
     #[asset_schema(as = "crate::media::links::CameraFile")]
     pub motion: String,
 }
 impl Resource for Camera {
-    const FAMILY: &'static str = "camera";
-    const ROOT: &'static str = "cameras";
-    const ENTRY: &'static str = "camera.jsonc";
+    resource_paths!("camera", "cameras");
 
     fn validate(&self) -> Result<()> {
         validate_path(&self.motion)
@@ -82,9 +64,7 @@ impl Resource for Camera {
 
 pub type Overlay = crate::effect::OverlayArt;
 impl Resource for Overlay {
-    const FAMILY: &'static str = "overlay";
-    const ROOT: &'static str = "overlays";
-    const ENTRY: &'static str = "overlay.jsonc";
+    resource_paths!("overlay", "overlays");
 
     fn validate(&self) -> Result<()> {
         Overlay::validate(self)?;

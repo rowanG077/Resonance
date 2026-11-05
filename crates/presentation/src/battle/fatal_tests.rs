@@ -25,21 +25,21 @@ impl Iterator for SharedAudio {
         self.0.lock().unwrap().next_output_sample()
     }
 }
-impl resonance_playback::Source for SharedAudio {
-    fn channels(&self) -> resonance_playback::ChannelCount {
+impl resonance_audio::playback::Source for SharedAudio {
+    fn channels(&self) -> resonance_audio::playback::ChannelCount {
         2.try_into().unwrap()
     }
-    fn sample_rate(&self) -> resonance_playback::SampleRate {
-        resonance_playback::SOURCE_RATE.try_into().unwrap()
+    fn sample_rate(&self) -> resonance_audio::playback::SampleRate {
+        resonance_audio::playback::SOURCE_RATE.try_into().unwrap()
     }
 }
 
 struct Fixture {
     app: App,
     audio: Weak<Mutex<validation::Playback>>,
-    mixer: resonance_playback::Offline,
+    mixer: resonance_audio::playback::Offline,
     audio_entity: Entity,
-    audio_handle: resonance_playback::Handle,
+    audio_handle: resonance_audio::playback::Handle,
     title_root: Entity,
     request: Request,
     saved: FieldCheckpoint,
@@ -52,10 +52,11 @@ struct Fixture {
 }
 
 fn scene_mut(world: &mut World) -> &mut Scene {
-    let Phase::Scene(scene) = &mut world.resource_mut::<Owner>().into_inner().phase else {
-        panic!("fixture has no battle scene");
-    };
-    scene
+    world
+        .resource_mut::<Owner>()
+        .into_inner()
+        .scene_mut()
+        .expect("fixture has no battle scene")
 }
 
 impl Fixture {
@@ -234,7 +235,7 @@ impl Fixture {
         // retain only a weak reference, so despawning its Sink releases it.
         let source = Arc::new(Mutex::new(audio));
         let audio = Arc::downgrade(&source);
-        let (control, mixer) = resonance_playback::Offline::new();
+        let (control, mixer) = resonance_audio::playback::Offline::new();
         let audio_handle = control.play(false, move || Ok(Box::new(SharedAudio(source))))?;
         let audio_entity = app
             .world_mut()
@@ -596,9 +597,7 @@ impl Fixture {
             world.run_schedule(PreUpdate);
             let tick = world.resource::<crate::Clock>().0.tick();
             let mut owner = world.remove_resource::<Owner>().unwrap();
-            let Phase::Scene(scene) = &mut owner.phase else {
-                anyhow::bail!("battle scene missing");
-            };
+            let scene = owner.scene_mut().context("battle scene missing")?;
             let mut queue = bevy::ecs::world::CommandQueue::default();
             scene
                 .hud
@@ -875,7 +874,7 @@ fn check_recorder(example: &str) -> Result<()> {
             let world = fixture.app.world();
             let controls = world.resource::<Controls>();
             assert!(!controls.paused && !controls.skipping);
-            assert_eq!(controls.speed, resonance_playback::Speed::Normal);
+            assert_eq!(controls.speed, resonance_audio::playback::Speed::Normal);
             assert!(!world.resource::<Time<Virtual>>().is_paused());
             let host = world.resource::<HostInput>();
             assert!(!host.slow_motion);
@@ -904,7 +903,7 @@ fn check_recorder(example: &str) -> Result<()> {
         assert!(!world.resource::<HostInput>().slow_motion);
         assert_eq!(
             world.resource::<Controls>().speed,
-            resonance_playback::Speed::Normal
+            resonance_audio::playback::Speed::Normal
         );
     }
     // Once capture ends the same host handler can pause and resume.

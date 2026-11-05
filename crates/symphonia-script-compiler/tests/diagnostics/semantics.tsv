@@ -1,0 +1,10 @@
+requires await	script field; use game; task main() { game::wait(1ticks); }
+inside a task	script field; use game; fn main() { await game::wait(1ticks); }
+mutable local	script field; fn main() { let value = 1; value = 2; }
+expected	script field; fn main() { let x: f32 = 1; }
+operator	script field; fn main() { let x = true + false; }
+recursive	script field; fn main() { main(); }
+every path	script field; fn main() -> i32 { if true { return 1; } }
+exhaustive	script field; enum E { A, B } fn main() { match E::A { E::A => {}, } }
+inside a task	script field; fn main() { spawn child(); } task child() {}
+ASCII	script field; fn main() { let 日本 = 1; }

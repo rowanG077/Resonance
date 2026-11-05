@@ -5,7 +5,7 @@ use serde_json::Value;
 mod tests;
 
 /// This fixed support document owns menu-wide captions, not gameplay rows.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Presentation {
     pub labels: Value,

@@ -1,5 +1,7 @@
-use super::{ItemKey, Member};
-use resonance_content::menu_data::{Element, ExStat, ExStatBonus, MenuData, MenuItems, TpDiscount};
+use super::{BASE_STAT_LIMITS, ItemKey, Member};
+use resonance_content::menu_data::{
+    Element, ExSkillData, ExStat, ExStatBonus, MenuData, MenuItems, TpDiscount,
+};
 
 pub(super) fn recover(current: &mut u16, maximum: u16, percent: u16) -> bool {
     let previous = *current;
@@ -44,11 +46,8 @@ impl Member {
             let gain = u32::from(growth.base)
                 + random() % (u32::from(growth.random) + 1)
                 + u32::from(title_growth.map_or(growth.title_bonus, |title| title[index]));
-            self.base_stats[index] = (u32::from(self.base_stats[index]) + gain).min(match index {
-                0 => 9999,
-                1 => 999,
-                _ => 32767,
-            }) as u16;
+            let cap = u32::from(BASE_STAT_LIMITS[index]);
+            self.base_stats[index] = (u32::from(self.base_stats[index]) + gain).min(cap) as u16;
         }
     }
 
@@ -95,23 +94,18 @@ impl Member {
             .filter_map(|slot| self.equipment[slot].as_ref())
             .flat_map(|key| data.items[key].properties.descriptions.iter())
             .collect();
-        let suppressed = captions
-            .iter()
-            .map(|id| {
-                data.status
-                    .equipment_effects
-                    .get(*id)
-                    .context("missing selected equipment caption rules")
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut suppressed = std::collections::BTreeSet::new();
+        for caption in &captions {
+            let rule = data
+                .status
+                .equipment_effects
+                .get(*caption)
+                .context("missing selected equipment caption rules")?;
+            suppressed.extend(&rule.suppresses);
+        }
         Ok(captions
-            .iter()
-            .copied()
-            .filter(|id| {
-                !suppressed
-                    .iter()
-                    .any(|rule| rule.suppresses.iter().any(|other| other == *id))
-            })
+            .into_iter()
+            .filter(|id| !suppressed.contains(id))
             .collect())
     }
 
@@ -138,15 +132,13 @@ impl Member {
         self.vitals_with_rules(self.rules.as_deref())
     }
     pub(super) fn vitals_with_rules(&self, data: Option<&MenuData>) -> [u16; 2] {
-        self.vitals_with_parts(
-            data.map(|data| &data.items),
-            data.map(|data| &data.ex_skills),
-        )
+        let s = self.derive_stats::<false>(data.map(|d| (&d.items, &d.ex_skills)));
+        [s.hp, s.tp]
     }
     pub fn maximum_vitals_for(
         &self,
         items: &MenuItems,
-        ex: &resonance_content::menu_data::ExSkillData,
+        ex: &ExSkillData,
     ) -> anyhow::Result<[u16; 2]> {
         anyhow::ensure!(
             self.equipment
@@ -157,38 +149,21 @@ impl Member {
             self.character
         );
         self.validate_ex(Some(ex))?;
-        Ok(self.vitals_with_parts(Some(items), Some(ex)))
+        let s = self.derive_stats::<false>(Some((items, ex)));
+        Ok([s.hp, s.tp])
     }
-    fn vitals_with_parts(
-        &self,
-        items: Option<&MenuItems>,
-        ex: Option<&resonance_content::menu_data::ExSkillData>,
-    ) -> [u16; 2] {
-        let mut vitals = [self.base_stats[0].min(9999), self.base_stats[1].min(999)];
-        let gear = items.into_iter().flat_map(|items| {
-            self.equipment
-                .iter()
-                .flatten()
-                .flat_map(move |key| &items[key].properties.stat_bonuses)
-        });
-        for bonus in gear.chain(self.ex_bonuses(ex)) {
-            let index = match bonus.stat {
-                ExStat::MaxHp => 0,
-                ExStat::MaxTp => 1,
-                _ => continue,
-            };
-            let amount = (u32::from(self.base_stats[index]) * u32::from(bonus.percent) + 50) / 100;
-            vitals[index] =
-                (u32::from(vitals[index]) + amount).min(if index == 0 { 9999 } else { 999 }) as u16;
-        }
-        vitals
-    }
+
     pub fn stats(&self, data: &MenuData) -> Stats {
-        let [_, _, strength, defense, intelligence, evasion, accuracy] = self.base_stats;
-        let [hp, tp] = self.vitals_with_rules(Some(data));
+        self.derive_stats::<true>(Some((&data.items, &data.ex_skills)))
+    }
+
+    /// Apply each item's flat stats, then its bonuses, then equipped EX bonuses.
+    /// The vitals-only path skips combat stats without a second gear traversal.
+    fn derive_stats<const COMBAT: bool>(&self, rules: Option<(&MenuItems, &ExSkillData)>) -> Stats {
+        let [hp, tp, strength, defense, intelligence, evasion, accuracy] = self.base_stats;
         let mut stats = Stats {
-            hp,
-            tp,
+            hp: hp.min(BASE_STAT_LIMITS[0]),
+            tp: tp.min(BASE_STAT_LIMITS[1]),
             strength: (strength / 10).min(3000),
             slash: (strength / 10).min(3000),
             thrust: (strength / 10).min(3000),
@@ -198,59 +173,56 @@ impl Member {
             evasion: (evasion / 10).min(999),
             luck: u16::from(self.luck),
         };
-        let add = |stat: &mut u16, bonus: i64, cap| {
-            *stat = (i64::from(*stat) + bonus).clamp(0, cap) as u16
+        let add = |value: &mut u16, delta: i32, cap: i32| {
+            *value = (i32::from(*value) + delta).clamp(0, cap) as u16
         };
-        // Percent equipment bonuses are rounded from the base statistic, before
-        // adding them to the derived value. Each accessory applies independently.
-        let percent = |stat: &mut u16, base: u16, percentage: u16, divisor: u32, cap| {
-            add(
-                stat,
-                (i64::from(base) * i64::from(percentage) + i64::from(divisor / 2))
-                    / i64::from(divisor),
-                cap,
-            );
-        };
-        let apply_bonus = |stats: &mut Stats, bonus: &ExStatBonus| {
-            let (target, base, cap) = match bonus.stat {
-                ExStat::Strength => {
-                    for value in [&mut stats.strength, &mut stats.slash, &mut stats.thrust] {
-                        percent(value, strength, bonus.percent.into(), 1000, 3000);
-                    }
-                    return;
-                }
-                ExStat::Defense => (&mut stats.defense, defense, 3000),
-                ExStat::Accuracy => (&mut stats.accuracy, accuracy, 999),
-                ExStat::Evasion => (&mut stats.evasion, evasion, 999),
-                ExStat::Luck => (&mut stats.luck, u16::from(self.luck) * 10, 999),
-                ExStat::Intelligence => (&mut stats.intelligence, intelligence, 999),
-                ExStat::MaxHp | ExStat::MaxTp => return,
+        // Bonuses round independently from the base. Combat stats are stored in tenths.
+        let bonus = |s: &mut Stats, b: &ExStatBonus| {
+            let (target, base, cap, divisor) = match b.stat {
+                ExStat::MaxHp => (&mut s.hp, hp, 9999, 100),
+                ExStat::MaxTp => (&mut s.tp, tp, 999, 100),
+                _ if !COMBAT => return,
+                ExStat::Strength => (&mut s.strength, strength, 3000, 1000),
+                ExStat::Defense => (&mut s.defense, defense, 3000, 1000),
+                ExStat::Accuracy => (&mut s.accuracy, accuracy, 999, 1000),
+                ExStat::Evasion => (&mut s.evasion, evasion, 999, 1000),
+                ExStat::Luck => (&mut s.luck, u16::from(self.luck) * 10, 999, 1000),
+                ExStat::Intelligence => (&mut s.intelligence, intelligence, 999, 1000),
             };
-            percent(target, base, bonus.percent.into(), 1000, cap);
+            let delta = (i32::from(base) * i32::from(b.percent) + divisor / 2) / divisor;
+            add(target, delta, cap);
+            if b.stat == ExStat::Strength {
+                add(&mut s.slash, delta, cap);
+                add(&mut s.thrust, delta, cap);
+            }
         };
-        for id in self.equipment.iter().flatten() {
-            let [
-                slash,
-                thrust,
-                defense_bonus,
-                intelligence,
-                accuracy,
-                evasion,
-                luck,
-            ] = data.items[id].equipment_stats;
-            add(&mut stats.slash, slash.into(), 3000);
-            add(&mut stats.thrust, thrust.into(), 3000);
-            add(&mut stats.defense, defense_bonus.into(), 3000);
-            add(&mut stats.intelligence, intelligence.into(), 999);
-            add(&mut stats.accuracy, accuracy.into(), 999);
-            add(&mut stats.evasion, evasion.into(), 999);
-            add(&mut stats.luck, luck.into(), 999);
-            for bonus in &data.items[id].properties.stat_bonuses {
-                apply_bonus(&mut stats, bonus);
+        if let Some((items, _)) = rules {
+            for id in self.equipment.iter().flatten() {
+                let item = &items[id];
+                if COMBAT {
+                    let targets = [
+                        &mut stats.slash,
+                        &mut stats.thrust,
+                        &mut stats.defense,
+                        &mut stats.intelligence,
+                        &mut stats.accuracy,
+                        &mut stats.evasion,
+                        &mut stats.luck,
+                    ];
+                    let caps = [3000, 3000, 3000, 999, 999, 999, 999];
+                    for ((stat, cap), delta) in
+                        targets.into_iter().zip(caps).zip(item.equipment_stats)
+                    {
+                        add(stat, i32::from(delta), cap);
+                    }
+                }
+                for b in &item.properties.stat_bonuses {
+                    bonus(&mut stats, b);
+                }
             }
         }
-        for bonus in self.ex_bonuses(Some(&data.ex_skills)) {
-            apply_bonus(&mut stats, bonus);
+        for b in self.ex_bonuses(rules.map(|(_, ex)| ex)) {
+            bonus(&mut stats, b);
         }
         stats
     }

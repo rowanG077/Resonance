@@ -6,7 +6,6 @@ use resonance_content::skit::{
 };
 use resonance_events::input::Button;
 use symphonia_constants::GlobalId;
-use symphonia_script::scenario::known_global_address;
 #[cfg(test)]
 mod availability_tests;
 mod conditions;
@@ -37,6 +36,16 @@ pub(crate) struct Skits {
     text_opacity: u8,
     visible: bool,
 }
+pub(crate) fn clear_finished_request(world: &mut resonance_events::GameWorld) {
+    if world
+        .skit_request
+        .as_ref()
+        .is_some_and(|request| !request.operation.is_pending())
+    {
+        world.skit_request = None;
+    }
+}
+
 impl Skits {
     pub(crate) fn change_language(&mut self, data: Option<Arc<SkitCatalog>>) {
         self.data = data;
@@ -76,6 +85,15 @@ impl Skits {
             text_opacity: self.text_opacity,
             title_visible: true,
         })
+    }
+
+    pub(crate) fn prompt_for(&self, world: &resonance_events::GameWorld) -> Option<SkitPrompt<'_>> {
+        let mut prompt = self.prompt()?;
+        prompt.title_visible = world
+            .party
+            .as_ref()
+            .is_none_or(|party| party.settings.preferences.skit_notifications);
+        Some(prompt)
     }
 
     /// Consume the notification once its skit request has been queued.
@@ -138,14 +156,9 @@ impl Skits {
             self.opacity = 0;
             return Ok(());
         };
-        let story = events.memory().read(
-            known_global_address(GlobalId::Story),
-            symphonia_script::Width::S32,
-        )?;
-        let side = events.memory().read(
-            known_global_address(GlobalId::WorldMusicBank),
-            symphonia_script::Width::S32,
-        )?;
+        let story = resonance_events::script_global(events.memory(), GlobalId::Story.into())?;
+        let side =
+            resonance_events::script_global(events.memory(), GlobalId::WorldMusicBank.into())?;
         let context = conditions::Context {
             events,
             party,
@@ -243,13 +256,7 @@ impl FieldSession {
                 confirm: input.pressed(Button::Accept),
                 skip_dialogue: input.skip_dialogue,
                 cancel: input.pressed(Button::Cancel),
-                direction: if input.direction[1] > 0.5 {
-                    -1
-                } else if input.direction[1] < -0.5 {
-                    1
-                } else {
-                    0
-                },
+                direction: -stick_axis(input.direction[1]),
                 accelerate: input.held_buttons.contains(Button::Accept) || input.skip_dialogue,
                 skip: input.pressed(Button::Menu) || input.pressed(Button::Start),
             },
@@ -264,7 +271,13 @@ impl FieldSession {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use resonance_content::skit::document::{Availability, Condition, Definition, Key};
+    use crate::menu_fixture;
+    use resonance_content::{
+        session::SessionData,
+        skit::document::{Availability, Condition, Definition, Key},
+    };
+    use resonance_events::party::Party;
+    use std::sync::LazyLock;
 
     pub(super) fn open(skits: &mut Skits) -> Option<Key> {
         let mut world = resonance_events::GameWorld::default();
@@ -286,31 +299,19 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn events() -> EventRuntime {
-        let names = [
+        const NAMES: [&str; 9] = [
             "lloyd", "colette", "genis", "raine", "sheena", "zelos", "presea", "regal", "kratos",
         ];
-        let members = names.map(character);
-        let characters = names.into_iter().map(|name| (character(name).as_str().to_owned(), serde_json::json!({
-            "costume":format!("costumes/{name}/default"),"title":format!("titles/{name}/default"),"titles":[],
-            "cooking":{},"ex_skills":[null,null,null,null],"ex_gems":[0,0,0,0],
-            "compound_ex_skills":[],"recent_compound_ex_skills":[],
-            "level":1,"experience":0,"affinity":0,"base_stats":[100,20,30,40,50,60,70],
-            "luck":10,"overlimit":0,"equipment":[null,null,null,null,null,null],"techniques":[],
-            "allowed_techniques":[],"shortcuts":[null,null,null,null],"level_techniques":{},
-            "growth":vec![serde_json::json!({"base":1,"random":0,"title_bonus":0});7]
-        }))).collect::<BTreeMap<_,_>>();
-        let data = serde_json::from_value(serde_json::json!({
-            "version":1,"experience":[0,0,10],"items":{},"characters":characters,
-            "initial":{"start_field":field(10),"start_position":[0,0,0],"start_heading":0,
-                "new_game_plus_field":field(10),
-                "members":members,"formation":[character("lloyd")],
-                "leader":character("lloyd"),"chef":character("lloyd")}
-        }))
-        .unwrap();
-        let program = Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap();
-        let mut events = EventRuntime::new(Arc::new(program), Arc::default()).unwrap();
-        events.world.party =
-            Some(resonance_events::party::Party::new(&data, Default::default()).unwrap());
+        static PARTY: LazyLock<Party> = LazyLock::new(|| {
+            let roster = |id| character(NAMES[usize::from(id) - 1]);
+            let (_root, library) = menu_fixture::library_with_roster(roster, |_| Ok(())).unwrap();
+            let files = menu_fixture::files(&library).unwrap();
+            let data = SessionData::load(&files).unwrap();
+            Party::new(&data, Default::default()).unwrap()
+        });
+        let mut events =
+            EventRuntime::new(crate::field::tests::empty_program(), Arc::default()).unwrap();
+        events.world.party = Some(PARTY.clone());
         events.world.input_enabled = true;
         events
     }
@@ -322,29 +323,45 @@ pub(crate) mod tests {
             ..Default::default()
         }
     }
-    fn catalog(id: u16, condition: Condition) -> Arc<SkitCatalog> {
-        Arc::new(from_definitions(vec![(
+    fn definition(trigger: SkitTrigger, condition: Condition) -> Definition {
+        Definition {
+            title: "Test skit".into(),
+            script: "scripts/test/scenario.sym".into(),
+            allow_skip: true,
+            order: 0,
+            replay_order: None,
+            media: Default::default(),
+            notification: Some(Availability {
+                story: None,
+                party: vec![],
+                trigger,
+                location: Location::Anywhere,
+                condition,
+            }),
+        }
+    }
+
+    fn prompts(id: u16, definition: Definition) -> Skits {
+        Skits::new(Some(Arc::new(from_definitions(vec![(
             skit(id),
-            Definition {
-                title: "Test skit".into(),
-                script: "scripts/test/scenario.sym".into(),
-                allow_skip: true,
-                order: 0,
-                replay_order: None,
-                media: Default::default(),
-                notification: Some(Availability {
-                    story: None,
-                    party: vec![],
-                    trigger: if id < 600 {
-                        SkitTrigger::Entry
-                    } else {
-                        SkitTrigger::Exploration
-                    },
-                    location: Location::Anywhere,
-                    condition,
-                }),
-            },
-        )]))
+            definition,
+        )]))))
+    }
+
+    fn matches(events: &EventRuntime, rule: &Condition) -> bool {
+        conditions::Context {
+            events,
+            party: events.world.party.as_ref().unwrap(),
+            field: Some(&field(10)),
+            exploration_ticks: 0,
+            overworld: None,
+        }
+        .matches(rule)
+        .unwrap()
+    }
+
+    fn party(events: &mut EventRuntime) -> &mut Party {
+        events.world.party.as_mut().unwrap()
     }
 
     #[test]
@@ -361,18 +378,15 @@ pub(crate) mod tests {
             (true, true, "raine", false),
             (true, false, "sheena", false),
         ] {
-            let cooking = &mut events.world.party.as_mut().unwrap().cooking;
+            let cooking = &mut party(&mut events).cooking;
             cooking.full = full;
             cooking.last_success = success;
             cooking.chef = character(chef);
-            let context = conditions::Context {
-                events: &events,
-                party: events.world.party.as_ref().unwrap(),
-                field: Some(&field(10)),
-                exploration_ticks: 0,
-                overworld: None,
-            };
-            assert_eq!(context.matches(&rule).unwrap(), expected);
+            assert_eq!(
+                matches(&events, &rule),
+                expected,
+                "full={full}, success={success}, chef={chef}"
+            );
         }
     }
 
@@ -386,34 +400,16 @@ pub(crate) mod tests {
             (Poison::Severe, false),
             (Poison::Both, true),
         ] {
-            events.world.party.as_mut().unwrap().members[0]
-                .ailments
-                .poison = poison;
-            let party = events.world.party.as_ref().unwrap();
-            let context = conditions::Context {
-                events: &events,
-                party,
-                field: Some(&field(10)),
-                exploration_ticks: 0,
-                overworld: None,
-            };
-            assert_eq!(
-                context
-                    .matches(&Condition::MildPoison(character("lloyd")))
-                    .unwrap(),
-                expected
-            );
-            assert!(
-                !context
-                    .matches(&Condition::MildPoison(character("colette")))
-                    .unwrap()
-            );
+            party(&mut events).members[0].ailments.poison = poison;
+            let poisoned = |name| matches(&events, &Condition::MildPoison(character(name)));
+            assert_eq!(poisoned("lloyd"), expected, "poison={poison:?}");
+            assert!(!poisoned("colette"));
         }
     }
 
     #[test]
     fn opening_a_prompt_consumes_only_the_transient_notice() {
-        let mut skits = Skits::new(Some(catalog(600, Condition::None)));
+        let mut skits = prompts(600, definition(SkitTrigger::Exploration, Condition::None));
         skits.control_ticks = REFRESH_TICKS - 1;
         skits.step(&events(), Some(&field(10)), true, None).unwrap();
         let mut world = resonance_events::GameWorld::default();
@@ -430,25 +426,14 @@ pub(crate) mod tests {
     #[test]
     fn authored_trigger_order_and_named_party_requirements_control_prompts() {
         let mut events = events();
-        events.world.party.as_mut().unwrap().formation = vec![character("lloyd")];
-        let data = catalog(700, Condition::None);
-        let mut definition = data.definitions.get(&skit(700)).unwrap().clone();
-        definition.notification.as_mut().unwrap().trigger = SkitTrigger::Entry;
+        party(&mut events).formation = vec![character("lloyd")];
+        let mut definition = definition(SkitTrigger::Entry, Condition::None);
         definition.notification.as_mut().unwrap().party =
             vec![character("lloyd"), character("colette")];
-        let mut skits = Skits::new(Some(Arc::new(from_definitions(vec![(
-            skit(700),
-            definition.clone(),
-        )]))));
+        let mut skits = prompts(700, definition.clone());
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert!(skits.prompt().is_none());
-        events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .formation
-            .push(character("colette"));
+        party(&mut events).formation.push(character("colette"));
         skits = skits.next_field();
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert_eq!(open(&mut skits), Some(skit(700)));
@@ -462,7 +447,7 @@ pub(crate) mod tests {
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert_eq!(open(&mut skits), Some(skit(7)));
         later.notification.as_mut().unwrap().trigger = SkitTrigger::Exploration;
-        skits = Skits::new(Some(Arc::new(from_definitions(vec![(skit(7), later)]))));
+        skits = prompts(7, later);
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert!(skits.prompt().is_none());
         skits.control_ticks = REFRESH_TICKS - 1;
@@ -517,28 +502,18 @@ pub(crate) mod tests {
         assert!(!matches(&events, 36000, desert));
         events.set_global(16 + 3, 200).unwrap();
         assert!(matches(&events, 36000, desert));
-        events
+        let genis = events
             .world
             .party
-            .as_mut()
+            .as_ref()
             .unwrap()
-            .members
-            .iter_mut()
-            .find(|member| member.character == character("genis"))
-            .unwrap()
-            .affinity = 10;
+            .member_index(&character("genis"))
+            .unwrap();
+        events.world.party.as_mut().unwrap().members[genis].affinity = 10;
         assert!(!matches(&events, 36000, desert)); // Ties favor Genis over Raine.
-        events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .members
-            .iter_mut()
-            .find(|member| member.character == character("genis"))
-            .unwrap()
-            .affinity = 0;
-        events.world.party.as_mut().unwrap().viewed_skits.clear();
+        let party = events.world.party.as_mut().unwrap();
+        party.members[genis].affinity = 0;
+        party.viewed_skits.clear();
         events.world.event_flags.insert(25);
         assert!(!matches(&events, 36000, desert)); // Event flags are not viewed skits.
         assert!(
@@ -552,42 +527,25 @@ pub(crate) mod tests {
     #[test]
     fn story_prompts_recheck_on_entry_and_timed_prompts_require_free_control() {
         let mut events = events();
-        let mut skits = Skits::new(Some(catalog(
-            7,
-            Condition::Fields(vec![field(10), field(11), field(12)]),
-        )));
+        let fields = || Condition::Fields(vec![field(10), field(11), field(12)]);
+        let mut skits = prompts(7, definition(SkitTrigger::Entry, fields()));
         skits.step(&events, Some(&field(9)), true, None).unwrap();
         assert!(skits.prompt().is_none());
         skits = skits.next_field();
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert_eq!(open(&mut skits), Some(skit(7)));
-        events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .viewed_skits
-            .insert(skit(7));
+        party(&mut events).viewed_skits.insert(skit(7));
         skits = skits.next_field();
         skits.step(&events, Some(&field(10)), true, None).unwrap();
         assert!(skits.prompt().is_none());
 
-        let mut timed = Skits::new(Some(catalog(
-            600,
-            Condition::Fields(vec![field(10), field(11), field(12)]),
-        )));
+        let mut timed = prompts(600, definition(SkitTrigger::Exploration, fields()));
         timed.control_ticks = REFRESH_TICKS - 1;
         timed.step(&events, Some(&field(10)), false, None).unwrap();
         assert!(timed.prompt().is_none());
         timed.step(&events, Some(&field(10)), true, None).unwrap();
         assert_eq!(timed.prompt().unwrap().key, &skit(600));
-        events
-            .world
-            .party
-            .as_mut()
-            .unwrap()
-            .viewed_skits
-            .insert(skit(600));
+        party(&mut events).viewed_skits.insert(skit(600));
         timed.step(&events, Some(&field(10)), true, None).unwrap();
         assert!(timed.prompt().is_none());
     }

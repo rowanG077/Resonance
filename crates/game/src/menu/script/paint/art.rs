@@ -62,27 +62,6 @@ pub fn half_cells(text: &str) -> i32 {
         .sum()
 }
 
-// Keep the script declaration and the canvas decoder on the same Rust tags.
-// Sprite and Button can use the content library's enums directly.
-macro_rules! art_enum {
-    ($id:ident, $decode:ident, enum $ty:ident { $($name:ident),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $ty { $($name),+ }
-        art_enum!($id, $decode, $ty { $($name),+ });
-    };
-    ($id:ident, $decode:ident, $ty:ident { $($name:ident),+ $(,)? }) => {
-        pub(in crate::menu::script) const $id: Type =
-            variants!(concat!("game::paint::", stringify!($ty)), $ty, $($name),+);
-
-        pub fn $decode(tag: i32) -> Result<$ty> {
-            [$($ty::$name),+]
-                .into_iter()
-                .find(|value| *value as i32 == tag)
-                .context(concat!("invalid paint ", stringify!($ty)))
-        }
-    };
-}
-
 const ATLAS_REGION: Type = Type::Array {
     element: &Type::I32,
     len: 4,
@@ -177,14 +156,20 @@ impl Texture {
     }
 }
 
-art_enum!(
-    FONT,
-    font,
-    enum Font {
-        Dialogue,
-        Hud,
-    }
-);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Font {
+    Dialogue,
+    Hud,
+}
+pub(in crate::menu::script) const FONT: Type = variants!("game::paint::Font", Font, Dialogue, Hud);
+
+pub fn font(tag: i32) -> Result<Font> {
+    [Font::Dialogue, Font::Hud]
+        .get(tag as usize)
+        .copied()
+        .context("invalid paint Font")
+}
+
 pub(in crate::menu::script) const WINDOW: Type = variants!(
     "game::paint::WindowStyle",
     Normal = 0,
@@ -276,33 +261,17 @@ pub(in crate::menu::script) fn quad(args: &[i32]) -> Result<super::Draw> {
     })
 }
 
-art_enum!(
-    SPRITE,
-    sprite,
-    Sprite {
-        Buttons,
-        ItemImages,
-        Recipes,
-        CookingStars,
-        ItemTabs,
-        TechRanks,
-        Elements,
-        Items,
-        Portraits,
-        PetrifiedPortraits,
-        ConditionIcons,
-        EquipmentMarkers,
-        StrategyCharacters,
-        Technique,
-        Numbers,
-        Leader,
-        WorldHud,
-        Blackjack,
-        Slots,
-        CasinoPortraits,
-        CasinoLabels,
-    }
-);
+pub(in crate::menu::script) const SPRITE: Type = Type::Enum {
+    name: "game::paint::Sprite",
+    variants: Sprite::SCRIPT_VARIANTS,
+};
+
+pub fn sprite(tag: i32) -> Result<Sprite> {
+    Sprite::ALL
+        .get(tag as usize)
+        .copied()
+        .context("invalid paint Sprite")
+}
 
 pub(in crate::menu::script) const F32X4: Type = Type::Array {
     element: &Type::F32,
@@ -359,40 +328,17 @@ impl Blit {
     }
 }
 
-art_enum!(
-    BUTTON,
-    button,
-    Button {
-        Confirm,
-        Cancel,
-        Alternate,
-        Menu,
-        Previous,
-        Next,
-        Skit,
-        Start,
-        MoveLeft,
-        MoveRight,
-        MoveDown,
-        MoveUp,
-        OrderLeft,
-        OrderRight,
-        OrderCancel,
-        OrderUp,
-        CameraLeft,
-        CameraRight,
-        CameraDown,
-        CameraUp,
-        Walk,
-        Perspective,
-        Fullscreen,
-        PerformanceOverlay,
-        PerformanceSnapshot,
-        SpeedToggle,
-        Pause,
-        SkipEvent,
-    }
-);
+pub(in crate::menu::script) const BUTTON: Type = Type::Enum {
+    name: "game::paint::Button",
+    variants: Button::SCRIPT_VARIANTS,
+};
+
+pub fn button(tag: i32) -> Result<Button> {
+    Button::ALL
+        .get(tag as usize)
+        .copied()
+        .context("invalid paint Button")
+}
 
 pub(super) const PORTRAIT: Type = variants!(
     "game::paint::Portrait",

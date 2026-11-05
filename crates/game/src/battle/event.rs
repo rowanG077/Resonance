@@ -4,7 +4,7 @@ use resonance_content::battle_action::EventHpHold;
 use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
-use symphonia_script_vm::Memory;
+use symphonia_script::vm::Memory;
 
 /// Programs and ordinary native resources prepared before taking the battle view.
 #[derive(Clone)]

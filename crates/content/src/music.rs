@@ -4,23 +4,18 @@ use crate::{
     resources::{Key as ResourceKey, Resource},
 };
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 
 pub type Key = ResourceKey<Definition>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[asset_schema(as = "crate::media::links::Recording")]
     pub file: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverb: Option<reverb::Parameters>,
 }
 
 impl Resource for Definition {
-    const FAMILY: &'static str = "music";
-    const ROOT: &'static str = "audio/music";
-    const ENTRY: &'static str = "music.jsonc";
+    resource_paths!("music", "audio/music");
 
     fn validate(&self) -> Result<()> {
         crate::media::validate_reference(&self.file)?;

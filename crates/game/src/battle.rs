@@ -76,14 +76,19 @@ pub struct ActionResources {
     pub effects: std::collections::BTreeMap<resonance_battle::ResourceId, EffectResource>,
 }
 
-impl ActionResources {
-    pub fn effect(&mut self, mut request: EffectResource) -> Result<()> {
-        // Particles can emit another program from the same bank. Collect that
-        // closure before either rendering or simulation selects its dependencies.
-        // Program and particle validation still belongs to preparation below.
-        if let Some(bank) = &request.bank {
+impl EffectResource {
+    fn model_ids(&self) -> impl Iterator<Item = (u8, resonance_battle::ResourceId)> + '_ {
+        self.models
+            .iter()
+            .map(|(&slot, model)| (slot, model.resource()))
+    }
+
+    /// Discover child effects in the requesting bank before merging appearances.
+    /// A member can spawn itself, so the pending list also records visited slots.
+    fn expand(&self, members: &mut Vec<u16>) {
+        if let Some(bank) = &self.bank {
             let mut next = 0;
-            while let Some(&member) = request.members.get(next) {
+            while let Some(&member) = members.get(next) {
                 next += 1;
                 for event in bank.programs.get(usize::from(member)).into_iter().flatten() {
                     if let resonance_content::battle_effect::EffectOperation::Spawn {
@@ -102,35 +107,49 @@ impl ActionResources {
                         .into_iter()
                         .flatten()
                         {
-                            if !request.members.contains(&child) {
-                                request.members.push(child);
+                            if !members.contains(&child) {
+                                members.push(child);
                             }
                         }
                     }
                 }
             }
         }
-        request.members.sort_unstable();
-        request.members.dedup();
-        if let Some(previous) = self.effects.get_mut(&request.resource) {
-            ensure!(
+    }
+}
+
+impl ActionResources {
+    pub fn effect(&mut self, mut request: EffectResource) -> Result<()> {
+        let members = std::mem::take(&mut request.members);
+        self.register(std::borrow::Cow::Owned(request), members)
+    }
+
+    fn register(
+        &mut self,
+        request: std::borrow::Cow<'_, EffectResource>,
+        mut members: Vec<u16>,
+    ) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        request.expand(&mut members);
+        let bank = match self.effects.entry(request.resource) {
+            Entry::Occupied(entry) => {
+                let previous = entry.into_mut();
+                ensure!(
+                    previous.model_ids().eq(request.model_ids()),
+                    "inconsistent effect resource {}",
+                    request.resource
+                );
+                previous.members.append(&mut members);
                 previous
-                    .models
-                    .iter()
-                    .map(|(slot, model)| (slot, model.resource()))
-                    .eq(request
-                        .models
-                        .iter()
-                        .map(|(slot, model)| (slot, model.resource()))),
-                "inconsistent effect resource {}",
-                request.resource
-            );
-            previous.members.append(&mut request.members);
-            previous.members.sort_unstable();
-            previous.members.dedup();
-        } else {
-            self.effects.insert(request.resource, request);
-        }
+            }
+            Entry::Vacant(entry) => {
+                let mut bank = request.into_owned();
+                bank.members = members;
+                entry.insert(bank)
+            }
+        };
+        bank.members.sort_unstable();
+        bank.members.dedup();
         Ok(())
     }
 
@@ -140,9 +159,7 @@ impl ActionResources {
         bank: &EffectResource,
         member: u16,
     ) -> Result<resonance_battle::EffectAppearance> {
-        let mut request = bank.clone();
-        request.members = vec![member];
-        self.effect(request)?;
+        self.register(std::borrow::Cow::Borrowed(bank), vec![member])?;
         Ok(resonance_battle::EffectAppearance {
             resource: bank.resource,
             member,

@@ -1,18 +1,7 @@
 //! Device-independent physical bindings, shared by preferences, saves and menus.
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "device", content = "input", rename_all = "snake_case")]
 pub enum PhysicalInput {
     Key(String),
@@ -24,19 +13,7 @@ pub enum PhysicalInput {
     Action(ArteAction),
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ArteAction {
     Tech,
     MoveUp,
@@ -63,46 +40,17 @@ impl ArteAction {
         matches!(self, Self::MoveUp | Self::MoveDown | Self::MoveHorizontal)
     }
 }
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DirectionSource {
-    Keyboard,
-    DPad,
-    LeftStick,
-    RightStick,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DirectionSource {
+        Keyboard,
+        DPad,
+        LeftStick,
+        RightStick,
+    }
 }
-impl DirectionSource {
-    pub const ALL: [Self; 4] = [
-        Self::Keyboard,
-        Self::DPad,
-        Self::LeftStick,
-        Self::RightStick,
-    ];
-}
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DirectionSlot {
     Left,
     Right,
@@ -121,35 +69,36 @@ impl DirectionSlot {
         matches!(self, Self::Up | Self::Down)
     }
 }
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArteDirection {
     pub source: DirectionSource,
     pub slot: DirectionSlot,
 }
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+impl ArteDirection {
+    fn normalized(self) -> Self {
+        Self {
+            slot: self.slot.normalized(),
+            ..self
+        }
+    }
+    fn label(self) -> String {
+        let source = match self.source {
+            DirectionSource::Keyboard => "Keyboard",
+            DirectionSource::DPad => "D-pad",
+            DirectionSource::LeftStick => "Left stick",
+            DirectionSource::RightStick => "Right stick",
+        };
+        let slot = match self.slot {
+            DirectionSlot::Horizontal => "Left/Right",
+            DirectionSlot::Left => "Left",
+            DirectionSlot::Right => "Right",
+            DirectionSlot::Up => "Up",
+            DirectionSlot::Down => "Down",
+        };
+        format!("{source} {slot}")
+    }
+}
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AxisDirection {
     LeftLeft,
     LeftRight,
@@ -164,18 +113,36 @@ pub enum AxisDirection {
     RightHorizontal,
 }
 impl AxisDirection {
-    fn arte_slot(self) -> Self {
-        match self {
-            Self::LeftLeft | Self::LeftRight => Self::LeftHorizontal,
-            Self::RightLeft | Self::RightRight => Self::RightHorizontal,
-            axis => axis,
-        }
+    fn direction(self) -> ArteDirection {
+        use DirectionSlot::*;
+        use DirectionSource::*;
+        let (source, slot) = match self {
+            Self::LeftLeft => (LeftStick, Left),
+            Self::LeftRight => (LeftStick, Right),
+            Self::LeftDown => (LeftStick, Down),
+            Self::LeftUp => (LeftStick, Up),
+            Self::LeftHorizontal => (LeftStick, Horizontal),
+            Self::RightLeft => (RightStick, Left),
+            Self::RightRight => (RightStick, Right),
+            Self::RightDown => (RightStick, Down),
+            Self::RightUp => (RightStick, Up),
+            Self::RightHorizontal => (RightStick, Horizontal),
+        };
+        ArteDirection { source, slot }
     }
 }
 impl PhysicalInput {
+    fn valid_name(&self) -> bool {
+        match self {
+            Self::Key(name) | Self::Button(name) => (1..=64).contains(&name.len()),
+            _ => true,
+        }
+    }
     fn same_arte_input(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Axis(a), Self::Axis(b)) => a.arte_slot() == b.arte_slot(),
+            (Self::Axis(a), Self::Axis(b)) => {
+                a.direction().normalized() == b.direction().normalized()
+            }
             _ => self == other,
         }
     }
@@ -197,76 +164,70 @@ impl PhysicalInput {
                 .map(|a| a.label())
                 .collect::<Vec<_>>()
                 .join("/"),
-            Self::Direction(direction) => {
-                let source = match direction.source {
-                    DirectionSource::Keyboard => "Keyboard",
-                    DirectionSource::DPad => "D-pad",
-                    DirectionSource::LeftStick => "Left stick",
-                    DirectionSource::RightStick => "Right stick",
-                };
-                let slot = match direction.slot {
-                    DirectionSlot::Horizontal => "Left/Right",
-                    DirectionSlot::Left => "Left",
-                    DirectionSlot::Right => "Right",
-                    DirectionSlot::Up => "Up",
-                    DirectionSlot::Down => "Down",
-                };
-                format!("{source} {slot}")
-            }
+            Self::Direction(direction) => direction.label(),
+            Self::Axis(axis) => axis.direction().label(),
             Self::Key(key) => key.strip_prefix("Key").unwrap_or(key).to_owned(),
             Self::Button(button) => format!("Pad {button}"),
-            Self::Axis(axis) => match axis {
-                AxisDirection::LeftLeft => "Left stick Left",
-                AxisDirection::LeftRight => "Left stick Right",
-                AxisDirection::LeftDown => "Left stick Down",
-                AxisDirection::LeftUp => "Left stick Up",
-                AxisDirection::RightLeft => "Right stick Left",
-                AxisDirection::RightRight => "Right stick Right",
-                AxisDirection::RightDown => "Right stick Down",
-                AxisDirection::RightUp => "Right stick Up",
-                AxisDirection::LeftHorizontal => "Left stick Left/Right",
-                AxisDirection::RightHorizontal => "Right stick Left/Right",
-            }
-            .into(),
         }
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-#[repr(usize)]
-pub enum StandardAction {
-    Confirm,
-    Cancel,
-    Alternate,
-    Menu,
-    Previous,
-    Next,
-    Skit,
-    Start,
-    MoveLeft,
-    MoveRight,
-    MoveDown,
-    MoveUp,
-    OrderLeft,
-    OrderRight,
-    OrderCancel,
-    OrderUp,
-    CameraLeft,
-    CameraRight,
-    CameraDown,
-    CameraUp,
-    Walk,
-    Perspective,
-    Fullscreen,
-    PerformanceOverlay,
-    PerformanceSnapshot,
-    SpeedToggle,
-    Pause,
-    SkipEvent,
+// Declaration order is also the saved keymap order. Keep each default binding
+// beside its action so adding a control never requires updating numeric indices.
+macro_rules! standard_actions {
+    ($($action:ident => $label:literal, [$($key:literal),+] $(, $pad:expr)?;)+) => {
+        asset_choices! {
+            script;
+            #[serde(rename_all = "snake_case")]
+            #[repr(usize)]
+            pub enum StandardAction { $($action),+ }
+        }
+        impl StandardAction {
+            pub fn label_key(self) -> &'static str {
+                match self { $(Self::$action => $label),+ }
+            }
+        }
+        impl Default for Keymap {
+            fn default() -> Self {
+                use AxisDirection::*;
+                use PhysicalInput::*;
+                Self { bindings: [$(vec![$(Key($key.into()),)+ $($pad,)?]),+] }
+            }
+        }
+    };
 }
+
+standard_actions! {
+    Confirm => "action_confirm", ["Enter", "Space"], Button("South".into());
+    Cancel => "action_cancel", ["Escape"], Button("East".into());
+    Alternate => "action_alternate", ["KeyX"], Button("West".into());
+    Menu => "action_menu", ["Tab"], Button("North".into());
+    Previous => "action_previous", ["KeyQ"], Button("LeftTrigger".into());
+    Next => "action_next", ["KeyE"], Button("RightTrigger".into());
+    Skit => "action_skit", ["KeyZ"], Button("Z".into());
+    Start => "action_start", ["Home"], Button("Start".into());
+    MoveLeft => "action_move_left", ["ArrowLeft", "KeyA"], Axis(LeftLeft);
+    MoveRight => "action_move_right", ["ArrowRight", "KeyD"], Axis(LeftRight);
+    MoveDown => "action_move_down", ["ArrowDown", "KeyS"], Axis(LeftDown);
+    MoveUp => "action_move_up", ["ArrowUp", "KeyW"], Axis(LeftUp);
+    OrderLeft => "action_order_left", ["Digit1"], Button("DPadLeft".into());
+    OrderRight => "action_order_right", ["Digit3"], Button("DPadRight".into());
+    OrderCancel => "action_order_cancel", ["Digit0"], Button("DPadDown".into());
+    OrderUp => "action_order_up", ["Digit2"], Button("DPadUp".into());
+    CameraLeft => "action_camera_left", ["BracketLeft"], Axis(RightLeft);
+    CameraRight => "action_camera_right", ["BracketRight"], Axis(RightRight);
+    CameraDown => "action_camera_down", ["PageDown"], Axis(RightDown);
+    CameraUp => "action_camera_up", ["PageUp"], Axis(RightUp);
+    Walk => "action_walk", ["ShiftLeft", "ShiftRight"], Button("LeftTrigger2".into());
+    Perspective => "action_perspective", ["KeyC"], Button("RightThumb".into());
+    Fullscreen => "action_fullscreen", ["F1"];
+    PerformanceOverlay => "action_performance_overlay", ["F3"];
+    PerformanceSnapshot => "action_performance_snapshot", ["F4"];
+    SpeedToggle => "action_speed_toggle", ["F6"];
+    Pause => "action_pause", ["F7"];
+    SkipEvent => "action_skip_event", ["F8"];
+}
+
 impl StandardAction {
     fn required_for_navigation(self) -> bool {
         matches!(
@@ -299,68 +260,6 @@ impl StandardAction {
         Self::Pause,
         Self::SkipEvent,
     ];
-    pub const ALL: [Self; 28] = [
-        Self::Confirm,
-        Self::Cancel,
-        Self::Alternate,
-        Self::Menu,
-        Self::Previous,
-        Self::Next,
-        Self::Skit,
-        Self::Start,
-        Self::MoveLeft,
-        Self::MoveRight,
-        Self::MoveDown,
-        Self::MoveUp,
-        Self::OrderLeft,
-        Self::OrderRight,
-        Self::OrderCancel,
-        Self::OrderUp,
-        Self::CameraLeft,
-        Self::CameraRight,
-        Self::CameraDown,
-        Self::CameraUp,
-        Self::Walk,
-        Self::Perspective,
-        Self::Fullscreen,
-        Self::PerformanceOverlay,
-        Self::PerformanceSnapshot,
-        Self::SpeedToggle,
-        Self::Pause,
-        Self::SkipEvent,
-    ];
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Self::Confirm => "action_confirm",
-            Self::Cancel => "action_cancel",
-            Self::Alternate => "action_alternate",
-            Self::Menu => "action_menu",
-            Self::Previous => "action_previous",
-            Self::Next => "action_next",
-            Self::Skit => "action_skit",
-            Self::Start => "action_start",
-            Self::MoveLeft => "action_move_left",
-            Self::MoveRight => "action_move_right",
-            Self::MoveDown => "action_move_down",
-            Self::MoveUp => "action_move_up",
-            Self::OrderLeft => "action_order_left",
-            Self::OrderRight => "action_order_right",
-            Self::OrderCancel => "action_order_cancel",
-            Self::OrderUp => "action_order_up",
-            Self::CameraLeft => "action_camera_left",
-            Self::CameraRight => "action_camera_right",
-            Self::CameraDown => "action_camera_down",
-            Self::CameraUp => "action_camera_up",
-            Self::Walk => "action_walk",
-            Self::Perspective => "action_perspective",
-            Self::Fullscreen => "action_fullscreen",
-            Self::PerformanceOverlay => "action_performance_overlay",
-            Self::PerformanceSnapshot => "action_performance_snapshot",
-            Self::SpeedToggle => "action_speed_toggle",
-            Self::Pause => "action_pause",
-            Self::SkipEvent => "action_skip_event",
-        }
-    }
     /// English action name for diagnostics outside a prepared menu.
     pub fn label(self) -> &'static str {
         &crate::options::engine().labels[self.label_key()]
@@ -390,150 +289,44 @@ impl StandardAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq, Eq)]
 pub struct Keymap {
     /// Alternatives for each standard action. Keyboard and controller bindings coexist.
     pub bindings: [Vec<PhysicalInput>; StandardAction::ALL.len()],
-}
-impl Default for Keymap {
-    fn default() -> Self {
-        use AxisDirection::*;
-        use PhysicalInput::*;
-        let keys = |names: &[&str]| names.iter().map(|s| Key((*s).into())).collect::<Vec<_>>();
-        let mut bindings = [
-            keys(&["Enter", "Space"]),
-            keys(&["Escape"]),
-            keys(&["KeyX"]),
-            keys(&["Tab"]),
-            keys(&["KeyQ"]),
-            keys(&["KeyE"]),
-            keys(&["KeyZ"]),
-            keys(&["Home"]),
-            keys(&["ArrowLeft", "KeyA"]),
-            keys(&["ArrowRight", "KeyD"]),
-            keys(&["ArrowDown", "KeyS"]),
-            keys(&["ArrowUp", "KeyW"]),
-            keys(&["Digit1"]),
-            keys(&["Digit3"]),
-            keys(&["Digit0"]),
-            keys(&["Digit2"]),
-            keys(&["BracketLeft"]),
-            keys(&["BracketRight"]),
-            keys(&["PageDown"]),
-            keys(&["PageUp"]),
-            keys(&["ShiftLeft", "ShiftRight"]),
-            keys(&["KeyC"]),
-            keys(&["F1"]),
-            keys(&["F3"]),
-            keys(&["F4"]),
-            keys(&["F6"]),
-            keys(&["F7"]),
-            keys(&["F8"]),
-        ];
-        for (row, button) in [
-            "South",
-            "East",
-            "West",
-            "North",
-            "LeftTrigger",
-            "RightTrigger",
-            "Z",
-            "Start",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            bindings[row].push(Button(button.into()));
-        }
-        for (row, axis) in [
-            (8, LeftLeft),
-            (9, LeftRight),
-            (10, LeftDown),
-            (11, LeftUp),
-            (16, RightLeft),
-            (17, RightRight),
-            (18, RightDown),
-            (19, RightUp),
-        ] {
-            bindings[row].push(Axis(axis));
-        }
-        for (row, button) in [
-            (12, "DPadLeft"),
-            (13, "DPadRight"),
-            (14, "DPadDown"),
-            (15, "DPadUp"),
-        ] {
-            bindings[row].push(Button(button.into()));
-        }
-        bindings[20].push(Button("LeftTrigger2".into()));
-        bindings[21].push(Button("RightThumb".into()));
-        Self { bindings }
-    }
 }
 impl Keymap {
     /// Physical directions and remapped movement keys share one classification.
     pub fn direction(&self, input: &PhysicalInput) -> Option<ArteDirection> {
         use DirectionSlot::*;
         use DirectionSource::*;
-        if matches!(input, PhysicalInput::Key(_) | PhysicalInput::Button(_))
-            && let Some(slot) = [
-                (StandardAction::MoveLeft, Left),
-                (StandardAction::MoveRight, Right),
-                (StandardAction::MoveDown, Down),
-                (StandardAction::MoveUp, Up),
-            ]
-            .into_iter()
-            .find_map(|(action, slot)| self.get(action).contains(input).then_some(slot))
-        {
-            return Some(ArteDirection {
-                source: if input.keyboard() { Keyboard } else { DPad },
-                slot,
-            });
-        }
-        let (source, slot) = match input {
+        let (source, name, prefix) = match input {
             PhysicalInput::Direction(direction) => return Some(*direction),
-            PhysicalInput::Axis(axis) => match axis {
-                AxisDirection::LeftLeft => (LeftStick, Left),
-                AxisDirection::LeftRight => (LeftStick, Right),
-                AxisDirection::LeftDown => (LeftStick, Down),
-                AxisDirection::LeftUp => (LeftStick, Up),
-                AxisDirection::LeftHorizontal => (LeftStick, Horizontal),
-                AxisDirection::RightLeft => (RightStick, Left),
-                AxisDirection::RightRight => (RightStick, Right),
-                AxisDirection::RightDown => (RightStick, Down),
-                AxisDirection::RightUp => (RightStick, Up),
-                AxisDirection::RightHorizontal => (RightStick, Horizontal),
-            },
-            PhysicalInput::Key(key) if key.starts_with("Arrow") => (
-                Keyboard,
-                match key.as_str() {
-                    "ArrowLeft" => Left,
-                    "ArrowRight" => Right,
-                    "ArrowDown" => Down,
-                    "ArrowUp" => Up,
-                    _ => return None,
-                },
-            ),
-            PhysicalInput::Button(button) if button.starts_with("DPad") => (
-                DPad,
-                match button.as_str() {
-                    "DPadLeft" => Left,
-                    "DPadRight" => Right,
-                    "DPadDown" => Down,
-                    "DPadUp" => Up,
-                    _ => return None,
-                },
-            ),
-            _ => return None,
+            PhysicalInput::Axis(axis) => return Some(axis.direction()),
+            PhysicalInput::Action(_) => return None,
+            PhysicalInput::Key(name) => (Keyboard, name, "Arrow"),
+            PhysicalInput::Button(name) => (DPad, name, "DPad"),
         };
+        // A remap takes precedence over an arrow or D-pad button's original direction.
+        let slot = [
+            (StandardAction::MoveLeft, Left),
+            (StandardAction::MoveRight, Right),
+            (StandardAction::MoveDown, Down),
+            (StandardAction::MoveUp, Up),
+        ]
+        .into_iter()
+        .find_map(|(action, slot)| self.get(action).contains(input).then_some(slot))
+        .or_else(|| match name.strip_prefix(prefix)? {
+            "Left" => Some(Left),
+            "Right" => Some(Right),
+            "Down" => Some(Down),
+            "Up" => Some(Up),
+            _ => None,
+        })?;
         Some(ArteDirection { source, slot })
     }
     pub fn same_arte_input(&self, a: &PhysicalInput, b: &PhysicalInput) -> bool {
         match (self.direction(a), self.direction(b)) {
-            (Some(a), Some(b)) => {
-                a.source == b.source && a.slot.normalized() == b.slot.normalized()
-            }
+            (Some(a), Some(b)) => a.normalized() == b.normalized(),
             _ => a == b,
         }
     }
@@ -616,12 +409,7 @@ impl Keymap {
                     ),
                     "arte-only direction in standard keymap"
                 );
-                if let PhysicalInput::Key(name) | PhysicalInput::Button(name) = input {
-                    anyhow::ensure!(
-                        !name.is_empty() && name.len() <= 64,
-                        "invalid physical input name"
-                    );
-                }
+                anyhow::ensure!(input.valid_name(), "invalid physical input name");
             }
         }
         Ok(())
@@ -630,7 +418,7 @@ impl Keymap {
 
 /// An unordered chord held together on the character's controller port.
 /// Keyboard and the first controller share port one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct InputChord(pub Vec<PhysicalInput>);
 impl InputChord {
     /// The six rows of the GameCube editor are views onto these chords.
@@ -675,22 +463,20 @@ impl InputChord {
     /// Retain duplicates so validation can still reject malformed assignments.
     pub fn normalized(mut self, keymap: &Keymap) -> Self {
         for input in &mut self.0 {
-            if let Some(mut direction) = keymap.direction(input) {
-                direction.slot = direction.slot.normalized();
-                *input = PhysicalInput::Direction(direction);
+            if let Some(direction) = keymap.direction(input) {
+                *input = PhysicalInput::Direction(direction.normalized());
             }
         }
         self.0.sort();
         self
     }
+    fn contains(&self, input: &PhysicalInput, keymap: &Keymap) -> bool {
+        self.0
+            .iter()
+            .any(|bound| keymap.same_arte_input(bound, input))
+    }
     pub fn same_inputs(&self, other: &Self, keymap: &Keymap) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().all(|input| {
-                other
-                    .0
-                    .iter()
-                    .any(|other| keymap.same_arte_input(input, other))
-            })
+        self.0.len() == other.0.len() && self.0.iter().all(|input| other.contains(input, keymap))
     }
     pub fn label(&self) -> String {
         self.0
@@ -707,10 +493,9 @@ impl InputChord {
         if self.0.is_empty() {
             return Err("tech_combo_empty");
         }
-        if self.is_logical() && self.shortcut_slot().is_none() {
-            return Err("tech_combo_unsupported");
-        }
-        if self.0.iter().any(|i| matches!(i, PhysicalInput::Key(n) | PhysicalInput::Button(n) if n.is_empty() || n.len() > 64)) {
+        if (self.is_logical() && self.shortcut_slot().is_none())
+            || !self.0.iter().all(PhysicalInput::valid_name)
+        {
             return Err("tech_combo_unsupported");
         }
         let key = |name: &str| self.0.contains(&PhysicalInput::Key(name.into()));
@@ -758,11 +543,7 @@ impl InputChord {
         if !self.single_direction_per_source(keymap) {
             return Err(label("tech_combo_direction").clone());
         }
-        let contains_key = |key: &str| {
-            self.0
-                .iter()
-                .any(|input| keymap.same_arte_input(input, &PhysicalInput::Key(key.into())))
-        };
+        let contains_key = |key: &str| self.contains(&PhysicalInput::Key(key.into()), keymap);
         if contains_key("Tab") && (contains_key("ShiftLeft") || contains_key("ShiftRight")) {
             return Err(label("tech_combo_overlay").clone());
         }
@@ -795,12 +576,7 @@ impl InputChord {
                 if self.0.contains(bound) {
                     return Some(name());
                 }
-                if alias.is_none()
-                    && self
-                        .0
-                        .iter()
-                        .any(|input| keymap.same_arte_input(input, bound))
-                {
+                if alias.is_none() && self.contains(bound, keymap) {
                     alias = Some(name());
                 }
             }
@@ -808,7 +584,7 @@ impl InputChord {
         alias
     }
     fn single_direction_per_source(&self, keymap: &Keymap) -> bool {
-        let mut seen = [false; 4];
+        let mut seen = [false; DirectionSource::ALL.len()];
         self.0.iter().all(|input| {
             keymap.direction(input).is_none_or(|direction| {
                 !std::mem::replace(&mut seen[direction.source as usize], true)
@@ -834,11 +610,7 @@ impl InputChord {
         }
         held.iter()
             .filter(|input| keymap.direction(input).is_some())
-            .all(|input| {
-                self.0
-                    .iter()
-                    .any(|bound| keymap.same_arte_input(bound, input))
-            })
+            .all(|input| self.contains(input, keymap))
     }
     /// Consumption retains the actual physical keys, buttons and signed axes.
     pub fn held_inputs(
@@ -847,29 +619,47 @@ impl InputChord {
         keymap: &Keymap,
     ) -> BTreeSet<PhysicalInput> {
         held.iter()
-            .filter(|input| {
-                self.0
-                    .iter()
-                    .any(|bound| keymap.same_arte_input(bound, input))
-            })
+            .filter(|input| self.contains(input, keymap))
             .cloned()
             .collect()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct ArteBinding {
     pub technique: crate::arte::document::Key,
     pub chord: InputChord,
     /// An assist is owned by the player issuing it, even when an ally casts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caster: Option<crate::characters::Key>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(name: &str) -> PhysicalInput {
+        PhysicalInput::Key(name.into())
+    }
+
+    fn pad(name: &str) -> PhysicalInput {
+        PhysicalInput::Button(name.into())
+    }
+
+    fn check_horizontal_inputs(
+        map: &Keymap,
+        binding: &InputChord,
+        button: &PhysicalInput,
+        left: PhysicalInput,
+        right: PhysicalInput,
+    ) {
+        assert!(binding.same_inputs(&InputChord(vec![button.clone(), right.clone()]), map));
+        for direction in [left, right] {
+            let held = [button.clone(), direction].into();
+            assert!(binding.matches(&held, map));
+            assert!(binding.matches_directions(&held, map));
+            assert_eq!(binding.held_inputs(&held, map), held);
+        }
+    }
 
     #[test]
     fn shortcut_rows_are_device_independent_chords() {
@@ -883,7 +673,7 @@ mod tests {
         }
         assert!(InputChord::shortcut(6).is_none());
         let mut malformed = InputChord::shortcut(1).unwrap();
-        malformed.0.push(PhysicalInput::Key("F12".into()));
+        malformed.0.push(key("F12"));
         assert!(malformed.stored_inputs().is_none());
         let mut invalid = map.clone();
         invalid.assign(
@@ -896,25 +686,19 @@ mod tests {
     #[test]
     fn arte_chords_yield_to_the_current_pause_binding_and_allow_its_old_key_after_remapping() {
         let mut map = Keymap::default();
-        let pause = PhysicalInput::Key("F7".into());
+        let pause = key("F7");
         for chord in [
             InputChord(vec![pause.clone()]),
-            InputChord(vec![pause.clone(), PhysicalInput::Button("East".into())]),
+            InputChord(vec![pause.clone(), pad("East")]),
         ] {
             chord.validate_shape().unwrap();
             assert!(chord.validate(&map).unwrap_err().contains("Pause"));
         }
         map.clear(StandardAction::Pause).unwrap();
         InputChord(vec![pause.clone()]).validate(&map).unwrap();
-        map.assign(StandardAction::Pause, PhysicalInput::Key("F2".into()));
-        InputChord(vec![pause, PhysicalInput::Button("East".into())])
-            .validate(&map)
-            .unwrap();
-        assert!(
-            InputChord(vec![PhysicalInput::Key("F2".into())])
-                .validate(&map)
-                .is_err()
-        );
+        map.assign(StandardAction::Pause, key("F2"));
+        InputChord(vec![pause, pad("East")]).validate(&map).unwrap();
+        assert!(InputChord(vec![key("F2")]).validate(&map).is_err());
     }
 
     #[test]
@@ -923,8 +707,8 @@ mod tests {
         for action in StandardAction::HOST {
             loaded.clear(action).unwrap();
         }
-        loaded.assign(StandardAction::Confirm, PhysicalInput::Key("F1".into()));
-        loaded.assign(StandardAction::Skit, PhysicalInput::Key("F7".into()));
+        loaded.assign(StandardAction::Confirm, key("F1"));
+        loaded.assign(StandardAction::Skit, key("F7"));
         loaded.validate().unwrap();
         let mut explicit = loaded.clone();
         explicit.clear(StandardAction::PerformanceOverlay).unwrap();
@@ -933,30 +717,26 @@ mod tests {
         assert_eq!(again, explicit);
         assert!(
             again
-                .can_assign(StandardAction::Fullscreen, &PhysicalInput::Key("F1".into()))
+                .can_assign(StandardAction::Fullscreen, &key("F1"))
                 .is_err()
         );
         let mut rebound = again;
-        rebound.assign(StandardAction::Fullscreen, PhysicalInput::Key("F2".into()));
+        rebound.assign(StandardAction::Fullscreen, key("F2"));
         rebound
-            .can_assign(StandardAction::Fullscreen, &PhysicalInput::Key("F1".into()))
+            .can_assign(StandardAction::Fullscreen, &key("F1"))
             .unwrap();
-        rebound.assign(StandardAction::Fullscreen, PhysicalInput::Key("F1".into()));
-        assert!(
-            rebound
-                .get(StandardAction::Confirm)
-                .contains(&PhysicalInput::Key("F2".into()))
-        );
+        rebound.assign(StandardAction::Fullscreen, key("F1"));
+        assert!(rebound.get(StandardAction::Confirm).contains(&key("F2")));
         let defaults = Keymap::default();
         assert_eq!(
             serde_json::from_value::<Keymap>(serde_json::to_value(&defaults).unwrap()).unwrap(),
             defaults
         );
-        let f1 = InputChord(vec![PhysicalInput::Key("F1".into())]);
+        let f1 = InputChord(vec![key("F1")]);
         f1.validate_shape().unwrap();
         assert!(f1.validate(&loaded).is_err()); // It is the existing Confirm input.
         let mut free = defaults;
-        free.assign(StandardAction::Fullscreen, PhysicalInput::Key("F2".into()));
+        free.assign(StandardAction::Fullscreen, key("F2"));
         f1.validate(&free).unwrap();
     }
 
@@ -969,29 +749,15 @@ mod tests {
 
     #[test]
     fn keyboard_and_dpad_share_horizontal_slots_and_reject_combined_directions() {
+        use DirectionSource::{DPad, Keyboard};
         let mut map = Keymap::default();
-        map.assign(StandardAction::MoveLeft, PhysicalInput::Key("KeyJ".into()));
-        map.assign(StandardAction::MoveRight, PhysicalInput::Key("KeyL".into()));
-        let button = PhysicalInput::Button("East".into());
-        for (source, left, right, up) in [
-            (
-                DirectionSource::Keyboard,
-                PhysicalInput::Key("ArrowLeft".into()),
-                PhysicalInput::Key("ArrowRight".into()),
-                PhysicalInput::Key("ArrowUp".into()),
-            ),
-            (
-                DirectionSource::Keyboard,
-                PhysicalInput::Key("KeyJ".into()),
-                PhysicalInput::Key("KeyL".into()),
-                PhysicalInput::Key("KeyW".into()),
-            ),
-            (
-                DirectionSource::DPad,
-                PhysicalInput::Button("DPadLeft".into()),
-                PhysicalInput::Button("DPadRight".into()),
-                PhysicalInput::Button("DPadUp".into()),
-            ),
+        map.assign(StandardAction::MoveLeft, key("KeyJ"));
+        map.assign(StandardAction::MoveRight, key("KeyL"));
+        let button = pad("East");
+        for (source, [left, right, up]) in [
+            (Keyboard, ["ArrowLeft", "ArrowRight", "ArrowUp"].map(key)),
+            (Keyboard, ["KeyJ", "KeyL", "KeyW"].map(key)),
+            (DPad, ["DPadLeft", "DPadRight", "DPadUp"].map(pad)),
         ] {
             let left_chord = InputChord(vec![button.clone(), left.clone()]);
             let binding = left_chord.clone().normalized(&map);
@@ -1005,13 +771,7 @@ mod tests {
                     })
                 ]
             );
-            assert!(binding.same_inputs(&InputChord(vec![button.clone(), right.clone()]), &map));
-            for direction in [left, right] {
-                let held = [button.clone(), direction].into();
-                assert!(binding.matches(&held, &map));
-                assert!(binding.matches_directions(&held, &map));
-                assert_eq!(binding.held_inputs(&held, &map), held);
-            }
+            check_horizontal_inputs(&map, &binding, &button, left, right);
             binding.validate(&map).unwrap();
             assert!(
                 InputChord(vec![button.clone(), up.clone(), left_chord.0[1].clone()])
@@ -1026,7 +786,7 @@ mod tests {
         use AxisDirection::*;
         let chord = |a, b| {
             InputChord(vec![
-                PhysicalInput::Button("East".into()),
+                pad("East"),
                 PhysicalInput::Axis(a),
                 PhysicalInput::Axis(b),
             ])
@@ -1053,49 +813,31 @@ mod tests {
     #[test]
     fn horizontal_artes_share_both_signs_but_keep_sticks_and_vertical_slots_separate() {
         use AxisDirection::*;
-        let button = PhysicalInput::Button("East".into());
-        let chord = |axis| InputChord(vec![button.clone(), PhysicalInput::Axis(axis)]);
-        for (left, right, horizontal, other, up, down) in [
+        use PhysicalInput::Axis;
+        let map = Keymap::default();
+        let button = pad("East");
+        let chord = |axis| InputChord(vec![button.clone(), Axis(axis)]);
+        for ([left, right, horizontal], unmatched) in [
             (
-                LeftLeft,
-                LeftRight,
-                LeftHorizontal,
-                RightLeft,
-                LeftUp,
-                LeftDown,
+                [LeftLeft, LeftRight, LeftHorizontal],
+                [RightLeft, LeftUp, LeftDown],
             ),
             (
-                RightLeft,
-                RightRight,
-                RightHorizontal,
-                LeftLeft,
-                RightUp,
-                RightDown,
+                [RightLeft, RightRight, RightHorizontal],
+                [LeftLeft, RightUp, RightDown],
             ),
         ] {
-            let binding = chord(left).normalized(&Keymap::default());
-            assert_eq!(binding, chord(horizontal).normalized(&Keymap::default()));
-            assert!(binding.same_inputs(&chord(right), &Keymap::default()));
-            for axis in [left, right] {
-                let held = [button.clone(), PhysicalInput::Axis(axis)].into();
-                assert!(binding.matches(&held, &Keymap::default()));
-                assert!(binding.matches_directions(&held, &Keymap::default()));
-                assert_eq!(binding.held_inputs(&held, &Keymap::default()), held);
-            }
-            for axis in [other, up, down] {
-                assert!(!binding.matches(
-                    &[button.clone(), PhysicalInput::Axis(axis)].into(),
-                    &Keymap::default()
-                ));
+            let binding = chord(left).normalized(&map);
+            assert_eq!(binding, chord(horizontal).normalized(&map));
+            check_horizontal_inputs(&map, &binding, &button, Axis(left), Axis(right));
+            for axis in unmatched {
+                assert!(!binding.matches(&[button.clone(), Axis(axis)].into(), &map));
             }
             // Existing signed saves stay readable and acquire shared matching.
             let old: InputChord =
                 serde_json::from_str(&serde_json::to_string(&chord(left)).unwrap()).unwrap();
-            assert!(old.matches(
-                &[button.clone(), PhysicalInput::Axis(right)].into(),
-                &Keymap::default()
-            ));
-            assert_eq!(old.normalized(&Keymap::default()).label(), binding.label());
+            assert!(old.matches(&[button.clone(), Axis(right)].into(), &map));
+            assert_eq!(old.normalized(&map).label(), binding.label());
             assert_eq!(
                 serde_json::from_str::<InputChord>(&serde_json::to_string(&binding).unwrap())
                     .unwrap(),
@@ -1105,23 +847,23 @@ mod tests {
     }
     #[test]
     fn neutral_artes_reject_unassigned_directions_including_remapped_movement() {
-        let button = PhysicalInput::Button("East".into());
+        let button = pad("East");
         let chord = InputChord(vec![button.clone()]);
         let mut map = Keymap::default();
-        map.assign(StandardAction::MoveRight, PhysicalInput::Key("KeyJ".into()));
+        map.assign(StandardAction::MoveRight, key("KeyJ"));
         assert!(chord.matches_directions(&[button.clone()].into(), &map));
         for direction in [
             PhysicalInput::Axis(AxisDirection::LeftRight),
             PhysicalInput::Axis(AxisDirection::RightUp),
-            PhysicalInput::Key("ArrowRight".into()),
-            PhysicalInput::Key("KeyJ".into()),
-            PhysicalInput::Button("DPadLeft".into()),
+            key("ArrowRight"),
+            key("KeyJ"),
+            pad("DPadLeft"),
         ] {
             let held = [button.clone(), direction].into();
             assert!(chord.matches(&held, &map));
             assert!(!chord.matches_directions(&held, &map));
         }
-        assert!(chord.matches_directions(&[button, PhysicalInput::Key("F11".into())].into(), &map));
+        assert!(chord.matches_directions(&[button, key("F11")].into(), &map));
     }
     #[test]
     fn combat_controls_are_protected_but_contextual_inputs_are_available() {
@@ -1136,7 +878,7 @@ mod tests {
                 );
             }
         }
-        let cancel = PhysicalInput::Button("East".into());
+        let cancel = pad("East");
         InputChord(vec![cancel.clone()]).validate(&map).unwrap();
         map.assign(StandardAction::Confirm, cancel.clone());
         assert!(
@@ -1175,11 +917,8 @@ mod tests {
     #[test]
     fn keymap_keeps_keyboard_and_controller_independent_and_roundtrips() {
         let mut map = Keymap::default();
-        map.assign(StandardAction::Confirm, PhysicalInput::Key("KeyJ".into()));
-        assert!(
-            map.get(StandardAction::Confirm)
-                .contains(&PhysicalInput::Button("South".into()))
-        );
+        map.assign(StandardAction::Confirm, key("KeyJ"));
+        assert!(map.get(StandardAction::Confirm).contains(&pad("South")));
         map.validate().unwrap();
         assert_eq!(
             serde_json::from_str::<Keymap>(&serde_json::to_string(&map).unwrap()).unwrap(),

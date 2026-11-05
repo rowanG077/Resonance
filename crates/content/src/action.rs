@@ -8,7 +8,6 @@ use crate::{
     sound,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
@@ -24,31 +23,27 @@ pub type Hit = crate::battle_action::ActionHit<EffectRef, sound::Key>;
 pub type Event =
     AttackEvent<Hit, EffectRef, sound::Key, sound::Key, ProjectileKey, Feedback, String>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Definition {
     #[serde(default)]
     pub motions: BTreeMap<String, Motion>,
     pub execution: Execution,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Motion {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub file: String,
     #[serde(default)]
     pub joints: crate::JointMap,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<MotionReference>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct MotionReference {
     #[asset_schema(as = "crate::media::links::Motion")]
     pub file: String,
     pub frame: f32,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Execution {
     Cast {
@@ -66,7 +61,6 @@ pub enum Execution {
             deserialize_with = "crate::battle_martial::read_slots"
         )]
         alternates: BTreeMap<u8, TechniqueTrack>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon_model: Option<WeaponModel>,
     },
     Normal {
@@ -131,16 +125,13 @@ impl Definition {
 }
 
 /// Model slot that displays the equipped weapon in an effect bank.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum WeaponModel {
     Techniques(u8),
     Skill(u8),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Release {
     /// An independent timeline supplies its own cast timing, poses and named resources.
@@ -156,8 +147,7 @@ pub enum Release {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Martial {
     pub duration: u16,
     pub recovery: u16,
@@ -169,8 +159,7 @@ pub struct Martial {
     pub pose_sequence: Vec<PoseStep<String>>,
     pub events: Vec<(u16, Event)>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Feedback {
     pub effect: EffectRef,
     #[serde(default)]
@@ -178,8 +167,7 @@ pub struct Feedback {
     #[serde(default)]
     pub on_guard: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Spell {
     pub cast_ticks: u16,
     pub recovery_ticks: u16,
@@ -202,7 +190,7 @@ pub struct Spell {
     #[serde(default)]
     pub voice: Option<sound::Key>,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Origin {
     Caster,
@@ -210,8 +198,7 @@ pub enum Origin {
     Target { toward_caster: f32 },
     Fixed { position: [f32; 3] },
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Shot {
     pub at: u16,
     pub projectile: ProjectileKey,
@@ -222,7 +209,7 @@ pub struct Shot {
 pub use crate::battle_effect::document::{Effect, EffectRef};
 pub type Projectile = crate::battle_projectile::Projectile<ProjectileBindings>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ProjectileBindings {
     #[serde(default)]
     pub offset: [f32; 3],
@@ -782,7 +769,6 @@ impl Definition {
 /// Capture the whole selected graph, including every rebound and private effect media.
 #[derive(Debug)]
 pub struct Captured {
-    pub definition: Definition,
     pub sounds: BTreeSet<sound::Key>,
     pub effects: BTreeMap<EffectKey, crate::battle_effect::SourceBank>,
 }
@@ -803,7 +789,9 @@ pub fn capture_additional(
     cancelled: &impl Fn() -> bool,
     mut has_bank: impl FnMut(&EffectKey) -> bool,
 ) -> Result<Captured> {
-    let action: Definition = snapshot.capture_resource(key)?;
+    let catalogue = snapshot.catalogue::<Definition>()?.clone();
+    snapshot.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+    let action = catalogue.get(key)?;
     for motion in action.motions.values() {
         crate::animation::capture(snapshot, &motion.file)?;
         if let Some(reference) = &motion.reference {
@@ -851,7 +839,6 @@ pub fn capture_additional(
     }
     ensure!(!cancelled(), "action capture cancelled");
     Ok(Captured {
-        definition: action,
         sounds,
         effects: banks,
     })

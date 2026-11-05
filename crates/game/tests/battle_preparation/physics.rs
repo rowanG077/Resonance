@@ -1,8 +1,10 @@
 //! Exercise combo physics through published actions, models and ordinary inputs.
 //! GC reference receipts are retained in tools/oracle/fixtures/battle-physics.json.
-use super::all_party_encounter::ColdEncounter;
 use super::*;
-use resonance_battle::{Activity, ActorId, BattleFrame, Control, ControlInput, Cue, TechniqueId};
+use resonance_battle::{
+    Activity, ActorId, BattleFrame, ContactSource, Control, ControlInput, Cue, HitResult,
+    TechniqueId,
+};
 
 impl ColdEncounter {
     fn battle(&self, character: u8, learned: &[u16], mode: Control) -> Result<FixtureBattle> {
@@ -60,8 +62,7 @@ impl ColdEncounter {
         member.base_stats[1] = 500;
         member.hp = 9000;
         member.tp = 500;
-        let setup = opening_setup(&self.files, formation, DefeatPolicy::ResumeEvent)?;
-        let assets = capture_fixture(&self.files, menus, &self.session, &party, setup)?;
+        let assets = self.capture(&party, formation, DefeatPolicy::ResumeEvent)?;
         let prepared = assets.prepare_fixture(
             menus,
             opening_options(&self.files, 1)?,
@@ -80,11 +81,16 @@ impl ColdEncounter {
                 Ok(())
             },
         )?;
-        let mut battle = FixtureBattle(prepared.core, self.files.clone());
+        let mut battle = FixtureBattle {
+            core: prepared.core,
+            hits: 0,
+        };
         for index in 1..battle.actors().len() {
             battle.set_fixture_neutral_control(ActorId::from_index(index)?)?;
         }
-        battle.enter()?;
+        wait_for_control(&mut battle, |core, input| {
+            step_and_animate(core, input, true)
+        })?;
         battle.place_pair(0., 110.)?;
         Ok(battle)
     }
@@ -93,19 +99,22 @@ impl ColdEncounter {
 /// The published frame owns requests emitted after contact resolution. Consume
 /// them exactly as the ordinary game host does, before the next physics step.
 /// Dropping these requests leaves hurt poses stale and changes collision geometry.
-struct FixtureBattle(Battle, Files);
+struct FixtureBattle {
+    core: Battle,
+    hits: i32,
+}
 
 impl std::ops::Deref for FixtureBattle {
     type Target = Battle;
 
     fn deref(&self) -> &Battle {
-        &self.0
+        &self.core
     }
 }
 
 impl std::ops::DerefMut for FixtureBattle {
     fn deref_mut(&mut self) -> &mut Battle {
-        &mut self.0
+        &mut self.core
     }
 }
 
@@ -120,24 +129,36 @@ impl FixtureBattle {
     }
 
     fn step(&mut self, input: BattleInput) -> Result<BattleFrame> {
-        let mut frame = self.0.step(input)?;
-        let clock = frame.clock;
-        self.0.advance_models(&mut frame, clock, true)?;
-        Ok(frame)
+        step_and_animate(&mut self.core, input, true)
     }
 
-    fn enter(&mut self) -> Result<()> {
-        for _ in 0..600 {
-            let frame = self.step(BattleInput::default())?;
-            if self.phase() == resonance_battle::BattlePhase::Combat
-                && !frame.clock.paused()
-                && !self.is_paused()
-            {
-                return Ok(());
-            }
-        }
-        bail!("battle entry did not enable actor control")
+    /// Count contacts independently of the displayed combo. A later successful hit
+    /// must not hide a recovery between two otherwise valid cycles.
+    fn combo_step(&mut self, technique: Option<TechniqueId>) -> Result<BattleFrame> {
+        let input = technique.map(assigned).unwrap_or_default();
+        let frame = self.step(input)?;
+        self.hits += combo_hits(&frame) as i32;
+        assert_eq!(self.actors()[1].reaction.combo_hits, self.hits);
+        Ok(frame)
     }
+}
+
+fn contacts(frame: &BattleFrame) -> impl Iterator<Item = (ContactSource, HitResult)> + '_ {
+    frame.cues.iter().filter_map(|cue| match *cue {
+        Cue::Hit {
+            actor,
+            source,
+            result,
+            ..
+        } if actor.index() == 1 => Some((source, result)),
+        _ => None,
+    })
+}
+
+fn combo_hits(frame: &BattleFrame) -> usize {
+    contacts(frame)
+        .filter(|(_, hit)| !hit.suppresses_reaction())
+        .count()
 }
 
 fn buttons(attack: bool, technique: Option<TechniqueId>, guard: bool) -> BattleInput {
@@ -160,19 +181,12 @@ fn cast_after_normals(battle: &mut FixtureBattle, count: u8, spell: TechniqueId)
     for _ in 0..300 {
         let frame = battle.step(input)?;
         input = after_pose.take().unwrap_or_default();
-        hits += frame
-            .cues
-            .iter()
-            .filter(|cue| {
-                matches!(cue,
-            Cue::Hit { actor, result, .. } if *actor == target && !result.suppresses_reaction())
-            })
-            .count();
+        hits += combo_hits(&frame);
         if normals < count
-            && frame.cues.iter().any(|cue| {
-                matches!(cue,
-            Cue::Started { actor, .. } if *actor == owner)
-            })
+            && frame
+                .cues
+                .iter()
+                .any(|cue| matches!(*cue,Cue::Started{actor,..} if actor==owner))
         {
             normals += 1;
             let next = buttons(normals < count, (normals == count).then_some(spell), false);
@@ -213,37 +227,28 @@ fn published_spells_cancel_normal_recovery_and_allow_another_normal_chain() -> R
             1
         };
         let tp = battle.actors()[0].tp;
-        let spell_id = technique_id(&battle.1, spell)?;
+        let spell_id = technique_id(&fixture.files, spell)?;
         let uses = battle.technique_uses(owner, spell_id);
         assert_eq!(uses, Some(0));
         let mut total_hits = 0;
         for cycle in 0..4 {
-            total_hits += cast_after_normals(&mut battle, count, spell_id).with_context(|| format!("character {character}, spell {spell}, {mode:?}, full chain {full_chain}, cycle {cycle}"))?;
-            // Admission initializes the chant; the next callback reads Guard.
-            let frame = battle.step(buttons(false, None, true))?;
-            assert_eq!(battle.activity(owner), Activity::Recovering);
+            let case = format!(
+                "character {character}, spell {spell}, {mode:?}, full chain {full_chain}, cycle {cycle}"
+            );
+            total_hits +=
+                cast_after_normals(&mut battle, count, spell_id).with_context(|| case.clone())?;
+            // Admission initializes the chant. Only the guard callback can release it.
+            let guard = battle.step(buttons(false, None, true))?;
+            assert_eq!(battle.activity(owner), Activity::Recovering, "{case}");
             battle.step(BattleInput::default())?;
-            assert_eq!(battle.activity(owner), Activity::Idle);
-            assert!(
-                !frame
-                    .cues
-                    .iter()
-                    .any(|cue| matches!(cue, Cue::Released { .. }))
-            );
-            assert_eq!(
-                battle.actors()[0].tp,
-                (tp + total_hits as u16).min(battle.actors()[0].equipment.max_tp)
-            );
-            assert_eq!(battle.technique_uses(owner, spell_id), uses);
-            assert_eq!(
-                total_hits,
-                usize::from(count) * (cycle + 1),
-                "a spell-cancel cycle missed a normal"
-            );
-            assert_eq!(
-                battle.actors()[1].reaction.combo_hits,
-                total_hits as i32,
-                "spell cancel dropped the received combo"
+            let actor = &battle.actors()[0];
+            observe!(case;
+                battle.activity(owner) => Activity::Idle;
+                !guard.cues.iter().any(|cue| matches!(cue, Cue::Released { .. }));
+                actor.tp => (tp + total_hits as u16).min(actor.equipment.max_tp);
+                battle.technique_uses(owner, spell_id) => uses;
+                total_hits => usize::from(count) * (cycle + 1), "missed a normal";
+                battle.actors()[1].reaction.combo_hits => total_hits as i32, "received combo dropped";
             );
         }
         assert!(!battle.is_diagnostic());
@@ -261,14 +266,14 @@ fn published_demon_fang_picks_up_lloyd_knockdowns() -> Result<()> {
     for (arte, expected_window, fang) in [(9, 38, 1), (9, 38, 2), (9, 38, 3), (22, 29, 1)] {
         let mut battle = fixture.battle(1, &[arte, fang], Control::Manual)?;
         battle.place_pair(650., 110.)?;
-        let (hit, before, window) = first_pickup_contact(&mut battle, arte, fang, false)?;
-        assert_eq!(window, expected_window);
-        assert!(!hit.suppresses_reaction(), "arte {arte}, fang {fang}");
-        assert_eq!(battle.activity(target), Activity::Hurt);
-        assert_eq!(battle.actors()[1].reaction.combo_hits, before + 1);
-        assert_eq!(
-            battle.actors()[1].reaction.recoil.kind,
-            resonance_battle::RecoilKind::Normal
+        let (hit, before, window) = first_pickup_contact(&fixture, &mut battle, arte, fang, false)?;
+        let reaction = &battle.actors()[1].reaction;
+        observe!(format_args!("arte {arte}, fang {fang}");
+            window => expected_window;
+            !hit.suppresses_reaction();
+            battle.activity(target) => Activity::Hurt;
+            reaction.combo_hits => before + 1;
+            reaction.recoil.kind => resonance_battle::RecoilKind::Normal;
         );
     }
     Ok(())
@@ -281,27 +286,6 @@ fn assigned(technique: TechniqueId) -> BattleInput {
     })
 }
 
-/// Count contacts independently of the recipient's displayed combo. A later
-/// successful hit must not hide a recovery between two otherwise valid cycles.
-fn continuous_step(
-    battle: &mut FixtureBattle,
-    input: BattleInput,
-    hits: &mut i32,
-) -> Result<BattleFrame> {
-    let frame = battle.step(input)?;
-    *hits += frame
-        .cues
-        .iter()
-        .filter(|cue| {
-            matches!(cue,
-        Cue::Hit { actor, result, .. }
-        if actor.index() == 1 && !result.suppresses_reaction())
-        })
-        .count() as i32;
-    assert_eq!(battle.actors()[1].reaction.combo_hits, *hits);
-    Ok(frame)
-}
-
 fn starts(frame: &BattleFrame, owner: ActorId, action: ActionKey) -> usize {
     frame.cues.iter().filter(|cue| matches!(cue,
         Cue::Started { actor, definition: Some(key), .. } if *actor == owner && *key == action
@@ -309,6 +293,7 @@ fn starts(frame: &BattleFrame, owner: ActorId, action: ActionKey) -> usize {
 }
 
 fn first_pickup_contact(
+    fixture: &ColdEncounter,
     battle: &mut FixtureBattle,
     arte: u16,
     fang: u16,
@@ -316,17 +301,16 @@ fn first_pickup_contact(
 ) -> Result<(resonance_battle::HitResult, i32, u8)> {
     let owner = ActorId::from_index(0)?;
     let target = ActorId::from_index(1)?;
-    let opening_id = technique_id(&battle.1, arte)?;
-    let follow_id = technique_id(&battle.1, fang)?;
+    let opening_id = technique_id(&fixture.files, arte)?;
+    let follow_id = technique_id(&fixture.files, fang)?;
     let opening = battle.prepared_technique(owner, opening_id).unwrap().action;
     let follow = battle.prepared_technique(owner, follow_id).unwrap().action;
-    let mut hits = 0;
-    let mut frame = continuous_step(battle, assigned(opening_id), &mut hits)?;
+    let mut frame = battle.combo_step(Some(opening_id))?;
     for _ in 0..240 {
         if starts(&frame, owner, opening) > 0 {
             break;
         }
-        frame = continuous_step(battle, BattleInput::default(), &mut hits)?;
+        frame = battle.combo_step(None)?;
     }
     assert!(
         starts(&frame, owner, opening) > 0,
@@ -334,7 +318,7 @@ fn first_pickup_contact(
     );
     if !chain {
         for _ in 0..240 {
-            continuous_step(battle, BattleInput::default(), &mut hits)?;
+            battle.combo_step(None)?;
             if battle.activity(owner) == Activity::Idle {
                 break;
             }
@@ -343,7 +327,7 @@ fn first_pickup_contact(
         assert_eq!(battle.activity(target), Activity::KnockedDown);
     }
     let window = battle.actors()[1].reaction.stagger.window;
-    let mut frame = continuous_step(battle, assigned(follow_id), &mut hits)?;
+    let mut frame = battle.combo_step(Some(follow_id))?;
     let mut follow_started = false;
     for _ in 0..240 {
         follow_started |= starts(&frame, owner, follow) > 0;
@@ -355,35 +339,22 @@ fn first_pickup_contact(
             );
         }
         let before = battle.activity(target);
-        let before_hits = hits;
-        frame = continuous_step(battle, BattleInput::default(), &mut hits)?;
-        if let Some(hit) = frame.cues.iter().find_map(|cue| match cue {
-            Cue::Hit {
-                actor,
-                source: resonance_battle::ContactSource::Projectile(_),
-                result,
-                ..
-            } if *actor == target => Some(*result),
-            _ => None,
-        }) {
-            assert!(
-                follow_started,
-                "projectile did not belong to the admitted follow-up"
+        let before_hits = battle.hits;
+        frame = battle.combo_step(None)?;
+        if let Some((_, hit)) =
+            contacts(&frame).find(|(source, _)| matches!(source, ContactSource::Projectile(_)))
+        {
+            let expected = match arte {
+                20 => 2,
+                22 => 3,
+                _ => 4,
+            };
+            observe!(format_args!("pickup {arte} -> {fang}, chained={chain}");
+                follow_started, "projectile did not belong to the admitted follow-up";
+                before => Activity::KnockedDown, "ordinary hit mistaken for a pickup";
+                before_hits => expected;
+                !battle.is_diagnostic();
             );
-            assert_eq!(
-                before,
-                Activity::KnockedDown,
-                "ordinary hit mistaken for a pickup"
-            );
-            assert_eq!(
-                before_hits,
-                match arte {
-                    20 => 2,
-                    22 => 3,
-                    _ => 4,
-                }
-            );
-            assert!(!battle.is_diagnostic());
             return Ok((hit, before_hits, window));
         }
     }
@@ -405,23 +376,16 @@ fn published_beast_pickup_uses_an_early_demonic_chaos_chain() -> Result<()> {
         let mut battle = fixture.battle(1, &[20, 3], mode)?;
         let origin = if corner { 650. } else { 0. };
         battle.place_pair(origin, distance)?;
-        let (hit, before, _) = first_pickup_contact(&mut battle, 20, 3, chain)?;
-        assert_eq!(
-            !hit.suppresses_reaction(),
-            pickup,
-            "{mode:?}, corner={corner}, distance={distance}, chain={chain}"
-        );
-        assert_eq!(
-            battle.actors()[1].reaction.combo_hits,
-            before + i32::from(pickup)
-        );
-        assert_eq!(
-            battle.activity(ActorId::from_index(1)?),
-            if pickup {
-                Activity::Hurt
-            } else {
-                Activity::KnockedDown
-            }
+        let (hit, before, _) = first_pickup_contact(&fixture, &mut battle, 20, 3, chain)?;
+        let expected = if pickup {
+            Activity::Hurt
+        } else {
+            Activity::KnockedDown
+        };
+        observe!(format_args!("{mode:?}, corner={corner}, distance={distance}, chain={chain}");
+            !hit.suppresses_reaction() => pickup;
+            battle.actors()[1].reaction.combo_hits => before + i32::from(pickup);
+            battle.activity(ActorId::from_index(1)?) => expected;
         );
     }
     Ok(())
@@ -431,6 +395,15 @@ fn published_beast_pickup_uses_an_early_demonic_chaos_chain() -> Result<()> {
 #[ignore = "requires current named battle assets; CPU only"]
 fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Result<()> {
     let fixture = ColdEncounter::load()?;
+    let owner = native_key::<resonance_content::characters::Entry>(&fixture.files, 1)?;
+    let catalogue = &fixture.menus.ex_skills;
+    let follow = resonance_content::menu_data::ex_effect::FOLLOW_UP;
+    let skill = catalogue.characters[&owner]
+        .levels
+        .iter()
+        .flatten()
+        .find(|key| catalogue.skills[*key].effects.contains(&follow))
+        .context("Lloyd has no declared Follow Up skill")?;
     // Retain reaction poses and Sword Dancer's hidden first-stage parts;
     // stale geometry can manufacture pickups that the original game rejects.
     for (mode, arte, formation, follow_up, corner) in [
@@ -441,19 +414,7 @@ fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Res
         (Control::Manual, 9, 87, false, false),
         (Control::Manual, 9, 462, false, false),
     ] {
-        let owner = native_key::<resonance_content::characters::Entry>(&fixture.files, 1)?;
-        let skill = fixture.menus.ex_skills.characters[&owner]
-            .levels
-            .iter()
-            .flatten()
-            .find(|key| {
-                fixture.menus.ex_skills.skills[*key]
-                    .effects
-                    .contains(&resonance_content::menu_data::ex_effect::FOLLOW_UP)
-            })
-            .context("Lloyd has no declared Follow Up skill")?
-            .clone();
-        let skills = [follow_up.then_some(skill), None, None, None];
+        let skills = [follow_up.then(|| skill.clone()), None, None, None];
         let mut battle =
             fixture.battle_with_loadout(1, &[arte, 1], mode, formation, skills, |actor| {
                 // The recorded targets flinch on the opening slash. Start with the
@@ -467,18 +428,14 @@ fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Res
         if corner {
             battle.place_pair(650., 110.)?;
         }
-        let (hit, before, _) = first_pickup_contact(&mut battle, arte, 1, false)?;
-        assert_eq!(
-            hit.protection,
-            resonance_battle::HitProtection::Reduced,
-            "{mode:?}, arte={arte}, formation={formation}, follow_up={follow_up}"
+        let (hit, before, _) = first_pickup_contact(&fixture, &mut battle, arte, 1, false)?;
+        let reaction = &battle.actors()[1].reaction;
+        observe!(format_args!("{mode:?}, arte={arte}, formation={formation}, follow_up={follow_up}");
+            hit.protection => resonance_battle::HitProtection::Reduced;
+            battle.activity(ActorId::from_index(1)?) => Activity::KnockedDown;
+            reaction.combo_hits => before;
+            reaction.stagger.window => 0;
         );
-        assert_eq!(
-            battle.activity(ActorId::from_index(1)?),
-            Activity::KnockedDown
-        );
-        assert_eq!(battle.actors()[1].reaction.combo_hits, before);
-        assert_eq!(battle.actors()[1].reaction.stagger.window, 0);
     }
     Ok(())
 }
@@ -505,19 +462,16 @@ fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> R
         }
         battle.restore_fixture_placement(owner, [side * 650., 0., 0.], Some(side * 90.))?;
         battle.restore_fixture_placement(target, [side * 760., 0., 0.], Some(-side * 90.))?;
-        let mut hits = 0;
-        let input = assigned(technique_id(&battle.1, arte)?);
-        continuous_step(&mut battle, input, &mut hits)?;
-        let arcane = battle
-            .prepared_technique(owner, technique_id(&battle.1, arte)?)
-            .unwrap()
-            .action;
+        let opening = technique_id(&fixture.files, arte)?;
+        let fang = technique_id(&fixture.files, 1)?;
+        battle.combo_step(Some(opening))?;
+        let arcane = battle.prepared_technique(owner, opening).unwrap().action;
         let mut windows = Vec::new();
         let mut exhausted = false;
         for cycle in 0..24 {
             let mut started = 0;
             for _ in 0..240 {
-                let frame = continuous_step(&mut battle, BattleInput::default(), &mut hits)?;
+                let frame = battle.combo_step(None)?;
                 started += starts(&frame, owner, arcane);
                 if battle.activity(owner) == Activity::Idle {
                     break;
@@ -528,6 +482,7 @@ fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> R
                 "queued arcane arte did not execute exactly once"
             );
             assert_eq!(battle.activity(owner), Activity::Idle);
+            let hits = battle.hits;
             assert_eq!(
                 battle.activity(target),
                 Activity::KnockedDown,
@@ -543,19 +498,14 @@ fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> R
                 "TP exhaustion masked window exhaustion"
             );
             windows.push(battle.actors()[1].reaction.stagger.window);
-            let before = hits;
-            let input = assigned(technique_id(&battle.1, 1)?);
-            continuous_step(&mut battle, input, &mut hits)?;
-            continuous_step(&mut battle, BattleInput::default(), &mut hits)?;
-            let input = assigned(technique_id(&battle.1, arte)?);
-            continuous_step(&mut battle, input, &mut hits)?;
+            let before = battle.hits;
+            for command in [Some(fang), None, Some(opening)] {
+                battle.combo_step(command)?;
+            }
             let mut contact = None;
             for _ in 0..120 {
-                let frame = continuous_step(&mut battle, BattleInput::default(), &mut hits)?;
-                contact = frame.cues.iter().find_map(|cue| match cue {
-                    Cue::Hit { actor, result, .. } if *actor == target => Some(*result),
-                    _ => None,
-                });
+                let frame = battle.combo_step(None)?;
+                contact = contacts(&frame).next().map(|(_, hit)| hit);
                 if contact.is_some() {
                     break;
                 }
@@ -566,15 +516,16 @@ fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> R
                 assert_eq!(hit.protection, resonance_battle::HitProtection::Reduced);
                 assert_eq!(battle.activity(target), Activity::KnockedDown);
                 assert_eq!(battle.actors()[1].reaction.stagger.window, 0);
-                assert_eq!(hits, before);
+                assert_eq!(battle.hits, before);
                 exhausted = true;
                 break;
             }
             assert_eq!(battle.activity(target), Activity::Hurt);
-            assert_eq!(hits, before + 1);
+            assert_eq!(battle.hits, before + 1);
         }
         assert!(exhausted, "route never reached its pickup limit");
         assert!(windows.windows(2).all(|pair| pair[1] < pair[0]));
+        let hits = battle.hits;
         eprintln!(
             "pickup limit: arte={arte}, {mode:?}, side={side}, hits={hits}, idle windows={windows:?}"
         );

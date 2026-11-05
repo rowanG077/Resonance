@@ -8,17 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[cfg(test)]
 mod tests;
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(PartialEq, Eq, PartialOrd, Ord)]
 #[serde(untagged)]
 pub enum Groups {
     Both(PoolKey),
@@ -43,22 +33,19 @@ impl Groups {
 pub type TerrainGroups = BTreeMap<Terrain, Groups>;
 pub type SurfaceTerrain = BTreeMap<TerrainSurface, Option<Terrain>>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(untagged)]
 pub enum RegionGroups {
     Shared(String),
     Inline(Arc<TerrainGroups>),
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Region {
     pub id: u8,
     pub groups: RegionGroups,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later: Option<RegionGroups>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Continent {
     pub arenas: BTreeMap<Terrain, ArenaKey>,
     pub grid: Vec<[u8; AREA_COLUMNS]>,
@@ -67,8 +54,7 @@ pub struct Continent {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub surface_terrain: SurfaceTerrain,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Endpoint {
     pub position: [i32; 2],
     #[serde(default, skip_serializing_if = "zero")]
@@ -77,14 +63,12 @@ pub struct Endpoint {
 fn zero(value: &f32) -> bool {
     *value == 0.
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Dock {
     pub land: Endpoint,
     pub sea: Endpoint,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Definition {
     pub default_group: Groups,
     pub surface_terrain: SurfaceTerrain,

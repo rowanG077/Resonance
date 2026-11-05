@@ -1,7 +1,15 @@
 //! Shared driver for the residency regression and the optional diagnostic tool.
+use crate::new_game::Session;
 use crate::transition_metrics::{Place, Trace};
 use anyhow::{Context as ContextExt, Result, ensure};
-use bevy::{prelude::*, time::TimeUpdateStrategy};
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::{
+    prelude::*,
+    time::TimeUpdateStrategy::{self, ManualDuration},
+};
+use resonance_events::input::Button;
+use resonance_game::{clock::UPDATE_STEP, field::FieldInput};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 pub(super) struct Scenario {
@@ -10,19 +18,102 @@ pub(super) struct Scenario {
     pub boot_ms: f64,
     #[cfg(feature = "preparation-trace")]
     pub preparation_overlapped: bool,
-    mixer: resonance_playback::Control,
-    audio: resonance_playback::Offline,
+    mixer: resonance_audio::playback::Control,
+    audio: resonance_audio::playback::Offline,
     transition_sequence: u64,
 }
 
 impl Scenario {
     pub fn boot(resolution: crate::Resolution, configure: impl FnOnce(&mut App)) -> Result<Self> {
+        Self::boot_with_options(Self::options()?, resolution, configure)
+    }
+
+    pub fn options() -> Result<crate::RunOptions> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
-        Self::boot_with_options(
-            crate::test_support::run_options(std::path::PathBuf::from(root)),
-            resolution,
-            configure,
-        )
+        Ok(crate::test_support::run_options(root))
+    }
+
+    pub fn common(&self) -> std::sync::Arc<crate::loading::startup::Common> {
+        self.app
+            .world()
+            .resource::<crate::loading::Resident>()
+            .common
+            .get()
+            .expect("startup inputs missing")
+    }
+
+    pub fn enable_prediction(&mut self) {
+        let mut options = self.app.world_mut().resource_mut::<crate::RunOptions>();
+        options.capture = None;
+        options.speculative = true;
+    }
+
+    pub fn session(&self) -> &Session {
+        self.app.world().resource()
+    }
+
+    pub fn session_mut(&mut self) -> &mut Session {
+        self.app.world_mut().resource_mut::<Session>().into_inner()
+    }
+
+    pub fn wait_for_playback(&mut self) -> Result<()> {
+        self.wait("startup never released playback", |app| {
+            app.world().resource::<crate::timing::Ready>().0
+        })
+    }
+
+    pub fn enter_playable_field(&mut self) -> Result<()> {
+        self.enter(332)?;
+        self.app.insert_resource(ManualDuration(UPDATE_STEP));
+        self.wait("field did not release control", |app| {
+            app.world()
+                .resource::<Session>()
+                .field()
+                .player_has_control()
+        })
+    }
+
+    pub fn press(&mut self, button: Button) -> Result<()> {
+        self.session_mut().field_mut().step(FieldInput {
+            pressed_buttons: [button].into(),
+            ..default()
+        })
+    }
+
+    pub fn advance(&mut self, frames: usize) -> Result<()> {
+        for _ in 0..frames {
+            self.update()?;
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self, frames: usize) -> Result<()> {
+        self.app.insert_resource(ManualDuration(UPDATE_STEP));
+        self.advance(frames)?;
+        self.app.insert_resource(ManualDuration(Duration::ZERO));
+        Ok(())
+    }
+
+    pub fn request_screenshot(&mut self) -> Receiver<Image> {
+        let framebuffer = self.app.world().resource::<crate::Framebuffer>().0.clone();
+        let (send, receive) = mpsc::channel();
+        self.app.world_mut().spawn(Screenshot(framebuffer)).observe(
+            move |event: On<ScreenshotCaptured>| {
+                send.send(event.image.clone()).unwrap();
+            },
+        );
+        receive
+    }
+
+    pub fn read_screenshot(&mut self, receive: Receiver<Image>) -> Result<Image> {
+        let start = Instant::now();
+        loop {
+            if let Ok(image) = receive.try_recv() {
+                return Ok(image);
+            }
+            ensure!(start.elapsed().as_secs() < 30, "screenshot timed out");
+            self.update()?;
+        }
     }
 
     pub fn boot_with_options(
@@ -41,7 +132,7 @@ impl Scenario {
         configure(&mut app);
         app.finish();
         app.cleanup();
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.insert_resource(ManualDuration(Duration::ZERO));
         #[cfg(feature = "preparation-trace")]
         let mut preparation_overlapped = false;
         loop {
@@ -68,7 +159,7 @@ impl Scenario {
             ensure!(began.elapsed().as_secs() < 60, "residency boot timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
-        let (mixer, audio) = resonance_playback::Offline::new();
+        let (mixer, audio) = resonance_audio::playback::Offline::new();
         Ok(Self {
             app,
             #[cfg(feature = "preparation-trace")]
@@ -86,16 +177,13 @@ impl Scenario {
             .app
             .world()
             .contains_resource::<crate::new_game::scene_fade::Fade>()
-            && matches!(self.app.world().resource::<TimeUpdateStrategy>(), TimeUpdateStrategy::ManualDuration(duration) if duration.is_zero());
+            && matches!(self.app.world().resource::<TimeUpdateStrategy>(), ManualDuration(duration) if duration.is_zero());
         if held {
-            self.app.insert_resource(TimeUpdateStrategy::ManualDuration(
-                resonance_game::clock::UPDATE_STEP,
-            ));
+            self.app.insert_resource(ManualDuration(UPDATE_STEP));
         }
         self.app.update();
         if held {
-            self.app
-                .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+            self.app.insert_resource(ManualDuration(Duration::ZERO));
         }
         crate::playthrough::check_exit(&self.app)?;
         crate::audio_output::attach_players(self.app.world_mut(), &self.mixer)?;
@@ -117,14 +205,15 @@ impl Scenario {
         }
     }
 
-    pub fn native_field(&self, map: u32) -> Result<resonance_content::field::document::Key> {
-        let root = &self.app.world().resource::<crate::RunOptions>().assets;
-        let library = self
-            .app
-            .world()
+    fn library(&self) -> Result<resonance_content::library::Library> {
+        let world = self.app.world();
+        world
             .resource::<crate::loading::Resident>()
-            .library(root)?;
-        library.native_key::<resonance_content::field::document::Definition>(map)
+            .library(&world.resource::<crate::RunOptions>().assets)
+    }
+
+    pub fn native_field(&self, map: u32) -> Result<resonance_content::field::document::Key> {
+        self.library()?.native_key(map)
     }
 
     pub fn enter(&mut self, map: u32) -> Result<()> {
@@ -134,13 +223,8 @@ impl Scenario {
 
     pub fn request_scene(&mut self, map: u32) -> Result<()> {
         let field = self.native_field(map)?;
-        self.app
-            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-        if self
-            .app
-            .world()
-            .contains_resource::<crate::new_game::Session>()
-        {
+        self.app.insert_resource(ManualDuration(Duration::ZERO));
+        if self.app.world().contains_resource::<Session>() {
             self.request_destination(resonance_events::SceneDestination::Field {
                 field,
                 position: [-100., -100., 0.],
@@ -148,13 +232,7 @@ impl Scenario {
             })?;
         } else {
             ensure!(map == 332, "the residency fixture starts in field 332");
-            let common = self
-                .app
-                .world()
-                .resource::<crate::loading::Resident>()
-                .common
-                .get()
-                .context("startup inputs missing")?;
+            let common = self.common();
             let work = tempfile::tempdir()?;
             let save = work.path().join("checkpoint.json");
             crate::saves::prepare_checkpoint_fixture(
@@ -177,13 +255,8 @@ impl Scenario {
         &mut self,
         destination: resonance_events::SceneDestination,
     ) -> Result<()> {
-        self.app
-            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-        let mut session = self
-            .app
-            .world_mut()
-            .resource_mut::<crate::new_game::Session>();
-        let events = session.events_mut();
+        self.app.insert_resource(ManualDuration(Duration::ZERO));
+        let events = self.session_mut().events_mut();
         let resources = events.resources().clone();
         events
             .world
@@ -192,13 +265,7 @@ impl Scenario {
     }
 
     pub fn request_world(&mut self) -> Result<()> {
-        let root = &self.app.world().resource::<crate::RunOptions>().assets;
-        let library = self
-            .app
-            .world()
-            .resource::<crate::loading::Resident>()
-            .library(root)?;
-        let key = library.native_key::<resonance_content::overworld::landmarks::Landmark>(2)?;
+        let key = self.library()?.native_key(2)?;
         self.request_destination(resonance_events::SceneDestination::Landmark { key, direction: 0 })
     }
 
@@ -208,21 +275,8 @@ impl Scenario {
     }
 
     pub fn native_cinematic(&mut self, original: u16) -> Result<()> {
-        let root = &self.app.world().resource::<crate::RunOptions>().assets;
-        let library = self
-            .app
-            .world()
-            .resource::<crate::loading::Resident>()
-            .library(root)?;
-        let key = library
-            .native_key::<resonance_content::overworld::document::cinematics::Presentation>(
-                u32::from(original),
-            )?;
-        let mut session = self
-            .app
-            .world_mut()
-            .resource_mut::<crate::new_game::Session>();
-        let events = session.events_mut();
+        let key = self.library()?.native_key(u32::from(original))?;
+        let events = self.session_mut().events_mut();
         let resources = events.resources().clone();
         events
             .world
@@ -249,7 +303,7 @@ impl Scenario {
     fn wait_for_place(&mut self, target: Place) -> Result<()> {
         self.wait("scene admission timed out", |app| {
             app.world()
-                .get_resource::<crate::new_game::Session>()
+                .get_resource::<Session>()
                 .is_some_and(|session| {
                     (match &target {
                         Place::Field(field) => session.field_key() == Some(field),
@@ -287,9 +341,7 @@ impl Scenario {
     }
 
     pub fn battle(&mut self) -> Result<resonance_events::battle::Request> {
-        self.battle_with_clock(TimeUpdateStrategy::ManualDuration(
-            resonance_game::clock::UPDATE_STEP,
-        ))
+        self.battle_with_clock(ManualDuration(UPDATE_STEP))
     }
 
     #[cfg(feature = "preparation-trace")]
@@ -309,7 +361,7 @@ impl Scenario {
     ) -> Result<resonance_events::battle::Request> {
         let realtime = matches!(clock, TimeUpdateStrategy::Automatic);
         self.app.insert_resource(clock);
-        let session = self.app.world().resource::<crate::new_game::Session>();
+        let session = self.session();
         let library = session
             .events()
             .resources()
@@ -319,9 +371,7 @@ impl Scenario {
         let arena =
             library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
         let request = self
-            .app
-            .world_mut()
-            .resource_mut::<crate::new_game::Session>()
+            .session_mut()
             .events_mut()
             .world
             .request_battle(resonance_events::battle::Setup {
@@ -357,8 +407,7 @@ impl Scenario {
             !realtime || observed_shatter,
             "battle benchmark requires a visible outgoing scene and shatter"
         );
-        self.app
-            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        self.app.insert_resource(ManualDuration(Duration::ZERO));
         self.wait_for_transition(Place::Battle)?;
         Ok(request)
     }
@@ -370,7 +419,7 @@ impl Scenario {
         self.wait("battle return timed out", |app| {
             !app.world().contains_resource::<crate::battle::Owner>() && scene_ready(app)
         })?;
-        let session = self.app.world().resource::<crate::new_game::Session>();
+        let session = self.session();
         self.wait_for_transition(if session.is_field() {
             Place::Field(session.field_key().unwrap().clone())
         } else {

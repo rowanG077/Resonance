@@ -223,18 +223,12 @@ mod tests {
         assert_eq!(common.len(), 2);
         let common = Arc::new(common);
         let models = common.clone();
-        assert_eq!(
-            models
-                .prepare(&files, &part, ResourceId(11), true)?
-                .resource(),
-            ResourceId(11)
-        );
-        assert_eq!(
-            models
-                .prepare(&files, &part, ResourceId(22), true)?
-                .resource(),
-            ResourceId(22)
-        );
+        for resource in [ResourceId(11), ResourceId(22)] {
+            assert_eq!(
+                models.prepare(&files, &part, resource, true)?.resource(),
+                resource
+            );
+        }
         assert_eq!(common.hits(), 2);
 
         let mut changed = files.clone();
@@ -244,7 +238,7 @@ mod tests {
         }
         .encode(&part.rig.skeleton)?
         .into();
-        changed.insert("motion.glb".into(), edited.clone());
+        changed.insert("motion.glb".into(), edited);
         models.prepare(&changed, &part, ResourceId(33), true)?;
         assert_eq!(
             common.hits(),
@@ -254,47 +248,43 @@ mod tests {
         let entry = &common.entries[&key(&part, true)?];
         assert!(!entry.matches(&changed));
         assert!(entry.matches(&files));
-        changed.remove("motion.glb");
-        assert!(
-            models
-                .prepare(&changed, &part, ResourceId(33), true)
-                .is_err()
-        );
-        changed.insert("motion.glb".into(), Arc::from(&b"invalid motion"[..]));
-        assert!(
-            models
-                .prepare(&changed, &part, ResourceId(33), true)
-                .is_err()
-        );
-        changed = files.clone();
-        changed.insert("mesh.glb".into(), Arc::from(&b"invalid mesh"[..]));
-        assert!(
-            models
-                .prepare(&changed, &part, ResourceId(33), true)
-                .is_err()
-        );
-
-        let mut altered = part.clone();
-        altered.layers[0].scene.bone_names.clear();
-        assert!(
-            models
-                .prepare(&files, &altered, ResourceId(44), true)
-                .is_err()
-        );
-        altered = part.clone();
-        altered.rig.skeleton.bones[0].bind.translation[0] = 9.;
-        assert!(
-            models
-                .prepare(&files, &altered, ResourceId(44), true)
-                .is_err()
-        );
-        altered = part.clone();
-        altered.layers[0].animation = Some(99);
-        assert!(
-            models
-                .prepare(&files, &altered, ResourceId(44), true)
-                .is_err()
-        );
+        for (path, replacement) in [
+            ("motion.glb", None),
+            ("motion.glb", Some(&b"invalid motion"[..])),
+            ("mesh.glb", Some(&b"invalid mesh"[..])),
+        ] {
+            let mut changed = files.clone();
+            if let Some(bytes) = replacement {
+                changed.insert(path.into(), Arc::from(bytes));
+            } else {
+                changed.remove(path);
+            }
+            assert!(
+                models
+                    .prepare(&changed, &part, ResourceId(33), true)
+                    .is_err(),
+                "unexpectedly accepted {path} with {replacement:?}"
+            );
+        }
+        let reject = |reason: &str, change: fn(&mut ModelPart)| {
+            let mut altered = part.clone();
+            change(&mut altered);
+            assert!(
+                models
+                    .prepare(&files, &altered, ResourceId(44), true)
+                    .is_err(),
+                "unexpectedly accepted {reason}"
+            );
+        };
+        reject("missing bones", |part| {
+            part.layers[0].scene.bone_names.clear()
+        });
+        reject("changed bind pose", |part| {
+            part.rig.skeleton.bones[0].bind.translation[0] = 9.
+        });
+        reject("unknown animation", |part| {
+            part.layers[0].animation = Some(99)
+        });
         models.prepare(&files, &part, ResourceId(55), true)?;
         assert_eq!(
             common.len(),

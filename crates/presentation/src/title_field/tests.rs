@@ -166,7 +166,7 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
 }
 
 fn render_audio(assets: crate::audio::PlaybackAssets) -> Result<Vec<f32>> {
-    use resonance_playback::Decodable;
+    use resonance_audio::playback::Decodable;
     let (source, control) = assets.session(false);
     let mut decoder = source.decoder();
     let mut pcm = Vec::new();

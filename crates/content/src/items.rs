@@ -5,25 +5,17 @@ use crate::{
     session::ItemDefinition,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 mod format;
 pub use format::*;
 mod descriptions;
 pub use descriptions::{Description, SuppressingDescription};
-pub type DescriptionKey = crate::resources::Key<Description>;
-impl crate::resources::Resource for Description {
-    const FAMILY: &'static str = "equipment-description";
-    const ROOT: &'static str = "equipment-descriptions";
-    const ENTRY: &'static str = "description.jsonc";
-}
+resource_paths!(Description as DescriptionKey; "equipment-description", "equipment-descriptions", "description.jsonc");
 
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "item";
-    const ROOT: &'static str = "items";
-    const ENTRY: &'static str = "item.jsonc";
+    resource_paths!("item", "items");
     fn validate(&self) -> Result<()> {
         if let Some(icon) = &self.icon {
             crate::library::validate_path(&icon.image)?;
@@ -38,19 +30,16 @@ impl crate::resources::Resource for Entry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub category: Category,
     #[serde(default, skip_serializing_if = "Characters::is_empty")]
     pub characters: Characters,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_limit: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub field_usable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub battle_usable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<menu_data::ItemView>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stats: BTreeMap<Statistic, i16>,
@@ -58,33 +47,26 @@ pub struct Entry {
     pub properties: EquipmentProperties,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub price: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transforms_to: Option<Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_use: Option<Action>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle_use: Option<BattlePolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<menu_data::ItemAttention>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub meal_recovery_excluded: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<crate::battle_model::document::EquipmentKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<Icon>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Icon {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub rect: [u32; 4],
     pub size: [u32; 2],
 }
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 pub struct BattlePolicy {
     #[serde(flatten)]
     pub effect: BattleUse,
@@ -93,7 +75,7 @@ pub struct BattlePolicy {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub records_potion_use: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BattleUse {
     Recover {

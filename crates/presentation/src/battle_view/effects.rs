@@ -7,7 +7,7 @@ mod geometry;
 #[path = "effects_resident.rs"]
 pub(super) mod resident;
 
-use super::{ActorOrder, LAYER};
+use super::{ActorOrder, LAYER, StreamDraw};
 use crate::{
     draw_order::{DrawOrder, Layer},
     gpu_prepare as gpu,
@@ -15,8 +15,9 @@ use crate::{
     scene::{SampledImages, sampled_image},
 };
 use anyhow::{Context as ContextExt, Result, ensure};
+#[cfg(test)]
+use bevy::camera::visibility::RenderLayers;
 use bevy::{
-    camera::visibility::{NoFrustumCulling, RenderLayers},
     image::{ImageLoaderSettings, ImageSampler},
     prelude::*,
 };
@@ -49,35 +50,22 @@ pub(super) fn load_sprite(
         .load(crate::texture::model_path(path))
 }
 
-struct LoadedTexture {
-    spec: Texture,
-    images: BTreeMap<usize, Handle<Image>>,
-}
-impl LoadedTexture {
-    fn load(
-        spec: Texture,
-        pages: impl IntoIterator<Item = usize>,
-        load_image: &mut impl FnMut(&EffectImage) -> Result<Handle<Image>>,
-    ) -> Result<Self> {
-        let images = pages
-            .into_iter()
-            .map(|page| {
-                let image = spec
-                    .images
-                    .get(page)
-                    .context("particle texture page missing")?;
-                Ok((page, load_image(image)?))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self { spec, images })
-    }
+// Render banks keep the authored texture descriptions intact. GPU handles
+// are sparse because an encounter may use just one page of a large palette.
+type Page = (u8, usize, usize); // slot, color/opacity channel, page
+type Pages = BTreeSet<Page>;
+
+/// Only successfully validated declarations and their material variants reach the renderer.
+struct Member {
+    declaration: Declaration,
+    palettes: BTreeSet<[u8; 2]>,
+    blends: BTreeSet<u8>,
 }
 
 struct Bank {
-    declarations: BTreeMap<u16, Declaration>,
-    palettes: BTreeMap<u16, BTreeSet<[u8; 2]>>,
-    blends: BTreeMap<u16, BTreeSet<u8>>,
-    textures: BTreeMap<u8, Vec<LoadedTexture>>,
+    members: BTreeMap<u16, Member>,
+    textures: BTreeMap<u8, Vec<Texture>>,
+    images: BTreeMap<Page, Handle<Image>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -136,7 +124,36 @@ impl ModelStyle {
     }
 }
 
+fn particle_blend(mode: u8) -> Result<Blend> {
+    Blend::ALL
+        .get(usize::from(mode))
+        .copied()
+        .context("unsupported particle blend")
+}
+
 impl Bank {
+    fn load(
+        members: BTreeMap<u16, Member>,
+        mut textures: BTreeMap<u8, Vec<Texture>>,
+        wanted: Pages,
+        load_image: &mut impl FnMut(&EffectImage) -> Result<Handle<Image>>,
+    ) -> Result<Self> {
+        let mut images = BTreeMap::new();
+        for key @ (slot, channel, page) in wanted {
+            let image = textures[&slot][channel]
+                .images
+                .get(page)
+                .context("particle texture page missing")?;
+            images.insert(key, load_image(image)?);
+        }
+        textures.retain(|slot, _| images.keys().any(|(s, _, _)| s == slot));
+        Ok(Self {
+            members,
+            textures,
+            images,
+        })
+    }
+
     fn material(
         &self,
         resource: ResourceId,
@@ -154,11 +171,11 @@ impl Bank {
                 palette_set,
             } => {
                 let textures = &self.textures[&slot];
-                let color = textures[0].spec.palette_image(palette_set, palettes[0])?;
+                let color = textures[0].palette_image(palette_set, palettes[0])?;
                 let alpha = dual
-                    .then(|| textures[1].spec.palette_image(palette_set, palettes[1]))
+                    .then(|| textures[1].palette_image(palette_set, palettes[1]))
                     .transpose()?;
-                let page = &textures[0].spec.images[color];
+                let page = &textures[0].images[color];
                 (
                     Some(Atlas {
                         resource,
@@ -173,9 +190,7 @@ impl Bank {
         Ok((
             MaterialKey {
                 atlas,
-                blend: *Blend::ALL
-                    .get(usize::from(blend.unwrap_or(visual.blend)))
-                    .context("unsupported particle blend")?,
+                blend: particle_blend(blend.unwrap_or(visual.blend))?,
                 depth_test: visual.depth_test,
                 depth_write: visual.depth_write,
                 clip_below_floor: declaration.template()?.state.effect_group.is_some(),
@@ -186,11 +201,6 @@ impl Bank {
     }
 }
 
-struct Draw {
-    entity: Entity,
-    data: crate::materials::GeometryData,
-}
-
 /// Sprites are built in the same coordinates as their owner and its bones.
 /// A detached viewport places that entire space on its own render layer.
 #[derive(Clone, Copy)]
@@ -199,81 +209,81 @@ pub(super) struct Placement {
     pub transform: Mat4,
 }
 
-pub(super) enum View {
-    Battle(Mat3),
-    Menu(Placement),
+#[derive(Clone, Copy)]
+pub(super) enum View<'a> {
+    Battle(&'a BattleFrame, Mat3),
+    Menu(&'a [ModelFrame], Placement),
 }
 
+/// Sprites, wing sparkles and model particles share one scene lifecycle.
 pub(super) struct Effects {
+    pub(super) models: super::model_particles::Pool,
     diagnostics: Diagnostics,
     banks: BTreeMap<ResourceId, Bank>,
     materials: BTreeMap<MaterialKey, Handle<TitleSurface>>,
-    draws: Vec<Draw>,
-    vertices: geometry::Vertices,
+    stream: SpriteStream,
     wing_resource: Option<ResourceId>,
     prepared: bool,
+}
+
+/// Reuse the same stream slots for ordinary sprites, scene sampling, wings and
+/// shadows. A failed or empty draw leaves the slot available for the next one.
+#[derive(Default)]
+struct SpriteStream {
     mesh: Handle<Mesh>,
+    draws: Vec<StreamDraw>,
+    vertices: geometry::Vertices,
+    next: usize,
+    layer: usize,
+    placement: Option<GlobalTransform>,
+}
+
+impl SpriteStream {
+    fn publish(
+        &mut self,
+        commands: &mut Commands,
+        surface: &Handle<TitleSurface>,
+        sample: Option<crate::native::SceneSample>,
+        order: DrawOrder,
+        populate: impl FnOnce(&mut geometry::Vertices) -> Result<()>,
+    ) -> Result<()> {
+        if self.next == self.draws.len() {
+            self.draws.push(StreamDraw::spawn(
+                commands,
+                self.mesh.clone(),
+                surface.clone(),
+                self.layer,
+            ));
+        }
+        let draw = &self.draws[self.next];
+        if !geometry::update_geometry(&draw.data, &mut self.vertices, populate)? {
+            return Ok(());
+        }
+        let mut entity = commands.entity(draw.entity);
+        if let Some(placement) = self.placement {
+            entity.insert(placement);
+        }
+        if let Some(sample) = sample {
+            entity.insert(sample);
+        } else {
+            entity
+                .remove::<crate::native::SceneSample>()
+                .insert(MeshMaterial3d(surface.clone()));
+        }
+        entity.insert((Visibility::Inherited, order));
+        self.next += 1;
+        Ok(())
+    }
 }
 
 impl Effects {
-    pub fn model_styles(&self) -> BTreeSet<ModelStyle> {
+    fn model_styles(&self) -> BTreeSet<ModelStyle> {
         self.banks
             .values()
-            .flat_map(|bank| bank.declarations.values())
-            .filter_map(|d| d.model_visual().ok())
+            .flat_map(|bank| bank.members.values())
+            .filter_map(|member| member.declaration.model_visual().ok())
             .flat_map(|v| [ModelStyle::new(v, true), ModelStyle::new(v, false)])
             .collect()
-    }
-
-    pub fn apply_models(
-        &self,
-        pool: &mut super::model_particles::Pool,
-        particles: &[ParticleFrame],
-        order: &ActorOrder,
-        light: [f32; 3],
-        commands: &mut Commands,
-        surfaces: &mut Assets<TitleSurface>,
-    ) -> Result<()> {
-        pool.retain(particles, commands, surfaces);
-        pool.clear_pose();
-        for (index, particle) in particles.iter().enumerate() {
-            if particle.model.is_none() {
-                continue;
-            }
-            let result = (|| {
-                let (style, pass) = self.model_pass(particle, order)?;
-                pool.apply(particle, style, pass, index, light, commands, surfaces)
-            })();
-            if result.is_err() {
-                pool.hide(particle.id, commands);
-            }
-            self.diagnostics.attempt(
-                &format!(
-                    "battle model particle {}:{}",
-                    particle.resource, particle.member
-                ),
-                result,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn model_pass(
-        &self,
-        particle: &ParticleFrame,
-        actors: &ActorOrder,
-    ) -> Result<(ModelStyle, Layer)> {
-        let declaration = self
-            .banks
-            .get(&particle.resource)
-            .and_then(|bank| bank.declarations.get(&particle.member))
-            .context("unprepared model particle declaration")?;
-        let visual = declaration.model_visual()?;
-        let order = actors.effect(particle.draw_after, !visual.before_actor)?;
-        Ok((
-            ModelStyle::new(visual, particle.state.colors[0][3] == 255),
-            order,
-        ))
     }
 
     pub fn load(
@@ -324,52 +334,22 @@ impl Effects {
                     ),
                 )?;
             }
-            let mut declarations = BTreeMap::new();
-            let mut palettes = BTreeMap::new();
-            let mut blends = BTreeMap::new();
-            let mut wanted: BTreeMap<(u8, usize), BTreeSet<usize>> = BTreeMap::new();
+            let mut members = BTreeMap::new();
+            let mut wanted = Pages::new();
             for &member in &bank.members {
-                let selected = diagnostics.attempt(
+                if let Some((selected, pages)) = diagnostics.attempt(
                     &format!("battle particle {}:{member}", bank.resource),
                     select_declaration(&bank, member),
-                )?;
-                if let Some((declaration, pairs, pages)) = selected {
-                    for (key, values) in pages {
-                        wanted.entry(key).or_default().extend(values);
-                    }
-                    palettes.insert(member, pairs);
-                    let mut modes = bank.blends.get(&member).cloned().unwrap_or_default();
-                    modes.insert(match &declaration {
-                        Declaration::Particle { visual, .. } => visual.blend,
-                        Declaration::ModelParticle { visual, .. } => visual.blend,
-                        _ => continue,
-                    });
-                    blends.insert(member, modes);
-                    declarations.insert(member, declaration);
+                )? {
+                    wanted.extend(pages);
+                    members.insert(member, selected);
                 }
             }
-            let textures = diagnostics.attempt(
+            let Some(loaded) = diagnostics.attempt(
                 &format!("battle particle textures {}", bank.resource),
-                bank.textures
-                    .into_iter()
-                    .filter(|(slot, _)| wanted.keys().any(|(s, _)| s == slot))
-                    .map(|(slot, textures)| {
-                        let textures = textures
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, spec)| {
-                                LoadedTexture::load(
-                                    spec,
-                                    wanted.get(&(slot, index)).into_iter().flatten().copied(),
-                                    &mut load_image,
-                                )
-                            })
-                            .collect::<Result<_>>()?;
-                        Ok((slot, textures))
-                    })
-                    .collect::<Result<_>>(),
-            )?;
-            let Some(textures) = textures else {
+                Bank::load(members, bank.textures, wanted, &mut load_image),
+            )?
+            else {
                 continue;
             };
             if prepared.contains_key(&bank.resource) {
@@ -379,15 +359,7 @@ impl Effects {
                 )?;
                 continue;
             }
-            prepared.insert(
-                bank.resource,
-                Bank {
-                    declarations,
-                    palettes,
-                    blends,
-                    textures,
-                },
-            );
+            prepared.insert(bank.resource, loaded);
         }
         if let Some(wings) = wings {
             let spec = wings
@@ -395,100 +367,53 @@ impl Effects {
                 .context("wing sparkle texture is missing")?
                 .clone();
             let pages = ModelAccessory::SPARKLE_PALETTES
-                .map(|palette| spec.palette_image(0, palette))
                 .into_iter()
-                .collect::<Result<Vec<_>>>()?;
-            let texture = LoadedTexture::load(spec, pages, &mut load_image)?;
+                .map(|palette| spec.palette_image(0, palette).map(|page| (0, 0, page)))
+                .collect::<Result<_>>()?;
+            let bank = Bank::load(
+                BTreeMap::new(),
+                [(0, vec![spec])].into(),
+                pages,
+                &mut load_image,
+            )?;
             ensure!(
-                prepared
-                    .insert(
-                        wings.resource,
-                        Bank {
-                            declarations: BTreeMap::new(),
-                            palettes: BTreeMap::new(),
-                            blends: BTreeMap::new(),
-                            textures: BTreeMap::from([(0, vec![texture])]),
-                        }
-                    )
-                    .is_none(),
+                prepared.insert(wings.resource, bank).is_none(),
                 "duplicate wing particle resource"
             );
         }
         Ok(Self {
             diagnostics,
             banks: prepared,
+            models: default(),
             materials: BTreeMap::new(),
-            draws: Vec::new(),
-            vertices: geometry::Vertices::default(),
+            stream: Default::default(),
             wing_resource: wings.map(|wings| wings.resource),
             prepared: false,
-            mesh: Handle::default(),
         })
     }
 
     pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.banks
-            .values()
-            .flat_map(|b| b.textures.values())
-            .flatten()
-            .flat_map(|t| t.images.values())
+        self.models
+            .images()
+            .chain(self.banks.values().flat_map(|bank| bank.images.values()))
     }
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Handle<Image>> {
-        self.banks
-            .values_mut()
-            .flat_map(|b| b.textures.values_mut())
-            .flatten()
-            .flat_map(|t| t.images.values_mut())
+        self.models.images_mut().chain(
+            self.banks
+                .values_mut()
+                .flat_map(|bank| bank.images.values_mut()),
+        )
     }
 
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.draws.iter().map(|d| d.entity)
+        self.stream.draws.iter().map(|d| d.entity)
     }
 
     pub(super) fn hide(&self, commands: &mut Commands) {
+        self.models.hide_all(commands);
         for entity in self.entities() {
             commands.entity(entity).insert(Visibility::Hidden);
         }
-    }
-
-    fn wing_slots(&self) -> usize {
-        self.wing_resource
-            .map_or(0, |_| ModelAccessory::SPARKLE_PALETTES.len())
-    }
-
-    // Shadows and wing sparkles have fixed slots. Particles grow after them.
-    fn prepare_draws(
-        &mut self,
-        commands: &mut Commands,
-        mesh: &Handle<Mesh>,
-        layer: usize,
-        shadows: usize,
-    ) {
-        self.mesh = mesh.clone();
-        if let Some(surface) = self.materials.values().next() {
-            for _ in 0..shadows + self.wing_slots() {
-                self.draws
-                    .push(spawn(commands, mesh.clone(), surface.clone(), layer));
-            }
-        }
-    }
-
-    pub(super) fn prepare_menu(
-        &mut self,
-        commands: &mut Commands,
-        assets: &mut super::AssetsForView,
-        sampled: &mut SampledImages,
-        layer: usize,
-    ) -> Result<()> {
-        self.prepare_bindings(
-            &mut assets.surfaces,
-            &mut assets.images,
-            sampled,
-            assets.effect_bindings.as_deref(),
-            false,
-        )?;
-        self.prepare_draws(commands, &assets.geometry_mesh.0, layer, 0);
-        Ok(())
     }
 
     /// Startup retains material bindings without allocating live draw slots.
@@ -506,35 +431,53 @@ impl Effects {
         Ok(())
     }
 
-    pub fn prepare(
+    /// Resolve all live effect templates before exposing the first frame.
+    /// Draw slots are allocated when first used by a visible scene.
+    pub(super) fn prepare(
         &mut self,
-        commands: &mut Commands,
-        mesh: &Handle<Mesh>,
-        (surfaces, images): (&mut Assets<TitleSurface>, &mut Assets<Image>),
+        server: &AssetServer,
+        assets: &mut super::AssetsForView,
         sampled: &mut SampledImages,
-        resident: Option<&resident::ResidentBindings>,
-        report: &mut gpu::Report,
-    ) -> Result<()> {
+        toon: &Handle<Image>,
+        mut report: Option<&mut gpu::Report>,
+    ) -> Result<bool> {
         if self.prepared {
-            return Ok(());
+            return Ok(true);
         }
-        self.prepare_bindings(surfaces, images, sampled, resident, false)?;
-        // Scene distortion samples its mask directly, outside the material list.
-        report.images.extend(self.images().map(Handle::id));
-        self.prepare_draws(commands, mesh, LAYER, 2);
-        for material in self.materials.values() {
-            report.prepare(
-                gpu::View::Battle,
-                mesh.id(),
-                surfaces
-                    .get(material)
-                    .expect("prepared battle effect material"),
-                true,
-                None,
-            );
+        let styles = self.model_styles();
+        if !self.models.prepare(
+            report.as_deref_mut(),
+            server,
+            assets,
+            sampled,
+            toon,
+            &styles,
+            &self.diagnostics,
+        )? {
+            return Ok(false);
+        }
+        self.prepare_bindings(
+            &mut assets.surfaces,
+            &mut assets.images,
+            sampled,
+            assets.effect_bindings.as_deref(),
+            false,
+        )?;
+        let mesh = &assets.geometry_mesh.0;
+        self.stream.mesh = mesh.clone();
+        if let Some(report) = report {
+            // Scene distortion samples its mask directly, outside the material list.
+            report.images.extend(self.images().map(Handle::id));
+            for handle in self.materials.values() {
+                let surface = assets
+                    .surfaces
+                    .get(handle)
+                    .expect("prepared battle effect material");
+                report.prepare(gpu::View::Battle, mesh.id(), surface, true, None);
+            }
         }
         self.prepared = true;
-        Ok(())
+        Ok(true)
     }
 
     fn prepare_bindings(
@@ -554,49 +497,31 @@ impl Effects {
             keys.extend(material_keys(resource, bank)?);
         }
         if let Some(resource) = self.wing_resource {
-            let texture = &self.banks[&resource].textures[&0][0].spec;
+            let texture = &self.banks[&resource].textures[&0][0];
             for palette in ModelAccessory::SPARKLE_PALETTES {
                 keys.insert(wing_key(resource, texture.palette_image(0, palette)?));
             }
         }
         for key in keys {
-            let binding_key = self.binding_key(key);
+            let (binding_key, sources) = self.binding(key);
             if let Some(surface) = resident.and_then(|resident| resident.get(&binding_key, warming))
             {
                 self.materials.insert(key, surface);
                 continue;
             }
-            let texture = |index: usize,
-                           page: usize,
-                           images: &mut Assets<Image>,
-                           sampled: &mut SampledImages| {
-                let atlas = key.atlas?;
-                let t = &self.banks[&atlas.resource].textures[&atlas.slot][index];
-                sampled_image(
-                    Some((
-                        t.images[&page].clone(),
-                        // Particle atlases clamp even when the shared image requests tiling.
-                        TextureBinding {
-                            texture: 0,
-                            wrap_u: TextureWrap::Clamp,
-                            wrap_v: TextureWrap::Clamp,
-                            nearest_min: false,
-                            nearest_mag: false,
-                            mipmapped: false,
-                            scale: TextureBinding::unscaled(),
-                        },
-                    )),
-                    images,
-                    sampled,
-                )
-            };
-            let color = key
-                .atlas
-                .and_then(|atlas| texture(0, atlas.color, images, sampled));
-            let alpha = key
-                .atlas
-                .and_then(|atlas| atlas.alpha)
-                .and_then(|page| texture(1, page, images, sampled));
+            // Particle atlases clamp even when the shared image requests tiling.
+            let [color, alpha] = sources.map(|handle| {
+                let binding = TextureBinding {
+                    texture: 0,
+                    wrap_u: TextureWrap::Clamp,
+                    wrap_v: TextureWrap::Clamp,
+                    nearest_min: false,
+                    nearest_mag: false,
+                    mipmapped: false,
+                    scale: TextureBinding::unscaled(),
+                };
+                sampled_image(handle.map(|h| (h.clone(), binding)), images, sampled)
+            });
             let mut recipe = particle_surface(key, color, alpha);
             recipe.uv_regions = binding_key.regions;
             let surface = surfaces.add(recipe);
@@ -605,53 +530,110 @@ impl Effects {
         Ok(())
     }
 
-    fn binding_key(&self, key: MaterialKey) -> resident::Key {
+    fn binding(&self, key: MaterialKey) -> (resident::Key, [Option<&Handle<Image>>; 2]) {
         let Some(atlas) = key.atlas else {
-            return resident::Key::new(key, None, None);
+            return (resident::Key::new(key, None, None), [None; 2]);
         };
-        let textures = &self.banks[&atlas.resource].textures[&atlas.slot];
-        let mut binding = resident::Key::new(
-            key,
-            Some(&textures[0].images[&atlas.color]),
-            atlas.alpha.map(|page| &textures[1].images[&page]),
-        );
+        let bank = &self.banks[&atlas.resource];
+        let textures = &bank.textures[&atlas.slot];
+        let color = Some(&bank.images[&(atlas.slot, 0, atlas.color)]);
+        let alpha = atlas.alpha.map(|page| &bank.images[&(atlas.slot, 1, page)]);
+        let mut binding = resident::Key::new(key, color, alpha);
         binding.regions = [
-            textures[0].spec.images[atlas.color].region,
-            atlas
-                .alpha
-                .and_then(|page| textures[1].spec.images[page].region),
+            textures[0].images[atlas.color].region,
+            atlas.alpha.and_then(|page| textures[1].images[page].region),
         ];
-        binding
+        (binding, [color, alpha])
     }
 
     pub(super) fn retain_bindings(&self, resident: &mut resident::ResidentBindings) {
         for (&key, surface) in &self.materials {
-            resident.retain(self.binding_key(key), surface.clone());
+            resident.retain(self.binding(key).0, surface.clone());
         }
     }
 
-    pub(super) fn apply_particles(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply(
         &mut self,
-        bodies: &[ModelFrame],
+        view: View<'_>,
         models: &BTreeMap<ResourceId, super::Model>,
-        (particles, wing_sparkles): (&[ParticleFrame], &[super::accessories::Sparkle]),
-        view: View,
+        particles: &[ParticleFrame],
+        sparkles: &[super::accessories::Sparkle],
+        light: [f32; 3],
+        order: &ActorOrder,
+        commands: &mut Commands,
+        surfaces: &mut Assets<TitleSurface>,
+    ) -> Result<()> {
+        self.models.placement = match view {
+            View::Menu(_, placement) => Some(placement),
+            View::Battle(..) => None,
+        };
+        self.models.retain(particles, commands, surfaces);
+        for (index, particle) in particles.iter().enumerate() {
+            let Some(model) = &particle.model else {
+                continue;
+            };
+            let result = (|| {
+                let member = self
+                    .banks
+                    .get(&particle.resource)
+                    .and_then(|bank| bank.members.get(&particle.member))
+                    .context("unprepared model particle declaration")?;
+                let visual = member.declaration.model_visual()?;
+                let pass = order.effect(particle.draw_after, !visual.before_actor)?;
+                let style = ModelStyle::new(visual, particle.state.colors[0][3] == 255);
+                self.models
+                    .apply(particle, style, pass, index, light, commands, surfaces)
+            })();
+            if let Err(error) = result {
+                self.models.hide((particle.id, model.resource), commands);
+                self.diagnostics.report(
+                    &format!(
+                        "battle model particle {}:{}",
+                        particle.resource, particle.member
+                    ),
+                    error,
+                )?;
+            }
+        }
+        let result = self.sprites(models, particles, sparkles, view, commands, order);
+        if let View::Battle(frame, _) = view {
+            if let Err(error) = result {
+                return self.diagnostics.report("battle effects", error);
+            }
+            self.shadows(frame, models, commands)?;
+            Ok(())
+        } else {
+            result
+        }
+    }
+
+    fn sprites(
+        &mut self,
+        models: &BTreeMap<ResourceId, super::Model>,
+        particles: &[ParticleFrame],
+        wing_sparkles: &[super::accessories::Sparkle],
+        view: View<'_>,
         commands: &mut Commands,
         actor_order: &ActorOrder,
     ) -> Result<()> {
-        self.hide(commands);
-        let (camera, layer, placement, wing_start) = match view {
-            View::Battle(camera) => (camera, LAYER, None, 2),
-            View::Menu(Placement { layer, transform }) => {
+        for entity in self.entities() {
+            commands.entity(entity).insert(Visibility::Hidden);
+        }
+        let (bodies, camera, layer, placement) = match view {
+            View::Battle(frame, camera) => (frame.models.as_slice(), camera, LAYER, None),
+            View::Menu(bodies, Placement { layer, transform }) => {
                 // Billboards face the viewport camera in the actor's space.
                 // Undo only the rotation so their authored sizes still scale.
                 let (_, rotation, _) = transform.to_scale_rotation_translation();
                 let camera = Mat3::from_quat(rotation.inverse());
                 let global = GlobalTransform::from(bevy::math::Affine3A::from_mat4(transform));
-                (camera, layer, Some(global), 0)
+                (bodies, camera, layer, Some(global))
             }
         };
-        let mut count = wing_start + self.wing_slots();
+        self.stream.next = 0;
+        self.stream.layer = layer;
+        self.stream.placement = placement;
         for (order, particle) in particles.iter().enumerate() {
             let result = (|| -> Result<()> {
                 let bank = self
@@ -659,8 +641,9 @@ impl Effects {
                     .get(&particle.resource)
                     .context("unprepared particle render resource")?;
                 let declaration = bank
-                    .declarations
+                    .members
                     .get(&particle.member)
+                    .map(|member| &member.declaration)
                     .context("unprepared particle render member")?;
                 if matches!(declaration, Declaration::ModelParticle { .. }) {
                     return Ok(());
@@ -672,124 +655,91 @@ impl Effects {
                     particle.state.cull_back,
                     particle.state.blend,
                 )?;
+                let owner = || {
+                    bodies
+                        .iter()
+                        .find(|m| m.actor == particle.owner)
+                        .context("missing particle owner model")
+                };
+                let bone = |model: &ModelFrame, index: usize| -> Result<Mat4> {
+                    let local = model
+                        .bones
+                        .get(index)
+                        .context("missing particle owner bone")?;
+                    Ok(Mat4::from_cols_array_2d(&model.world) * Mat4::from_cols_array_2d(local))
+                };
                 let bone_world = particle
                     .owner_bone
-                    .map(|index| -> Result<Mat4> {
-                        let model = bodies
-                            .iter()
-                            .find(|model| model.actor == particle.owner)
-                            .context("missing particle owner model")?;
-                        let bone = model
-                            .bones
-                            .get(usize::from(index))
-                            .context("missing particle owner bone")?;
-                        Ok(Mat4::from_cols_array_2d(&model.world) * Mat4::from_cols_array_2d(bone))
-                    })
+                    .map(|index| bone(owner()?, usize::from(index)))
                     .transpose()?;
-                let scene_sample = declaration.particle_visual()?.scene_sample;
-                if count == self.draws.len() {
-                    let surface = if scene_sample.is_some() {
-                        self.materials.values().next()
-                    } else {
-                        self.materials.get(&key)
-                    }
-                    .context("particle selected an unprepared material")?;
-                    self.draws
-                        .push(spawn(commands, self.mesh.clone(), surface.clone(), layer));
-                }
-                self.vertices.clear();
-                let visible = (|vertices: &mut geometry::Vertices| -> Result<bool> {
-                    if let Some(group) = particle.state.effect_group {
-                        let model = bodies
-                            .iter()
-                            .find(|model| model.actor == particle.owner)
-                            .context("missing particle group owner")?;
-                        if !model.visible {
-                            vertices.clear();
-                            return Ok(false);
-                        }
-                        let bones = models
-                            .get(&model.resource)
-                            .and_then(|model| model.effect_groups.get(usize::from(group)))
-                            .context("unprepared particle effect group")?;
-                        let world = Mat4::from_cols_array_2d(&model.world);
-                        let points = bones.iter().map(|&index| {
-                            let bone = model
-                                .bones
-                                .get(index)
-                                .context("missing particle group bone")?;
-                            Ok((world * Mat4::from_cols_array_2d(bone))
-                                .transform_point3(Vec3::ZERO))
-                        });
-                        geometry::group(
-                            vertices,
-                            &particle.state,
-                            particle.heading,
-                            declaration,
-                            geometry::Uv::particle(particle, size),
-                            camera,
-                            points,
-                        )?;
-                    } else {
-                        geometry::particle(
-                            vertices,
-                            particle,
-                            declaration,
-                            size,
-                            camera,
-                            bone_world,
-                        )?;
-                    }
-                    Ok(!vertices.positions.is_empty())
-                })(&mut self.vertices)?;
-                if !visible {
-                    return Ok(());
-                }
-                if let Some(offset) = scene_sample {
-                    // Sampling does not use normals. Keep displacement per vertex,
-                    // so equal-mask particles can share one contiguous native draw.
-                    self.vertices
-                        .normals
-                        .fill([f32::from(offset[0]), f32::from(offset[1]), 0.]);
-                }
-                self.draws[count].data.replace(self.vertices.packed());
-                if let Some(placement) = placement {
-                    commands.entity(self.draws[count].entity).insert(placement);
-                }
-                if scene_sample.is_some() {
+                let visual = declaration.particle_visual()?;
+                let (surface, sample, major) = if visual.scene_sample.is_some() {
                     let atlas = key.atlas.context("scene particle has no atlas")?;
                     let alpha = atlas
                         .alpha
                         .context("scene particle has no opacity palette")?;
-                    commands.entity(self.draws[count].entity).insert((
-                        crate::native::SceneSample {
-                            mask: Some(bank.textures[&atlas.slot][1].images[&alpha].clone()),
-                            mask_region: bank.textures[&atlas.slot][1].spec.images[alpha].region,
-                            depth_test: declaration.particle_visual()?.depth_test,
-                            ..default()
-                        },
-                        Visibility::Inherited,
-                        DrawOrder(Layer::Effects, order, 0),
-                    ));
-                    count += 1;
-                    return Ok(());
-                }
-                commands
-                    .entity(self.draws[count].entity)
-                    .remove::<crate::native::SceneSample>();
-                let surface = self
-                    .materials
-                    .get(&key)
-                    .context("particle selected an unprepared material")?;
-                let visual = declaration.particle_visual()?;
-                let major = actor_order.effect(particle.draw_after, visual.after_actor)?;
-                commands.entity(self.draws[count].entity).insert((
-                    MeshMaterial3d(surface.clone()),
-                    Visibility::Inherited,
+                    let sample = crate::native::SceneSample {
+                        mask: Some(bank.images[&(atlas.slot, 1, alpha)].clone()),
+                        mask_region: bank.textures[&atlas.slot][1].images[alpha].region,
+                        depth_test: visual.depth_test,
+                        ..default()
+                    };
+                    (self.materials.values().next(), Some(sample), Layer::Effects)
+                } else {
+                    (
+                        self.materials.get(&key),
+                        None,
+                        actor_order.effect(particle.draw_after, visual.after_actor)?,
+                    )
+                };
+                let surface = surface.context("particle selected an unprepared material")?;
+                self.stream.publish(
+                    commands,
+                    surface,
+                    sample,
                     DrawOrder(major, order, 0),
-                ));
-                count += 1;
-                Ok(())
+                    |vertices| {
+                        if let Some(group) = particle.state.effect_group {
+                            let model = owner()?;
+                            if !model.visible {
+                                return Ok(());
+                            }
+                            let bones = models
+                                .get(&model.resource)
+                                .and_then(|model| model.effect_groups.get(usize::from(group)))
+                                .context("unprepared particle effect group")?;
+                            let points = bones
+                                .iter()
+                                .map(|&index| Ok(bone(model, index)?.transform_point3(Vec3::ZERO)));
+                            geometry::group(
+                                vertices,
+                                &particle.state,
+                                particle.heading,
+                                declaration,
+                                geometry::Uv::particle(particle, size),
+                                camera,
+                                points,
+                            )?;
+                        } else {
+                            geometry::particle(
+                                vertices,
+                                particle,
+                                declaration,
+                                size,
+                                camera,
+                                bone_world,
+                            )?;
+                        }
+                        if let Some(offset) = visual.scene_sample {
+                            // Scene sampling stores displacement in the unused normals
+                            // so equal-mask particles share one contiguous draw.
+                            vertices
+                                .normals
+                                .fill([f32::from(offset[0]), f32::from(offset[1]), 0.]);
+                        }
+                        Ok(())
+                    },
+                )
             })();
             if let Err(error) = result {
                 self.diagnostics.report(
@@ -802,59 +752,57 @@ impl Effects {
             }
         }
         if let Some(resource) = self.wing_resource {
-            let texture = &self.banks[&resource].textures[&0][0].spec;
+            let texture = &self.banks[&resource].textures[&0][0];
             for (index, palette) in ModelAccessory::SPARKLE_PALETTES.into_iter().enumerate() {
-                let mut sparkles = wing_sparkles
+                let sparkles = wing_sparkles
                     .iter()
-                    .filter(|sparkle| sparkle.palette() == palette)
-                    .peekable();
-                if sparkles.peek().is_none() {
-                    continue;
-                }
-                geometry::wing_sparkles(&mut self.vertices, sparkles, camera);
-                let draw = &self.draws[wing_start + index];
-                draw.data.replace(self.vertices.packed());
-                if let Some(placement) = placement {
-                    commands.entity(draw.entity).insert(placement);
-                }
+                    .filter(|sparkle| sparkle.palette() == palette);
                 let key = wing_key(resource, texture.palette_image(0, palette)?);
                 let material = self
                     .materials
                     .get(&key)
                     .context("wing sparkle palette is not prepared")?;
-                commands.entity(draw.entity).insert((
-                    MeshMaterial3d(material.clone()),
-                    Visibility::Inherited,
+                self.stream.publish(
+                    commands,
+                    material,
+                    None,
                     DrawOrder(Layer::Effects, particles.len() + index, 0),
-                ));
+                    |vertices| {
+                        geometry::wing_sparkles(vertices, sparkles, camera);
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::type_complexity,
-        reason = "Keep sampled scene inputs separate from render resources and commands."
-    )]
-    pub fn apply(
+    fn shadows(
         &mut self,
-        (frame, actor_shadows): (&BattleFrame, &[([f32; 3], f32, [u8; 4])]),
+        frame: &BattleFrame,
         models: &BTreeMap<ResourceId, super::Model>,
-        particles: &[ParticleFrame],
-        wing_sparkles: &[super::accessories::Sparkle],
-        camera: Mat3,
         commands: &mut Commands,
-        actor_order: &ActorOrder,
     ) -> Result<()> {
-        self.apply_particles(
-            &frame.models,
-            models,
-            (particles, wing_sparkles),
-            View::Battle(camera),
-            commands,
-            actor_order,
-        )?;
+        let mut actor_shadows = Vec::new();
+        for model in frame
+            .models
+            .iter()
+            .filter(|model| model.visible && super::actor_visible(frame, model.actor))
+        {
+            let Some(shadow) = model.shadow else {
+                continue;
+            };
+            if let Some(bounds) = super::shadow_bounds(models, model)?
+                && let Some((position, radius)) = bounds.sample(
+                    Mat4::from_cols_array_2d(&model.world),
+                    &model.bones,
+                    shadow.scale,
+                    shadow.position[1],
+                )
+            {
+                actor_shadows.push((position, radius, shadow.color));
+            }
+        }
         let shadows = actor_shadows
             .iter()
             .copied()
@@ -868,31 +816,27 @@ impl Effects {
                 )
             }));
         for additive in [false, true] {
-            let mut footprints = shadows
+            let footprints = shadows
                 .clone()
                 .filter(|s| s.3 == additive)
-                .map(|(p, r, c, _)| (p, r, c))
-                .peekable();
-            if footprints.peek().is_none() {
-                continue;
-            }
-            geometry::shadows(&mut self.vertices, footprints);
-            self.draws[usize::from(additive)]
-                .data
-                .replace(self.vertices.packed());
-            let draw = &self.draws[usize::from(additive)];
-            let surface = &self.materials[&shadow_key(additive)];
-            commands.entity(draw.entity).insert((
-                MeshMaterial3d(surface.clone()),
-                Visibility::Inherited,
+                .map(|(p, r, c, _)| (p, r, c));
+            self.stream.publish(
+                commands,
+                &self.materials[&shadow_key(additive)],
+                None,
                 DrawOrder(Layer::Shadows, usize::from(additive), 0),
-            ));
+                |vertices| {
+                    geometry::shadows(vertices, footprints);
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
 
     pub fn despawn(self, commands: &mut Commands) {
-        for entity in self.entities() {
+        self.models.despawn(commands);
+        for entity in self.stream.draws.into_iter().map(|draw| draw.entity) {
             commands.entity(entity).despawn();
         }
     }
@@ -960,13 +904,8 @@ pub(super) fn startup_surfaces<'a>(
     surfaces
 }
 
-type Pages = BTreeMap<(u8, usize), BTreeSet<usize>>;
-
-fn select_declaration(
-    bank: &RenderEffect,
-    member: u16,
-) -> Result<(Declaration, BTreeSet<[u8; 2]>, Pages)> {
-    let mut selected_pages: Pages = BTreeMap::new();
+fn select_declaration(bank: &RenderEffect, member: u16) -> Result<(Member, Pages)> {
+    let mut selected_pages = Pages::new();
     let declaration = bank
         .source
         .actors
@@ -977,10 +916,9 @@ fn select_declaration(
     let template = declaration.template()?;
     template.validate()?;
     let is_model = matches!(declaration, Declaration::ModelParticle { .. });
+    let mut blends = bank.blends.get(&member).cloned().unwrap_or_default();
     ensure!(
-        bank.blends.get(&member).is_none_or(
-            |modes| modes.iter().all(|&mode| mode <= 1) && (!is_model || modes.is_empty())
-        ),
+        blends.iter().all(|&mode| mode <= 1) && (!is_model || blends.is_empty()),
         "particle {member} blend variants are not prepared"
     );
     let mut pairs = bank.palettes.get(&member).cloned().unwrap_or_default();
@@ -992,13 +930,11 @@ fn select_declaration(
                     && !template.state.cull_back
                     && !visual.after_actor
                     && visual.blend == 0
-                    && bank
-                        .blends
-                        .get(&member)
-                        .is_none_or(|modes| modes.iter().all(|&mode| mode == 0)),
+                    && blends.iter().all(|&mode| mode == 0),
                 "scene particle requires unsupported render state"
             );
         }
+        blends.insert(visual.blend);
         if let Some(resonance_content::battle_effect::UvAnimation::Frames { frames, .. }) =
             &template.uv_animation
         {
@@ -1023,7 +959,7 @@ fn select_declaration(
             let set = visual.texture.palette_set();
             for pair in &pairs {
                 let page = color.palette_image(set, pair[0])?;
-                selected_pages.entry((slot, 0)).or_default().insert(page);
+                selected_pages.insert((slot, 0, page));
                 if visual.texture.dual() {
                     let alpha = textures
                         .get(1)
@@ -1034,15 +970,19 @@ fn select_declaration(
                         color.images[page].size == alpha.images[alpha_page].size,
                         "particle color and alpha atlas dimensions differ"
                     );
-                    selected_pages
-                        .entry((slot, 1))
-                        .or_default()
-                        .insert(alpha_page);
+                    selected_pages.insert((slot, 1, alpha_page));
                 }
             }
         }
     }
-    Ok((declaration.clone(), pairs, selected_pages))
+    Ok((
+        Member {
+            declaration: declaration.clone(),
+            palettes: pairs,
+            blends,
+        },
+        selected_pages,
+    ))
 }
 
 fn validate_texture(texture: &Texture) -> Result<()> {
@@ -1086,45 +1026,25 @@ fn wing_key(resource: ResourceId, color: usize) -> MaterialKey {
     }
 }
 
-fn spawn(
-    commands: &mut Commands,
-    mesh: Handle<Mesh>,
-    surface: Handle<TitleSurface>,
-    layer: usize,
-) -> Draw {
-    let data = crate::materials::GeometryData::default();
-    let entity = commands
-        .spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(surface),
-            data.clone(),
-            Transform::default(),
-            Visibility::Hidden,
-            NoFrustumCulling,
-            RenderLayers::layer(layer),
-            DrawOrder(Layer::Effects, 0, 0),
-        ))
-        .id();
-    Draw { entity, data }
-}
-
 fn material_keys(resource: ResourceId, bank: &Bank) -> Result<BTreeSet<MaterialKey>> {
     let mut keys = BTreeSet::new();
-    for (&member, declaration) in &bank.declarations {
+    for member in bank.members.values() {
+        let declaration = &member.declaration;
         let Declaration::Particle { visual, .. } = declaration else {
             continue;
         };
         if visual.scene_sample.is_some() {
             continue;
         }
-        for pair in &bank.palettes[&member] {
-            for cull in [false, true] {
-                for &blend in &bank.blends[&member] {
-                    keys.insert(
-                        bank.material(resource, declaration, *pair, cull, Some(blend))?
-                            .0,
-                    );
-                }
+        for &pair in &member.palettes {
+            let (base, _) = bank.material(resource, declaration, pair, false, None)?;
+            for &blend in &member.blends {
+                let blend = particle_blend(blend)?;
+                keys.extend([false, true].map(|cull_back| MaterialKey {
+                    blend,
+                    cull_back,
+                    ..base
+                }));
             }
         }
     }
@@ -1136,22 +1056,11 @@ mod tests {
     use super::*;
     use resonance_content::{
         battle_effect::EffectImage,
-        battle_effect::visual::{ParticleShape, ParticleVisual},
+        battle_effect::visual::ParticleShape,
         texture::{Filter, Sampler, TextureLod},
     };
 
-    fn masked_particle() -> Declaration {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("fixtures/masked-particle.json")).unwrap();
-        serde_json::from_value(fixture["declaration"].clone()).unwrap()
-    }
-
-    fn visual(declaration: &mut Declaration) -> &mut ParticleVisual {
-        let Declaration::Particle { visual, .. } = declaration else {
-            panic!("sprite fixture");
-        };
-        visual
-    }
+    use super::super::fixtures::{masked_particle, particles, visual};
 
     fn mixed_bank() -> RenderEffect {
         let mut healthy = masked_particle();
@@ -1190,7 +1099,7 @@ mod tests {
         bank.members = [2].into();
         let declaration = &mut std::sync::Arc::make_mut(&mut bank.source).actors[2];
         visual(declaration).geometry = ParticleShape::Quad;
-        let mut particle = super::super::model_particles::tests::particles(1)?.remove(0);
+        let mut particle = particles(1)?.remove(0);
         particle.resource = bank.resource;
         particle.member = 2;
         particle.origin = [0., 50., 220.];
@@ -1214,16 +1123,18 @@ mod tests {
             transform,
         };
         let center = transform.transform_point3(Vec3::from_array(particle.origin));
-        effects.apply_particles(
-            &[],
+        effects.apply(
+            View::Menu(&[], placement),
             &default(),
-            (&[particle], &[]),
-            View::Menu(placement),
-            &mut world.commands(),
+            &[particle],
+            &[],
+            [0.; 3],
             &ActorOrder {
                 actors: vec![3, 3],
                 independent: vec![],
             },
+            &mut world.commands(),
+            &mut default(),
         )?;
         world.flush();
         let draw = effects.entities().next().unwrap();
@@ -1237,8 +1148,8 @@ mod tests {
             Layer::Actor(3, super::super::ActorLayer::Behind)
         );
         let global = world.get::<GlobalTransform>(draw).unwrap();
-        assert_eq!(effects.vertices.positions.len(), 6);
-        for &position in &effects.vertices.positions {
+        assert_eq!(effects.stream.vertices.positions.len(), 6);
+        for &position in &effects.stream.vertices.positions {
             let offset = global.transform_point(Vec3::from_array(position)) - center;
             assert!(offset.z.abs() < 0.001);
             assert!((offset.x.abs() - 12.).abs() < 0.001);
@@ -1271,9 +1182,6 @@ mod tests {
             )
         };
         let mut world = World::new();
-        world.init_resource::<Assets<Mesh>>();
-        world.init_resource::<crate::materials::GeometryMesh>();
-        let mesh = world.resource::<crate::materials::GeometryMesh>().0.clone();
         let mut surfaces = Assets::<TitleSurface>::default();
         let mut images = Assets::<Image>::default();
         let mut sampled = SampledImages::default();
@@ -1284,7 +1192,7 @@ mod tests {
         startup.retain_bindings(&mut resident);
         for &key in startup.materials.keys() {
             assert!(
-                resident.get(&startup.binding_key(key), false).is_none(),
+                resident.get(&startup.binding(key).0, false).is_none(),
                 "encounters cannot reuse bindings before the startup GPU fence"
             );
         }
@@ -1294,15 +1202,11 @@ mod tests {
         startup.despawn(&mut world.commands());
         world.flush();
         let before = surfaces.len();
+        let mut prepare = |effects: &mut Effects, surfaces: &mut Assets<_>| {
+            effects.prepare_bindings(surfaces, &mut images, &mut sampled, Some(&resident), false)
+        };
         let mut encounter = load(ResourceId(77))?;
-        encounter.prepare(
-            &mut world.commands(),
-            &mesh,
-            (&mut surfaces, &mut images),
-            &mut sampled,
-            Some(&resident),
-            &mut gpu::Report::default(),
-        )?;
+        prepare(&mut encounter, &mut surfaces)?;
         world.flush();
         assert!(encounter.materials == bindings);
         assert_eq!(
@@ -1313,16 +1217,8 @@ mod tests {
         assert!(resident.hits() > 0);
         // Encounter-only styles stay owned by the encounter, never by the fixed cache.
         let bank = encounter.banks.get_mut(&ResourceId(77)).unwrap();
-        visual(bank.declarations.get_mut(&2).unwrap()).depth_test = false;
-        encounter.prepared = false;
-        encounter.prepare(
-            &mut world.commands(),
-            &mesh,
-            (&mut surfaces, &mut images),
-            &mut sampled,
-            Some(&resident),
-            &mut gpu::Report::default(),
-        )?;
+        visual(&mut bank.members.get_mut(&2).unwrap().declaration).depth_test = false;
+        prepare(&mut encounter, &mut surfaces)?;
         assert!(surfaces.len() > before);
         assert_eq!(resident.len(), retained);
         encounter.despawn(&mut world.commands());
@@ -1373,9 +1269,10 @@ mod tests {
                 })?;
             assert_eq!(loads, 1);
             effects.prepare_startup(&mut surfaces, &mut images, &mut sampled, &resident)?;
-            let pages = &effects.banks[&ResourceId(id)].textures[&0];
-            assert_eq!(pages[0].images[&0], sheet);
-            assert_eq!(pages[1].images[&1], sheet);
+            let bank = &effects.banks[&ResourceId(id)];
+            let pages = &bank.textures[&0];
+            assert_eq!(bank.images[&(0, 0, 0)], sheet);
+            assert_eq!(bank.images[&(0, 1, 1)], sheet);
             for (key, handle) in &effects.materials {
                 if let Some(atlas) = key.atlas {
                     let recipe = surfaces.get(handle).unwrap();
@@ -1383,8 +1280,8 @@ mod tests {
                     assert_eq!(
                         recipe.uv_regions,
                         [
-                            pages[0].spec.images[atlas.color].region,
-                            pages[1].spec.images[atlas.alpha.unwrap()].region,
+                            pages[0].images[atlas.color].region,
+                            pages[1].images[atlas.alpha.unwrap()].region,
                         ]
                     );
                 }
@@ -1460,7 +1357,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             effects.banks[&ResourceId(7)]
-                .declarations
+                .members
                 .keys()
                 .copied()
                 .collect::<Vec<_>>(),
@@ -1510,15 +1407,11 @@ mod tests {
             palettes: BTreeMap::from([(0, BTreeSet::from([[26, 1]]))]),
             blends: BTreeMap::from([(0, BTreeSet::from([0]))]),
         };
-        let (declaration, pairs, pages) = select_declaration(&input, 0).unwrap();
-        assert_eq!(pairs, BTreeSet::from([[9, 1], [26, 1]]));
-        assert_eq!(
-            pages,
-            BTreeMap::from([
-                ((0, 0), BTreeSet::from([9, 26])),
-                ((0, 1), BTreeSet::from([1]))
-            ])
-        );
+        let (selected, pages) = select_declaration(&input, 0).unwrap();
+        assert_eq!(selected.palettes, BTreeSet::from([[9, 1], [26, 1]]));
+        assert_eq!(selected.blends, BTreeSet::from([0, 1]));
+        let declaration = selected.declaration;
+        assert_eq!(pages, BTreeSet::from([(0, 0, 9), (0, 0, 26), (0, 1, 1)]));
         for depth_test in [false, true] {
             let mut sampled = declaration.clone();
             let visual = visual(&mut sampled);
@@ -1532,32 +1425,19 @@ mod tests {
             };
             template.state.cull_back = false;
             std::sync::Arc::make_mut(&mut input.source).actors[0] = sampled;
-            let (prepared, _, sampled_pages) = select_declaration(&input, 0).unwrap();
-            assert_eq!(prepared.particle_visual().unwrap().depth_test, depth_test);
+            let (prepared, sampled_pages) = select_declaration(&input, 0).unwrap();
+            assert_eq!(
+                prepared.declaration.particle_visual().unwrap().depth_test,
+                depth_test
+            );
             assert_eq!(sampled_pages, pages);
         }
-        let mut bank = Bank {
-            declarations: BTreeMap::from([(0, declaration.clone())]),
-            palettes: BTreeMap::from([(0, pairs)]),
-            blends: BTreeMap::from([(0, BTreeSet::from([0, 1]))]),
-            textures: input
-                .textures
-                .into_iter()
-                .map(|(slot, textures)| {
-                    (
-                        slot,
-                        textures
-                            .into_iter()
-                            .map(|spec| LoadedTexture {
-                                spec,
-                                images: BTreeMap::new(),
-                            })
-                            .collect(),
-                    )
-                })
-                .collect(),
-        };
-        let keys = material_keys(ResourceId(77), &bank).unwrap();
+        std::sync::Arc::make_mut(&mut input.source).actors[0] = declaration.clone();
+        let mut effects =
+            Effects::load_with(vec![input], None, Diagnostics::new(true), |_| Ok(default()))
+                .unwrap();
+        let bank = effects.banks.get_mut(&ResourceId(77)).unwrap();
+        let keys = material_keys(ResourceId(77), bank).unwrap();
         for cull in [false, true] {
             for (color, blend) in [(9, None), (26, Some(0))] {
                 let (key, size) = bank
@@ -1572,8 +1452,8 @@ mod tests {
                 );
             }
         }
-        bank.palettes.insert(0, BTreeSet::from([[64, 1]]));
-        assert!(material_keys(ResourceId(77), &bank).is_err());
+        bank.members.get_mut(&0).unwrap().palettes = BTreeSet::from([[64, 1]]);
+        assert!(material_keys(ResourceId(77), bank).is_err());
     }
 
     #[test]
@@ -1583,10 +1463,16 @@ mod tests {
         visual.texture = ParticleTexture::Untextured;
         visual.blend = 2;
         let bank = Bank {
-            declarations: BTreeMap::from([(0, declaration.clone())]),
-            palettes: BTreeMap::from([(0, BTreeSet::from([[0, 0]]))]),
-            blends: BTreeMap::from([(0, BTreeSet::from([2]))]),
+            members: BTreeMap::from([(
+                0,
+                Member {
+                    declaration: declaration.clone(),
+                    palettes: BTreeSet::from([[0, 0]]),
+                    blends: BTreeSet::from([2]),
+                },
+            )]),
             textures: BTreeMap::new(),
+            images: BTreeMap::new(),
         };
         geometry::validate(&declaration).unwrap();
         let keys = material_keys(ResourceId(1), &bank).unwrap();

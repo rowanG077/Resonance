@@ -1,5 +1,4 @@
 use super::*;
-use crate::all_party_encounter::ColdEncounter;
 use resonance_battle::{Battle, Cue};
 
 fn encounter(
@@ -7,13 +6,13 @@ fn encounter(
     learned: &[u16],
     overlimit: bool,
 ) -> Result<(Battle, resonance_battle::ActorId, Files)> {
-    let mut fixture = ColdEncounter::load()?;
-    let (battle, owner) = prepare_martial(&mut fixture, character, learned, overlimit)?;
+    let fixture = ColdEncounter::load()?;
+    let (battle, owner) = prepare_martial(&fixture, character, learned, overlimit)?;
     Ok((battle, owner, fixture.files))
 }
 
 fn prepare_martial(
-    fixture: &mut ColdEncounter,
+    fixture: &ColdEncounter,
     character: u8,
     learned: &[u16],
     overlimit: bool,
@@ -27,9 +26,7 @@ fn prepare_martial(
         member.disabled_techniques.clear();
         member.arte_bindings.clear();
     }
-    let index = party
-        .member_index(&party.formation[0])
-        .map_err(anyhow::Error::msg)?;
+    let index = formation_index(&party, 0)?;
     let member = &mut party.members[index];
     let learned = native_artes(&fixture.files, learned)?;
     member.techniques.extend(learned.iter().cloned());
@@ -74,7 +71,7 @@ fn inspect_magic_225_prepares_as_an_enemy_targeted_scan() -> Result<()> {
     Ok(())
 }
 
-fn check_prepared_artes(fixture: &mut ColdEncounter, character: u8, learned: &[u16]) -> Result<()> {
+fn check_prepared_artes(fixture: &ColdEncounter, character: u8, learned: &[u16]) -> Result<()> {
     let (battle, owner) = prepare_martial(fixture, character, learned, false)
         .with_context(|| format!("preparing character {character} with artes {learned:?}"))?;
     for &catalogue in learned {
@@ -91,13 +88,13 @@ fn check_prepared_artes(fixture: &mut ColdEncounter, character: u8, learned: &[u
 #[test]
 #[ignore = "requires cooked Raine recipes from either source library"]
 fn raine_first_aid_prepares_from_either_source_library() -> Result<()> {
-    check_prepared_artes(&mut ColdEncounter::load()?, 4, &[98])
+    check_prepared_artes(&ColdEncounter::load()?, 4, &[98])
 }
 
 #[test]
 #[ignore = "requires cooked Steam party arte recipes"]
 fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
-    let mut fixture = ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     for (character, learned) in [
         (
             1,
@@ -149,22 +146,13 @@ fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
         ),
         (9, &[34, 149, 151, 152, 209, 211, 249, 256]),
     ] {
-        check_prepared_artes(&mut fixture, character, learned)?;
+        check_prepared_artes(&fixture, character, learned)?;
     }
     Ok(())
 }
 
-#[path = "martial/attached.rs"]
 mod attached;
-
-#[path = "martial/destruction.rs"]
 mod destruction;
-
-#[path = "martial/mirage_201.rs"]
-mod mirage_201;
-
-#[path = "martial/eagle_dive.rs"]
 mod eagle_dive;
-
-#[path = "martial/presea_equipped.rs"]
+mod mirage_201;
 mod presea_equipped;

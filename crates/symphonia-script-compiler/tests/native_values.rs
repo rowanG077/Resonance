@@ -1,26 +1,26 @@
-use std::{collections::BTreeMap, sync::Arc};
+mod support;
+use std::sync::Arc;
+use support::{compile_main, native, run, start};
+use symphonia_script::vm::{AuthoredBindings, Fault, Host, Memory, NativeResult};
 use symphonia_script::{
     Op,
     authored::{NativeDeclaration, NativeField, NativeVariant, Type},
 };
-use symphonia_script_compiler::compile;
-use symphonia_script_vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, Vm};
+
+const fn field(name: &'static str, ty: Type) -> NativeField {
+    NativeField { name, ty }
+}
+
+const fn variant(name: &'static str, tag: i32, payload: &'static [Type]) -> NativeVariant {
+    NativeVariant { name, tag, payload }
+}
 
 const ROW: Type = Type::Record {
     name: "data::Row",
     fields: &[
-        NativeField {
-            name: "age",
-            ty: Type::Ticks,
-        },
-        NativeField {
-            name: "enabled",
-            ty: Type::Bool,
-        },
-        NativeField {
-            name: "scale",
-            ty: Type::F32,
-        },
+        field("age", Type::Ticks),
+        field("enabled", Type::Bool),
+        field("scale", Type::F32),
     ],
 };
 const ROWS: Type = Type::Array {
@@ -29,73 +29,22 @@ const ROWS: Type = Type::Array {
 };
 const SETTINGS: Type = Type::Record {
     name: "data::Settings",
-    fields: &[
-        NativeField {
-            name: "rows",
-            ty: ROWS,
-        },
-        NativeField {
-            name: "count",
-            ty: Type::I32,
-        },
-    ],
+    fields: &[field("rows", ROWS), field("count", Type::I32)],
 };
-const GET: NativeDeclaration = NativeDeclaration {
-    name: "data::settings",
-    opcode: 1,
-    parameters: &[],
-    result: Some(SETTINGS),
-    suspends: false,
-};
-const TABLE: NativeDeclaration = NativeDeclaration {
-    name: "data::table",
-    opcode: 2,
-    parameters: &[],
-    result: Some(ROWS),
-    suspends: false,
-};
-const PUT: NativeDeclaration = NativeDeclaration {
-    name: "data::put",
-    opcode: 3,
-    parameters: &[Type::I32, SETTINGS, Type::I32],
-    result: None,
-    suspends: false,
-};
+const GET: NativeDeclaration = native("data::settings", 1, &[], Some(SETTINGS));
+const TABLE: NativeDeclaration = native("data::table", 2, &[], Some(ROWS));
+const PUT: NativeDeclaration = native("data::put", 3, &[Type::I32, SETTINGS, Type::I32], None);
 
 const CHOICE: Type = Type::Enum {
     name: "data::Choice",
     variants: &[
-        NativeVariant {
-            name: "Empty",
-            tag: -1,
-            payload: &[],
-        },
-        NativeVariant {
-            name: "Count",
-            tag: 7,
-            payload: &[Type::I32],
-        },
-        NativeVariant {
-            name: "Enabled",
-            tag: 9,
-            payload: &[Type::Bool],
-        },
+        variant("Empty", -1, &[]),
+        variant("Count", 7, &[Type::I32]),
+        variant("Enabled", 9, &[Type::Bool]),
     ],
 };
-const GET_CHOICE: NativeDeclaration = NativeDeclaration {
-    name: "data::choice",
-    opcode: 4,
-    parameters: &[],
-    result: Some(CHOICE),
-    suspends: false,
-};
-const PUT_CHOICE: NativeDeclaration = NativeDeclaration {
-    name: "data::put_choice",
-    opcode: 5,
-    parameters: &[CHOICE],
-    result: None,
-    suspends: false,
-};
+const GET_CHOICE: NativeDeclaration = native("data::choice", 4, &[], Some(CHOICE));
+const PUT_CHOICE: NativeDeclaration = native("data::put_choice", 5, &[CHOICE], None);
 
 #[test]
 fn reference_uses_script_types_and_expands_nested_declarations_once() {
@@ -128,13 +77,15 @@ struct Data {
     response: Option<NativeResult>,
     written: Vec<i32>,
 }
+fn write(host: &mut Data, args: &[i32], _: &mut Memory) -> Result<NativeResult, String> {
+    host.written = args.to_vec();
+    Ok(NativeResult::Continue(None))
+}
+
 impl Host for Data {
     const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
         .register_typed(GET_CHOICE, |host, _, _| Ok(host.response.take().unwrap()))
-        .register_typed(PUT_CHOICE, |host, args, _| {
-            host.written = args.to_vec();
-            Ok(NativeResult::Continue(None))
-        })
+        .register_typed(PUT_CHOICE, write)
         .register_typed(GET, |host, _, _| {
             Ok(host
                 .response
@@ -142,21 +93,10 @@ impl Host for Data {
                 .unwrap_or_else(|| NativeResult::Values(settings())))
         })
         .register_typed(TABLE, |_, _, _| Ok(NativeResult::Values(rows())))
-        .register_typed(PUT, |host, args, _| {
-            host.written = args.to_vec();
-            Ok(NativeResult::Continue(None))
-        });
+        .register_typed(PUT, write);
 }
 fn program(source: &str) -> Arc<symphonia_script::Program> {
-    Arc::new(
-        compile(
-            "main",
-            &BTreeMap::from([("main".into(), source.into())]),
-            &[GET, TABLE, PUT, GET_CHOICE, PUT_CHOICE],
-        )
-        .unwrap()
-        .program,
-    )
+    Arc::new(support::compile_for::<Data>(source).program)
 }
 
 #[test]
@@ -179,9 +119,7 @@ fn native_records_and_arrays_use_existing_value_fields_indexing_and_flat_argumen
     "#,
     );
     let mut host = Data::default();
-    let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
-    vm.run(&mut host, &mut Memory::default(), 1000).unwrap();
-    assert_eq!(vm.result(), Some(vec![13]));
+    assert_eq!(run(&program, &mut host, 1000).unwrap(), [13]);
     assert_eq!(
         host.written,
         [
@@ -201,21 +139,23 @@ fn native_records_and_arrays_use_existing_value_fields_indexing_and_flat_argumen
 #[test]
 fn native_results_reject_wrong_shapes_domains_and_unexpected_suspension() {
     let program = program("script field; use data; pub fn main() { data::settings(); }");
-    let mut bad_bool = settings();
-    bad_bool[1] = 2;
-    let mut bad_ticks = settings();
-    bad_ticks[3] = -1;
-    let mut bad_float = settings();
-    bad_float[5] = f32::NAN.to_bits() as i32;
+    let malformed = |index: usize, value| {
+        let mut words = settings();
+        words[index] = value;
+        NativeResult::Values(words)
+    };
     for (response, expected) in [
         (NativeResult::Values(vec![0]), Fault::NativeResult),
         (NativeResult::Continue(Some(0)), Fault::NativeResult),
-        (NativeResult::Values(bad_bool), Fault::Type(Type::Bool)),
-        (NativeResult::Values(bad_ticks), Fault::Type(Type::Ticks)),
-        (NativeResult::Values(bad_float), Fault::Type(Type::F32)),
+        (malformed(1, 2), Fault::Type(Type::Bool)),
+        (malformed(3, -1), Fault::Type(Type::Ticks)),
+        (
+            malformed(5, f32::NAN.to_bits() as i32),
+            Fault::Type(Type::F32),
+        ),
         (NativeResult::Suspend, Fault::UnexpectedSuspend(GET.opcode)),
     ] {
-        let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
+        let mut vm = start(&program);
         let mut host = Data {
             response: Some(response),
             ..Data::default()
@@ -248,50 +188,42 @@ fn flattened_native_inputs_are_checked_before_dispatch() {
         .extend([Op::AuthoredNative(PUT.opcode), Op::ReturnValues(0)]);
     module.locations.clear();
     let program = Arc::new(symphonia_script::Program::from_authored(module).unwrap());
-    let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
     let mut host = Data::default();
-    assert_eq!(
-        vm.run(&mut host, &mut Memory::default(), 100)
-            .unwrap_err()
-            .fault,
-        Fault::Type(Type::Bool)
-    );
+    assert_eq!(run(&program, &mut host, 100), Err(Fault::Type(Type::Bool)));
     assert!(host.written.is_empty());
 }
 
 #[test]
 fn native_layouts_reject_duplicate_fields_oversize_and_suspendable_aggregate_results() {
-    let source = BTreeMap::from([("main".into(), "script field; fn main() {}".into())]);
+    let returning = |ty| NativeDeclaration {
+        result: Some(ty),
+        ..GET
+    };
+    let record = |fields| {
+        returning(Type::Record {
+            name: "data::Bad",
+            fields,
+        })
+    };
+    let array = |len| {
+        returning(Type::Array {
+            element: &Type::I32,
+            len,
+        })
+    };
     for (native, expected) in [
         (
-            NativeDeclaration {
-                result: Some(Type::Enum {
-                    name: "data::Empty",
-                    variants: &[],
-                }),
-                ..GET
-            },
+            returning(Type::Enum {
+                name: "data::Empty",
+                variants: &[],
+            }),
             "is empty",
         ),
         (
-            NativeDeclaration {
-                result: Some(Type::Enum {
-                    name: "data::Duplicate",
-                    variants: &[
-                        NativeVariant {
-                            name: "First",
-                            tag: 4,
-                            payload: &[],
-                        },
-                        NativeVariant {
-                            name: "Second",
-                            tag: 4,
-                            payload: &[],
-                        },
-                    ],
-                }),
-                ..GET
-            },
+            returning(Type::Enum {
+                name: "data::Duplicate",
+                variants: const { &[variant("First", 4, &[]), variant("Second", 4, &[])] },
+            }),
             "duplicate variant",
         ),
         (
@@ -301,60 +233,18 @@ fn native_layouts_reject_duplicate_fields_oversize_and_suspendable_aggregate_res
             },
             "cannot suspend",
         ),
+        (array(1025), "1..=1024"),
+        (array(0), "1..=1024"),
         (
-            NativeDeclaration {
-                result: Some(Type::Array {
-                    element: &Type::I32,
-                    len: 1025,
-                }),
-                ..GET
-            },
-            "1..=1024",
-        ),
-        (
-            NativeDeclaration {
-                result: Some(Type::Array {
-                    element: &Type::I32,
-                    len: 0,
-                }),
-                ..GET
-            },
-            "1..=1024",
-        ),
-        (
-            NativeDeclaration {
-                result: Some(Type::Record {
-                    name: "data::Bad",
-                    fields: &[
-                        NativeField {
-                            name: "same",
-                            ty: Type::I32,
-                        },
-                        NativeField {
-                            name: "same",
-                            ty: Type::Bool,
-                        },
-                    ],
-                }),
-                ..GET
-            },
+            record(const { &[field("same", Type::I32), field("same", Type::Bool)] }),
             "duplicate field",
         ),
         (
-            NativeDeclaration {
-                result: Some(Type::Record {
-                    name: "data::Bad",
-                    fields: &[NativeField {
-                        name: "text",
-                        ty: Type::Message,
-                    }],
-                }),
-                ..GET
-            },
+            record(const { &[field("text", Type::Message)] }),
             "cannot return a Message",
         ),
     ] {
-        let error = compile("main", &source, &[native]).unwrap_err();
+        let error = compile_main("script field; fn main() {}", &[native]).unwrap_err();
         assert!(error.message.contains(expected), "{error}");
     }
 }
@@ -381,27 +271,26 @@ fn native_enums_round_trip_payloads_and_reject_invalid_tags_domains_and_padding(
         }
     "#,
     );
-    for (words, expected, written) in [
-        (vec![-1, 0], -1, vec![-1, 0]),
-        (vec![7, 20], 20, vec![7, 20]),
-        (vec![9, 1], 1, vec![7, 42]),
-    ] {
+    let round_trip = |words| {
         let mut host = Data {
             response: Some(NativeResult::Values(words)),
             ..Data::default()
         };
-        let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
-        vm.run(&mut host, &mut Memory::default(), 1000).unwrap();
-        assert_eq!(vm.result(), Some(vec![expected]));
-        assert_eq!(host.written, written);
+        let result = run(&program, &mut host, 1000);
+        (result, host.written)
+    };
+    for (words, expected, written) in [
+        ([-1, 0], -1, [-1, 0]),
+        ([7, 20], 20, [7, 20]),
+        ([9, 1], 1, [7, 42]),
+    ] {
+        let (output, actual) = round_trip(words.to_vec());
+        assert_eq!(output.unwrap(), [expected], "{words:?}");
+        assert_eq!(actual, written, "{words:?}");
     }
     for words in [vec![0, 0], vec![-1, 1], vec![9, 2], vec![7], vec![7, 1, 2]] {
-        let mut host = Data {
-            response: Some(NativeResult::Values(words)),
-            ..Data::default()
-        };
-        let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
-        assert!(vm.run(&mut host, &mut Memory::default(), 1000).is_err());
-        assert!(host.written.is_empty());
+        let (output, actual) = round_trip(words.clone());
+        assert!(output.is_err(), "{words:?}");
+        assert!(actual.is_empty(), "{words:?}");
     }
 }

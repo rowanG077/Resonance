@@ -29,12 +29,28 @@ pub(super) enum EquipmentKind {
     Shield,
 }
 
+/// Live encounters can borrow startup data. A recorded action can be
+/// observed outside the story event that would normally start the battle.
+pub enum Capture<'a> {
+    Battle(Setup, Option<&'a super::Common>),
+    #[cfg(feature = "test-support")]
+    Fixture(Setup),
+}
+
+impl From<Setup> for Capture<'_> {
+    fn from(setup: Setup) -> Self {
+        Self::Battle(setup, None)
+    }
+}
+
 /// Verified CPU/art inputs can also enumerate required audio during cooking.
 /// A live encounter resolves available audio before binding simulation requests.
 pub struct Assets {
     pub authored_cutins: BTreeMap<ArteScene, resonance_content::font::UiTexture>,
     pub setup: Setup,
     pub(super) events: Option<crate::battle::event::Plan>,
+    /// The sound bindings used when selecting the encounter's actions and event media.
+    pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
     event_audio: Selection,
     pub files: Files,
     pub(super) effect_models: model::EffectModels,
@@ -55,27 +71,34 @@ pub struct Assets {
     pub(in crate::battle) defense_system: resonance_content::battle_rules::DefenseSystem,
     pub(super) party_actors: Vec<PartyInput>,
     pub(super) weapons: BTreeMap<resonance_content::items::Key, battle_model::Weapon>,
-    pub(super) enemy_definitions: BTreeMap<u8, battle_enemy::rules::Rules>,
+    pub(super) enemy_inputs: Vec<EnemyInput>,
     pub(super) actions: super::resources::SelectedActions,
     pub(super) scenes: BTreeMap<
         resonance_content::battle_scene::document::Key,
         EncounterScene<Option<Arc<SourceBank>>>,
     >,
-    pub(super) enemy_models: BTreeMap<
-        u8,
-        (
-            battle_model::document::enemy::Captured,
-            BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
-        ),
-    >,
     pub common_effects: Option<Arc<SourceBank>>,
     pub technique_effects: Option<Arc<SourceBank>>,
     pub authored_effects: BTreeMap<resonance_content::action::EffectKey, Arc<SourceBank>>,
     pub stage_effects: Option<Arc<SourceBank>>,
-    pub enemy_effects: BTreeMap<u8, Arc<SourceBank>>,
     pub(super) presentation_effects:
         BTreeMap<resonance_content::battle_enemy::document::EffectsKey, Arc<SourceBank>>,
     pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Option<Arc<SourceBank>>>>,
+}
+
+/// One resource slot serves all its spawns, including reserves.
+pub(super) struct EnemyInput {
+    pub slot: u8,
+    pub definition: battle_enemy::rules::Rules,
+    pub model: Option<battle_model::document::enemy::Captured>,
+    pub motions: BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
+    pub effects: Option<Arc<SourceBank>>,
+}
+
+impl Assets {
+    pub fn enemy_effects(&self, slot: usize) -> Option<&SourceBank> {
+        self.enemy_inputs.get(slot)?.effects.as_deref()
+    }
 }
 
 /// Choreography is immutable as the captured effect bank becomes a runtime resource.
@@ -189,11 +212,11 @@ impl SelectedArtes {
         key: &arte::document::Key,
     ) -> Result<()> {
         use action::{Execution, Release, WeaponModel};
-        let arte = catalogue.entries().get(key)?;
+        let (index, arte) = catalogue.entries().lookup(key)?;
         let action = &arte.action;
         self.actions.insert(action.clone());
         let definition = library.catalogue::<action::Definition>()?.get(action)?;
-        let index = u16::try_from(catalogue.entries().resolve(key)?)?;
+        let index = u16::try_from(index)?;
         match &definition.execution {
             Execution::Technique { weapon_model, .. } => {
                 if let Some(WeaponModel::Techniques(slot)) = *weapon_model {
@@ -235,10 +258,9 @@ impl SelectedArtes {
                 }
             }
             for skill in skills {
-                let index = u16::try_from(catalogue.entries().resolve(skill)?)?;
-                let scene = catalogue
-                    .entries()
-                    .get(skill)?
+                let (index, arte) = catalogue.entries().lookup(skill)?;
+                let index = u16::try_from(index)?;
+                let scene = arte
                     .skill
                     .as_ref()
                     .with_context(|| format!("missing skill artwork for {skill}"))?;

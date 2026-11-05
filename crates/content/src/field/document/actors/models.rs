@@ -4,8 +4,7 @@ use super::*;
 pub const MODEL_GROUPS: &str = "bindings/field-model-groups.jsonc";
 pub type ModelMappings = crate::resources::NativeBindings<Model>;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default)]
 pub struct ModelGroup {
     pub models: Vec<Actor>,
     #[serde(default, skip_serializing_if = "ModelMappings::is_empty")]

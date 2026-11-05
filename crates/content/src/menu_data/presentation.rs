@@ -76,12 +76,8 @@ impl ItemCaptions {
             })
             .collect::<Result<_>>()?
         };
-        let [prompt, count] = ["item_group_prompt", "item_bottle_count"].map(|key| {
-            value
-                .as_object_mut()
-                .and_then(|object| object.remove(key))
-                .unwrap_or_default()
-        });
+        let [prompt, count] =
+            ["item_group_prompt", "item_bottle_count"].map(|key| take(&mut value, key));
         let Some(mut text) = decode_caption::<Self>(value, "menu items captions", diagnostics)?
         else {
             return Ok(None);
@@ -109,7 +105,7 @@ pub struct CookingText {
     #[serde(default)]
     pub recipes: BTreeMap<crate::cooking::Key, Option<NamedText>>,
     pub groups: BTreeMap<crate::cooking::GroupKey, String>,
-    pub effects: Option<[String; 12]>,
+    pub effects: Option<[String; MealEffect::ALL.len()]>,
     pub labels: BTreeMap<String, String>,
 }
 impl CookingText {
@@ -150,47 +146,99 @@ impl StatusText {
         Ok(Some(text))
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConditionText {
-    pub poison: String,
-    pub severe_poison: String,
-    pub paralysis: String,
-    pub petrified: String,
-    pub curse: String,
-    pub attack_up: String,
-    pub attack_down: String,
-    pub defense_up: String,
-    pub defense_down: String,
-    pub accuracy_up: String,
-    pub accuracy_down: String,
-    pub magic_attack_up: String,
-    pub magic_attack_down: String,
-    pub magic_defense_up: String,
-    pub knockout: String,
+/// Font coverage concerns visible strings only. Map keys, button names and
+/// numeric choices are not drawn. Traverse nested caption data in UI order.
+trait Captions {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>);
 }
-impl ConditionText {
-    fn texts(&self) -> [&str; 15] {
-        [
-            &self.poison,
-            &self.severe_poison,
-            &self.paralysis,
-            &self.petrified,
-            &self.curse,
-            &self.attack_up,
-            &self.attack_down,
-            &self.defense_up,
-            &self.defense_down,
-            &self.accuracy_up,
-            &self.accuracy_down,
-            &self.magic_attack_up,
-            &self.magic_attack_down,
-            &self.magic_defense_up,
-            &self.knockout,
-        ]
+
+impl Captions for String {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        texts.push(self);
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+
+impl<T: Captions> Captions for Option<T> {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        if let Some(value) = self {
+            value.append_to(texts);
+        }
+    }
+}
+
+impl<T: Captions> Captions for Vec<T> {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        for row in self {
+            row.append_to(texts);
+        }
+    }
+}
+
+impl<T: Captions, const N: usize> Captions for [T; N] {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        for row in self {
+            row.append_to(texts);
+        }
+    }
+}
+
+impl<K, T: Captions> Captions for BTreeMap<K, T> {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        for row in self.values() {
+            row.append_to(texts);
+        }
+    }
+}
+
+impl Captions for MenuText {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        texts.extend(self.texts());
+    }
+}
+
+impl Captions for crate::monster::MonsterBook {
+    fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+        texts.extend(self.texts());
+    }
+}
+
+macro_rules! caption_fields {
+    ($($record:ty => $($field:ident),+;)+) => {$(
+        impl Captions for $record {
+            fn append_to<'a>(&'a self, texts: &mut Vec<&'a str>) {
+                $(self.$field.append_to(texts);)+
+            }
+        }
+    )+};
+}
+
+caption_fields! {
+    NamedText => name, description;
+    ItemText => name, description, details;
+    ItemCaptions => items, item_categories, inventory_categories, item_group_prompt, item_bottle_count;
+    StrategyCaption => name, description;
+    StrategyText => groups, presets, keys, labels, keyboard;
+    CookingText => recipes, groups, effects, labels;
+    StatusText => conditions, equipment_effects, technical_type, strike_type;
+    WorldMapText => names;
+    ExCaption => name, description;
+    ExSkillText => skills, labels, activation_labels;
+}
+
+macro_rules! condition_text {
+    ($($field:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub struct ConditionText { $(pub $field: String,)+ }
+        caption_fields! { ConditionText => $($field),+; }
+    };
+}
+
+condition_text! {
+    poison, severe_poison, paralysis, petrified, curse,
+    attack_up, attack_down, defense_up, defense_down, accuracy_up, accuracy_down,
+    magic_attack_up, magic_attack_down, magic_defense_up, knockout,
+}
+#[symphonia_script::asset(strict)]
 pub struct WorldMapText {
     #[serde(with = "crate::ui_art::worlds")]
     pub names: [String; 2],
@@ -207,21 +255,51 @@ pub struct ExSkillText {
     pub labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MenuPresentation {
-    pub labels: BTreeMap<String, String>,
-    pub items: Option<ItemCaptions>,
-    pub titles: Option<BTreeMap<crate::titles::Key, Option<NamedText>>>,
-    pub techniques: Option<BTreeMap<crate::arte::document::Key, Option<NamedText>>>,
-    pub names: Option<BTreeMap<crate::characters::Key, String>>,
-    pub strategy: Option<StrategyText>,
-    pub cooking: Option<CookingText>,
-    pub status: Option<StatusText>,
-    pub world_map: Option<WorldMapText>,
-    pub shops: Option<BTreeMap<crate::menu_data::world_map::ShopKey, String>>,
-    pub ex_skills: Option<ExSkillText>,
-    pub monsters: Option<crate::monster::MonsterBook>,
+// Keep each optional section together with its checked accessor. The field
+// remains optional so an unavailable section need not prevent opening other menus.
+macro_rules! caption_sections {
+    ($($field:ident: $section:ty => $vis:vis fn $read:ident, $message:literal;)+) => {
+        #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+        pub struct MenuPresentation {
+            pub labels: BTreeMap<String, String>,
+            $(pub $field: Option<$section>,)+
+        }
+        caption_fields! { MenuPresentation => labels, $($field),+; }
+        impl MenuData {
+            $(
+                $vis fn $read(&self) -> Result<&$section> {
+                    self.presentation.$field.as_ref().context($message)
+                }
+            )+
+        }
+    };
 }
+
+caption_sections! {
+    items: ItemCaptions
+        => pub fn items_text, "item captions are unavailable";
+    titles: BTreeMap<crate::titles::Key, Option<NamedText>>
+        => pub fn title_texts, "title captions are unavailable";
+    techniques: BTreeMap<crate::arte::document::Key, Option<NamedText>>
+        => pub fn technique_texts, "technique captions are unavailable";
+    names: BTreeMap<crate::characters::Key, String>
+        => pub fn full_names, "character name captions are unavailable";
+    strategy: StrategyText
+        => pub fn strategy_text, "Strategy captions are unavailable";
+    cooking: CookingText
+        => pub fn cooking_text, "Cooking captions are unavailable";
+    status: StatusText
+        => pub fn status_text, "Status captions are unavailable";
+    world_map: WorldMapText
+        => pub fn world_map_text, "world map captions are unavailable";
+    shops: BTreeMap<crate::menu_data::world_map::ShopKey, String>
+        => fn shop_texts, "shop captions are unavailable";
+    ex_skills: ExSkillText
+        => pub fn ex_skill_text, "EX captions are unavailable";
+    monsters: crate::monster::MonsterBook
+        => pub fn monsters, "monster directory is unavailable";
+}
+
 impl MenuPresentation {
     pub(super) fn prepare(
         source: &document::Presentation,
@@ -252,97 +330,8 @@ impl MenuPresentation {
     }
 
     pub(super) fn texts(&self) -> impl Iterator<Item = &str> {
-        let mut texts: Vec<&str> = self.labels.values().map(String::as_str).collect();
-        if let Some(data) = &self.items {
-            for row in data.items.values().flatten() {
-                texts.push(&row.name);
-                texts.extend(row.description.texts());
-                texts.extend(row.details.texts());
-            }
-            texts.extend(
-                data.item_categories
-                    .iter()
-                    .chain(&data.inventory_categories)
-                    .map(String::as_str),
-            );
-            texts.extend(data.item_group_prompt.iter().flat_map(MenuText::texts));
-            texts.extend(data.item_bottle_count.iter().flat_map(MenuText::texts));
-        }
-        for row in self
-            .titles
-            .iter()
-            .flat_map(|rows| rows.values())
-            .chain(self.techniques.iter().flat_map(|rows| rows.values()))
-            .flatten()
-        {
-            texts.extend([row.name.as_str(), &row.description]);
-        }
-        texts.extend(
-            self.names
-                .iter()
-                .flat_map(|names| names.values())
-                .map(String::as_str),
-        );
-        if let Some(data) = &self.strategy {
-            for row in data.groups.iter().flatten().flatten() {
-                texts.push(&row.name);
-                texts.extend(row.description.iter().map(String::as_str));
-            }
-            texts.extend(
-                data.presets
-                    .iter()
-                    .flatten()
-                    .chain(data.keys.iter().flatten())
-                    .chain(data.labels.iter().flatten())
-                    .chain(data.keyboard.iter())
-                    .map(String::as_str),
-            );
-        }
-        if let Some(data) = &self.cooking {
-            for row in data.recipes.values().flatten() {
-                texts.extend([row.name.as_str(), &row.description]);
-            }
-            texts.extend(
-                data.groups
-                    .values()
-                    .chain(data.effects.iter().flatten())
-                    .chain(data.labels.values())
-                    .map(String::as_str),
-            );
-        }
-        if let Some(data) = &self.status {
-            texts.extend(
-                data.conditions
-                    .iter()
-                    .flat_map(ConditionText::texts)
-                    .chain(data.equipment_effects.values().map(String::as_str))
-                    .chain([data.technical_type.as_str(), &data.strike_type]),
-            );
-        }
-        if let Some(data) = &self.world_map {
-            texts.extend(data.names.iter().map(String::as_str));
-        }
-        texts.extend(
-            self.shops
-                .iter()
-                .flat_map(|shops| shops.values())
-                .map(String::as_str),
-        );
-        if let Some(data) = &self.ex_skills {
-            for row in data.skills.values() {
-                texts.push(&row.name);
-                texts.extend(row.description.texts());
-            }
-            texts.extend(
-                data.labels
-                    .values()
-                    .chain(data.activation_labels.values())
-                    .map(String::as_str),
-            );
-        }
-        if let Some(data) = &self.monsters {
-            texts.extend(data.texts());
-        }
+        let mut texts = Vec::new();
+        self.append_to(&mut texts);
         texts.into_iter()
     }
 }
@@ -494,7 +483,7 @@ impl MenuData {
         text.labels
             .as_ref()
             .context("Strategy group labels were not prepared")?;
-        self.strategy_presets()?;
+        self.strategy_preset_names()?;
 
         self.world_map.validate(&self.items)?;
         let text = self.world_map_text()?;
@@ -503,12 +492,7 @@ impl MenuData {
             "invalid world map names"
         );
         ensure!(
-            self.presentation
-                .shops
-                .as_ref()
-                .context("shop captions are unavailable")?
-                .len()
-                == self.world_map.shops.len(),
+            self.shop_texts()?.len() == self.world_map.shops.len(),
             "invalid shop caption bindings"
         );
 
@@ -521,32 +505,6 @@ impl MenuData {
         Ok(())
     }
 
-    pub fn items_text(&self) -> Result<&ItemCaptions> {
-        self.presentation
-            .items
-            .as_ref()
-            .context("item captions are unavailable")
-    }
-    pub fn title_texts(&self) -> Result<&BTreeMap<crate::titles::Key, Option<NamedText>>> {
-        self.presentation
-            .titles
-            .as_ref()
-            .context("title captions are unavailable")
-    }
-    pub fn technique_texts(
-        &self,
-    ) -> Result<&BTreeMap<crate::arte::document::Key, Option<NamedText>>> {
-        self.presentation
-            .techniques
-            .as_ref()
-            .context("technique captions are unavailable")
-    }
-    pub fn full_names(&self) -> Result<&BTreeMap<crate::characters::Key, String>> {
-        self.presentation
-            .names
-            .as_ref()
-            .context("character name captions are unavailable")
-    }
     pub fn item_text(&self, key: &crate::items::Key) -> Result<&ItemText> {
         self.items_text()?
             .items
@@ -597,12 +555,6 @@ impl MenuData {
         );
         Ok(spans)
     }
-    pub fn strategy_text(&self) -> Result<&StrategyText> {
-        self.presentation
-            .strategy
-            .as_ref()
-            .context("Strategy captions are unavailable")
-    }
     pub fn strategy_option(&self, group: usize, option: usize) -> Result<&StrategyCaption> {
         self.strategy_text()?
             .groups
@@ -611,50 +563,23 @@ impl MenuData {
             .and_then(Option::as_ref)
             .context("Strategy option caption was not prepared")
     }
-    pub fn strategy_presets(&self) -> Result<[StrategyPreset; 3]> {
-        let text = self.strategy_text()?;
-        let names = text
+    fn strategy_preset_names(&self) -> Result<&[String; 3]> {
+        let names = self
+            .strategy_text()?
             .presets
             .as_ref()
             .context("Strategy presets were not prepared")?;
-        let presets = std::array::from_fn(|index| StrategyPreset {
+        for (name, members) in names.iter().zip(&self.strategy.presets) {
+            StrategyPreset::validate_parts(Some(name), members)?;
+        }
+        Ok(names)
+    }
+    pub fn strategy_presets(&self) -> Result<[StrategyPreset; 3]> {
+        let names = self.strategy_preset_names()?;
+        Ok(std::array::from_fn(|index| StrategyPreset {
             name: names[index].clone(),
             members: self.strategy.presets[index].clone(),
-        });
-        for preset in &presets {
-            preset.validate()?;
-        }
-        Ok(presets)
-    }
-    pub fn cooking_text(&self) -> Result<&CookingText> {
-        self.presentation
-            .cooking
-            .as_ref()
-            .context("Cooking captions are unavailable")
-    }
-    pub fn status_text(&self) -> Result<&StatusText> {
-        self.presentation
-            .status
-            .as_ref()
-            .context("Status captions are unavailable")
-    }
-    pub fn world_map_text(&self) -> Result<&WorldMapText> {
-        self.presentation
-            .world_map
-            .as_ref()
-            .context("world map captions are unavailable")
-    }
-    pub fn ex_skill_text(&self) -> Result<&ExSkillText> {
-        self.presentation
-            .ex_skills
-            .as_ref()
-            .context("EX captions are unavailable")
-    }
-    pub fn monsters(&self) -> Result<&crate::monster::MonsterBook> {
-        self.presentation
-            .monsters
-            .as_ref()
-            .context("monster directory is unavailable")
+        }))
     }
 }
 

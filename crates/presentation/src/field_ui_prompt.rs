@@ -4,51 +4,23 @@ use crate::field_view::prediction::Endpoint;
 
 impl Artwork {
     // The prompt and damage digits share a filtered copy of the dialogue symbols.
-    fn prompt_surface(&self, materials: &Assets<Surface>) -> Surface {
-        let mut atlas = materials.get(&self.surfaces[0]).unwrap().clone();
-        atlas.sampling = self.images[FONT_ATLAS].clone();
+    pub(super) fn prompt_surface(&self, materials: &Assets<Surface>) -> Surface {
+        let mut atlas = materials.get(&self.dialogue.surfaces[0]).unwrap().clone();
+        atlas.sampling = self.dialogue.images[FONT_ATLAS].clone();
         atlas
     }
 
     pub(super) fn refresh_prompt(&self, materials: &mut Assets<Surface>) {
-        if let Some(layer) = self.prompt_layers.first() {
+        if let Some(hud) = &self.hud {
             let atlas = self.prompt_surface(materials);
-            if let Some(mut surface) = materials.get_mut(&layer.material) {
+            if let Some(mut surface) = materials.get_mut(&hud.prompts[0].material) {
                 *surface = atlas;
             }
         }
     }
 
-    pub(super) fn prepare_prompt(
-        &mut self,
-        commands: &mut Commands,
-        materials: &mut Assets<Surface>,
-    ) {
-        if !self.prompt_layers.is_empty() {
-            return;
-        }
-        let atlas = self.prompt_surface(materials);
-        for (index, material) in [
-            materials.add(atlas),
-            self.surfaces[FONT_ATLAS].clone(),
-            self.menu.input_material(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let depth = 3.
-                + if index == 1 {
-                    0.03
-                } else {
-                    index as f32 * 0.01
-                };
-            self.prompt_layers
-                .push(Layer::new(material, depth, commands));
-        }
-    }
-
     fn sample_prompt(&self, session: &FieldSession) -> Result<[Batch; 3]> {
-        let mut batches = [Batch::default(), Batch::default(), Batch::default()];
+        let mut batches: [Batch; 3] = Default::default();
         if session.allow_incomplete_scripts
             && session
                 .events
@@ -120,16 +92,9 @@ impl Artwork {
                 [224., v, 240., 224.],
                 color,
             );
-            let map = session
-                .events
-                .world
-                .party
-                .as_ref()
-                .map(|p| p.settings.preferences.keymap.clone())
-                .unwrap_or_default();
             let [u, v, w, h] = crate::input_icons::action_rect_state(
                 self.menu.input_atlas(),
-                &map,
+                party_keymap(&session.events.world),
                 resonance_content::input::StandardAction::Confirm,
                 session.effect_clock.tick() & 32 != 0,
                 self.menu.prompt_device(),
@@ -159,13 +124,7 @@ impl Artwork {
             &self.font,
             self.menu.input_atlas(),
             session.skit_prompt(),
-            &session
-                .events
-                .world
-                .party
-                .as_ref()
-                .map(|p| p.settings.preferences.keymap.clone())
-                .unwrap_or_default(),
+            party_keymap(&session.events.world),
             session.effect_clock.tick() & 32 != 0,
             self.menu.prompt_device(),
         )?;
@@ -198,7 +157,7 @@ impl Artwork {
         &self,
         session: &resonance_game::overworld::Session,
     ) -> Result<[Batch; 3]> {
-        let mut batches = [Batch::default(), Batch::default(), Batch::default()];
+        let mut batches: [Batch; 3] = Default::default();
         let prompt = if session.active_skit.is_none()
             && session.menu.is_none()
             && session.prompt().is_none()
@@ -212,13 +171,7 @@ impl Artwork {
             &self.font,
             self.menu.input_atlas(),
             prompt,
-            &session
-                .events
-                .world
-                .party
-                .as_ref()
-                .map(|p| p.settings.preferences.keymap.clone())
-                .unwrap_or_default(),
+            party_keymap(&session.events.world),
             session.events.tick() & 32 != 0,
             self.menu.prompt_device(),
         )?;
@@ -244,16 +197,15 @@ impl Artwork {
     }
     fn upload_prompts(&mut self, batches: [Batch; 3], commands: &mut Commands) -> Result<()> {
         let texture = &self.spec.textures[0];
-        for ((layer, batch), size) in self.prompt_layers.iter_mut().zip(batches).zip([
+        let Some(hud) = &mut self.hud else {
+            return Ok(());
+        };
+        for ((layer, batch), size) in hud.prompts.iter_mut().zip(batches).zip([
             [texture.width, texture.height],
             [self.font.width, self.font.height],
             self.menu.input_atlas().size,
         ]) {
-            let visible = !batch.indices.is_empty();
-            if visible {
-                layer.update(batch, size);
-            }
-            layer.show(visible, commands);
+            layer.publish_ref(&batch, size, commands);
         }
         Ok(())
     }
@@ -351,7 +303,7 @@ mod tests {
         // Remove controller alternatives so the check is independent of active device preference.
         map.bindings[StandardAction::Skit as usize].retain(PhysicalInput::keyboard);
         for (pressed, [u, v]) in [(false, [12., 34.]), (true, [512., 768.])] {
-            let mut batches = [Batch::default(), Batch::default(), Batch::default()];
+            let mut batches: [Batch; 3] = Default::default();
             draw_skit_prompt(
                 &mut batches,
                 &font,
@@ -370,7 +322,7 @@ mod tests {
             let mut expected = Batch::default();
             expected.quad([12., 428., 44., 460.], [u, v, u + 256., v + 256.], [1.; 4]);
             assert!(batches[2] == expected);
-            assert!(batches[0].indices.is_empty(), "no legacy GameCube glyph");
+            assert!(batches[0].is_empty(), "no legacy GameCube glyph");
         }
         Ok(())
     }

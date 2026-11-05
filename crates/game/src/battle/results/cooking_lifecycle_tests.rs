@@ -1,62 +1,29 @@
 //! Meals share admission with their prompt and publish one complete result transaction.
-use super::item_tests::{PreparedFixture, native_battle, native_fixture};
+use super::test_support::{Scenario, defeat, native_battle, native_fixture, native_session};
 use super::*;
 use resonance_battle::{Control, Side, conditions::Condition};
-use resonance_content::menu_data::{
-    CookingData, FoodPreferences, Ingredient, MealEffect, Recipe, RecipeCook, RecipeGrade,
-};
+use resonance_content::menu_data::{FoodPreferences, Ingredient};
 use resonance_events::party::{CookingError, Poison, StatBuff};
 
 fn recipe() -> RecipeKey {
-    super::super::rewards::tests::key(0)
+    super::test_support::key(0)
 }
 fn ingredient() -> ItemKey {
-    super::super::rewards::tests::key(1)
+    super::test_support::key(1)
 }
 fn meal(party: &mut Party, menus: &mut MenuData) {
-    menus.cooking = CookingData {
-        recipes: [(
-            recipe(),
-            Recipe {
-                order: 0,
-                required: vec![Ingredient::Item(ingredient())],
-                cooks: party
-                    .members
-                    .iter()
-                    .map(|member| {
-                        (
-                            member.character.clone(),
-                            RecipeCook {
-                                base_stars: 1,
-                                grades: std::array::from_fn(|_| RecipeGrade {
-                                    effects: MealEffect::ALL.to_vec(),
-                                    recovery: 40,
-                                    extras: vec![],
-                                }),
-                            },
-                        )
-                    })
-                    .collect(),
+    // Use the fixture recipe with its real grade and ingredient projections.
+    let mut cooking = native_session().rules.as_ref().unwrap().cooking.clone();
+    for member in &party.members {
+        cooking.preferences.insert(
+            member.character.clone(),
+            FoodPreferences {
+                likes: vec![],
+                dislikes: vec![],
             },
-        )]
-        .into(),
-        groups: Default::default(),
-        preferences: party
-            .members
-            .iter()
-            .map(|member| {
-                (
-                    member.character.clone(),
-                    FoodPreferences {
-                        likes: vec![],
-                        dislikes: vec![],
-                    },
-                )
-            })
-            .collect(),
-        bonus_skill: None,
-        affinity_owner: None,
-    };
+        );
+    }
+    menus.cooking = cooking;
     party.formation = party.members[..3]
         .iter()
         .map(|member| member.character.clone())
@@ -74,11 +41,17 @@ fn meal(party: &mut Party, menus: &mut MenuData) {
     party.members[2].hp = 0;
 }
 
+fn meal_fixture() -> Result<(Party, MenuData)> {
+    let session = super::test_support::reward_session();
+    let mut party = Party::new(&session, Default::default())?;
+    let mut menus = native_session().rules.as_deref().unwrap().clone();
+    meal(&mut party, &mut menus);
+    Ok((party, menus))
+}
+
 #[test]
 fn required_slots_cannot_spend_the_same_ingredient_twice() -> Result<()> {
-    let (_, _, _, mut party) = super::super::rewards::tests::reward_fixture();
-    let (mut menus, _) = super::super::party::projection_tests::fixture()?;
-    meal(&mut party, &mut menus);
+    let (mut party, mut menus) = meal_fixture()?;
     let bread = ingredient();
     let other = ItemKey::new("items/other")?;
     let group = resonance_content::cooking::GroupKey::new("cooking/groups/either")?;
@@ -111,9 +84,7 @@ fn required_slots_cannot_spend_the_same_ingredient_twice() -> Result<()> {
 
 #[test]
 fn meal_admission_and_outcomes_do_not_depend_on_random_seeds() -> Result<()> {
-    let (_, _, _, mut party) = super::super::rewards::tests::reward_fixture();
-    let (mut menus, _) = super::super::party::projection_tests::fixture()?;
-    meal(&mut party, &mut menus);
+    let (mut party, menus) = meal_fixture()?;
     // The chef may be in reserve; formation position is independent of character ID.
     party.formation = party.members[1..8]
         .iter()
@@ -204,7 +175,7 @@ fn meal_admission_and_outcomes_do_not_depend_on_random_seeds() -> Result<()> {
 
 #[test]
 fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
-    let PreparedFixture {
+    let Scenario {
         mut candidate,
         mut battle,
         field,
@@ -220,12 +191,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
             Ok(())
         },
         |mut actors, _| {
-            for actor in &mut actors {
-                if actor.side == Side::Enemy {
-                    actor.hp = 0;
-                    actor.availability = ActorAvailability::Dead;
-                }
-            }
+            defeat(&mut actors, Side::Enemy);
             actors[2].availability = ActorAvailability::Absent;
             // Combat-only conditions must not become persistent meal effects.
             actors[0].conditions = resonance_battle::conditions::Conditions::new(
@@ -241,13 +207,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
     battle.retire_combat()?;
     let (chef, character) = candidate.setup.actors[0].clone();
-    candidate.selection = Some(Selection {
-        actor: chef,
-        character: character.clone(),
-        pose: None,
-        group: None,
-        voice: None,
-    });
+    candidate.select_leader(None);
     candidate.prepare_results(&mut battle)?;
     assert_eq!(candidate.party.members[0].tp, 20);
     assert_eq!(battle.actors()[chef.index()].tp, 20);

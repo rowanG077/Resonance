@@ -15,40 +15,69 @@ use resonance_game::{
         strategy, techniques, unison,
     },
 };
+use std::borrow::Cow;
 use symphonia_script::stdlib::TextStore;
+
+// Only the active controller can supply data to a paint script. A vendor
+// may remain open behind a menu such as Equip without lending it a draft.
+#[derive(Clone, Copy)]
+pub(super) enum Owner<'a> {
+    Menu(&'a Menu),
+    Battle(BattlePage<'a>),
+    Shop(&'a Shop, &'a Party),
+    Crafting(&'a Crafting, &'a Party),
+    Casino(&'a Casino, &'a Party),
+}
+
+impl<'a> Owner<'a> {
+    fn menu(self) -> Option<&'a Menu> {
+        match self {
+            Self::Menu(menu) | Self::Battle(BattlePage::Editor(menu, _)) => Some(menu),
+            _ => None,
+        }
+    }
+
+    pub(super) fn page(self) -> ActivePage {
+        match self {
+            Self::Menu(menu) => ActivePage::for_menu(menu),
+            Self::Battle(page) => ActivePage::Menu(page.kind()),
+            Self::Shop(..) => ActivePage::Shop,
+            Self::Crafting(..) => ActivePage::Crafting,
+            Self::Casino(..) => ActivePage::Casino,
+        }
+    }
+}
 
 enum ClipBounds {
     Rows([f32; 2], f32),
     Rect(script::Clip),
 }
-type Clip = (BTreeMap<(usize, DrawRole, MaterialKey), usize>, ClipBounds);
+type Clip = (BTreeMap<DrawKey, usize>, ClipBounds);
 
 pub(super) struct Canvas<'a, 'b> {
     pub(super) draw: &'a mut Drawing<'b>,
     pub(super) frame: &'a ScriptFrame,
-    pub(super) menu: Option<&'b Menu>,
-    pub(super) battle: Option<BattlePage<'b>>,
-    pub(super) shop: Option<(&'b Shop, &'b Party)>,
-    pub(super) crafting: Option<(&'b Crafting, &'b Party)>,
-    pub(super) casino: Option<(&'b Casino, &'b Party)>,
+    pub(super) owner: Owner<'b>,
     pub(super) system: bool,
     pub(super) strings: TextStore,
-    pub(super) rich: Vec<MenuText>,
+    pub(super) rich: Vec<Cow<'b, MenuText>>,
     clips: Vec<Clip>,
     panel_cursor: bool,
     fitted: bool,
 }
 
 impl<'a, 'b> Canvas<'a, 'b> {
-    pub(super) fn new(draw: &'a mut Drawing<'b>, frame: &'a ScriptFrame) -> Self {
+    pub(super) fn new(draw: &'a mut Drawing<'b>, frame: &'a ScriptFrame, owner: Owner<'b>) -> Self {
+        if let Owner::Battle(BattlePage::Editor(_, roster)) = owner {
+            draw.experience = &roster.session.experience;
+            if let techniques::Context::Battle { stats, .. } = roster.context {
+                draw.stats = stats;
+            }
+        }
         Self {
             draw,
             frame,
-            menu: None,
-            battle: None,
-            shop: None,
-            crafting: None,
-            casino: None,
+            owner,
             system: false,
             strings: Default::default(),
             rich: Vec::new(),
@@ -73,58 +102,39 @@ impl<'a, 'b> Canvas<'a, 'b> {
         }
         self.check_geometry()
     }
-    pub(super) fn battle(mut self, page: BattlePage<'b>) -> Self {
-        self.battle = Some(page);
-        if let BattlePage::Editor(menu, roster) = page {
-            self.menu = Some(menu);
-            self.draw.experience = &roster.session.experience;
-            if let techniques::Context::Battle { stats, .. } = roster.context {
-                self.draw.stats = stats;
-            }
-        }
-        self
-    }
     pub(super) fn menu(&self) -> Result<&'b Menu> {
-        self.menu.context("no player menu")
+        self.owner.menu().context("no player menu")
     }
     fn service(&self) -> Option<ServiceView<'b>> {
-        match (self.shop, self.crafting, self.casino) {
-            (Some((s, p)), _, _) => Some(ServiceView::Shop(s, p)),
-            (_, Some((c, p)), _) => Some(ServiceView::Crafting(c, p)),
-            (_, _, Some((c, _))) => Some(ServiceView::Casino(c)),
+        match self.owner {
+            Owner::Shop(s, p) => Some(ServiceView::Shop(s, p)),
+            Owner::Crafting(c, p) => Some(ServiceView::Crafting(c, p)),
+            Owner::Casino(c, _) => Some(ServiceView::Casino(c)),
             _ => None,
         }
     }
     pub(super) fn resources(&self) -> Result<&'b Resources> {
-        if let Some((s, _)) = self.shop {
-            return Ok(&s.resources);
+        match self.owner {
+            Owner::Shop(s, _) => Ok(&s.resources),
+            Owner::Crafting(c, _) => Ok(&c.resources),
+            _ => self
+                .menu()?
+                .resources
+                .as_deref()
+                .context("missing menu data"),
         }
-        if let Some((s, _)) = self.crafting {
-            return Ok(&s.resources);
-        }
-        self.menu()?
-            .resources
-            .as_deref()
-            .context("missing menu data")
     }
     pub(super) fn party(&self) -> Result<&'b Party> {
-        if let Some((_, party)) = self.shop {
-            return Ok(party);
+        match self.owner {
+            Owner::Shop(_, p) | Owner::Crafting(_, p) | Owner::Casino(_, p) => Ok(p),
+            Owner::Battle(BattlePage::Editor(_, roster)) => Ok(roster.party),
+            _ => self
+                .menu()?
+                .checkpoint
+                .as_ref()
+                .map(|cp| &cp.progress().party)
+                .context("missing party"),
         }
-        if let Some((_, party)) = self.crafting {
-            return Ok(party);
-        }
-        if let Some((_, party)) = self.casino {
-            return Ok(party);
-        }
-        if let Some(BattlePage::Editor(_, roster)) = self.battle {
-            return Ok(roster.party);
-        }
-        self.menu()?
-            .checkpoint
-            .as_ref()
-            .map(|cp| &cp.progress().party)
-            .context("missing party")
     }
     pub(super) fn formation_member(&self, slot: usize) -> Result<&'b Member> {
         Self::member_at(self.party()?, slot)
@@ -137,8 +147,8 @@ impl<'a, 'b> Canvas<'a, 'b> {
         party.member(id).context("missing formation member")
     }
     pub(super) fn data(&self) -> Result<&'b MenuData> {
-        match self.battle {
-            Some(BattlePage::Items(_, data)) => Ok(data),
+        match self.owner {
+            Owner::Battle(BattlePage::Items(_, data)) => Ok(data),
             _ => Ok(&self.resources()?.data),
         }
     }
@@ -148,7 +158,7 @@ impl<'a, 'b> Canvas<'a, 'b> {
     pub(super) fn string(&mut self, text: impl Into<String>) -> Result<i32> {
         self.strings.insert(text).map_err(anyhow::Error::msg)
     }
-    pub(super) fn rich_text(&mut self, text: &MenuText) -> Result<i32> {
+    fn rich_text(&mut self, text: Cow<'b, MenuText>) -> Result<i32> {
         let bytes: usize = text
             .lines
             .iter()
@@ -162,7 +172,7 @@ impl<'a, 'b> Canvas<'a, 'b> {
             .account(bytes + text.lines.len())
             .map_err(anyhow::Error::msg)?;
         let handle = !(self.rich.len() as i32);
-        self.rich.push(text.clone());
+        self.rich.push(text);
         Ok(handle)
     }
     fn binding_icons(&mut self, args: &[i32]) -> Result<()> {
@@ -214,15 +224,17 @@ impl<'a, 'b> Canvas<'a, 'b> {
 
 impl paint::query::View for Canvas<'_, '_> {
     fn frame(&mut self) -> Result<paint::query::Frame> {
+        let menu = self.owner.menu();
+        let battle = matches!(self.owner, Owner::Battle(_));
         Ok(paint::query::Frame {
             tick: self.draw.tick as i32,
             opacity: self.draw.opacity.into(),
-            battle: self.battle.is_some(),
-            inventory_layer: matches!(self.battle, Some(BattlePage::Items(..))),
-            busy: self.menu.is_some_and(|m| m.busy),
-            background: self.menu.map_or(0, |m| m.background_fade().into()),
-            foreground: self.menu.map_or(0, |m| m.foreground_fade().into()),
-            opaque: self.battle.is_none() && self.menu.is_some_and(|m| m.checkpoint.is_none()),
+            battle,
+            inventory_layer: matches!(self.owner, Owner::Battle(BattlePage::Items(..))),
+            busy: menu.is_some_and(|m| m.busy),
+            background: menu.map_or(0, |m| m.background_fade().into()),
+            foreground: menu.map_or(0, |m| m.foreground_fade().into()),
+            opaque: !battle && menu.is_some_and(|m| m.checkpoint.is_none()),
             left: self.draw.screen[0],
             right: self.draw.screen[2],
             panel: self.frame.panel.is_some(),
@@ -308,8 +320,8 @@ impl paint::query::View for Canvas<'_, '_> {
             .context("unknown item category caption")?;
         Ok(paint::query::ItemText {
             caption: self.string(caption)?,
-            description: self.rich_text(&text.description)?,
-            details: self.rich_text(&text.details)?,
+            description: self.rich_text(Cow::Borrowed(&text.description))?,
+            details: self.rich_text(Cow::Borrowed(&text.details))?,
             trailing_blank: text.description.lines.last().is_some_and(|line| {
                 line.iter().all(
                     |span| matches!(span, MenuSpan::Text { text, .. } if text.trim().is_empty()),
@@ -347,7 +359,7 @@ impl paint::query::View for Canvas<'_, '_> {
                 Some(ExTendency::Technical) => 1,
                 Some(ExTendency::Strike) => 2,
             },
-            description: self.rich_text(&text.description)?,
+            description: self.rich_text(Cow::Borrowed(&text.description))?,
         })
     }
     fn manual_paragraph(&mut self, chapter: i32, topic: i32, paragraph: i32) -> Result<i32> {
@@ -361,7 +373,7 @@ impl paint::query::View for Canvas<'_, '_> {
             .paragraphs
             .get(paragraph as usize)
             .context("unknown manual paragraph")?;
-        self.rich_text(text)
+        self.rich_text(Cow::Borrowed(text))
     }
     fn synopsis_text(&mut self, row: i32, line: i32) -> Result<i32> {
         let (entry, record) = self.menu()?.synopsis_entry_at(row as usize)?;
@@ -377,12 +389,12 @@ impl paint::query::View for Canvas<'_, '_> {
                 color: span.color,
             })
             .collect();
-        self.rich_text(&MenuText { lines: vec![spans] })
+        self.rich_text(Cow::Owned(MenuText { lines: vec![spans] }))
     }
     fn group_prompt(&mut self) -> Result<i32> {
-        self.rich_text(&MenuText {
+        self.rich_text(Cow::Owned(MenuText {
             lines: vec![self.data()?.item_group_prompt()?.to_vec()],
-        })
+        }))
     }
     fn popup_message(&mut self, width: i32) -> Result<i32> {
         let text = self
@@ -431,8 +443,8 @@ impl paint::Canvas for Canvas<'_, '_> {
         })
     }
     fn battle_items(&self) -> Option<&[resonance_game::menu::items::ItemRow]> {
-        match &self.battle {
-            Some(BattlePage::Items(list, _)) => Some(&list.rows),
+        match self.owner {
+            Owner::Battle(BattlePage::Items(list, _)) => Some(&list.rows),
             _ => None,
         }
     }
@@ -587,8 +599,7 @@ impl<'b> Drawing<'b> {
             }
         };
         frame.ui = menu.ui.clone();
-        let mut canvas = Canvas::new(self, &frame);
-        canvas.menu = Some(menu);
+        let mut canvas = Canvas::new(self, &frame, Owner::Menu(menu));
         canvas.system = menu.page() == Page::System;
         canvas.run()
     }
@@ -604,7 +615,7 @@ impl<'b> Drawing<'b> {
         self.opacity = 255;
         let mut frame = test_frame(page.kind())?;
         frame.ui = ui.clone();
-        Canvas::new(self, &frame).battle(page).run()
+        Canvas::new(self, &frame, Owner::Battle(page)).run()
     }
     pub(super) fn paint_casino_test(
         &mut self,
@@ -614,8 +625,6 @@ impl<'b> Drawing<'b> {
     ) -> Result<()> {
         let mut frame = test_screen(&resonance_content::menu_screen::Key::new("menus/casino")?)?;
         frame.ui = ui.clone();
-        let mut canvas = Canvas::new(self, &frame);
-        canvas.casino = Some((casino, party));
-        canvas.run()
+        Canvas::new(self, &frame, Owner::Casino(casino, party)).run()
     }
 }

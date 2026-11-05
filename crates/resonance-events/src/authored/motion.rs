@@ -103,15 +103,15 @@ fn party_actor(host: &NativeHost<'_>, character: &NativeValue) -> Result<Option<
 field_api! {
     actors::has_character(character: CHARACTER) -> Bool => |h, a, _| {
         let present = party_actor(h, &a[0])?.is_some();
-        Ok(NativeResult::Continue(Some(i32::from(present))))
+        answer(present)
     };
     actors::for_character(character: CHARACTER) -> ACTOR => |h, a, _| {
         let id = party_actor(h, &a[0])?.ok_or("character has no live party actor")?;
-        Ok(NativeResult::Continue(Some(h.world.authored_actor(id)?)))
+        answer(h.world.authored_actor(id)?)
     };
     actors::exists(actor: ACTOR) -> Bool => |h, a, _| {
         let live = h.actor_id(a[0].as_scalar()?).is_ok();
-        Ok(NativeResult::Continue(Some(i32::from(live))))
+        answer(live)
     };
 
     actors::get(actor: ACTOR, property: PROPERTY) -> I32 => GetActorProperty;

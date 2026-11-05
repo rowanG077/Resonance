@@ -1,19 +1,7 @@
 //! Named actor speech and explicit audio references.
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sound {
     Cue(u16),
     Stream(u16),
@@ -35,18 +23,7 @@ impl From<symphonia_constants::BattleStream> for Sound {
 }
 
 /// Choose one line when its action executes; an absent line is intentional silence.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq, symphonia_script::TryMap)]
 pub struct Choice<A = Sound> {
     pub sounds: [Option<A>; 2],
     pub first_chance: u8,
@@ -68,23 +45,13 @@ impl<A> Choice<A> {
 }
 
 /// Authored scene time is independent of the decoded audio clip's length.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, symphonia_script::TryMap)]
 pub struct TimedVoice<A = Sound> {
     pub sound: Option<A>,
     pub ticks: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Voices<A = Sound> {
@@ -150,139 +117,74 @@ pub struct Voices<A = Sound> {
     pub contact_recovery: Option<A>,
 }
 
-impl<A> Default for Voices<A> {
-    fn default() -> Self {
-        Self {
-            hurt: [None, None],
-            defeat: None,
-            alternate_defeat: None,
-            enemy_victory: None,
-            enemy_defeated: None,
-            alternate_enemy_defeated: None,
-            critical: None,
-            guard: None,
-            arte_guard_break: None,
-            fifth_hit: None,
-            half_hp: None,
-            attack_nullified: None,
-            weakness_exploited: None,
-            ally_defeated: [None, None],
-            unison_start: None,
-            technique_command: None,
-            item_use: None,
-            item_for_ally: None,
-            aid_received: None,
-            healing_target_lost: None,
-            acquisition: None,
-            charge: None,
-            charge_failed: None,
-            stunned: None,
-            item_discovery: None,
-            entry: [None, None, None],
-            major_enemy: None,
-            outnumbered: None,
-            weaker_enemies: None,
-            stronger_enemies: None,
-            repeated_encounter: None,
-            victory: Vec::new(),
-            interrupted_cast: None,
-            alternate_interrupted_cast: None,
-            escape_request: None,
-            escape_success: None,
-            escape_cancel: None,
-            taunt: None,
-            contact_recovery: None,
+// Keep the declaration order used by assets separate from playback's traversal
+// order. The exhaustive default initializer makes missing slots a compile error
+// without requiring the audio reference type itself to implement Default.
+macro_rules! voice_slots {
+    ($($single:ident),+ $(,)?) => {
+        impl<A> Default for Voices<A> {
+            fn default() -> Self {
+                Self {
+                    $($single: None,)+
+                    hurt: [None, None],
+                    ally_defeated: [None, None],
+                    entry: [None, None, None],
+                    alternate_enemy_defeated: None,
+                    victory: Vec::new(),
+                }
+            }
         }
-    }
+
+        impl<A> Voices<A> {
+            /// All declared choices, before an encounter selects speakers or variations.
+            pub fn iter(&self) -> impl Iterator<Item = &A> + '_ {
+                [$(&self.$single),+].into_iter().flatten()
+                    .chain(self.hurt.iter().chain(&self.ally_defeated).chain(&self.entry).flatten())
+                    .chain(self.alternate_enemy_defeated.iter().flatten())
+                    .chain(self.victory.iter().flatten())
+            }
+        }
+    };
+}
+
+voice_slots! {
+    defeat,
+    alternate_defeat,
+    enemy_victory,
+    critical,
+    guard,
+    arte_guard_break,
+    fifth_hit,
+    half_hp,
+    attack_nullified,
+    weakness_exploited,
+    unison_start,
+    technique_command,
+    item_use,
+    item_for_ally,
+    aid_received,
+    healing_target_lost,
+    acquisition,
+    charge,
+    charge_failed,
+    stunned,
+    item_discovery,
+    major_enemy,
+    outnumbered,
+    weaker_enemies,
+    stronger_enemies,
+    repeated_encounter,
+    interrupted_cast,
+    alternate_interrupted_cast,
+    enemy_defeated,
+    escape_request,
+    escape_success,
+    escape_cancel,
+    taunt,
+    contact_recovery,
 }
 
 impl<A> Voices<A> {
-    /// All declared choices, before an encounter selects speakers or variations.
-    pub fn iter(&self) -> impl Iterator<Item = &A> + '_ {
-        let Self {
-            hurt,
-            defeat,
-            alternate_defeat,
-            enemy_victory,
-            critical,
-            guard,
-            arte_guard_break,
-            fifth_hit,
-            half_hp,
-            attack_nullified,
-            weakness_exploited,
-            ally_defeated,
-            unison_start,
-            technique_command,
-            item_use,
-            item_for_ally,
-            aid_received,
-            healing_target_lost,
-            acquisition,
-            charge,
-            charge_failed,
-            stunned,
-            item_discovery,
-            entry,
-            major_enemy,
-            outnumbered,
-            weaker_enemies,
-            stronger_enemies,
-            repeated_encounter,
-            victory,
-            interrupted_cast,
-            alternate_interrupted_cast,
-            enemy_defeated,
-            alternate_enemy_defeated,
-            escape_request,
-            escape_success,
-            escape_cancel,
-            taunt,
-            contact_recovery,
-        } = self;
-        [
-            defeat,
-            alternate_defeat,
-            enemy_victory,
-            critical,
-            guard,
-            arte_guard_break,
-            fifth_hit,
-            half_hp,
-            attack_nullified,
-            weakness_exploited,
-            unison_start,
-            technique_command,
-            item_use,
-            item_for_ally,
-            aid_received,
-            healing_target_lost,
-            acquisition,
-            charge,
-            charge_failed,
-            stunned,
-            item_discovery,
-            major_enemy,
-            outnumbered,
-            weaker_enemies,
-            stronger_enemies,
-            repeated_encounter,
-            interrupted_cast,
-            alternate_interrupted_cast,
-            enemy_defeated,
-            escape_request,
-            escape_success,
-            escape_cancel,
-            taunt,
-            contact_recovery,
-        ]
-        .into_iter()
-        .flatten()
-        .chain(hurt.iter().chain(ally_defeated).chain(entry).flatten())
-        .chain(alternate_enemy_defeated.iter().flatten())
-        .chain(victory.iter().flatten())
-    }
-
     pub fn sounds(&self) -> impl Iterator<Item = A> + '_
     where
         A: Copy,

@@ -330,40 +330,33 @@ fn vital(
     pattern_offset: Option<f32>,
 ) -> Result<()> {
     let text = format!("{:4}", value.clamp(0, 9999));
-    for (offset, gradient) in [
-        (1., [shadow; 4]),
-        (0., [colors[0], colors[0], colors[1], colors[1]]),
-    ] {
-        let target = if offset == 0. && pattern_offset.is_some() {
-            &mut *patterned
-        } else {
-            &mut *batch
-        };
-        for (column, ch) in text.chars().enumerate().filter(|(_, ch)| *ch != ' ') {
-            let glyph = font.glyphs.get(&ch).context("missing battle numeral")?;
-            let [u, v, w, h] = glyph.rect.map(|v| v as f32);
-            let left = x + column as f32 * NUMBER_ADVANCE + offset;
-            let top = y + offset;
-            slanted_quad(
-                target,
-                [left, top, left + NUMBER_SIZE[0], top + NUMBER_SIZE[1]],
-                [u, v, u + w, v + h],
-                10.,
-                gradient,
-            );
-            if offset == 0.
-                && let Some(offset) = pattern_offset
-            {
-                let [u, v] = VITAL_PATTERN_ORIGIN;
-                let u = u + offset;
-                let size = VITAL_PATTERN_SIZE as f32;
-                target.pattern_uv.extend([
-                    [u, v],
-                    [u + size, v],
-                    [u + size, v + size],
-                    [u, v + size],
-                ]);
-            }
+    let draw = |batch: &mut Batch, pos, colors| {
+        text::italic(
+            batch,
+            font,
+            &text,
+            pos,
+            NUMBER_SIZE,
+            NUMBER_ADVANCE,
+            10.,
+            colors,
+        )
+    };
+    draw(batch, [x + 1., y + 1.], [shadow; 2])?;
+    let target = if pattern_offset.is_some() {
+        patterned
+    } else {
+        batch
+    };
+    draw(target, [x, y], colors)?;
+    if let Some(offset) = pattern_offset {
+        let [u, v] = VITAL_PATTERN_ORIGIN;
+        let u = u + offset;
+        let size = VITAL_PATTERN_SIZE as f32;
+        for _ in text.trim_start().chars() {
+            target
+                .pattern_uv
+                .extend([[u, v], [u + size, v], [u + size, v + size], [u, v + size]]);
         }
     }
     Ok(())
@@ -452,14 +445,14 @@ impl Artwork {
                 && actors.len() == party.names.len(),
             "battle HUD party differs from frame"
         );
-        let mut portraits: [Batch; 9] = std::array::from_fn(|_| Batch::default());
-        let mut petrified_portraits: [Batch; 9] = std::array::from_fn(|_| Batch::default());
-        let mut stat_icons = self.art.stat_icons.each_ref().map(|_| Batch::default());
-        let mut rhythm_prompt = Batch::default();
-        let mut gauges = Batch::default();
-        let mut digits = Batch::default();
-        let mut patterned_digits = Batch::default();
-        let mut reserved_commands = Batch::default();
+        let mut portraits = self.ui.portraits.each_mut().map(HudLayer::begin);
+        let mut petrified_portraits = self.ui.petrified_portraits.each_mut().map(HudLayer::begin);
+        let mut stat_icons = self.ui.stat_icons.each_mut().map(HudLayer::begin);
+        let mut rhythm_prompt = self.ui.rhythm_prompt.begin();
+        let mut gauges = self.ui.gauges.begin();
+        let mut digits = self.ui.font.begin();
+        let mut patterned_digits = self.ui.patterned_vitals.begin();
+        let mut reserved_commands = self.ui.reserved_commands.begin();
         let mut cast_targets = Vec::new();
         for (((id, actor), character), &queued) in actors
             .into_iter()
@@ -624,20 +617,13 @@ impl Artwork {
                 (self.numbers.presentation_tick % 60) as f32 + time.visit,
             )?;
         }
-        for (layer, batch) in self.ui.portraits.iter_mut().zip(portraits) {
-            layer.upload(batch, commands)?;
-        }
-        for (layer, batch) in self
-            .ui
-            .petrified_portraits
-            .iter_mut()
-            .zip(petrified_portraits)
-        {
-            layer.upload(batch, commands)?;
-        }
-        for (layer, batch) in self.ui.stat_icons.iter_mut().zip(stat_icons) {
-            layer.upload(batch, commands)?;
-        }
+        layers::upload(&mut self.ui.portraits, portraits, commands)?;
+        layers::upload(
+            &mut self.ui.petrified_portraits,
+            petrified_portraits,
+            commands,
+        )?;
+        layers::upload(&mut self.ui.stat_icons, stat_icons, commands)?;
         self.ui.rhythm_prompt.upload(rhythm_prompt, commands)?;
         self.ui.gauges.upload(gauges, commands)?;
         self.ui
@@ -655,12 +641,32 @@ impl Artwork {
 mod tests {
     use super::*;
 
+    fn heal(amount: i32) -> resonance_battle::Cue {
+        resonance_battle::Cue::Recovered {
+            floating: true,
+            actor: ActorId::from_index(0).unwrap(),
+            kind: resonance_battle::RecoveryKind::Hp,
+            nominal: amount,
+            applied: amount,
+        }
+    }
+
+    fn condition(
+        base: resonance_battle::conditions::ConditionSet,
+    ) -> resonance_battle::conditions::Conditions {
+        use resonance_battle::conditions::{Conditions, Layers};
+        Conditions::new(Layers {
+            base,
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn portraits_follow_actions_and_outcomes() {
         let fixed = |actor: &resonance_battle::ActorFrame, result, tick| {
             portrait(actor, result, tick, None)
         };
-        let mut actor = fixtures::actor(Default::default());
+        let mut actor = fixtures::actor();
         actor.activity = Activity::Casting { held: false };
         assert_eq!(fixed(&actor, false, 0).row, 0);
         assert_eq!(fixed(&actor, false, 0).color, [1.25, 1.25, 1.25, 1.]);
@@ -718,19 +724,11 @@ mod tests {
         assert_eq!(hp_colors(&actor, normal), HP_WARNING);
         actor.hp += 1;
         assert_eq!(hp_colors(&actor, normal), normal);
-        actor.conditions =
-            resonance_battle::conditions::Conditions::new(resonance_battle::conditions::Layers {
-                base: POISON,
-                ..Default::default()
-            });
+        actor.conditions = condition(POISON);
         actor.activity = Activity::Idle;
         assert_eq!(hp_colors(&actor, normal), HP_POISON);
         assert_eq!(fixed(&actor, false, 0).color, [0.5, 1., 0.5, 1.]);
-        actor.conditions =
-            resonance_battle::conditions::Conditions::new(resonance_battle::conditions::Layers {
-                base: Condition::Weak.into(),
-                ..Default::default()
-            });
+        actor.conditions = condition(Condition::Weak.into());
         assert_eq!(hp_colors(&actor, normal), HP_CRITICAL);
         assert_eq!(fixed(&actor, false, 0).color, [1., 0.625, 0.625, 1.]);
     }
@@ -739,15 +737,9 @@ mod tests {
     #[ignore = "requires current battle artwork; CPU character-switch HUD regression"]
     fn portraits_and_recovery_follow_rotated_slots() -> Result<()> {
         let (mut artwork, _, _app) = test_artwork()?;
-        let mut world = World::new();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        artwork.prepare(
-            &mut Commands::new(&mut queue, &world),
-            crate::Resolution::default(),
-        );
-        queue.apply(&mut world);
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        frame.actors.push(frame.actors[0].clone());
+        let mut world = artwork.prepare_world();
+
+        let mut frame = fixtures::frame(2, 0);
         frame.actors[0].control_slot = resonance_battle::ControllerPort::Two;
         frame.actors[1].control_slot = resonance_battle::ControllerPort::One;
         frame.actors[0].control = resonance_battle::Control::SemiAuto;
@@ -759,13 +751,7 @@ mod tests {
                 eligible: true,
             });
         }
-        frame.cues.push(resonance_battle::Cue::Recovered {
-            floating: true,
-            actor: resonance_battle::ActorId::from_index(0)?,
-            kind: resonance_battle::RecoveryKind::Hp,
-            nominal: 7,
-            applied: 7,
-        });
+        frame.cues.push(heal(7));
         artwork.numbers.advance(&frame, 0);
         artwork.render_party(
             &frame,
@@ -778,17 +764,10 @@ mod tests {
                 names: &[None; 2],
             },
             HudTime::default(),
-            &mut Commands::new(&mut queue, &world),
+            &mut world.commands(),
         )?;
         for (character, slot) in [(Character::Lloyd, 1), (Character::Colette, 0)] {
-            let batch = &artwork.ui.portraits[character.index()]
-                .rendered
-                .as_ref()
-                .unwrap()
-                .uploaded
-                .as_ref()
-                .unwrap()
-                .0;
+            let batch = artwork.ui.portraits[character.index()].batch();
             let actual = batch
                 .positions
                 .iter()
@@ -796,16 +775,7 @@ mod tests {
                 .fold(f32::INFINITY, f32::min);
             assert_eq!(actual, left(slot) - 320.);
         }
-        let markers = &artwork
-            .ui
-            .reserved_commands
-            .rendered
-            .as_ref()
-            .unwrap()
-            .uploaded
-            .as_ref()
-            .unwrap()
-            .0;
+        let markers = artwork.ui.reserved_commands.batch();
         // Both players select Colette. Her mode label is underneath both selectors,
         // and the player in slot two draws over the player in slot one.
         let mut start = 0;
@@ -833,21 +803,11 @@ mod tests {
             start = end;
         }
         assert_eq!(start, markers.positions.len());
-        assert!(artwork.ui.reserved_commands.definition.depth < Depth::Commands.value());
+        assert!(artwork.ui.reserved_commands.depth < Depth::Commands.value());
         let mut number_positions = |time| -> Result<_> {
-            artwork.render_numbers(&frame, time, &mut Commands::new(&mut queue, &world))?;
-            Ok([&artwork.ui.floating, &artwork.ui.recovery].map(|layer| {
-                layer
-                    .rendered
-                    .as_ref()
-                    .unwrap()
-                    .uploaded
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .positions
-                    .clone()
-            }))
+            artwork.render_numbers(&frame, time, &mut world.commands())?;
+            Ok([&artwork.ui.floating, &artwork.ui.recovery]
+                .map(|layer| layer.batch().positions.clone()))
         };
         let [hit, recovered] = number_positions(HudTime::default())?;
         let [hit_half, recovery_half] = number_positions(HudTime {
@@ -891,36 +851,20 @@ mod tests {
         assert!(artwork.layers().all(|layer| {
             app.world()
                 .resource::<Assets<Image>>()
-                .contains(&layer.definition.image)
+                .contains(&layer.image)
         }));
         assert!(diagnostics.has_errors());
-        let mut world = World::new();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        artwork.prepare(
-            &mut Commands::new(&mut queue, &world),
-            crate::Resolution::default(),
-        );
-        queue.apply(&mut world);
+        let mut world = artwork.prepare_world();
+
         let count = materials.len();
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        frame.actors = vec![frame.actors[0].clone(); 4];
+        let mut frame = fixtures::frame(4, 0);
         for (slot, actor) in frame.actors.iter_mut().enumerate() {
             actor.control_slot = resonance_battle::ControllerPort::from_index(slot)?;
         }
         frame.actors[0].hp = 1234;
         frame.actors[0].equipment.max_hp = 2000;
-        frame.actors[0].conditions =
-            resonance_battle::conditions::Conditions::new(resonance_battle::conditions::Layers {
-                base: POISON,
-                ..Default::default()
-            });
-        frame.cues.push(resonance_battle::Cue::Recovered {
-            floating: true,
-            actor: resonance_battle::ActorId::from_index(0)?,
-            kind: resonance_battle::RecoveryKind::Hp,
-            nominal: 25,
-            applied: 25,
-        });
+        frame.actors[0].conditions = condition(POISON);
+        frame.cues.push(heal(25));
         artwork.advance(&frame, false)?;
         for queued in [true, false] {
             artwork.render(
@@ -942,65 +886,25 @@ mod tests {
                 None,
                 &[super::ActorMarkers::default(); 4],
                 Default::default(),
-                &mut Commands::new(&mut queue, &world),
+                &mut world.commands(),
             )?;
-            queue.apply(&mut world);
-            assert!(
-                artwork.ui.portraits[0]
-                    .rendered
-                    .as_ref()
-                    .unwrap()
-                    .uploaded
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .indices
-                    .is_empty()
-            );
-            assert!(
-                !artwork.ui.portraits[4]
-                    .rendered
-                    .as_ref()
-                    .unwrap()
-                    .uploaded
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .indices
-                    .is_empty()
-            );
+            world.flush();
+            assert!(artwork.ui.portraits[0].batch().is_empty());
+            assert!(!artwork.ui.portraits[4].batch().is_empty());
             for layer in [
                 &artwork.ui.font,
                 &artwork.ui.patterned_vitals,
                 &artwork.ui.gauges,
                 &artwork.ui.recovery,
             ] {
-                let batch = &layer
-                    .rendered
-                    .as_ref()
-                    .unwrap()
-                    .uploaded
-                    .as_ref()
-                    .unwrap()
-                    .0;
-                assert!(!batch.indices.is_empty());
-                assert!(batch.positions.iter().all(
-                    |p| (-320. ..=320.).contains(&p[0]) && (-240. ..=240.).contains(&p[1])
-                ));
+                let batch = layer.batch();
+                assert!(!batch.is_empty());
+                fixtures::assert_bounds(std::slice::from_ref(batch), [-320., -240., 320., 240.]);
             }
-            let markers = &artwork
-                .ui
-                .reserved_commands
-                .rendered
-                .as_ref()
-                .unwrap()
-                .uploaded
-                .as_ref()
-                .unwrap()
-                .0;
+            let markers = artwork.ui.reserved_commands.batch();
             assert_eq!(markers.positions.len(), if queued { 8 * 4 * 2 } else { 0 });
             for vitals in [&artwork.ui.font, &artwork.ui.patterned_vitals] {
-                assert!(artwork.ui.reserved_commands.definition.depth > vitals.definition.depth);
+                assert!(artwork.ui.reserved_commands.depth > vitals.depth);
             }
             assert_eq!(materials.len(), count);
         }

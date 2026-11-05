@@ -2,19 +2,19 @@
 use crate::{
     GameWorld, ResourceLibrary,
     dialogue::{ResolvedMessage, TextToken},
-    native::{EventCommand, NativeHost},
-    operation::Wait,
+    native::answer,
+    scheduler::{NativeHost, Spawn},
+    wait::Wait,
 };
-use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::authored::{
     AssetReference, MessagePart, NativeDeclaration, ScreenRequest, TextReferenceKind, Type,
 };
+use symphonia_script::vm::Memory;
+use symphonia_script::vm::{AuthoredBindings, Host, NativeBindings, NativeResult, NativeValue};
 use symphonia_script::{
     NativeCall,
     authored::Type::{Bool, I32},
 };
-use symphonia_script_vm::Memory;
-use symphonia_script_vm::{AuthoredBindings, Host, NativeBindings, NativeResult, NativeValue};
 
 const ACTOR: Type = Type::Handle("game::actors::Actor");
 const CHARACTER: Type = Type::Asset("game::characters::Character");
@@ -55,16 +55,26 @@ macro_rules! field_api {
     (@bind $types:tt $result:expr; |$h:tt, $a:tt, $m:tt| $body:expr) => {
         |$h, $a, $m| $body
     };
-    ($($(#[$suspends:ident])? $module:ident :: $name:ident ($($param:ident : $ty:expr),* $(,)?)
+    // Keep historical positional signatures unnamed, including their scalar ABI.
+    (@register $api:ident, [scalar $($suspends:ident)?], $name:expr, ($($ty:expr),*), $result:expr; $body:expr) => {
+        $api.function($name, &[$($ty),*], $result, field_api!(@suspends $($suspends)?), $body)
+    };
+    (@register $api:ident, [values $($suspends:ident)?], $name:expr, ($($ty:expr),*), $result:expr; $body:expr) => {
+        $api.function_values($name, &[$($ty),*], $result, field_api!(@suspends $($suspends)?), $body)
+    };
+    (@register $api:ident, [$($suspends:ident)?], $name:expr, ($($param:ident : $ty:expr),* $(,)?), $result:expr; $($binding:tt)*) => {
+        $api.named_function_values(
+            $name, &[$(stringify!($param)),*], &[$($ty),*], $result,
+            field_api!(@suspends $($suspends)?), field_api!(@bind [$($ty),*] $result; $($binding)*),
+        )
+    };
+    ($($(#[$($attr:ident),+])? $module:ident :: $name:ident $params:tt
        $(-> $result:expr)? => $($call:ident)? $(|$h:tt, $a:tt, $m:tt| $body:expr)?;)*) => {
         pub(super) const fn register(api: AuthoredBindings<NativeHost<'_>>) -> AuthoredBindings<NativeHost<'_>> {
             $(
-                let api = api.named_function_values(
+                let api = field_api!(@register api, [$($($attr)+)?],
                     concat!("game::", stringify!($module), "::", stringify!($name)),
-                    &[$(stringify!($param)),*], &[$($ty),*],
-                    field_api!(@result $($result)?), field_api!(@suspends $($suspends)?),
-                    field_api!(@bind [$($ty),*] field_api!(@result $($result)?); $($call)? $(|$h, $a, $m| $body)?),
-                );
+                    $params, field_api!(@result $($result)?); $($call)? $(|$h, $a, $m| $body)?);
             )*
             api
         }
@@ -89,101 +99,6 @@ const fn variant(
     payload: &'static [Type],
 ) -> symphonia_script::authored::NativeVariant {
     symphonia_script::authored::NativeVariant { name, tag, payload }
-}
-
-const RETAINED_TASK_LIMIT: usize = 256;
-
-#[derive(Clone)]
-struct Child {
-    parent: i32,
-    result: Option<Vec<NativeValue>>,
-}
-
-/// Ownership/results only: execution remains in EventRuntime's existing slot loop.
-#[derive(Default, Clone)]
-pub(crate) struct Tasks {
-    children: BTreeMap<i32, Child>,
-    released: BTreeSet<i32>,
-}
-
-impl Tasks {
-    fn register(&mut self, parent: i32, handle: i32) -> Result<(), String> {
-        if self.children.len() >= RETAINED_TASK_LIMIT {
-            return Err("too many unjoined child tasks".into());
-        }
-        if self.children.contains_key(&handle) {
-            return Err("duplicate child task handle".into());
-        }
-        self.children.insert(
-            handle,
-            Child {
-                parent,
-                result: None,
-            },
-        );
-        Ok(())
-    }
-    pub fn join(&mut self, parent: i32, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
-        let child = self
-            .children
-            .get(&handle)
-            .ok_or("child task handle is stale or already joined")?;
-        if child.parent != parent {
-            return Err("task belongs to a different parent".into());
-        }
-        if child.result.is_none() {
-            return Ok(None);
-        }
-        Ok(self.children.remove(&handle).unwrap().result)
-    }
-    pub fn children(&self, parent: i32) -> Vec<i32> {
-        self.children
-            .iter()
-            .filter_map(|(&handle, child)| (child.parent == parent).then_some(handle))
-            .collect()
-    }
-    pub fn finish(&mut self, handle: i32, result: Vec<NativeValue>) {
-        self.released.remove(&handle);
-        if let Some(child) = self.children.get_mut(&handle) {
-            child.result = Some(result);
-        }
-    }
-    pub fn root(&self, mut handle: i32) -> i32 {
-        while let Some(child) = self.children.get(&handle) {
-            handle = child.parent;
-        }
-        handle
-    }
-    pub fn contains(&self, handle: i32) -> bool {
-        self.children.contains_key(&handle)
-    }
-    pub fn remove(&mut self, handle: i32) {
-        self.released.remove(&handle);
-        self.children.remove(&handle);
-    }
-    pub fn release_control(&mut self, handle: i32) {
-        self.released.insert(self.root(handle));
-    }
-    pub fn control_released(&self, handle: i32) -> bool {
-        self.released.contains(&self.root(handle))
-    }
-    pub fn clear(&mut self) {
-        self.children.clear();
-        self.released.clear();
-    }
-}
-
-pub(crate) enum SpawnTarget {
-    Task {
-        entry: u32,
-        arguments: Vec<NativeValue>,
-    },
-    Callback {
-        entry: u32,
-        key: u32,
-        actor: i32,
-        completion: crate::Operation,
-    },
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
@@ -320,7 +235,7 @@ impl Host for NativeHost<'_> {
             .validate_asset_type(kind, reference)
             .map_err(|e| e.to_string())
     }
-    fn native_asset_resolver(&self) -> Option<&dyn symphonia_script_vm::NativeAssetResolver> {
+    fn native_asset_resolver(&self) -> Option<&dyn symphonia_script::vm::NativeAssetResolver> {
         Some(self.resources)
     }
     const AUTHORED_NATIVES: AuthoredBindings<Self> = {
@@ -346,31 +261,18 @@ impl Host for NativeHost<'_> {
             .filter(|function| function.is_task)
             .ok_or("spawn target is not a task")?;
         let entry = function.entry;
-        self.queue_child(SpawnTarget::Task {
+        self.queue_spawn(Spawn::Task {
             entry,
             arguments: arguments.to_vec(),
         })
     }
 
     fn join_values(&mut self, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
-        self.tasks.join(self.handle, handle)
+        self.join_child(handle)
     }
 }
 
 impl NativeHost<'_> {
-    fn queue_child(&mut self, target: SpawnTarget) -> Result<i32, String> {
-        let slot = self.reserve_slot()?;
-        let handle = *self.next_handle;
-        *self.next_handle = handle.checked_add(1).ok_or("event handle overflow")?;
-        self.tasks.register(self.handle, handle)?;
-        self.events.push(EventCommand::Child {
-            slot,
-            handle,
-            target,
-        });
-        Ok(handle)
-    }
-
     fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Result<NativeResult, String> {
         let text = self.message(arguments)?;
         let operation = self.world.show_notice(
@@ -379,8 +281,7 @@ impl NativeHost<'_> {
             },
             flags,
         )?;
-        *self.wait = Some(Wait::Complete(operation));
-        Ok(NativeResult::Suspend)
+        self.suspend(Wait::Complete(operation))
     }
 
     fn text_reference(
@@ -425,8 +326,7 @@ impl NativeHost<'_> {
             .tick
             .checked_add(duration)
             .ok_or("field wait clock overflow")?;
-        *self.wait = Some(Wait::Tick(tick));
-        Ok(NativeResult::Suspend)
+        self.suspend(Wait::Tick(tick))
     }
 }
 

@@ -31,7 +31,10 @@ impl Depth {
 }
 
 #[derive(Clone)]
-pub(super) struct LayerDefinition {
+pub(super) struct HudLayer {
+    scratch: Batch,
+    pub(super) material: Handle<Surface>,
+    pub(super) rendered: Option<Layer>,
     pub(super) image: Handle<Image>,
     pub(super) size: [u32; 2],
     offset: [i16; 2],
@@ -40,10 +43,13 @@ pub(super) struct LayerDefinition {
     pub(super) interpolation: UiInterpolation,
     pub(super) texture_effect: TextureEffect,
 }
-impl LayerDefinition {
+impl HudLayer {
     pub(super) fn new(image: Handle<Image>, size: [u32; 2], depth: Depth) -> Self {
         Self {
             image,
+            scratch: default(),
+            material: default(),
+            rendered: None,
             size,
             offset: [0; 2],
             depth: depth.value(),
@@ -52,6 +58,13 @@ impl LayerDefinition {
             texture_effect: TextureEffect::Plain,
         }
     }
+    pub(super) fn texture(
+        image: Handle<Image>,
+        texture: &resonance_content::font::UiTexture,
+        depth: Depth,
+    ) -> Self {
+        Self::new(image, [texture.width, texture.height], depth)
+    }
     pub(super) fn hud(
         image: Handle<Image>,
         region: &resonance_content::battle_ui::HudImage,
@@ -59,7 +72,7 @@ impl LayerDefinition {
     ) -> Self {
         Self {
             offset: region.offset,
-            ..Self::new(image, [region.texture.width, region.texture.height], depth)
+            ..Self::texture(image, &region.texture, depth)
         }
     }
     pub(super) fn offset_depth(mut self, offset: f32) -> Self {
@@ -75,82 +88,64 @@ impl LayerDefinition {
         self.interpolation = UiInterpolation::Center;
         self
     }
-    pub(super) fn at(mut self, depth: Depth) -> Self {
-        self.depth = depth.value();
-        self
+    pub(super) fn at(&self, depth: Depth, offset: f32) -> Self {
+        Self {
+            depth: depth.value() + offset,
+            ..self.clone()
+        }
     }
     pub(super) fn effect(mut self, effect: TextureEffect) -> Self {
         self.texture_effect = effect;
         self
     }
-}
 
-pub(super) struct HudLayer {
-    pub(super) definition: LayerDefinition,
-    pub(super) material: Handle<Surface>,
-    pub(super) rendered: Option<Layer>,
-}
-impl HudLayer {
-    pub(super) fn load(
-        definition: LayerDefinition,
+    pub(super) fn bind(
+        &mut self,
         nearest: &Handle<Image>,
         materials: &mut Assets<Surface>,
         resident: &Resident,
-    ) -> Self {
-        // Canvases need distinct slots, but identical layers can borrow an
-        // existing material before preparation assigns their resident canvas.
-        let material = resident
-            .0
-            .lock()
-            .unwrap()
+    ) {
+        // Canvases need distinct slots, but identical layers may share a material.
+        let inventory = resident.0.lock().unwrap();
+        self.material = match inventory
             .hud
-            .get(&GraphicsKey::of(&definition))
+            .get(&GraphicsKey::of(self))
             .and_then(|layers| layers.first())
-            .map(|layer| layer.material.clone())
-            .unwrap_or_else(|| {
-                let image = &definition.image;
-                materials.add(Surface {
-                    source: image.clone(),
-                    sampling: if definition.nearest {
-                        nearest.clone()
-                    } else {
-                        image.clone()
-                    },
-                    frame_mask: image.clone(),
-                    color_mask: image.clone(),
-                    coverage: Coverage::default(),
-                    interpolation: definition.interpolation,
-                    additive: false,
-                    texture_effect: definition.texture_effect,
-                    opaque: false,
-                })
-            });
-        Self {
-            definition,
-            material,
-            rendered: None,
-        }
+        {
+            Some(layer) => layer.material.clone(),
+            None => {
+                let mut surface = Surface::plain(self.image.clone());
+                if self.nearest {
+                    surface.sampling = nearest.clone();
+                }
+                surface.interpolation = self.interpolation;
+                surface.texture_effect = self.texture_effect;
+                materials.add(surface)
+            }
+        };
     }
 
     pub(super) fn prepare(&mut self, commands: &mut Commands) {
         if self.rendered.is_some() {
             return;
         }
-        self.rendered = Some(Layer::new(
-            self.material.clone(),
-            self.definition.depth,
-            commands,
-        ));
+        self.rendered = Some(Layer::new(self.material.clone(), self.depth, commands));
     }
+    /// Return the empty buffers retained after the last successful publication.
+    /// Draws own the batch until completion, so a failed draw leaves the GPU unchanged.
+    pub(super) fn begin(&mut self) -> Batch {
+        std::mem::take(&mut self.scratch)
+    }
+
     pub(super) fn upload(&mut self, mut batch: Batch, commands: &mut Commands) -> Result<()> {
-        let visible = !batch.indices.is_empty();
         let layer = self
             .rendered
             .as_mut()
             .context("battle HUD layer was not prepared")?;
-        batch.translate_uv(self.definition.offset);
-        layer.update(batch, self.definition.size);
-        layer.show(visible, commands);
+        batch.translate_uv(self.offset);
+        layer.publish_ref(&batch, self.size, commands);
+        batch.clear();
+        self.scratch = batch;
         Ok(())
     }
     pub(super) fn show(&mut self, visible: bool, commands: &mut Commands) {
@@ -159,8 +154,8 @@ impl HudLayer {
         }
     }
     pub(super) fn set_depth(&mut self, depth: f32, commands: &mut Commands) {
-        if self.definition.depth != depth {
-            self.definition.depth = depth;
+        if self.depth != depth {
+            self.depth = depth;
             if let Some(layer) = &self.rendered {
                 // Battle publication follows transform propagation.
                 let transform = Transform::from_xyz(0., 0., depth);
@@ -177,11 +172,7 @@ fn hud_upload_translates_clipped_sprite_and_pattern_coordinates() -> Result<()> 
     let region = serde_json::from_value(serde_json::json!({
         "image": "ui/battle/hud.ktx2", "size": [512, 512], "offset": [-16, 32]
     }))?;
-    let mut layer = HudLayer {
-        definition: LayerDefinition::hud(Handle::default(), &region, Depth::Notice),
-        material: Handle::default(),
-        rendered: None,
-    };
+    let mut layer = HudLayer::hud(Handle::default(), &region, Depth::Notice);
     let mut batch = Batch::default();
     batch.quad([0., 0., 8., 8.], [64., 48., 72., 56.], [1.; 4]);
     batch.clip_vertical(0, 238., 232.);
@@ -200,37 +191,55 @@ fn hud_upload_translates_clipped_sprite_and_pattern_coordinates() -> Result<()> 
     Ok(())
 }
 
-pub(super) struct Palette {
-    pub(super) solid: LayerDefinition,
-    pub(super) font: LayerDefinition,
-    pub(super) main_font: LayerDefinition,
-    pub(super) nearest: Handle<Image>,
-    pub(super) resident: Resident,
+pub(super) fn begin(layers: &mut [HudLayer]) -> Vec<Batch> {
+    layers.iter_mut().map(HudLayer::begin).collect()
 }
-impl Palette {
-    pub(super) fn layer(
-        &self,
-        definition: LayerDefinition,
-        materials: &mut Assets<Surface>,
-    ) -> HudLayer {
-        HudLayer::load(definition, &self.nearest, materials, &self.resident)
+
+pub(super) fn upload(
+    layers: &mut [HudLayer],
+    batches: impl IntoIterator<Item = Batch>,
+    commands: &mut Commands,
+) -> Result<()> {
+    for (layer, batch) in layers.iter_mut().zip(batches) {
+        layer.upload(batch, commands)?;
     }
-    pub(super) fn layers(
-        &self,
-        definitions: Vec<LayerDefinition>,
-        materials: &mut Assets<Surface>,
-    ) -> Vec<HudLayer> {
-        definitions
-            .into_iter()
-            .map(|definition| self.layer(definition, materials))
-            .collect()
+    Ok(())
+}
+
+/// All HUD groups request images from the same texture queue.
+pub(super) struct Palette<'a> {
+    pub(super) solid: HudLayer,
+    pub(super) font: HudLayer,
+    pub(super) main_font: HudLayer,
+    pub(super) prompt: HudLayer,
+    pub(super) load: &'a mut dyn FnMut(String, bool, bool) -> Handle<Image>,
+}
+impl Palette<'_> {
+    pub(super) fn hud(
+        &mut self,
+        region: &resonance_content::battle_ui::HudImage,
+        depth: Depth,
+        required: bool,
+    ) -> HudLayer {
+        let image = (self.load)(region.texture.path.clone(), false, required);
+        HudLayer::hud(image, region, depth)
+    }
+    pub(super) fn texture(
+        &mut self,
+        texture: &resonance_content::font::UiTexture,
+        depth: Depth,
+        repeat: bool,
+        required: bool,
+    ) -> HudLayer {
+        let image = (self.load)(texture.path.clone(), repeat, required);
+        HudLayer::texture(image, texture, depth)
     }
 }
 
 pub(super) struct UiLayers {
-    pub(super) portraits: Vec<HudLayer>,
-    pub(super) petrified_portraits: Vec<HudLayer>,
-    pub(super) stat_icons: Vec<HudLayer>,
+    pub(super) portraits: [HudLayer; 9],
+    pub(super) petrified_portraits: [HudLayer; 9],
+    pub(super) stat_icons: [HudLayer; 10],
     pub(super) rhythm_prompt: HudLayer,
     pub(super) unison: Vec<HudLayer>,
     pub(super) gauges: HudLayer,
@@ -248,6 +257,69 @@ pub(super) struct UiLayers {
     pub(super) transition: HudLayer,
 }
 impl UiLayers {
+    pub(super) fn load(palette: &mut Palette, art: &Art, enemies: &[EnemyHud]) -> Self {
+        use Depth::*;
+        let portraits = art.portraits.each_ref().map(|portrait| match portrait {
+            Some(texture) => palette
+                .texture(texture, Party, true, false)
+                .offset_depth(1.),
+            None => palette.solid.at(Party, 0.),
+        });
+        let stat_icons = std::array::from_fn(|index| {
+            use party::StatusIcon::{DownArrow, UpArrow};
+            let layer = palette.hud(&art.stat_icons[index], Vitals, true);
+            if [UpArrow as usize, DownArrow as usize].contains(&index) {
+                layer.offset_depth(1.)
+            } else {
+                layer
+            }
+        });
+        let notice = notice::layers(art, enemies, palette);
+        let unison = unison::layers(palette, &notice);
+        let scan = items::layers(art, palette);
+        let commands = palette.texture(&art.commands.texture, Commands, false, true);
+        let solid = |depth| palette.solid.at(depth, 0.);
+        let text = |depth| palette.font.at(depth, 1.);
+        let main_text = |depth| palette.main_font.at(depth, 1.);
+        Self {
+            notice,
+            unison,
+            scan,
+            labels: [solid(Labels), text(Labels)],
+            gauges: solid(Vitals),
+            font: text(Vitals),
+            patterned_vitals: palette
+                .font
+                .at(Vitals, 2.)
+                .effect(TextureEffect::GlyphPattern),
+            reserved_commands: palette.font.at(Vitals, 3.),
+            // Above the unison frame and escape art at Meters + 1.
+            floating: palette.font.at(Meters, 1.5),
+            recovery: text(Recovery),
+            transition: solid(Transition),
+            commands: [
+                solid(Commands),
+                commands.offset_depth(1.),
+                palette.main_font.at(Commands, 2.),
+                palette.font.at(Commands, 2.),
+            ],
+            ribbons: [solid(Commands), main_text(Commands), text(Commands)],
+            results: [
+                solid(Results),
+                main_text(Results),
+                text(Results),
+                palette.prompt.at(Results, 2.),
+                palette.solid.at(Results, 2.),
+            ],
+            petrified_portraits: portraits
+                .clone()
+                .map(|layer| layer.effect(TextureEffect::RedChannel)),
+            portraits,
+            stat_icons,
+            rhythm_prompt: palette.prompt.clone(),
+        }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &HudLayer> {
         self.portraits
             .iter()

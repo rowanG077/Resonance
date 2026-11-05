@@ -47,16 +47,14 @@ pub(super) fn preparing(world: &World) -> bool {
 
 pub(super) fn update(world: &mut World) {
     if let Some(pending) = world.get_resource::<Pending>() {
-        let result = match pending.job.poll() {
-            Ok(None) => return,
-            Ok(Some(result)) => result,
-            Err(error) => Err(error),
+        let Some(result) = pending.job.poll().transpose() else {
+            return;
         };
         if let Some(entity) = pending.readback {
             world.despawn(entity);
         }
         world.remove_resource::<Pending>();
-        match result {
+        match result.flatten() {
             Ok(Completion::Slots(slots, previews)) => {
                 if let Some(mut menu) = recipient(world) {
                     menu.slots = Some(slots.into());
@@ -80,16 +78,12 @@ pub(super) fn update(world: &mut World) {
         }
     }
     if let Some(pending) = world.get_resource::<Loading>() {
-        let result = match pending.0.poll() {
-            Ok(None) => return,
-            Ok(Some(result)) => result,
-            Err(error) => Err(error),
+        let Some(result) = pending.0.poll().transpose() else {
+            return;
         };
         world.remove_resource::<Loading>();
-        match result {
-            Ok(candidate) => {
-                install_loaded(world, candidate);
-            }
+        match result.flatten() {
+            Ok(candidate) => install_loaded(world, candidate),
             Err(error) => failed(world, error),
         }
     }

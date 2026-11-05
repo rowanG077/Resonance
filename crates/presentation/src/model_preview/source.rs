@@ -15,7 +15,7 @@ pub(super) struct Prepared {
     pub key: resonance_content::model_preview::Key,
     pub model: Arc<resonance_content::model_preview::ModelPreview>,
     pub files: Arc<Files>,
-    pub behavior: Option<resonance_model_behavior::PreparedBehavior>,
+    pub behavior: Option<resonance_content::model_behavior::PreparedBehavior>,
 }
 
 #[derive(Default)]
@@ -91,7 +91,7 @@ fn capture(
         .as_ref()
         .map(|binding| {
             let sources = preparation::scripts(&mut snapshot, &cancelled)?;
-            resonance_model_behavior::PreparedBehavior::prepare(&sources, binding, &model)
+            resonance_content::model_behavior::PreparedBehavior::prepare(&sources, binding, &model)
         })
         .transpose()?;
     let files = resonance_content::prepared::Files::from_snapshot(

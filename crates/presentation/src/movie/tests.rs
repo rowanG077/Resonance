@@ -859,7 +859,7 @@ fn check_replacement_after_audio(capture: bool) -> Result<()> {
             movie.schedule_capture(Duration::from_millis(130));
         }
     }
-    let (mixer, mut output) = resonance_playback::Offline::new();
+    let (mixer, mut output) = resonance_audio::playback::Offline::new();
     crate::audio_output::attach::<MovieAudio>(app.world_mut(), &mixer)?;
     // 80 ms at 32028 Hz rounds to 2562 stereo frames, then the sink reads EOF.
     let samples: Vec<_> = output.by_ref().take(2563 * 2).collect();

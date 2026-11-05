@@ -265,11 +265,7 @@ pub fn files_with_enums(overrides: &BTreeMap<&str, EnumMembers>) -> BTreeMap<Str
 }
 
 pub fn modules() -> BTreeMap<String, String> {
-    modules_from(files())
-}
-
-pub fn modules_from(files: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    files
+    files()
         .into_iter()
         .filter_map(|(path, source)| {
             path.strip_suffix(".sym")

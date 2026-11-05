@@ -18,8 +18,8 @@ impl Assets {
         self,
         menus: &MenuData,
         options: PrepareOptions,
-        catalogue: &resonance_content::battle_audio::document::Catalogue,
     ) -> Result<(Assets, Prepared, Selection)> {
+        let catalogue = &self.audio;
         let mut selected = self.event_audio.clone();
         let prepared = self.prepare(menus, options, |sound| {
             catalogue.collect(&mut selected, self.files.diagnostics(), sound)
@@ -44,105 +44,29 @@ impl Assets {
         Ok((self, prepared, selected))
     }
 
-    pub fn capture(
+    pub fn capture<'a>(
         snapshot: &mut Snapshot,
         menus: &MenuData,
         session: &SessionData,
         party: &Party,
-        setup: Setup,
-
+        request: impl Into<Capture<'a>>,
         diagnostics: Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        Self::capture_inner(
-            snapshot,
-            menus,
-            session,
-            party,
-            setup,
-            diagnostics,
-            cancelled,
-            false,
-            None,
-        )
-    }
-
-    /// Runtime startup inputs are immutable; enemies and arena remain captured here.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One candidate borrows independent scene and startup inputs."
-    )]
-    pub fn capture_with_common(
-        snapshot: &mut Snapshot,
-        menus: &MenuData,
-        session: &SessionData,
-        party: &Party,
-        setup: Setup,
-        diagnostics: Diagnostics,
-        cancelled: &impl Fn() -> bool,
-        common: &super::super::Common,
-    ) -> Result<Self> {
-        ensure!(
-            common
-                .files
-                .library()
-                .is_some_and(|library| snapshot.uses_library(library)),
-            "common battle inputs belong to a different content namespace"
-        );
-        Self::capture_inner(
-            snapshot,
-            menus,
-            session,
-            party,
-            setup,
-            diagnostics,
-            cancelled,
-            false,
-            Some(common),
-        )
-    }
-
-    /// Observe one action without requiring its surrounding story event.
-    #[cfg(feature = "test-support")]
-    pub fn capture_fixture(
-        snapshot: &mut Snapshot,
-        menus: &MenuData,
-        session: &SessionData,
-        party: &Party,
-        setup: Setup,
-
-        diagnostics: Diagnostics,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Self> {
-        Self::capture_inner(
-            snapshot,
-            menus,
-            session,
-            party,
-            setup,
-            diagnostics,
-            cancelled,
-            true,
-            None,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "One preparation borrows the retained session and its candidate snapshot."
-    )]
-    fn capture_inner(
-        snapshot: &mut Snapshot,
-        menus: &MenuData,
-        session: &SessionData,
-        party: &Party,
-        setup: Setup,
-
-        diagnostics: Diagnostics,
-        cancelled: &impl Fn() -> bool,
-        isolated_fixture: bool,
-        common: Option<&super::super::Common>,
-    ) -> Result<Self> {
+        let (setup, common, isolated_fixture) = match request.into() {
+            Capture::Battle(setup, common) => (setup, common, false),
+            #[cfg(feature = "test-support")]
+            Capture::Fixture(setup) => (setup, None, true),
+        };
+        if let Some(common) = common {
+            ensure!(
+                common
+                    .files
+                    .library()
+                    .is_some_and(|library| snapshot.uses_library(library)),
+                "common battle inputs belong to a different content namespace"
+            );
+        }
         ensure!(!cancelled(), "battle preparation cancelled");
         ensure!(
             session
@@ -161,7 +85,7 @@ impl Assets {
             None => resonance_content::battle_rules::capture(snapshot, cancelled)?,
         };
         let library = snapshot.library().clone();
-        let mut enemies = super::super::enemies_from_formations(
+        let enemies = super::super::enemies_from_formations(
             |key| {
                 snapshot.read(&key.entry_path(), JSON_LIMIT)?;
                 library.catalogue()?.get(key)
@@ -175,148 +99,26 @@ impl Assets {
             session.items.keys().eq(menus.items.keys()),
             "item definitions differ from menu catalogue"
         );
-        let mut event_scenes = Vec::new();
-        if setup.route != [0; 5] {
-            ensure!(
-                setup.formation()?
-                    == &native::<resonance_content::battle_rules::Formation>(
-                        snapshot,
-                        symphonia_constants::FormationId::Vidarr.into()
-                    )?
-                    && setup.arena
-                        == native::<resonance_content::battle_stage::document::Definition>(
-                            snapshot,
-                            symphonia_constants::ArenaId::MartelTemple1.into()
-                        )?
-                    && matches!(setup.route, [2, 3, _, 0, 3])
-                    && setup.defeat == resonance_events::battle::DefeatPolicy::GameOver,
-                "unsupported battle route overrides"
-            );
-            let required = [1, 2, 3, 9]
-                .into_iter()
-                .map(|id| native::<resonance_content::characters::Entry>(snapshot, id))
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(
-                party.formation.iter().take(4).collect::<BTreeSet<_>>()
-                    == required.iter().collect::<BTreeSet<_>>()
-                    && party.formation.get(3) == required.get(3),
-                "Vidarr event requires its initialized party"
-            );
-            for &original in &setup.route[..2] {
-                let key = native::<resonance_content::battle_event::document::Definition>(
-                    snapshot,
-                    original.try_into()?,
-                )?;
-                event_scenes.push(Arc::new(
-                    resonance_content::battle_event::document::capture(
-                        snapshot,
-                        &key,
-                        &diagnostics,
-                        cancelled,
-                    )?,
-                ));
-            }
-        }
-        let owners: BTreeSet<_> = party
-            .formation
-            .iter()
-            .take(positions.len())
-            .cloned()
-            .collect();
-        let equipped: BTreeSet<_> = owners
-            .iter()
-            .map(|owner| party.member(owner).context("missing battle member"))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flat_map(|member| {
-                [
-                    member.equipment[EquipmentSlot::Weapon.index()].clone(),
-                    member.equipment[EquipmentSlot::Arm.index()].clone(),
-                ]
-            })
-            .flatten()
-            .collect();
-        let mut candidates: BTreeSet<_> = party
-            .items
-            .iter()
-            .filter_map(|(item, count)| (*count > 0).then_some(item.clone()))
-            .collect();
-        candidates.extend(
-            party
-                .members
-                .iter()
-                .flat_map(|member| {
-                    [
-                        member.equipment[EquipmentSlot::Weapon.index()].clone(),
-                        member.equipment[EquipmentSlot::Arm.index()].clone(),
-                    ]
-                })
-                .flatten(),
-        );
-        let mut available_equipment = BTreeMap::new();
-        let mut weapons = BTreeMap::new();
-        for item in candidates {
-            let definition = session
-                .items
-                .get(&item)
-                .with_context(|| format!("missing equipment {item}"))?;
-            if !equipped.contains(&item)
-                && !owners
-                    .iter()
-                    .any(|owner| definition.allowed_characters.contains(owner))
-            {
-                continue;
-            }
-            let attachment = match common.and_then(|common| common.equipment(&item)) {
-                Some(equipment) => {
-                    equipment.adopt(snapshot, cancelled)?;
-                    equipment.attachment.clone()
-                }
-                None => super::super::CommonEquipment::capture_attachment(
-                    snapshot,
-                    &item,
-                    &diagnostics,
-                    cancelled,
-                )?,
-            };
-            let (kind, weapon) = match attachment {
-                battle_model::Attachment::Nonvisual
-                    if definition.equipment_kind
-                        == Some(symphonia_constants::EquipmentClass::Weapon) =>
-                {
-                    available_equipment.insert(
-                        item,
-                        (
-                            EquipmentKind::NonvisualWeapon,
-                            definition.allowed_characters.clone(),
-                        ),
-                    );
-                    continue;
-                }
-                battle_model::Attachment::Nonvisual => continue,
-                battle_model::Attachment::Weapon(weapon) => (EquipmentKind::Weapon, weapon),
-                battle_model::Attachment::Shield(weapon) => (EquipmentKind::Shield, weapon),
-            };
-            available_equipment.insert(item.clone(), (kind, definition.allowed_characters.clone()));
-            weapons.insert(item, weapon);
-        }
+
+        let event_scenes = event_scenes(snapshot, &setup, party, &diagnostics, cancelled)?;
+        let mut gear = Equipment::capture(
+            snapshot,
+            session,
+            party,
+            positions.len(),
+            common,
+            &diagnostics,
+            cancelled,
+        )?;
         let mut authored_cutins = BTreeMap::new();
         let mut combat_party = party.clone();
         let mut party_actors = Vec::new();
         let mut victory_owners = Vec::new();
         let mut selected = SelectedArtes::default();
         for (owner, position) in party.formation.iter().zip(positions) {
-            let member = party.member(owner).context("missing battle member")?;
-            let mut equipment: BTreeMap<_, _> = available_equipment
-                .iter()
-                .filter_map(|(item, (kind, allowed))| {
-                    (member.equipment[EquipmentSlot::Weapon.index()].as_ref() == Some(item)
-                        || member.equipment[EquipmentSlot::Arm.index()].as_ref() == Some(item)
-                        || allowed.contains(owner))
-                    .then_some((item.clone(), *kind))
-                })
-                .collect();
             let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
+            let member = &party.members[index];
+            let mut equipment = gear.by_owner.remove(owner).unwrap_or_default();
             let combat_member = &mut combat_party.members[index];
             let form = member.battle_form();
             let action_profile = match form {
@@ -456,13 +258,11 @@ impl Assets {
                 resonance_content::battle_audio::document::Catalogue::capture(snapshot, cancelled)?,
             ),
         };
-        let mut event_audio = Selection::default();
-        let mut actions = BTreeMap::new();
-        let mut enemy_definitions = BTreeMap::new();
-        let mut enemy_models = BTreeMap::new();
-        let mut enemy_effects = BTreeMap::new();
+
+        let mut media = ActionMedia::default();
         let mut presentation_effects = BTreeMap::new();
-        for (index, resource) in enemies.resources.iter_mut().enumerate() {
+        let mut enemy_inputs = Vec::with_capacity(enemies.resources.len());
+        for (index, resource) in enemies.resources.iter().enumerate() {
             let slot = u8::try_from(index).context("too many enemy resources")?;
             let captured =
                 battle_enemy::document::capture(snapshot, &resource.key, &diagnostics, cancelled)?;
@@ -473,9 +273,10 @@ impl Assets {
             for key in captured.definition.spells() {
                 selected.select(snapshot.library(), &rules.techniques, key)?;
             }
-            for (key, action) in captured.actions {
-                selected.actions.insert(key);
-                selected.enemy(snapshot.library(), &rules.techniques, &action)?;
+            for (key, action) in captured.actions.iter() {
+                if selected.actions.insert(key.clone()) {
+                    selected.enemy(snapshot.library(), &rules.techniques, action)?;
+                }
             }
             presentation_effects.extend(
                 captured
@@ -483,23 +284,24 @@ impl Assets {
                     .into_iter()
                     .map(|(key, bank)| (key, Arc::new(bank))),
             );
-            enemy_definitions.insert(slot, captured.definition);
-            if let Some(art) = captured.artwork {
-                enemy_models.insert(slot, (art, BTreeMap::new()));
-            }
-            if let Some((_, bank)) = captured.effects {
-                enemy_effects.insert(slot, Arc::new(bank));
-            }
+            enemy_inputs.push(EnemyInput {
+                slot,
+                definition: captured.definition,
+                model: captured.artwork,
+                motions: BTreeMap::new(),
+                effects: captured.effects.map(|(_, bank)| Arc::new(bank)),
+            });
         }
         let has_host = enemies.spawns.first().is_some_and(|spawn| {
-            enemy_definitions[&(spawn.resource as u8)]
+            enemy_inputs[spawn.resource]
+                .definition
                 .profile
                 .traits
                 .hosts_participants
         });
         if !has_host {
-            for definition in enemy_definitions.values_mut() {
-                let profile = &mut definition.profile;
+            for input in &mut enemy_inputs {
+                let profile = &mut input.definition.profile;
                 if profile.hosted_body.take().is_some() {
                     profile.traits.passable_for_allies = false;
                     profile.traits.suppress_hurt_motion = false;
@@ -508,9 +310,9 @@ impl Assets {
                 }
             }
         }
-        let needs_event = enemy_definitions
-            .values()
-            .any(|enemy| enemy.actions.policy.event_hp_hold.is_some());
+        let needs_event = enemy_inputs
+            .iter()
+            .any(|enemy| enemy.definition.actions.policy.event_hp_hold.is_some());
         ensure!(
             isolated_fixture || !needs_event || !event_scenes.is_empty(),
             "enemy requires a prepared battle event route"
@@ -540,49 +342,25 @@ impl Assets {
             .iter()
             .filter_map(|group| group.voice.as_ref())
         {
-            audio.select_key(&mut event_audio, key, Role::ActionVoice)?;
+            audio.select_key(&mut media.event_audio, key, Role::ActionVoice)?;
         }
         if setup.defeat == resonance_events::battle::DefeatPolicy::GameOver {
             resonance_content::game_over::document::capture(snapshot, &diagnostics, cancelled)?;
         }
-        let mut ui = match common {
-            Some(common) => common.ui.clone(),
-            None => {
-                resonance_content::battle_ui::document::capture(snapshot, &diagnostics, cancelled)?
-            }
+        let ui = capture_ui(
+            snapshot,
+            party,
+            &party_actors,
+            common,
+            &diagnostics,
+            cancelled,
+        )?;
+        let mut bank = |path: &str| match common {
+            Some(common) => Ok(common.banks.get(path).cloned()),
+            None => effect(snapshot, path, &diagnostics, cancelled),
         };
-        for input in &party_actors {
-            let Some(form) = party.member(&input.character).and_then(|m| m.battle_form()) else {
-                continue;
-            };
-            let Some(index) = snapshot
-                .library()
-                .catalogue::<resonance_content::characters::Entry>()?
-                .get(&input.character)?
-                .native_role
-                .map(|role| role.index())
-            else {
-                continue;
-            };
-            if let Some(image) = &form.portrait {
-                resonance_content::battle_ui::document::capture_portrait(snapshot, image)?;
-                ui.portraits[index] = Some(image.clone());
-            }
-            if let Some(image) = &form.notice_portrait {
-                ui.notices.faces[index] =
-                    resonance_content::battle_ui::document::capture_notice_portrait(
-                        snapshot, image, index,
-                    )?;
-            }
-        }
-        let common_effects = match common {
-            Some(common) => common.banks.get(effects::COMMON).cloned(),
-            None => effect(snapshot, effects::COMMON, &diagnostics, cancelled)?,
-        };
-        let technique_effects = match common {
-            Some(common) => common.banks.get(effects::TECHNIQUES).cloned(),
-            None => effect(snapshot, effects::TECHNIQUES, &diagnostics, cancelled)?,
-        };
+        let common_effects = bank(effects::COMMON)?;
+        let technique_effects = bank(effects::TECHNIQUES)?;
         let mut stage_effects = if stage.recurring_interval.is_some() {
             effect(
                 snapshot,
@@ -612,7 +390,6 @@ impl Assets {
             }),
         )?;
         let unison_keys = &unison_plan.scenes;
-        let mut action_keys = selected.actions;
         for input in &mut party_actors {
             let profile = rules.party.member(&input.character)?;
             input.actions.extend(
@@ -621,7 +398,7 @@ impl Assets {
                     .values()
                     .map(|normal| normal.action.clone()),
             );
-            action_keys.extend(input.actions.iter().cloned());
+            selected.actions.extend(input.actions.iter().cloned());
         }
         let scene_keys: BTreeSet<_> = unison_keys
             .iter()
@@ -640,47 +417,22 @@ impl Assets {
             }
             scenes.insert(key, scene);
         }
-        let mut authored_effects = BTreeMap::new();
-        for key in action_keys {
-            ensure!(!cancelled(), "action capture cancelled");
-            let captured = resonance_content::action::capture_additional(
-                snapshot,
-                &key,
-                cancelled,
-                |effect| {
-                    if authored_effects.contains_key(effect) {
-                        return true;
-                    }
-                    if let Some(bank) = common.and_then(|c| c.banks.get(&effect.entry_path())) {
-                        authored_effects.insert(effect.clone(), bank.clone());
-                        return true;
-                    }
-                    false
-                },
-            )?;
-            for sound in captured.sounds {
-                audio.select_key(&mut event_audio, &sound, Role::ActionVoice)?;
-            }
-            if let Some(execution) = captured.definition.enemy() {
-                for sound in execution.sounds() {
-                    audio.collect(&mut event_audio, &diagnostics, sound)?;
-                }
-            }
-            authored_effects.extend(
-                captured
-                    .effects
-                    .into_iter()
-                    .map(|(key, bank)| (key, Arc::new(bank))),
-            );
-            actions.insert(key, captured.definition);
-        }
+        let actions = snapshot.catalogue()?.select(selected.actions)?;
+        let ActionMedia {
+            authored_effects,
+            mut event_audio,
+        } = media.capture(snapshot, &actions, common, &audio, &diagnostics, cancelled)?;
         let arte_scenes = selected
             .scenes
             .into_iter()
             .map(|(id, key)| (id, scenes[&key].clone()))
             .collect();
         scenes.retain(|key, _| unison_keys.contains(key));
-        for bank in stage_effects.iter_mut().chain(enemy_effects.values_mut()) {
+        for bank in stage_effects.iter_mut().chain(
+            enemy_inputs
+                .iter_mut()
+                .filter_map(|input| input.effects.as_mut()),
+        ) {
             super::super::common::inherit_textures(bank, common_effects.as_deref());
         }
         let files = Files::capture_snapshot(snapshot, cancelled, diagnostics.clone())?;
@@ -697,8 +449,11 @@ impl Assets {
                 )?;
             }
         }
-        for (captured, motions) in enemy_models.values_mut() {
-            *motions = model::motions(
+        for input in &mut enemy_inputs {
+            let Some(captured) = &input.model else {
+                continue;
+            };
+            input.motions = model::motions(
                 &files,
                 &captured
                     .preview
@@ -739,6 +494,7 @@ impl Assets {
         Ok(Self {
             setup,
             events,
+            audio,
             event_audio,
             files,
             effect_models: common
@@ -762,9 +518,8 @@ impl Assets {
             party_profiles: rules.party,
             defense_system: rules.defense,
             party_actors,
-            weapons,
-            enemy_definitions,
-            enemy_models,
+            weapons: gear.weapons,
+            enemy_inputs,
             actions,
             scenes,
             common_effects,
@@ -772,11 +527,251 @@ impl Assets {
             authored_effects,
             authored_cutins,
             stage_effects,
-            enemy_effects,
             presentation_effects,
             arte_scenes,
         })
     }
+}
+
+#[derive(Default)]
+struct ActionMedia {
+    event_audio: Selection,
+    authored_effects: BTreeMap<action::EffectKey, Arc<SourceBank>>,
+}
+
+impl ActionMedia {
+    fn capture(
+        mut self,
+        snapshot: &mut Snapshot,
+        actions: &super::super::resources::SelectedActions,
+        common: Option<&super::super::Common>,
+        audio: &resonance_content::battle_audio::document::Catalogue,
+        diagnostics: &Diagnostics,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<ActionMedia> {
+        for (key, definition) in actions.iter() {
+            ensure!(!cancelled(), "action capture cancelled");
+            let captured = resonance_content::action::capture_additional(
+                snapshot,
+                key,
+                cancelled,
+                |effect| {
+                    if self.authored_effects.contains_key(effect) {
+                        return true;
+                    }
+                    if let Some(bank) = common.and_then(|c| c.banks.get(&effect.entry_path())) {
+                        self.authored_effects.insert(effect.clone(), bank.clone());
+                        return true;
+                    }
+                    false
+                },
+            )?;
+            for sound in captured.sounds {
+                audio.select_key(&mut self.event_audio, &sound, Role::ActionVoice)?;
+            }
+            if let Some(execution) = definition.enemy() {
+                for sound in execution.sounds() {
+                    audio.collect(&mut self.event_audio, diagnostics, sound)?;
+                }
+            }
+            self.authored_effects.extend(
+                captured
+                    .effects
+                    .into_iter()
+                    .map(|(key, bank)| (key, Arc::new(bank))),
+            );
+        }
+        Ok(self)
+    }
+}
+
+fn capture_ui(
+    snapshot: &mut Snapshot,
+    party: &Party,
+    party_actors: &[PartyInput],
+    common: Option<&super::super::Common>,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Art> {
+    let mut ui = match common {
+        Some(common) => common.ui.clone(),
+        None => resonance_content::battle_ui::document::capture(snapshot, diagnostics, cancelled)?,
+    };
+    for input in party_actors {
+        let Some(form) = party.member(&input.character).and_then(|m| m.battle_form()) else {
+            continue;
+        };
+        let Some(index) = snapshot
+            .library()
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&input.character)?
+            .native_role
+            .map(|role| role.index())
+        else {
+            continue;
+        };
+        if let Some(image) = &form.portrait {
+            resonance_content::battle_ui::document::capture_portrait(snapshot, image)?;
+            ui.portraits[index] = Some(image.clone());
+        }
+        if let Some(image) = &form.notice_portrait {
+            ui.notices.faces[index] =
+                resonance_content::battle_ui::document::capture_notice_portrait(
+                    snapshot, image, index,
+                )?;
+        }
+    }
+    Ok(ui)
+}
+
+type ItemKey = resonance_content::items::Key;
+type CharacterKey = resonance_content::characters::Key;
+#[derive(Default)]
+struct Equipment {
+    by_owner: BTreeMap<CharacterKey, BTreeMap<ItemKey, EquipmentKind>>,
+    weapons: BTreeMap<ItemKey, battle_model::Weapon>,
+}
+
+impl Equipment {
+    fn capture(
+        snapshot: &mut Snapshot,
+        session: &SessionData,
+        party: &Party,
+        count: usize,
+        common: Option<&super::super::Common>,
+        diagnostics: &Diagnostics,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        let mut gear = Self::default();
+        let owners = party
+            .formation
+            .iter()
+            .take(count)
+            .map(|key| party.member(key).context("missing battle member"))
+            .collect::<Result<Vec<_>>>()?;
+        let slots = [EquipmentSlot::Weapon.index(), EquipmentSlot::Arm.index()];
+        let mut candidates: BTreeSet<_> = party
+            .items
+            .iter()
+            .filter_map(|(key, count)| (*count > 0).then_some(key.clone()))
+            .collect();
+        // Reserve members can transfer their equipped gear during battle.
+        for member in &party.members {
+            candidates.extend(
+                slots
+                    .into_iter()
+                    .filter_map(|i| member.equipment[i].clone()),
+            );
+        }
+        for item in candidates {
+            let definition = session
+                .items
+                .get(&item)
+                .with_context(|| format!("missing equipment {item}"))?;
+
+            let mut eligible = owners
+                .iter()
+                .filter(|member| {
+                    definition.allowed_characters.contains(&member.character)
+                        || slots
+                            .iter()
+                            .any(|&i| member.equipment[i].as_ref() == Some(&item))
+                })
+                .peekable();
+            if eligible.peek().is_none() {
+                continue;
+            }
+            let attachment = match common.and_then(|common| common.equipment(&item)) {
+                Some(equipment) => {
+                    equipment.adopt(snapshot, cancelled)?;
+                    equipment.attachment.clone()
+                }
+                None => super::super::CommonEquipment::capture_attachment(
+                    snapshot,
+                    &item,
+                    diagnostics,
+                    cancelled,
+                )?,
+            };
+
+            let kind = match attachment {
+                battle_model::Attachment::Nonvisual
+                    if definition.equipment_kind
+                        == Some(symphonia_constants::EquipmentClass::Weapon) =>
+                {
+                    EquipmentKind::NonvisualWeapon
+                }
+                battle_model::Attachment::Nonvisual => continue,
+                battle_model::Attachment::Weapon(weapon) => {
+                    gear.weapons.insert(item.clone(), weapon);
+                    EquipmentKind::Weapon
+                }
+                battle_model::Attachment::Shield(weapon) => {
+                    gear.weapons.insert(item.clone(), weapon);
+                    EquipmentKind::Shield
+                }
+            };
+            for owner in eligible {
+                gear.by_owner
+                    .entry(owner.character.clone())
+                    .or_default()
+                    .insert(item.clone(), kind);
+            }
+        }
+        Ok(gear)
+    }
+}
+
+fn event_scenes(
+    snapshot: &mut Snapshot,
+    setup: &Setup,
+    party: &Party,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<Arc<resonance_content::battle_event::Scene>>> {
+    let mut event_scenes = Vec::new();
+    if setup.route != [0; 5] {
+        ensure!(
+            setup.formation()?
+                == &native::<resonance_content::battle_rules::Formation>(
+                    snapshot,
+                    symphonia_constants::FormationId::Vidarr.into()
+                )?
+                && setup.arena
+                    == native::<resonance_content::battle_stage::document::Definition>(
+                        snapshot,
+                        symphonia_constants::ArenaId::MartelTemple1.into()
+                    )?
+                && matches!(setup.route, [2, 3, _, 0, 3])
+                && setup.defeat == resonance_events::battle::DefeatPolicy::GameOver,
+            "unsupported battle route overrides"
+        );
+        let required = [1, 2, 3, 9]
+            .into_iter()
+            .map(|id| native::<resonance_content::characters::Entry>(snapshot, id))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            party.formation.iter().take(4).collect::<BTreeSet<_>>()
+                == required.iter().collect::<BTreeSet<_>>()
+                && party.formation.get(3) == required.get(3),
+            "Vidarr event requires its initialized party"
+        );
+        for &original in &setup.route[..2] {
+            let key = native::<resonance_content::battle_event::document::Definition>(
+                snapshot,
+                original.try_into()?,
+            )?;
+            event_scenes.push(Arc::new(
+                resonance_content::battle_event::document::capture(
+                    snapshot,
+                    &key,
+                    diagnostics,
+                    cancelled,
+                )?,
+            ));
+        }
+    }
+    Ok(event_scenes)
 }
 
 fn native<T: resonance_content::resources::Resource>(

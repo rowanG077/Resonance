@@ -36,59 +36,43 @@ impl NativeHost<'_> {
     }
 }
 
-pub(super) const fn register(
-    bindings: AuthoredBindings<NativeHost<'_>>,
-) -> AuthoredBindings<NativeHost<'_>> {
-    bindings
-        .function(
-            "game::actors::controlled",
-            &[],
-            Some(ACTOR),
-            false,
-            |h, _, _| {
-                Ok(NativeResult::Continue(Some(
-                    h.world.authored_actor(h.world.controlled_actor)?,
-                )))
-            },
-        )
-        .function(
-            "game::effects::station_transfer",
-            &[ACTOR, ACTOR],
-            None,
-            true,
-            |h, a, _| {
-                // The interaction can retire either actor before the lights start.
-                if h.actor_id(a[0]).is_err() || h.actor_id(a[1]).is_err() {
-                    return Ok(NativeResult::Continue(None));
-                }
-                let operation = h.world.operations.begin()?;
-                h.world
-                    .station_transfers
-                    .push(crate::effect::station::Transfer::new(
-                        a[0],
-                        a[1],
-                        operation.clone(),
-                        h.world.tick,
-                    ));
-                *h.wait = Some(Wait::Complete(operation));
-                Ok(NativeResult::Suspend)
-            },
-        )
-        .function("game::actors::interact", &[ACTOR], None, true, |h, a, _| {
-            let actor = a[0];
-            let key = h.actor_id(actor)? as u32;
-            let kind = symphonia_constants::EventKind::ActorInteraction;
-            let Some(entry) = h.scenario.event(kind.into(), key) else {
-                return Ok(NativeResult::Continue(None));
-            };
-            let completion = h.world.operations.begin()?;
-            h.queue_child(SpawnTarget::Callback {
-                entry,
-                key,
-                actor,
-                completion: completion.clone(),
-            })?;
-            *h.wait = Some(Wait::Complete(completion));
-            Ok(NativeResult::Suspend)
-        })
+field_api! {
+    #[scalar]
+    actors::controlled() -> ACTOR => |h, _, _| {
+        answer(h.world.authored_actor(h.world.controlled_actor)?)
+    };
+    #[scalar, suspends]
+    effects::station_transfer(ACTOR, ACTOR) => |h, a, _| {
+        // The interaction can retire either actor before the lights start.
+        if h.actor_id(a[0]).is_err() || h.actor_id(a[1]).is_err() {
+            return Ok(NativeResult::Continue(None));
+        }
+        let operation = h.world.operations.begin()?;
+        h.world
+            .station_transfers
+            .push(crate::effect::station::Transfer::new(
+                a[0],
+                a[1],
+                operation.clone(),
+                h.world.tick,
+            ));
+        h.suspend(Wait::Complete(operation))
+    };
+    #[scalar, suspends]
+    actors::interact(ACTOR) => |h, a, _| {
+        let actor = a[0];
+        let key = h.actor_id(actor)? as u32;
+        let kind = symphonia_constants::EventKind::ActorInteraction;
+        let Some(entry) = h.scenario.event(kind.into(), key) else {
+            return Ok(NativeResult::Continue(None));
+        };
+        let completion = h.world.operations.begin()?;
+        h.queue_spawn(Spawn::Callback {
+            entry,
+            key,
+            actor,
+            completion: completion.clone(),
+        })?;
+        h.suspend(Wait::Complete(completion))
+    };
 }

@@ -1,7 +1,7 @@
-//! Frame-coherent material records of title surfaces, which the native frame
-//! renderer reads by row. TitleSurface remains the CPU interface used by
-//! gameplay and resident leases.
-use super::record_buffer::{RecordBuffer, RecordStats};
+//! Title and world materials share one extraction and upload schedule.
+//! Their uniform layouts and coalescing policies remain independent.
+use super::record_buffer::{FrameWrites, RecordBuffer, RecordStats};
+use super::world::WorldUniform;
 use super::*;
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::render::{
@@ -9,7 +9,11 @@ use bevy::render::{
     render_resource::Buffer,
     renderer::{RenderDevice, RenderQueue},
 };
-type FrameWrites = super::record_buffer::FrameWrites<SurfaceUniform>;
+#[derive(Resource, Default)]
+struct Frame {
+    title: FrameWrites<SurfaceUniform>,
+    world: FrameWrites<WorldUniform>,
+}
 const MAX_UPLOAD_GAP: usize = 65_536;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SurfacePublication;
@@ -52,10 +56,12 @@ pub(crate) struct NativeSurface {
 pub(crate) struct Records {
     storage: RecordBuffer<SurfaceUniform>,
     entries: HashMap<AssetId<TitleSurface>, Entry>,
+    pub(super) world: RecordBuffer<WorldUniform>,
+    pub(super) owners: HashMap<AssetId<WorldSurface>, u32>,
 }
 impl Records {
-    pub(crate) fn buffer(&self) -> Option<&Buffer> {
-        self.storage.buffer.as_ref()
+    pub(crate) fn buffers(&self) -> (Option<Buffer>, Option<Buffer>) {
+        (self.storage.buffer.clone(), self.world.buffer.clone())
     }
 
     /// Resolve a visible draw's record, writing a deferred state change.
@@ -85,12 +91,13 @@ pub(super) fn install(app: &mut App) {
     app.init_resource::<super::GeometryMesh>()
         .init_resource::<Records>()
         .add_systems(Startup, initialize)
+        .add_systems(PreUpdate, reclaim)
         // CPU mutations have emitted their source asset events. Publish
         // records before extraction, including same-frame births.
         .add_systems(Last, publish.in_set(SurfacePublication));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
-            .init_resource::<FrameWrites>()
+            .init_resource::<Frame>()
             .init_resource::<RecordStats>()
             .add_systems(ExtractSchedule, extract)
             .add_systems(Render, upload.in_set(crate::renderer::FrameUploads));
@@ -100,6 +107,19 @@ fn initialize(device: Option<Res<RenderDevice>>, mut records: ResMut<Records>) {
     records
         .storage
         .initialize(device.as_deref(), "title material records");
+    records
+        .world
+        .initialize(device.as_deref(), "world material endpoints");
+}
+
+fn reclaim(mut events: MessageReader<AssetEvent<WorldSurface>>, mut records: ResMut<Records>) {
+    for event in events.read() {
+        if let AssetEvent::Removed { id } = *event
+            && let Some(row) = records.owners.remove(&id)
+        {
+            records.world.release(row);
+        }
+    }
 }
 
 fn publish(
@@ -150,17 +170,20 @@ fn publish(
         );
     }
 }
-fn extract(source: Extract<Res<Records>>, mut frame: ResMut<FrameWrites>) {
-    frame.extract(&source.storage);
+fn extract(source: Extract<Res<Records>>, mut frame: ResMut<Frame>) {
+    frame.title.extract(&source.storage);
+    frame.world.extract(&source.world);
 }
 
 fn upload(
-    mut frame: ResMut<FrameWrites>,
+    mut frame: ResMut<Frame>,
     queue: Res<RenderQueue>,
     mut uploads: ResMut<crate::renderer::Uploads>,
     mut stats: ResMut<RecordStats>,
 ) {
-    *stats = frame.upload(&queue, &mut uploads, MAX_UPLOAD_GAP);
+    *stats = frame.title.upload(&queue, &mut uploads, MAX_UPLOAD_GAP);
+    // Retain a single upload spanning all changed world rows.
+    frame.world.upload(&queue, &mut uploads, usize::MAX);
 }
 
 #[cfg(test)]

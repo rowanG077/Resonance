@@ -176,10 +176,7 @@ impl Stage {
             attached_positions: &BTreeMap::new(),
             font: &self.font,
             spec: &self.spec,
-            images: &d.images,
-            layers: &mut d.layers,
-            head_heights: &mut d.head_heights,
-            choice_trail: &mut d.choice_trail,
+            overlay: d,
             ui: DialogueUi::Standalone(&self.inputs),
         }
         .render(

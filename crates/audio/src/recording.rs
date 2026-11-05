@@ -6,20 +6,68 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{collections::VecDeque, fs::File, io::Seek, ops::Range, sync::Arc};
 
+/// A rational source position shared by streaming music and resident effects.
+/// A loop preserves fractional overshoot. Its last sample blends into the loop
+/// entry, while a one-shot holds its last sample until the clock runs out.
+pub(crate) struct Point {
+    pub index: u32,
+    pub next: u32,
+    fraction: f32,
+}
+impl Point {
+    pub fn at(
+        position: &mut u64,
+        output_rate: u32,
+        frames: u32,
+        repeat: Option<Range<u32>>,
+    ) -> Option<Self> {
+        let denominator = u64::from(output_rate);
+        let end = repeat.as_ref().map_or(frames, |r| r.end);
+        if *position >= u64::from(end) * denominator {
+            let start = u64::from(repeat.as_ref()?.start) * denominator;
+            *position = start + (*position - start) % (u64::from(end) * denominator - start);
+        }
+        let index = (*position / denominator) as u32;
+        let fraction = (*position % denominator) as f32 / output_rate as f32;
+        // Exact-rate playback never asks the decoder for an extra page.
+        let next = if fraction == 0. {
+            index
+        } else if index + 1 == end {
+            repeat.map_or(index, |r| r.start)
+        } else {
+            index + 1
+        };
+        Some(Self {
+            index,
+            next,
+            fraction,
+        })
+    }
+
+    pub fn blend(&self, a: [i16; 2], b: [i16; 2]) -> [f32; 2] {
+        std::array::from_fn(|i| {
+            let first = f32::from(a[i]);
+            first + (f32::from(b[i]) - first) * self.fraction
+        })
+    }
+}
+
+pub(crate) fn stereo_sample(pcm: &[i16], stereo: bool, index: u32) -> Option<[i16; 2]> {
+    if stereo {
+        pcm.as_chunks::<2>().0.get(index as usize).copied()
+    } else {
+        pcm.get(index as usize).map(|&sample| [sample; 2])
+    }
+}
+
 struct Page {
     start: u32,
     stereo: bool,
     pcm: Vec<i16>,
 }
-
 impl Page {
     fn sample(&self, index: u32) -> Option<[i16; 2]> {
-        let offset = index.checked_sub(self.start)? as usize;
-        if self.stereo {
-            self.pcm.as_chunks::<2>().0.get(offset).copied()
-        } else {
-            self.pcm.get(offset).map(|&sample| [sample; 2])
-        }
+        stereo_sample(&self.pcm, self.stereo, index.checked_sub(self.start)?)
     }
 
     fn read(reader: &mut Reader<'_>, index: u32) -> Result<Self> {
@@ -146,48 +194,27 @@ impl Player {
         if self.paused {
             return Ok(Some([0.; 2]));
         }
-        let denominator = u64::from(self.output_rate);
-        let end = self
-            .source
-            .repeat
-            .as_ref()
-            .map_or(self.source.frames(), |repeat| repeat.end);
-        if self.position >= u64::from(end) * denominator {
-            let Some(repeat) = &self.source.repeat else {
-                return Ok(None);
-            };
-            let start = u64::from(repeat.start) * denominator;
-            let length = u64::from(repeat.end - repeat.start) * denominator;
-            self.position = start + (self.position - start) % length;
-        }
-        let index = (self.position / denominator) as u32;
-        let next = if index + 1 == end {
-            self.source
-                .repeat
-                .as_ref()
-                .map_or(index, |repeat| repeat.start)
-        } else {
-            index + 1
+        let Some(point) = Point::at(
+            &mut self.position,
+            self.output_rate,
+            self.source.frames(),
+            self.source.repeat(),
+        ) else {
+            return Ok(None);
         };
-        let fraction = (self.position % denominator) as f32 / self.output_rate as f32;
-        let a = self.sample(index)?;
-        // At the native rate each output frame uses exactly one source frame.
-        let b = if fraction == 0. {
+        let a = self.sample(point.index)?;
+        let b = if point.index == point.next {
             a
         } else {
-            self.sample(next)?
+            self.sample(point.next)?
         };
         let gain = if self.source.format.channels == 1 {
             std::f32::consts::FRAC_1_SQRT_2
         } else {
             1.
         };
-        let result = std::array::from_fn(|channel| {
-            let a = f32::from(a[channel]);
-            (a + (f32::from(b[channel]) - a) * fraction) * gain
-        });
         self.position += u64::from(self.source.sample_rate());
-        Ok(Some(result))
+        Ok(Some(point.blend(a, b).map(|sample| sample * gain)))
     }
 }
 

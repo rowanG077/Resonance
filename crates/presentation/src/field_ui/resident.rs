@@ -110,14 +110,9 @@ impl Resident {
             attached_positions: Default::default(),
             font: common.font.clone(),
             spec: common.spec.clone(),
-            images: common.images.clone(),
-            surfaces: common.surfaces.clone(),
-            layers: common.layers.clone(),
-            head_heights: Default::default(),
-            choice_trail: Default::default(),
-            subtitle_layer: common.subtitle_layer.clone(),
+            dialogue: common.dialogue.clone(),
+            hud: common.hud.clone(),
             fade_surface: common.fade_surface.clone(),
-            fade_layer: common.fade_layer.clone(),
             overlays: overlay::Artwork::load(
                 overlays,
                 |path| Ok(files.read(path)?.to_vec()),
@@ -127,8 +122,6 @@ impl Resident {
                 &inputs,
             )?,
             menu: common.menu.fresh(common.menu.experience()),
-            prompt_layers: common.prompt_layers.clone(),
-            damage_layer: common.damage_layer.clone(),
             skits: common.skits.clone(),
             credits: None,
         }))
@@ -184,9 +177,9 @@ impl Resident {
             .chain(i.field.iter().flat_map(|a| {
                 a.common_layers().map(move |l| {
                     let layers = if a
-                        .subtitle_layer
+                        .hud
                         .as_ref()
-                        .is_some_and(|subtitle| subtitle.entity == l.entity)
+                        .is_some_and(|hud| hud.subtitle.entity == l.entity)
                     {
                         RenderLayers::layer(3)
                     } else {
@@ -305,7 +298,7 @@ impl Warm {
         {
             let images = world.resource::<Assets<Image>>();
             let server = world.resource::<AssetServer>();
-            for image in &field.images {
+            for image in &field.dialogue.images {
                 if !crate::field_view::image_ready(server, images, image)? {
                     return Ok(false);
                 }
@@ -343,12 +336,11 @@ impl Warm {
                     .unwrap_or(false)
             })
         });
+        // Battles need their own canvases and attachment history.
         let mut dialogue = DialogueOverlay {
-            images: field.images.clone(),
-            surfaces: field.surfaces.clone(),
-            layers: Default::default(),
-            head_heights: Default::default(),
-            choice_trail: Default::default(),
+            images: field.dialogue.images.clone(),
+            surfaces: field.dialogue.surfaces.clone(),
+            ..Default::default()
         };
         let game_over_data =
             resonance_game::game_over::Assets::from_prepared((*common.files).clone())?;
@@ -374,7 +366,7 @@ impl Warm {
                         "startup world UI",
                         super::world::Graphics::prepare(
                             &field.menu,
-                            &field.surfaces[FONT_ATLAS],
+                            &field.dialogue.surfaces[FONT_ATLAS],
                             &mut world.commands(),
                         ),
                     )

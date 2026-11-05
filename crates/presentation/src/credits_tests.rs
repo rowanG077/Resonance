@@ -103,7 +103,7 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
             // No sink yet: preparation must not consume any of the credits clock.
             advance(&mut world);
             assert_eq!(operation.progress().position, 0);
-            let (mixer, mut output) = resonance_playback::Offline::new();
+            let (mixer, mut output) = resonance_audio::playback::Offline::new();
             crate::audio_output::attach_players(&mut world, &mixer)?;
             let mut frame = 0;
             let mut audible = false;

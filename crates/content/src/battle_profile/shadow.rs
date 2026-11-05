@@ -1,7 +1,6 @@
 //! An omitted shadow uses the ordinary footprint; null disables it.
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shadow {
     #[serde(skip_serializing_if = "crate::defaults::is_unit")]

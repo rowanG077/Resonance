@@ -109,7 +109,7 @@ pub(super) fn prepare(
             skill_weapons.insert((appearance.who.clone(), id), prepared.weapons);
         }
     }
-    let actions = BTreeMap::from([(entry.action.clone(), action.clone())]);
+    let actions = files.catalogue()?.select([entry.action.clone()])?;
     let tints = battle::effect_program::load_tints(files)?;
     let mut feedback = battle::feedback::Feedback::default();
     let mut audio = battle_audio::Selection::default();

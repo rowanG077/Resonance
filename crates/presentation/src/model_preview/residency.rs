@@ -19,7 +19,7 @@ pub(super) fn sync(world: &mut World) {
             let roots: Vec<_> = viewer
                 .parts
                 .iter()
-                .filter(|part| part.spec.attached_to.is_none())
+                .filter(|part| part.attached_to.is_none())
                 .filter_map(|part| part.root)
                 .collect();
             viewer.dormant = Some(Dormant::suspend(world, roots.into_iter()));
@@ -71,22 +71,10 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU; checks cached preview skin restoration without a window or game assets"]
     fn parked_preview_gpu_restores_current_bones_and_pixels() -> Result<()> {
-        use bevy::{mesh::VertexAttributeValues, render::render_resource::TextureFormat};
-        let mut app = App::new();
-        app.add_plugins(crate::test_support::render_plugins_with_features(
-            wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-        ))
-        .add_plugins(crate::materials::install_surface_material);
-        let target =
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::new_target_texture(
-                    128,
-                    64,
-                    TextureFormat::Bgra8Unorm,
-                    None,
-                ));
-        crate::test_support::native_scene(&mut app, target.clone());
+        use crate::test_support::gpu;
+        let mut app = gpu::app(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        app.add_plugins(crate::materials::install_surface_material);
+        let target = gpu::scene(&mut app, 128, 64);
         crate::test_support::finish_app(&mut app)?;
         app.update();
         app.world_mut().spawn((
@@ -99,14 +87,7 @@ mod tests {
             RenderTarget::Image(target.clone().into()),
             Transform::from_xyz(0., 0., 4.).looking_at(Vec3::ZERO, Vec3::Y),
         ));
-        let mut mesh = Mesh::from(Rectangle::new(1., 1.));
-        let count = mesh.count_vertices();
-        mesh.insert_attribute(
-            Mesh::ATTRIBUTE_JOINT_INDEX,
-            VertexAttributeValues::Uint16x4(vec![[0; 4]; count]),
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; count]);
-        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+        let mesh = gpu::skinned_quad(&mut app);
         let material = app
             .world_mut()
             .resource_mut::<Assets<Surface>>()
@@ -115,12 +96,7 @@ mod tests {
                 tint: Vec4::new(1., 0., 0., 1.),
                 ..default()
             });
-        let bindposes = app
-            .world_mut()
-            .resource_mut::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
-            .add(bevy::mesh::skinning::SkinnedMeshInverseBindposes::from(
-                vec![Mat4::IDENTITY],
-            ));
+        let bindposes = gpu::identity_bindpose(&mut app);
         let root = app
             .world_mut()
             .spawn((Transform::IDENTITY, Visibility::Inherited))
@@ -143,14 +119,11 @@ mod tests {
                 NoFrustumCulling,
             ))
             .id();
-        let capture = |app: &mut App| -> Result<Image> {
-            for _ in 0..20 {
-                app.update();
-                crate::playthrough::check_exit(app)?;
-            }
-            crate::test_support::capture_image(app, target.clone())
+        let capture = |app: &mut App| {
+            gpu::advance(app, 20, 0)?;
+            gpu::capture(app, &target)
         };
-        let first = capture(&mut app)?.try_into_dynamic()?.to_rgba8();
+        let first = capture(&mut app)?;
         assert_eq!(first.get_pixel(48, 32).0, [255, 0, 0, 255]);
         assert_eq!(first.get_pixel(80, 32).0, [0, 0, 0, 255]);
         let dormant = Dormant::suspend(app.world_mut(), std::iter::once(root));
@@ -160,10 +133,10 @@ mod tests {
             .unwrap()
             .translation
             .x = 0.8;
-        let parked = capture(&mut app)?.try_into_dynamic()?.to_rgba8();
+        let parked = capture(&mut app)?;
         assert!(parked.pixels().all(|pixel| pixel.0 == [0, 0, 0, 255]));
         dormant.resume(app.world_mut());
-        let resumed = capture(&mut app)?.try_into_dynamic()?.to_rgba8();
+        let resumed = capture(&mut app)?;
         assert_eq!(resumed.get_pixel(48, 32).0, [0, 0, 0, 255]);
         assert_eq!(resumed.get_pixel(80, 32).0, [255, 0, 0, 255]);
         assert_eq!(app.world().get::<Mesh3d>(draw).unwrap().0, mesh);

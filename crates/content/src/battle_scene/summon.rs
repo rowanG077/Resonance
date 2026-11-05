@@ -1,9 +1,7 @@
 //! Summon schedules use tick zero for arrival and tick one for the first active update.
 use crate::sound;
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct SummonSpell {
     pub title: String,
     pub entry_effect: u16,
@@ -25,8 +23,7 @@ pub struct SummonSpell {
     pub blessing_flash: [u8; 3],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct SummonEmission {
     pub tick: u16,
     /// Artwork in the active scene bank.
@@ -35,18 +32,16 @@ pub struct SummonEmission {
     pub heading: SummonHeading,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
 pub struct SummonStrike {
     pub tick: u16,
     pub projectile: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hit_variant: Option<u8>,
     pub point: SummonPoint,
     pub heading: SummonHeading,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Copy, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SummonOrigin {
     World,
@@ -61,32 +56,20 @@ pub enum SummonOrigin {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum SummonPoint {
     World,
     /// Local offset rotated by the heading captured on arrival.
     Arrival([f32; 3]),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq)]
 pub enum SummonHeading {
     Captured(f32),
     Caster,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, symphonia_script::TryMap)]
 pub enum SummonBlessing<E = u16> {
     Attack(u8),
     Defense(u8),

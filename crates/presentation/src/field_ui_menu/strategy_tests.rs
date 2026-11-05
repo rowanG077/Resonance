@@ -1,11 +1,6 @@
-use super::test_support::Fixture;
+use super::test_support::{Fixture, Probe};
 use super::*;
-use resonance_content::{menu_data::MenuData, menu_screen::Key};
-use resonance_events::party::Party;
-use resonance_game::menu::{
-    script::{Catalog, UiState, paint},
-    strategy::Page as StrategyPage,
-};
+use resonance_game::menu::script::UiState;
 
 // Tags in menu::paint::strategy_layout::Focus.
 const SETTING: i32 = 1;
@@ -15,74 +10,13 @@ const PRESET_CHARACTER: i32 = 4;
 const PRESET_SETTING: i32 = 5;
 const RENAME: i32 = 7;
 
-// Observe the actual paint program without requiring textures or a cooked font.
-#[derive(Default)]
-struct Probe {
-    strings: symphonia_script::stdlib::TextStore,
-    plane: i32,
-    opacity: i32,
-    cursors: Vec<[i32; 5]>,
-}
-
-impl paint::query::View for Probe {
-    fn frame(&mut self) -> Result<paint::query::Frame> {
-        Ok(paint::query::Frame {
-            opacity: self.opacity,
-            ..Default::default()
-        })
-    }
-}
-impl paint::Canvas for Probe {
-    fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
-        Some(&mut self.strings)
-    }
-    fn caption_override(&self, key: &str) -> Option<String> {
-        Some(key.to_owned())
-    }
-    fn draw(&mut self, cmd: resonance_game::menu::script::Draw) -> Result<()> {
-        if let resonance_game::menu::script::Draw::Cursor([x, y], paint_art::Cursor::Trail(alpha)) =
-            cmd
-        {
-            self.cursors
-                .push([x as i32, y as i32, alpha.into(), self.plane, self.opacity]);
-        }
-        Ok(())
-    }
-
-    fn party(&self) -> Result<&Party> {
-        Ok(self.strategy_page()?.party)
-    }
-    fn strategy_page(&self) -> Result<StrategyPage<'_>> {
-        static PAGE: std::sync::LazyLock<(MenuData, Party)> = std::sync::LazyLock::new(|| {
-            let (_, data, mut party) = crate::menu_fixture::fixture();
-            party.formation.clear();
-            (data, party)
-        });
-        Ok(StrategyPage {
-            party: &PAGE.1,
-            data: &PAGE.0,
-            draft_name: "",
-        })
-    }
-
-    fn call(&mut self, op: paint::Operation) -> Result<i32> {
-        match op {
-            paint::Operation::Plane([n]) => self.plane = n,
-            paint::Operation::Opacity([a]) => self.opacity = a,
-            _ => {}
-        }
-        Ok(0)
-    }
-}
-
 #[test]
 fn strategy_cursor_anchors_follow_page_slides_and_nested_focus() -> Result<()> {
-    let stock = Catalog::stock()?;
-    let program = &stock.paints[&Key::new("menus/strategy")?];
+    let (session, data, mut party) = crate::menu_fixture::fixture();
+    party.formation.clear();
+    let menu = crate::menu_fixture::field_menu(Page::Strategy, session, data, party);
     let cursors = |state: &UiState| -> Result<_> {
-        let mut probe = Probe::default();
-        program.run(state, &mut probe)?;
-        Ok(probe.cursors)
+        Ok(Probe::field(&menu).run(state, Page::Strategy)?.trails)
     };
     let mut state = UiState::default();
     for fade in (0..=255).rev() {
@@ -166,7 +100,7 @@ fn preset_backing_covers_its_heading_and_fades_in() -> Result<()> {
         personal
             .batches
             .get(&(2, DrawRole::Background, FONT))
-            .is_none_or(|batch| batch.indices.is_empty())
+            .is_none_or(|batch| batch.is_empty())
     );
     Ok(())
 }

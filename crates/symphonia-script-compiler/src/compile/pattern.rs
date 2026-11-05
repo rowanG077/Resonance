@@ -53,7 +53,7 @@ impl<'source> Body<'_, 'source> {
         value: &Expr,
         arms: &'source [(Pattern, Vec<Statement>)],
         at: &Location,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<bool, Diagnostic> {
         let ty = self.expr(value, None)?;
         let temporary = self.reserve(&ty, at)?;
         self.store(temporary, &ty, at)?;
@@ -79,6 +79,7 @@ impl<'source> Body<'_, 'source> {
         let mut covered = BTreeSet::new();
         let mut wildcard = false;
         let mut endings = Vec::new();
+        let mut returns = !arms.is_empty();
         for (pattern, statements) in arms {
             if wildcard {
                 return Err(at.error("match arm after wildcard is unreachable"));
@@ -91,7 +92,7 @@ impl<'source> Body<'_, 'source> {
                 let arm = self.pattern_arm(&ty, &space, pattern, at)?;
                 Some(self.enter_arm(arm, pattern, temporary, &mut covered, at)?)
             };
-            self.block(statements)?;
+            returns &= self.block(statements)?;
             endings.push(self.emit(Op::Jump(0), at));
             if let Some(branch) = branch {
                 self.patch(branch, self.pc());
@@ -108,7 +109,7 @@ impl<'source> Body<'_, 'source> {
         for jump in endings {
             self.patch(jump, self.pc());
         }
-        Ok(())
+        Ok(returns)
     }
 
     fn enter_arm<'p>(
@@ -324,7 +325,7 @@ impl<'source> Body<'_, 'source> {
                     ty,
                     &self
                         .compiler
-                        .ty(self.source_module, &TypeRef::Named(prefix.into()), at)?,
+                        .require_named_type(self.source_module, prefix, at)?,
                     at,
                 )?;
                 let (index, case) = self.compiler.enums[owner]

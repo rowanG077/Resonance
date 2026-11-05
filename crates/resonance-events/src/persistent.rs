@@ -2,11 +2,11 @@
 use crate::{GameWorld, party::Party, world::EventRecord};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
+use symphonia_script::vm::{Memory, NativeValue};
 use symphonia_script::{
     Width,
     authored::{AssetReference, ScriptState},
 };
-use symphonia_script_vm::{Memory, NativeValue};
 
 pub(crate) const GLOBAL_BYTES: u16 = symphonia_script::scenario::STORY_GLOBALS.end;
 pub(crate) const STORY_GLOBALS_START: u16 = symphonia_script::scenario::STORY_GLOBALS.start;

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires current Presea and Crimson Devastation publications; strict CPU preparation only"]
 fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Result<()> {
-    let mut fixture = crate::all_party_encounter::ColdEncounter::load()?;
+    let fixture = ColdEncounter::load()?;
     let axes: [resonance_content::items::Key; 2] = [
         native_key(&fixture.files, 242)?,
         native_key(&fixture.files, 243)?,
@@ -16,9 +16,7 @@ fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Resu
                 .change_item(&fixture.session, axe, 1)
                 .map_err(anyhow::Error::msg)?;
         }
-        let index = party
-            .member_index(&party.formation[0])
-            .map_err(anyhow::Error::msg)?;
+        let index = formation_index(&party, 0)?;
         let member = &mut party.members[index];
         member.equipment[0] = Some(equipped.clone());
         member.techniques = [

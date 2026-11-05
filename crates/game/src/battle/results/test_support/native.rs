@@ -1,0 +1,434 @@
+//! Native test content and in-memory encounters. All cases share the decoded
+//! session, then take independent copies of mutable party and menu data.
+use super::*;
+
+pub(in crate::battle) fn defeat(
+    actors: &mut [resonance_battle::Actor],
+    side: resonance_battle::Side,
+) {
+    for actor in actors.iter_mut().filter(|actor| actor.side == side) {
+        actor.hp = 0;
+        actor.availability = ActorAvailability::Dead;
+    }
+}
+
+pub(crate) fn native_battle(actors: Vec<resonance_battle::Actor>) -> Result<Battle> {
+    resonance_battle::PreparedBattle::new(
+        actors
+            .into_iter()
+            .map(|actor| (actor, Default::default()))
+            .collect(),
+        Default::default(),
+        1,
+    )?
+    .finish()
+}
+
+use crate::menu_fixture as native_source;
+use resonance_content::{
+    ex_skills::Key as Skill,
+    menu_data::{ExEffect, ex_effect as ex},
+    session::StatGrowth,
+};
+
+pub(in crate::battle) fn skill(id: u16) -> Skill {
+    Skill::new(format!("ex-skills/projection-{id}")).unwrap()
+}
+pub(in crate::battle) fn effect(effect: ExEffect) -> Skill {
+    let name = serde_json::to_value(effect).unwrap();
+    Skill::new(format!("ex-skills/{}", name.as_str().unwrap())).unwrap()
+}
+pub(in crate::battle) fn description(name: &str) -> resonance_content::items::DescriptionKey {
+    resonance_content::items::DescriptionKey::new(format!("equipment-descriptions/{name}")).unwrap()
+}
+pub(in crate::battle) fn equipped<const N: usize>(ids: [u16; N]) -> [Option<Skill>; N] {
+    ids.map(|id| (id != 0).then(|| skill(id)))
+}
+
+pub(in crate::battle) fn key<T: resonance_content::resources::Resource>(
+    id: u16,
+) -> resonance_content::resources::Key<T> {
+    let name = if matches!(T::FAMILY, "item" | "arte") {
+        format!("test-{id:03}")
+    } else {
+        format!("test-{id}")
+    };
+    resonance_content::resources::Key::new(format!("{}/{name}", T::ROOT)).unwrap()
+}
+/// Arithmetic tests deliberately exercise an unbound save. Keep the same
+/// owners and learning catalogue as the candidate tests, with uniform growth.
+pub(in crate::battle) fn reward_session() -> SessionData {
+    let mut session = native_session().clone();
+    session.namespace = None;
+    session.rules = None;
+    for character in session.characters.values_mut() {
+        character.base_stats = [100, 20, 30, 40, 50, 60, 70];
+        character.growth = std::array::from_fn(|_| StatGrowth {
+            base: 1,
+            random: 1,
+            title_bonus: 0,
+        });
+        character.allowed_techniques = vec![key(2), key(1)];
+        character.level_techniques = [(2, vec![key(1), key(2)])].into();
+    }
+    session
+}
+
+pub(crate) fn native_library() -> &'static Library {
+    static SOURCE: std::sync::OnceLock<Library> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| native_source::library_with(write_native).unwrap().1)
+}
+
+/// Extend the menu fixture once. Cases share the resulting immutable files and
+/// change their own party or rules after admission.
+fn write_native(root: &std::path::Path) -> Result<()> {
+    use native_source::{arte, bindings, character, item, publish, write};
+    use resonance_content::{
+        items::{BattlePolicy, BattleUse},
+        session::PARTY_RULES,
+    };
+    use serde_json::json;
+
+    let read = |path: &str| -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&std::fs::read(root.join(path))?)?)
+    };
+    let mut rules = read(PARTY_RULES)?;
+    rules["experience"] = json!([0, 0, 10, 30]);
+    write(root, PARTY_RULES, &rules)?;
+    for (id, capability) in [
+        (1, None),
+        (2, None),
+        (6, Some(ex::DASH)),
+        (69, Some(ex::CRITICAL_BONUS)),
+        (75, Some(ex::TP_COST_REDUCTION)),
+    ]
+    .into_iter()
+    .chain((100..106).map(|id| (id, None)))
+    {
+        write(
+            root,
+            &skill(id).entry_path(),
+            &json!({"effects":capability.into_iter().collect::<Vec<_>>(),"text":{"name":format!("Skill {id}"),"description":""}}),
+        )?;
+    }
+    for capability in [
+        ex::SPELL_CHARGE,
+        ex::LIFE_DRAIN,
+        ex::SPIRIT_DRAIN,
+        ex::AERIAL_SPELL,
+        ex::CHARGE_GUARD_BREAK,
+    ] {
+        write(
+            root,
+            &effect(capability).entry_path(),
+            &json!({"effects":[capability],"text":{"name":format!("{capability:?}"),"description":""}}),
+        )?;
+    }
+    for name in [
+        "third-tp-cost",
+        "half-tp-cost",
+        "small-hp-regeneration",
+        "large-hp-regeneration",
+    ] {
+        write(root, &description(name).entry_path(), &json!(name))?;
+    }
+
+    // Compound definitions and each character's board have to agree.
+    // Generate both from the same rows while assembling each owner once.
+    let mut compounds: BTreeMap<u8, Vec<Skill>> = BTreeMap::new();
+    for (capability, owners, required) in [
+        (ex::HP_GROWTH, &[1][..], [1, 2]),
+        (ex::TP_GROWTH, &[1], [1, 6]),
+        (ex::ITEM_FINDER, &[2], [1, 2]),
+        (ex::GALD_FINDER, &[2], [1, 6]),
+        (ex::SPIRIT_HEALER, &[5], [1, 2]),
+        (ex::INCREASE_EXPERIENCE, &[6, 9], [1, 2]),
+        (ex::TOUGH_EXPERIENCE, &[7], [1, 2]),
+    ] {
+        let key = effect(capability);
+        write(
+            root,
+            &key.entry_path(),
+            &json!({
+                "text":{"name":key.as_str(),"description":""},
+                "effects":[capability],
+                "combinations":[{
+                    "characters":owners.iter().copied().map(character).collect::<Vec<_>>(),
+                    "requires":required.map(skill)
+                }]
+            }),
+        )?;
+        for &id in owners {
+            compounds.entry(id).or_default().push(key.clone());
+        }
+    }
+    let mut titles = BTreeMap::new();
+    for owner in 1..=9 {
+        let path = character(owner).entry_path();
+        let mut row = read(&path)?;
+        row["initial"]["stats"] = json!({
+            "hp":100,"tp":20,"strength":3,"defense":4,"intelligence":5,"evasion":6,"accuracy":7
+        });
+        row["initial"]["experience"] = json!(8);
+        row["initial"]["luck"] = json!(10);
+        row["initial"]["equipment"] = json!({});
+        row["initial"]["techniques"] = json!([]);
+        row["growth"] = json!({
+            "hp":[1,2],"tp":[1,2],"strength":[0.1,0.2],"defense":[0.1,0.2],
+            "intelligence":[0.1,0.2],"evasion":[0.1,0.2],"accuracy":[0.1,0.2]
+        });
+        row["ex"] = json!({"levels":{
+                "1":[skill(1),skill(2),skill(6),skill(69)],
+                "2":[effect(ex::SPELL_CHARGE),skill(75),effect(ex::LIFE_DRAIN),effect(ex::SPIRIT_DRAIN)],
+                "3":[effect(ex::AERIAL_SPELL),effect(ex::CHARGE_GUARD_BREAK),skill(100),skill(101)],
+                "4":[skill(102),skill(103),skill(104),if owner==4 { effect(ex::HAPPINESS) } else { skill(105) }]
+            }, "compounds":compounds.remove(&owner).unwrap_or_default()});
+        write(root, &path, &row)?;
+        write(
+            root,
+            &format!("{}/learning.jsonc", character(owner)),
+            &json!({(arte(2).to_string()):0,(arte(1).to_string()):1}),
+        )?;
+        let mut awards = BTreeMap::new();
+        for id in 0..=28 {
+            let key = if id == 0 {
+                format!("titles/test-{owner}")
+            } else {
+                format!("titles/test-{owner}-{id:02}")
+            };
+            write(
+                root,
+                &format!("{key}/title.jsonc"),
+                &json!({"character":character(owner),"text":{"name":format!("Title {id}"),"description":""}}),
+            )?;
+            awards.insert(id, key);
+        }
+        titles.insert(character(owner), awards);
+    }
+    let items = (1..=50).chain([238, 239, 288, 330, 366, 375, 444]);
+    for id in items.clone() {
+        let entry = item(id).entry_path();
+        let mut value: serde_json::Value = if root.join(&entry).is_file() {
+            read(&entry)?
+        } else {
+            json!({"category":"article","characters":"all","stack_limit":20,"text":{"name":format!("Item {id}"),"description":""}})
+        };
+        let effect = match id {
+            1 => Some(BattleUse::Recover {
+                hp: 30,
+                tp: 0,
+                party: false,
+            }),
+            13 => Some(BattleUse::AntiMagic),
+            14 => Some(BattleUse::Flare),
+            18 => Some(BattleUse::PhysicalAilmentGuard),
+            37 => Some(BattleUse::Scan),
+            38 => Some(BattleUse::AllDivide),
+            39 => Some(BattleUse::Hourglass),
+            44 => Some(BattleUse::Quartz {
+                element: resonance_content::menu_data::Element::Water,
+            }),
+            _ => None,
+        };
+        value["battle_use"] = serde_json::to_value(effect.map(|effect| BattlePolicy {
+            effect,
+            records_gel_use: id == 1,
+            records_potion_use: matches!(id, 14 | 18),
+        }))?;
+        write(root, &entry, &value)?;
+    }
+    for (id, category) in [
+        (1, "charm"),
+        (2, "ring"),
+        (3, "dual_blades"),
+        (4, "armor"),
+        (5, "helmet"),
+        (6, "shield"),
+    ] {
+        write(
+            root,
+            &format!("items/reward-{id}/item.jsonc"),
+            &json!({"category":category,"characters":"all","stack_limit":20,"text":{"name":format!("Reward gear {id}"),"description":"","details":""}}),
+        )?;
+    }
+    for id in [1, 2, 223, 224] {
+        let rules = resonance_content::arte::Definition {
+            required_level: if id <= 2 { 2 } else { 1 },
+            learn_on_level_up: id == 1,
+            ..Default::default()
+        };
+        write(
+            root,
+            &arte(id).entry_path(),
+            &json!({"action":"battle/artes/test","rules":rules,"text":{"name":format!("Technique {id}"),"description":""}}),
+        )?;
+    }
+
+    let formations = bindings([0, 1, 15, 19].into_iter(), |id| {
+        format!("battle/formations/test-{id}")
+    });
+    for key in formations.values() {
+        write(
+            root,
+            &format!("{key}/formation.jsonc"),
+            &json!({"actors":[]}),
+        )?;
+    }
+    let cooks: BTreeMap<_, _> = (1..=9)
+        .map(|id| (character(id), json!({"stars":1,"recovery":[40,40,40]})))
+        .collect();
+    publish(
+        root,
+        json!({
+            "bindings/titles.jsonc": titles,
+            "bindings/items.jsonc": bindings(items, item),
+            "bindings/artes.jsonc": bindings((1..=12).chain([223,224]), arte),
+            "bindings/arenas.jsonc": {"13":"battle/arenas/test"},
+            "bindings/formations.jsonc": formations,
+            "bindings/monsters.jsonc": {"0":"monsters/test-0"},
+            "costumes/projection-alt/costume.jsonc": {"character":character(1)},
+            "costumes/reward-inactive-alt/costume.jsonc": {"character":character(4)},
+            (effect(ex::HAPPINESS).entry_path()): {
+                "text":{"name":"Happiness","description":""}, "effects":[ex::HAPPINESS]
+            },
+            "battle/arenas/test/arena.jsonc": {
+                "light_position":[0,1,0], "layers":[{"name":"fixture","model":{"mesh":"fixture/arena.glb"}}]
+            },
+            "cooking/recipes/test-0/recipe.jsonc": {
+                "order":0, "text":{"name":"Meal","description":""}, "cooks":cooks,
+                "effects":resonance_content::menu_data::MealEffect::ALL, "required":[item(1)]
+            },
+            "models/previews/test/model.jsonc": {"parts":[{"mesh":"models/previews/test/model.glb"}]},
+            "monsters/test-0/monster.jsonc": {
+                "number":1,"name":"Enemy","location":"","category":"","unseen_count_group":0,
+                "statistics":[{
+                    "hp":1,"tp":0,"initial_hp":0,"initial_tp":0,"attack":0,"thrust":0,"defense":0,
+                    "intelligence":0,"accuracy":0,"evasion":0,"luck":0,"level":1,"experience":0,"gald":0
+                }],
+                "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,"steal_chance":0,
+                "attack_element":null,"preview":"models/previews/test"
+            }
+        }),
+    )
+}
+
+/// Capture the immutable metadata once. Cases clone only the values they edit.
+fn native_data() -> &'static (SessionData, Arc<Catalogue>) {
+    static DATA: std::sync::OnceLock<(SessionData, Arc<Catalogue>)> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let files = native_source::files(native_library()).unwrap();
+        (
+            SessionData::load(&files).unwrap(),
+            Arc::new(Catalogue::load(&files).unwrap()),
+        )
+    })
+}
+
+pub(crate) fn native_session() -> &'static SessionData {
+    &native_data().0
+}
+
+pub(in crate::battle) fn native_techniques() -> &'static Arc<Catalogue> {
+    &native_data().1
+}
+
+/// Small native encounter shared by result arithmetic and lifecycle boundary tests.
+pub(crate) fn native_fixture(
+    formation: &[u8],
+    configure: impl FnOnce(&mut Party, &SessionData, &mut MenuData) -> Result<()>,
+    prepare: impl FnOnce(Vec<resonance_battle::Actor>, &mut Setup) -> Result<Battle>,
+) -> Result<Scenario> {
+    use crate::battle::{lifecycle::Lifecycle, party, rewards};
+    use resonance_battle::{Control, Side};
+    let mut session = native_session().clone();
+    let mut menus = session
+        .rules
+        .clone()
+        .context("missing fixture menu rules")?;
+    let mut field = fixture_party(&session, formation)?;
+    configure(&mut field, &session, Arc::make_mut(&mut menus))?;
+    session.rules = Some(menus.clone());
+    field.bind_rules(&session);
+    let roster = field
+        .formation
+        .iter()
+        .take(4)
+        .enumerate()
+        .map(|(slot, character)| Ok((ActorId::from_index(slot)?, character.clone())))
+        .collect::<Result<Vec<_>>>()?;
+    let mut actors = roster
+        .iter()
+        .map(|(_, character)| {
+            let member = field
+                .member(character)
+                .context("fixture member is missing")?;
+            party::actor(
+                &party::loadout(&menus, member, &session)?,
+                member,
+                Control::Manual,
+                [0.; 3],
+                0.,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let enemy_id = ActorId::from_index(actors.len())?;
+    let mut enemy = actors[0].clone();
+    enemy.side = Side::Enemy;
+    enemy.control = Control::Enemy;
+    actors.push(enemy);
+    let mut setup = Setup {
+        devils_arms_unlocked: false,
+        species_history: field.battles.species_history,
+        enemies: vec![PreparedEnemy {
+            actor: enemy_id,
+            level: 1,
+            grade: 0,
+            steal: None,
+            steal_chance: 0,
+            reward: rewards::EnemyReward {
+                monster: native_key::<resonance_content::monster::Monster>(&session, 0)?,
+                experience: 0,
+                gald: 0,
+                drops: [None, None],
+                drop_chances: [0; 2],
+                bonus_drops: Default::default(),
+            },
+        }],
+        level_difference: 0,
+        actors: roster,
+        formation: native_key::<resonance_content::battle_rules::Formation>(&session, 1)?,
+        formation_count: 1,
+        formation_drops: Vec::new(),
+        hunting_symbol: None,
+        lineups: None,
+        fixed_result_view: false,
+        style: ResultStyle {
+            play_music: false,
+            celebrate: false,
+            victory_performance: true,
+        },
+        story: 0,
+        colette_state: ColetteState::Normal,
+        victory_story_flags: [false; 2],
+        groups: vec![],
+        performances: vec![],
+        postures: vec![],
+        victory_voices: Default::default(),
+    };
+    let battle = prepare(actors, &mut setup)?;
+    let candidate = Candidate::new(
+        setup,
+        battle.actors(),
+        field.clone(),
+        Default::default(),
+        Arc::new(session),
+        menus,
+        native_techniques().clone(),
+    )?;
+    Ok(Scenario {
+        candidate,
+        battle,
+        field,
+        lifecycle: Lifecycle::new(None),
+    })
+}

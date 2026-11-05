@@ -4,7 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+cook = ["dep:thiserror"]
+playback = ["dep:crossbeam-queue"]
+device = ["playback", "dep:cpal"]
+
+[[example]]
+name = "inspect_sound"
+required-features = ["cook"]
+
 [dependencies]
+thiserror = { workspace = true, optional = true }
+crossbeam-queue = { version = "0.3", optional = true }
+cpal = { version = "=0.18.2", features = ["realtime-dbus"], optional = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

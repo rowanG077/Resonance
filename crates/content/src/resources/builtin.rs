@@ -1,16 +1,23 @@
-//! The application registers each actual Rust document family once here.
-use super::{NativeBindings, Registry, Resource, Selectors, registry::DocumentRegistration};
+//! Built-in Library fields in schema order. Each row describes the type the
+//! runtime receives, its source, and any checks beyond the Rust schema.
+use super::{NativeBindings, Registry, Resource, Selectors};
 use crate::characters::CharacterBound;
 use crate::skit::document::portraits;
 use crate::{
-    arte, battle_enemy, battle_event, battle_model, battle_rules, battle_stage, characters,
-    cooking, costumes, ex_skills, field, font, items, menu_data, overworld, skit, titles,
+    arte, battle_effect, battle_enemy, battle_event, battle_model, battle_rules, battle_scene,
+    battle_stage, battle_victory, characters, cooking, costumes, ex_skills, field, font, items,
+    menu_data, overworld, physical_scene, skit, sound,
 };
 use anyhow::Result;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use symphonia_script::schema::TypeId;
 
-/// Script types use UpperCamelCase for the same family and field names used by Rust.
-fn type_name(identifier: &str) -> String {
+/// Exports default to the UpperCamelCase family (resources) or field (documents).
+fn type_name(identifier: &str, explicit: &str) -> String {
+    if !explicit.is_empty() {
+        return explicit.into();
+    }
     let mut name = String::new();
     for word in identifier.split(['-', '_']) {
         let mut letters = word.chars();
@@ -22,563 +29,357 @@ fn type_name(identifier: &str) -> String {
     name
 }
 
-impl Registry {
-    fn fixed<T>(&mut self, field: &str, path: &str) -> Result<DocumentRegistration<'_, T>>
-    where
-        T: serde::de::DeserializeOwned
-            + symphonia_script::schema::AssetSchema
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.document(field, path, &format!("assets::{}", type_name(field)))
-    }
-
-    fn family<T: Resource + symphonia_script::schema::AssetSchema>(
-        &mut self,
-        field: &str,
-        native: Option<&str>,
-    ) -> Result<()> {
-        self.named_family::<T>(field, &type_name(T::FAMILY), &[], native)
-    }
-
-    fn named_family<T: Resource + symphonia_script::schema::AssetSchema>(
-        &mut self,
-        field: &str,
-        name: &str,
-        aliases: &[&str],
-        native: Option<&str>,
-    ) -> Result<()> {
-        self.register::<T>(field, &format!("assets::{name}"))?;
-        for alias in aliases {
-            self.alias::<T>(alias)?;
-        }
-        if let Some(path) = native {
-            self.bindings::<T>(
-                T::FAMILY,
-                &T::FAMILY.replace('-', "_"),
-                name,
-                path,
-                Selectors::Original,
-            )?;
-        }
-        Ok(())
-    }
+// A native binding map and any script aliases must target the very same
+// Rust type that supplies the directory, entry name and resource validation.
+macro_rules! catalogues {
+    ($registry:ident; $(
+        $field:ident: $ty:ty $(as $export:ident)? $(=> $bindings:expr)? $(, $alias:literal)*;
+    )+) => {$({
+        let family = <$ty as Resource>::FAMILY;
+        let name = type_name(family, stringify!($($export)?));
+        $registry.register::<$ty>(stringify!($field), &format!("assets::{name}"))?;
+        $($registry.alias::<$ty>($alias)?;)*
+        $($registry.bindings::<$ty>(
+            family, &family.replace('-', "_"), &name, $bindings, Selectors::Original,
+        )?;)?
+    })+};
 }
 
-pub(crate) fn registry() -> Result<(&'static Registry, symphonia_script::schema::TypeId)> {
-    use std::sync::LazyLock;
-    static SCHEMA: LazyLock<Result<(Registry, symphonia_script::schema::TypeId)>> =
-        LazyLock::new(build);
+// Both single files and collections support the same typed validation hooks.
+// Keep these as normal method calls so Rust checks each validator's signature.
+macro_rules! documents {
+    ($registry:ident; $(
+        $field:ident: $ty:ty $(as $export:ident)? = $kind:ident($($arg:expr),+)
+        $(.$check:ident($validator:expr))*;
+    )+) => {$({
+        let field = stringify!($field);
+        let name = type_name(field, stringify!($($export)?));
+        $registry.$kind::<$ty>(field, $($arg,)+ &format!("assets::{name}"))?
+            $(.$check($validator))*;
+    })+};
+}
+
+pub(crate) fn registry() -> Result<(&'static Registry, TypeId)> {
+    static SCHEMA: LazyLock<Result<(Registry, TypeId)>> = LazyLock::new(build);
     SCHEMA
         .as_ref()
         .map(|(registry, root)| (registry, *root))
         .map_err(|error| anyhow::anyhow!("{error:#}"))
 }
 
-fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
+type ByCharacter<T> = BTreeMap<characters::Key, NativeBindings<T>>;
+
+fn build() -> Result<(Registry, TypeId)> {
     let mut registry = Registry::default();
-    let continents = &["world/sylvarant", "world/tethe-alla"];
-    registry.document::<crate::battle_projectile::Table>(
-        "native_projectiles",
-        crate::battle_projectile::PATH,
-        "assets::NativeProjectileRecipes",
-    )?;
-    registry
-        .fixed::<crate::battle_effect::Tints>("battle_tints", crate::battle_effect::TINTS_PATH)?;
-    registry.fixed::<BTreeMap<String, crate::battle_model::TrailMaterial>>(
-        "battle_trails",
-        crate::battle_model::document::trails::MATERIALS,
-    )?;
-    registry
-        .fixed("synthesis", resonance_audio::effect::recipe::TABLES)?
-        .validate(resonance_audio::music_voice::Tables::validate);
-    registry.documents::<resonance_audio::effect::Definition>(
-        "sound_recipes",
-        &[crate::sound::Definition::ROOT],
-        Some("recipe.jsonc"),
-        "assets::SoundRecipe",
-    )?;
-    registry.documents::<resonance_audio::effect::recipe::SharedProgram>(
-        "sound_programs",
-        &["audio/effects/programs"],
-        Some("program.jsonc"),
-        "assets::SoundProgram",
-    )?;
-    registry
-        .fixed("input_prompts", crate::input_prompts::MANIFEST_PATH)?
-        .validate(crate::input_prompts::Atlas::validate);
-    registry
-        .fixed("controller_textures", crate::input_prompts::FIELD_BANK_PATH)?
-        .validate(crate::physical_scene::TextureCatalogue::validate);
-    registry
-        .documents(
-            "overlay_art",
-            &[
-                "effects/overlays",
-                "ui/location-titles",
-                "ui/emotions",
-                "ui/ending",
-                "ui/izoold",
-            ],
-            None,
-            "assets::OverlayArt",
-        )?
-        .validate(crate::physical_scene::TextureCatalogue::validate);
-    registry
-        .fixed("title_art", "ui/title/title-screen.jsonc")?
-        .validate(crate::physical_scene::TextureCatalogue::validate);
-    registry.fixed::<BTreeMap<
-        characters::Key,
-        NativeBindings<crate::battle_model::document::PartyDefinition>,
-    >>("party_model_bindings", "bindings/party-models.jsonc")?;
-    registry.named_family::<items::Entry>(
-        "items",
-        "Item",
-        &["game::items::Item", "game::text::Item"],
-        Some("bindings/items.jsonc"),
-    )?;
-    registry.family::<items::Description>("equipment_descriptions", None)?;
-    registry.family::<crate::model_preview::ModelPreview>("preview_models", None)?;
-    registry.family::<crate::monster::Monster>("monsters", Some(crate::monster::BINDINGS))?;
-    registry.family::<crate::figurine::Figurine>("figurines", Some(crate::figurine::BINDINGS))?;
-    registry.fixed::<crate::monster::Labels>("monster_book", menu_data::MONSTER_BOOK_PATH)?;
-    registry.fixed::<crate::figurine::Labels>("figurine_book", menu_data::FIGURINES_PATH)?;
-    registry.named_family::<characters::Entry>(
-        "characters",
-        "Character",
-        &[
-            "game::characters::Character",
-            "game::party::Character",
-            "game::text::Character",
-        ],
-        Some("bindings/characters.jsonc"),
-    )?;
-    registry.named_family::<characters::GrowthTable>(
-        "growth_profiles",
-        "GrowthProfile",
-        &[],
-        None,
-    )?;
-    registry.family::<characters::Learning>("learning", None)?;
-    registry.family::<titles::Entry>("titles", None)?;
-    registry.alias::<titles::Entry>("game::titles::Title")?;
-    registry.family::<costumes::Entry>("costumes", None)?;
-    registry.family::<arte::document::Entry>("artes", Some(arte::document::BINDINGS))?;
-    registry.alias::<arte::document::Entry>("game::artes::Arte")?;
-    registry.family::<crate::action::Definition>("actions", None)?;
-    registry.family::<crate::effect::Particle>("particles", None)?;
-    registry.family::<crate::action::Effect>("battle_effects", None)?;
-    registry.family::<crate::action::Projectile>("projectiles", None)?;
-    registry.family::<ex_skills::Skill>("ex_skills", Some("bindings/ex-skills.jsonc"))?;
-    registry.family::<cooking::Recipe>("recipes", Some("bindings/recipes.jsonc"))?;
-    registry.alias::<cooking::Recipe>("game::recipes::Recipe")?;
-    registry.family::<cooking::Group>("ingredient_groups", None)?;
-    registry.family::<menu_data::world_map::Shop>("shops", Some("bindings/shops.jsonc"))?;
-    registry.alias::<menu_data::world_map::Shop>("game::ui::Shop")?;
-    registry.family::<menu_data::crafting::Recipe>("crafting_recipes", None)?;
-    registry.family::<menu_data::crafting::Vendor>(
-        "crafting_vendors",
-        Some("bindings/crafting-vendors.jsonc"),
-    )?;
-    registry.alias::<menu_data::crafting::Vendor>("game::ui::Vendor")?;
-    registry.named_family::<battle_enemy::document::Entry>(
-        "enemies",
-        "Enemy",
-        &["game::battle::Enemy"],
-        Some(battle_enemy::document::MAPPINGS),
-    )?;
-    registry.family::<crate::battle_effect::document::Definition>("native_enemy_effects", None)?;
-    registry.documents::<crate::battle_effect::document::Definition>(
-        "native_scene_effects",
-        &[
-            "battle/scenes",
-            "battle/skills",
-            battle_stage::document::Definition::ROOT,
-        ],
-        Some("effects.jsonc"),
-        "assets::NativeSceneEffects",
-    )?;
-    for (field, path) in [
+    let art = &[
+        "effects/overlays",
+        "ui/location-titles",
+        "ui/emotions",
+        "ui/ending",
+        "ui/izoold",
+    ];
+    documents! { registry;
+        native_projectiles: crate::battle_projectile::Table as NativeProjectileRecipes =
+            document(crate::battle_projectile::PATH);
+        battle_tints: battle_effect::Tints = document(battle_effect::TINTS_PATH);
+        battle_trails: BTreeMap<String, battle_model::TrailMaterial> =
+            document(battle_model::document::trails::MATERIALS);
+        synthesis: resonance_audio::music_voice::Tables = document(resonance_audio::effect::recipe::TABLES)
+            .validate(resonance_audio::music_voice::Tables::validate);
+        sound_recipes: resonance_audio::effect::Definition as SoundRecipe =
+            documents(&[sound::Definition::ROOT], Some("recipe.jsonc"));
+        sound_programs: resonance_audio::effect::recipe::SharedProgram as SoundProgram =
+            documents(&["audio/effects/programs"], Some("program.jsonc"));
+        input_prompts: crate::input_prompts::Atlas = document(crate::input_prompts::MANIFEST_PATH)
+            .validate(crate::input_prompts::Atlas::validate);
+        controller_textures: physical_scene::TextureCatalogue = document(crate::input_prompts::FIELD_BANK_PATH)
+            .validate(physical_scene::TextureCatalogue::validate);
+        overlay_art: physical_scene::TextureCatalogue = documents(art, None)
+            .validate(physical_scene::TextureCatalogue::validate);
+        title_art: physical_scene::TextureCatalogue = document("ui/title/title-screen.jsonc")
+            .validate(physical_scene::TextureCatalogue::validate);
+        party_model_bindings: ByCharacter<battle_model::document::PartyDefinition> =
+            document("bindings/party-models.jsonc");
+    }
+    catalogues! { registry;
+        items: items::Entry => "bindings/items.jsonc", "game::items::Item", "game::text::Item";
+        equipment_descriptions: items::Description;
+        preview_models: crate::model_preview::ModelPreview;
+        monsters: crate::monster::Monster => crate::monster::BINDINGS;
+        figurines: crate::figurine::Figurine => crate::figurine::BINDINGS;
+    }
+    documents! { registry;
+        monster_book: crate::monster::Labels = document(menu_data::MONSTER_BOOK_PATH);
+        figurine_book: crate::figurine::Labels = document(menu_data::FIGURINES_PATH);
+    }
+    catalogues! { registry;
+        characters: characters::Entry => "bindings/characters.jsonc",
+            "game::characters::Character", "game::party::Character", "game::text::Character";
+        growth_profiles: characters::GrowthTable as GrowthProfile;
+        learning: characters::Learning;
+        titles: crate::titles::Entry, "game::titles::Title";
+        costumes: costumes::Entry;
+        artes: arte::document::Entry => arte::document::BINDINGS, "game::artes::Arte";
+        actions: crate::action::Definition;
+        particles: crate::effect::Particle;
+        battle_effects: crate::action::Effect;
+        projectiles: crate::action::Projectile;
+        ex_skills: ex_skills::Skill => "bindings/ex-skills.jsonc";
+        recipes: cooking::Recipe => "bindings/recipes.jsonc", "game::recipes::Recipe";
+        ingredient_groups: cooking::Group;
+        shops: menu_data::world_map::Shop => "bindings/shops.jsonc", "game::ui::Shop";
+        crafting_recipes: menu_data::crafting::Recipe;
+        crafting_vendors: menu_data::crafting::Vendor => "bindings/crafting-vendors.jsonc", "game::ui::Vendor";
+    }
+    battle(&mut registry)?;
+    scenes(&mut registry)?;
+    menus(&mut registry)?;
+    field_assets(&mut registry)?;
+    let root = registry.root()?;
+    Ok((registry, root))
+}
+
+fn battle(registry: &mut Registry) -> Result<()> {
+    let scenes = &[
+        "battle/scenes",
+        "battle/skills",
+        battle_stage::document::Definition::ROOT,
+    ];
+    catalogues! { registry;
+        enemies: battle_enemy::document::Entry => battle_enemy::document::MAPPINGS, "game::battle::Enemy";
+        native_enemy_effects: battle_effect::document::Definition;
+    }
+    documents! { registry;
+        native_scene_effects: battle_effect::document::Definition = documents(scenes, Some("effects.jsonc"));
+        native_common_effects: battle_effect::document::Definition = document(battle_effect::document::COMMON);
+        native_technique_effects: battle_effect::document::Definition = document(battle_effect::document::TECHNIQUES);
+    }
+    catalogues! { registry;
+        formations: battle_rules::Formation => "bindings/formations.jsonc", "game::battle::Formation";
+        encounter_pools: battle_rules::FormationPool => "bindings/encounter-pools.jsonc", "game::battle::EncounterPool";
+        arenas: battle_stage::document::Definition => battle_stage::document::MAPPINGS, "game::battle::Arena";
+        battle_profiles: battle_rules::Character;
+    }
+    documents! { registry;
+        enemy_ai: crate::battle_action::Engagement = document(battle_rules::ENEMY_AI);
+        battle_rules: battle_rules::Party = document(battle_rules::PARTY)
+            .validate(battle_rules::Party::validate)
+            .validate_links(battle_rules::Party::validate_links);
+        native_unison_matching: battle_rules::NativeMatching = document(battle_rules::UNISON_MATCHING);
+        unison: battle_rules::Unison = document(crate::battle_unison::PATH)
+            .validate(battle_rules::Unison::validate)
+            .validate_links(battle_rules::Unison::validate_links);
+    }
+    catalogues! { registry;
+        battle_scenes: battle_scene::document::Definition as Scene;
+    }
+    for (domain, field, name, path) in [
         (
-            "native_common_effects",
-            crate::battle_effect::document::COMMON,
+            "scene",
+            "scene",
+            "Scene",
+            battle_scene::document::TECHNIQUES,
         ),
         (
-            "native_technique_effects",
-            crate::battle_effect::document::TECHNIQUES,
+            "skill",
+            "skill_scene",
+            "SkillScene",
+            battle_scene::document::SKILLS,
         ),
     ] {
-        registry.fixed::<crate::battle_effect::document::Definition>(field, path)?;
+        registry.bindings::<battle_scene::document::Definition>(
+            domain,
+            field,
+            name,
+            path,
+            Selectors::Forward,
+        )?;
     }
-    registry.named_family::<battle_rules::Formation>(
-        "formations",
-        "Formation",
-        &["game::battle::Formation"],
-        Some("bindings/formations.jsonc"),
-    )?;
-    registry.named_family::<battle_rules::FormationPool>(
-        "encounter_pools",
-        "EncounterPool",
-        &["game::battle::EncounterPool"],
-        Some("bindings/encounter-pools.jsonc"),
-    )?;
-    registry.named_family::<battle_stage::document::Definition>(
-        "arenas",
-        "Arena",
-        &["game::battle::Arena"],
-        Some(battle_stage::document::MAPPINGS),
-    )?;
-    registry.family::<battle_rules::Character>("battle_profiles", None)?;
-    registry.fixed::<crate::battle_action::Engagement>("enemy_ai", battle_rules::ENEMY_AI)?;
-    registry
-        .fixed("battle_rules", battle_rules::PARTY)?
-        .validate(battle_rules::Party::validate)
-        .validate_links(battle_rules::Party::validate_links);
-    registry.fixed::<battle_rules::NativeMatching>(
-        "native_unison_matching",
-        battle_rules::UNISON_MATCHING,
-    )?;
-    registry
-        .fixed("unison", crate::battle_unison::PATH)?
-        .validate(battle_rules::Unison::validate)
-        .validate_links(battle_rules::Unison::validate_links);
-    registry.named_family::<crate::battle_scene::document::Definition>(
-        "battle_scenes",
-        "Scene",
-        &[],
-        None,
-    )?;
-    registry.bindings::<crate::battle_scene::document::Definition>(
-        "scene",
-        "scene",
-        "Scene",
-        crate::battle_scene::document::TECHNIQUES,
-        Selectors::Forward,
-    )?;
-    registry.bindings::<crate::battle_scene::document::Definition>(
-        "skill",
-        "skill_scene",
-        "SkillScene",
-        crate::battle_scene::document::SKILLS,
-        Selectors::Forward,
-    )?;
-    registry
-        .fixed("defense_system", crate::battle_defense_system::PATH)?
-        .validate(battle_rules::DefenseSystem::validate_rules)
-        .validate_links(|defense, path, library| {
-            crate::sound::require_role_at(
-                library,
-                path,
-                "$[\"repair_sound\"]",
-                &defense.repair_sound,
-                crate::sound::Role::Effect,
-            )
-        });
-    registry
-        .fixed::<battle_rules::Recoil>("recoil", crate::battle_recoil::PATH)?
-        .validate(|recoil| recoil.clone().prepare().map(|_| ()));
-    registry
-        .document::<crate::battle_victory::Lineups>(
-            "victory_lineups",
-            crate::battle_victory::LINEUPS,
-            "assets::VictoryLineups",
-        )?
-        .validate(crate::battle_victory::Lineups::validate);
-    registry.fixed::<Vec<crate::battle_victory::document::NamedGroup>>(
-        "victory_groups",
-        crate::battle_victory::document::GROUPS,
-    )?;
-    registry.documents::<crate::battle_victory::document::Definition>(
-        "victories",
-        &[battle_model::document::PartyDefinition::ROOT],
-        Some("victory.jsonc"),
-        "assets::Victory",
-    )?;
-    registry.named_family::<field::document::Definition>(
-        "fields",
-        "Field",
-        &["game::field::Field"],
-        Some(crate::library::FIELDS),
-    )?;
-    registry.family::<field::document::script::Animation>("field_animations", None)?;
-    registry.family::<field::document::script::Camera>("field_cameras", None)?;
-    registry.family::<field::document::script::Overlay>("field_overlays", None)?;
-    registry.family::<field::document::Model>("field_models", Some(field::document::MODELS))?;
-    registry.family::<battle_model::document::PartyDefinition>("party_models", None)?;
-    registry.family::<battle_model::document::WeaponDefinition>("equipment_models", None)?;
-    registry.family::<battle_event::document::Definition>(
-        "battle_events",
-        Some(battle_event::document::MAPPINGS),
-    )?;
-    registry.documents::<battle_event::document::Actor>(
-        "battle_event_actors",
-        &["battle/events/actors"],
-        Some("actor.jsonc"),
-        "assets::BattleEventActor",
-    )?;
-    registry.named_family::<overworld::document::Model>(
-        "world_models",
-        "WorldModel",
-        &["game::world::Model"],
-        None,
-    )?;
-    registry.family::<overworld::document::Definition>("worlds", None)?;
-    registry.named_family::<overworld::landmarks::Landmark>(
-        "locations",
-        "Location",
-        &["game::world::Location"],
-        Some(overworld::document::LOCATIONS),
-    )?;
-    registry.bindings::<overworld::document::Model>(
-        "world_actor",
-        "world_actor",
-        "WorldActor",
-        overworld::document::ACTORS,
-        Selectors::Forward,
-    )?;
-    registry.bindings::<overworld::document::Model>(
-        "world_marker",
-        "world_marker",
-        "WorldMarker",
-        overworld::document::MARKERS,
-        Selectors::Forward,
-    )?;
-    registry
-        .documents::<overworld::document::Continent>(
-            "continents",
-            continents,
-            Some("continent.jsonc"),
-            "assets::Continent",
-        )?
-        .validate_links(|continent, path, _| continent.validate(path));
-    registry
-        .fixed("world_movement", "world/movement.jsonc")?
-        .validate(overworld::MovementParameters::validate);
-    registry
-        .fixed::<overworld::encounters::Definition>("world_encounters", "world/encounters.jsonc")?;
-    registry.documents::<overworld::document::Terrain>(
-        "world_terrain",
-        continents,
-        Some("terrain.jsonc"),
-        "assets::WorldTerrain",
-    )?;
-    registry.documents::<overworld::document::Terrain>(
-        "world_alternate_terrain",
-        continents,
-        Some("alternate.jsonc"),
-        "assets::WorldAlternateTerrain",
-    )?;
-    registry.family::<font::BitmapFont>("fonts", None)?;
-    registry.named_family::<skit::document::Definition>(
-        "skits",
-        "Skit",
-        &["game::skits::Skit"],
-        Some(skit::document::BINDINGS),
-    )?;
-    registry.named_family::<portraits::Document>(
-        "portraits",
-        "Portrait",
-        &["game::portraits::Portrait"],
-        Some(portraits::PATH),
-    )?;
+    documents! { registry;
+        defense_system: battle_rules::DefenseSystem = document(crate::battle_defense_system::PATH)
+            .validate(battle_rules::DefenseSystem::validate_rules)
+            .validate_links(|defense, path, library| {
+                sound::require_role_at(library, path, r#"$["repair_sound"]"#, &defense.repair_sound, sound::Role::Effect)
+            });
+        recoil: battle_rules::Recoil = document(crate::battle_recoil::PATH)
+            .validate(|recoil| recoil.clone().prepare().map(drop));
+        victory_lineups: battle_victory::Lineups = document(battle_victory::LINEUPS)
+            .validate(battle_victory::Lineups::validate);
+        victory_groups: Vec<battle_victory::document::NamedGroup> = document(battle_victory::document::GROUPS);
+        victories: battle_victory::document::Definition as Victory =
+            documents(&[battle_model::document::PartyDefinition::ROOT], Some("victory.jsonc"));
+    }
+    Ok(())
+}
 
-    // These selectors are meaningful only with their explicit character owner.
-    // Their native codecs consume these same typed documents; they are not
-    // registered as fictitious global scalar selector namespaces.
-    registry
-        .fixed::<BTreeMap<characters::Key, NativeBindings<titles::Entry>>>(
-            "title_bindings",
-            titles::Entry::BINDINGS,
-        )?
-        .validate_links(|bindings, _, library| {
-            characters::validate_bindings(bindings, |owner, title| {
-                characters::require_owner(library, owner, title, |row| &row.character)
-            })
-        });
-    registry
-        .fixed::<BTreeMap<characters::Key, NativeBindings<costumes::Entry>>>(
-            "costume_bindings",
-            costumes::Entry::BINDINGS,
-        )?
-        .validate_links(|bindings, _, library| {
-            characters::validate_bindings(bindings, |owner, costume| {
-                characters::require_owner(library, owner, costume, |row| &row.character)
-            })
-        });
-    registry
-        .fixed::<BTreeMap<characters::Key, NativeBindings<ex_skills::Skill>>>(
-            "compound_ex_skill_bindings",
-            ex_skills::Skill::BINDINGS,
-        )?
-        .validate_links(|bindings, _, library| {
-            // The native selector identifies a recipe. A mod can replace the
-            // owner's learnable list independently of that selector.
-            let skills = library.catalogue::<ex_skills::Skill>()?;
-            characters::validate_bindings(bindings, |owner, skill| {
-                anyhow::ensure!(
-                    skills.get(skill)?.recipe_for(owner).is_some(),
-                    "compound {skill} requires one recipe for {owner}"
-                );
+fn scenes(registry: &mut Registry) -> Result<()> {
+    catalogues! { registry;
+        fields: field::document::Definition => crate::library::FIELDS, "game::field::Field";
+        field_animations: field::document::script::Animation;
+        field_cameras: field::document::script::Camera;
+        field_overlays: field::document::script::Overlay;
+        field_models: field::document::Model => field::document::MODELS;
+        party_models: battle_model::document::PartyDefinition;
+        equipment_models: battle_model::document::WeaponDefinition;
+        battle_events: battle_event::document::Definition => battle_event::document::MAPPINGS;
+    }
+    documents! { registry;
+        battle_event_actors: battle_event::document::Actor as BattleEventActor =
+            documents(&["battle/events/actors"], Some("actor.jsonc"));
+    }
+    catalogues! { registry;
+        world_models: overworld::document::Model, "game::world::Model";
+        worlds: overworld::document::Definition;
+        locations: overworld::landmarks::Landmark as Location =>
+            overworld::document::LOCATIONS, "game::world::Location";
+    }
+    for (field, name, path) in [
+        ("world_actor", "WorldActor", overworld::document::ACTORS),
+        ("world_marker", "WorldMarker", overworld::document::MARKERS),
+    ] {
+        registry.bindings::<overworld::document::Model>(
+            field,
+            field,
+            name,
+            path,
+            Selectors::Forward,
+        )?;
+    }
+    let continents = &["world/sylvarant", "world/tethe-alla"];
+    documents! { registry;
+        continents: overworld::document::Continent as Continent = documents(continents, Some("continent.jsonc"))
+            .validate_links(|continent, path, _| continent.validate(path));
+        world_movement: overworld::MovementParameters = document("world/movement.jsonc")
+            .validate(overworld::MovementParameters::validate);
+        world_encounters: overworld::encounters::Definition = document("world/encounters.jsonc");
+        world_terrain: overworld::document::Terrain = documents(continents, Some("terrain.jsonc"));
+        world_alternate_terrain: overworld::document::Terrain = documents(continents, Some("alternate.jsonc"));
+    }
+    catalogues! { registry;
+        fonts: font::BitmapFont;
+        skits: skit::document::Definition => skit::document::BINDINGS, "game::skits::Skit";
+        portraits: portraits::Document => portraits::PATH, "game::portraits::Portrait";
+    }
+    Ok(())
+}
+
+fn menus(registry: &mut Registry) -> Result<()> {
+    // Character-local selector maps don't have a global numeric namespace.
+    documents! { registry;
+        title_bindings: ByCharacter<crate::titles::Entry> = document(crate::titles::Entry::BINDINGS)
+            .validate_links(|bindings, _, library| {
+                characters::validate_bindings(bindings, |owner, title| {
+                    characters::require_owner(library, owner, title, |row| &row.character)
+                })
+            });
+        costume_bindings: ByCharacter<costumes::Entry> = document(costumes::Entry::BINDINGS)
+            .validate_links(|bindings, _, library| {
+                characters::validate_bindings(bindings, |owner, costume| {
+                    characters::require_owner(library, owner, costume, |row| &row.character)
+                })
+            });
+        compound_ex_skill_bindings: ByCharacter<ex_skills::Skill> = document(ex_skills::Skill::BINDINGS)
+            .validate_links(|bindings, _, library| {
+                // A mod can replace an owner's learnable list independently of this recipe.
+                let skills = library.catalogue::<ex_skills::Skill>()?;
+                characters::validate_bindings(bindings, |owner, skill| {
+                    anyhow::ensure!(
+                        skills.get(skill)?.recipe_for(owner).is_some(),
+                        "compound {skill} requires one recipe for {owner}"
+                    );
+                    Ok(())
+                })
+            });
+        party_rules: crate::session::PartyRules = document(crate::session::PARTY_RULES);
+        ex_skill_configuration: ex_skills::Configuration = document(ex_skills::PATH);
+        cooking: cooking::Configuration = document(cooking::PATH);
+        foraging: menu_data::FieldForaging = document(crate::foraging::PATH);
+        strategy: crate::strategy::Document = document(crate::strategy::PATH);
+        world_map: menu_data::world_map::document::Document = document(menu_data::WORLD_MAP_PATH);
+        crafting: menu_data::crafting::document::Document = document(menu_data::CRAFTING_PATH);
+        menu_presentation: menu_data::document::Presentation = document(menu_data::PRESENTATION_PATH);
+    }
+    catalogues! { registry;
+        menu_screens: crate::menu_screen::Screen, "game::ui::Screen";
+    }
+    documents! { registry;
+        grade_shop: crate::grade::Shop = document(menu_data::GRADE_SHOP_PATH)
+            .validate(crate::grade::Shop::validate);
+        manual: menu_data::TrainingManual as TrainingManual = document(menu_data::MANUAL_PATH)
+            .validate(menu_data::TrainingManual::validate);
+        synopsis: menu_data::SynopsisData = document(menu_data::SYNOPSIS_PATH)
+            .validate(menu_data::SynopsisData::validate);
+        rename: menu_data::RenameData = document(menu_data::RENAME_PATH)
+            .validate(menu_data::RenameData::validate);
+        options: crate::options::Document = document(crate::options::PATH)
+            .validate(|options| options.validated_defaults().map(drop));
+        dialogue: font::DialogueArt = document("ui/dialogue.jsonc").validate(font::DialogueArt::validate);
+        title: crate::startup::Definition as TitleScreen = document(crate::startup::PATH)
+            .validate(crate::startup::Definition::validate)
+            .validate_links(crate::startup::Definition::validate_links);
+        boot: crate::startup::boot::Sequence as BootSequence = document(crate::startup::BOOT)
+            .validate(|sequence| sequence.duration().map(drop));
+        menu_audio: crate::startup::Cues = document("audio/menu.jsonc")
+            .validate_links(|cues, path, library| {
+                for cue in cues.cues.values() {
+                    sound::require_role_at(library, path, r#"$["cues"]"#, cue, sound::Role::Effect)?;
+                }
                 Ok(())
-            })
-        });
+            });
+        menu_art: crate::menu::MenuArt = document("ui/menu.jsonc").validate(crate::menu::MenuArt::validate_structure);
+        game_over: crate::game_over::Art = document(crate::game_over::document::PATH)
+            .validate(crate::game_over::Art::validate);
+        battle_ui: crate::battle_ui::Art<String> = document(crate::battle_ui::document::PATH);
+        credits: crate::credits::document::Definition = document(crate::credits::document::PATH);
+    }
+    Ok(())
+}
 
-    registry.fixed::<crate::session::PartyRules>("party_rules", crate::session::PARTY_RULES)?;
-    registry.fixed::<ex_skills::Configuration>("ex_skill_configuration", ex_skills::PATH)?;
-    registry.fixed::<cooking::Configuration>("cooking", cooking::PATH)?;
-    registry.fixed::<menu_data::FieldForaging>("foraging", crate::foraging::PATH)?;
-    registry.fixed::<crate::strategy::Document>("strategy", crate::strategy::PATH)?;
-    registry.fixed::<menu_data::world_map::document::Document>(
-        "world_map",
-        menu_data::WORLD_MAP_PATH,
-    )?;
-    registry
-        .fixed::<menu_data::crafting::document::Document>("crafting", menu_data::CRAFTING_PATH)?;
-    registry.fixed::<menu_data::document::Presentation>(
-        "menu_presentation",
-        menu_data::PRESENTATION_PATH,
-    )?;
-    registry.named_family::<crate::menu_screen::Screen>(
-        "menu_screens",
-        "MenuScreen",
-        &["game::ui::Screen"],
-        None,
-    )?;
-    registry
-        .fixed("grade_shop", menu_data::GRADE_SHOP_PATH)?
-        .validate(crate::grade::Shop::validate);
-    registry
-        .document("manual", menu_data::MANUAL_PATH, "assets::TrainingManual")?
-        .validate(menu_data::TrainingManual::validate);
-    registry
-        .fixed("synopsis", menu_data::SYNOPSIS_PATH)?
-        .validate(menu_data::SynopsisData::validate);
-    registry
-        .fixed("rename", menu_data::RENAME_PATH)?
-        .validate(menu_data::RenameData::validate);
-    registry
-        .fixed::<crate::options::Document>("options", crate::options::PATH)?
-        .validate(|options| options.validated_defaults().map(drop));
-    registry
-        .fixed("dialogue", "ui/dialogue.jsonc")?
-        .validate(font::DialogueArt::validate);
-    registry
-        .document("title", crate::startup::PATH, "assets::TitleScreen")?
-        .validate(crate::startup::Definition::validate)
-        .validate_links(crate::startup::Definition::validate_links);
-    registry
-        .document::<crate::startup::boot::Sequence>(
-            "boot",
-            crate::startup::BOOT,
-            "assets::BootSequence",
-        )?
-        .validate(|sequence| sequence.duration().map(|_| ()));
-    registry
-        .fixed::<crate::startup::Cues>("menu_audio", "audio/menu.jsonc")?
-        .validate_links(|cues, path, library| {
-            for sound in cues.cues.values() {
-                crate::sound::require_role_at(
-                    library,
-                    path,
-                    "$[\"cues\"]",
-                    sound,
-                    crate::sound::Role::Effect,
-                )?;
-            }
-            Ok(())
-        });
-    registry
-        .fixed("menu_art", "ui/menu.jsonc")?
-        .validate(crate::menu::MenuArt::validate_structure);
-    registry
-        .fixed("game_over", crate::game_over::document::PATH)?
-        .validate(crate::game_over::Art::validate);
-    registry
-        .fixed::<crate::battle_ui::Art<String>>("battle_ui", crate::battle_ui::document::PATH)?;
-    registry
-        .fixed::<crate::credits::document::Definition>("credits", crate::credits::document::PATH)?;
-    registry
-        .documents::<field::document::Scene>(
-            "field_scenes",
-            &[field::document::Definition::ROOT],
-            Some("scene.jsonc"),
-            "assets::FieldScene",
-        )?
-        .validate_links(|scene, _, library| {
-            if !scene.environment.is_empty() {
-                let settings = crate::resources::property(
-                    "$[\"settings\"]",
-                    library.document::<field::settings::Settings>(&scene.effects),
-                )?;
-                crate::resources::property(
-                    "$[\"environment\"]",
-                    scene.environment.clone().resolve(&settings.environment),
-                )?;
-            }
-            Ok(())
-        });
-    registry
-        .documents(
-            "physical_scenes",
-            &[field::document::Definition::ROOT],
-            Some("physical.jsonc"),
-            "assets::PhysicalScene",
-        )?
-        .validate(crate::physical_scene::Scene::validate_metadata);
-    registry.documents::<field::document::Actors>(
-        "field_actors",
-        &[field::document::Definition::ROOT],
-        Some("actors.jsonc"),
-        "assets::FieldActors",
-    )?;
-    registry.bindings::<field::document::Model>(
+fn field_assets(registry: &mut Registry) -> Result<()> {
+    use field::document::*;
+    let fields = &[Definition::ROOT];
+    documents! { registry;
+        field_scenes: Scene as FieldScene = documents(fields, Some("scene.jsonc"))
+            .validate_links(|scene, _, library| {
+                if !scene.environment.is_empty() {
+                    let settings = crate::resources::property(
+                        r#"$["settings"]"#,
+                        library.document::<field::settings::Settings>(&scene.effects),
+                    )?;
+                    crate::resources::property(
+                        r#"$["environment"]"#,
+                        scene.environment.clone().resolve(&settings.environment),
+                    )?;
+                }
+                Ok(())
+            });
+        physical_scenes: physical_scene::Scene as PhysicalScene = documents(fields, Some("physical.jsonc"))
+            .validate(physical_scene::Scene::validate_metadata);
+        field_actors: Actors = documents(fields, Some("actors.jsonc"));
+    }
+    registry.bindings::<Model>(
         "standalone_model",
         "standalone_model",
         "StandaloneModel",
-        field::document::STANDALONE_MODELS,
+        STANDALONE_MODELS,
         Selectors::Original,
     )?;
-    registry.fixed::<BTreeMap<String, field::document::ModelGroup>>(
-        "field_model_groups",
-        field::document::MODEL_GROUPS,
-    )?;
-    registry
-        .fixed::<BTreeMap<String, String>>("field_model_joints", field::document::JOINT_MAPPINGS)?;
-    registry.fixed::<field::document::AnimationMappings>(
-        "animation_bindings",
-        field::document::ANIMATIONS,
-    )?;
-    registry.fixed::<field::document::SharedBankBindings>(
-        "animation_targets",
-        field::document::ANIMATION_BINDINGS,
-    )?;
-    registry
-        .fixed::<field::document::CameraBindings>("camera_bindings", field::document::CAMERAS)?;
-    registry
-        .fixed("field_settings", field::settings::PATH)?
-        .validate(field::settings::Settings::validate);
-    registry.fixed::<BTreeMap<u16, skit::PortraitRecipe>>("portrait_tracks", portraits::TRACKS)?;
-
-    crate::sound::register(&mut registry)?;
-    registry.named_family::<crate::music::Definition>(
-        "music",
-        "Music",
-        &["game::audio::Music"],
-        Some(crate::field_audio::document::MUSIC),
-    )?;
-    registry.named_family::<crate::movie::Definition>(
-        "movies",
-        "Movie",
-        &["game::movies::Movie"],
-        Some(crate::movie::BINDINGS),
-    )?;
-    registry.named_family::<overworld::document::cinematics::Presentation>(
-        "world_cinematics",
-        "WorldCinematic",
-        &["game::world::Cinematic"],
-        Some(overworld::document::cinematics::BINDINGS),
-    )?;
-    let root = registry.root()?;
-    Ok((registry, root))
+    documents! { registry;
+        field_model_groups: BTreeMap<String, ModelGroup> = document(MODEL_GROUPS);
+        field_model_joints: BTreeMap<String, String> = document(JOINT_MAPPINGS);
+        animation_bindings: AnimationMappings = document(ANIMATIONS);
+        animation_targets: SharedBankBindings = document(ANIMATION_BINDINGS);
+        camera_bindings: CameraBindings = document(CAMERAS);
+        field_settings: field::settings::Settings = document(field::settings::PATH)
+            .validate(field::settings::Settings::validate);
+        portrait_tracks: BTreeMap<u16, skit::PortraitRecipe> = document(portraits::TRACKS);
+    }
+    sound::register(registry)?;
+    catalogues! { registry;
+        music: crate::music::Definition => crate::field_audio::document::MUSIC, "game::audio::Music";
+        movies: crate::movie::Definition => crate::movie::BINDINGS, "game::movies::Movie";
+        world_cinematics: overworld::document::cinematics::Presentation =>
+            overworld::document::cinematics::BINDINGS, "game::world::Cinematic";
+    }
+    Ok(())
 }

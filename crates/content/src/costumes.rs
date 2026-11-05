@@ -1,23 +1,18 @@
 //! One owned appearance shared by title selection and scene preparation.
 use crate::library::Library;
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 
-pub type Key = crate::resources::Key<Entry>;
+resource_paths!(Entry as Key; "costume", "costumes");
 
 impl crate::characters::CharacterBound for Entry {
     const BINDINGS: &'static str = "bindings/costumes.jsonc";
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub character: crate::characters::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle: Option<crate::battle_model::document::PartyKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<crate::field::document::ModelKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<crate::overworld::document::ModelKey>,
 }
 
@@ -50,10 +45,4 @@ impl Key {
         let (key, _) = self.appearance(library, |entry| entry.battle.is_some())?;
         Ok(key)
     }
-}
-
-impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "costume";
-    const ROOT: &'static str = "costumes";
-    const ENTRY: &'static str = "costume.jsonc";
 }

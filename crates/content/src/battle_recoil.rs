@@ -1,5 +1,5 @@
 //! Actor weight and guard recovery parameters.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub const PATH: &str = "battle/recoil.jsonc";
 
@@ -16,17 +16,7 @@ pub struct Table<C: Ord = crate::characters::Key> {
 }
 
 /// Automatic guard chance when a controller returns to idle.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, Default)]
 pub struct GuardRecovery {
     pub base_chance: u8,
     /// Maximum absolute random variation in percentage points.

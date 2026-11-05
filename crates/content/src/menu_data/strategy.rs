@@ -4,7 +4,7 @@ use crate::characters::Key;
 /// Stored preset names include localized defaults longer than the editor's seven cells.
 pub const STRATEGY_NAME_CHARACTERS: usize = 31;
 
-pub const STRATEGY_COUNTS: [usize; 3] = [9, 9, 7];
+pub use crate::strategy::STRATEGY_COUNTS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategyOption {
@@ -37,12 +37,7 @@ impl StrategyPreset {
 }
 
 fn valid_orders(members: &BTreeMap<Key, [u8; 3]>) -> bool {
-    members.values().all(|choices| {
-        choices
-            .iter()
-            .zip(STRATEGY_COUNTS)
-            .all(|(&choice, count)| usize::from(choice) < count)
-    })
+    members.values().all(crate::strategy::valid_choices)
 }
 
 #[cfg(test)]
@@ -69,7 +64,7 @@ pub struct StrategyData {
     pub groups: [Vec<StrategyOption>; 3],
     pub presets: [BTreeMap<Key, [u8; 3]>; 3],
     pub default_positions: BTreeMap<Key, u8>,
-    pub positions: [u8; 6],
+    pub positions: [u8; crate::strategy::PositionStrategy::ALL.len()],
 }
 
 impl StrategyData {
@@ -84,7 +79,7 @@ impl StrategyData {
                     .default_positions
                     .values()
                     .chain(&self.positions)
-                    .all(|v| *v < 3),
+                    .all(|&v| usize::from(v) < crate::strategy::Lane::ALL.len()),
             "invalid strategy definitions"
         );
         ensure!(

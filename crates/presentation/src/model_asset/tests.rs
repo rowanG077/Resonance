@@ -479,20 +479,24 @@ fn prepared_scene_is_available_in_its_birth_update() {
         MaterialSlot(0),
         Mesh3d::default(),
     ));
-    let data = Data::capture(&scene, parent, vec![vec![]]).unwrap();
-    scene.entity_mut(parent).insert(Model(Ok(Arc::new(data))));
+    let data = Arc::new(Data::capture(&scene, parent, vec![vec![]]).unwrap());
+    scene.entity_mut(parent).insert(Model(Ok(data.clone())));
     let scene = app
         .world_mut()
         .resource_mut::<Assets<WorldAsset>>()
         .add(WorldAsset::new(scene));
     let root = app.world_mut().spawn_empty().id();
-    app.world_mut()
+    let reserved = app
+        .world_mut()
         .run_system_once(move |mut commands: Commands| {
-            instantiate(&mut commands, root, scene.clone());
+            let live = instantiate(&mut commands, root, scene.clone(), data.clone());
+            let (_, mesh, _) = live.draws().next().unwrap();
+            mesh
         })
         .unwrap();
     let parent = app.world().get::<Children>(root).unwrap()[0];
     let mesh = app.world().get::<Children>(parent).unwrap()[0];
+    assert_eq!(mesh, reserved, "Bevy remapped a reserved draw entity");
     assert_eq!(
         app.world().get::<MaterialSlot>(mesh),
         Some(&MaterialSlot(0))

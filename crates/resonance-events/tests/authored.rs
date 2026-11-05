@@ -1,3 +1,6 @@
+#[path = "common/scene.rs"]
+pub mod scene;
+use scene::{Scene, bytecode, checkpoints, commands};
 #[path = "../../game/tests/common/menu_fixture.rs"]
 mod source;
 use resonance_content::{library::Library, session::SessionData, skit::document};
@@ -5,7 +8,7 @@ use resonance_events::{
     EventRuntime, GameWorld, Outcome, ResourceLibrary, authored::native_declarations,
 };
 use std::sync::Arc;
-use symphonia_script::{NativeCall, Program};
+use symphonia_script::Program;
 
 fn compile(source: &str) -> Arc<Program> {
     let mut sources = resonance_script_content::modules();
@@ -17,49 +20,69 @@ fn compile(source: &str) -> Arc<Program> {
     )
 }
 
+// Keep each case's imports explicit. The test scripts use the same game
+// modules and native declarations as the stock field scripts.
+fn compile_game(imports: &[&str], definitions: &str) -> Arc<Program> {
+    let uses: String = imports
+        .iter()
+        .map(|name| format!("use game::{name};\n"))
+        .collect();
+    compile(&format!("{uses}{definitions}"))
+}
+
+fn compile_task(imports: &[&str], body: &str) -> Arc<Program> {
+    compile_game(imports, &format!("pub task main() {{\n{body}\n}}"))
+}
+
+fn run_first_update(runtime: &mut EventRuntime, program: Arc<Program>) -> anyhow::Result<i32> {
+    let handle = runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    Ok(handle)
+}
+
 fn runtime() -> EventRuntime {
     runtime_with(ResourceLibrary::default())
 }
 
 fn runtime_with(resources: ResourceLibrary) -> EventRuntime {
     // A legacy event remains suspended while authored foreground work uses another slot.
-    let words = [
-        4,
-        0,
-        0,
-        0,
-        0,
-        0x3000,
-        0x4000,
-        5,
-        0x3000,
-        0x4000,
-        0x2000 | NativeCall::YieldCommand as u16,
-        0x20ff,
-    ];
-    let program = Arc::new(
-        Program::decode(
-            &words
-                .into_iter()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    );
+    let suspended = commands![YieldCommand(0, 5)];
+    let program = bytecode::decode(bytecode::scenario(&suspended, &[])).unwrap();
     let mut world = GameWorld::default();
     world.input_enabled = true;
     EventRuntime::with_state(program, Arc::new(resources), world, Default::default()).unwrap()
 }
 
+#[track_caller]
+fn start_main(program: Arc<Program>) -> EventRuntime {
+    let mut runtime = runtime();
+    runtime.start_authored(program, "test::main", &[]).unwrap();
+    runtime
+}
+
+fn control_actor(runtime: &mut EventRuntime, id: i32, position: [f32; 3]) {
+    runtime.world.controlled_actor = id;
+    runtime
+        .world
+        .insert_actor(id, resonance_events::Actor::new(1, position));
+}
+
+#[track_caller]
+fn first_dialogue(runtime: &EventRuntime) -> &resonance_events::dialogue::Dialogue {
+    runtime.world.dialogue.values().next().unwrap()
+}
+
 #[test]
 fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
-    let program = compile(
+    let program = compile_game(
+        &[
+            "field",
+            "text",
+            "story",
+            "characters::Character",
+            "items::Item",
+        ],
         r#"
-        use game::field;
-        use game::text;
-        use game::story;
-        use game::characters::Character;
-        use game::items::Item;
         asset Lloyd: Character = "characters/test-1";
         asset AppleGel: Item = "items/test-007";
         message found(who: text::Character, item: text::Item, count: i32) = "{who} found {count} {item}.";
@@ -84,8 +107,8 @@ fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
         ..Default::default()
     });
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
-    let notice = runtime.world.dialogue.values().next().unwrap();
+    runtime.after(1);
+    let notice = first_dialogue(&runtime);
     let text = notice
         .body
         .tokens
@@ -97,12 +120,9 @@ fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
         .collect::<String>();
     assert_eq!(text, "Lloyd found -2 Apple Gels.");
     assert!(!runtime.player_has_control());
-    assert!(!runtime.world.event_flags.contains(&42));
+    assert!(!runtime.flag(42));
     notice.operation.complete(None).unwrap();
-    for _ in 0..2 {
-        runtime.step().unwrap();
-    }
-    assert!(runtime.world.event_flags.contains(&42));
+    assert!(runtime.after(2).flag(42));
     assert!(runtime.player_has_control());
 
     let mut sources = resonance_script_content::modules();
@@ -118,10 +138,9 @@ fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
 
 #[test]
 fn compiled_field_branch_and_wait_share_the_existing_event_dispatcher() {
-    let program = compile(
+    let program = compile_game(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
         const CustomFlag: i32 = 65535;
         pub task main() {
             if (!story::flag(CustomFlag)) {
@@ -134,33 +153,17 @@ fn compiled_field_branch_and_wait_share_the_existing_event_dispatcher() {
         }
     "#,
     );
-    let mut runtime = runtime();
-    runtime
-        .start_authored(program.clone(), "test::main", &[])
-        .unwrap();
-    runtime.step().unwrap();
-    assert_eq!(
-        runtime
-            .world
-            .event_flags
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        [41, 43]
-    );
-    assert_eq!(runtime.active_instances(), 2);
-    runtime.step().unwrap();
-    assert!(!runtime.world.event_flags.contains(&u16::MAX));
-    runtime.step().unwrap();
-    assert!(runtime.world.event_flags.contains(&u16::MAX));
-    assert!(runtime.player_has_control());
-    assert!(!runtime.main_finished());
+    let mut runtime = start_main(program.clone());
+    checkpoints! { runtime;
+        after(1): runtime.flags() => [41, 43], runtime.active_instances() => 2;
+        after(1): !runtime.flag(u16::MAX);
+        after(1): runtime.flag(u16::MAX), runtime.player_has_control(), !runtime.main_finished();
+    }
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
-    assert!(runtime.player_has_control());
-    runtime.step().unwrap();
-    assert!(runtime.main_finished());
-    assert_eq!(runtime.active_instances(), 0);
+    checkpoints! { runtime;
+        after(1): runtime.player_has_control();
+        after(1): runtime.main_finished(), runtime.active_instances() => 0;
+    }
 }
 
 #[test]
@@ -221,10 +224,9 @@ fn authored_portraits_combine_imported_speech_named_blinks_and_manual_layers() -
         ..Default::default()
     });
     runtime.world.skit = Some(Default::default());
-    let program = compile(
+    let program = compile_game(
+        &["field", "portraits"],
         r#"
-        use game::field;
-        use game::portraits;
         asset Face: portraits::Portrait = "portraits/test/idle";
         pub task main() {
             let left = portraits::create(Face, 100.0, 100.0);
@@ -239,8 +241,7 @@ fn authored_portraits_combine_imported_speech_named_blinks_and_manual_layers() -
         }
     "#,
     );
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
+    run_first_update(&mut runtime, program)?;
     // The smile persists through the blink until talking releases the mouth.
     for (eye, mouth, other) in [(2, 3, 2), (2, 3, 1), (1, 3, 2), (1, 1, 1), (1, 2, 2)] {
         runtime.step()?;
@@ -255,11 +256,8 @@ fn authored_portraits_combine_imported_speech_named_blinks_and_manual_layers() -
 #[test]
 fn authored_story_flags_reject_ids_outside_save_storage() {
     for id in [-1, 65536] {
-        let program = compile(&format!(
-            "use game::story; pub task main() {{ story::set_flag({id}, true); }}"
-        ));
-        let mut runtime = runtime();
-        runtime.start_authored(program, "test::main", &[]).unwrap();
+        let program = compile_task(&["story"], &format!("story::set_flag({id}, true);"));
+        let mut runtime = start_main(program);
         assert!(format!("{:#}", runtime.step().unwrap_err()).contains("invalid story flag ID"));
     }
 }
@@ -267,10 +265,9 @@ fn authored_story_flags_reject_ids_outside_save_storage() {
 #[test]
 fn authored_utf8_notice_uses_real_dialogue_and_cancels_late_completion() {
     let mut runtime = runtime();
-    let program = compile(
+    let program = compile_game(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
         pub task main() {
             let child = spawn nested();
             await child;
@@ -287,59 +284,44 @@ fn authored_utf8_notice_uses_real_dialogue_and_cancels_late_completion() {
     "#,
     );
     let handle = runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
-    let notice = runtime.world.dialogue.values().next().unwrap();
+    runtime.after(1);
+    let notice = first_dialogue(&runtime);
     let operation = notice.operation.clone();
     let resonance_events::dialogue::TextToken::Text { text } = &notice.body.tokens[0] else {
         panic!("missing text")
     };
     assert_eq!(text, "Café — コレット");
     runtime.cancel_authored(handle).unwrap();
-    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
-    assert!(operation.complete(None).is_err());
-    assert!(runtime.world.dialogue.is_empty());
-    assert!(runtime.player_has_control());
-    runtime.step().unwrap();
-    assert!(!runtime.world.event_flags.contains(&42));
-    assert!(!runtime.world.event_flags.contains(&43));
-    assert!(!runtime.main_finished());
+    checkpoints! { runtime;
+        now: operation.progress().outcome => Some(Outcome::Cancelled),
+            operation.complete(None).is_err(), runtime.world.dialogue.is_empty(),
+            runtime.player_has_control();
+        after(1): !runtime.flag(42), !runtime.flag(43), !runtime.main_finished();
+    }
 }
 
 #[test]
 fn dialogue_completion_resumes_the_authored_caller_without_an_extra_service_wait() {
     let mut runtime = runtime();
-    let program = compile(
+    let program = compile_task(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
-        pub task main() {
-            await field::notice("Ready.");
-            story::set_flag(42, true);
-        }
+        await field::notice("Ready.");
+        story::set_flag(42, true);
     "#,
     );
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
-    runtime
-        .world
-        .dialogue
-        .values()
-        .next()
-        .unwrap()
-        .operation
-        .complete(None)
-        .unwrap();
-    runtime.step().unwrap();
-    assert!(runtime.world.event_flags.contains(&42));
+    runtime.after(1);
+    first_dialogue(&runtime).operation.complete(None).unwrap();
+    assert!(runtime.after(1).flag(42));
     assert!(runtime.player_has_control());
 }
 
 #[test]
 fn concurrent_children_join_fixed_results_in_the_existing_stable_slot_order() {
-    let program = compile(
+    let program = compile_game(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
         struct Pair { x: i32, y: i32 }
         pub task main() {
             let slow = spawn work(2ticks, 10);
@@ -354,25 +336,21 @@ fn concurrent_children_join_fixed_results_in_the_existing_stable_slot_order() {
         }
     "#,
     );
-    let mut runtime = runtime();
-    runtime.start_authored(program, "test::main", &[]).unwrap();
+    let mut runtime = start_main(program);
     for active in [4, 3, 2] {
-        runtime.step().unwrap();
-        assert_eq!(runtime.active_instances(), active);
-        assert!(!runtime.world.event_flags.contains(&42));
+        assert_eq!(runtime.after(1).active_instances(), active);
+        assert!(!runtime.flag(42));
     }
-    runtime.step().unwrap();
-    assert!(runtime.world.event_flags.contains(&42));
+    assert!(runtime.after(1).flag(42));
     assert!(runtime.player_has_control());
     assert_eq!(runtime.active_instances(), 1);
 }
 
 #[test]
 fn parent_completion_cancels_queued_and_running_unjoined_children() {
-    let program = compile(
+    let program = compile_game(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
         pub task main() { spawn prompt(); }
         pub task delayed() { spawn prompt(); await field::next_update(); }
         task prompt() {
@@ -382,40 +360,27 @@ fn parent_completion_cancels_queued_and_running_unjoined_children() {
         }
     "#,
     );
-    let mut runtime = runtime();
-    runtime
-        .start_authored(program.clone(), "test::main", &[])
-        .unwrap();
-    runtime.step().unwrap();
-    assert!(!runtime.world.event_flags.contains(&41));
+    let mut runtime = start_main(program.clone());
+    assert!(!runtime.after(1).flag(41));
     assert!(runtime.player_has_control());
     runtime
         .start_authored(program, "test::delayed", &[])
         .unwrap();
-    runtime.step().unwrap();
-    let operation = runtime
-        .world
-        .dialogue
-        .values()
-        .next()
-        .unwrap()
-        .operation
-        .clone();
-    assert!(runtime.world.event_flags.contains(&41));
-    runtime.step().unwrap();
-    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
-    assert!(!runtime.world.event_flags.contains(&42));
-    assert!(runtime.world.dialogue.is_empty());
-    assert!(runtime.player_has_control());
-    assert_eq!(runtime.active_instances(), 1);
+    runtime.after(1);
+    let operation = first_dialogue(&runtime).operation.clone();
+    checkpoints! { runtime;
+        now: runtime.flag(41);
+        after(1): operation.progress().outcome => Some(Outcome::Cancelled), !runtime.flag(42),
+            runtime.world.dialogue.is_empty(), runtime.player_has_control(),
+            runtime.active_instances() => 1;
+    }
 }
 
 #[test]
 fn a_child_fault_retires_its_parent_and_sibling_operations() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
         asset Map: field::Field = "fields/test";
         pub task main(travel: bool) {
             let sibling = spawn prompt();
@@ -451,26 +416,16 @@ fn a_child_fault_retires_its_parent_and_sibling_operations() -> anyhow::Result<(
             }],
             ..Default::default()
         });
-        runtime.world.controlled_actor = 1;
-        runtime
-            .world
-            .insert_actor(1, resonance_events::Actor::new(1, [0.; 3]));
+        control_actor(&mut runtime, 1, [0.; 3]);
         runtime.start_authored(program.clone(), "test::main", &[travel.into()])?;
-        runtime.step().unwrap();
-        let operation = runtime
-            .world
-            .dialogue
-            .values()
-            .next()
-            .unwrap()
-            .operation
-            .clone();
+        runtime.after(1);
+        let operation = first_dialogue(&runtime).operation.clone();
         let error = runtime.step().unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
         assert!(operation.complete(None).is_err());
         assert!(runtime.world.dialogue.is_empty());
-        assert!(!runtime.world.event_flags.contains(&42));
+        assert!(!runtime.flag(42));
         assert_eq!(runtime.active_instances(), 1);
     }
     Ok(())
@@ -488,9 +443,8 @@ fn joining_consumes_the_child_handle() {
         task done() {}
     "#,
     );
-    let mut runtime = runtime();
-    runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
+    let mut runtime = start_main(program);
+    runtime.after(1);
     let error = runtime.step().unwrap_err();
     assert!(format!("{error:#}").contains("already joined"));
     assert_eq!(runtime.active_instances(), 1);
@@ -513,7 +467,7 @@ fn authored_state_survives_field_retirement_without_retaining_a_vm() {
 
     let (mut world, memory) = first.persistent_state().unwrap().into_world();
     world.input_enabled = true;
-    let legacy = Arc::new(Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap());
+    let legacy = bytecode::decode(bytecode::scenario(&[0x20ff], &[])).unwrap();
     let mut second =
         EventRuntime::with_state(legacy, Arc::new(ResourceLibrary::default()), world, memory)
             .unwrap();
@@ -529,30 +483,24 @@ fn authored_state_survives_field_retirement_without_retaining_a_vm() {
 
 #[test]
 fn suspended_actor_handles_cannot_interact_with_a_replacement() {
-    let program = compile(
+    let program = compile_task(
+        &["actors", "field"],
         r#"
-        use game::actors;
-        use game::field;
-        pub task main() {
-            let actor = actors::controlled();
-            await field::wait_ticks(1ticks);
-            await actors::interact(actor);
-        }
+        let actor = actors::controlled();
+        await field::wait_ticks(1ticks);
+        await actors::interact(actor);
     "#,
     );
     let mut runtime = runtime();
-    runtime.world.controlled_actor = 1;
-    runtime
-        .world
-        .insert_actor(1, resonance_events::Actor::new(1, [0.; 3]));
+    control_actor(&mut runtime, 1, [0.; 3]);
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
+    runtime.after(1);
     runtime
         .world
         .insert_actor(1, resonance_events::Actor::new(1, [10.; 3]));
     let error = format!("{:#}", runtime.step().unwrap_err());
     assert!(error.contains("actor handle is stale"), "{error}");
-    assert!(runtime.world.actors[&1].visible);
+    assert!(runtime.actor(1).visible);
 }
 
 #[test]
@@ -576,8 +524,7 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         )
     })
     .unwrap();
-    let data =
-        resonance_content::session::SessionData::load(&source::files(&library).unwrap()).unwrap();
+    let data = SessionData::load(&source::files(&library).unwrap()).unwrap();
     let party = resonance_events::party::Party::new(&data, Default::default()).unwrap();
     let mut runtime = runtime_with(ResourceLibrary {
         library: Some(library),
@@ -602,12 +549,12 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
     let task = runtime
         .start_authored(program.clone(), "test::unlock", &[0.into()])
         .unwrap();
-    runtime.step().unwrap();
+    runtime.after(1);
     runtime.cancel_authored(task).unwrap();
     assert!(runtime.world.dialogue.is_empty());
     assert!(runtime.world.choices.is_empty());
     assert!(runtime.player_has_control());
-    assert!(!runtime.world.event_flags.contains(&851));
+    assert!(!runtime.flag(851));
 
     use resonance_events::dialogue::ChoiceExit::{Cancel, Confirm, Timeout};
     // Choice stores zero-based message lines: Yes is line 1, No is line 2.
@@ -628,29 +575,21 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         runtime
             .start_authored(program.clone(), "test::unlock", &[0.into()])
             .unwrap();
-        runtime.step().unwrap();
+        runtime.after(1);
         let choice = runtime.world.choices.get_mut(&0).unwrap();
         choice.selection.lines_mut().unwrap().selected_line = line;
         choice.finish(reason).unwrap();
-        runtime.world.dialogue[&0].operation.complete(None).unwrap();
-        runtime.step().unwrap();
+        runtime.dialogue().operation.complete(None).unwrap();
+        runtime.after(1);
         if gems == 0 {
             assert!(!runtime.player_has_control());
-            runtime.world.dialogue[&0].operation.complete(None).unwrap();
-            runtime.step().unwrap();
+            runtime.dialogue().operation.complete(None).unwrap();
+            runtime.after(1);
         }
         assert!(runtime.player_has_control());
-        assert_eq!(runtime.world.event_flags.contains(&851), unlocked);
+        assert_eq!(runtime.flag(851), unlocked);
         assert_eq!(
-            runtime
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .items
-                .get(&gem)
-                .copied()
-                .unwrap_or(0),
+            runtime.party().items.get(&gem).copied().unwrap_or(0),
             gems - u8::from(unlocked)
         );
     }
@@ -680,38 +619,33 @@ fn party_runtime(library: Library, data: SessionData) -> anyhow::Result<EventRun
 
 #[test]
 fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
-    let program = compile(
+    let program = compile_task(
+        &["actors", "field", "camera", "story"],
         r#"
-        use game::actors;
-        use game::field;
-        use game::camera;
-        use game::story;
-        pub task main() {
-            camera::set_target_actor(actors::controlled());
-            await camera::wait();
-            camera::set_target_offset(0, 6, 9);
-            camera::set_orbit(320, 15, 700);
-            camera::set_bound(camera::Bound::PositionMinX, -450);
-            camera::set_flag(camera::Flag::AnchorToActor, true);
-            camera::set(camera::Property::FovHundredths, 3201);
-            let previous = camera::set(camera::Property::FovHundredths, 3250);
-            camera::set_fog(true, 400, 900, 12, 34, 56);
-            await camera::wait();
-            story::set_flag(43, previous == 3201 && camera::get(camera::Property::FovHundredths) == 3250
-                && camera::flag(camera::Flag::Follow)
-                && camera::measure(camera::Measurement::Distance) == 700);
-            camera::set(camera::Property::TargetRate, 8);
-            camera::set_bound(camera::Bound::TargetMinX, 84);
-            await camera::wait();
-            story::set_flag(44, true);
-            camera::set(camera::Property::PositionRate, 16);
-            camera::set_orbit(320, 15, 710);
-            await field::wait_ticks(4ticks);
-            let midway = camera::measure(camera::Measurement::Distance);
-            story::set_flag(46, midway > 700 && midway < 710);
-            await camera::wait();
-            story::set_flag(45, true);
-        }
+        camera::set_target_actor(actors::controlled());
+        await camera::wait();
+        camera::set_target_offset(0, 6, 9);
+        camera::set_orbit(320, 15, 700);
+        camera::set_bound(camera::Bound::PositionMinX, -450);
+        camera::set_flag(camera::Flag::AnchorToActor, true);
+        camera::set(camera::Property::FovHundredths, 3201);
+        let previous = camera::set(camera::Property::FovHundredths, 3250);
+        camera::set_fog(true, 400, 900, 12, 34, 56);
+        await camera::wait();
+        story::set_flag(43, previous == 3201 && camera::get(camera::Property::FovHundredths) == 3250
+            && camera::flag(camera::Flag::Follow)
+            && camera::measure(camera::Measurement::Distance) == 700);
+        camera::set(camera::Property::TargetRate, 8);
+        camera::set_bound(camera::Bound::TargetMinX, 84);
+        await camera::wait();
+        story::set_flag(44, true);
+        camera::set(camera::Property::PositionRate, 16);
+        camera::set_orbit(320, 15, 710);
+        await field::wait_ticks(4ticks);
+        let midway = camera::measure(camera::Measurement::Distance);
+        story::set_flag(46, midway > 700 && midway < 710);
+        await camera::wait();
+        story::set_flag(45, true);
     "#,
     );
     let mut runtime = runtime();
@@ -721,66 +655,51 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     let mut entry = resonance_events::camera::EntryCamera::following(12);
     entry.camera.fov_degrees = 40.;
     rig.entry = Some(entry);
-    runtime.world.controlled_actor = 37;
-    runtime
-        .world
-        .insert_actor(37, resonance_events::Actor::new(1, [4., -5., 20.]));
+    control_actor(&mut runtime, 37, [4., -5., 20.]);
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
-    runtime.step().unwrap();
+    runtime.after(2);
     // The target command alone must take control, before the orbit is set.
-    assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 4.);
-    runtime.step().unwrap();
-    runtime.step().unwrap();
-    let rig = runtime.world.field_camera.as_ref().unwrap();
+    assert_eq!(runtime.camera().target[0], 4.);
+    runtime.after(2);
+    let rig = runtime.camera();
     let camera = rig.current();
     let staged = &rig.entry.as_ref().unwrap().camera;
-    assert_eq!(staged.actor, 12);
-    assert_eq!(staged.fov_degrees, 40.);
-    assert_eq!(camera.fov_degrees, 32.5);
-    assert_eq!(camera.actor, 37);
-    assert_eq!(camera.offset, [0., 6., 9.]);
-    assert_eq!(camera.position_bounds[0][0], -450.);
-    assert_eq!(camera.fog.as_ref().unwrap().color, [12, 34, 56]);
-    assert!(!runtime.world.event_flags.contains(&43));
-    runtime.step().unwrap();
-    assert!(!runtime.world.event_flags.contains(&43));
-    runtime.step().unwrap();
-    assert!(runtime.world.field_camera.as_ref().unwrap().settled());
-    assert!(!runtime.world.event_flags.contains(&43));
-    runtime.step().unwrap();
-    assert!(runtime.world.event_flags.contains(&43));
-    runtime.step().unwrap();
+    checkpoints! { runtime;
+        now: staged.actor => 12, staged.fov_degrees => 40., camera.fov_degrees => 32.5,
+            camera.actor => 37, camera.offset => [0., 6., 9.],
+            camera.position_bounds[0][0] => -450.,
+            camera.fog.as_ref().unwrap().color => [12, 34, 56], !runtime.flag(43);
+        after(1): !runtime.flag(43);
+        after(1): runtime.camera().settled(), !runtime.flag(43);
+        after(1): runtime.flag(43);
+    }
+    runtime.after(1);
     // Increasing the target's lower bound eases from 4 toward 84 at rate 8.
-    assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 14.);
-    assert!(!runtime.world.event_flags.contains(&44));
+    assert_eq!(runtime.camera().target[0], 14.);
+    assert!(!runtime.flag(44));
     let mut at_resume = |flag| {
-        for _ in 0..80 {
-            runtime.step().unwrap();
-            if runtime.world.event_flags.contains(&flag) {
-                let rig = runtime.world.field_camera.as_ref().unwrap();
-                return (rig.target[0], rig.distance);
-            }
-        }
-        panic!("camera never resumed at flag {flag}");
+        runtime.until(80, |scene| scene.flag(flag));
+        assert!(runtime.flag(flag), "camera never resumed at flag {flag}");
+        let rig = runtime.camera();
+        (rig.target[0], rig.distance)
     };
     assert_eq!(at_resume(44).0, 84.);
     // The radius changes by less than one unit per update from the very start.
     assert!(at_resume(45).1 > 709.);
-    assert!(runtime.world.event_flags.contains(&46));
+    assert!(runtime.flag(46));
 }
 
 #[test]
 fn typed_levels_do_not_interpret_negative_targets_as_party_averages() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["party"],
         r#"
-        use game::party;
         asset Other: game::characters::Character = "characters/test-2";
         pub task main() {
             party::raise_level(party::leader(), 2);
             if party::add_member(Other) { party::raise_level(Other, -1); }
         }
-        "#,
+    "#,
     );
     let (_root, mut runtime) = basic_party_runtime()?;
     runtime.start_authored(program, "test::main", &[])?;
@@ -794,10 +713,9 @@ fn typed_levels_do_not_interpret_negative_targets_as_party_averages() -> anyhow:
 
 #[test]
 fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["party", "story"],
         r#"
-        use game::party;
-        use game::story;
         asset Other: game::characters::Character = "characters/test-2";
         pub task main() {
             let hero = party::leader();
@@ -809,9 +727,8 @@ fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
     "#,
     );
     let (_root, mut runtime) = basic_party_runtime()?;
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
-    assert!(runtime.world.event_flags.contains(&1));
+    run_first_update(&mut runtime, program)?;
+    assert!(runtime.flag(1));
     assert_eq!(
         runtime.world.party.unwrap().formation,
         [source::character(2)]
@@ -821,12 +738,14 @@ fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
 
 #[test]
 fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &[
+            "party",
+            "story",
+            "party::EquipmentSlot",
+            "party::EquippedItem",
+        ],
         r#"
-        use game::party;
-        use game::story;
-        use game::party::EquipmentSlot;
-        use game::party::EquippedItem;
         asset Hero: game::characters::Character = "characters/test-1";
         asset Sword: game::items::Item = "items/test-001";
         asset Slash: game::artes::Arte = "battle/artes/test-001";
@@ -882,20 +801,17 @@ fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Resul
     let data = SessionData::load(source::files(&library)?.as_ref())?;
     let mut runtime = party_runtime(library, data)?;
     runtime.world.party.as_mut().unwrap().gald = 10;
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
+    run_first_update(&mut runtime, program)?;
     assert_eq!(runtime.world.event_flags, (1..=6).collect());
-    assert_eq!(runtime.world.party.as_ref().unwrap().spent_gald, 10);
+    assert_eq!(runtime.party().spent_gald, 10);
     Ok(())
 }
 
 #[test]
 fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["party", "story", "party::EquipmentSlot"],
         r#"
-        use game::party;
-        use game::story;
-        use game::party::EquipmentSlot;
         asset Hero: game::characters::Character = "characters/test-1";
         asset Other: game::characters::Character = "characters/test-2";
         asset Sword: game::items::Item = "items/test-001";
@@ -915,7 +831,7 @@ fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<(
             story::set_flag(9, party::item_count(Sword) == limit && party::item_count(Blade) == 0
                 && party::item_count(Gel) == 4);
         }
-        "#,
+    "#,
     );
     let (_root, library) = source::library_with(|root| {
         source::write(
@@ -937,20 +853,21 @@ fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<(
     })?;
     let data = SessionData::load(source::files(&library)?.as_ref())?;
     let mut runtime = party_runtime(library, data)?;
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
+    run_first_update(&mut runtime, program)?;
     assert_eq!(runtime.world.event_flags, (1..=9).collect());
     Ok(())
 }
 
 #[test]
 fn authored_equipment_round_trips_the_narikiri_slot() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &[
+            "party",
+            "story",
+            "party::EquipmentSlot",
+            "party::EquippedItem",
+        ],
         r#"
-        use game::party;
-        use game::story;
-        use game::party::EquipmentSlot;
-        use game::party::EquippedItem;
         asset Hero: game::characters::Character = "characters/test-1";
         asset Doll: game::items::Item = "items/test-004";
         pub task main() {
@@ -965,7 +882,7 @@ fn authored_equipment_round_trips_the_narikiri_slot() -> anyhow::Result<()> {
                 EquippedItem::Empty => { story::set_flag(1, party::item_count(Doll) == 1); },
             }
         }
-        "#,
+    "#,
     );
     let (_root, library) = source::library_with(|_| Ok(()))?;
     let mut data = SessionData::load(source::files(&library)?.as_ref())?;
@@ -984,58 +901,48 @@ fn authored_equipment_round_trips_the_narikiri_slot() -> anyhow::Result<()> {
     }))?);
     data.initial.items.insert(doll.clone(), 1);
     let mut runtime = party_runtime(library, data)?;
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
-    assert!(runtime.world.event_flags.contains(&1));
-    let party = runtime.world.party.as_ref().unwrap();
+    run_first_update(&mut runtime, program)?;
+    assert!(runtime.flag(1));
+    let party = runtime.party();
     assert!(party.stored_dolls.contains_key(&doll));
     Ok(())
 }
 
 #[test]
 fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
-    let program = compile(
+    let program = compile_task(
+        &["actors", "actors::Pace", "actors::Emote", "field"],
         r#"
-        use game::actors;
-        use game::actors::Pace;
-        use game::actors::Emote;
-        use game::field;
-        pub task main() {
-            let actor = actors::controlled();
-            actors::set_position(actor, 10, 4, 0);
-            actors::move_to(actor, 12, 4, 40, Pace::Duration(4ticks));
-            actors::automatic_animation(actor, 0ticks);
-            while actors::is_moving(actor) {
-                await field::next_update();
-            }
-            actors::move_to(actor, 13, 5, 0, Pace::Speed(1));
-            while actors::is_moving(actor) {
-                await field::next_update();
-            }
-            actors::face(actor, -90);
-            if actors::heading(actor) == 270 {
-                actors::emote(actor, Emote::Question, 12ticks);
-            }
+        let actor = actors::controlled();
+        actors::set_position(actor, 10, 4, 0);
+        actors::move_to(actor, 12, 4, 40, Pace::Duration(4ticks));
+        actors::automatic_animation(actor, 0ticks);
+        while actors::is_moving(actor) {
+            await field::next_update();
         }
-        "#,
+        actors::move_to(actor, 13, 5, 0, Pace::Speed(1));
+        while actors::is_moving(actor) {
+            await field::next_update();
+        }
+        actors::face(actor, -90);
+        if actors::heading(actor) == 270 {
+            actors::emote(actor, Emote::Question, 12ticks);
+        }
+    "#,
     );
     let mut runtime = runtime();
-    runtime.world.controlled_actor = 71;
-    runtime
-        .world
-        .insert_actor(71, resonance_events::Actor::new(1, [0.; 3]));
+    control_actor(&mut runtime, 71, [0.; 3]);
     runtime.start_authored(program, "test::main", &[]).unwrap();
     // Grounded movement ignores destination Z and still covers the last half unit.
     for x in [10., 10.5, 11., 11.5, 12.] {
-        runtime.step().unwrap();
-        assert_eq!(runtime.world.actors[&71].position, [x, 4., 0.]);
+        assert_eq!(runtime.after(1).actor(71).position, [x, 4., 0.]);
         assert!(runtime.world.emotes.is_empty());
     }
     // A diagonal speed step leaves a fraction of a unit on both axes.
-    runtime.step().unwrap();
-    assert!((12.7..12.71).contains(&runtime.world.actors[&71].position[0]));
-    runtime.step().unwrap();
-    assert_eq!(runtime.world.actors[&71].position, [13., 5., 0.]);
+    checkpoints! { runtime;
+        after(1): (12.7..12.71).contains(&runtime.actor(71).position[0]);
+        after(1): runtime.actor(71).position => [13., 5., 0.];
+    }
     let emote = &runtime.world.emotes[&0];
     assert_eq!((emote.actor, emote.duration), (71, Some(12)));
     assert_eq!(emote.kind, resonance_events::emote::Kind::Question);
@@ -1043,40 +950,33 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
 
 #[test]
 fn timed_motion_finishes_even_when_one_step_rounds_to_zero() {
-    let program = compile(
+    let program = compile_task(
+        &["actors", "field"],
         r#"
-        use game::actors;
-        use game::field;
-        pub task main() {
-            let actor = actors::controlled();
-            actors::move_to(actor, 8193, 0, 0, actors::Pace::Duration(2048ticks));
-            while actors::is_moving(actor) { await field::next_update(); }
-        }
-        "#,
+        let actor = actors::controlled();
+        actors::move_to(actor, 8193, 0, 0, actors::Pace::Duration(2048ticks));
+        while actors::is_moving(actor) { await field::next_update(); }
+    "#,
     );
     let mut runtime = runtime();
-    runtime.world.controlled_actor = 1;
-    runtime
-        .world
-        .insert_actor(1, resonance_events::Actor::new(1, [8192., 0., 0.]));
+    control_actor(&mut runtime, 1, [8192., 0., 0.]);
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
+    runtime.after(1);
     for _ in 0..2048 {
-        assert!(runtime.world.actors[&1].motion.is_some());
-        runtime.step().unwrap();
+        assert!(runtime.actor(1).motion.is_some());
+        runtime.after(1);
     }
-    assert_eq!(runtime.world.actors[&1].position[0], 8193.);
-    assert!(runtime.world.actors[&1].motion.is_none());
+    assert_eq!(runtime.actor(1).position[0], 8193.);
+    assert!(runtime.actor(1).motion.is_none());
 }
 
 #[test]
 fn field_choice_returns_the_selected_line_or_zero_after_the_window_closes() {
     use resonance_events::dialogue::{ChoiceExit, TextToken};
 
-    let program = compile(
+    let program = compile_game(
+        &["field", "story"],
         r#"
-        use game::field;
-        use game::story;
         message fare(cost: i32) = "Pay {cost} gald?\nYes\nNo";
         pub task main() {
             let line = await field::choose(fare(50), 2, 3);
@@ -1085,13 +985,10 @@ fn field_choice_returns_the_selected_line_or_zero_after_the_window_closes() {
     "#,
     );
     for (reason, flag) in [(ChoiceExit::Confirm, 43), (ChoiceExit::Cancel, 40)] {
-        let mut runtime = runtime();
-        runtime
-            .start_authored(program.clone(), "test::main", &[])
-            .unwrap();
-        runtime.step().unwrap();
+        let mut runtime = start_main(program.clone());
+        runtime.after(1);
         assert!(matches!(
-            &runtime.world.dialogue[&0].body.tokens[..],
+            &runtime.dialogue().body.tokens[..],
             [TextToken::Text { text }] if text == "Pay 50 gald?\nYes\nNo"
         ));
         let choice = runtime.world.choices.get_mut(&0).unwrap();
@@ -1102,12 +999,10 @@ fn field_choice_returns_the_selected_line_or_zero_after_the_window_closes() {
         );
         lines.selected_line = 2;
         choice.finish(reason).unwrap();
-        runtime.step().unwrap();
-        assert!(!runtime.player_has_control());
-        assert!(!runtime.world.event_flags.contains(&flag));
-        runtime.world.dialogue[&0].operation.complete(None).unwrap();
-        runtime.step().unwrap();
-        assert!(runtime.world.event_flags.contains(&flag));
+        assert!(!runtime.after(1).player_has_control());
+        assert!(!runtime.flag(flag));
+        runtime.dialogue().operation.complete(None).unwrap();
+        assert!(runtime.after(1).flag(flag));
         assert!(runtime.world.choices.is_empty());
         assert!(runtime.world.dialogue.is_empty());
         assert!(runtime.player_has_control());
@@ -1122,11 +1017,11 @@ fn field_choice_rejects_invalid_input_before_opening_a_window() {
         (r"Yes\nNo", 1, 3, "invalid choice line range"),
         ("Prompt\u{c}Yes\\nNo", 1, 2, "choices require a single page"),
     ] {
-        let program = compile(&format!(
-            r#"use game::field; pub task main() {{ let line = await field::choose("{body}", {first}, {last}); }}"#
-        ));
-        let mut runtime = runtime();
-        runtime.start_authored(program, "test::main", &[]).unwrap();
+        let program = compile_task(
+            &["field"],
+            &format!(r#"let line = await field::choose("{body}", {first}, {last});"#),
+        );
+        let mut runtime = start_main(program);
         assert!(format!("{:#}", runtime.step().unwrap_err()).contains(error));
         assert!(runtime.world.choices.is_empty());
         assert!(runtime.world.dialogue.is_empty());
@@ -1158,10 +1053,9 @@ fn scene_runtime() -> anyhow::Result<(tempfile::TempDir, EventRuntime)> {
 
 #[test]
 fn sibling_tasks_cannot_start_a_skit_and_battle_in_the_same_update() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["battle", "skits"],
         r#"
-        use game::battle;
-        use game::skits;
         asset Scene: skits::Skit = "skits/test";
         asset Foes: battle::Formation = "battle/formations/test";
         asset Arena: battle::Arena = "battle/arenas/test";
@@ -1203,12 +1097,9 @@ fn sibling_tasks_cannot_start_a_skit_and_battle_in_the_same_update() -> anyhow::
 
 #[test]
 fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["clock", "field", "skits", "story"],
         r#"
-        use game::clock;
-        use game::field;
-        use game::skits;
-        use game::story;
         asset Scene: skits::Skit = "skits/test";
         pub task main() {
             clock::reset_field_ticks();
@@ -1238,19 +1129,10 @@ fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
         .unwrap()
         .viewed_skits
         .insert(key.clone());
-    let handle = runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
+    let handle = run_first_update(&mut runtime, program)?;
     runtime.step()?;
     assert_eq!(runtime.world.event_flags, [1].into());
-    assert!(
-        runtime
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .travel
-            .skit_prompts_disabled
-    );
+    assert!(runtime.party().travel.skit_prompts_disabled);
     let preview = runtime.world.skit_request.take().unwrap();
     assert_eq!(preview.key, key);
     assert!(preview.preview && preview.skippable);
@@ -1268,22 +1150,24 @@ fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
         Some(Outcome::Cancelled)
     );
     runtime.step()?;
-    assert!(!runtime.world.event_flags.contains(&2));
+    assert!(!runtime.flag(2));
     Ok(())
 }
 
 #[test]
 fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Result<()> {
     use resonance_events::{AudioCommand, MusicCommand, NamedAudioCommand};
-    let program = compile(
+    let program = compile_game(
+        &[
+            "audio",
+            "audio::MusicControl",
+            "effects",
+            "effects::Transition",
+            "environment",
+            "field",
+            "story",
+        ],
         r#"
-        use game::audio;
-        use game::audio::MusicControl;
-        use game::effects;
-        use game::effects::Transition;
-        use game::environment;
-        use game::field;
-        use game::story;
         asset Map: field::Field = "fields/test";
         asset Chime: audio::Sound = "audio/sounds/chime";
         task delayed() {
@@ -1318,8 +1202,7 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
         ..Default::default()
     });
     runtime.world.texture_animation_enabled = true;
-    let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
-    runtime.step()?;
+    let handle = run_first_update(&mut runtime, program.clone())?;
     let world = &runtime.world;
     assert!(!world.texture_animation_enabled);
     assert_eq!(world.texture_animation_tick, 0);
@@ -1352,8 +1235,7 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
     runtime.cancel_authored(handle)?;
     assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
     assert!(runtime.world.field_transition.is_none());
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
+    run_first_update(&mut runtime, program)?;
     let retry = runtime.world.field_transition.as_ref().unwrap();
     assert!(retry.operation.is_pending());
     assert_ne!(retry.operation.id(), operation.id());
@@ -1362,9 +1244,9 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
 
 #[test]
 fn released_field_transfer_reclaims_only_available_control_until_cancelled() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["field"],
         r#"
-        use game::field;
         asset Map: field::Field = "fields/test";
         pub task main() {
             field::release_control();
@@ -1379,25 +1261,21 @@ fn released_field_transfer_reclaims_only_available_control_until_cancelled() -> 
         library: Some(library),
         ..Default::default()
     });
-    let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
-    runtime.step()?;
+    let transfer = |runtime: &EventRuntime| {
+        let request = runtime.world.field_transition.as_ref().unwrap();
+        request.operation.clone()
+    };
+    let handle = run_first_update(&mut runtime, program.clone())?;
     assert!(runtime.player_has_control());
     runtime.step()?;
     assert!(!runtime.player_has_control());
-    let operation = runtime
-        .world
-        .field_transition
-        .as_ref()
-        .unwrap()
-        .operation
-        .clone();
+    let operation = transfer(&runtime);
     runtime.cancel_authored(handle)?;
     assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
     assert!(runtime.world.field_transition.is_none());
     assert!(runtime.player_has_control());
 
-    runtime.start_authored(program.clone(), "test::main", &[])?;
-    runtime.step()?;
+    run_first_update(&mut runtime, program.clone())?;
     let other = runtime.start_authored(program, "test::other", &[])?;
     for _ in 0..8 {
         runtime.step()?;
@@ -1408,34 +1286,18 @@ fn released_field_transfer_reclaims_only_available_control_until_cancelled() -> 
         assert!(runtime.world.field_transition.is_none());
     }
     assert!(!runtime.is_active(other));
-    let operation = runtime
-        .world
-        .field_transition
-        .as_ref()
-        .unwrap()
-        .operation
-        .clone();
+    let operation = transfer(&runtime);
     assert!(!runtime.player_has_control());
     runtime.step()?;
-    assert_eq!(
-        runtime
-            .world
-            .field_transition
-            .as_ref()
-            .unwrap()
-            .operation
-            .id(),
-        operation.id()
-    );
+    assert_eq!(transfer(&runtime).id(), operation.id());
     Ok(())
 }
 
 #[test]
 fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::Result<()> {
-    let program = compile(
+    let program = compile_game(
+        &["story", "ui"],
         r#"
-        use game::story;
-        use game::ui;
         pub task nested() {
             let child = spawn main();
             await child;
@@ -1448,8 +1310,7 @@ fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::
     "#,
     );
     let (_root, mut runtime) = basic_party_runtime()?;
-    let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
-    runtime.step()?;
+    let handle = run_first_update(&mut runtime, program.clone())?;
     assert!(runtime.world.menu_request.is_some());
     runtime.cancel_authored(handle)?;
     assert!(runtime.world.menu_request.is_none());
@@ -1467,18 +1328,17 @@ fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::
         assert!(!runtime.is_active(handle));
         assert!(runtime.player_has_control());
         runtime.step()?;
-        assert!(!runtime.world.event_flags.contains(&41));
+        assert!(!runtime.flag(41));
     }
 
-    runtime.start_authored(program, "test::main", &[])?;
-    runtime.step()?;
-    assert!(!runtime.world.event_flags.contains(&41));
+    run_first_update(&mut runtime, program)?;
+    assert!(!runtime.flag(41));
     let menu = runtime.world.menu_request.take().unwrap();
     assert!(matches!(menu.target, resonance_events::menu::Target::Main));
     menu.operation
         .complete(Some(0))
         .map_err(anyhow::Error::msg)?;
     runtime.step()?;
-    assert!(runtime.world.event_flags.contains(&41));
+    assert!(runtime.flag(41));
     Ok(())
 }

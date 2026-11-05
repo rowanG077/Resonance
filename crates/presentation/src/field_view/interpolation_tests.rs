@@ -141,14 +141,8 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     .init_resource::<crate::sparse_animation::affine::Locals>();
     let server = app.world().resource::<AssetServer>();
     // This fixture exercises material publication without spawning geometry,
-    // but each prepared actor still needs its model layout and instance.
-    let layout = std::sync::Arc::new(crate::model_asset::Data {
-        nodes: vec![],
-        meshes: vec![],
-        bones: vec![],
-        render: vec![],
-        named: Default::default(),
-    });
+    // but each prepared actor still needs its model layout.
+    let layout = std::sync::Arc::new(crate::model_asset::Data::default());
     let mut art = prepared_test_art(manifest, server);
     for resource in [colette, blue] {
         let mut spec = manifest
@@ -173,13 +167,8 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         art.models.insert(
             resource,
             vec![Part {
-                spec,
-                has_eye_material: false,
-                gltf: Handle::default(),
                 layout: Some(layout.clone()),
-                scene: Handle::default(),
-                materials: vec![],
-                motions: vec![],
+                ..Part::fixture(spec)
             }],
         );
     }
@@ -217,15 +206,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         part.prepared = true;
         let entity = app
             .world_mut()
-            .spawn((
-                part,
-                Transform::IDENTITY,
-                Visibility::Inherited,
-                crate::model_asset::Instance {
-                    data: layout.clone(),
-                    nodes: vec![],
-                },
-            ))
+            .spawn((part, Transform::IDENTITY, Visibility::Inherited))
             .id();
         app.world_mut()
             .get_mut::<ActorPart>(entity)

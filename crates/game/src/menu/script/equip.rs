@@ -26,29 +26,27 @@ const OPTIMIZATION: Type = variants! {
 };
 
 fn wearer(menu: &Menu, position: usize) -> Result<usize, String> {
-    equipment::selected_member(menu.party(), position).map_err(|error| error.to_string())
+    equipment::selected_member(menu.party(), position).script()
 }
 
 menu_api! {
-    equip::apply(position, slot, operation: OPERATION) -> Bool => |h, a| {
+    equip::apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h| {
         h.require_edit()?;
-        h.apply_equipment(a, true)
+        h.apply_equipment(position, slot, operation, true)
     };
-    equip::can_apply(position, slot, operation: OPERATION) -> Bool => |h, a| {
-        h.apply_equipment(a, false)
+    equip::can_apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h| {
+        h.apply_equipment(position, slot, operation, false)
     };
-    equip::optimize(position, thrust: Bool) -> OPTIMIZATION => |h, a| {
+    equip::optimize(position: usize, thrust: Bool) -> OPTIMIZATION => |h| {
         h.require_service(Service::Equip)?;
-        let member = wearer(h.menu, a[0] as usize)?;
+        let member = wearer(h.menu, position)?;
         h.require_equipment_wearer(&h.menu.party().members[member])?;
-        let thrust = a[1] != 0;
         let resources = h.menu.resources.as_ref().unwrap().clone();
         if thrust
             && !equipment::offers_thrust(
                 &resources.session,
                 &h.menu.party().members[member],
-            )
-            .map_err(|error| error.to_string())?
+            ).script()?
         {
             return Err("unavailable equipment optimization".into());
         }
@@ -96,20 +94,24 @@ impl Host<'_> {
         Ok(())
     }
 
-    fn apply_equipment(&mut self, args: &[i32], commit: bool) -> Reply {
+    fn apply_equipment(
+        &mut self,
+        position: usize,
+        slot: usize,
+        change: &[i32],
+        commit: bool,
+    ) -> Reply {
         self.require_service(Service::Equip)?;
         let resources = self.menu.resources.as_ref().unwrap().clone();
-        let slot = args[1] as usize;
-        equipment::check_slot(&resources.session, self.menu.in_battle(), slot)
-            .map_err(|error| error.to_string())?;
-        let member = wearer(self.menu, args[0] as usize)?;
+        equipment::check_slot(&resources.session, self.menu.in_battle(), slot).script()?;
+        let member = wearer(self.menu, position)?;
         let party = self.menu.party();
         let target = &party.members[member];
         self.require_equipment_wearer(target)?;
         if target.knocked_out() {
             return scalar(false);
         }
-        let item = operation(&resources.data, args[2], args[3])?;
+        let item = operation(&resources.data, change[0], change[1])?;
         if item.is_none() && slot == EquipmentSlot::Weapon.index() {
             return scalar(false);
         }
@@ -149,7 +151,7 @@ mod tests {
     use resonance_events::input::Button::{Accept, Down};
 
     fn modified_menu(from: &str, to: &str) -> anyhow::Result<Menu> {
-        let catalog = super::super::catalog::tests::controller("equip", from, to)?;
+        let catalog = test_controller("equip", from, to)?;
         equip_menu(Arc::new(catalog))
     }
 

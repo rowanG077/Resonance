@@ -29,6 +29,16 @@ pub(crate) mod resident;
 #[cfg(test)]
 pub(super) use menu::MenuDraws;
 pub(crate) use resident::Resident;
+static DEFAULT_UI: std::sync::LazyLock<resonance_content::menu_data::CustomizeSettings> =
+    std::sync::LazyLock::new(Default::default);
+
+fn party_keymap(world: &resonance_events::GameWorld) -> &resonance_content::input::Keymap {
+    world
+        .party
+        .as_ref()
+        .map_or(&DEFAULT_UI.keymap, |p| &p.settings.preferences.keymap)
+}
+
 pub(super) fn install(app: &mut App) {
     app.init_resource::<Resident>()
         .add_systems(PreStartup, resident::init_texture_formats);
@@ -69,13 +79,15 @@ use bevy::{
     mesh::VertexBufferLayout,
     prelude::*,
     render::render_resource::{
-        BlendComponent, BlendFactor, BlendOperation, BlendState, ShaderType, VertexAttribute,
-        VertexFormat, VertexStepMode,
+        BlendComponent, BlendFactor, BlendOperation, BlendState, VertexAttribute, VertexFormat,
+        VertexStepMode,
     },
 };
 use coverage::Coverage;
 use resonance_content::font::{BitmapFont, DialogueArt, DialogueLayout};
-use resonance_events::dialogue::{DIALOGUE_SLOTS, Dialogue, DialogueAnchor, TextToken, flags};
+use resonance_events::dialogue::{
+    DIALOGUE_SLOTS, Dialogue, DialogueAnchor, Selection, TextToken, flags,
+};
 use resonance_game::{dialogue::DialoguePlayer, field::FieldSession};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
@@ -200,7 +212,7 @@ impl Language {
                 library,
                 self.menu,
                 self.menu_images,
-                (&self.font, &self.spec.cursor, self.input_atlas.clone()),
+                (&self.font, &self.spec, self.input_atlas.clone()),
                 &dialogue_images,
             );
         }
@@ -211,13 +223,7 @@ impl Language {
         };
         world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
             if let Some(dialogue) = &mut inventory.dialogue {
-                refresh_dialogue(
-                    &dialogue_images,
-                    &mut dialogue.images,
-                    &dialogue.surfaces,
-                    &dialogue.layers,
-                    &mut materials,
-                );
+                dialogue.refresh(&dialogue_images, &mut materials);
             }
             let mut update_field = |field: &mut Artwork| {
                 field.font = self.font.clone();
@@ -225,13 +231,7 @@ impl Language {
                 if let Some(atlas) = &mut field.overlays.input_atlas {
                     atlas.clone_from(&self.input_atlas);
                 }
-                refresh_dialogue(
-                    &dialogue_images,
-                    &mut field.images,
-                    &field.surfaces,
-                    &field.layers,
-                    &mut materials,
-                );
+                field.dialogue.refresh(&dialogue_images, &mut materials);
                 if !dialogue_images.is_empty() {
                     field.refresh_prompt(&mut materials);
                 }
@@ -267,9 +267,7 @@ impl Language {
             panel.input_atlas = self.input_atlas;
         }
         if let Some(mut title) = world.get_resource_mut::<MenuOverlay>() {
-            title.font = self.font.clone();
-            title.dialogue = self.spec.clone();
-            update_menu(&mut title.artwork);
+            update_menu(&mut title);
         }
         if (!overlays.is_empty() || self.credits.is_some()) && world.contains_resource::<Artwork>()
         {
@@ -337,6 +335,26 @@ fn validate_ui_size(path: &str, size: [u32; 2]) -> Result<()> {
     Ok(())
 }
 
+// A shared image can serve several roles with independent axis wrapping.
+fn ui_sampler(repeat: [bool; 2], nearest: bool) -> ImageSampler {
+    let [address_mode_u, address_mode_v] = repeat.map(|repeat| {
+        if repeat {
+            ImageAddressMode::Repeat
+        } else {
+            ImageAddressMode::ClampToEdge
+        }
+    });
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u,
+        address_mode_v,
+        ..if nearest {
+            ImageSamplerDescriptor::nearest()
+        } else {
+            ImageSamplerDescriptor::linear()
+        }
+    })
+}
+
 fn ui_image(
     path: &str,
     size: [u32; 2],
@@ -344,21 +362,12 @@ fn ui_image(
     formats: bevy::image::CompressedImageFormats,
     read: &impl Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<Image> {
-    let address = if repeat {
-        ImageAddressMode::Repeat
-    } else {
-        ImageAddressMode::ClampToEdge
-    };
     validate_ui_size(path, size)?;
     let bytes = read(path)?;
     let image = crate::texture::decode(
         path,
         &ImageLoaderSettings {
-            sampler: ImageSampler::Descriptor(ImageSamplerDescriptor {
-                address_mode_u: address,
-                address_mode_v: address,
-                ..ImageSamplerDescriptor::linear()
-            }),
+            sampler: ui_sampler([repeat; 2], false),
             asset_usage: RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
             ..default()
         },
@@ -461,18 +470,6 @@ impl Surface {
             SurfaceKey::from(self),
         )
     }
-    /// Append the coverage table's uniform bytes when it masks anything.
-    pub(crate) fn native_coverage(&self, bytes: &mut Vec<u8>) -> bool {
-        if !self.coverage.is_active() {
-            return false;
-        }
-        let start = bytes.len();
-        bytes.resize(start + Coverage::min_size().get() as usize, 0);
-        bevy::render::render_resource::encase::UniformBuffer::new(&mut bytes[start..])
-            .write(&self.coverage)
-            .expect("coverage encoding");
-        true
-    }
     pub(super) fn images_ready(&self, images: &Assets<Image>) -> bool {
         [
             &self.source,
@@ -556,41 +553,44 @@ pub(super) struct Artwork {
     pub(super) attached_positions: BTreeMap<i32, Vec3>,
     pub font: std::sync::Arc<BitmapFont>,
     spec: std::sync::Arc<DialogueArt>,
-    images: Vec<Handle<Image>>,
-    surfaces: Vec<Handle<Surface>>,
-    layers: BTreeMap<(u8, usize), Layer>,
-    head_heights: BTreeMap<u64, f32>,
-    choice_trail: super::choice_cursor::Trail,
-    subtitle_layer: Option<Layer>,
+    dialogue: DialogueOverlay,
+    hud: Option<FieldLayers>,
     fade_surface: Handle<Surface>,
-    fade_layer: Option<Layer>,
     overlays: overlay::Artwork,
     menu: menu::MenuArtwork,
-    prompt_layers: Vec<Layer>,
-    damage_layer: Option<Layer>,
     skits: skit::Artwork,
     credits: Option<credits::Artwork>,
+}
+// These canvases are prepared and retired together. Damage digits and
+// prompts share one filtered system atlas throughout a language change.
+#[derive(Clone)]
+struct FieldLayers {
+    prompts: [Layer; 3],
+    damage: Layer,
+    fade: Layer,
+    subtitle: Layer,
+}
+impl FieldLayers {
+    fn iter(&self) -> impl Iterator<Item = &Layer> {
+        [&self.subtitle, &self.fade, &self.damage]
+            .into_iter()
+            .chain(&self.prompts)
+    }
 }
 #[derive(Clone)]
 struct Layer {
     entity: Entity,
     geometry: UiGeometry,
     material: Handle<Surface>,
+    populated: bool,
+    #[cfg(test)]
     uploaded: Option<(Batch, [u32; 2])>,
     visible: bool,
 }
 
-/// The same menu renderer can be used before a field session exists.
-#[derive(Resource)]
-pub(super) struct MenuOverlay {
-    font: std::sync::Arc<BitmapFont>,
-    dialogue: std::sync::Arc<DialogueArt>,
-    artwork: menu::MenuArtwork,
-}
+// Title, field, world and battle use the same prepared renderer.
+pub(crate) use menu::MenuArtwork as MenuOverlay;
 impl MenuOverlay {
-    pub(crate) fn set_prompt_device(&mut self, device: crate::input_icons::PromptDevice) {
-        self.artwork.set_prompt_device(device);
-    }
     pub fn load_with(
         read: impl Fn(&str) -> Result<Vec<u8>>,
         library: &resonance_content::library::Library,
@@ -603,7 +603,7 @@ impl MenuOverlay {
         let image = menu::menu_image(server, font.texture.clone(), true);
         let surface = materials.add(Surface::plain(image));
         let inputs = crate::input_icons::prepare(&read, server)?;
-        let artwork = menu::MenuArtwork::load(
+        Self::load(
             read,
             library,
             Default::default(),
@@ -611,34 +611,12 @@ impl MenuOverlay {
             menu::MenuAssets {
                 server,
                 materials,
-                font: (&surface, [font.width, font.height]),
-                cursor: &dialogue.cursor,
+                font: (&surface, &font),
+                dialogue: &dialogue,
                 inputs,
                 resident,
             },
-        )?;
-        Ok(Self {
-            font,
-            dialogue,
-            artwork,
-        })
-    }
-    #[cfg(test)]
-    pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.artwork.images()
-    }
-    pub fn ready(&self, images: &Assets<Image>) -> bool {
-        self.artwork.ready(images)
-    }
-    #[cfg(test)]
-    pub fn drawn_images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.artwork.drawn_images()
-    }
-    pub fn drawn_images_ready(&self, images: &Assets<Image>, server: &AssetServer) -> Result<bool> {
-        self.artwork.drawn_images_ready(images, server)
-    }
-    pub fn menu_settled(&self, menu: &resonance_game::menu::Menu, tick: u32) -> bool {
-        self.artwork.visually_settled(menu, tick)
+        )
     }
     pub fn render(
         &mut self,
@@ -648,10 +626,8 @@ impl MenuOverlay {
         prediction: Option<&mut crate::field_view::Prediction>,
         commands: &mut Commands,
     ) -> Result<()> {
-        self.artwork.render(
+        self.render_scene(
             menu::Source::Title(menu),
-            &self.font,
-            &self.dialogue,
             presentation_tick,
             resolution,
             None,
@@ -660,12 +636,12 @@ impl MenuOverlay {
         )
     }
     pub fn despawn(self, world: &mut World) {
-        for layer in self.artwork.layers.into_values() {
+        for layer in self.layers.into_values() {
             resident::retire(world, layer.entity);
         }
     }
     pub fn hide(&mut self, commands: &mut Commands) {
-        self.artwork.clear_page(commands);
+        self.clear_page(commands);
     }
 }
 impl Layer {
@@ -694,26 +670,37 @@ impl Layer {
             entity,
             geometry,
             material,
+            populated: !batch.is_empty(),
+            #[cfg(test)]
             uploaded: Some((batch, size)),
             visible: false,
         }
     }
-    fn update(&mut self, batch: Batch, size: [u32; 2]) {
-        if self
-            .uploaded
-            .as_ref()
-            .is_none_or(|(old, old_size)| *old != batch || *old_size != size)
-        {
-            self.geometry.replace(batch.vertices(size));
-            self.uploaded = Some((batch, size));
+    fn bind(&mut self, material: &Handle<Surface>, commands: &mut Commands) {
+        if self.material != *material {
+            self.material.clone_from(material);
+            commands
+                .entity(self.entity)
+                .insert(MeshMaterial2d(material.clone()));
         }
     }
+    fn update(&mut self, batch: Batch, size: [u32; 2]) {
+        self.write(&batch, size);
+    }
+    fn write(&mut self, batch: &Batch, size: [u32; 2]) {
+        self.populated = !batch.is_empty();
+        self.geometry.replace_if_changed(batch.vertices(size));
+        #[cfg(test)]
+        {
+            self.uploaded = Some((batch.clone(), size));
+        }
+    }
+    fn publish_ref(&mut self, batch: &Batch, size: [u32; 2], commands: &mut Commands) {
+        self.write(batch, size);
+        self.show(true, commands);
+    }
     fn show(&mut self, visible: bool, commands: &mut Commands) {
-        let visible = visible
-            && self
-                .uploaded
-                .as_ref()
-                .is_none_or(|(batch, _)| !batch.indices.is_empty());
+        let visible = visible && self.populated;
         if self.visible != visible {
             self.visible = visible;
             commands.entity(self.entity).insert(if visible {
@@ -727,16 +714,14 @@ impl Layer {
 
 impl Artwork {
     pub(super) fn font_image(&self) -> &Handle<Image> {
-        &self.images[FONT_ATLAS]
+        &self.dialogue.images[FONT_ATLAS]
     }
 
     fn common_layers(&self) -> impl Iterator<Item = &Layer> {
-        self.layers
+        self.dialogue
+            .layers
             .values()
-            .chain(&self.subtitle_layer)
-            .chain(&self.fade_layer)
-            .chain(&self.prompt_layers)
-            .chain(&self.damage_layer)
+            .chain(self.hud.iter().flat_map(FieldLayers::iter))
             .chain(&self.skits.layers)
             .chain(&self.skits.warm)
     }
@@ -753,24 +738,19 @@ impl Artwork {
     pub fn despawn(&mut self, world: &mut World) {
         self.retire_credits(world);
         self.overlays.despawn(world);
-        for layer in std::mem::take(&mut self.layers)
+        std::mem::take(&mut self.dialogue).despawn(world);
+        if let Some(hud) = self.hud.take() {
+            for layer in hud.iter() {
+                resident::retire(world, layer.entity);
+            }
+        }
+        for layer in std::mem::take(&mut self.menu.layers)
             .into_values()
-            .chain(std::mem::take(&mut self.menu.layers).into_values())
-            .chain(self.prompt_layers.drain(..))
-            .chain(self.damage_layer.take())
             .chain(self.skits.layers.drain(..))
             .chain(self.skits.warm.drain(..))
         {
             resident::retire(world, layer.entity);
         }
-        if let Some(layer) = self.fade_layer.take() {
-            resident::retire(world, layer.entity);
-        }
-        if let Some(layer) = self.subtitle_layer.take() {
-            resident::retire(world, layer.entity);
-        }
-        self.choice_trail = Default::default();
-        self.head_heights.clear();
         self.attached_positions.clear();
     }
     pub fn load_with(
@@ -797,7 +777,9 @@ impl Artwork {
         }
         if resident.0.lock().unwrap().game_over.is_none() {
             let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
-            art.images.push(server.load(game_over.font.texture));
+            art.dialogue
+                .images
+                .push(server.load(game_over.font.texture));
         }
         Ok(art)
     }
@@ -844,14 +826,15 @@ impl Artwork {
             menu::MenuAssets {
                 server,
                 materials,
-                font: (&surfaces[FONT_ATLAS], [font.width, font.height]),
-                cursor: &spec.cursor,
+                font: (&surfaces[FONT_ATLAS], &font),
+                dialogue: &spec,
                 inputs: inputs.clone(),
                 resident,
             },
         )?;
         let skits = skit::Artwork::new(materials, &surfaces[FONT_ATLAS], image_assets);
-        let (fade_image, fade_surface) = fade::surface(materials, image_assets);
+        let [fade_image, _] = resident.images(image_assets);
+        let fade_surface = materials.add(Surface::plain(fade_image.clone()));
         images.push(fade_image);
         images.push(menu.input_image().clone());
         Ok(Self {
@@ -861,14 +844,13 @@ impl Artwork {
             attached_positions: BTreeMap::new(),
             font,
             spec,
-            images,
-            surfaces,
-            layers: BTreeMap::new(),
-            head_heights: BTreeMap::new(),
-            choice_trail: Default::default(),
-            subtitle_layer: None,
+            dialogue: DialogueOverlay {
+                images,
+                surfaces,
+                ..Default::default()
+            },
+            hud: None,
             fade_surface,
-            fade_layer: None,
             overlays: overlay::Artwork::load(
                 overlays,
                 read,
@@ -878,12 +860,13 @@ impl Artwork {
                 &inputs,
             )?,
             menu,
-            prompt_layers: Vec::new(),
-            damage_layer: None,
         })
     }
     pub fn ready(&self, images: &Assets<Image>) -> bool {
-        self.images.iter().all(|image| images.contains(image.id()))
+        self.dialogue
+            .images
+            .iter()
+            .all(|image| images.contains(image.id()))
             && self.overlays.ready(images)
             && self
                 .credits
@@ -896,7 +879,7 @@ impl Artwork {
         server: &AssetServer,
     ) -> Result<bool> {
         let mut ready = true;
-        for image in self.images.iter().chain(self.overlays.images()) {
+        for image in self.dialogue.images.iter().chain(self.overlays.images()) {
             ready &= crate::field_view::image_ready(server, images, image)?;
         }
         Ok(ready)
@@ -920,16 +903,13 @@ impl Artwork {
         viewer: Option<&crate::menu_scene::Viewer>,
         prediction: Option<&mut crate::field_view::Prediction>,
         commands: &mut Commands,
-
         images: &Assets<Image>,
         server: &AssetServer,
     ) -> Result<bool> {
         let result = self
             .menu
-            .render(
+            .render_scene(
                 menu::Source::Field(session),
-                &self.font,
-                &self.spec,
                 tick,
                 self.resolution,
                 viewer,
@@ -947,7 +927,6 @@ impl Artwork {
         session: &FieldSession,
         prediction: Option<&crate::field_view::Prediction>,
         commands: &mut Commands,
-
         images: &mut Assets<Image>,
         materials: &mut Assets<Surface>,
         server: &AssetServer,
@@ -964,7 +943,7 @@ impl Artwork {
         )
     }
     pub fn menu_settled(&self, menu: &resonance_game::menu::Menu, tick: u32) -> bool {
-        self.menu.visually_settled(menu, tick)
+        self.menu.menu_settled(menu, tick)
     }
     /// Allocate every supported dialogue slot/layer before its first request.
     pub(super) fn prepare(&mut self, commands: &mut Commands, materials: &mut Assets<Surface>) {
@@ -972,38 +951,38 @@ impl Artwork {
         if let Some(credits) = &mut self.credits {
             credits.prepare(commands);
         }
-        self.prepare_prompt(commands, materials);
-        self.prepare_damage(commands);
         self.overlays.prepare(commands);
-        self.prepare_fade(commands);
-        prepare_dialogue(&mut self.layers, &self.surfaces, commands, materials);
-        if self.subtitle_layer.is_none() {
-            let layer = Layer::new(
-                self.surfaces[layer::TEXTURES[layer::FONT]].clone(),
-                1.,
-                commands,
-            );
+        self.dialogue.prepare(commands, materials);
+        if self.hud.is_none() {
+            let font = &self.dialogue.surfaces[FONT_ATLAS];
+            let atlas = materials.add(self.prompt_surface(materials));
+            let subtitle = Layer::new(font.clone(), 1., commands);
             commands
-                .entity(layer.entity)
+                .entity(subtitle.entity)
                 .insert(bevy::camera::visibility::RenderLayers::layer(3));
-            self.subtitle_layer = Some(layer);
+            self.hud = Some(FieldLayers {
+                prompts: [
+                    Layer::new(atlas.clone(), 3., commands),
+                    Layer::new(font.clone(), 3.03, commands),
+                    Layer::new(self.menu.input_material(), 3.02, commands),
+                ],
+                damage: Layer::new(atlas, damage::DEPTH, commands),
+                fade: Layer::new(self.fade_surface.clone(), fade::DEPTH, commands),
+                subtitle,
+            });
         }
     }
     pub(super) fn damage_visible(&self) -> bool {
-        self.damage_layer
-            .as_ref()
-            .is_some_and(|layer| layer.visible)
+        self.hud.as_ref().is_some_and(|hud| hud.damage.visible)
     }
 
     pub(super) fn prepared_layers(&self) -> impl Iterator<Item = (&Handle<Surface>, bool)> {
-        self.layers
+        self.dialogue
+            .layers
             .values()
-            .chain(self.subtitle_layer.iter())
-            .chain(self.fade_layer.iter())
+            .chain(self.hud.iter().flat_map(FieldLayers::iter))
             .chain(&self.overlays.layers)
             .chain(&self.overlays.warm)
-            .chain(&self.prompt_layers)
-            .chain(self.damage_layer.iter())
             .chain(self.credits.iter().flat_map(|credits| &credits.layers))
             .map(|layer| (&layer.material, true))
             .chain(
@@ -1023,7 +1002,11 @@ impl Artwork {
             .dialogue
             .iter()
             .map(|(slot, request)| {
-                let height = self.head_heights.get(&request.operation.id()).copied();
+                let height = self
+                    .dialogue
+                    .head_heights
+                    .get(&request.operation.id())
+                    .copied();
                 let player = session
                     .dialogue
                     .get(slot)
@@ -1075,7 +1058,6 @@ impl Artwork {
         mut prediction: Option<&mut crate::field_view::Prediction>,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
-
         materials: &mut Assets<Surface>,
     ) -> Result<()> {
         if let Some(credits) = &mut self.credits {
@@ -1112,7 +1094,6 @@ impl Artwork {
         presentation_tick: u32,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
-
         materials: &mut Assets<Surface>,
     ) -> Result<()> {
         let future = prediction.and_then(|p| {
@@ -1136,10 +1117,7 @@ impl Artwork {
             attached_positions: &self.attached_positions,
             font: &self.font,
             spec: &self.spec,
-            images: &self.images,
-            layers: &mut self.layers,
-            head_heights: &mut self.head_heights,
-            choice_trail: &mut self.choice_trail,
+            overlay: &mut self.dialogue,
             ui: DialogueUi::Menu(&self.menu),
         }
         .render(
@@ -1157,7 +1135,7 @@ impl Artwork {
 
 /// Scene-owned dialogue surfaces using the same layout and drawing as fields.
 /// Battle borrows no retained field entities or attachment history.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct DialogueOverlay {
     images: Vec<Handle<Image>>,
     surfaces: Vec<Handle<Surface>>,
@@ -1183,17 +1161,9 @@ fn dialogue_textures<'a>(
 }
 
 fn dialogue_sampler(index: usize) -> ImageSampler {
-    ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..if (2..FONT_ATLAS).contains(&index) {
-            // Tiled backgrounds repeat. Frame slices use linear sampling
-            // within their own atlas bounds, including the coverage pass.
-            ImageSamplerDescriptor::nearest()
-        } else {
-            ImageSamplerDescriptor::linear()
-        }
-    })
+    // Tiled backgrounds use nearest sampling. Frame slices use linear
+    // sampling within their atlas bounds, including the coverage pass.
+    ui_sampler([true; 2], (2..FONT_ATLAS).contains(&index))
 }
 
 fn dialogue_image(
@@ -1216,50 +1186,47 @@ fn dialogue_surfaces(
         .iter()
         .map(|source| {
             materials.add(Surface {
-                source: source.clone(),
-                sampling: source.clone(),
                 frame_mask: images[0].clone(),
                 color_mask: images[1].clone(),
-                coverage: Coverage::default(),
-                interpolation: UiInterpolation::Center,
-                additive: false,
-                texture_effect: Default::default(),
-                opaque: false,
+                ..Surface::plain(source.clone())
             })
         })
         .collect()
 }
 
-fn refresh_dialogue(
-    changes: &BTreeMap<usize, Handle<Image>>,
-    images: &mut [Handle<Image>],
-    surfaces: &[Handle<Surface>],
-    layers: &BTreeMap<(u8, usize), Layer>,
-    materials: &mut Assets<Surface>,
-) {
-    for (&index, image) in changes {
-        images[index] = image.clone();
-        if let Some(mut surface) = materials.get_mut(&surfaces[index]) {
-            surface.source = image.clone();
-            surface.sampling = image.clone();
+impl DialogueOverlay {
+    fn refresh(
+        &mut self,
+        changes: &BTreeMap<usize, Handle<Image>>,
+        materials: &mut Assets<Surface>,
+    ) {
+        let Self {
+            images,
+            surfaces,
+            layers,
+            ..
+        } = self;
+        for (&index, image) in changes {
+            images[index] = image.clone();
+            if let Some(mut surface) = materials.get_mut(&surfaces[index]) {
+                surface.source = image.clone();
+                surface.sampling = image.clone();
+            }
         }
-    }
-    // Draws pick the source per layer. Masks are shared by every layer,
-    // including the materials cloned from these templates before the switch.
-    if changes.contains_key(&0) || changes.contains_key(&1) {
-        for id in surfaces
-            .iter()
-            .chain(layers.values().map(|layer| &layer.material))
-        {
-            if let Some(mut surface) = materials.get_mut(id) {
-                surface.frame_mask = images[0].clone();
-                surface.color_mask = images[1].clone();
+        // Draws pick the source per layer. Masks are shared by every layer,
+        // including the materials cloned from these templates before the switch.
+        if changes.contains_key(&0) || changes.contains_key(&1) {
+            for id in surfaces
+                .iter()
+                .chain(layers.values().map(|layer| &layer.material))
+            {
+                if let Some(mut surface) = materials.get_mut(id) {
+                    surface.frame_mask = images[0].clone();
+                    surface.color_mask = images[1].clone();
+                }
             }
         }
     }
-}
-
-impl DialogueOverlay {
     fn load(
         spec: &DialogueArt,
         font: &BitmapFont,
@@ -1279,13 +1246,37 @@ impl DialogueOverlay {
         Ok(Self {
             images,
             surfaces,
-            layers: BTreeMap::new(),
-            head_heights: BTreeMap::new(),
-            choice_trail: Default::default(),
+            ..Default::default()
         })
     }
     pub(super) fn prepare(&mut self, commands: &mut Commands, materials: &mut Assets<Surface>) {
-        prepare_dialogue(&mut self.layers, &self.surfaces, commands, materials);
+        let Self {
+            surfaces, layers, ..
+        } = self;
+        for slot in 0..DIALOGUE_SLOTS {
+            for (index, texture) in layer::TEXTURES.into_iter().enumerate() {
+                if layers.contains_key(&(slot, index)) {
+                    continue;
+                }
+                let mut template = materials.get(&surfaces[texture]).unwrap().clone();
+                // Only sliced windows need sample-frequency masking. Bitmap text
+                // and cursors retain pixel-center sampling, even on MSAA UI cameras.
+                template.interpolation = if index < layer::FONT {
+                    UiInterpolation::Sample
+                } else {
+                    UiInterpolation::Center
+                };
+                let material = materials.add(template);
+                layers.insert(
+                    (slot, index),
+                    Layer::new(
+                        material,
+                        10. + f32::from(slot) * 20. + index as f32,
+                        commands,
+                    ),
+                );
+            }
+        }
     }
     pub(super) fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
         self.layers.values().map(|layer| layer.entity)
@@ -1301,39 +1292,6 @@ impl DialogueOverlay {
     pub(super) fn despawn(self, world: &mut World) {
         for entity in self.entities() {
             resident::retire(world, entity);
-        }
-    }
-}
-
-fn prepare_dialogue(
-    layers: &mut BTreeMap<(u8, usize), Layer>,
-    surfaces: &[Handle<Surface>],
-    commands: &mut Commands,
-
-    materials: &mut Assets<Surface>,
-) {
-    for slot in 0..DIALOGUE_SLOTS {
-        for (index, texture) in layer::TEXTURES.into_iter().enumerate() {
-            if layers.contains_key(&(slot, index)) {
-                continue;
-            }
-            let mut template = materials.get(&surfaces[texture]).unwrap().clone();
-            // Only sliced windows need sample-frequency masking. Bitmap text
-            // and cursors retain pixel-center sampling, even on MSAA UI cameras.
-            template.interpolation = if index < layer::FONT {
-                UiInterpolation::Sample
-            } else {
-                UiInterpolation::Center
-            };
-            let material = materials.add(template);
-            layers.insert(
-                (slot, index),
-                Layer::new(
-                    material,
-                    10. + f32::from(slot) * 20. + index as f32,
-                    commands,
-                ),
-            );
         }
     }
 }
@@ -1355,12 +1313,316 @@ struct DialogueDraw<'a> {
     attached_positions: &'a BTreeMap<i32, Vec3>,
     font: &'a BitmapFont,
     spec: &'a DialogueArt,
-    images: &'a [Handle<Image>],
-    layers: &'a mut BTreeMap<(u8, usize), Layer>,
-    head_heights: &'a mut BTreeMap<u64, f32>,
-    choice_trail: &'a mut super::choice_cursor::Trail,
+    overlay: &'a mut DialogueOverlay,
     ui: DialogueUi<'a>,
 }
+// Menu and dialogue cursors use the same canvas pixels and shadow.
+enum Cursor {
+    Hand(u8),
+    Trail(f32),
+}
+impl Cursor {
+    fn draw(
+        self,
+        [x, y]: [f32; 2],
+        [w, h]: [f32; 2],
+        mut quad: impl FnMut([f32; 4], [f32; 4], [f32; 4]),
+    ) {
+        let uv = [0., 0., w, h];
+        let alpha = match self {
+            Self::Trail(alpha) => alpha,
+            Self::Hand(alpha) => {
+                quad(
+                    [x + 8. - w, y + 12., x + 8., y + 12. + h],
+                    uv,
+                    [0., 0., 0., f32::from(alpha >> 1) / 255.],
+                );
+                f32::from(alpha) / 255.
+            }
+        };
+        quad(
+            [x + 4. - w, y + 8., x + 4., y + 8. + h],
+            uv,
+            [1., 1., 1., alpha],
+        );
+    }
+}
+
+fn speaker(request: &Dialogue) -> impl Iterator<Item = char> + '_ {
+    request
+        .speaker
+        .tokens
+        .iter()
+        .filter_map(|token| match token {
+            TextToken::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .flat_map(str::chars)
+}
+
+type DialogueBatches = [Batch; layer::TEXTURES.len()];
+
+struct Placement {
+    committed_rect: [f32; 4],
+    next_rect: [f32; 4],
+    rect: [f32; 4],
+    pointer: Option<[f32; 2]>,
+    above: bool,
+}
+
+struct DialoguePaint<'a> {
+    viewport: DialogueViewport<'a>,
+    attached: &'a BTreeMap<i32, Vec3>,
+    font: &'a BitmapFont,
+    spec: &'a DialogueArt,
+    menu: Option<&'a menu::MenuArtwork>,
+    input: &'a crate::input_icons::Atlas,
+    preferences: Option<&'a resonance_content::menu_data::CustomizeSettings>,
+    window: u8,
+    cursor_size: [f32; 2],
+    tick: u32,
+    fraction: f32,
+}
+impl DialoguePaint<'_> {
+    fn placement(
+        &self,
+        request: &Dialogue,
+        player: &DialoguePlayer,
+        camera: &DialogueCamera,
+        next: Option<(&DialoguePlayer, &DialogueCamera)>,
+        height: Option<f32>,
+    ) -> Result<Placement> {
+        let sample = |player: &DialoguePlayer, camera: &DialogueCamera| -> Result<_> {
+            let (rect, pointer, above) = layout_with_camera(
+                self.font,
+                request,
+                player,
+                camera,
+                self.attached,
+                height,
+                self.viewport,
+            )?;
+            let rect = player.opening_fraction().map_or(rect, |fraction| {
+                let origin = pointer.unwrap_or([
+                    rect[0] + ((rect[2] - rect[0]) / 2.).trunc(),
+                    rect[1] + ((rect[3] - rect[1]) / 2.).trunc(),
+                ]);
+                expanding_rect(rect, origin, fraction)
+            });
+            Ok((rect, pointer, above))
+        };
+        let (committed_rect, mut pointer, above) = sample(player, camera)?;
+        let mut next_rect = committed_rect;
+        let mut rect = committed_rect;
+        if let Some((next, next_camera)) = next
+            && request
+                .speaker_actor
+                .is_none_or(|id| camera.continuous_speaker(next_camera, id))
+        {
+            let (target, target_pointer, target_above) = sample(next, next_camera)?;
+            if above == target_above {
+                next_rect = target;
+                rect = std::array::from_fn(|i| rect[i].lerp(next_rect[i], self.fraction));
+                if let (Some(from), Some(to)) = (pointer, target_pointer) {
+                    pointer = Some(std::array::from_fn(|i| {
+                        from[i] + (to[i] - from[i]) * self.fraction
+                    }));
+                }
+            }
+        }
+
+        Ok(Placement {
+            committed_rect,
+            next_rect,
+            rect,
+            pointer,
+            above,
+        })
+    }
+    fn text(
+        &self,
+        batches: &mut DialogueBatches,
+        request: &Dialogue,
+        player: &DialoguePlayer,
+        next: Option<&DialoguePlayer>,
+        rect: [f32; 4],
+        selection: Option<&Selection>,
+    ) -> Result<()> {
+        let [left, top, ..] = rect;
+        let (mut x, mut y) = (left, top);
+        let mut number_highlight = None;
+        for (index, glyph) in player
+            .current()
+            .glyphs
+            .iter()
+            .take(player.visible)
+            .enumerate()
+        {
+            if glyph.character == '\n' {
+                x = left;
+                y += 25.;
+                continue;
+            }
+            let alpha = f32::from(player.glyph_alpha(index));
+            let opacity = next.map_or(alpha, |next| {
+                alpha + (f32::from(next.glyph_alpha(index)) - alpha) * self.fraction
+            }) / 255.;
+            if let Some(id) = glyph.input_glyph {
+                let keymap = self.preferences.map_or(&DEFAULT_UI.keymap, |p| &p.keymap);
+                for prompt in crate::input_icons::controller_quads(
+                    self.input,
+                    keymap,
+                    usize::from(id),
+                    [x, y, x + DIALOGUE_INPUT_SIZE, y + DIALOGUE_INPUT_SIZE],
+                    self.tick % 40 < 20,
+                    self.menu
+                        .map_or(crate::input_icons::PromptDevice::Keyboard, |m| {
+                            m.prompt_device()
+                        }),
+                )? {
+                    batches[layer::INPUT].quad(
+                        prompt.rect,
+                        glyph_uv(prompt.uv),
+                        [1., 1., 1., opacity],
+                    );
+                }
+                x += DIALOGUE_INPUT_SIZE;
+                continue;
+            }
+            let spec = self
+                .font
+                .glyphs
+                .get(&glyph.character)
+                .with_context(|| format!("uncooked dialogue glyph {:?}", glyph.character))?;
+            let crop = self.viewport.widths.get(&glyph.character).copied();
+            let advance = body_advance(glyph.character, spec.advance, crop);
+            let width = if crop.is_some() {
+                advance
+            } else {
+                body_glyph_width(glyph.character)
+            };
+            if let Some(Selection::Number(number)) = selection
+                && let Some(range) = &player.current().number
+                && index + 1 + usize::from(number.place) == range.end
+            {
+                number_highlight = Some([x, y, x + advance, y + 25.]);
+            }
+            let [r, g, b] = glyph.color.map(|c| f32::from(c) / 255.);
+            batches[layer::FONT].quad(
+                [x, y, x + width, y + 25.],
+                dialogue_uv(spec.rect, crop),
+                [r, g, b, opacity],
+            );
+            x += advance;
+        }
+        let [inset, rise, name_height] = match self.viewport.canvas_scale() {
+            Some([sx, sy]) => [7. / sx, 28. / sy, 21. / sy],
+            None => [6., 24., 18.],
+        };
+        x = left - inset;
+        let name_top = self.viewport.frame_rect(rect)[1] - rise;
+        for character in speaker(request).filter(|_| player.opening_fraction().is_none()) {
+            let spec = self
+                .font
+                .glyphs
+                .get(&character)
+                .context("uncooked speaker-name glyph")?;
+            let crop = self.viewport.widths.get(&character).copied();
+            let scale = self.spec.layout.speaker_width;
+            let (width, advance) = match crop {
+                Some(w) => {
+                    let width = proportional_width(w, scale);
+                    (width, width)
+                }
+                None => (
+                    spec.advance as f32 * scale,
+                    (spec.advance as f32 - 3.) * scale,
+                ),
+            };
+            batches[layer::FONT].quad(
+                [x, name_top, x + width, name_top + name_height],
+                dialogue_uv(spec.rect, crop),
+                [1.; 4],
+            );
+            x += advance;
+        }
+        if let Some(rect) = number_highlight {
+            batches[layer::FONT].quad(rect, [0.5; 4], [0.5, 0.625, 1., 0.5]);
+        }
+        Ok(())
+    }
+    fn line_selection(
+        &self,
+        batches: &mut DialogueBatches,
+        choice_trail: &mut crate::choice_cursor::Trail,
+        line: u8,
+        placement: Placement,
+    ) {
+        use crate::choice_cursor::{drawing_y, overlay_rect as overlay};
+        let Placement {
+            committed_rect,
+            next_rect,
+            rect,
+            ..
+        } = placement;
+        let fraction = self.fraction;
+        let [left, top, ..] = rect;
+        let row = f32::from(line) * 25.;
+        let y = drawing_y(top + row);
+        let highlight = &mut batches[layer::FONT];
+        let mut style = self.spec.selection.clone();
+        style.mode = self.window;
+        let cursor = self.menu.map(|m| m.cursor_style(self.window));
+        if let Some(cursor) = cursor {
+            [style.bob_amplitude, style.bob_step] = cursor.cursor_motion;
+        }
+        style.color = self.preferences.map_or(style.color, |p| p.colors.selection);
+        let mut color = style.color.map(|v| f32::from(v) / 255.);
+        color[3] = f32::from(u16::from(style.color[3]) * 128 / 255) / 255.;
+        if style.mode == 0 {
+            highlight.quad(overlay([left, y + 24., rect[2], y + 26.]), [0.5; 4], color);
+        } else {
+            // Draw nine one-pixel highlight rows over the text.
+            for (row, offset) in style.row_offsets.into_iter().enumerate() {
+                let offset = f32::from(offset);
+                let top = y + 10. + row as f32 - 0.5;
+                highlight.quad(
+                    overlay([left + 8. - offset, top, rect[2] - 8. + offset, top + 1.]),
+                    [0.5; 4],
+                    color,
+                );
+            }
+        }
+
+        let position = |rect: [f32; 4], tick| {
+            let bob = super::choice_cursor::bob(&style, tick);
+            let y = drawing_y(rect[1] + row);
+            Vec2::new(rect[0] + bob, y - bob)
+        };
+        let current = position(committed_rect, self.tick);
+        let next_tick = self.tick.wrapping_add(1);
+        let next = position(next_rect, next_tick);
+        let mut image = |kind: Cursor, at| {
+            kind.draw(at, self.cursor_size, |rect, uv, color| {
+                batches[layer::CURSOR].quad(overlay(rect), uv, color);
+            });
+        };
+        let strength = cursor.map_or(0, |c| c.cursor_trail_alpha);
+        let slots = choice_trail.slots(self.tick, current.as_ivec2().to_array(), strength);
+        let mut predicted_trail = *choice_trail;
+        let next_slots = predicted_trail.slots(next_tick, next.as_ivec2().to_array(), strength);
+        for ((from, a), (to, b)) in slots.into_iter().zip(next_slots) {
+            let alpha = a.lerp(b, fraction);
+            if alpha == 0. {
+                continue;
+            }
+            let at = std::array::from_fn(|i| (from[i] as f32).lerp(to[i] as f32, fraction));
+            image(Cursor::Trail(alpha), at);
+        }
+        image(Cursor::Hand(255), current.lerp(next, fraction).to_array());
+    }
+}
+
 impl DialogueDraw<'_> {
     #[allow(clippy::too_many_arguments)]
     fn render(
@@ -1372,9 +1634,15 @@ impl DialogueDraw<'_> {
         presentation_tick: u32,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
-
         materials: &mut Assets<Surface>,
     ) -> Result<()> {
+        let DialogueOverlay {
+            images,
+            layers,
+            head_heights,
+            choice_trail,
+            ..
+        } = &mut *self.overlay;
         let (menu, input_atlas, input_image) = match self.ui {
             DialogueUi::Menu(menu) => (Some(menu), menu.input_atlas(), menu.input_image()),
             DialogueUi::Standalone(inputs) => (None, inputs.atlas.as_ref(), &inputs.image),
@@ -1384,8 +1652,41 @@ impl DialogueDraw<'_> {
             layout: self.spec.layout,
             widths: &self.spec.glyph_widths,
         };
-        let mut used = std::collections::BTreeSet::new();
-        self.head_heights.retain(|operation, _| {
+        let preferences = world.party.as_ref().map(|p| &p.settings.preferences);
+        let window = preferences.map_or(self.spec.selection.mode, |p| p.window);
+        // Framed widescreen windows tile a continuous backing at one
+        // texel per pixel on the 1280×720 canvas.
+        let fill_scale = viewport.canvas_scale().filter(|_| window != 0);
+        let fill = preferences.map_or(7, |p| {
+            if p.window == 0 && p.background == 5 {
+                8
+            } else {
+                usize::from(p.background) + 2
+            }
+        });
+        let cursor = menu.and_then(|m| m.choice_cursor(window));
+        let cursor_size = cursor.map_or(
+            [self.spec.cursor.width, self.spec.cursor.height],
+            |(_, size)| size,
+        );
+
+        let paint = DialoguePaint {
+            viewport,
+            attached: self.attached_positions,
+            font: self.font,
+            spec: self.spec,
+            menu,
+            input: input_atlas,
+            preferences,
+            window,
+            cursor_size: cursor_size.map(|n| n as f32),
+            tick: presentation_tick,
+            fraction: future.as_ref().map_or(0., |f| f.alpha),
+        };
+        // Reuse the same CPU buffers for every speaker in this frame.
+        let mut batches = DialogueBatches::default();
+        let mut used = [[false; layer::TEXTURES.len()]; DIALOGUE_SLOTS as usize];
+        head_heights.retain(|operation, _| {
             world
                 .dialogue
                 .values()
@@ -1397,7 +1698,7 @@ impl DialogueDraw<'_> {
                 && let Some(position) = camera.speaker_position(id, self.attached_positions)
             {
                 // Measure once so animated head motion does not move the box.
-                self.head_heights
+                head_heights
                     .entry(request.operation.id())
                     .or_insert(((*head - position).dot(camera.up)).trunc() + HEAD_ANCHOR_PADDING);
             }
@@ -1406,99 +1707,35 @@ impl DialogueDraw<'_> {
             let Some(request) = displayed_dialogue(player, world.dialogue.get(&slot)) else {
                 continue;
             };
-            let (rect, mut pointer, above) = layout_with_camera(
-                self.font,
+            // Glyph opacity can interpolate across a camera cut. The box itself
+            // must also remain attached to the same actor on the same side.
+            let next = future.as_ref().and_then(|endpoint| {
+                let next = endpoint.players.get(&slot)?;
+                (next.operation.id() == player.operation.id() && next.page == player.page)
+                    .then_some((next, endpoint))
+            });
+
+            let placement = paint.placement(
                 request,
                 player,
                 &camera,
-                self.attached_positions,
-                self.head_heights.get(&request.operation.id()).copied(),
-                viewport,
+                next.and_then(|(player, endpoint)| Some((player, endpoint.camera.as_ref()?))),
+                head_heights.get(&request.operation.id()).copied(),
             )?;
+            let Placement {
+                rect,
+                pointer,
+                above,
+                ..
+            } = placement;
             let opening = player.opening_fraction();
-            let expand = |rect: [f32; 4], pointer: Option<[f32; 2]>, fraction: Option<f32>| {
-                fraction.map_or(rect, |fraction| {
-                    expanding_rect(
-                        rect,
-                        pointer.unwrap_or([
-                            rect[0] + ((rect[2] - rect[0]) / 2.).trunc(),
-                            rect[1] + ((rect[3] - rect[1]) / 2.).trunc(),
-                        ]),
-                        fraction,
-                    )
-                })
-            };
-            let committed_rect = expand(rect, pointer, opening);
-            let mut next_rect = committed_rect;
-            let mut rect = committed_rect;
-            if let Some(endpoint) = &future
-                && let Some(next_camera) = &endpoint.camera
-                && let Some(next) = endpoint
-                    .players
-                    .get(&slot)
-                    .filter(|n| n.operation.id() == player.operation.id() && n.page == player.page)
-            {
-                let camera_world = camera.world;
-                let next_world = next_camera.world;
-                let same_actor = request.speaker_actor.is_none_or(|id| {
-                    match (camera_world.actors.get(&id), next_world.actors.get(&id)) {
-                        (Some(a), Some(b)) => crate::field_view::prediction::continuous_actor(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                });
-                if same_actor {
-                    let (target, target_pointer, target_above) = layout_with_camera(
-                        self.font,
-                        request,
-                        next,
-                        next_camera,
-                        self.attached_positions,
-                        self.head_heights.get(&request.operation.id()).copied(),
-                        viewport,
-                    )?;
-                    // Switching sides of the speaker is a discrete layout change.
-                    if above == target_above {
-                        next_rect = expand(target, target_pointer, next.opening_fraction());
-                        rect = std::array::from_fn(|i| rect[i].lerp(next_rect[i], endpoint.alpha));
-                        pointer = pointer.map(|from| {
-                            target_pointer.map_or(from, |to| {
-                                std::array::from_fn(|i| {
-                                    from[i] + (to[i] - from[i]) * endpoint.alpha
-                                })
-                            })
-                        });
-                    }
-                }
-            }
-            let mut batches: [Batch; layer::TEXTURES.len()] =
-                std::array::from_fn(|_| Batch::default());
-            let mut highlight = Batch::default();
-            let speaker: String = request
-                .speaker
-                .tokens
-                .iter()
-                .filter_map(|token| match token {
-                    TextToken::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let preferences = world.party.as_ref().map(|p| &p.settings.preferences);
-            let window = preferences.map_or(self.spec.selection.mode, |p| p.window);
             let frame_rect = viewport.frame_rect(rect);
-            // Framed widescreen windows tile a continuous backing at one
-            // texel per pixel on the 1280×720 canvas.
-            let fill_scale = viewport.canvas_scale().filter(|_| window != 0);
-            let (cursor_image, cursor_size) =
-                menu.and_then(|m| m.choice_cursor(window)).unwrap_or((
-                    &self.images[layer::TEXTURES[layer::CURSOR]],
-                    [self.spec.cursor.width, self.spec.cursor.height],
-                ));
-
+            for batch in &mut batches {
+                batch.clear();
+            }
             if request.flags & flags::FRAMELESS == 0 {
-                let name_width = (!speaker.is_empty()).then(|| {
-                    speaker
-                        .chars()
+                let name_width = speaker(request).next().map(|_| {
+                    speaker(request)
                         .filter_map(|c| {
                             let glyph = self.font.glyphs.get(&c)?;
                             Some(match viewport.widths.get(&c) {
@@ -1521,241 +1758,34 @@ impl DialogueDraw<'_> {
             }
             // Cut out the underlying layers for windows whose translucent
             // ornaments own their pixels.
-            let speaker_coverage =
-                Coverage::frame(&batches[layer::TOP_FRAME], self.spec, opening.is_some())?;
-            let speaker_fill_coverage = speaker_coverage.with_color(
-                &batches[layer::SPEAKER_FILL],
-                self.spec,
-                opening.is_some(),
+            let mask = Coverage::masks(&batches, self.spec, opening.is_some())?;
+            let choice = world.choices.get(&slot);
+            let selection = choice
+                .filter(|choice| {
+                    player.fully_revealed()
+                        && (player.accepts_input() || !choice.operation.is_pending())
+                })
+                .map(|choice| &choice.selection);
+            paint.text(
+                &mut batches,
+                request,
+                player,
+                next.map(|(p, _)| p),
+                rect,
+                selection,
             )?;
-            let corner_coverage = speaker_fill_coverage.with_frame(
-                &batches[layer::CORNERS],
-                self.spec,
-                opening.is_some(),
-            )?;
-            let pointer_coverage = corner_coverage.with_frame(
-                &batches[layer::POINTER],
-                self.spec,
-                opening.is_some(),
-            )?;
-            let ornament_coverage = pointer_coverage.with_color(
-                &batches[layer::POINTER_FILL],
-                self.spec,
-                opening.is_some(),
-            )?;
-            let frame_coverage = ornament_coverage.with_frame(
-                &batches[layer::FRAME],
-                self.spec,
-                opening.is_some(),
-            )?;
-            let fill_coverage =
-                frame_coverage.with_solid(&batches[layer::BEVEL], self.spec, opening.is_some())?;
-            let [left, top, _, _] = rect;
-            if let Some(choice) = world.choices.get(&slot)
-                && let Some(lines) = choice.selection.lines()
+            if let Some(Selection::Lines(lines)) = selection
                 && player.page + 1 == player.pages.len()
-                && player.fully_revealed()
-                && (player.accepts_input() || !choice.operation.is_pending())
             {
-                let y = super::choice_cursor::drawing_y(top + f32::from(lines.selected_line) * 25.);
-                let overlay = super::choice_cursor::overlay_rect;
-                let mut style = self.spec.selection.clone();
-                style.mode = window;
-                let cursor = menu.map(|m| m.cursor_style(window));
-                if let Some(cursor) = cursor {
-                    [style.bob_amplitude, style.bob_step] = cursor.cursor_motion;
-                }
-                style.color = preferences.map_or(style.color, |p| p.colors.selection);
-                let mut color = style.color.map(|v| f32::from(v) / 255.);
-                color[3] = f32::from(u16::from(style.color[3]) * 128 / 255) / 255.;
-                if style.mode == 0 {
-                    highlight.quad(overlay([left, y + 24., rect[2], y + 26.]), [0.5; 4], color);
-                } else {
-                    // Draw nine one-pixel highlight rows over the text.
-                    for (row, offset) in style.row_offsets.into_iter().enumerate() {
-                        let offset = f32::from(offset);
-                        let top = y + 10. + row as f32 - 0.5;
-                        highlight.quad(
-                            overlay([left + 8. - offset, top, rect[2] - 8. + offset, top + 1.]),
-                            [0.5; 4],
-                            color,
-                        );
-                    }
-                }
-                let [w, h] = cursor_size.map(|v| v as f32);
-                let position = |rect: [f32; 4], tick| {
-                    let bob = super::choice_cursor::bob(&style, tick);
-                    let y = super::choice_cursor::drawing_y(
-                        rect[1] + f32::from(lines.selected_line) * 25.,
-                    );
-                    Vec2::new(rect[0] + bob, y - bob)
-                };
-                let current = position(committed_rect, presentation_tick);
-                let next_tick = presentation_tick.wrapping_add(1);
-                let next = position(next_rect, next_tick);
-                let fraction = future.as_ref().map_or(0., |endpoint| endpoint.alpha);
-                let [x, y] = current.lerp(next, fraction).to_array();
-                let strength = cursor.map_or(0, |c| c.cursor_trail_alpha);
-                let slots = self.choice_trail.slots(
-                    presentation_tick,
-                    current.as_ivec2().to_array(),
-                    strength,
-                );
-                let mut predicted_trail = *self.choice_trail;
-                let next_slots =
-                    predicted_trail.slots(next_tick, next.as_ivec2().to_array(), strength);
-                for ((from, a), (to, b)) in slots.into_iter().zip(next_slots) {
-                    let alpha = a.lerp(b, fraction);
-                    if alpha == 0. {
-                        continue;
-                    }
-                    let [tx, ty] =
-                        std::array::from_fn(|i| (from[i] as f32).lerp(to[i] as f32, fraction));
-                    batches[layer::CURSOR].quad(
-                        overlay([tx + 4. - w, ty + 8., tx + 4., ty + 8. + h]),
-                        [0., 0., w, h],
-                        [1., 1., 1., alpha],
-                    );
-                }
-                batches[layer::CURSOR].quad(
-                    overlay([x + 8. - w, y + 12., x + 8., y + 12. + h]),
-                    [0., 0., w, h],
-                    [0., 0., 0., 127. / 255.],
-                );
-                batches[layer::CURSOR].quad(
-                    overlay([x + 4. - w, y + 8., x + 4., y + 8. + h]),
-                    [0., 0., w, h],
-                    [1.; 4],
-                );
+                paint.line_selection(&mut batches, choice_trail, lines.selected_line, placement);
             }
-            let mut x = left;
-            let mut y = top;
-            for (index, glyph) in player
-                .current()
-                .glyphs
-                .iter()
-                .take(player.visible)
-                .enumerate()
-            {
-                if glyph.character == '\n' {
-                    x = left;
-                    y += 25.;
-                    continue;
-                }
-                let opacity = future
-                    .as_ref()
-                    .and_then(|endpoint| {
-                        let (players, a) = (endpoint.players, endpoint.alpha);
-                        let next = players.get(&slot).filter(|p| {
-                            p.operation.id() == player.operation.id() && p.page == player.page
-                        })?;
-                        let v = f32::from(player.glyph_alpha(index));
-                        Some((v + (f32::from(next.glyph_alpha(index)) - v) * a) / 255.)
-                    })
-                    .unwrap_or(f32::from(player.glyph_alpha(index)) / 255.);
-                if let Some(id) = glyph.input_glyph {
-                    let keymap = preferences.map(|p| &p.keymap).unwrap_or_else(|| {
-                        static DEFAULT: std::sync::LazyLock<resonance_content::input::Keymap> =
-                            std::sync::LazyLock::new(Default::default);
-                        &*DEFAULT
-                    });
-                    for prompt in crate::input_icons::controller_quads(
-                        input_atlas,
-                        keymap,
-                        usize::from(id),
-                        [x, y, x + DIALOGUE_INPUT_SIZE, y + DIALOGUE_INPUT_SIZE],
-                        presentation_tick % 40 < 20,
-                        menu.map_or(crate::input_icons::PromptDevice::Keyboard, |m| {
-                            m.prompt_device()
-                        }),
-                    )? {
-                        batches[layer::INPUT].quad(
-                            prompt.rect,
-                            glyph_uv(prompt.uv),
-                            [1., 1., 1., opacity],
-                        );
-                    }
-                    x += DIALOGUE_INPUT_SIZE;
-                    continue;
-                }
-                let spec =
-                    self.font.glyphs.get(&glyph.character).with_context(|| {
-                        format!("uncooked dialogue glyph {:?}", glyph.character)
-                    })?;
-                let crop = viewport.widths.get(&glyph.character).copied();
-                let advance = body_advance(glyph.character, spec.advance, crop);
-                let width = if crop.is_some() {
-                    advance
-                } else {
-                    body_glyph_width(glyph.character)
-                };
-                if let Some(choice) = world.choices.get(&slot)
-                    && let resonance_events::dialogue::Selection::Number(number) = &choice.selection
-                    && let Some(range) = &player.current().number
-                    && index + 1 + usize::from(number.place) == range.end
-                    && player.fully_revealed()
-                    && (player.accepts_input() || !choice.operation.is_pending())
-                {
-                    highlight.quad(
-                        [x, y, x + advance, y + 25.],
-                        [0.5; 4],
-                        [0.5, 0.625, 1., 0.5],
-                    );
-                }
-                batches[layer::FONT].quad(
-                    [x, y, x + width, y + 25.],
-                    dialogue_uv(spec.rect, crop),
-                    [
-                        f32::from(glyph.color[0]) / 255.,
-                        f32::from(glyph.color[1]) / 255.,
-                        f32::from(glyph.color[2]) / 255.,
-                        opacity,
-                    ],
-                );
-                x += advance;
-            }
-            let [inset, rise, name_height] = match viewport.canvas_scale() {
-                Some([sx, sy]) => [7. / sx, 28. / sy, 21. / sy],
-                None => [6., 24., 18.],
-            };
-            x = left - inset;
-            let name_top = frame_rect[1] - rise;
-            for character in speaker.chars().filter(|_| opening.is_none()) {
-                let spec = self
-                    .font
-                    .glyphs
-                    .get(&character)
-                    .context("uncooked speaker-name glyph")?;
-                let crop = viewport.widths.get(&character).copied();
-                let scale = self.spec.layout.speaker_width;
-                let (width, advance) = match crop {
-                    Some(w) => {
-                        let width = proportional_width(w, scale);
-                        (width, width)
-                    }
-                    None => (
-                        spec.advance as f32 * scale,
-                        (spec.advance as f32 - 3.) * scale,
-                    ),
-                };
-                batches[layer::FONT].quad(
-                    [x, name_top, x + width, name_top + name_height],
-                    dialogue_uv(spec.rect, crop),
-                    [1.; 4],
-                );
-                x += advance;
-            }
-            batches[layer::FONT].append(highlight);
             if !player.persistent
                 && player.fully_revealed()
                 && player.accepts_input()
                 && request.flags & flags::FRAMELESS == 0
                 && (player.page + 1 < player.pages.len()
                     || request.flags & flags::TIMED == 0
-                        && !world
-                            .choices
-                            .get(&slot)
-                            .is_some_and(|c| c.operation.is_pending()))
+                        && !choice.is_some_and(|c| c.operation.is_pending()))
             {
                 // Add the pulsing icon after the frame masks so the tail shows through it.
                 let bottom = frame_rect[3];
@@ -1777,7 +1807,7 @@ impl DialogueDraw<'_> {
                     [1., 1., 1., opacity],
                 );
             }
-            for (index, mut batch) in batches.into_iter().enumerate() {
+            for (index, batch) in batches.iter_mut().enumerate() {
                 if opening.is_some() {
                     for color in &mut batch.colors {
                         color[3] = (color[3] * 128.).trunc() / 255.;
@@ -1787,55 +1817,36 @@ impl DialogueDraw<'_> {
                     continue;
                 }
                 let key = (slot, index);
-                used.insert(key);
-                let coverage = match index {
-                    // The widescreen frame blends over its backing. Cutting
-                    // it away under filtered edges exposes the scene.
-                    _ if fill_scale.is_some() => Coverage::default(),
-                    layer::FRAME => ornament_coverage.clone(),
-                    layer::POINTER => corner_coverage.clone(),
-                    layer::CORNERS => speaker_fill_coverage.clone(),
-                    layer::SPEAKER_FILL => speaker_coverage.clone(),
-                    layer::POINTER_FILL => pointer_coverage.clone(),
-                    layer::FILL => fill_coverage.clone(),
-                    layer::BEVEL => frame_coverage.clone(),
-                    _ => Coverage::default(),
-                };
-                let texture_index = if matches!(index, layer::FILL | layer::BEVEL) {
-                    preferences.map_or(7, |s| {
-                        if s.window == 0 && s.background == 5 {
-                            8
-                        } else {
-                            usize::from(s.background) + 2
-                        }
-                    })
+                // Cutting away the widescreen backing under filtered edges exposes the scene.
+                let coverage = if fill_scale.is_some() {
+                    Coverage::default()
                 } else {
-                    layer::TEXTURES[index]
+                    mask(index)
                 };
-                let size = match index {
-                    layer::FONT => [self.font.width, self.font.height],
-                    layer::INPUT => input_atlas.size,
-                    layer::CURSOR => cursor_size,
-                    _ => [
-                        self.spec.textures[texture_index].width,
-                        self.spec.textures[texture_index].height,
-                    ],
+                let (source, size) = match index {
+                    layer::CURSOR => cursor.unwrap_or((&images[CURSOR_ATLAS], cursor_size)),
+                    layer::INPUT => (input_image, input_atlas.size),
+                    layer::FONT => (&images[FONT_ATLAS], [self.font.width, self.font.height]),
+                    _ => {
+                        let atlas = if matches!(index, layer::FILL | layer::BEVEL) {
+                            fill
+                        } else {
+                            layer::TEXTURES[index]
+                        };
+                        let texture = &self.spec.textures[atlas];
+                        (&images[atlas], [texture.width, texture.height])
+                    }
                 };
-                let layer = self
-                    .layers
+                let layer = layers
                     .get_mut(&key)
                     .context("dialogue layer was not prepared")?;
+                used[usize::from(slot)][index] = true;
                 let material = materials
                     .get(&layer.material)
                     .context("dialogue layer material was removed")?;
-                let source = match index {
-                    layer::CURSOR => cursor_image,
-                    layer::INPUT => input_image,
-                    _ => &self.images[texture_index],
-                };
                 let sampling = if index == layer::FILL && fill_scale.is_some() {
                     // The frame atlas already uses linear repeat sampling.
-                    &self.images[layer::TEXTURES[layer::FRAME]]
+                    &images[layer::TEXTURES[layer::FRAME]]
                 } else {
                     source
                 };
@@ -1852,12 +1863,11 @@ impl DialogueDraw<'_> {
                     position[0] *= self.spec.layout.scale[0];
                     position[1] *= self.spec.layout.scale[1];
                 }
-                layer.update(batch, size);
-                layer.show(true, commands);
+                layer.publish_ref(batch, size, commands);
             }
         }
-        for (key, layer) in self.layers.iter_mut() {
-            if !used.contains(key) {
+        for (&(slot, index), layer) in layers.iter_mut() {
+            if !used[usize::from(slot)][index] {
                 layer.show(false, commands);
             }
         }
@@ -1872,6 +1882,14 @@ struct DialogueCamera<'a> {
     up: Vec3,
 }
 impl<'a> DialogueCamera<'a> {
+    fn continuous_speaker(&self, next: &Self, id: i32) -> bool {
+        match (self.world.actors.get(&id), next.world.actors.get(&id)) {
+            (Some(a), Some(b)) => crate::field_view::prediction::continuous_actor(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn speaker_position(&self, id: i32, attached: &BTreeMap<i32, Vec3>) -> Option<Vec3> {
         let actor = self.world.field_model_actor(id)?;
         Some(attached.get(&id).copied().unwrap_or_else(|| {
@@ -1938,11 +1956,9 @@ pub(super) fn subtitles(
         .is_none_or(|p| p.settings.preferences.movie_subtitles);
     let ready = art.ready(&images);
     let Artwork {
-        font,
-        spec,
-        subtitle_layer,
-        ..
+        font, spec, hud, ..
     } = &mut **art;
+    let subtitle_layer = hud.as_mut().map(|hud| &mut hud.subtitle);
     let cue = frame.filter(|_| story && enabled).and_then(|frame| {
         // Subtitle cue frames are one-based; the decoded movie frame is zero-based.
         movie
@@ -1971,7 +1987,7 @@ fn draw_subtitle(
     cue: &resonance_content::font::SubtitleCue,
     font: &BitmapFont,
     widths: &std::collections::BTreeMap<char, u16>,
-    layer: &mut Option<Layer>,
+    mut layer: Option<&mut Layer>,
     commands: &mut Commands,
     failures: &mut super::field_view::Failures,
 ) {
@@ -2010,15 +2026,14 @@ fn draw_subtitle(
                 }
             }
         }
-        if batch.positions.is_empty() {
-            if let Some(layer) = layer {
+        if batch.is_empty() {
+            if let Some(layer) = layer.as_mut() {
                 layer.show(false, commands);
             }
             return Ok(());
         }
         let layer = layer.as_mut().context("subtitle layer was not prepared")?;
-        layer.update(batch, [font.width, font.height]);
-        layer.show(true, commands);
+        layer.publish_ref(&batch, [font.width, font.height], commands);
         Ok(())
     })();
     if let Err(error) = result {
@@ -2416,194 +2431,117 @@ fn frame(
     preferences: Option<&resonance_content::menu_data::CustomizeSettings>,
     fill_scale: Option<[f32; 2]>,
 ) {
-    let white = [1.; 4];
-    let pointer_art = pointer
-        .filter(|[x, _]| x - 16. >= x0 && x + 16. <= x1)
-        .map(|[x, _]| {
-            if box_above_speaker(flags, pointer) {
-                (
-                    [x - 16., y1 + 12., x + 16., y1 + POINTER_REACH],
-                    [112., 208., 144., 232.],
-                    [64., 160., 96., 184.],
-                )
-            } else {
-                (
-                    [x - 16., y0 - POINTER_REACH, x + 16., y0 - 12.],
-                    [144., 232., 176., 208.],
-                    [64., 184., 96., 160.],
-                )
-            }
-        });
-    let defaults = resonance_content::menu_data::CustomizeSettings::default();
-    let preferences = preferences.unwrap_or(&defaults);
-    let colors = &preferences.colors;
+    use layer::*;
+    let style = preferences.unwrap_or(&DEFAULT_UI);
     let tint = if flags & flags::GREEN != 0 {
-        colors.popup
+        style.colors.popup
     } else if flags & flags::RED != 0 {
-        colors.choice
+        style.colors.choice
     } else {
-        colors.dialogue
+        style.colors.dialogue
     };
-    let blue = tint.map(|c| f32::from(c) / 255.);
+    let [r, g, b, alpha] = tint;
+    let rgb = [r, g, b];
+    let color = |[r, g, b]: [u8; 3]| [r, g, b, alpha].map(|c| f32::from(c) / 255.);
+    let fill = color(rgb);
+    let light = color(rgb.map(|v| v.saturating_add(64)));
+    let dark = color(rgb.map(|v| (v / 2).saturating_sub(64)));
+    let plain = style.window == 0;
+    // Frame styles share an atlas. Each background occupies a 32-pixel row.
+    let row = [96., 208., 152.][usize::from(style.window)];
+    let pattern = f32::from(style.background) * 32.;
+    let white = [1.; 4];
     if let Some(width) = name_width {
-        for (rect, uv, overlay) in [
-            (
-                [x0 - 24., y0 - 28., x0 - 8., y0 + 4.],
-                [80., 208., 96., 240.],
-                [32., 160., 48., 192.],
-            ),
-            (
-                [x0 - 8., y0 - 28., x0 + width, y0 + 4.],
-                [94., 208., 96., 240.],
-                [46., 160., 50., 192.],
-            ),
-            (
-                [x0 + width, y0 - 28., x0 + width + 16., y0 + 4.],
-                [96., 208., 112., 240.],
-                [48., 160., 64., 192.],
-            ),
-        ] {
-            batch[layer::TOP_FRAME].quad(rect, uv, white);
-            batch[layer::SPEAKER_FILL].quad(rect, overlay, blue);
-        }
-    }
-    for (slice, (rect, uv)) in [
-        (
-            [x0 - 16., y0 - 16., x0 + 8., y0 + 8.],
-            [0., 208., 24., 232.],
-        ),
-        (
-            [x1 - 8., y0 - 16., x1 + 16., y0 + 8.],
-            [24., 208., 48., 232.],
-        ),
-        (
-            [x0 - 16., y1 - 8., x0 + 8., y1 + 16.],
-            [0., 232., 24., 256.],
-        ),
-        (
-            [x1 - 8., y1 - 8., x1 + 16., y1 + 16.],
-            [24., 232., 48., 256.],
-        ),
-        ([x0 - 16., y0 + 7., x0, y1 - 8.], [64., 208., 80., 224.]),
-        (
-            [x1 + 12., y0 + 7., x1 + 28., y1 - 8.],
-            [64., 224., 80., 240.],
-        ),
-        ([x0 + 8., y0 - 16., x1 - 8., y0], [48., 208., 64., 224.]),
-        (
-            [x0 + 8., y1 + 12., x1 - 8., y1 + 28.],
-            [48., 224., 64., 240.],
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        // Artwork coverage clips this border at the speaker tab and pointer.
-        // Rectangular clipping incorrectly removes its corner through the
-        // tab's transparent tip while a narrow window is expanding.
-        // Corners own their one-pixel overlap with strips; blending it twice
-        // would darken the translucent window.
-        batch[if slice < 4 {
-            layer::CORNERS
+        let tab = if plain {
+            color(rgb.map(|v| v.saturating_add(128)))
         } else {
-            layer::FRAME
-        }]
-        .quad(rect, uv, white);
-    }
-    if let Some((rect, uv, overlay)) = pointer_art {
-        batch[layer::POINTER].quad(rect, uv, white);
-        batch[layer::POINTER_FILL].quad(rect, overlay, blue);
-    }
-    if let Some([sx, sy]) = fill_scale {
-        // The tiled rectangle includes 16 canvas pixels under each edge.
-        let (dx, dy) = (16. / sx, 16. / sy);
-        batch[layer::FILL].quad(
-            [x0 - dx, y0 - dy, x1 + dx, y1 + dy],
-            [0., 0., (x1 - x0) * sx + 32., (y1 - y0) * sy + 32.],
-            blue,
-        );
-    } else {
-        batch[layer::FILL].quad(
-            [x0 - 14., y0 - 14., x1 + 14., y1 + 14.],
-            [0., 0., x1 - x0, y1 - y0],
-            blue,
-        );
-    }
-    // Frame styles share one atlas; background overlays occupy 32-pixel rows.
-    let row = [96., 208., 152.][usize::from(preferences.window)];
-    for index in [
-        layer::FRAME,
-        layer::CORNERS,
-        layer::POINTER,
-        layer::TOP_FRAME,
-    ] {
-        for uv in &mut batch[index].uv {
-            uv[1] += row - 208.;
-        }
-    }
-    let pattern = f32::from(preferences.background) * 32.;
-    for index in [layer::SPEAKER_FILL, layer::POINTER_FILL] {
-        for uv in &mut batch[index].uv {
-            uv[1] += pattern - 160.;
-            if index == layer::SPEAKER_FILL && preferences.window == 2 {
-                uv[0] -= 32.;
+            white
+        };
+        let u = if style.window == 2 { 0. } else { 32. };
+        let end = x0 + width;
+        for (left, right, outline, overlay) in [
+            (x0 - 24., x0 - 8., [80., 96.], [u, u + 16.]),
+            (x0 - 8., end, [94., 96.], [u + 14., u + 18.]),
+            (end, end + 16., [96., 112.], [u + 16., u + 32.]),
+        ] {
+            let rect = [left, y0 - 28., right, y0 + 4.];
+            batch[TOP_FRAME].quad(rect, [outline[0], row, outline[1], row + 32.], tab);
+            if !plain {
+                batch[SPEAKER_FILL].quad(
+                    rect,
+                    [overlay[0], pattern, overlay[1], pattern + 32.],
+                    fill,
+                );
             }
         }
     }
-    if preferences.window == 0 {
-        let color = |rgb: [u8; 3]| {
-            [
-                f32::from(rgb[0]) / 255.,
-                f32::from(rgb[1]) / 255.,
-                f32::from(rgb[2]) / 255.,
-                blue[3],
-            ]
-        };
-        let rgb = [tint[0], tint[1], tint[2]];
-        let light = color(rgb.map(|v| v.saturating_add(64)));
-        let dark = color(rgb.map(|v| (v / 2).saturating_sub(64)));
-        let tab = color(rgb.map(|v| v.saturating_add(128)));
-        batch[layer::TOP_FRAME].colors.fill(tab);
-        batch[layer::SPEAKER_FILL] = Batch::default();
-        batch[layer::POINTER] = Batch::default();
-        if pointer_art.is_some() {
-            let above = box_above_speaker(flags, pointer);
-            let pattern = if preferences.background == 5 {
-                2
-            } else {
-                preferences.background
-            };
-            let y = f32::from(pattern) * 32.;
-            let [a, b] = if above {
-                [y + 6., y + 30.]
-            } else {
-                [y + 24., y + 2.]
-            };
-            batch[layer::POINTER_FILL].uv = vec![[64., a], [96., a], [96., b], [64., b]];
-            batch[layer::POINTER_FILL]
-                .colors
-                .fill(if above { dark } else { light });
+
+    // Coverage masks the tab and pointer, including their transparent tips.
+    // Corners own their one-pixel overlap with strips to avoid double blending.
+    for (top, bottom, v) in [(y0 - 16., y0 + 8., row), (y1 - 8., y1 + 16., row + 24.)] {
+        for (left, right, u) in [(x0 - 16., x0 + 8., 0.), (x1 - 8., x1 + 16., 24.)] {
+            batch[CORNERS].quad([left, top, right, bottom], [u, v, u + 24., v + 24.], white);
         }
+    }
+    for (rect, u, v) in [
+        ([x0 - 16., y0 + 7., x0, y1 - 8.], 64., row),
+        ([x1 + 12., y0 + 7., x1 + 28., y1 - 8.], 64., row + 16.),
+        ([x0 + 8., y0 - 16., x1 - 8., y0], 48., row),
+        ([x0 + 8., y1 + 12., x1 - 8., y1 + 28.], 48., row + 16.),
+    ] {
+        batch[FRAME].quad(rect, [u, v, u + 16., v + 16.], white);
+    }
+
+    if let Some([x, _]) = pointer.filter(|[x, _]| x - 16. >= x0 && x + 16. <= x1) {
+        let above = box_above_speaker(flags, pointer);
+        let (top, bottom) = if above {
+            (y1 + 12., y1 + POINTER_REACH)
+        } else {
+            (y0 - POINTER_REACH, y0 - 12.)
+        };
+        let rect = [x - 16., top, x + 16., bottom];
+        let (a, b, tint) = if plain {
+            let y = if style.background == 5 { 64. } else { pattern };
+            if above {
+                (y + 6., y + 30., dark)
+            } else {
+                (y + 24., y + 2., light)
+            }
+        } else {
+            let (uv, a, b) = if above {
+                ([112., row, 144., row + 24.], pattern, pattern + 24.)
+            } else {
+                ([144., row + 24., 176., row], pattern + 24., pattern)
+            };
+            batch[POINTER].quad(rect, uv, white);
+            (a, b, fill)
+        };
+        batch[POINTER_FILL].quad(rect, [64., a, 96., b], tint);
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    // Widescreen backing includes 16 canvas pixels under each edge.
+    let (dx, dy, mut uv) = match fill_scale {
+        Some([sx, sy]) => (16. / sx, 16. / sy, [0., 0., w * sx + 32., h * sy + 32.]),
+        None => (14., 14., [0., 0., w, h]),
+    };
+    if plain && style.background == 5 {
+        uv = [0., 0., 32., 32.];
+    }
+    batch[FILL].quad([x0 - dx, y0 - dy, x1 + dx, y1 + dy], uv, fill);
+    if plain {
         let [left, top, right, bottom] = [x0 - 14., y0 - 14., x1 + 14., y1 + 14.];
-        for (rect, color) in [
+        for (rect, tint) in [
             ([left, top, right, top + 4.], light),
             ([left, bottom - 4., right, bottom], dark),
             ([left, top + 4., left + 4., bottom - 4.], light),
             ([right - 4., top + 4., right, bottom - 4.], dark),
         ] {
-            batch[layer::BEVEL].quad(rect, [0., 0., (x1 - x0) * 2., (y1 - y0) * 2.], color);
+            batch[BEVEL].quad(rect, [0., 0., w * 2., h * 2.], tint);
         }
-        batch[layer::FILL].colors = [
-            rgb,
-            rgb.map(|v| (u16::from(v) * 3 / 4) as u8),
-            rgb.map(|v| v / 2),
-            rgb.map(|v| (u16::from(v) * 3 / 4) as u8),
-        ]
-        .map(color)
-        .to_vec();
-        if preferences.background == 5 {
-            batch[layer::FILL].uv = vec![[0., 0.], [32., 0.], [32., 32.], [0., 32.]];
-        }
+        let mid = color(rgb.map(|v| (u16::from(v) * 3 / 4) as u8));
+        batch[FILL]
+            .colors
+            .copy_from_slice(&[fill, mid, color(rgb.map(|v| v / 2)), mid]);
     }
 }
 
@@ -2695,9 +2633,23 @@ struct Batch {
     clipped_bounds: BTreeMap<usize, [f32; 4]>,
     pattern_uv: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
 }
 impl Batch {
+    // All UI primitives are four corners in clockwise canvas order.
+    const TRIANGLES: [usize; 6] = [0, 2, 1, 0, 3, 2];
+
+    fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.positions.clear();
+        self.uv.clear();
+        self.clipped_bounds.clear();
+        self.pattern_uv.clear();
+        self.colors.clear();
+    }
+
     fn translate_uv(&mut self, offset: [i16; 2]) {
         if offset != [0, 0] {
             let [x, y] = offset.map(f32::from);
@@ -2717,10 +2669,7 @@ impl Batch {
     /// Geometry and color may move; changing glyphs, atlas frames and topology
     /// remain discrete so input speculation cannot morph unrelated UI content.
     fn interpolate(&mut self, next: &Self, alpha: f32) {
-        if self.indices != next.indices
-            || self.positions.len() != next.positions.len()
-            || self.uv.len() != next.uv.len()
-        {
+        if self.positions.len() != next.positions.len() || self.uv.len() != next.uv.len() {
             return;
         }
         for start in (0..self.positions.len()).step_by(4) {
@@ -2778,19 +2727,17 @@ impl Batch {
         }
     }
     fn append(&mut self, other: Self) {
-        let offset = self.positions.len() as u32;
+        let offset = self.positions.len();
         self.positions.extend(other.positions);
         self.uv.extend(other.uv);
         self.clipped_bounds.extend(
             other
                 .clipped_bounds
                 .into_iter()
-                .map(|(first, bounds)| (first + offset as usize, bounds)),
+                .map(|(first, bounds)| (first + offset, bounds)),
         );
         self.pattern_uv.extend(other.pattern_uv);
         self.colors.extend(other.colors);
-        self.indices
-            .extend(other.indices.into_iter().map(|i| i + offset));
     }
     fn quad(
         &mut self,
@@ -2798,7 +2745,6 @@ impl Batch {
         [u0, v0, u1, v1]: [f32; 4],
         color: [f32; 4],
     ) {
-        let start = self.positions.len() as u32;
         self.positions.extend([
             [left - 320., 240. - top, 0.],
             [right - 320., 240. - top, 0.],
@@ -2807,8 +2753,6 @@ impl Batch {
         ]);
         self.uv.extend([[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
         self.colors.extend([color; 4]);
-        self.indices
-            .extend([start, start + 2, start + 1, start, start + 3, start + 2]);
     }
     fn uv_bounds(quad: &[[f32; 2]]) -> [f32; 4] {
         let lower: [f32; 2] = std::array::from_fn(|axis| {
@@ -2823,34 +2767,36 @@ impl Batch {
     }
     fn vertices(&self, [width, height]: [u32; 2]) -> impl Iterator<Item = UiVertex> + '_ {
         let normalize = move |uv: [f32; 2]| [uv[0] / width as f32, uv[1] / height as f32];
-        let mut cell = (usize::MAX, [0.; 4]);
-        self.indices.iter().map(move |&index| {
-            let index = index as usize;
-            // Clipping retains the unclipped cell: fragment clamping must not
-            // change the authored UV slope or bleed into a neighbouring glyph.
-            let first = index / 4 * 4;
-            if cell.0 != first {
-                cell = (
-                    first,
-                    self.clipped_bounds.get(&first).copied().unwrap_or_else(|| {
-                        Self::uv_bounds(&self.uv[first..(first + 4).min(self.uv.len())])
-                    }),
-                );
-            }
-            let [left, top, right, bottom] = cell.1;
-            UiVertex {
-                position: self.positions[index],
-                uv: normalize(self.uv[index]),
-                pattern_uv: normalize(self.pattern_uv.get(index).copied().unwrap_or_default()),
-                color: self.colors[index],
-                bounds: [
+        debug_assert_eq!(self.positions.len() % 4, 0);
+        self.positions
+            .chunks_exact(4)
+            .enumerate()
+            .flat_map(move |(cell, positions)| {
+                let first = cell * 4;
+                // Keep the original UV bounds when clipping, so fragments never
+                // sample an adjacent cell or change the slope of a glyph.
+                let [left, top, right, bottom] = self
+                    .clipped_bounds
+                    .get(&first)
+                    .copied()
+                    .unwrap_or_else(|| Self::uv_bounds(&self.uv[first..first + 4]));
+                let bounds = [
                     left / width as f32,
                     top / height as f32,
                     right / width as f32,
                     bottom / height as f32,
-                ],
-            }
-        })
+                ];
+                let corners: [_; 4] = std::array::from_fn(|i| UiVertex {
+                    position: positions[i],
+                    uv: normalize(self.uv[first + i]),
+                    pattern_uv: normalize(
+                        self.pattern_uv.get(first + i).copied().unwrap_or_default(),
+                    ),
+                    color: self.colors[first + i],
+                    bounds,
+                });
+                Self::TRIANGLES.map(|i| corners[i])
+            })
     }
 
     fn geometry(&self, size: [u32; 2]) -> UiGeometry {
@@ -2861,483 +2807,429 @@ impl Batch {
 }
 
 #[cfg(test)]
-use crate::test_support::field_checkpoint;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        field_view::{Controls, RecoverField, advance_live},
+        field_warm, menu_backdrop as backdrop,
+        new_game::{FieldPackage, PreparedSkit, Session},
+    };
+    use bevy::ecs::system::RunSystemOnce;
+    use resonance_content::{diagnostics::Diagnostics, library::Library};
+    use resonance_game::{menu::Page, skit::Playback};
+    use std::{
+        path::Path,
+        sync::{Arc, atomic::Ordering},
+        time::Instant,
+    };
+
+    const UNUSED: &str = "missing-unused-menu-portrait.ktx2";
+    const SELECTED: &str = "missing-selected-world-map.ktx2";
+    const ESSENTIAL: &str = "missing-essential-dialogue.ktx2";
+    const PORTRAIT: &str = "missing-active-skit.ktx2";
+
+    // CPU preparation sees healthy pixels in the overlay. The AssetServer
+    // opens only the base directory so each image fails independently.
+    fn failure_overlay(root: &Path, overlay: &Path) -> Result<Library> {
+        use resonance_content::preparation::JSON_LIMIT;
+        resonance_content::library::init_mod(overlay)?;
+        let base = Library::open(root, &[])?;
+        let redirect = |path: &mut String, missing: &str| -> Result<()> {
+            fs::copy(root.join(&*path), overlay.join(missing))?;
+            *path = missing.to_owned();
+            Ok(())
+        };
+        let mut menu: resonance_content::menu::document::Definition =
+            base.snapshot().json("ui/menu.jsonc", JSON_LIMIT)?;
+        for (role, missing) in [("sylvarant_map", SELECTED), ("kratos_portrait", UNUSED)] {
+            redirect(&mut menu.images.get_mut(role).unwrap().image, missing)?;
+        }
+        let mut dialogue = base.document::<DialogueArt>(DialogueArt::PATH)?.clone();
+        redirect(&mut dialogue.textures[0].path, ESSENTIAL)?;
+        // Skit 600 opens with Lloyd's neutral pose.
+        let portrait_path = "portraits/lloyd/neutral/portrait.jsonc";
+        let mut portrait: serde_json::Value = base.snapshot().json(portrait_path, JSON_LIMIT)?;
+        let image = &mut portrait["images"][0]["image"];
+        let serde_json::Value::String(path) = image else {
+            anyhow::bail!("missing portrait base")
+        };
+        redirect(path, PORTRAIT)?;
+        for (path, bytes) in [
+            ("ui/menu.jsonc", serde_json::to_vec(&menu)?),
+            (DialogueArt::PATH, serde_json::to_vec(&dialogue)?),
+            (portrait_path, serde_json::to_vec(&portrait)?),
+        ] {
+            let path = overlay.join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
+        }
+        Library::open_paths(root, &[overlay.to_owned()])
+    }
+
+    fn failure_session(
+        library: &Library,
+        paranoid: bool,
+    ) -> Result<(Session, Playback, resonance_events::Operation)> {
+        let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
+        let package = Arc::new(FieldPackage::capture(
+            library,
+            &field,
+            &mut Default::default(),
+            || false,
+            Diagnostics::new(paranoid),
+        )?);
+        let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
+        let mut session = Session::load_prepared(package, Some(checkpoint.clone()), None)?;
+        session.audio = None;
+        // Obtain the completion token of an actual script-owned preview.
+        let words = [
+            4u16, 0, 0, 0, 0x0200, 600, 0, 0x3000, 0x4000, 0x20ee, 0x20ff,
+        ];
+        let bytes = words
+            .into_iter()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        let mut caller = resonance_events::EventRuntime::new(
+            Arc::new(symphonia_script::Program::decode(&bytes)?),
+            Arc::new(session.events().resources().clone()),
+        )?;
+        let request = caller
+            .world
+            .skit_request
+            .take()
+            .context("preview did not request skit")?;
+        let completion = request.operation.clone();
+        let selected = PreparedSkit::capture(
+            session.files(),
+            session.events().resources().clone(),
+            request.key.clone(),
+            session.audio_assets().clone(),
+            session.events().skit_assets()?,
+            || false,
+        )?;
+        let field = session.field_mut();
+        field.events.world.skit_request = Some(request);
+        field.activate_skit(selected.prepared)?;
+        for _ in 0..300 {
+            field.step(Default::default())?;
+            let Some(playback) = &field.active_skit else {
+                continue;
+            };
+            let Some(scene) = &playback.events.world.skit else {
+                continue;
+            };
+            let Some(portrait) = scene.portraits.values().next() else {
+                continue;
+            };
+            let catalog = playback.events.resources().skits.as_ref().unwrap();
+            assert_eq!(
+                catalog.portraits[&portrait.resource].images[0].image,
+                PORTRAIT
+            );
+            let playback = field.active_skit.take().unwrap();
+            session.reload(checkpoint)?;
+            session.audio = None;
+            return Ok((session, playback, completion));
+        }
+        anyhow::bail!("skit did not publish a portrait")
+    }
+
+    fn failure_app(root: &Path, session: Session) -> Result<(App, Handle<Image>, Handle<Image>)> {
+        use crate::materials::TitleSurface;
+        use bevy::image::CompressedImageFormats;
+        let mut app = App::new();
+        crate::texture::decoded_files(&mut app, root);
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin {
+                file_path: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        ))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<Surface>()
+        .init_asset::<WorldAsset>()
+        .init_asset::<TitleSurface>()
+        .init_asset::<backdrop::Material>()
+        .register_asset_loader(crate::texture::Loader(CompressedImageFormats::NONE))
+        .init_resource::<Controls>()
+        .init_resource::<crate::display::Display>()
+        .init_resource::<crate::scene::SampledImages>()
+        .init_resource::<field_warm::Shared>()
+        .init_resource::<crate::loading::Resident>()
+        .add_message::<AppExit>();
+        let world = app.world_mut();
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Rectangle::new(640., 480.));
+        let image = world.resource_mut::<Assets<Image>>().add(Image::default());
+        let material = world
+            .resource_mut::<Assets<backdrop::Material>>()
+            .add(backdrop::Material::visible(image));
+        world.spawn((backdrop::Quad, Mesh2d(mesh), MeshMaterial2d(material)));
+        let server = world.resource::<AssetServer>().clone();
+        let field_art = crate::field_view::prepared_live_test_art(&session, &server);
+        let files = session.files();
+        let effects = world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            crate::field_effects::Artwork::load(
+                session.field_assets(),
+                &server,
+                &mut meshes,
+                &mut world.resource_mut::<Assets<TitleSurface>>(),
+                &files,
+                None,
+            )
+        })?;
+        let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+        let mut materials = world.remove_resource::<Assets<Surface>>().unwrap();
+        let mut art = Artwork::load_with(
+            session.field_assets(),
+            &server,
+            &mut materials,
+            &mut images,
+            CompressedImageFormats::NONE,
+            &files,
+            &Resident::default(),
+        )?;
+        let [unused, map, skit] =
+            [UNUSED, SELECTED, PORTRAIT].map(|path| server.load::<Image>(path));
+        let essential = art.dialogue.images[0].clone();
+        // Inject publication for the remaining images. Failures come from the real loader.
+        for image in art
+            .dialogue
+            .images
+            .iter()
+            .chain(art.overlays.images())
+            .chain(art.menu.images())
+            .chain([&effects.flashback_mask])
+        {
+            if ![&unused, &essential, &map].contains(&image) {
+                images.insert(image.id(), Image::default())?;
+            }
+        }
+        art.prepare(&mut world.commands(), &mut materials);
+        world.flush();
+        world.insert_resource(images);
+        world.insert_resource(materials);
+        world.insert_resource(art);
+        world.insert_resource(effects);
+        world.insert_resource(field_art);
+        world.insert_resource(session);
+        crate::field_weapons::without_models_for_test(world);
+        let start = Instant::now();
+        while [&unused, &skit, &essential, &map].into_iter().any(|image| {
+            !matches!(
+                server.get_load_state(image.id()),
+                Some(bevy::asset::LoadState::Failed(_))
+            )
+        }) {
+            anyhow::ensure!(
+                start.elapsed().as_secs() < 10,
+                "missing image did not finish failing"
+            );
+            app.update();
+            std::thread::yield_now();
+        }
+        Ok((app, essential, unused))
+    }
+
+    fn diagnostics(world: &mut World, paranoid: bool) -> Diagnostics {
+        let log = Diagnostics::new(paranoid);
+        world.insert_resource(crate::diagnostics::Diagnostics(log.clone()));
+        log
+    }
+    fn field(world: &World) -> &FieldSession {
+        world.resource::<Session>().field()
+    }
+    fn menu_art(world: &World) -> &menu::MenuArtwork {
+        &world.resource::<Artwork>().menu
+    }
+    fn check_policy(world: &World, paranoid: bool) {
+        assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
+        assert_eq!(world.contains_resource::<RecoverField>(), !paranoid);
+    }
+
+    fn check_cold_start(
+        world: &mut World,
+        paranoid: bool,
+        essential: Handle<Image>,
+        unused: Handle<Image>,
+    ) -> Result<Diagnostics> {
+        let active = |world: &World| {
+            world
+                .resource::<crate::loading::Resident>()
+                .active
+                .load(Ordering::Acquire)
+        };
+        // Diagnose essential art before waiting for a GPU, then restore it.
+        let log = diagnostics(world, paranoid);
+        assert!(!field_warm::begin_test_startup(world));
+        assert!(!active(world));
+        check_policy(world, paranoid);
+        world.remove_resource::<RecoverField>();
+        assert_eq!(log.entries().len(), 1);
+        assert_eq!(log.entries()[0].scope, "field essential artwork");
+        world.resource_mut::<Messages<AppExit>>().clear();
+        world
+            .resource_mut::<Assets<Image>>()
+            .insert(essential.id(), Image::default())?;
+        let log = diagnostics(world, paranoid);
+        assert!(
+            !menu_art(world).ready(world.resource()),
+            "fixture must fail the old global menu image gate"
+        );
+        assert!(field_warm::begin_test_startup(world));
+        let draws: Vec<_> = world
+            .query_filtered::<&MeshMaterial2d<Surface>, With<UiGeometry>>()
+            .iter(world)
+            .map(|material| material.0.clone())
+            .collect();
+        assert!(!draws.is_empty(), "startup must prepare actual UI draws");
+        for (material, essential) in world.resource::<Artwork>().prepared_layers() {
+            assert!(
+                !essential || draws.contains(material),
+                "startup must retain every essential UI material"
+            );
+        }
+        let surfaces = world.resource::<Assets<Surface>>();
+        for material in draws {
+            let surface = surfaces.get(&material).unwrap();
+            assert_ne!(surface.source.id(), unused.id());
+            assert!(surface.images_ready(world.resource()));
+        }
+        assert!(!active(world));
+        field_warm::complete_test_startup(world);
+        assert!(active(world));
+        Ok(log)
+    }
+
+    fn draw_menu(
+        mut commands: Commands,
+        mut art: ResMut<Artwork>,
+        mut live: ResMut<Session>,
+        images: Res<Assets<Image>>,
+        server: Res<AssetServer>,
+        mut failures: crate::field_view::Failures,
+    ) {
+        if let Err(error) = art.render_menu(
+            live.field(),
+            100,
+            None,
+            None,
+            &mut commands,
+            &images,
+            &server,
+        ) {
+            failures.menu_page(live.field_mut(), error);
+        }
+    }
+
+    fn check_optional_art(world: &mut World, paranoid: bool, log: &Diagnostics) -> Result<()> {
+        let ready =
+            |world: &World| menu_art(world).drawn_images_ready(world.resource(), world.resource());
+        let draw = |world: &mut World| {
+            world.run_system_once(draw_menu).unwrap();
+            world.flush();
+        };
+        let advance = |world: &mut World| {
+            world.run_system_once(advance_live).unwrap();
+        };
+        let before = field(world).events.tick();
+        advance(world);
+        assert!(field(world).events.tick() > before);
+        assert!(
+            log.entries().is_empty(),
+            "unused optional image was diagnosed"
+        );
+        world
+            .resource_mut::<Session>()
+            .field_mut()
+            .step(resonance_game::field::FieldInput {
+                pressed_buttons: [resonance_events::input::Button::Menu].into(),
+                ..Default::default()
+            })?;
+        draw(world);
+        assert!(!ready(world)?);
+        // Publish only the images selected by the drawing.
+        let images = menu_art(world).drawn_images().cloned().collect::<Vec<_>>();
+        for image in images {
+            world
+                .resource_mut::<Assets<Image>>()
+                .insert(image.id(), Image::default())?;
+        }
+        let report = &world.resource::<MenuDraws>().0;
+        report
+            .lock()
+            .unwrap()
+            .completed
+            .store(true, Ordering::Release);
+        assert!(ready(world)?);
+        assert!(menu_art(world).layers.values().any(|layer| layer.visible));
+        let retained = {
+            let mut session = world.resource_mut::<Session>();
+            let menu = session.field_mut().menu.as_mut().unwrap();
+            let party = serde_json::to_value(menu.party())?;
+            menu.start_at(Page::WorldMap);
+            menu.prime_page()?;
+            party
+        };
+        advance(world);
+        draw(world);
+        for layer in menu_art(world).layers.values() {
+            assert!(!layer.visible);
+            assert_eq!(
+                world.get::<Visibility>(layer.entity),
+                Some(&Visibility::Hidden)
+            );
+        }
+        assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
+        let menu = field(world).menu.as_ref().unwrap();
+        assert_eq!(
+            menu.page(),
+            if paranoid { Page::WorldMap } else { Page::Main }
+        );
+        assert_eq!(serde_json::to_value(menu.party())?, retained);
+        assert_eq!(log.entries().len(), 1);
+        assert!(log.entries()[0].message.contains(SELECTED));
+        if !paranoid {
+            draw(world);
+            world.resource_mut::<Session>().menu_mut().unwrap().closed = true;
+            advance(world);
+            assert!(field(world).menu.is_none());
+            world.run_system_once(draw_menu).unwrap();
+            advance(world);
+            assert!(field(world).events.tick() > before + 1);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires locally cooked field/menu assets; CPU field advancement and image failure only"]
     fn optional_images_do_not_freeze_field_and_failed_page_recovers_by_policy() -> Result<()> {
-        use crate::{
-            field_view::{Controls, advance_live},
-            new_game::Session,
-        };
-        use bevy::ecs::system::RunSystemOnce;
-        use resonance_content::diagnostics::Diagnostics;
-        use resonance_game::menu::Page;
-        use std::sync::{Arc, atomic::Ordering};
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-            Into::into,
-        );
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let mut menu_spec: resonance_content::menu::document::Definition = library
-            .snapshot()
-            .json("ui/menu.jsonc", resonance_content::preparation::JSON_LIMIT)?;
-        let unused_image_path = "missing-unused-menu-portrait.ktx2".to_owned();
-        let missing_menu_images = [
-            ("sylvarant_map", "missing-selected-world-map.ktx2"),
-            ("kratos_portrait", unused_image_path.as_str()),
-        ]
-        .map(|(role, path)| {
-            let image = menu_spec.images.get_mut(role).unwrap();
-            (
-                std::mem::replace(&mut image.image, path.to_owned()),
-                path.to_owned(),
-            )
-        });
-        let menu_bytes = serde_json::to_vec(&menu_spec)?;
-        let mut dialogue = library.document::<DialogueArt>(DialogueArt::PATH)?.clone();
-        let missing_dialogue = "missing-essential-dialogue.ktx2".to_owned();
-        let original_dialogue =
-            std::mem::replace(&mut dialogue.textures[0].path, missing_dialogue.clone());
+        let root = crate::test_support::asset_root();
         let overlay = tempfile::tempdir()?;
-        resonance_content::library::init_mod(overlay.path())?;
-        fs::create_dir(overlay.path().join("ui"))?;
-        fs::write(overlay.path().join("ui/menu.jsonc"), menu_bytes)?;
-        fs::write(
-            overlay.path().join(DialogueArt::PATH),
-            serde_json::to_vec(&dialogue)?,
-        )?;
-        // CPU preparation sees healthy pixels in the layer; the AssetServer intentionally
-        // opens only the base directory so missing visible and unused images fail independently.
-        for (original, missing) in missing_menu_images
-            .into_iter()
-            .chain([(original_dialogue, missing_dialogue)])
-        {
-            fs::copy(root.join(original), overlay.path().join(missing))?;
-        }
-        // Skit 600 opens with Lloyd. Fail the base texture for his neutral pose.
-        let portrait_path = "portraits/lloyd/neutral/portrait.jsonc";
-        let mut portrait: serde_json::Value = library
-            .snapshot()
-            .json(portrait_path, resonance_content::preparation::JSON_LIMIT)?;
-        let base = &mut portrait["images"][0]["image"];
-        fs::copy(
-            root.join(base.as_str().context("missing portrait base")?),
-            overlay.path().join("missing-active-skit.ktx2"),
-        )?;
-        *base = "missing-active-skit.ktx2".into();
-        fs::create_dir_all(overlay.path().join("portraits/lloyd/neutral"))?;
-        fs::write(
-            overlay.path().join(portrait_path),
-            serde_json::to_vec(&portrait)?,
-        )?;
-        let library =
-            resonance_content::library::Library::open_paths(&root, &[overlay.path().to_owned()])?;
-        let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
+        let library = failure_overlay(&root, overlay.path())?;
         for paranoid in [false, true] {
-            let package = Arc::new(crate::new_game::FieldPackage::capture(
-                &library,
-                &field,
-                &mut Default::default(),
-                || false,
-                Diagnostics::new(paranoid),
-            )?);
-            let files = package.files.clone();
-            let checkpoint = field_checkpoint(&files)?;
-            let mut session = Session::load_prepared(package, Some(checkpoint.clone()), None)?;
-            session.audio = None;
-            // Obtain a real completion token from a script-owned preview request.
-            let program = symphonia_script::Program::decode(
-                &[
-                    4u16, 0, 0, 0, 0x0200, 600, 0, 0x3000, 0x4000, 0x20ee, 0x20ff,
-                ]
-                .into_iter()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>(),
-            )?;
-            let mut caller = resonance_events::EventRuntime::new(
-                Arc::new(program),
-                Arc::new(session.field().events.resources().clone()),
-            )?;
-            let request = caller
-                .world
-                .skit_request
-                .take()
-                .context("preview did not request skit")?;
-            let completion = request.operation.clone();
-            let selected = crate::new_game::PreparedSkit::capture(
-                files.clone(),
-                session.events().resources().clone(),
-                request.key.clone(),
-                session.audio_assets().clone(),
-                session.events().skit_assets()?,
-                || false,
-            )?;
-            session.field_mut().events.world.skit_request = Some(request);
-            session.field_mut().activate_skit(selected.prepared)?;
-            for _ in 0..300 {
-                session.field_mut().step(Default::default())?;
-                if session
-                    .field()
-                    .active_skit
-                    .as_ref()
-                    .is_some_and(|playback| {
-                        playback
-                            .events
-                            .world
-                            .skit
-                            .as_ref()
-                            .is_some_and(|scene| !scene.portraits.is_empty())
-                    })
-                {
-                    break;
-                }
-            }
-            let mut active_skit = session.field_mut().active_skit.take();
-            let playback = active_skit.as_ref().context("skit did not activate")?;
-            let portrait = playback
-                .events
-                .world
-                .skit
-                .as_ref()
-                .and_then(|scene| scene.portraits.values().next())
-                .context("skit did not publish a portrait")?;
-            let catalog = playback.events.resources().skits.as_ref().unwrap();
-            let selected = &catalog.portraits[&portrait.resource];
-            assert_eq!(selected.images[0].image, "missing-active-skit.ktx2");
-            session.reload(&root, checkpoint)?;
-            session.audio = None;
-            let mut app = App::new();
-            crate::texture::decoded_files(&mut app, &root);
-            app.add_plugins((
-                MinimalPlugins,
-                AssetPlugin {
-                    file_path: root.to_string_lossy().into_owned(),
-                    ..Default::default()
-                },
-            ))
-            .init_asset::<Image>()
-            .init_asset::<Mesh>()
-            .init_asset::<Surface>()
-            .init_asset::<WorldAsset>()
-            .init_asset::<crate::materials::TitleSurface>()
-            .init_asset::<crate::menu_backdrop::Material>()
-            .register_asset_loader(crate::texture::Loader(
-                bevy::image::CompressedImageFormats::NONE,
-            ))
-            .init_resource::<Controls>()
-            .init_resource::<crate::display::Display>()
-            .init_resource::<crate::scene::SampledImages>()
-            .init_resource::<crate::field_warm::Shared>()
-            .add_message::<AppExit>();
-            let diagnostics = Diagnostics::new(paranoid);
-            app.insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()));
-            let resident = crate::loading::Resident::default();
-            app.insert_resource(resident);
-            let backdrop_mesh = app
-                .world_mut()
-                .resource_mut::<Assets<Mesh>>()
-                .add(Rectangle::new(640., 480.));
-            let backdrop_image = app
-                .world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::default());
-            let backdrop_material = app
-                .world_mut()
-                .resource_mut::<Assets<crate::menu_backdrop::Material>>()
-                .add(crate::menu_backdrop::Material::visible(backdrop_image));
-            app.world_mut().spawn((
-                crate::menu_backdrop::Quad,
-                Mesh2d(backdrop_mesh),
-                MeshMaterial2d(backdrop_material),
-            ));
-            let server = app.world().resource::<AssetServer>().clone();
-            let field_art = crate::field_view::prepared_live_test_art(&session, &server);
-            let effects =
-                app.world_mut()
-                    .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-                        crate::field_effects::Artwork::load(
-                            session.field_assets(),
-                            &server,
-                            &mut meshes,
-                            &mut world.resource_mut::<Assets<crate::materials::TitleSurface>>(),
-                            &files,
-                            None,
-                        )
-                    })?;
-            let mut images = app.world_mut().remove_resource::<Assets<Image>>().unwrap();
-            let mut materials = app
-                .world_mut()
-                .remove_resource::<Assets<Surface>>()
-                .unwrap();
-            let mut art = Artwork::load_with(
-                session.field_assets(),
-                &server,
-                &mut materials,
-                &mut images,
-                bevy::image::CompressedImageFormats::NONE,
-                &files,
-                &crate::field_ui::Resident::default(),
-            )?;
-            let unused_image: Handle<Image> = server.load(unused_image_path.clone());
-            let map_image: Handle<Image> = server.load("missing-selected-world-map.ktx2");
-            let skit_image: Handle<Image> = server.load("missing-active-skit.ktx2");
-            let essential_image = art.images[0].clone();
-            // Only completed image publication is injected; the missing path uses
-            // the real AssetServer failure. No GPU fidelity is claimed here.
-            for image in art
-                .images
-                .iter()
-                .chain(art.overlays.images())
-                .chain(art.menu.images())
-                .chain([&effects.flashback_mask])
-                .filter(|image| {
-                    ![&unused_image, &essential_image, &map_image]
-                        .iter()
-                        .any(|missing| image.id() == missing.id())
-                })
-            {
-                images.insert(image.id(), Image::default())?;
-            }
-            art.prepare(&mut app.world_mut().commands(), &mut materials);
-            app.world_mut().flush();
-            app.insert_resource(images)
-                .insert_resource(materials)
-                .insert_resource(art)
-                .insert_resource(effects)
-                .insert_resource(field_art)
-                .insert_resource(session);
-            crate::field_weapons::without_models_for_test(app.world_mut());
-            let start = std::time::Instant::now();
-            while [&unused_image, &skit_image, &essential_image, &map_image]
-                .iter()
-                .any(|image| {
-                    !matches!(
-                        server.get_load_state(image.id()),
-                        Some(bevy::asset::LoadState::Failed(_))
-                    )
-                })
-            {
-                anyhow::ensure!(
-                    start.elapsed().as_secs() < 10,
-                    "missing image did not finish failing"
-                );
-                app.update();
-                std::thread::yield_now();
-            }
+            let (session, playback, completion) = failure_session(&library, paranoid)?;
+            let (mut app, essential, unused) = failure_app(&root, session)?;
             let world = app.world_mut();
-            // A cold start must diagnose failed essential artwork before it
-            // creates a GPU wait. Observe the recovery request, then restore
-            // the input to exercise a successful start in the same fixture.
-            assert!(!crate::field_warm::begin_test_startup(world));
-            assert!(
-                !world
-                    .resource::<crate::loading::Resident>()
-                    .active
-                    .load(Ordering::Acquire)
-            );
-            assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
-            assert_eq!(
-                world
-                    .remove_resource::<crate::field_view::RecoverField>()
-                    .is_some(),
-                !paranoid
-            );
-            assert_eq!(diagnostics.entries().len(), 1);
-            assert_eq!(diagnostics.entries()[0].scope, "field essential artwork");
+            let log = check_cold_start(world, paranoid, essential, unused)?;
+            check_optional_art(world, paranoid, &log)?;
+
             world.resource_mut::<Messages<AppExit>>().clear();
-            world
-                .resource_mut::<Assets<Image>>()
-                .insert(essential_image.id(), Image::default())?;
-            let diagnostics = Diagnostics::new(paranoid);
-            world.insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()));
-            assert!(
-                !world
-                    .resource::<Artwork>()
-                    .menu
-                    .ready(world.resource::<Assets<Image>>()),
-                "fixture must fail the old global menu image gate"
-            );
-            assert!(crate::field_warm::begin_test_startup(world));
-            let essential_materials: Vec<_> = world
-                .resource::<Artwork>()
-                .prepared_layers()
-                .filter(|(_, essential)| *essential)
-                .map(|(material, _)| material.clone())
-                .collect();
-            // Native preparation uses the scene's retained UI canvases.
-            let draws: Vec<_> = world
-                .query_filtered::<&MeshMaterial2d<Surface>, With<UiGeometry>>()
-                .iter(world)
-                .map(|material| material.0.clone())
-                .collect();
-            assert!(!draws.is_empty(), "startup must prepare actual UI draws");
-            assert!(
-                essential_materials
-                    .iter()
-                    .all(|material| draws.contains(material)),
-                "startup must retain every essential UI material"
-            );
-            for material in draws {
-                let surface = world.resource::<Assets<Surface>>().get(&material).unwrap();
-                assert_ne!(surface.source.id(), unused_image.id());
-                assert!(surface.images_ready(world.resource::<Assets<Image>>()));
-            }
-            assert!(
-                !world
-                    .resource::<crate::loading::Resident>()
-                    .active
-                    .load(Ordering::Acquire)
-            );
-            crate::field_warm::complete_test_startup(world);
-            assert!(
-                world
-                    .resource::<crate::loading::Resident>()
-                    .active
-                    .load(Ordering::Acquire)
-            );
-            let before = world.resource::<Session>().field().events.tick();
-            world.run_system_once(advance_live).unwrap();
-            assert!(world.resource::<Session>().field().events.tick() > before);
-            assert!(
-                diagnostics.entries().is_empty(),
-                "unused optional image was diagnosed"
-            );
-            world.resource_mut::<Session>().field_mut().step(
-                resonance_game::field::FieldInput {
-                    pressed_buttons: [resonance_events::input::Button::Menu].into(),
-                    ..Default::default()
-                },
-            )?;
-            let draw = |mut commands: Commands,
-                        mut art: ResMut<Artwork>,
-                        mut live: ResMut<Session>,
-                        images: Res<Assets<Image>>,
-                        server: Res<AssetServer>,
-                        mut failures: crate::field_view::Failures| {
-                if let Err(error) = art.render_menu(
-                    live.field(),
-                    100,
-                    None,
-                    None,
-                    &mut commands,
-                    &images,
-                    &server,
-                ) {
-                    failures.menu_page(live.field_mut(), error);
-                }
-            };
-            world.run_system_once(draw).unwrap();
-            world.flush();
-            assert!(!world.resource::<Artwork>().menu.drawn_images_ready(
-                world.resource::<Assets<Image>>(),
-                world.resource::<AssetServer>()
-            )?);
-            // This CPU fixture completes only the images selected by the drawing.
-            let drawn: Vec<_> = world
-                .resource::<Artwork>()
-                .menu
-                .drawn_images()
-                .cloned()
-                .collect();
-            for image in drawn {
-                world
-                    .resource_mut::<Assets<Image>>()
-                    .insert(image.id(), Image::default())?;
-            }
-            world
-                .resource::<MenuDraws>()
-                .0
-                .lock()
-                .unwrap()
-                .completed
-                .store(true, std::sync::atomic::Ordering::Release);
-            assert!(world.resource::<Artwork>().menu.drawn_images_ready(
-                world.resource::<Assets<Image>>(),
-                world.resource::<AssetServer>()
-            )?);
-            assert!(
-                world
-                    .resource::<Artwork>()
-                    .menu
-                    .layers
-                    .values()
-                    .any(|layer| layer.visible)
-            );
-            let retained = serde_json::to_value(
-                world
-                    .resource::<Session>()
-                    .field()
-                    .menu
-                    .as_ref()
-                    .unwrap()
-                    .party(),
-            )?;
-            {
-                let mut live = world.resource_mut::<Session>();
-                let menu = live.field_mut().menu.as_mut().unwrap();
-                menu.start_at(Page::WorldMap);
-                menu.prime_page()?;
-            }
-            world.run_system_once(advance_live).unwrap();
-            world.run_system_once(draw).unwrap();
-            world.flush();
-            assert!(
-                world
-                    .resource::<Artwork>()
-                    .menu
-                    .layers
-                    .values()
-                    .all(|layer| !layer.visible
-                        && world.get::<Visibility>(layer.entity) == Some(&Visibility::Hidden))
-            );
-            assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
-            let menu = world.resource::<Session>().field().menu.as_ref().unwrap();
-            assert_eq!(
-                menu.page(),
-                if paranoid { Page::WorldMap } else { Page::Main }
-            );
-            assert_eq!(serde_json::to_value(menu.party())?, retained);
-            assert_eq!(diagnostics.entries().len(), 1);
-            assert!(
-                diagnostics.entries()[0]
-                    .message
-                    .contains("missing-selected-world-map.ktx2")
-            );
-            if !paranoid {
-                world.run_system_once(draw).unwrap();
-                world.flush();
-                world
-                    .resource_mut::<Session>()
-                    .field_mut()
-                    .menu
-                    .as_mut()
-                    .unwrap()
-                    .closed = true;
-                world.run_system_once(advance_live).unwrap();
-                assert!(world.resource::<Session>().field().menu.is_none());
-                world.run_system_once(draw).unwrap();
-                world.run_system_once(advance_live).unwrap();
-                assert!(world.resource::<Session>().field().events.tick() > before + 1);
-            }
-            world.resource_mut::<Messages<AppExit>>().clear();
-            {
-                let mut live = world.resource_mut::<Session>();
-                live.field_mut().menu = None;
-                live.field_mut().active_skit = active_skit.take();
-            }
-            let before_skit = world.resource::<Session>().field().events.tick();
-            let before_failure = diagnostics.entries().len();
-            let start = std::time::Instant::now();
+            let mut session = world.resource_mut::<Session>();
+            let live = session.field_mut();
+            live.menu = None;
+            live.active_skit = Some(playback);
+            let before_skit = live.events.tick();
+            let before_failure = log.entries().len();
+            let start = Instant::now();
             loop {
                 let world = app.world_mut();
                 world.run_system_once(advance_live).unwrap();
                 world.flush();
-                if diagnostics.entries().len() > before_failure {
+                if log.entries().len() > before_failure {
                     break;
                 }
                 let session = world.resource::<Session>();
@@ -3356,24 +3248,13 @@ mod tests {
                 app.update();
                 std::thread::yield_now();
             }
-            let world = app.world_mut();
-            assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
-            assert_eq!(
-                world.contains_resource::<crate::field_view::RecoverField>(),
-                !paranoid
-            );
-            // Required active art stops this scene; its owner handles return to
-            // title. Do not complete the script as if the skit had played.
+            // A required portrait stops this scene without completing the script.
+            let world = app.world();
+            check_policy(world, paranoid);
             assert!(completion.is_pending());
-            assert!(world.resource::<Session>().field().active_skit.is_some());
-            assert_eq!(
-                world.resource::<Session>().field().events.tick(),
-                before_skit
-            );
-            assert_eq!(
-                diagnostics.entries().last().unwrap().scope,
-                "field skit artwork"
-            );
+            assert!(field(world).active_skit.is_some());
+            assert_eq!(field(world).events.tick(), before_skit);
+            assert_eq!(log.entries().last().unwrap().scope, "field skit artwork");
         }
         Ok(())
     }
@@ -3422,6 +3303,7 @@ mod tests {
                                 entity,
                                 geometry: UiGeometry::default(),
                                 material: Handle::default(),
+                                populated: false,
                                 uploaded: None,
                                 visible: true,
                             });
@@ -3429,7 +3311,7 @@ mod tests {
                                 &cue,
                                 &font,
                                 &Default::default(),
-                                &mut layer,
+                                layer.as_mut(),
                                 &mut commands,
                                 &mut failures,
                             );
@@ -3458,8 +3340,7 @@ mod tests {
         let mut batch = Batch::default();
         batch.quad([20., 30., 60., 90.], [0., 0., 8., 16.], [0.5; 4]);
         for _ in 0..2 {
-            layer.update(batch.clone(), [8, 16]);
-            layer.show(true, &mut world.commands());
+            layer.publish_ref(&batch, [8, 16], &mut world.commands());
             world.flush();
             assert_eq!(
                 world.get::<Visibility>(layer.entity),
@@ -3474,8 +3355,15 @@ mod tests {
             assert_eq!(frame.vertices.len(), 6);
             assert_eq!(frame.vertices[0].position, [-300., 210., 0.]);
             assert_eq!(frame.vertices[1].uv, [1., 1.]);
-            layer.update(Batch::default(), [1, 1]);
-            layer.show(true, &mut world.commands());
+            for (size, copied) in [([8, 16], 0), ([16, 16], 6)] {
+                layer.publish_ref(&batch, size, &mut world.commands());
+                frame.begin();
+                layer.geometry.append_to(&mut frame);
+                frame.finish();
+                assert_eq!(frame.copied_vertices, copied);
+                assert_eq!(frame.vertices[1].uv[0], 8. / size[0] as f32);
+            }
+            layer.publish_ref(&Batch::default(), [1, 1], &mut world.commands());
             world.flush();
             assert_eq!(
                 world.get::<Visibility>(layer.entity),
@@ -3551,17 +3439,7 @@ mod tests {
             ]
         );
         let image = Handle::<Image>::default();
-        let surface = Surface {
-            source: image.clone(),
-            sampling: image.clone(),
-            frame_mask: image.clone(),
-            color_mask: image,
-            coverage: Coverage::default(),
-            interpolation: UiInterpolation::Center,
-            opaque: false,
-            additive: false,
-            texture_effect: Default::default(),
-        };
+        let surface = Surface::plain(image);
         assert_eq!(
             SurfaceKey::from(&surface),
             SurfaceKey(false, false, TextureEffect::Plain, UiInterpolation::Center)
@@ -3641,6 +3519,17 @@ mod tests {
                     fov_degrees: 45.,
                     up,
                 };
+                let measure = |request: &Dialogue, view, head| {
+                    layout_with_camera(
+                        &font,
+                        request,
+                        &player,
+                        &camera,
+                        &BTreeMap::new(),
+                        head,
+                        view,
+                    )
+                };
                 for height in [25, 50, 75] {
                     request.dimensions = Some([250, height]);
                     for (flags, offset) in [
@@ -3651,24 +3540,8 @@ mod tests {
                     ] {
                         request.flags = flags;
                         request.height_offset = offset;
-                        let baseline = layout_with_camera(
-                            &font,
-                            &request,
-                            &player,
-                            &camera,
-                            &BTreeMap::new(),
-                            None,
-                            viewport,
-                        )?;
-                        let (rect, pointer, above) = layout_with_camera(
-                            &font,
-                            &request,
-                            &player,
-                            &camera,
-                            &BTreeMap::new(),
-                            Some(170.),
-                            viewport,
-                        )?;
+                        let baseline = measure(&request, viewport, None)?;
+                        let (rect, pointer, above) = measure(&request, viewport, Some(170.))?;
                         if flags != flags::ABOVE || offset != 0 {
                             assert_eq!((rect, pointer, above), baseline);
                             continue;
@@ -3706,17 +3579,7 @@ mod tests {
                     (wide, flags::AUTO_SIDE, wide.canvas([640., 95.])[1]),
                 ] {
                     request.flags = side;
-                    let draw = |height| {
-                        layout_with_camera(
-                            &font,
-                            &request,
-                            &player,
-                            &camera,
-                            &BTreeMap::new(),
-                            Some(height),
-                            view,
-                        )
-                    };
+                    let draw = |height| measure(&request, view, Some(height));
                     let (rect, _, above) = draw(300.)?;
                     assert!(above, "a clamped pointer may reach the speaker");
                     assert_eq!(rect[1], margin);
@@ -3731,17 +3594,7 @@ mod tests {
                     (DialogueAnchor::ScreenGrid(-1), [320., 240.]),
                 ] {
                     request.anchor = anchor;
-                    let draw = |head| {
-                        layout_with_camera(
-                            &font,
-                            &request,
-                            &player,
-                            &camera,
-                            &BTreeMap::new(),
-                            head,
-                            viewport,
-                        )
-                    };
+                    let draw = |head| measure(&request, viewport, head);
                     assert_eq!(draw(Some(170.))?, draw(None)?);
                     assert_eq!(draw(None)?.0, [x - 125., y - 25., x + 125., y + 25.]);
                 }

@@ -1,7 +1,7 @@
 //! Real device stress test, unconditionally muted. Never writes to speakers.
 use anyhow::{Result, ensure};
+use resonance_audio::playback::{Mixer, SOURCE_RATE, Worker};
 use resonance_media::{MovieDecoder, MovieStream};
-use resonance_playback::{Mixer, SOURCE_RATE, Worker};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -21,8 +21,8 @@ fn main() -> Result<()> {
     let budget = Duration::try_from_secs_f64(seconds)?;
     let stall: u64 = args.next().unwrap_or_else(|| "200".into()).parse()?;
     let device = match args.next() {
-        Some(period) => resonance_audio_device::Device::with_period(period.parse()?)?,
-        None => resonance_audio_device::Device::default_output()?,
+        Some(period) => resonance_audio::playback::device::Device::with_period(period.parse()?)?,
+        None => resonance_audio::playback::device::Device::default_output()?,
     };
     println!("Device: {:?}; forced_silent=true", device.description);
     let output = device.output();

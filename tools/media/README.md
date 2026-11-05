@@ -5,7 +5,7 @@ includes `resonance-texture` alongside the game and importer. Run these
 commands from the extracted folder. In Windows PowerShell, substitute
 `.\resonance-texture.exe` for `./resonance-texture` and join lines ending
 in `\` into one command without the backslashes. From a source checkout,
-use `cargo run --locked --release -p resonance-media-tools --` instead.
+use `cargo run --locked --release --bin resonance-texture --` instead.
 
 ```sh
 ./resonance-texture convert artwork.dds --output replacement.ktx2 --transfer linear

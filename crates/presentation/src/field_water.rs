@@ -218,19 +218,10 @@ mod tests {
             active: bool,
             visible: bool,
         }
-        let mut app = App::new();
-        app.add_plugins(crate::test_support::render_plugins());
-        let [scene, reflected] = [64, 32].map(|size| {
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::new_target_texture(
-                    size,
-                    size,
-                    TextureFormat::Bgra8Unorm,
-                    None,
-                ))
-        });
-        crate::test_support::native_scene(&mut app, scene.clone());
+        use crate::test_support::gpu;
+        let mut app = gpu::app(default());
+        let scene = gpu::scene(&mut app, 64, 64);
+        let reflected = gpu::target(&mut app, 32, 32);
         install(&mut app);
         app.insert_resource(Activity {
             active: false,

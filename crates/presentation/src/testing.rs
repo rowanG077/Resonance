@@ -1,8 +1,8 @@
 //! Live testing controls. Event skipping executes scripts and keeps their progress.
 use crate::field_ui::pause as overlay;
 use bevy::prelude::*;
+use resonance_audio::playback::Speed;
 use resonance_content::input::StandardAction;
-use resonance_playback::Speed;
 
 #[cfg(test)]
 mod tests;

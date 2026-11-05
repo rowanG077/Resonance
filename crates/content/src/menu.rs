@@ -155,41 +155,33 @@ pub struct WindowArt {
     pub left_joins: [u8; 2],
     pub left_strip: [u8; 2],
 }
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Sprite {
-    Buttons,
-    ItemImages,
-    Recipes,
-    CookingStars,
-    ItemTabs,
-    TechRanks,
-    Elements,
-    Items,
-    Portraits,
-    PetrifiedPortraits,
-    ConditionIcons,
-    EquipmentMarkers,
-    StrategyCharacters,
-    Technique,
-    Numbers,
-    Leader,
-    WorldHud,
-    Blackjack,
-    Slots,
-    CasinoPortraits,
-    CasinoLabels,
+asset_choices! {
+    script;
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Sprite {
+        Buttons,
+        ItemImages,
+        Recipes,
+        CookingStars,
+        ItemTabs,
+        TechRanks,
+        Elements,
+        Items,
+        Portraits,
+        PetrifiedPortraits,
+        ConditionIcons,
+        EquipmentMarkers,
+        StrategyCharacters,
+        Technique,
+        Numbers,
+        Leader,
+        WorldHud,
+        Blackjack,
+        Slots,
+        CasinoPortraits,
+        CasinoLabels,
+    }
 }
 #[derive(Debug, Clone, Default)]
 pub struct MenuSprites {

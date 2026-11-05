@@ -551,8 +551,8 @@ impl Artwork {
             state.advance(elapsed);
         }
     }
-    fn draw_results(&self, fraction: f32) -> Result<[Batch; 5]> {
-        let mut batches: [Batch; 5] = Default::default();
+    fn draw_results(&mut self, fraction: f32) -> Result<[Batch; 5]> {
+        let mut batches = self.ui.results.each_mut().map(HudLayer::begin);
         let [bars, dialogue, lettering, _, shine] = &mut batches;
         self.draw_spoken_line(bars, dialogue)?;
         let Some(state) = &self.results else {
@@ -638,16 +638,11 @@ impl Artwork {
                     state
                         .visible_pages(fraction)
                         .map(|(page, offset)| state.panel(page, offset)),
-                    &self.font,
-                    &self.dialogue,
                     &self.settings,
                     commands,
                 )?;
             }
-            for (layer, batch) in self.ui.results.iter_mut().zip(batches) {
-                layer.upload(batch, commands)?;
-            }
-            Ok(())
+            layers::upload(&mut self.ui.results, batches, commands)
         })();
         if result.is_err() {
             self.results = None;
@@ -860,18 +855,11 @@ mod tests {
             .as_ref()
             .context("missing HUD namespace")?
             .clone();
-        let character = |role: Character| {
-            namespace.native_key::<resonance_content::characters::Entry>(role as u32)
-        };
-        let [lloyd, regal, genis, raine, kratos] = [
-            Character::Lloyd,
-            Character::Regal,
-            Character::Genis,
-            Character::Raine,
-            Character::Kratos,
-        ]
-        .map(character);
-        let (lloyd, regal, genis, raine, kratos) = (lloyd?, regal?, genis?, raine?, kratos?);
+        use Character::{Genis, Kratos, Lloyd, Raine, Regal};
+        let [lloyd, regal, genis, raine, kratos]: [CharacterKey; 5] =
+            fixtures::party_keys(&hud, &[Lloyd, Regal, Genis, Raine, Kratos])?
+                .try_into()
+                .unwrap();
         let recipe = namespace.native_key::<resonance_content::cooking::Recipe>(0)?;
         let mut model = Model {
             names: Default::default(),
@@ -933,23 +921,17 @@ mod tests {
         };
         let diagnostics = Diagnostics::new(true);
         hud.synchronize_results(&model, &diagnostics)?;
-        assert_eq!(
-            hud.results.as_ref().unwrap().rows[1].text,
-            "R%s acquired \"Mirage\""
-        );
-        assert_eq!(hud.results.as_ref().unwrap().rows.len(), 7);
-        assert!(hud.results.as_ref().unwrap().rows[0].overflow);
+        let rows = &hud.results.as_ref().unwrap().rows;
+        assert_eq!(rows[1].text, "R%s acquired \"Mirage\"");
+        assert_eq!(rows.len(), 7);
+        assert!(rows[0].overflow);
         assert!(!hud.results_on_last_page());
         let default_prompts = hud.draw_results(0.)?;
         assert_eq!(default_prompts[3].positions.len(), 4);
-        hud.settings.keymap.assign(
-            resonance_content::input::StandardAction::Alternate,
-            resonance_content::input::PhysicalInput::Key("F11".into()),
-        );
-        hud.settings.keymap.assign(
-            resonance_content::input::StandardAction::Alternate,
-            resonance_content::input::PhysicalInput::Button("RightTrigger2".into()),
-        );
+        use resonance_content::input::{PhysicalInput::*, StandardAction::Alternate};
+        for input in [Key("F11".into()), Button("RightTrigger2".into())] {
+            hud.settings.keymap.assign(Alternate, input);
+        }
         let remapped_prompts = hud.draw_results(0.)?;
         assert_ne!(
             default_prompts[3].uv, remapped_prompts[3].uv,
@@ -962,16 +944,14 @@ mod tests {
             count: 1,
             discoveries: Vec::new(),
         });
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let mut frame = fixtures::frame(1, 0);
         frame.victory_results_active = true;
         // Count HUD updates from synchronization, including that first update.
         // The one-item panel leaves earlier because it entered over a shorter distance.
         for (rewards, first_moving_update) in [(&two_items, 173), (&model, 165)] {
             hud.results = None;
             hud.synchronize_results(rewards, &diagnostics)?;
-            for _ in 1..first_moving_update - 1 {
-                hud.advance(&frame, false)?;
-            }
+            hud.advance_ticks(&frame, first_moving_update - 2, false)?;
             hud.next_result_page();
             assert_eq!(hud.results.as_ref().unwrap().page, 0);
             hud.advance(&frame, false)?;
@@ -1004,22 +984,14 @@ mod tests {
         assert!(!hud.results_on_last_page());
         hud.advance_results(PAGE_SLIDE_TICKS + 1);
         assert!(hud.results_on_last_page());
-        assert!(
-            hud.results
-                .as_ref()
-                .unwrap()
-                .rows
-                .last()
-                .unwrap()
-                .text
-                .starts_with("Failed to cook ")
-        );
+        let rows = &hud.results.as_ref().unwrap().rows;
+        assert!(rows.last().unwrap().text.starts_with("Failed to cook "));
         model.maximum_combo = u16::MAX;
         hud.synchronize_results(&model, &diagnostics)?;
         for page in 0..hud.results.as_ref().unwrap().pages() {
             hud.results.as_mut().unwrap().page = page;
             let draw = hud.draw_results(0.)?;
-            assert!(draw[..3].iter().all(|b| !b.indices.is_empty()));
+            assert!(draw[..3].iter().all(|b| !b.is_empty()));
             assert!(
                 draw[2]
                     .uv
@@ -1027,12 +999,7 @@ mod tests {
                     .all(|uv| !(uv[0] >= 384. && uv[0] < 512. && uv[1] >= 64. && uv[1] < 128.)),
                 "no native face-button UVs in result font batch"
             );
-            assert!(
-                draw[1..3]
-                    .iter()
-                    .flat_map(|b| &b.positions)
-                    .all(|p| (-320. ..=320.).contains(&p[0]) && (-240. ..=240.).contains(&p[1]))
-            );
+            fixtures::assert_bounds(&draw[1..3], [-320., -240., 320., 240.]);
         }
         let mut haul = model.clone();
         haul.rewards.items = awards(37);
@@ -1060,14 +1027,9 @@ mod tests {
         assert!(hud.results_on_last_page());
         assert_eq!(hud.results.as_ref().unwrap().page, 4);
         hud.results = None;
-        let mut world = World::new();
+        let mut world = hud.prepare_world();
         world.insert_resource(materials);
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        hud.prepare(
-            &mut Commands::new(&mut queue, &world),
-            crate::Resolution::default(),
-        );
-        queue.apply(&mut world);
+
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
             model.cook_prompt = Some(resonance_game::battle::results::CookPrompt {
@@ -1084,14 +1046,14 @@ mod tests {
             assert_eq!(hud.party_portrait(&frame, 0, None).row, 3);
             model.cook_prompt.as_mut().unwrap().name = "R%s".into();
             hud.synchronize_results(&model, &Diagnostics::new(true))?;
-            hud.render_results(0., &mut Commands::new(&mut queue, &world))?;
-            queue.apply(&mut world);
+            hud.render_results(0., &mut world.commands())?;
+            world.flush();
             let glyph = std::sync::Arc::make_mut(&mut hud.font)
                 .glyphs
                 .remove(&'C')
                 .unwrap();
-            let rendered = hud.render_results(0., &mut Commands::new(&mut queue, &world));
-            queue.apply(&mut world);
+            let rendered = hud.render_results(0., &mut world.commands());
+            world.flush();
             assert_eq!(
                 diagnostics.attempt("battle HUD", rendered).is_err(),
                 paranoid

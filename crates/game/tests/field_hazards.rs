@@ -68,14 +68,15 @@ fn step(session: &mut FieldSession, input: FieldInput) {
     session.events.world.audio_commands.clear();
 }
 
-fn direction(session: &FieldSession, [x, y]: [f32; 2]) -> [f32; 2] {
+fn walk(session: &mut FieldSession, [x, y]: [f32; 2], mut input: FieldInput) {
     let camera = session.events.world.field_camera.as_ref().unwrap();
     let angle =
         -(camera.target[0] - camera.position[0]).atan2(camera.target[1] - camera.position[1]);
-    [
+    input.direction = [
         angle.cos() * x + angle.sin() * y,
         -angle.sin() * x + angle.cos() * y,
-    ]
+    ];
+    step(session, input);
 }
 
 #[test]
@@ -114,30 +115,23 @@ fn renegade_lasers_present_both_directions_every_update() {
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn renegade_laser_hit_resets_the_grabbed_block_and_returns_control() {
-    for keep_accept_held in [false, true] {
+    let hold = FieldInput {
+        held_buttons: [Button::Accept].into(),
+        ..Default::default()
+    };
+    let grab = FieldInput {
+        pressed_buttons: [Button::Accept].into(),
+        ..hold
+    };
+    for recovery in [FieldInput::default(), hold] {
         let mut session = room(257, [0., 575., 0.]);
         let block = 3102;
         let instance = session.events.world.actors[&block].instance;
-        step(
-            &mut session,
-            FieldInput {
-                held_buttons: [Button::Accept].into(),
-                pressed_buttons: [Button::Accept].into(),
-                ..Default::default()
-            },
-        );
+        step(&mut session, grab);
         assert_eq!(session.events.world.grabbed_block, Some(block));
         let mut hit = false;
         for _ in 0..80 {
-            let direction = direction(&session, [0., -1.]);
-            step(
-                &mut session,
-                FieldInput {
-                    held_buttons: [Button::Accept].into(),
-                    direction,
-                    ..Default::default()
-                },
-            );
+            walk(&mut session, [0., -1.], hold);
             if session.events.world.mapped_input_disabled {
                 hit = true;
                 break;
@@ -148,17 +142,7 @@ fn renegade_laser_hit_resets_the_grabbed_block_and_returns_control() {
             "pushing across the beam must trigger the room's hit script"
         );
         for _ in 0..400 {
-            step(
-                &mut session,
-                FieldInput {
-                    held_buttons: if keep_accept_held {
-                        [Button::Accept].into()
-                    } else {
-                        Default::default()
-                    },
-                    ..Default::default()
-                },
-            );
+            step(&mut session, recovery);
         }
         let world = &session.events.world;
         let reset = &world.actors[&block];
@@ -183,34 +167,12 @@ fn renegade_laser_hit_resets_the_grabbed_block_and_returns_control() {
             if world.actors[&world.controlled_actor].position[1] >= 775. {
                 break;
             }
-            let direction = direction(&session, [0., 1.]);
-            step(
-                &mut session,
-                FieldInput {
-                    direction,
-                    ..Default::default()
-                },
-            );
+            walk(&mut session, [0., 1.], FieldInput::default());
         }
-        step(
-            &mut session,
-            FieldInput {
-                held_buttons: [Button::Accept].into(),
-                pressed_buttons: [Button::Accept].into(),
-                ..Default::default()
-            },
-        );
+        step(&mut session, grab);
         assert_eq!(session.events.world.grabbed_block, Some(block));
         for _ in 0..50 {
-            let direction = direction(&session, [0., 1.]);
-            step(
-                &mut session,
-                FieldInput {
-                    held_buttons: [Button::Accept].into(),
-                    direction,
-                    ..Default::default()
-                },
-            );
+            walk(&mut session, [0., 1.], hold);
         }
         assert_eq!(
             session.events.world.actors[&block].position[..2],

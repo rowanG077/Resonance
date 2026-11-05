@@ -1,21 +1,36 @@
 //! Owned, resumable score rendering. There are no worker threads or channels.
-use super::{BusFrame, LiveControls, kernel::Kernel};
+use super::{BusFrame, LiveControls, shared::Synthesizer};
 use crate::{BLOCK_FRAMES, CONTROLS_PER_BLOCK, package::Loaded};
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
 
-self_cell::self_cell!(
-    pub(super) struct Owned {
-        owner: Arc<Loaded>,
-        #[not_covariant]
-        dependent: Kernel,
+pub(super) struct Output {
+    pub(super) controls: [LiveControls; CONTROLS_PER_BLOCK],
+    pub(super) block: [BusFrame; BLOCK_FRAMES],
+    pub(super) length: usize,
+    /// Every output reads the same frame clock. Publishing a frame does not
+    /// require the mixer to lock every output again after publishing its block.
+    pub(super) playhead: Arc<AtomicU64>,
+    pub(super) last_read: Option<u64>,
+    pub(super) started: bool,
+    pub(super) paused: bool,
+    pub(super) sequence: bool,
+}
+
+impl Output {
+    pub(super) fn position(&self) -> (u64, usize) {
+        let frame = self.playhead.load(Ordering::Acquire).saturating_sub(1);
+        (frame, (frame % BLOCK_FRAMES as u64) as usize)
     }
-);
+}
 
 pub struct Stream {
-    output: super::shared::Stream,
+    pub(super) output: Arc<Mutex<Output>>,
     /// Standalone playback owns its clock; live playback uses the mixer's clock.
-    clock: Option<super::shared::Synthesizer>,
+    pub(super) clock: Option<Synthesizer>,
 }
 impl Stream {
     pub fn new(loaded: Arc<Loaded>, looping: bool) -> Result<Self> {
@@ -25,53 +40,66 @@ impl Stream {
         Self::standalone(loaded, looping, true)
     }
     fn standalone(loaded: Arc<Loaded>, looping: bool, record: bool) -> Result<Self> {
-        let clock = super::shared::Synthesizer::default();
-        let output = clock.start_recorded(loaded, looping, record)?;
-        Ok(Self {
-            output,
-            clock: Some(clock),
-        })
+        let clock = Synthesizer::default();
+        let mut stream = clock.start_recorded(loaded, looping, record)?;
+        stream.clock = Some(clock);
+        Ok(stream)
+    }
+
+    fn output(&self) -> MutexGuard<'_, Output> {
+        self.output.lock().expect("shared stream lock poisoned")
     }
     pub(super) fn take_preview(&self) -> super::Preview {
-        self.clock
-            .as_ref()
-            .unwrap()
-            .take_preview(&self.output)
-            .unwrap()
+        self.clock.as_ref().unwrap().take_preview(self).unwrap()
     }
     pub(super) fn last_loop_frame(&self) -> Option<u64> {
-        self.clock.as_ref().unwrap().last_loop_frame(&self.output)
+        self.clock.as_ref().unwrap().last_loop_frame(self)
     }
-    pub fn in_synthesizer(
-        loaded: Arc<Loaded>,
-        looping: bool,
-        synth: &super::shared::Synthesizer,
-    ) -> Result<Self> {
-        Ok(Self {
-            output: synth.start(loaded, looping)?,
-            clock: None,
-        })
+    pub fn in_synthesizer(loaded: Arc<Loaded>, looping: bool, synth: &Synthesizer) -> Result<Self> {
+        synth.start(loaded, looping)
     }
     /// Pause musical time and retire held notes on the next mixer block.
     /// Resuming preserves the event cursor, controllers, tempo and shared RNG.
     pub fn pause(&mut self, paused: bool) -> Result<()> {
-        self.output.pause(paused)
+        let mut output = self.output();
+        ensure!(output.sequence, "only a sequence can be paused");
+        output.paused = paused;
+        Ok(())
+    }
+    pub fn set_shared_controls(&self, controls: [LiveControls; CONTROLS_PER_BLOCK]) -> Result<()> {
+        validate_controls(controls)?;
+        self.output().controls = controls;
+        Ok(())
+    }
+    pub fn shared_frame(&self) -> Option<BusFrame> {
+        let mut output = self.output();
+        let (frame, cursor) = output.position();
+        let data = if !output.started {
+            [[0; 2]; 3]
+        } else if cursor < output.length {
+            output.block[cursor]
+        } else {
+            return None;
+        };
+        output.last_read = Some(frame);
+        Some(data)
     }
     pub fn started(&self) -> bool {
-        self.output.started()
+        self.output().started
     }
     /// End of PCM already queued on the mixer's frame clock.
     pub fn submitted_until(&self) -> u64 {
-        self.output.submitted_until()
+        let output = self.output();
+        if output.started {
+            let (frame, cursor) = output.position();
+            frame - cursor as u64 + output.length as u64
+        } else {
+            0
+        }
     }
     pub fn shared_control_boundary(&self) -> bool {
-        self.output.control_boundary()
-    }
-    pub fn set_shared_controls(&self, controls: [LiveControls; CONTROLS_PER_BLOCK]) -> Result<()> {
-        self.output.controls(controls)
-    }
-    pub fn shared_frame(&self) -> Option<BusFrame> {
-        self.output.frame()
+        let output = self.output();
+        output.started && output.position().1 == 0
     }
     pub fn block(&mut self, controls: LiveControls) -> Result<Option<Vec<BusFrame>>> {
         self.block_envelope([controls; CONTROLS_PER_BLOCK])
@@ -94,11 +122,11 @@ impl Stream {
             .clock
             .as_ref()
             .context("shared cues must use the synthesizer frame clock")?;
-        self.output.controls(controls)?;
+        self.set_shared_controls(controls)?;
         let mut length = 0;
         for target in output {
             clock.advance()?;
-            if let Some(frame) = self.output.frame() {
+            if let Some(frame) = self.shared_frame() {
                 *target = frame;
                 length += 1;
             } else {

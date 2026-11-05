@@ -1,13 +1,88 @@
-//! Shops and crafting own their event operation until the player leaves.
-//! A script may hide or pause the service without settling a trade.
+//! Service controllers share the active menu's caller and retained state.
+//! Shops and crafting keep ownership of their event operation until the player leaves.
 use super::{FieldInput, shop};
 use crate::{
     DirectionRepeat,
-    menu::script::{External, ServiceView},
+    clock::PlayTime,
+    menu::{
+        Menu,
+        script::{External, ServiceView, UiState},
+    },
+    overworld::{Assets, travel::Mount},
 };
 use anyhow::{Context, Result};
-use resonance_events::Operation;
+use resonance_events::{EventRuntime, Operation, menu::Request as MenuRequest};
 use symphonia_constants::ServiceCue;
+
+crate::field::scene_state! {
+/// A scene keeps the calling operation until the menu has published all party changes.
+#[derive(Default)]
+pub(crate) struct Menus {
+    pub caller: Option<MenuRequest> => optional,
+    pub memory: UiState => clone,
+}
+}
+
+pub(crate) enum ReturnTo<'a> {
+    Field(Option<&'a mut shop::Shop>),
+    World(&'a Assets, Mount),
+}
+
+impl Menus {
+    pub fn step(
+        &mut self,
+        active: &mut Option<Menu>,
+        events: &mut EventRuntime,
+        time: PlayTime,
+        input: FieldInput,
+        destination: ReturnTo<'_>,
+    ) -> Result<()> {
+        let result = (|| {
+            let menu = active.as_mut().unwrap();
+            menu.set_play_time(time);
+            let cue = menu.step_with_caller(input, self.caller.as_ref())?;
+            self.memory = menu.ui.retained();
+            if let Some((party, random)) = menu.take_party_changes() {
+                events.world.party = Some(party);
+                events.world.gameplay_random = random;
+            }
+            let waiting =
+                matches!(destination, ReturnTo::Field(_)) && !events.prepare_costumes()?;
+            if waiting || !menu.closed {
+                return super::menu_sound(events, cue);
+            }
+            let menu = active.take().unwrap();
+            if !matches!(destination, ReturnTo::Field(Some(_))) {
+                events.finish_script_scene()?;
+            }
+            match destination {
+                ReturnTo::Field(shop) => {
+                    if menu.field_leader_changed() {
+                        events.restore_field_leader()?;
+                    }
+                    if let Some(shop) = shop {
+                        shop.return_from_equipment(&self.memory);
+                        return super::menu_sound(events, cue);
+                    }
+                }
+                ReturnTo::World(assets, mount) => assets.travel_audio(events, mount)?,
+            }
+            if let Some(request) = &self.caller {
+                menu.finish_caller(events, request)?;
+                self.caller = None;
+            } else {
+                events.world.input_enabled = true;
+            }
+            super::menu_sound(events, cue)
+        })();
+        result.inspect_err(|_| {
+            if let Some(request) = self.caller.take() {
+                events.cancel_screen(&request.operation);
+                *active = None;
+            }
+        })
+    }
+}
 
 /// All six directions repeat independently. Previewing a sample for a script
 /// must not consume it, since the script may pause the service. Vendors

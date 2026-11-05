@@ -16,7 +16,7 @@ pub(super) fn screenshot_rows(batches: &DrawBatches) -> Result<BTreeSet<usize>> 
     let mut rows = BTreeSet::new();
     for (&(_, _, key), batch) in batches {
         if let MaterialKey::Screenshot(row) = key
-            && !batch.indices.is_empty()
+            && !batch.is_empty()
         {
             rows.insert(row);
             anyhow::ensure!(
@@ -31,25 +31,16 @@ pub(super) fn screenshot_rows(batches: &DrawBatches) -> Result<BTreeSet<usize>> 
 #[test]
 fn screenshot_budget_counts_only_distinct_drawn_rows() -> Result<()> {
     let mut batches = DrawBatches::new();
-    for row in 0..=MAX_SLOT_PAGE {
-        let batch = batches
-            .entry((0, DrawRole::Content, MaterialKey::Screenshot(row)))
-            .or_default();
-        if row < MAX_SLOT_PAGE {
-            batch.indices.push(0);
-        }
+    let preview = |plane, row| (plane, DrawRole::Content, MaterialKey::Screenshot(row));
+    let mut drawn = Batch::default();
+    drawn.quad([0., 0., 8., 8.], [0., 0., 1., 1.], [1.; 4]);
+    for row in 0..MAX_SLOT_PAGE {
+        batches.insert(preview(0, row), drawn.clone());
     }
-    batches
-        .entry((1, DrawRole::Content, MaterialKey::Screenshot(0)))
-        .or_default()
-        .indices
-        .push(0);
+    batches.insert(preview(0, MAX_SLOT_PAGE), Batch::default());
+    batches.insert(preview(1, 0), drawn.clone());
     assert_eq!(screenshot_rows(&batches)?.len(), MAX_SLOT_PAGE);
-    batches
-        .entry((0, DrawRole::Content, MaterialKey::Screenshot(MAX_SLOT_PAGE)))
-        .or_default()
-        .indices
-        .push(0);
+    batches.insert(preview(0, MAX_SLOT_PAGE), drawn);
     assert!(screenshot_rows(&batches).is_err());
     Ok(())
 }

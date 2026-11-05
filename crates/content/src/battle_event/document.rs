@@ -5,12 +5,10 @@ use anyhow::{Result, ensure};
 
 pub const MAPPINGS: &str = "bindings/battle-events.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Definition {
     #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<crate::effect::BlinkCycle>,
     pub audio: crate::battle_audio::Selection,
     pub actors: BTreeMap<u32, String>,
@@ -40,10 +38,8 @@ impl crate::resources::Resource for Definition {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Actor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<crate::characters::Key>,
     pub source: ActorSource,
     #[serde(
@@ -52,11 +48,10 @@ pub struct Actor {
         with = "crate::scene_clips"
     )]
     pub clips: Vec<crate::SceneClip>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<crate::AppearanceTextures>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActorSource {
     Party {
@@ -64,7 +59,6 @@ pub enum ActorSource {
     },
     Model {
         path: crate::model_preview::Key,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         body_parts: Option<usize>,
     },
 }

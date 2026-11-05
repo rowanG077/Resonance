@@ -6,7 +6,6 @@ use crate::{
     preparation::JSON_LIMIT, prepared::Files,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const PARTY: &str = "battle/party/rules.jsonc";

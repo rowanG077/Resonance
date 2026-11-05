@@ -5,7 +5,6 @@ use crate::{
     titles::{Slot, Statistic},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 mod initial;
@@ -129,9 +128,7 @@ fn validate_finishers(
 }
 
 impl crate::resources::Resource for Entry {
-    const FAMILY: &'static str = "character";
-    const ROOT: &'static str = "characters";
-    const ENTRY: &'static str = "character.jsonc";
+    resource_paths!("character", "characters");
     fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
         if let Some(initial) = &self.initial {
             for title in std::iter::once(&initial.title).chain(&initial.titles) {
@@ -182,18 +179,11 @@ impl crate::resources::Resource for Entry {
 }
 pub type GrowthTable = BTreeMap<Statistic, Gain>;
 
-pub type GrowthKey = crate::resources::Key<GrowthTable>;
-impl crate::resources::Resource for GrowthTable {
-    const FAMILY: &'static str = "growth";
-    const ROOT: &'static str = "growth-profiles";
-    const ENTRY: &'static str = "growth.jsonc";
-}
+resource_paths!(GrowthTable as GrowthKey; "growth", "growth-profiles");
 
 pub type Learning = BTreeMap<crate::arte::document::Key, i32>;
 impl crate::resources::Resource for Learning {
-    const FAMILY: &'static str = "learning";
-    const ROOT: &'static str = "characters";
-    const ENTRY: &'static str = "learning.jsonc";
+    resource_paths!("learning", "characters");
     fn validate_links(
         &self,
         sheet: &crate::resources::Key<Self>,
@@ -210,33 +200,25 @@ impl crate::resources::Resource for Learning {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Entry {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub world: Option<crate::overworld::document::ModelKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle: Option<crate::battle_rules::ProfileKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_role: Option<crate::overworld::PartyCharacter>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_actor_slot: Option<i32>,
     /// Story outfit for a new run. The initial costume remains the base field and battle model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_carry_reset_costume: Option<crate::costumes::Key>,
     /// Optional status-page format. The current saved name replaces {name}.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub full_name: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<Initial>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub growth: Option<Growth>,
     #[serde(default)]
     pub ex: Option<crate::ex_skills::Character>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum Growth {
     Shared(GrowthKey),
@@ -244,7 +226,7 @@ pub enum Growth {
 }
 
 /// Inclusive gain, in stat points. A number is a fixed gain; a pair is min/max.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(untagged)]
 pub enum Gain {
     Fixed(f64),

@@ -4,7 +4,7 @@ use crate::package::Loaded;
 use crate::{
     effect::{Prepared, Stream},
     reverb,
-    sequence::{BusFrame, LiveControls, shared::Synthesizer},
+    sequence::{LiveControls, shared::Synthesizer},
 };
 use anyhow::{Result, ensure};
 use std::sync::Arc;
@@ -62,27 +62,28 @@ impl Studio {
         &mut self,
         mut on_error: impl FnMut(anyhow::Error) -> Result<()>,
     ) -> Result<[i16; 2]> {
-        // Recording voices, like score voices, enter the next unrendered block.
-        for voice in &self.voices {
-            voice.set_shared_controls([self.control; crate::CONTROLS_PER_BLOCK])?;
+        // A recording queued mid-block is admitted at the next boundary.
+        // Changes to the group fader are submitted by set_group_volume.
+        if self
+            .synthesizer
+            .frame()
+            .is_multiple_of(crate::BLOCK_FRAMES as u64)
+        {
+            for voice in self.voices.iter().filter(|voice| !voice.started()) {
+                voice.set_shared_controls([self.control; crate::CONTROLS_PER_BLOCK])?;
+            }
         }
         let error = self.synthesizer.advance().err();
         let mut buses = [[0i32; 2]; 3];
-        let mut mix = |input: BusFrame| {
-            for (target, input) in buses.iter_mut().zip(input) {
-                for (channel, sample) in target.iter_mut().zip(input) {
-                    *channel += sample;
-                }
-            }
-        };
+
         self.voices.retain(|voice| match voice.shared_frame() {
             Some(input) => {
-                mix(input);
+                crate::sequence::add_frame(&mut buses, input);
                 true
             }
             None => false,
         });
-        mix(self.synthesizer.unread_frame());
+        crate::sequence::add_frame(&mut buses, self.synthesizer.unread_frame());
         if let Some(error) = error {
             on_error(error.context("cue program rendering failed"))?;
         }
@@ -96,83 +97,61 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sound_score(mut score: crate::data::Score) -> crate::data::Score {
-        use crate::data::{Event, EventKind, Note, ScoreOrigin, VoiceSource};
-        score.origin = ScoreOrigin::SoundEffect;
-        score.first_events = vec![Event {
-            tick: 0,
-            channel: 0,
-            kind: EventKind::Notes {
-                source: VoiceSource::SoundEffect { id: 1 },
-                voices: vec![Note {
-                    macro_id: 1,
-                    key: 60,
-                    velocity: 127,
-                    pan: 64,
-                    priority: 1,
-                    max_voices: 1,
-                }],
-                length: 99,
-            },
-        }];
-        score
-    }
+    use crate::{
+        data::{Command, Interpolation, Note},
+        fixtures::*,
+    };
 
     fn signal_cue(
-        mode: crate::data::Interpolation,
+        mode: Interpolation,
         key: u8,
         pcm: Vec<i16>,
-        automation: Vec<crate::data::Command>,
+        automation: Vec<Command>,
     ) -> Arc<Loaded> {
-        use crate::data::{Command, EventKind};
-        let commands = [
+        let mut case = Scenario::default();
+        let mut commands = vec![
             Command::Interpolation {
                 mode,
                 coefficients: 0,
             },
             Command::VolumeControl { value: 16383 },
-            Command::StartSample { sample: 2 },
-        ]
-        .into_iter()
-        .chain(automation)
-        .chain([Command::End])
-        .collect();
-        let (mut resources, score, mut tables) = crate::package::tests::playback_data();
-        let mut score = sound_score(score);
-        let EventKind::Notes { voices, .. } = &mut score.first_events[0].kind else {
-            unreachable!()
-        };
-        voices[0].key = key;
-        voices[0].max_voices = crate::sequence::VOICE_BUDGET as u8;
-        tables.mix.volume = std::array::from_fn(|index| (index as f32 / 127.).min(1.));
-        tables.mix.volume_16_scale = 1. / (127 << 16) as f32;
-        tables.mix.controller_14_scale = 1. / 16383.;
-        // A normalized two-tap fractional-delay filter is enough to exercise
-        // actual polyphase selection without relying on an imported sound bank.
-        tables.coefficients.0[0] =
+            START_SAMPLE,
+        ];
+        commands.extend(automation);
+        commands.push(Command::End);
+        case.program(1, commands);
+        case.sound(
+            1,
+            99,
+            Note {
+                key,
+                max_voices: crate::sequence::VOICE_BUDGET as u8,
+                ..FULL_VELOCITY
+            },
+        );
+        case.linear_gain(127.);
+        // Normalized two-tap delay exercises polyphase filtering without an imported bank.
+        case.tables.coefficients.0[0] =
             std::array::from_fn(|phase| [0, 0, 32767 - phase as i16 * 256, phase as i16 * 256]);
-        resources.programs.insert(1, commands);
-        resources.samples = std::collections::BTreeMap::from([(
-            2,
-            Arc::new(crate::sample::Sample {
-                key: 60,
-                rate: (crate::SOURCE_RATE / 2) as u16,
-                pcm,
-                loop_pcm: vec![],
-                loop_start: 0,
-                loop_length: 0,
-            }),
-        )]);
-        let loaded =
-            crate::package::Loaded::new(resources, score, tables, [[0., 0., 1., 0., 0.]; 2])
-                .unwrap();
-        Arc::new(loaded)
+        case.signal(pcm, false);
+        case.sample().rate = (crate::SOURCE_RATE / 2) as u16;
+        case.load()
+    }
+
+    fn direct(pcm: Vec<i16>, commands: impl Into<Vec<Command>>) -> Arc<Loaded> {
+        signal_cue(Interpolation::Direct, 60, pcm, commands.into())
+    }
+
+    fn playing(cues: impl IntoIterator<Item = Arc<Loaded>>) -> Studio {
+        let mut studio = Studio::new(DRY).unwrap();
+        for cue in cues {
+            studio.play(cue).unwrap();
+        }
+        studio
     }
 
     fn render_signal(cue: Arc<Loaded>) -> Vec<[i16; 2]> {
-        let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
-        studio.play(cue).unwrap();
+        let mut studio = playing([cue]);
         let output = (0..crate::SOURCE_RATE)
             .map(|_| studio.next_frame(Err).unwrap())
             .collect();
@@ -185,7 +164,6 @@ mod tests {
 
     #[test]
     fn cue_resampling_preserves_tone_frequency_and_amplitude_across_octaves() {
-        use crate::data::Interpolation;
         const PERIOD: usize = 64;
         const AMPLITUDE: f64 = 8192.;
         let pcm: Vec<_> = (0..4096)
@@ -238,7 +216,6 @@ mod tests {
 
     #[test]
     fn finite_cues_render_the_last_sample_through_both_filters() {
-        use crate::data::Interpolation;
         let mut pcm = vec![0; 64];
         *pcm.last_mut().unwrap() = 16000;
         for mode in [Interpolation::Linear, Interpolation::Polyphase] {
@@ -258,13 +235,6 @@ mod tests {
 
     #[test]
     fn cue_volume_fades_resume_after_intervening_level_changes() {
-        use crate::data::{Command, Interpolation};
-        let wait = |milliseconds| Command::Wait {
-            milliseconds: Some(milliseconds),
-            from_start: false,
-            key_off: false,
-            sample_end: false,
-        };
         let restore = Command::SetVolume {
             factor: 0,
             offset: 127,
@@ -272,7 +242,7 @@ mod tests {
             from_velocity: false,
         };
         let commands = vec![
-            wait(50),
+            wait_ms(50),
             Command::FadeVolume {
                 factor: 0,
                 offset: 0,
@@ -280,19 +250,14 @@ mod tests {
                 milliseconds: 100,
                 from_silence: false,
             },
-            wait(52),
+            wait_ms(52),
             restore,
-            wait(48),
+            wait_ms(48),
             restore,
-            wait(3),
+            wait_ms(3),
             restore,
         ];
-        let output = render_signal(signal_cue(
-            Interpolation::Direct,
-            60,
-            vec![8192; 160 * crate::CONTROL_FRAMES],
-            commands,
-        ));
+        let output = render_signal(direct(vec![8192; 160 * crate::CONTROL_FRAMES], commands));
         let full = output[49 * crate::CONTROL_FRAMES];
         assert!(full.iter().all(|&sample| sample > 100));
         // The 102 ms wake splits the five-ms update into two and three ms.
@@ -321,27 +286,18 @@ mod tests {
 
     #[test]
     fn failed_program_is_reported_once_while_healthy_cues_continue() {
-        let broken = signal_cue(
-            crate::data::Interpolation::Direct,
-            60,
+        let broken = direct(
             vec![0; 16],
-            vec![crate::data::Command::Jump {
+            vec![Command::Jump {
                 program: 1,
                 instruction: 3,
             }],
         );
-        let healthy = signal_cue(
-            crate::data::Interpolation::Direct,
-            60,
-            vec![123; 16],
-            vec![],
-        );
+        let healthy = direct(vec![123; 16], vec![]);
         let expected = render_signal(healthy.clone());
         assert!(expected.iter().any(|frame| *frame != [0; 2]));
         for paranoid in [false, true] {
-            let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
-            studio.play(broken.clone()).unwrap();
-            studio.play(healthy.clone()).unwrap();
+            let mut studio = playing([broken.clone(), healthy.clone()]);
             let mut errors = 0;
             let first = studio.next_frame(|error| {
                 errors += 1;
@@ -362,19 +318,9 @@ mod tests {
 
     #[test]
     fn cue_programs_share_global_controls() {
-        use crate::data::{Command, ControlTarget, Interpolation, Operand, Variable};
-        let writer = signal_cue(
-            Interpolation::Direct,
-            60,
-            vec![0; 16],
-            vec![Command::SetVariable {
-                destination: Variable::Global(0),
-                value: -8192,
-            }],
-        );
-        let reader = signal_cue(
-            Interpolation::Direct,
-            60,
+        use crate::data::{ControlTarget, Operand, Variable};
+        let writer = direct(vec![0; 16], [set(Variable::Global(0), -8192)]);
+        let reader = direct(
             vec![8192; 64],
             vec![Command::SelectControl {
                 target: ControlTarget::Volume,
@@ -384,9 +330,7 @@ mod tests {
         );
         let isolated = render_signal(reader.clone());
         assert!(isolated.iter().any(|frame| *frame != [0; 2]));
-        let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
-        studio.play(writer).unwrap();
-        studio.play(reader).unwrap();
+        let mut studio = playing([writer, reader]);
         for _ in isolated {
             assert_eq!(studio.next_frame(Err).unwrap(), [0; 2]);
         }
@@ -395,18 +339,10 @@ mod tests {
 
     #[test]
     fn overlapping_cues_share_the_sound_effect_voice_budget() {
-        let cue = signal_cue(
-            crate::data::Interpolation::Direct,
-            60,
-            vec![128; 64],
-            vec![],
-        );
+        let cue = direct(vec![128; 64], vec![]);
         let expected = render_signal(cue.clone());
-        let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
         let budget = crate::sequence::SOUND_EFFECT_VOICE_BUDGET;
-        for _ in 0..=budget {
-            studio.play(cue.clone()).unwrap();
-        }
+        let mut studio = playing(std::iter::repeat_n(cue, budget + 1));
         for frame in expected {
             assert_eq!(
                 studio.next_frame(Err).unwrap(),
@@ -418,29 +354,19 @@ mod tests {
 
     #[test]
     fn audible_program_failure_keeps_its_release_and_the_healthy_cue() {
-        use crate::data::{Command, Interpolation};
-        let healthy = signal_cue(Interpolation::Direct, 60, vec![1000; 4096], vec![]);
+        let healthy = direct(vec![1000; 4096], vec![]);
         let expected = render_signal(healthy.clone());
-        let broken = signal_cue(
-            Interpolation::Direct,
-            60,
+        let broken = direct(
             vec![4000; 4096],
             vec![
-                Command::Wait {
-                    milliseconds: Some(10),
-                    from_start: false,
-                    key_off: false,
-                    sample_end: false,
-                },
+                wait_ms(10),
                 Command::Jump {
                     program: 1,
                     instruction: 4,
                 },
             ],
         );
-        let mut studio = Studio::new([[0., 0., 1., 0., 0.]; 2]).unwrap();
-        studio.play(broken).unwrap();
-        studio.play(healthy).unwrap();
+        let mut studio = playing([broken, healthy]);
         let mut errors = Vec::new();
         let output: Vec<_> = (0..expected.len())
             .map(|frame| {
@@ -470,12 +396,7 @@ mod tests {
         let pcm = vec![4; 16];
         let completion_limit =
             (pcm.len() * 2 + crate::RELEASE_FRAMES as usize).div_ceil(160) * 160 + 160;
-        let cue = signal_cue(
-            crate::data::Interpolation::Direct,
-            60,
-            pcm,
-            vec![crate::data::Command::Auxiliary { bus: 1, value: 127 }],
-        );
+        let cue = direct(pcm, vec![Command::Auxiliary { bus: 1, value: 127 }]);
         let parameters = [[1.0, 0.5, 1.0, 0.8, 0.01]; 2];
         let mut single = Studio::new(parameters).unwrap();
         let mut overlap = Studio::new(parameters).unwrap();

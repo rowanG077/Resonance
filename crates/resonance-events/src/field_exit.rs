@@ -31,8 +31,8 @@ enum Phase {
     HandedOff,
 }
 
-impl DoorExit {
-    pub(crate) fn fork(&self, fork: &mut crate::OperationFork) -> Self {
+impl crate::prediction::Fork for DoorExit {
+    fn fork(&self, fork: &mut crate::OperationFork) -> Self {
         let mut result = self.clone();
         result.request.operation = fork.fork(&self.request.operation);
         result

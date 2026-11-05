@@ -1,7 +1,7 @@
 //! Live Tech commands use current controller connections and commit edits to the battle.
 use super::test_support::{
-    PreparedFixture, command_visit, enter_battle, formation_keys, native_battle, native_fixture,
-    native_handle, native_key, native_session, prepared_fixture_with_party,
+    Scenario, fixture_control, fixture_technique, formation_keys, native_battle, native_fixture,
+    native_key, prepared_fixture_with_party, preserves, trace,
 };
 use super::*;
 use crate::battle::command::{self, Input, View};
@@ -12,10 +12,7 @@ use crate::menu::{
     script::{Catalog, UiState},
     techniques::Recording,
 };
-use resonance_battle::{
-    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, Control, ControlDefinition,
-    NormalAttack, NormalControl, PreparedAttack, PreparedTechnique, TechniqueTarget,
-};
+use resonance_battle::{ActionDefinitions, Control, TechniqueTarget};
 use resonance_content::input::{InputChord, PhysicalInput};
 
 const PLUGGED: [bool; 4] = [false, true, false, false];
@@ -31,12 +28,12 @@ const SHORTCUTS: i32 = 8;
 const ASSIST_CHARACTER: i32 = 9;
 const ASSIST_LIST: i32 = 10;
 
-fn tech(f: &PreparedFixture, key: &str) -> i32 {
+fn tech(f: &Scenario, key: &str) -> i32 {
     f.candidate
         .editor_value(&format!("menu::tech_state::{key}"))
 }
 
-fn tech_row(f: &PreparedFixture, slot: usize, id: u16) -> Result<usize> {
+fn tech_row(f: &Scenario, slot: usize, id: u16) -> Result<usize> {
     let view = f.candidate.editor_roster(&NO_PADS, &f.battle)?;
     view.technique_list(slot)?
         .iter()
@@ -45,7 +42,7 @@ fn tech_row(f: &PreparedFixture, slot: usize, id: u16) -> Result<usize> {
 }
 
 fn tech_step(
-    f: &mut PreparedFixture,
+    f: &mut Scenario,
     issuer: ActorId,
     action: MenuAction,
 ) -> Result<(EditorVisit, Option<Cast>)> {
@@ -56,10 +53,6 @@ fn tech_step(
         issuer,
         (Default::default(), Some(action)),
     )
-}
-
-fn tech_ui(f: &PreparedFixture) -> &UiState {
-    &f.candidate.editor().unwrap().ui
 }
 
 #[test]
@@ -75,25 +68,25 @@ fn tech_and_bindings_mod_share_the_active_roster_and_unison_cursor() -> Result<(
             native_battle(actors)
         },
     )?;
-    f.candidate.open_editor(&f.battle, Page::Tech, i32::MAX)?;
-    assert_eq!(f.candidate.editor_character(), Some(0));
-    f.candidate.open_editor(&f.battle, Page::Unison, 3)?;
-    assert_eq!(f.candidate.editor_character(), Some(0));
+    trace! {
+        f.open(Page::Tech, i32::MAX) => { f.candidate.editor_character() => Some(0) }
+        f.open(Page::Unison, 3) => { f.candidate.editor_character() => Some(0) }
+    }
     f.edit(Right)?;
     // Interrupt Unison before Cancel and open Tech with the retained member.
-    let ui = tech_ui(&f).retained();
+    let ui = f.ui().retained();
     f.candidate.leave_editor();
     f.candidate.begin_editor(Page::Tech, &f.battle, ui)?;
     assert_eq!(f.candidate.editor_character(), Some(1));
     f.edit(NextTab)?;
-    let retained = tech_ui(&f).retained();
+    let retained = f.ui().retained();
     assert_eq!(retained.get("menu::battle_state::character", -1), 2);
     assert_eq!(retained.get("menu::unison_state::slot", -1), 1);
 
     // The mod starts in the list. Cycling back must skip the fifth member.
     f.candidate
         .set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
-    f.candidate.open_editor(&f.battle, Page::Tech, 0)?;
+    f.open(Page::Tech, 0)?;
     assert_eq!(tech(&f, "columns"), 1);
     assert_eq!(tech(&f, "focus"), LIST);
     assert!(!f.edit(PreviousTab)?.closed);
@@ -102,48 +95,7 @@ fn tech_and_bindings_mod_share_the_active_roster_and_unison_cursor() -> Result<(
     Ok(())
 }
 
-fn attack(actions: &mut ActionDefinitions, normal: Option<NormalAttack>) -> ActionKey {
-    actions.insert(ActionDefinition {
-        normal,
-        execution: ActionExecution::Attack(PreparedAttack::new(1)),
-        tp_cost: u16::from(normal.is_none()),
-    })
-}
-
-pub(super) fn fixture_technique(
-    actions: &mut ActionDefinitions,
-    id: u32,
-    target: TechniqueTarget,
-) -> Result<PreparedTechnique> {
-    Ok(PreparedTechnique {
-        action: attack(actions, None),
-        catalogue: TechniqueId(native_handle::<ArteEntry>(native_session(), id)?),
-        capabilities: resonance_battle::TechniqueCapabilities {
-            target,
-            ..Default::default()
-        },
-        player_range: [0., 1000.],
-        ai_range: [0., 1000.],
-        element: None,
-    })
-}
-
-pub(super) fn fixture_control(actions: &mut ActionDefinitions) -> Arc<ControlDefinition> {
-    Arc::new(ControlDefinition {
-        normals: NormalAttack::ALL.map(|kind| NormalControl {
-            action: attack(actions, Some(kind)),
-            continuation: Default::default(),
-            reach: 1.,
-            minimum_reach: 0.,
-        }),
-        walk_speed: 1.,
-        run_speed: 2.,
-        turn_ticks: 1,
-        motions: None,
-    })
-}
-
-fn control_fixture() -> Result<PreparedFixture> {
+fn control_fixture() -> Result<Scenario> {
     native_fixture(
         &[1, 2, 3],
         |party, session, _| {
@@ -170,27 +122,27 @@ fn ally_confirmation_queues_the_selected_live_actor_and_preserves_the_issuer() -
     let mut f = control_fixture()?;
     f.candidate
         .set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
-    let issuer = f.candidate.setup.actors[0].0;
+    let issuer = f.leader();
     let caster = f.candidate.setup.actors[2].0;
-    f.candidate.open_editor(&f.battle, Page::Tech, 1)?;
-    for action in [Menu, Down, Down] {
-        assert!(!f.edit(action)?.closed);
-        assert_eq!(tech(&f, "focus"), TARGET);
-    }
+    f.open(Page::Tech, 1)?;
+    f.check_steps(
+        [Menu, Down, Down].map(|key| (key, (false, TARGET))),
+        |f, key| Ok((f.edit(key)?.closed, tech(f, "focus"))),
+    )?;
     assert_eq!(tech(&f, "target"), 1);
     assert_eq!(f.battle.pending_technique(caster), None);
-    let (visit, cast) = tech_step(&mut f, issuer, Confirm)?;
-    assert!(visit.closed);
-    assert_eq!(cast, Some(Cast::Ally));
-    assert_eq!(f.battle.pending_technique_target(caster), Some(caster));
-    assert_eq!(
-        f.battle.pending_technique_issuer(caster),
-        Some(f.battle.actors()[issuer.index()].control_slot)
-    );
+    trace! {
+        tech_step(&mut f, issuer, Confirm) => |(visit, cast)| {
+            visit.closed => true,
+            cast => Some(Cast::Ally),
+            f.battle.pending_technique_target(caster) => Some(caster),
+            f.battle.pending_technique_issuer(caster) => Some(f.actor(issuer).control_slot),
+        }
+    }
     Ok(())
 }
 
-fn bind_f11(f: &mut PreparedFixture, owner: usize) -> Result<InputChord> {
+fn bind_f11(f: &mut Scenario, owner: usize) -> Result<InputChord> {
     let chord = InputChord(vec![PhysicalInput::Key("F11".into())]);
     let arte: ArteKey = native_key(&f.candidate.session, 1)?;
     let party = &mut f.candidate.party;
@@ -224,7 +176,7 @@ fn a_battle_binding_transfer_commits_alone_and_rolls_back_with_a_second_edit() -
         }"#,
     )?;
     f.candidate.set_menu_scripts(Arc::new(catalog));
-    f.candidate.open_editor(&f.battle, Page::Tech, 1)?;
+    f.open(Page::Tech, 1)?;
     f.edit(Confirm)?;
     f.candidate.capture_keys(&["F11"]);
     let previous = f.candidate.party.arte_binding_target(0, &chord).unwrap();
@@ -242,7 +194,7 @@ fn a_battle_binding_transfer_commits_alone_and_rolls_back_with_a_second_edit() -
         assert_eq!(party.settings.battle_controls[slot], 0);
     }
     let actor = mixed.setup.actors[2].0;
-    assert_eq!(f.battle.actors()[actor.index()].control, Control::Manual);
+    assert_eq!(f.actor(actor).control, Control::Manual);
 
     assert!(f.edit(Right)?.changed);
     for party in [f.candidate.menu_party(), f.candidate.persistent_party()] {
@@ -266,20 +218,17 @@ fn failed_tech_layout_discards_the_preview_and_the_live_control_edit() -> Result
     )?;
     f.candidate.set_menu_scripts(Arc::new(catalog));
     let actor = f.candidate.setup.actors[2].0;
-    f.candidate.open_editor(&f.battle, Page::Tech, 1)?;
+    f.open(Page::Tech, 1)?;
     tech_step(&mut f, actor, Up)?;
-    let before = tech_ui(&f).clone();
-    let error = tech_step(&mut f, actor, Details)
-        .err()
-        .context("projection mutation was accepted")?;
+    let rejected = preserves!(tech_step(&mut f, actor, Details); f.ui());
+    let error = rejected.err().context("projection mutation was accepted")?;
     assert!(format!("{error:#}").contains("page mutation outside an admitted input update"));
-    assert_eq!(tech_ui(&f), &before);
     assert_eq!(f.candidate.menu_party().settings.battle_controls[1], 0);
     assert_eq!(
         f.candidate.persistent_party().settings.battle_controls[2],
         0
     );
-    assert_eq!(f.battle.actors()[actor.index()].control, Control::Manual);
+    assert_eq!(f.actor(actor).control, Control::Manual);
     Ok(())
 }
 
@@ -290,7 +239,7 @@ fn control_mode_uses_saved_formation_slot_with_an_absent_member() -> Result<()> 
     for expected in [Control::Manual, Control::SemiAuto] {
         f.candidate
             .show_or_cycle_control_mode(&mut f.battle, actor)?;
-        assert_eq!(f.battle.actors()[actor.index()].control, expected);
+        assert_eq!(f.actor(actor).control, expected);
     }
     assert_eq!(
         f.candidate.persistent_party().settings.battle_controls,
@@ -301,14 +250,14 @@ fn control_mode_uses_saved_formation_slot_with_an_absent_member() -> Result<()> 
         formation_keys(&f.candidate.session, &[1, 2, 3])?
     );
     // Genis is the second visible member, still controlled by the third pad.
-    f.candidate.open_editor(&f.battle, Page::Tech, 1)?;
+    f.open(Page::Tech, 1)?;
     let view = f.candidate.editor_roster(&NO_PADS, &f.battle)?;
     assert_eq!(view.control_mode_at(1), 1);
     assert_eq!(tech(&f, "focus"), SHORTCUTS);
     for action in [Up, Up, Left] {
         tech_step(&mut f, actor, action)?;
     }
-    assert_eq!(f.battle.actors()[actor.index()].control, Control::Manual);
+    assert_eq!(f.actor(actor).control, Control::Manual);
     assert_eq!(
         f.candidate.persistent_party().settings.battle_controls,
         [0, 2, 0, 2]
@@ -323,90 +272,74 @@ fn control_modes_preserve_command_navigation_and_live_and_saved_edits() -> Resul
     use resonance_battle::ControllerPort;
 
     let mut f = fixture()?;
-    let actor = f.candidate.setup.actors[0].0.index();
-    let start = |input: Input| Input {
+    let actor = f.leader();
+    let start = |input| Input {
         control_mode: true,
         ..input
     };
-    let start_confirm = start(Input::confirm());
-    let selected = |f: &PreparedFixture| {
+    let other = Input {
+        controller: ControllerPort::Two,
+        ..start(Input::default())
+    };
+    let selected = |f: &Scenario| {
         f.candidate
             .command_script()
             .unwrap()
             .value("menu::battle_state::selected")
     };
+    let modes = |f: &Scenario| {
+        (
+            f.actor(actor).control,
+            f.candidate.party.settings.battle_controls,
+        )
+    };
     command(&mut f, Input::open())?;
-    let strip = command(&mut f, Input::step(1))?;
-    assert_eq!(selected(&f), Some(Command::Unison as i32));
-    assert_eq!(strip.enabled & Command::Unison.mask(), 0);
-    let (frame, events) = command_visit(&mut f, start_confirm)?;
-    assert_eq!(events, [Event::Cue(1), Event::Cue(4)]);
-    assert_eq!(frame.actors[actor].control_label_ticks, 60);
-    assert_eq!(frame.actors[actor].control, Control::Manual);
-    assert_eq!(f.candidate.party.settings.battle_controls, [0, 2, 0, 0]);
-
-    command_visit(
-        &mut f,
-        Input {
-            controller: ControllerPort::Two,
-            ..start(Input::default())
-        },
-    )?;
-    assert_eq!(f.battle.actors()[actor].control, Control::Manual);
-    command(&mut f, Input::step(-1))?;
-    assert_eq!(selected(&f), Some(Command::Tech as i32));
-    assert_eq!(
-        command(&mut f, Input::confirm())?.view,
-        View::Editor(Page::Tech)
-    );
-    f.press(Up)?;
-    f.press(Details)?;
-    assert_eq!(f.battle.actors()[actor].control, Control::SemiAuto);
-    assert_eq!(f.candidate.party.settings.battle_controls, [1, 2, 0, 0]);
-    assert_eq!(command(&mut f, Input::shared(Cancel))?.view, View::Strip);
-    command(&mut f, start(Input::default()))?;
-    assert_eq!(f.battle.actors()[actor].control, Control::Auto);
-    assert_eq!(f.candidate.party.settings.battle_controls, [2, 2, 0, 0]);
-    let (frame, events) = command_visit(&mut f, start(Input::cancel()))?;
-    assert_eq!(
-        events,
-        [
-            Event::Cue(1),
-            Event::Cue(3),
-            Event::VoiceStreamsPaused(false)
-        ]
-    );
-    assert!(f.lifecycle.command_frame().is_none());
-    assert_eq!(frame.actors[actor].control, Control::Manual);
-
+    trace! {
+        command(&mut f, Input::step(1)) => |strip| {
+            selected(&f) => Some(Command::Unison as i32),
+            strip.enabled & Command::Unison.mask() => 0,
+        }
+        f.command(start(Input::confirm())) => |(frame, events)| {
+            events => [Event::Cue(1), Event::Cue(4)],
+            frame.actors[actor.index()].control_label_ticks => 60,
+            frame.actors[actor.index()].control => Control::Manual,
+            f.candidate.party.settings.battle_controls => [0, 2, 0, 0],
+        }
+        f.command(other) => { f.actor(actor).control => Control::Manual }
+        command(&mut f, Input::step(-1)) => { selected(&f) => Some(Command::Tech as i32) }
+        command(&mut f, Input::confirm()) => |frame| { frame.view => View::Editor(Page::Tech) }
+        f.press_all(&[Up, Details]) => { modes(&f) => (Control::SemiAuto, [1, 2, 0, 0]) }
+        command(&mut f, Input::shared(Cancel)) => |frame| { frame.view => View::Strip }
+        command(&mut f, start(Input::default())) => { modes(&f) => (Control::Auto, [2, 2, 0, 0]) }
+        f.command(start(Input::cancel())) => |(frame, events)| {
+            events => [Event::Cue(1), Event::Cue(3), Event::VoiceStreamsPaused(false)],
+            f.lifecycle.command_frame().is_none() => true,
+            frame.actors[actor.index()].control => Control::Manual,
+        }
+    }
     // Reopening on the last tick lets Start cycle while A enters the selected command.
-    for _ in 0..59 {
-        command_visit(&mut f, Input::default())?;
-    }
-    assert_eq!(f.battle.actors()[actor].control_label_ticks, 1);
+    f.idle(59)?;
+    assert_eq!(f.actor(actor).control_label_ticks, 1);
     command(&mut f, Input::open())?;
-    assert_eq!(
-        command(&mut f, start_confirm)?.view,
-        View::Editor(Page::Tech)
-    );
-    assert_eq!(f.battle.actors()[actor].control_label_ticks, 60);
-    assert_eq!(f.battle.actors()[actor].control, Control::SemiAuto);
-    assert_eq!(f.candidate.party.settings.battle_controls, [1, 2, 0, 0]);
+    trace! {
+        command(&mut f, start(Input::confirm())) => |frame| {
+            frame.view => View::Editor(Page::Tech),
+            f.actor(actor).control_label_ticks => 60,
+            modes(&f) => (Control::SemiAuto, [1, 2, 0, 0]),
+        }
+    }
     command(&mut f, Input::shared(Cancel))?;
-    command_visit(&mut f, Input::cancel())?;
-
-    for _ in 0..60 {
-        command_visit(&mut f, Input::default())?;
-    }
-    assert_eq!(f.battle.actors()[actor].control_label_ticks, 0);
+    f.command(Input::cancel())?;
+    f.idle(60)?;
+    assert_eq!(f.actor(actor).control_label_ticks, 0);
     command(&mut f, Input::open())?;
-    let (frame, _) = command_visit(&mut f, start(Input::default()))?;
-    assert_eq!(frame.actors[actor].control_label_ticks, 60);
-    assert_eq!(frame.actors[actor].control, Control::SemiAuto);
+    let (frame, _) = f.command(start(Input::default()))?;
+    assert_eq!(frame.actors[actor.index()].control_label_ticks, 60);
+    assert_eq!(frame.actors[actor.index()].control, Control::SemiAuto);
     Ok(())
 }
 
-fn fixture() -> Result<PreparedFixture> {
+fn fixture() -> Result<Scenario> {
     let mut fixture =
         prepared_fixture_with_party(&[1, 3], 2, &[(1, 1), (3, 66)], |party, session, _| {
             party.settings.battle_controls = [0, 2, 0, 0];
@@ -416,7 +349,7 @@ fn fixture() -> Result<PreparedFixture> {
             }
             Ok(())
         })?;
-    enter_battle(&mut fixture.candidate, &mut fixture.battle)?;
+    fixture.enter()?;
     Ok(fixture)
 }
 
@@ -425,10 +358,9 @@ fn fixture() -> Result<PreparedFixture> {
 fn tech_page_uses_live_cost_and_rejects_unaffordable_confirmation() -> Result<()> {
     use resonance_battle::EquipmentReplacement;
     let mut f = fixture()?;
-    let fire_ball: ArteKey = native_key(&f.candidate.session, 66)?;
-    let fire_ball_ui = f.candidate.menus.arte_ui_handle(&fire_ball)?;
+    let (fire_ball, _, fire_ball_ui) = f.arte(66)?;
     let actor = f.candidate.actor_for(3)?;
-    let original_conditions = f.battle.actors()[actor.index()].conditions.clone();
+    let original_conditions = f.actor(actor).conditions.clone();
     let mut equipped = f.candidate.party.members[2].clone();
     const FAIRY_RING: u16 = 407;
     equipped.equipment[3] = Some(native_key(&f.candidate.session, u32::from(FAIRY_RING))?);
@@ -443,7 +375,7 @@ fn tech_page_uses_live_cost_and_rejects_unaffordable_confirmation() -> Result<()
             conditions,
             equipment: None,
         }])?;
-    f.candidate.open_editor(&f.battle, Page::Tech, 1)?;
+    f.open(Page::Tech, 1)?;
     assert_eq!(tech(&f, "focus"), LIST);
     let row = tech_row(&f, 1, fire_ball_ui)?;
     let ui = f.candidate.script.screen.as_mut().unwrap().ui_mut();
@@ -475,12 +407,12 @@ fn tech_page_uses_live_cost_and_rejects_unaffordable_confirmation() -> Result<()
     assert_eq!(target.technique, id);
     f.battle.clear_command_target();
     assert_eq!(
-        f.battle.actors()[actor.index()].tp,
+        f.actor(actor).tp,
         3,
         "selecting a target has not started a cast"
     );
 
-    let attributes = f.battle.actors()[actor.index()].equipment.clone();
+    let attributes = f.actor(actor).equipment.clone();
     f.battle
         .replace_equipment_batch(vec![EquipmentReplacement {
             actor,
@@ -491,17 +423,15 @@ fn tech_page_uses_live_cost_and_rejects_unaffordable_confirmation() -> Result<()
     let view = f.candidate.editor_roster(&NO_PADS, &f.battle)?;
     assert_eq!(view.technique_cost(2, fire_ball_ui), Some(7));
     assert!(!view.ready(2, fire_ball_ui));
-    let before = tech_ui(&f).clone();
-    let (visit, cast) = tech_step(&mut f, actor, Confirm)?;
+    let (visit, cast) = preserves!(tech_step(&mut f, actor, Confirm)?; f.ui());
     assert_eq!(visit.cue, Some(symphonia_constants::ServiceCue::Error));
     assert!(!visit.closed && cast.is_none());
-    assert_eq!(tech_ui(&f), &before);
-    assert_eq!(f.battle.actors()[actor.index()].tp, 3);
+    assert_eq!(f.actor(actor).tp, 3);
     Ok(())
 }
 
-fn command(f: &mut PreparedFixture, input: Input) -> Result<command::Frame> {
-    command_visit(f, input)?;
+fn command(f: &mut Scenario, input: Input) -> Result<command::Frame> {
+    f.command(input)?;
     f.lifecycle
         .command_frame()
         .context("Tech command frame is missing")
@@ -512,35 +442,30 @@ fn command(f: &mut PreparedFixture, input: Input) -> Result<command::Frame> {
 fn stock_tech_edits_directional_and_assist_slots_in_the_live_battle() -> Result<()> {
     use resonance_battle::{BattleInput, ControlInput};
     let mut f = fixture()?;
-    let owner = f.candidate.setup.actors[0].0;
+    let owner = f.leader();
     let caster = f.candidate.setup.actors[1].0;
-    let fire_ball: ArteKey = native_key(&f.candidate.session, 66)?;
-    let fire_ball_ui = f.candidate.menus.arte_ui_handle(&fire_ball)?;
+    let (fire_ball, _, fire_ball_ui) = f.arte(66)?;
     let neutral = f.candidate.party.members[0].shortcut(0).unwrap();
-    f.open_command(command::Command::Tech)?;
-    assert_eq!(f.view(), View::Editor(Page::Tech));
-    let cursor = |f: &PreparedFixture| (tech(f, "focus"), tech(f, "slot"));
-    assert_eq!(cursor(&f), (SHORTCUTS, 0));
-    assert_eq!(tech(&f, "columns"), 1);
-    f.press(Alternate)?;
-    assert!(f.candidate.party.members[0].active_shortcuts()[0].is_none());
-    f.press(Down)?;
-    f.press(Confirm)?;
-    assert_eq!(cursor(&f), (LIST, 1));
-    f.press(Confirm)?;
-    assert_eq!(tech(&f, "focus"), SHORTCUTS);
+    let cursor = |f: &Scenario| (tech(f, "focus"), tech(f, "slot"));
+    trace! {
+        f.open_command(command::Command::Tech) => {
+            f.view() => View::Editor(Page::Tech),
+            cursor(&f) => (SHORTCUTS, 0),
+            tech(&f, "columns") => 1,
+        }
+        f.press(Alternate) => { f.candidate.party.members[0].active_shortcuts()[0] => None }
+        f.press_all(&[Down, Confirm]) => { cursor(&f) => (LIST, 1) }
+        f.press(Confirm) => { tech(&f, "focus") => SHORTCUTS }
+    }
     let owner_member = &f.candidate.party.members[0];
     assert_eq!(owner_member.shortcut(1), Some(neutral));
     let first: ArteKey = native_key(&f.candidate.session, 1)?;
     assert_eq!(owner_member.active_shortcuts()[1], Some(first));
 
     // The fifth shortcut belongs to the manual player but casts Genis's arte.
-    for action in [Down, Down, Down, Confirm] {
-        f.press(action)?;
-    }
+    f.press_all(&[Down, Down, Down, Confirm])?;
     assert_eq!(cursor(&f), (ASSIST_CHARACTER, 4));
-    f.press(Right)?;
-    f.press(Confirm)?;
+    f.press_all(&[Right, Confirm])?;
     assert_eq!(tech(&f, "focus"), ASSIST_LIST);
     assert_eq!(tech(&f, "assist"), 1);
     assert_eq!(tech(&f, "columns"), 2);
@@ -565,7 +490,7 @@ fn stock_tech_edits_directional_and_assist_slots_in_the_live_battle() -> Result<
     let assist_actor = Candidate::tech_actor(&f.candidate.setup, &assist.character)?;
     assert!(!f.candidate.capturing_arte_binding());
     assert_eq!(command(&mut f, Input::shared(Cancel))?.view, View::Strip);
-    command_visit(&mut f, Input::cancel())?;
+    f.command(Input::cancel())?;
     let mut input = ControlInput::neutral(owner);
     input.assigned_assist = Some((assist_actor, assist_id));
     let cues = f
@@ -580,7 +505,7 @@ fn stock_tech_edits_directional_and_assist_slots_in_the_live_battle() -> Result<
 }
 
 fn page_visit(
-    f: &mut PreparedFixture,
+    f: &mut Scenario,
     connected: [bool; 4],
     input: crate::menu::Input,
 ) -> Result<(UiState, bool)> {
@@ -594,7 +519,7 @@ fn page_visit(
     )?;
     assert_eq!(frame.view, View::Editor(Page::Tech));
     assert_eq!(frame.connected, connected);
-    let state = tech_ui(f);
+    let state = f.ui();
     let available = f
         .candidate
         .editor_roster(&frame.connected, &f.battle)?
@@ -603,7 +528,7 @@ fn page_visit(
     Ok((state.clone(), available))
 }
 
-fn open_character(f: &mut PreparedFixture, connected: [bool; 4], bindings: bool) -> Result<()> {
+fn open_character(f: &mut Scenario, connected: [bool; 4], bindings: bool) -> Result<()> {
     if bindings {
         f.candidate
             .set_menu_scripts(Arc::new(Catalog::arte_bindings_demo()?));
@@ -624,8 +549,7 @@ fn open_character(f: &mut PreparedFixture, connected: [bool; 4], bindings: bool)
 #[test]
 #[ignore = "requires locally cooked battle assets; CPU only"]
 fn tech_opening_recovers_cursor_memory_outside_the_active_party() -> Result<()> {
-    let mut f = prepared_fixture_with_party(&[1, 3, 2, 4, 5], 40, &[], |_, _, _| Ok(()))?;
-    enter_battle(&mut f.candidate, &mut f.battle)?;
+    let mut f = Scenario::active(&[1, 3, 2, 4, 5], 40)?;
     command(&mut f, Input::open())?;
     assert_eq!(f.candidate.persistent_party().formation.len(), 5);
     for (remembered, expected) in [(0, 0), (3, 3), (4, 0), (6, 0), (i32::MAX, 0), (-1, 0)] {
@@ -698,18 +622,22 @@ fn control_edits_update_live_actors_and_gate_auto_shortcuts() -> Result<()> {
     let mut f = fixture()?;
     open_character(&mut f, NO_PADS, false)?;
     let actor = f.candidate.actor_for(3)?;
-    for (saved, live) in [
-        (0, Control::Manual),
-        (1, Control::SemiAuto),
-        (2, Control::Auto),
-    ] {
-        page_visit(&mut f, NO_PADS, Some(Details))?;
-        assert_eq!(f.candidate.party.settings.battle_controls[1], saved);
-        assert_eq!(f.battle.actors()[actor.index()].control, live);
-        assert_eq!(page_visit(&mut f, NO_PADS, None)?.1, live == Control::Auto);
-    }
-    assert!(!page_visit(&mut f, PLUGGED, None)?.1);
-    assert!(page_visit(&mut f, NO_PADS, None)?.1);
+    f.check_steps(
+        [
+            (Details, (0, Control::Manual, false)),
+            (Details, (1, Control::SemiAuto, false)),
+            (Details, (2, Control::Auto, true)),
+        ],
+        |f, action| {
+            page_visit(f, NO_PADS, Some(action))?;
+            let saved = f.candidate.party.settings.battle_controls[1];
+            let live = f.actor(actor).control;
+            Ok((saved, live, page_visit(f, NO_PADS, None)?.1))
+        },
+    )?;
+    f.check_steps([(PLUGGED, false), (NO_PADS, true)], |f, pads| {
+        Ok(page_visit(f, pads, None)?.1)
+    })?;
     Ok(())
 }
 
@@ -720,9 +648,9 @@ fn battle_target_navigation_stays_within_the_active_roster() -> Result<()> {
         party.settings.battle_controls = [0, 2, 0, 0];
         Ok(())
     })?;
-    enter_battle(&mut f.candidate, &mut f.battle)?;
+    f.enter()?;
     let actor = f.candidate.actor_for(3)?;
-    f.candidate.open_editor(&f.battle, Page::Tech, 1)?;
+    f.open(Page::Tech, 1)?;
     // Exercise the shared recipient panel against the actual battle roster,
     // which contains only the first four of the five saved party members.
     let ui = f.candidate.script.screen.as_mut().unwrap().ui_mut();
@@ -746,9 +674,7 @@ fn battle_target_navigation_stays_within_the_active_roster() -> Result<()> {
 fn recorded_auto_arte_combo_replacement_survives_casting_and_save_projection() -> Result<()> {
     use resonance_battle::{BattleInput, ControlInput};
     let mut f = fixture()?;
-    let fire_ball: ArteKey = native_key(&f.candidate.session, 66)?;
-    let fire_ball_ui = f.candidate.menus.arte_ui_handle(&fire_ball)?;
-    let fire_ball_core = f.candidate.technique_handle(&fire_ball)?;
+    let (fire_ball, fire_ball_core, fire_ball_ui) = f.arte(66)?;
     let actor = f.candidate.actor_for(3)?;
     let prepared = f.battle.prepared_technique(actor, fire_ball_core).unwrap();
     let action = prepared.action;
@@ -763,13 +689,13 @@ fn recorded_auto_arte_combo_replacement_survives_casting_and_save_projection() -
     // Disable autonomous Fire Ball use so its eventual cast proves the recorded command path.
     f.press(Alternate)?;
     assert!(!f.battle.technique_enabled(actor, action));
-    let record = |f: &mut PreparedFixture, keys: &[&str]| -> Result<UiState> {
+    let record = |f: &mut Scenario, keys: &[&str]| -> Result<UiState> {
         f.press(Confirm)?;
         f.candidate.capture_keys(keys);
         // A neutral visit lets the controller resolve the physical recording.
         Ok(page_visit(f, NO_PADS, None)?.0)
     };
-    let count = |f: &PreparedFixture, member: usize| {
+    let count = |f: &Scenario, member: usize| {
         f.candidate.party.members[member]
             .recorded_bindings()
             .count()
@@ -800,11 +726,10 @@ fn recorded_auto_arte_combo_replacement_survives_casting_and_save_projection() -
     );
     assert_eq!(count(&f, 2), 1);
     f.press(Confirm)?;
-    let target = |f: &PreparedFixture| f.candidate.party.arte_binding_target(2, &chord).unwrap();
+    let target = |f: &Scenario| f.candidate.party.arte_binding_target(2, &chord).unwrap();
     assert_eq!(target(&f).character, f.candidate.party.members[0].character);
     record(&mut f, &["F11"])?;
-    f.press(Right)?;
-    f.press(Confirm)?;
+    f.press_all(&[Right, Confirm])?;
     assert_eq!(target(&f).character, f.candidate.party.members[2].character);
     record(&mut f, &["Enter", "KeyW"])?;
     assert_eq!(count(&f, 2), 1);
@@ -813,13 +738,13 @@ fn recorded_auto_arte_combo_replacement_survives_casting_and_save_projection() -
     record(&mut f, &["Escape"])?;
     let frame = command(&mut f, Input::shared(Cancel))?;
     assert!(matches!(frame.view, View::Strip));
-    command_visit(&mut f, Input::cancel())?;
+    f.command(Input::cancel())?;
     assert!(f.lifecycle.command_frame().is_none());
     assert_eq!(
         f.candidate.party.members[2].active_shortcuts(),
         original_shortcuts
     );
-    let uses = |f: &PreparedFixture| f.battle.technique_uses(actor, fire_ball_core).unwrap();
+    let uses = |f: &Scenario| f.battle.technique_uses(actor, fire_ball_core).unwrap();
     let prior_uses = uses(&f);
     let mut input = ControlInput::neutral(actor);
     input.assigned_arte = Some(fire_ball_core);

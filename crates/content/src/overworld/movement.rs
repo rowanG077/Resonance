@@ -1,19 +1,14 @@
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 
 /// A minimum flight floor above geometry absent from the terrain collision mesh.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct FlightZone {
     pub position: [f32; 2],
     pub radius: f32,
     pub height: f32,
 }
 
-#[derive(
-    Debug, Default, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Default, PartialEq)]
 pub struct FlightZones {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sylvarant: Vec<FlightZone>,
@@ -29,14 +24,12 @@ impl FlightZones {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct MountDistances {
     pub foot: f32,
     pub mounted: f32,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CameraDistances {
     pub close: MountDistances,
     pub distant: MountDistances,
@@ -49,8 +42,7 @@ impl CameraDistances {
 }
 
 /// Probe half extents and the neighborhood radius, in world units.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct CollisionSettings {
     pub radius: f32,
     pub ground_probe_half_extent: f32,
@@ -73,8 +65,7 @@ impl CollisionSettings {
 }
 
 /// Editable movement and camera settings, independent of the source platform.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct MovementParameters {
     pub stick_maximum: f32,
     pub foot_stick_divisor: f32,

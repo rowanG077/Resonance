@@ -1,9 +1,9 @@
 //! Exercise the production audio worker and device callback without a sound card.
 use anyhow::{Result, ensure};
-use resonance_media::output::Resampler;
-use resonance_playback::{
+use resonance_audio::playback::{
     Callback, ChannelCount, Clock, Mixer, Output, SOURCE_RATE, SampleRate, Source, Worker,
 };
+use resonance_media::output::Resampler;
 use std::{
     f32::consts::TAU,
     sync::Arc,

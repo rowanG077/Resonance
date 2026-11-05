@@ -1,6 +1,6 @@
 //! A standalone particle stage. Use the same effect timeline, geometry and
 //! materials as an encounter, without loading a battle, title or player data.
-use super::{ActorOrder, AssetsForView, LAYER, Part, RenderInstances, effects, model_particles};
+use super::{ActorOrder, AssetsForView, LAYER, PartSource, RenderInstances, effects};
 use crate::{materials::GeometryMesh, scene::SampledImages};
 use anyhow::{Result, ensure};
 use bevy::{
@@ -36,7 +36,6 @@ struct Stage {
     initial: Effects,
     playing: Effects,
     draws: effects::Effects,
-    models: model_particles::Pool,
     toon: Handle<Image>,
     frame: BattleFrame,
     request: EffectRequest,
@@ -84,10 +83,9 @@ impl Source {
                 files.read(path)?.to_vec(),
             )?))
         };
-        let draws =
+        let mut draws =
             effects::Effects::load_with(vec![render], None, diagnostics, |page| image(&page.path))?;
         let toon = if lit { image(TOON_RAMP)? } else { default() };
-        let mut models = model_particles::Pool::default();
         for model in templates {
             let RenderInstances::Particles(offsets) = model.instances else {
                 anyhow::bail!("effect preview requires particle models");
@@ -105,9 +103,15 @@ impl Source {
                     .iter()
                     .map(|p| image(p))
                     .collect::<Result<_>>()?;
-                parts.push(Part::unbound(spec.into(), gltf, textures));
+                parts.push(PartSource {
+                    spec: spec.into(),
+                    gltf,
+                    textures,
+                });
             }
-            models.load(model.resource, parts, offsets, model.suppressed_nodes)?;
+            draws
+                .models
+                .load(model.resource, parts, offsets, model.suppressed_nodes)?;
         }
         let state = Actor::new(
             Side::Party,
@@ -133,7 +137,6 @@ impl Source {
             playing: initial.clone(),
             initial,
             draws,
-            models,
             toon,
             frame,
             tick: 0,
@@ -155,11 +158,10 @@ impl Source {
 impl Stage {
     fn despawn(self, commands: &mut Commands) {
         self.draws.despawn(commands);
-        self.models.despawn(commands);
     }
 
     fn front_view(&self) -> Vec3 {
-        if self.models.stats().templates > 0 {
+        if self.draws.models.stats().templates > 0 {
             Vec3::new(0., 130., 3600.)
         } else {
             Vec3::new(0., 40., 900.)
@@ -341,26 +343,12 @@ fn play(
         }
     }
     let mut publish = |stage: &mut Stage, tick, commands: &mut Commands| -> Result<bool> {
-        if stage.tick == 0 {
-            if !stage.models.prepare(
-                &mut default(),
-                &server,
-                &mut assets,
-                &mut sampled,
-                &stage.toon,
-                &stage.draws.model_styles(),
-                &Diagnostics::new(true),
-            )? {
-                return Ok(false);
-            }
-            stage.draws.prepare(
-                commands,
-                &assets.geometry_mesh.0,
-                (&mut assets.surfaces, &mut assets.images),
-                &mut sampled,
-                None,
-                &mut default(),
-            )?;
+        if stage.tick == 0
+            && !stage
+                .draws
+                .prepare(&server, &mut assets, &mut sampled, &stage.toon, None)?
+        {
+            return Ok(false);
         }
         stage.seek(tick)?;
         let particles = stage.playing.frames();
@@ -368,22 +356,15 @@ fn play(
             actors: vec![0],
             independent: vec![],
         };
-        stage.draws.apply_models(
-            &mut stage.models,
-            &particles,
-            &order,
-            [300., 800., -200.],
-            commands,
-            &mut assets.surfaces,
-        )?;
         stage.draws.apply(
-            (&stage.frame, &[]),
+            effects::View::Battle(&stage.frame, Mat3::from_quat(camera.rotation)),
             &default(),
             &particles,
             &[],
-            Mat3::from_quat(camera.rotation),
-            commands,
+            [300., 800., -200.],
             &order,
+            commands,
+            &mut assets.surfaces,
         )?;
         Ok(true)
     };

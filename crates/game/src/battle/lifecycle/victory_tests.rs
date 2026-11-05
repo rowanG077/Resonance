@@ -5,10 +5,10 @@ use resonance_battle::{Control, Sound};
 use resonance_content::battle_victory::{Availability, Condition, RandomGate, SelectionRule};
 
 fn owner(role: Character) -> resonance_content::characters::Key {
-    crate::battle::rewards::tests::key(role as u16)
+    crate::battle::results::test_support::key(role as u16)
 }
 fn formation(id: u16) -> resonance_content::battle_rules::FormationKey {
-    crate::battle::rewards::tests::key(id)
+    crate::battle::results::test_support::key(id)
 }
 
 fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context<'a> {
@@ -45,6 +45,11 @@ fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context
 }
 
 fn group(id: u8, participants: &[Character], conditions: Vec<Condition>) -> PreparedGroup {
+    let (mask, accepted) = match id {
+        26 => (4, 4),
+        15 | 39 => (7, 0),
+        _ => (1, 1),
+    };
     PreparedGroup {
         id: VictoryGroupId(id),
         leader: owner(participants[0]),
@@ -62,24 +67,32 @@ fn group(id: u8, participants: &[Character], conditions: Vec<Condition>) -> Prep
             },
             _ => SelectionRule::Ordinary {
                 priority: if id == 38 { 0 } else { id },
-                gate: match id {
-                    26 => RandomGate {
-                        mask: 4,
-                        accepted: 4,
-                    },
-                    15 | 39 => RandomGate {
-                        mask: 7,
-                        accepted: 0,
-                    },
-                    _ => RandomGate {
-                        mask: 1,
-                        accepted: 1,
-                    },
-                },
+                gate: RandomGate { mask, accepted },
             },
         },
         voice: Sound::Cue(0),
     }
+}
+
+/// Supplying no draws also verifies that a forced selection bypasses both gates.
+#[track_caller]
+fn expect_group(state: &Context<'_>, id: u8, draws: &[u16]) {
+    let mut remaining = draws.iter().copied();
+    let actual = select(state, || {
+        remaining
+            .next()
+            .unwrap_or_else(|| panic!("group {id} drew past {draws:?}"))
+    });
+    assert_eq!(
+        actual,
+        Selection::Group(VictoryGroupId(id)),
+        "draws {draws:?}"
+    );
+    assert_eq!(
+        remaining.len(),
+        0,
+        "group {id} left draws unused in {draws:?}"
+    );
 }
 
 #[test]
@@ -95,12 +108,7 @@ fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
     let groups = [ordinary];
     let mut state = context(&[Lloyd], &groups);
     state.formation = formation(31);
-    let mut draws = [0, 128].into_iter();
-    assert_eq!(
-        select(&state, || draws.next().unwrap()),
-        Selection::Group(VictoryGroupId(47))
-    );
-    assert_eq!(draws.next(), None);
+    expect_group(&state, 47, &[0, 128]);
 
     let mut forced = group(15, &[Lloyd, Colette], vec![]);
     forced.selection = SelectionRule::Encounter {
@@ -113,12 +121,7 @@ fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
     state.colette = ColetteState::Silent;
     state.party[1].dead = true;
     state.party[1].available = false;
-    assert_eq!(
-        select(&state, || panic!(
-            "declared encounter dialogue drew randomness"
-        )),
-        Selection::Group(VictoryGroupId(15))
-    );
+    expect_group(&state, 15, &[]);
 }
 
 #[test]
@@ -290,23 +293,12 @@ fn group_selection_keeps_ordered_odds_and_only_draws_for_eligible_choices() {
     groups[1].requirements.before_story = Some(2_304_000);
     let mut context = context(&[Kratos, Colette, Genis], &groups);
     context.story = 2_303_999;
-    for (draws, expected) in [(vec![0, 1], 38), (vec![0, 0, 0], 39)] {
-        let mut draws = draws.into_iter();
-        assert_eq!(
-            select(&context, || draws.next().unwrap()),
-            Selection::Group(VictoryGroupId(expected))
-        );
-        assert_eq!(draws.next(), None);
-    }
+    expect_group(&context, 38, &[0, 1]);
+    expect_group(&context, 39, &[0, 0, 0]);
     for (story, hit) in [(2_304_000, false), (0, true)] {
         context.story = story;
         context.party_was_hit = hit;
-        let mut draws = [0, 0].into_iter();
-        assert_eq!(
-            select(&context, || draws.next().unwrap()),
-            Selection::Group(VictoryGroupId(39))
-        );
-        assert_eq!(draws.next(), None, "ineligible group 38 consumes no draw");
+        expect_group(&context, 39, &[0, 0]); // Ineligible group 38 consumes no draw.
     }
 }
 
@@ -320,21 +312,12 @@ fn encounter_exchange_uses_prepared_roster_priority_without_random_draws() {
     context.formation = formation(31);
     context.party[1].dead = true;
     context.party[1].available = false;
-    assert_eq!(
-        select(&context, || panic!("forced group drew randomness")),
-        Selection::Group(VictoryGroupId(47))
-    );
+    expect_group(&context, 47, &[]);
     context.prepared_groups = &groups[..1];
-    assert_eq!(
-        select(&context, || panic!("forced group drew randomness")),
-        Selection::Group(VictoryGroupId(46))
-    );
+    expect_group(&context, 46, &[]);
     context.prepared_groups = &groups;
     context.party.pop();
-    assert_eq!(
-        select(&context, || panic!("forced group drew randomness")),
-        Selection::Group(VictoryGroupId(46))
-    );
+    expect_group(&context, 46, &[]);
 }
 
 #[test]
@@ -355,15 +338,13 @@ fn solo_speech_uses_the_condition_selected_celebration() {
             );
         }
     }
-    for sample in 0..2 {
-        assert_eq!(
-            ordinary_voice(Colette, 2, sample, &voices),
-            Some(Sound::Cue(6))
-        );
-        assert_eq!(
-            ordinary_voice(Colette, 3, sample, &voices),
-            Some(Sound::Cue(7))
-        );
+    for (pose, cue) in [(2, 6), (3, 7)] {
+        for sample in 0..2 {
+            assert_eq!(
+                ordinary_voice(Colette, pose, sample, &voices),
+                Some(Sound::Cue(cue))
+            );
+        }
     }
     assert_eq!(ordinary_voice(Lloyd, 0, 0, &[]), None);
     for wearer in [Colette, Presea] {

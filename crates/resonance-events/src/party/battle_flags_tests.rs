@@ -1,24 +1,12 @@
 //! Battle-flag instruction dispatch and persistence, without assets or devices.
-use super::{Party, tests::data};
-use crate::{EventRuntime, GameWorld, ResourceLibrary, SavedProgress};
+use super::tests::{data, native_runtime, roster};
+use crate::bytecode::{native, scenario};
+use crate::{EventRuntime, GameWorld, SavedProgress};
 use std::sync::Arc;
-use symphonia_script::{NativeCall, Program, Width};
-
-fn native(code: &mut Vec<u16>, call: NativeCall, args: &[i32]) {
-    for &value in args {
-        code.extend([
-            0x0200,
-            value as u16,
-            (value as u32 >> 16) as u16,
-            0x3000,
-            0x4000,
-        ]);
-    }
-    code.push(0x2000 | u16::from(call as u8));
-}
+use symphonia_script::{NativeCall, Width};
 
 fn runtime(world: GameWorld, calls: &[(i32, i32)], wait: bool) -> EventRuntime {
-    let mut code = vec![];
+    let mut code = Vec::new();
     if wait {
         native(&mut code, NativeCall::YieldCommand, &[0, 1]);
     }
@@ -40,24 +28,14 @@ fn runtime(world: GameWorld, calls: &[(i32, i32)], wait: bool) -> EventRuntime {
         ]);
     }
     code.push(0x20ff);
-    let mut words = vec![4, 0, 0, 0];
-    words.extend(code);
-    let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
-    EventRuntime::with_state(
-        Arc::new(Program::decode(&bytes).unwrap()),
-        Arc::new(ResourceLibrary {
-            session_data: Some(Arc::new(data())),
-            ..Default::default()
-        }),
-        world,
-        Default::default(),
-    )
-    .unwrap()
+    native_runtime(Arc::new(data()), world, scenario(&code, &[]))
 }
 
-fn world() -> GameWorld {
+fn world(flags: u16) -> GameWorld {
+    let mut party = roster(&data());
+    party.battle_rules.modifiers = flags;
     GameWorld {
-        party: Some(Party::new(&data(), Default::default()).unwrap()),
+        party: Some(party),
         random_state: 0x12345678,
         ..Default::default()
     }
@@ -65,8 +43,7 @@ fn world() -> GameWorld {
 
 #[test]
 fn battle_flags_exchange_supported_values_and_return_previous_value() {
-    let mut world = world();
-    world.party.as_mut().unwrap().battle_rules.modifiers = 8;
+    let world = world(8);
     let random = world.random_state;
     let gameplay = world.gameplay_random;
     let events = runtime(world, &[(0, 0), (0, 8), (0, 0)], false);
@@ -99,8 +76,7 @@ fn battle_flags_reject_unsupported_inputs_atomically() {
         (i32::MIN, 8),
         (i32::MAX, 8),
     ] {
-        let mut world = world();
-        world.party.as_mut().unwrap().battle_rules.modifiers = 8;
+        let world = world(8);
         let before = world.party.as_ref().unwrap().battle_rules;
         let random = world.random_state;
         let gameplay = world.gameplay_random;
@@ -123,7 +99,7 @@ fn battle_flags_reject_unsupported_inputs_atomically() {
 #[test]
 fn battle_flags_survive_field_transfer_and_saved_progress() {
     let data = data();
-    let mut world = world();
+    let mut world = world(0);
     world.party.as_mut().unwrap().unison_gauge = 37;
     world.event_flags.insert(77);
     let events = runtime(world, &[(0, 8)], false);
@@ -144,27 +120,19 @@ fn battle_flags_survive_field_transfer_and_saved_progress() {
     assert_eq!(restored.gameplay_random, events.world.gameplay_random);
     assert_eq!(restored.event_flags, events.world.event_flags);
 
-    for supported in [1, 9, 0x0150, 0x03ff] {
-        let mut modified = value.clone();
-        modified["party"]["battle_rules"]["modifiers"] = supported.into();
-        let modified: SavedProgress = serde_json::from_value(modified).unwrap();
-        let (world, _) = modified.into_state(&data).unwrap().into_world();
-        assert_eq!(
-            world.party.unwrap().initial_unison_full().unwrap(),
-            supported & 8 != 0
-        );
-    }
-    for unsupported in [0x0400, 0x8000, 65535] {
-        let mut invalid = value.clone();
-        invalid["party"]["battle_rules"]["modifiers"] = unsupported.into();
-        let invalid: SavedProgress = serde_json::from_value(invalid).unwrap();
-        let (world, _) = invalid.into_state(&data).unwrap().into_world();
+    for flags in [1u16, 9, 0x0150, 0x03ff, 0x0400, 0x8000, 65535] {
+        let mut edited = value.clone();
+        edited["party"]["battle_rules"]["modifiers"] = flags.into();
+        let progress: SavedProgress = serde_json::from_value(edited).unwrap();
+        let (world, _) = progress.into_state(&data).unwrap().into_world();
         let party = world.party.unwrap();
+        let supported = flags & crate::battle::Rules::SUPPORTED_MODIFIERS;
+        assert_eq!(party.battle_rules.modifiers, supported, "{flags:#06x}");
         assert_eq!(
-            party.battle_rules.modifiers,
-            unsupported & crate::battle::Rules::SUPPORTED_MODIFIERS
+            party.initial_unison_full().unwrap(),
+            flags & 8 != 0,
+            "{flags:#06x}"
         );
-        assert_eq!(party.initial_unison_full().unwrap(), unsupported & 8 != 0);
     }
     for outside_u16 in [-1, 65536] {
         let mut invalid = value.clone();

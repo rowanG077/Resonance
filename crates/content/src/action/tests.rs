@@ -30,20 +30,6 @@ impl Fixture {
     fn sound(&self, layer: &str, name: &str, sound: Value) {
         self.publish(layer, &format!("audio/sounds/{name}/sound.jsonc"), sound);
     }
-
-    #[track_caller]
-    fn rejects(&self, layers: &[&str], expected: &[&str]) {
-        let Err(error) = self.open(layers) else {
-            panic!("layers {layers:?} loaded despite expected error {expected:?}");
-        };
-        let error = format!("{error:#}");
-        for part in expected {
-            assert!(
-                error.contains(*part),
-                "layers {layers:?} missing {part:?} in {error}"
-            );
-        }
-    }
 }
 
 fn track(kind: &str, events: Value) -> Value {

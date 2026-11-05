@@ -324,7 +324,6 @@ mod tests {
     use resonance_content::animation::{
         Bone, Channel, Interpolation, Motion, Skeleton, Track, Transform,
     };
-    use std::sync::Arc;
 
     fn fixture() -> Result<(BattleFrame, ModelAccessory)> {
         let owner = ActorId::from_index(0)?;
@@ -337,33 +336,15 @@ mod tests {
             .finish()?;
         let mut frame = core.snapshot();
         frame.models.push(ModelFrame {
-            actor: owner,
-            visible: true,
-            depth_write: true,
             tint: [32, 48, 64, 100],
-            material: resonance_battle::ModelMaterial::Normal,
-            texture_layers: [0; 4],
-            texture_tick: 0,
-            light: None,
-            shadow: None,
-            resource: ResourceId(1),
-            clip: 0,
-            frame: 0.,
-            blend_weight: 1.,
-            root_translation: [0.; 3],
             world: Mat4::from_scale_rotation_translation(
                 Vec3::splat(3.),
                 Default::default(),
                 Vec3::X * 100.,
             )
             .to_cols_array_2d(),
-            particle_world: Mat4::IDENTITY.to_cols_array_2d(),
-            sole_points: None,
-            sole_lift: 0.,
-            grounded_host: None,
-            bones: Arc::new(resonance_content::animation::pose::Palette::independent(
-                vec![Mat4::from_translation(Vec3::X * 2.).to_cols_array_2d()],
-            )),
+            bones: crate::battle_view::fixtures::bones([Mat4::from_translation(Vec3::X * 2.)]),
+            ..crate::battle::fixtures::model(owner)
         });
         let source = ModelAccessory {
             owner,
@@ -402,10 +383,7 @@ mod tests {
                         visibility: None,
                         bind: resonance_content::animation::Transform::default(),
                         translation: Some(Channel {
-                            times: (vec![0., 30.])
-                                .into_iter()
-                                .map(|frame| frame / 30.)
-                                .collect(),
+                            times: vec![0., 1.],
                             interpolation: Interpolation::Linear,
                             values: vec![[0.; 3], [30., 0., 0.]],
                         }),

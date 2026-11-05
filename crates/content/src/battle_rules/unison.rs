@@ -8,14 +8,12 @@ use crate::{
     sound,
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MATCHING: &str = "bindings/unison-artes.jsonc";
 pub type NativeMatching = NativeBindings<arte::document::Entry>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Unison {
     pub host: Host,
     pub members: BTreeMap<characters::Key, Member>,
@@ -23,20 +21,16 @@ pub struct Unison {
     pub placements: BTreeMap<Key, Placement>,
     pub combinations: Vec<Combination>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Member {
     pub opener: action::Key,
     /// The team-attack owner can wait longer than the shared action track.
     pub contact_ticks: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<sound::Key>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Placement {
     /// Only aliases need to name a different recipe ingredient.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<Key>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub altitude: u32,
@@ -46,8 +40,7 @@ pub struct Placement {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_resolved_start: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Combination {
     pub name: String,
     pub scene: crate::battle_scene::document::Key,

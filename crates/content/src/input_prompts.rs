@@ -1,6 +1,5 @@
 //! Required cooked input icon atlas and its editable layout.
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const IMAGE_PATH: &str = "ui/controls/input-prompts.ktx2";
@@ -26,40 +25,74 @@ pub enum ControllerGlyph {
     Horizontal,
     Panel,
 }
-/// Shared by inline menu controls and script-created field sprites. Extended
-/// menu glyphs 32–38 retain the same configured direction and pressed meaning.
-pub fn controller_glyph(id: usize) -> Option<ControllerGlyph> {
-    use crate::input::StandardAction as A;
-    use ControllerGlyph::*;
-    Some(match id {
-        0 => Movement,
-        1 | 33 => Action(A::MoveUp, id == 33),
-        2 | 34 => Action(A::MoveDown, id == 34),
-        3 | 36 => Action(A::MoveRight, id == 36),
-        4 | 35 => Action(A::MoveLeft, id == 35),
-        5 | 6 => Action(A::Confirm, id == 6),
-        7 | 8 => Action(A::Cancel, id == 8),
-        9 | 10 => Action(A::Alternate, id == 10),
-        11 | 12 => Action(A::Menu, id == 12),
-        13 | 14 => Action(A::Previous, id == 14),
-        15 | 16 => Action(A::Next, id == 16),
-        17 | 18 => Action(A::Start, id == 18),
-        19..=21 => Panel,
-        22 | 23 => Action(A::Skit, id == 23),
-        24 => Camera,
-        25 | 37 => Action(A::CameraUp, id == 37),
-        26 | 38 => Action(A::CameraDown, id == 38),
-        27 => Orders,
-        28 => Action(A::OrderUp, false),
-        29 => Action(A::OrderCancel, false),
-        30 => Action(A::OrderRight, false),
-        31 => Action(A::OrderLeft, false),
-        32 => Horizontal,
-        _ => return None,
-    })
+// Column order is the field script contract. Inline text and menu artwork
+// use distinct names for the same icon, including the three window panels.
+macro_rules! controller_glyphs {
+    ($($text:ident => $sprite:ident: $action:expr),+ $(,)?) => {
+        pub(crate) const BUTTONS: [&str; FIELD_GLYPHS] = [$(stringify!($text)),+];
+        pub(crate) const BUTTON_SPRITES: [&str; FIELD_GLYPHS] = [$(stringify!($sprite)),+];
+        const FIELD_ACTIONS: [ControllerGlyph; FIELD_GLYPHS] = [$($action),+];
+    };
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+use crate::input::StandardAction as A;
+use ControllerGlyph::*;
+controller_glyphs! {
+    stick => stick_neutral: Movement,
+    stick_up => stick_up: Action(A::MoveUp, false),
+    stick_down => stick_down: Action(A::MoveDown, false),
+    stick_right => stick_right: Action(A::MoveRight, false),
+    stick_left => stick_left: Action(A::MoveLeft, false),
+    a => a_raised: Action(A::Confirm, false),
+    a_pressed => a_pressed: Action(A::Confirm, true),
+    b => b_raised: Action(A::Cancel, false),
+    b_pressed => b_pressed: Action(A::Cancel, true),
+    x => x_side: Action(A::Alternate, false),
+    x_pressed => x_front: Action(A::Alternate, true),
+    y => y_side: Action(A::Menu, false),
+    y_pressed => y_front: Action(A::Menu, true),
+    l => l_raised: Action(A::Previous, false),
+    l_pressed => l_pressed: Action(A::Previous, true),
+    r => r_raised: Action(A::Next, false),
+    r_pressed => r_pressed: Action(A::Next, true),
+    start => round_button_raised: Action(A::Start, false),
+    start_pressed => round_button_pressed: Action(A::Start, true),
+    panel_left => window_left: Panel,
+    panel_middle => window_middle: Panel,
+    panel_right => window_right: Panel,
+    z => z_raised: Action(A::Skit, false),
+    z_pressed => z_pressed: Action(A::Skit, true),
+    c_stick => c_stick_neutral: Camera,
+    c_stick_up => c_stick_up: Action(A::CameraUp, false),
+    c_stick_down => c_stick_down: Action(A::CameraDown, false),
+    d_pad => d_pad_neutral: Orders,
+    d_pad_up => d_pad_up: Action(A::OrderUp, false),
+    d_pad_down => d_pad_down: Action(A::OrderCancel, false),
+    d_pad_right => d_pad_right: Action(A::OrderRight, false),
+    d_pad_left => d_pad_left: Action(A::OrderLeft, false),
+}
+
+const EXTENDED_ACTIONS: [ControllerGlyph; 7] = [
+    Horizontal,
+    Action(A::MoveUp, true),
+    Action(A::MoveDown, true),
+    Action(A::MoveLeft, true),
+    Action(A::MoveRight, true),
+    Action(A::CameraUp, true),
+    Action(A::CameraDown, true),
+];
+
+/// Inline text, menu sprites and the script-created controller bank share
+/// the first 32 slots. Menu-only pressed directions follow those slots.
+pub fn controller_glyph(id: usize) -> Option<ControllerGlyph> {
+    if id < FIELD_GLYPHS {
+        Some(FIELD_ACTIONS[id])
+    } else {
+        EXTENDED_ACTIONS.get(id - FIELD_GLYPHS).copied()
+    }
+}
+
+#[symphonia_script::asset]
 pub struct Atlas {
     pub size: [u32; 2],
     pub icons: BTreeMap<String, [u32; 4]>,

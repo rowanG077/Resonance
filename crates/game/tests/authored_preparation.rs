@@ -4,15 +4,19 @@ use resonance_game::authored::{Entry, PreparedEvent, Resources};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
 use symphonia_script::authored::AssetReference;
-use symphonia_script_vm::NativeValue;
+use symphonia_script::vm::NativeValue;
 
 #[path = "common/menu_fixture.rs"]
 pub mod label_source;
 
-struct Available;
+#[derive(Default)]
+struct Available(Option<resonance_content::library::Library>);
 impl Resources for Available {
-    fn asset(&mut self, _: &str, path: &str) -> Result<AssetReference> {
-        anyhow::bail!("unprepared asset {path}")
+    fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference> {
+        match &self.0 {
+            Some(library) => library.asset_reference(kind, path),
+            None => anyhow::bail!("unprepared asset {path}"),
+        }
     }
     fn message(&mut self, text: &str) -> Result<()> {
         ensure!(text.is_ascii(), "font does not contain required glyphs");
@@ -25,6 +29,25 @@ impl Resources for Available {
         );
         self.message("0123456789-")
     }
+}
+
+fn prepare(
+    module: &str,
+    source: &str,
+    task: &str,
+    arguments: &[NativeValue],
+    available: &mut Available,
+) -> Result<PreparedEvent> {
+    let sources = BTreeMap::<String, String>::from([(module.into(), source.into())]);
+    PreparedEvent::prepare(
+        &sources,
+        Entry {
+            module,
+            task,
+            arguments,
+        },
+        available,
+    )
 }
 
 fn runtime() -> EventRuntime {
@@ -51,17 +74,20 @@ fn runtime() -> EventRuntime {
 fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
     let original = "script field; use game::story; use game::field; pub task run() { await field::wait_ticks(ticks(2)); story::set_flag(41, true); }";
     let mut sources = BTreeMap::from([("field::example".into(), original.into())]);
-    let entry = || Entry {
-        module: "field::example",
-        task: "run",
-        arguments: &[],
+    let compile = |sources: &BTreeMap<String, String>| {
+        let entry = Entry {
+            module: "field::example",
+            task: "run",
+            arguments: &[],
+        };
+        PreparedEvent::prepare(sources, entry, &mut Available::default())
     };
-    let prepared = PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
+    let prepared = compile(&sources).unwrap();
     let mut events = runtime();
     prepared.start(&mut events).unwrap();
     events.step().unwrap();
     sources.insert("field::example".into(), original.replace("41", "42"));
-    let replacement = PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
+    let replacement = compile(&sources).unwrap();
     events.step().unwrap();
     events.step().unwrap();
     assert!(events.world.event_flags.contains(&41));
@@ -73,37 +99,28 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
     assert!(events.world.event_flags.contains(&42));
     assert!(events.player_has_control());
     sources.insert("field::example".into(), "broken edit".into());
-    assert!(PreparedEvent::prepare(&sources, entry(), &mut Available).is_err());
+    assert!(compile(&sources).is_err());
     assert!(events.player_has_control());
 }
 
 #[test]
 fn field_entries_require_a_public_task_in_a_field_module() {
-    let sources = BTreeMap::from([(
-        "notice".into(),
-        "script field; pub task run() { await helper(); } task helper() {}".into(),
-    )]);
-    let entry = |task, arguments| Entry {
-        module: "notice",
-        task,
-        arguments,
-    };
-    PreparedEvent::prepare(&sources, entry("run", &[]), &mut Available).unwrap();
+    let check =
+        |source: &str, task| prepare("notice", source, task, &[], &mut Available::default());
+    let field = "script field; pub task run() { await helper(); } task helper() {}";
+    check(field, "run").unwrap();
     for (task, reason) in [("missing", "was not found"), ("helper", "public task")] {
-        let error = PreparedEvent::prepare(&sources, entry(task, &[]), &mut Available)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains(reason), "{error}");
+        let error = check(field, task).err().unwrap();
+        assert!(error.to_string().contains(reason), "{task}: {error}");
     }
     for kind in ["model", "library"] {
-        let sources = BTreeMap::from([(
-            "notice".into(),
-            format!("script {kind}; pub task run() {{}}"),
-        )]);
-        let error = PreparedEvent::prepare(&sources, entry("run", &[]), &mut Available)
-            .err()
-            .unwrap();
-        assert_eq!(error.to_string(), "event entry must declare script field");
+        let source = format!("script {kind}; pub task run() {{}}");
+        let error = check(&source, "run").err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "event entry must declare script field",
+            "{kind}"
+        );
     }
 }
 
@@ -114,58 +131,39 @@ fn external_entry_arguments_are_validated_before_activation() {
         ("ticks", 0, -1),
         ("f32", 1.0f32.to_bits() as i32, f32::NAN.to_bits() as i32),
     ] {
-        let sources = BTreeMap::from([(
-            "entry".into(),
-            format!("script field; pub task run(value: {ty}) {{}}"),
-        )]);
-        let entry = |arguments| Entry {
-            module: "entry",
-            task: "run",
-            arguments,
+        let source = format!("script field; pub task run(value: {ty}) {{}}");
+        let check = |value| {
+            let argument = NativeValue::Scalar(value);
+            prepare(
+                "entry",
+                &source,
+                "run",
+                &[argument],
+                &mut Available::default(),
+            )
         };
-        let valid = [NativeValue::Scalar(valid)];
-        let invalid = [NativeValue::Scalar(invalid)];
-        PreparedEvent::prepare(&sources, entry(&valid), &mut Available).unwrap();
-        let error = PreparedEvent::prepare(&sources, entry(&invalid), &mut Available)
-            .err()
-            .unwrap();
+        check(valid).unwrap();
+        let error = check(invalid).err().unwrap();
         assert!(
             error
                 .to_string()
-                .contains("invalid arguments for event entry")
+                .contains("invalid arguments for event entry"),
+            "{ty}: {error}"
         );
     }
 }
 
 #[test]
 fn message_preparation_checks_literals_and_typed_label_banks() {
-    struct Labels(resonance_content::library::Library);
-    impl Resources for Labels {
-        fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference> {
-            self.0.asset_reference(kind, path)
-        }
-        fn message(&mut self, text: &str) -> Result<()> {
-            Available.message(text)
-        }
-        fn substitution(&mut self, ty: symphonia_script::authored::Type) -> Result<()> {
-            Available.substitution(ty)
-        }
-    }
-    let mut sources = BTreeMap::from([("message".into(), "script field; use game::field; message count(value:i32) = \"Count: {value}\"; pub task run() { await field::notice(count(-2)); }".into())]);
-    let entry = || Entry {
-        module: "message",
-        task: "run",
-        arguments: &[],
-    };
-    PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
-    sources.insert("message".into(), "script field; use game::field; use game::text; use game::items; asset Item: items::Item = \"items/test-001\"; message found(value:text::Item) = \"Found: {value}\"; pub task run() { await field::notice(found(text::item(Item))); }".into());
+    let check = |source: &str, bank| prepare("message", source, "run", &[], &mut Available(bank));
+    let count = "script field; use game::field; message count(value:i32) = \"Count: {value}\"; pub task run() { await field::notice(count(-2)); }";
+    let found = "script field; use game::field; use game::text; use game::items; asset Item: items::Item = \"items/test-001\"; message found(value:text::Item) = \"Found: {value}\"; pub task run() { await field::notice(found(text::item(Item))); }";
+    let cafe = "script field; use game::field; message count(value:i32) = \"Café {value}\"; pub task run() { await field::notice(count(2)); }";
+    check(count, None).unwrap();
     let (_root, library) = label_source::library_with(|_| Ok(())).unwrap();
-    let error = PreparedEvent::prepare(&sources, entry(), &mut Labels(library))
-        .err()
-        .unwrap();
+    let error = check(found, Some(library)).err().unwrap();
     assert_eq!(error.to_string(), "label glyphs are unavailable");
-    sources.insert("message".into(), "script field; use game::field; message count(value:i32) = \"Café {value}\"; pub task run() { await field::notice(count(2)); }".into());
-    assert!(PreparedEvent::prepare(&sources, entry(), &mut Available).is_err());
+    assert!(check(cafe, None).is_err());
 }
 
 #[test]
@@ -200,7 +198,7 @@ fn field_bindings_reload_edits_and_define_restore_timing() {
             return Ok(None);
         };
         let sources = preparation::scripts(snapshot, &|| false)?;
-        FieldEvent::prepare(&binding, &sources, &mut Available).map(Some)
+        FieldEvent::prepare(&binding, &sources, &mut Available::default()).map(Some)
     };
     assert!(
         prepare(&mut library.snapshot(), &other_field)
@@ -233,14 +231,20 @@ fn field_bindings_reload_edits_and_define_restore_timing() {
     frozen_events.step().unwrap();
     assert!(frozen_events.world.event_flags.contains(&41));
     assert!(!frozen_events.world.event_flags.contains(&42));
-    let updated = prepare(
-        &mut Library::open(root.path(), &[]).unwrap().snapshot(),
-        &field,
-    )
-    .unwrap()
-    .unwrap()
-    .for_entry(EntryKind::Restore)
-    .unwrap();
+    let reopen = || {
+        prepare(
+            &mut Library::open(root.path(), &[]).unwrap().snapshot(),
+            &field,
+        )
+    };
+    let restored = || {
+        reopen()
+            .unwrap()
+            .unwrap()
+            .for_entry(EntryKind::Restore)
+            .unwrap()
+    };
+    let updated = restored();
     events.step().unwrap();
     assert!(events.world.event_flags.contains(&41));
     assert!(!events.world.event_flags.contains(&42));
@@ -251,35 +255,17 @@ fn field_bindings_reload_edits_and_define_restore_timing() {
     // Unselected files cannot shadow the canonical scripts/std namespace.
     fs::create_dir(root.path().join("std")).unwrap();
     fs::write(root.path().join("std/flags.sym"), [0xff, 0xfe]).unwrap();
-    let current = prepare(
-        &mut Library::open(root.path(), &[]).unwrap().snapshot(),
-        &field,
-    )
-    .unwrap()
-    .unwrap()
-    .for_entry(EntryKind::Restore)
-    .unwrap();
+    let current = restored();
     let mut fresh = runtime();
     current.start(&mut fresh).unwrap();
     fresh.step().unwrap();
     assert!(fresh.world.event_flags.contains(&42));
     fs::remove_file(root.path().join("scripts/std/flags.sym")).unwrap();
-    let error = prepare(
-        &mut Library::open(root.path(), &[]).unwrap().snapshot(),
-        &field,
-    )
-    .err()
-    .unwrap();
+    let error = reopen().err().unwrap();
     assert!(format!("{error:#}").contains("std::flags"));
     fs::write(root.path().join("scripts/std/flags.sym"), standard).unwrap();
     fs::write(root.path().join("scripts/entry.sym"), "invalid source").unwrap();
-    assert!(
-        prepare(
-            &mut Library::open(root.path(), &[]).unwrap().snapshot(),
-            &field
-        )
-        .is_err()
-    );
+    assert!(reopen().is_err());
     fs::write(root.path().join("scripts/entry.sym"), source).unwrap();
     for (property, value) in [
         ("on", json!("silently_ignore_errors")),
@@ -299,11 +285,5 @@ fn field_bindings_reload_edits_and_define_restore_timing() {
     definition["entry"]["arguments"] = json!([{"family":"item", "key":label_source::item(1)}]);
     label_source::write(root.path(), &field.entry_path(), &definition).unwrap();
     // A present asset is still the wrong parameter type for run(value:i32).
-    assert!(
-        prepare(
-            &mut Library::open(root.path(), &[]).unwrap().snapshot(),
-            &field
-        )
-        .is_err()
-    );
+    assert!(reopen().is_err());
 }

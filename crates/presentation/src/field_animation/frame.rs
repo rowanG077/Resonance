@@ -11,7 +11,7 @@ const TRS: u8 = SCALE | QUATERNION | TRANSLATION;
 pub(super) struct Frame {
     pub pose: Pose,
     flags: u8,
-    authored: u8,
+    pub(super) authored: u8,
 }
 
 impl From<Transform> for Frame {

@@ -1,17 +1,11 @@
 //! Editable appearance controls, independent of the source release's storage.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::num::NonZeroU16;
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default, PartialEq)]
 pub struct AttachmentAnimation {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary: Option<AttachmentTextureAnimation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent: Option<AttachmentTextureAnimation>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_every_ticks: Option<NonZeroU16>,
 }
 
@@ -41,7 +35,7 @@ impl AttachmentAnimation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttachmentTextureAnimation {
     Scroll {
@@ -71,8 +65,7 @@ pub struct Trail {
 }
 
 /// Blade ribbon appearance; history and visibility belong to combat.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
 pub struct TrailMaterial {
     /// Sample curves densely with continuous UVs. An untextured, two-point
     /// blade uses a soft gradient with a glint at the second endpoint.
@@ -81,7 +74,6 @@ pub struct TrailMaterial {
     /// Keep the authored color and palette during arte highlights and enchantments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_variant: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<TrailTexture>,
     #[serde(default, skip_serializing_if = "zero")]
     pub palette: u8,
@@ -94,9 +86,7 @@ pub struct TrailMaterial {
     pub uv: [i16; 4],
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TrailTexture {
     Common {

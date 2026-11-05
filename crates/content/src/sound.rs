@@ -4,11 +4,10 @@ use crate::{
     resources::{Key as ResourceKey, Resource},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
 pub type Key = ResourceKey<Definition>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(omit_none)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Definition {
     Effect {
@@ -17,7 +16,6 @@ pub enum Definition {
     },
     Voice {
         source: speech::Source,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         sample_rate: Option<u32>,
     },
 }
@@ -113,9 +111,7 @@ pub fn require_role_at(
 }
 
 impl Resource for Definition {
-    const FAMILY: &'static str = "sound";
-    const ROOT: &'static str = "audio/sounds";
-    const ENTRY: &'static str = "sound.jsonc";
+    resource_paths!("sound", "audio/sounds");
 
     fn validate(&self) -> Result<()> {
         match self {

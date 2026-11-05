@@ -154,16 +154,23 @@ impl<T: Resource> symphonia_script::schema::AssetSchema for Key<T> {
 
 /// One immutable family, in the exact order used by transient gameplay vectors.
 /// Cloning a catalogue shares its definitions; it does not create a new namespace.
-pub struct Catalogue<T: Resource>(Arc<Vec<(Key<T>, T)>>);
+pub struct Catalogue<T: Resource> {
+    entries: Arc<Vec<(Key<T>, T)>>,
+    // The local handle of a selected entry maps directly into the original catalogue.
+    selected: Option<Arc<[usize]>>,
+}
 
 impl<T: Resource> Clone for Catalogue<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            entries: self.entries.clone(),
+            selected: self.selected.clone(),
+        }
     }
 }
 impl<T: Resource> Default for Catalogue<T> {
     fn default() -> Self {
-        Self(Arc::default())
+        Self::ordered(Vec::new())
     }
 }
 impl<T: Resource + fmt::Debug> fmt::Debug for Catalogue<T> {
@@ -184,30 +191,54 @@ impl<T: Resource> Catalogue<T> {
             );
             sorted.insert(key, value);
         }
-        Ok(Self(Arc::new(sorted.into_iter().collect())))
+        Ok(Self::ordered(sorted.into_iter().collect()))
     }
 
-    /// An explicit subset of this namespace, retaining the admitted definitions.
-    pub fn select(&self, keys: impl IntoIterator<Item = Key<T>>) -> Result<Self>
-    where
-        T: Clone,
-    {
-        let mut entries = BTreeMap::new();
-        for key in keys {
-            let value = self.get(&key)?.clone();
-            entries.insert(key, value);
+    fn ordered(entries: Vec<(Key<T>, T)>) -> Self {
+        debug_assert!(entries.is_sorted_by(|left, right| left.0 < right.0));
+        Self {
+            entries: Arc::new(entries),
+            selected: None,
         }
-        Ok(Self(Arc::new(entries.into_iter().collect())))
+    }
+
+    /// Keep a compact, ordered view. Selecting a subset of a subset resolves
+    /// into the same admitted storage and cannot resurrect an excluded key.
+    pub fn select(&self, keys: impl IntoIterator<Item = Key<T>>) -> Result<Self> {
+        let mut selected = keys
+            .into_iter()
+            .map(|key| self.resolve(&key).map(|id| self.index(id)))
+            .collect::<Result<Vec<_>>>()?;
+        selected.sort_unstable();
+        selected.dedup();
+        Ok(Self {
+            entries: self.entries.clone(),
+            selected: Some(selected.into()),
+        })
+    }
+
+    fn index(&self, id: usize) -> usize {
+        self.selected.as_ref().map_or(id, |indices| indices[id])
     }
 
     pub fn resolve(&self, key: &Key<T>) -> Result<usize> {
-        self.0
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .map_err(|_| anyhow::anyhow!("missing {} resource {key}", T::FAMILY))
+        match &self.selected {
+            None => self
+                .entries
+                .binary_search_by(|(candidate, _)| candidate.cmp(key)),
+            Some(indices) => indices.binary_search_by(|&id| self.entries[id].0.cmp(key)),
+        }
+        .map_err(|_| anyhow::anyhow!("missing {} resource {key}", T::FAMILY))
+    }
+
+    /// Resolve a named entry once when both the runtime handle and its definition are needed.
+    pub fn lookup(&self, key: &Key<T>) -> Result<(usize, &T)> {
+        let handle = self.resolve(key)?;
+        Ok((handle, &self.entries[self.index(handle)].1))
     }
 
     pub fn get(&self, key: &Key<T>) -> Result<&T> {
-        Ok(&self.0[self.resolve(key)?].1)
+        Ok(self.lookup(key)?.1)
     }
 
     pub fn key(&self, index: usize) -> Result<&Key<T>> {
@@ -215,25 +246,42 @@ impl<T: Resource> Catalogue<T> {
     }
 
     pub fn entry(&self, index: usize) -> Result<&(Key<T>, T)> {
-        self.0
-            .get(index)
-            .with_context(|| format!("{} handle {index} is outside its catalogue", T::FAMILY))
+        ensure!(
+            index < self.len(),
+            "{} handle {index} is outside its catalogue",
+            T::FAMILY
+        );
+        Ok(&self.entries[self.index(index)])
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn get_mut(&mut self, key: &Key<T>) -> Result<&mut T>
+    where
+        T: Clone,
+    {
+        let index = self.index(self.resolve(key)?);
+        Ok(&mut Arc::make_mut(&mut self.entries)[index].1)
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&Key<T>, &T)> {
-        self.0.iter().map(|(key, value)| (key, value))
+        (0..self.len()).map(|id| {
+            let (key, value) = &self.entries[self.index(id)];
+            (key, value)
+        })
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = &T> {
-        self.0.iter().map(|(_, value)| value)
+        self.iter().map(|(_, value)| value)
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.selected
+            .as_ref()
+            .map_or(self.entries.len(), |ids| ids.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len() == 0
     }
 }
 

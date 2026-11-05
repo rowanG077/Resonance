@@ -147,28 +147,13 @@ ex_effects! {
     ADD_COMBO_2 => AddCombo2 = 161,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ExTendency {
     Technical,
     Strike,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExActivation {
     Constant,
     Chance,
@@ -176,10 +161,7 @@ pub enum ExActivation {
     Other,
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
 pub enum ExStat {
     Strength,
     Defense,
@@ -191,14 +173,14 @@ pub enum ExStat {
     Intelligence,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, Eq)]
 pub struct ExStatBonus {
     pub stat: ExStat,
     /// Each bonus is rounded independently from the character's base statistic.
     pub percent: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct ExSkill {
     #[serde(default)]
     pub effects: BTreeSet<ExEffect>,
@@ -209,12 +191,12 @@ pub struct ExSkill {
     pub activation: ExActivation,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct CompoundExSkill {
     pub required: Vec<crate::ex_skills::Key>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct CharacterExSkills {
     /// Four choices per gem level, in displayed order. Max gems offer all levels.
     pub levels: [[crate::ex_skills::Key; 4]; 4],
@@ -237,7 +219,7 @@ impl CharacterExSkills {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct ExSkillData {
     pub skills: BTreeMap<crate::ex_skills::Key, ExSkill>,
     pub characters: BTreeMap<crate::characters::Key, CharacterExSkills>,
@@ -247,7 +229,7 @@ pub struct ExSkillData {
     pub foraging: FieldForaging,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(Default)]
 pub struct FieldForaging {
     pub pools: BTreeMap<String, Vec<crate::items::Key>>,
     /// Choose a pool first, then an item within it, preserving category weights.

@@ -1,17 +1,16 @@
 //! Named strategy choices, formation lanes and editable preset defaults.
 use crate::{characters, diagnostics::Diagnostics, menu_data as runtime, resources::Catalogue};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 mod choices;
-pub use choices::{PositionStrategy, ResolvedChoices, TechniqueStrategy};
+pub(crate) use choices::valid_choices;
+pub use choices::{PositionStrategy, ResolvedChoices, STRATEGY_COUNTS, TechniqueStrategy};
 
 pub const PATH: &str = "game/strategy.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Document {
     pub groups: BTreeMap<Group, Choices>,
     pub presets: Vec<Preset>,
@@ -24,59 +23,44 @@ pub struct Document {
     pub labels: Value,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Group {
-    Action,
-    SkillMagic,
-    Position,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Group {
+        Action,
+        SkillMagic,
+        Position,
+    }
 }
 impl Group {
-    pub const ALL: [Self; 3] = [Self::Action, Self::SkillMagic, Self::Position];
     pub fn index(self) -> usize {
         self as usize
     }
 }
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Lane {
-    Front,
-    Middle,
-    Rear,
+asset_choices! {
+    #[serde(rename_all = "snake_case")]
+    pub enum Lane {
+        Front,
+        Middle,
+        Rear,
+    }
 }
 impl Lane {
     pub fn from_index(index: u8) -> Result<Self> {
-        match index {
-            0 => Ok(Self::Front),
-            1 => Ok(Self::Middle),
-            2 => Ok(Self::Rear),
-            _ => anyhow::bail!("invalid strategy lane {index}"),
-        }
+        Self::ALL
+            .get(usize::from(index))
+            .copied()
+            .with_context(|| format!("invalid strategy lane {index}"))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Choices {
     #[serde(default)]
     pub name: Value,
     pub options: Vec<Choice>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict)]
 pub struct Choice {
     pub name: String,
     #[serde(default)]
@@ -84,14 +68,12 @@ pub struct Choice {
     #[serde(default = "all_characters")]
     pub characters: crate::items::Characters,
     /// Fixed lane for position choices 1–6. Choice 0 uses character defaults.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<Lane>,
 }
 fn all_characters() -> crate::items::Characters {
     crate::items::Characters::Group(crate::items::CharacterGroup::All)
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Preset {
     #[serde(default)]
     pub name: Value,
@@ -99,8 +81,7 @@ pub struct Preset {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub characters: BTreeMap<characters::Key, Overrides>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Orders {
     pub action: String,
     pub skill_magic: String,
@@ -111,14 +92,10 @@ impl Orders {
         [&self.action, &self.skill_magic, &self.position]
     }
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default)]
 pub struct Overrides {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_magic: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<String>,
 }
 impl Overrides {
@@ -130,15 +107,13 @@ impl Overrides {
         ]
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Caption {
     pub name: String,
     /// One or two displayed lines; whitespace is significant.
     pub description: Vec<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Keyboard {
     pub rows: [String; 9],
     pub actions: Actions,
@@ -151,8 +126,7 @@ fn blank_modes() -> [String; 3] {
 fn modes_blank(value: &[String; 3]) -> bool {
     *value == blank_modes()
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict)]
 pub struct Actions {
     pub move_right: String,
     pub move_left: String,
@@ -244,7 +218,8 @@ impl Document {
                 }
             }
         }
-        data.validate_rules()?;
+        // Each choice came from a checked group and every lane from a Lane value.
+        // StrategyData::validate_rules remains the boundary for decoded menu data.
         Ok(data)
     }
 

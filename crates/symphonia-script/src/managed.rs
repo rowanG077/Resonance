@@ -111,3 +111,34 @@ impl crate::Program {
         self.authored()?.managed.as_ref()
     }
 }
+
+impl Module {
+    /// Check every index that will be dereferenced at execution, including
+    /// selectors that read dynamic member keys from a local.
+    pub(crate) fn accepts(&self, op: Instruction) -> bool {
+        use Instruction::*;
+        let local_slot = |slot: u16| usize::from(slot) < crate::authored::LOCAL_SLOT_LIMIT;
+        match op {
+            Literal(index) => (index as usize) < self.literals.len(),
+            Record(index) => (index as usize) < self.records.len(),
+            ReadPath { local, path } | WritePath { local, path } => {
+                local_slot(local)
+                    && self.paths.get(path as usize).is_some_and(|path| {
+                        path.iter().all(|step| match step {
+                            PathStep::Project(ty) => self.graph.contains(*ty),
+                            PathStep::Member(Selector::Index(slot)) => local_slot(*slot),
+                            PathStep::Member(Selector::Field(_)) => true,
+                        })
+                    })
+            }
+            NumericUnary { ty, .. }
+            | NumericBinary { ty, .. }
+            | Project(ty)
+            | Construct(ty)
+            | Check(ty)
+            | Keys(ty)
+            | VariantTag(ty) => self.graph.contains(ty),
+            _ => true,
+        }
+    }
+}

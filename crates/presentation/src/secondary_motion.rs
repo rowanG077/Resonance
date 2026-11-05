@@ -133,21 +133,30 @@ impl Rig {
     pub(super) fn new(
         root: Entity,
         spec: &resonance_content::ScenePart,
-        names: &BTreeMap<String, (Entity, Transform, Entity)>,
+        model: &crate::model_asset::Instance,
     ) -> Option<Self> {
+        let chains = spec.secondary_motion.prepare(&spec.bone_names).ok()?;
+        Self::bind(root, spec, chains, |name| model.joint(name))
+    }
+
+    pub(super) fn bind(
+        root: Entity,
+        spec: &resonance_content::ScenePart,
+        chains: Vec<Chain>,
+        joint: impl Fn(&str) -> Option<(Entity, Entity)>,
+    ) -> Option<Self> {
+        if chains.is_empty() {
+            return None;
+        }
         let bones: BTreeMap<_, _> = spec
             .bone_names
             .iter()
             .enumerate()
             .filter_map(|(index, name)| {
-                let &(entity, _, parent) = names.get(name)?;
+                let (entity, parent) = joint(name)?;
                 Some((index as u16, Bone { entity, parent }))
             })
             .collect();
-        let chains = spec.secondary_motion.prepare(&spec.bone_names).ok()?;
-        if chains.is_empty() {
-            return None;
-        }
         if chains.iter().any(|chain| {
             chain.joints.iter().any(|j| !bones.contains_key(&j.node))
                 || chain
@@ -606,23 +615,6 @@ pub(super) fn diagnostic(world: &mut World) -> serde_json::Value {
     }).collect::<Vec<_>>())
 }
 
-pub(super) fn bind(
-    mut commands: Commands,
-    art: Res<Art>,
-    actors: Query<(Entity, &ActorPart, &crate::model_asset::Instance), Without<Rig>>,
-) {
-    for (root, actor, model) in &actors {
-        let spec = &art.models[&actor.resource][actor.part].spec;
-        if !actor.prepared || !spec.secondary_motion.has_active_chains() {
-            continue;
-        }
-        let names = model.named_bones();
-        if let Some(rig) = Rig::new(root, spec, &names) {
-            commands.entity(root).insert(rig);
-        }
-    }
-}
-
 #[allow(clippy::type_complexity)] // Snapshot authored world poses before writing local bones.
 pub(super) fn apply(
     state: State,
@@ -653,11 +645,7 @@ pub(super) fn apply(
             if culled {
                 rig.tick = Some(tick);
             }
-            let pose_chains = part
-                .active_clip
-                .and_then(|index| art.models[&part.resource][part.part].spec.clips.get(index))
-                .map(|clip| clip.pose_chains.as_slice())
-                .unwrap_or_default();
+            let pose_chains = art.models[&part.resource][part.part].pose_chains(part.active_clip);
             let model_rotation = model_rotation(actor);
             let carrier = if !culled && actor.attachment.is_some() {
                 frames
@@ -776,29 +764,13 @@ impl Simulation {
                     *position += *velocity;
                 }
             }
-            let lengths: Vec<_> = targets.windows(2).map(|p| p[0].distance(p[1])).collect();
-            for _ in 0..10 {
-                self.positions[0] = targets[0];
-                self.previous[0] = targets[0];
-                for (index, length) in lengths.iter().enumerate() {
-                    let delta = self.positions[index + 1] - self.positions[index];
-                    let distance = delta.length();
-                    if distance > 1e-6 {
-                        let correction = delta * (0.45 * (length - distance) / distance);
-                        self.positions[index] -= correction;
-                        self.positions[index + 1] += correction;
-                    }
-                }
+            // The field pin measures velocity against this tick's target.
+            self.previous[0] = targets[0];
+            resonance_content::secondary_motion::Environment {
+                relaxed_constraints: true,
+                ..Default::default()
             }
-            if let Some((normal, offset, strength)) = plane {
-                let root = self.positions[0];
-                for position in self.positions.iter_mut().skip(1) {
-                    let distance = (*position - root).dot(normal) - offset;
-                    if distance < 0. {
-                        *position -= normal * distance * strength;
-                    }
-                }
-            }
+            .constrain(&mut self.positions, &targets, plane);
             for (index, joint) in chain.joints.iter().enumerate() {
                 self.velocity[index] =
                     (self.positions[index] - self.previous[index]) * joint.damping;
@@ -832,24 +804,62 @@ mod tests {
     use bevy::math::Affine3A;
     use resonance_content::secondary_motion::Joint;
 
+    pub(super) fn chain(
+        nodes: impl IntoIterator<Item = u16>,
+        gravity: f32,
+        damping: f32,
+        attraction: f32,
+        preserve_rotation: bool,
+    ) -> Chain {
+        Chain {
+            joints: nodes
+                .into_iter()
+                .map(|node| Joint {
+                    node,
+                    gravity,
+                    damping,
+                })
+                .collect(),
+            attraction,
+            preserve_rotation,
+            rotation_locks: [false; 2],
+            collision_plane: None,
+        }
+    }
+
+    pub(super) fn rig(
+        root: Entity,
+        bones: &[(Entity, Entity)],
+        name: &str,
+        chain: Chain,
+        pose_attraction: f32,
+    ) -> Rig {
+        Rig {
+            root,
+            bones: bones
+                .iter()
+                .enumerate()
+                .map(|(i, &(entity, parent))| (i as u16, Bone { entity, parent }))
+                .collect(),
+            authored_nodes: (0..bones.len() as u16).collect(),
+            chains: vec![DrivenChain {
+                name: name.into(),
+                pose_attraction,
+                chain,
+                simulation: default(),
+            }],
+            tick: None,
+            pose: default(),
+            impulses: default(),
+            disabled: false,
+        }
+    }
     #[test]
     fn speculative_physics_matches_a_real_step_without_mutation_or_heap_calls() {
         let mut world = World::new();
         let root = world.spawn_empty().id();
         let entities = std::array::from_fn::<_, 3, _>(|_| world.spawn_empty().id());
-        let chain = Chain {
-            joints: (0..3)
-                .map(|node| Joint {
-                    node,
-                    gravity: 0.333,
-                    damping: 0.766,
-                })
-                .collect(),
-            attraction: 0.2,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
+        let chain = chain(0..3, 0.333, 0.766, 0.2, false);
         let targets = [Vec3::ZERO, Vec3::Z * 10., Vec3::Z * 20.];
         let mut simulation = Simulation::default();
         simulation.advance(
@@ -860,33 +870,9 @@ mod tests {
             &[Vec3::ZERO; 30],
             Quat::IDENTITY,
         );
-        let rig = Rig {
-            root,
-            bones: entities
-                .iter()
-                .enumerate()
-                .map(|(i, &entity)| {
-                    (
-                        i as u16,
-                        Bone {
-                            entity,
-                            parent: root,
-                        },
-                    )
-                })
-                .collect(),
-            authored_nodes: vec![0, 1, 2],
-            chains: vec![DrivenChain {
-                name: "test".into(),
-                pose_attraction: chain.attraction,
-                chain,
-                simulation,
-            }],
-            tick: Some(30),
-            pose: BTreeMap::new(),
-            impulses: BTreeMap::new(),
-            disabled: false,
-        };
+        let mut rig = rig(root, &entities.map(|e| (e, root)), "test", chain, 0.2);
+        rig.chains[0].simulation = simulation;
+        rig.tick = Some(30);
         let actor = resonance_events::Actor::new(1, [0.; 3]);
         let authored: BTreeMap<_, _> = targets
             .iter()
@@ -930,7 +916,7 @@ mod tests {
         let mut next_world = resonance_events::GameWorld::default();
         next_world.tick = 31;
         let mut storage = resonance_game::field::PredictionBuffer::new().unwrap();
-        let counts = resonance_simulation_memory::system_calls();
+        let counts = resonance_game::simulation_memory::system_calls();
         for _ in 0..120 {
             let pose = storage
                 .execute(|| {
@@ -949,7 +935,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(counts, resonance_simulation_memory::system_calls());
+        assert_eq!(counts, resonance_game::simulation_memory::system_calls());
         assert_eq!(rig.tick, Some(30));
         assert_ne!(
             rig.chains[0].simulation.positions,
@@ -980,49 +966,13 @@ mod tests {
         let tip = world
             .spawn((Transform::from_xyz(0., 0., 5.), ChildOf(parent)))
             .id();
-        let rig = Rig {
+        let rig = rig(
             root,
-            bones: [
-                (
-                    0,
-                    Bone {
-                        entity: parent,
-                        parent: root,
-                    },
-                ),
-                (
-                    1,
-                    Bone {
-                        entity: tip,
-                        parent,
-                    },
-                ),
-            ]
-            .into(),
-            authored_nodes: vec![0, 1],
-            chains: vec![DrivenChain {
-                name: "hair".into(),
-                pose_attraction: 0.2,
-                chain: Chain {
-                    joints: (0..2)
-                        .map(|node| Joint {
-                            node,
-                            gravity: 0.,
-                            damping: 0.,
-                        })
-                        .collect(),
-                    attraction: 0.,
-                    preserve_rotation: true,
-                    rotation_locks: [false; 2],
-                    collision_plane: None,
-                },
-                simulation: Simulation::default(),
-            }],
-            tick: None,
-            pose: BTreeMap::new(),
-            impulses: BTreeMap::new(),
-            disabled: false,
-        };
+            &[(parent, root), (tip, parent)],
+            "hair",
+            chain(0..2, 0., 0., 0., true),
+            0.2,
+        );
         let poses = [
             (0, GlobalTransform::from_xyz(2., 0., 10.)),
             (1, GlobalTransform::from_xyz(0., 0., 15.)),
@@ -1122,19 +1072,7 @@ mod tests {
 
     #[test]
     fn chain_impulses_preserve_their_order_during_render_catchup() {
-        let chain = Chain {
-            joints: (0..2)
-                .map(|node| Joint {
-                    node,
-                    gravity: 0.,
-                    damping: 0.,
-                })
-                .collect(),
-            attraction: 0.,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
+        let chain = chain(0..2, 0., 0., 0., false);
         let targets = [Vec3::ZERO, Vec3::Z];
         let forces = [Vec3::new(-0.02, 0.01, -2.), Vec3::new(0.04, 0., 0.)];
         let mut per_tick = Simulation::default();
@@ -1160,19 +1098,7 @@ mod tests {
 
     #[test]
     fn chain_settles_without_render_rate_drift_and_resets_after_teleport() {
-        let chain = Chain {
-            joints: (0..4)
-                .map(|node| Joint {
-                    node,
-                    gravity: 0.333,
-                    damping: 0.766,
-                })
-                .collect(),
-            attraction: 0.03,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
+        let chain = chain(0..4, 0.333, 0.766, 0.03, false);
         let targets: Vec<_> = (0..4).map(|n| Vec3::new(n as f32 * 8., 0., 40.)).collect();
         let mut simulation = Simulation::default();
         simulation.advance(
@@ -1222,20 +1148,7 @@ mod tests {
 
 #[test]
 fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
-    use resonance_content::secondary_motion::Joint;
-    let chain = Chain {
-        joints: [7, 9, 13]
-            .map(|node| Joint {
-                node,
-                gravity: 0.333,
-                damping: 0.766,
-            })
-            .to_vec(),
-        attraction: 0.03,
-        preserve_rotation: true,
-        rotation_locks: [false; 2],
-        collision_plane: None,
-    };
+    let chain = tests::chain([7, 9, 13], 0.333, 0.766, 0.03, true);
     let targets = [
         Vec3::new(0., 0., 40.),
         Vec3::new(8., 0., 40.),
@@ -1244,21 +1157,7 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
     let forces = [Vec3::X; 30];
     let mut results = Vec::new();
     for selected in [vec![], vec!["cape-left".into()]] {
-        let mut rig = Rig {
-            root: Entity::PLACEHOLDER,
-            bones: BTreeMap::new(),
-            authored_nodes: vec![],
-            chains: vec![DrivenChain {
-                name: "cape-left".into(),
-                pose_attraction: 0.7,
-                chain: chain.clone(),
-                simulation: Simulation::default(),
-            }],
-            tick: None,
-            pose: BTreeMap::new(),
-            impulses: BTreeMap::new(),
-            disabled: false,
-        };
+        let mut rig = tests::rig(Entity::PLACEHOLDER, &[], "cape-left", chain.clone(), 0.7);
         let authored = chain
             .joints
             .iter()

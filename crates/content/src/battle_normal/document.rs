@@ -1,41 +1,21 @@
 //! Named normal-attack roles and directional combo choices.
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum Role {
-    Neutral,
-    Rising,
-    Thrust,
-    Low,
-    Finisher,
-    AerialSlash,
-    AerialThrust,
+asset_choices! {
+    #[derive(PartialOrd, Ord)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Role {
+        Neutral,
+        Rising,
+        Thrust,
+        Low,
+        Finisher,
+        AerialSlash,
+        AerialThrust,
+    }
 }
 
 impl Role {
-    pub const ALL: [Self; 7] = [
-        Self::Neutral,
-        Self::Rising,
-        Self::Thrust,
-        Self::Low,
-        Self::Finisher,
-        Self::AerialSlash,
-        Self::AerialThrust,
-    ];
-
     pub fn airborne(self) -> bool {
         matches!(self, Self::AerialSlash | Self::AerialThrust)
     }
@@ -65,14 +45,10 @@ impl Role {
     }
 }
 
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default, PartialEq, Eq)]
 pub struct Choices {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub directions: BTreeSet<Role>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Role>,
 }
 

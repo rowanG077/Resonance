@@ -3,13 +3,14 @@ pub use super::range::ValueRange;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 pub struct ScheduledEvent {
     pub at: u32,
     pub operation: EffectOperation,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(symphonia_script::TryMap)]
 pub enum EffectOperation<Particle = u8> {
     Spawn {
         particle: Particle,
@@ -50,72 +51,29 @@ pub enum EffectOperation<Particle = u8> {
     },
 }
 
-impl<P> EffectOperation<P> {
-    pub(crate) fn map_particle<T>(
-        self,
-        mut map: impl FnMut(P) -> Result<T>,
-    ) -> Result<EffectOperation<T>> {
-        Ok(match self {
-            Self::Spawn {
-                particle,
-                blend,
-                palette,
-                birth,
-            } => EffectOperation::Spawn {
-                particle: map(particle)?,
-                blend,
-                palette,
-                birth,
-            },
-            Self::SetMotion { spawn, motion } => EffectOperation::SetMotion { spawn, motion },
-            Self::Sound { id, priority } => EffectOperation::Sound { id, priority },
-            Self::Shake {
-                duration,
-                amplitude,
-            } => EffectOperation::Shake {
-                duration,
-                amplitude,
-            },
-            Self::StageTint { color, duration } => EffectOperation::StageTint { color, duration },
-            Self::Notice { text } => EffectOperation::Notice { text },
-            Self::Unsupported { reason } => EffectOperation::Unsupported { reason },
-        })
-    }
-}
-
 /// Motion changes applied to one retained particle.
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Default, PartialEq)]
 pub struct MotionChange {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [Option<f32>; 3],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size: [Option<f32>; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<ModelAnimation>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub velocity: [Option<f32>; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity_add: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [Option<f32>; 3],
     /// Replace the change in acceleration per tick, relative to the retained emitter heading.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_jerk: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angles: [Option<f32>; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angles_add: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angular_velocity: [Option<f32>; 3],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angular_velocity_add: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_motion: Option<ForwardMotion>,
     /// Multiply the current velocity after any explicit assignment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity_scale: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size_velocity: [Option<f32>; 3],
@@ -124,14 +82,9 @@ pub struct MotionChange {
 }
 
 /// Assign world motion along the particle's retained emitter heading.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, Default, PartialEq)]
 pub struct ForwardMotion {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceleration: Option<f32>,
 }
 
@@ -139,8 +92,7 @@ fn is_zero(value: &f32) -> bool {
     *value == 0.
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
 pub struct PolarSpread {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angles: [f32; 3],
@@ -150,9 +102,7 @@ pub struct PolarSpread {
     pub radius_jitter: f32,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angle_jitter: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_draw: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_draw: Option<i64>,
 }
 impl PolarSpread {
@@ -199,18 +149,14 @@ fn write_vertices<S: serde::Serializer>(values: &QuadEdits, writer: S) -> Result
     values[..count].serialize(writer)
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct ModelParent {
     #[serde(rename = "previous_spawn")]
     pub spawn: usize,
     pub joint: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct ModelAnimation {
     pub model: u8,
     pub clip: u16,
@@ -241,18 +187,7 @@ impl ModelAnimation {
 }
 
 /// A particle setting whose birth value contains independent shared samples.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(tag = "kind", content = "axis", rename_all = "snake_case")]
 pub enum BirthField {
     Offset(u8),
@@ -262,8 +197,7 @@ pub enum BirthField {
     QuadVertex { corner: u8, axis: u8 },
     QuadVertexVelocity { corner: u8, axis: u8 },
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct BirthSum {
     pub field: BirthField,
     /// Ordered additions; negative ranges represent subtraction.
@@ -272,9 +206,7 @@ pub struct BirthSum {
 
 /// Final birth settings. Absent fields retain the prepared particle template.
 /// Ranges reference explicit shared draws; unrelated settings vary independently.
-#[derive(
-    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParticleBirth {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -372,71 +304,49 @@ pub struct ParticleBirth {
 fn is_zero_count(value: &u32) -> bool {
     *value == 0
 }
-impl ParticleBirth {
-    pub fn ranges(&self) -> impl Iterator<Item = &ValueRange> {
-        self.offset
-            .iter()
-            .chain(&self.velocity)
-            .chain(&self.acceleration)
-            .chain(&self.angles)
-            .chain(&self.angular_velocity)
-            .chain(&self.segment_offset)
-            .chain(&self.orbit)
-            .chain(&self.orbit_velocity)
-            .chain(&self.size)
-            .chain(&self.size_velocity)
-            .chain(&self.size_acceleration)
-            .chain(self.vertices.iter().flatten())
-            .chain(self.vertex_velocity.iter().flatten())
-            .chain(&self.color)
-            .chain(&self.end_color)
-            .chain(&self.uv)
-            .chain(&self.brighten)
-            .chain(&self.fade)
-            .chain([&self.segment_angle_step])
-            .chain([&self.brighten_until])
-            .chain([&self.lifetime])
-            .chain([&self.fade_from])
-            .chain([&self.geometry_count])
-            .chain([&self.phase])
-            .chain([&self.palette])
-            .chain([&self.alpha_palette])
-            .chain([&self.model])
-            .flatten()
+
+// Validation and rewriting of sample indices must visit exactly the same fields
+// in the same order. Keep the two traversals together, including all quad corners.
+macro_rules! birth_ranges {
+    (vectors: [$($vector:ident),+], colors: [$($color:ident),+], values: [$($value:ident),+]) => {
+        pub fn ranges(&self) -> impl Iterator<Item = &ValueRange> {
+            [
+                $(&self.$vector[..],)+
+                self.vertices.as_flattened(),
+                self.vertex_velocity.as_flattened(),
+                $(&self.$color[..],)+
+            ]
+            .into_iter().flatten()
+            .chain([$(&self.$value),+]).flatten()
             .chain(self.sums.iter().flat_map(|sum| &sum.terms))
-    }
-    fn ranges_mut(&mut self) -> impl Iterator<Item = &mut ValueRange> {
-        self.offset
-            .iter_mut()
-            .chain(&mut self.velocity)
-            .chain(&mut self.acceleration)
-            .chain(&mut self.angles)
-            .chain(&mut self.angular_velocity)
-            .chain(&mut self.segment_offset)
-            .chain(&mut self.orbit)
-            .chain(&mut self.orbit_velocity)
-            .chain(&mut self.size)
-            .chain(&mut self.size_velocity)
-            .chain(&mut self.size_acceleration)
-            .chain(self.vertices.iter_mut().flatten())
-            .chain(self.vertex_velocity.iter_mut().flatten())
-            .chain(&mut self.color)
-            .chain(&mut self.end_color)
-            .chain(&mut self.uv)
-            .chain(&mut self.brighten)
-            .chain(&mut self.fade)
-            .chain([&mut self.segment_angle_step])
-            .chain([&mut self.brighten_until])
-            .chain([&mut self.lifetime])
-            .chain([&mut self.fade_from])
-            .chain([&mut self.geometry_count])
-            .chain([&mut self.phase])
-            .chain([&mut self.palette])
-            .chain([&mut self.alpha_palette])
-            .chain([&mut self.model])
-            .flatten()
+        }
+        fn ranges_mut(&mut self) -> impl Iterator<Item = &mut ValueRange> {
+            [
+                $(&mut self.$vector[..],)+
+                self.vertices.as_flattened_mut(),
+                self.vertex_velocity.as_flattened_mut(),
+                $(&mut self.$color[..],)+
+            ]
+            .into_iter().flatten()
+            .chain([$(&mut self.$value),+]).flatten()
             .chain(self.sums.iter_mut().flat_map(|sum| &mut sum.terms))
+        }
+    };
+}
+
+impl ParticleBirth {
+    birth_ranges! {
+        vectors: [
+            offset, velocity, acceleration, angles, angular_velocity, segment_offset,
+            orbit, orbit_velocity, size, size_velocity, size_acceleration
+        ],
+        colors: [color, end_color, uv, brighten, fade],
+        values: [
+            segment_angle_step, brighten_until, lifetime, fade_from, geometry_count,
+            phase, palette, alpha_palette, model
+        ]
     }
+
     /// Rewrite every correlated sample reference at the document boundary.
     pub(super) fn map_draws(&mut self, mut map: impl FnMut(i64) -> Result<i64>) -> Result<()> {
         for range in self.ranges_mut() {
@@ -532,14 +442,7 @@ impl ParticleBirth {
         ] {
             if let Some(range) = range {
                 ensure!(
-                    range.min >= 0.
-                        && range.max <= maximum
-                        && range.min.fract() == 0.
-                        && range.max.fract() == 0.
-                        && (range.min == range.max
-                            || (range.step >= 1.
-                                && range.step.fract() == 0.
-                                && (range.max - range.min) % range.step == 0.)),
+                    range.is_integer_choice(maximum),
                     "particle duration requires bounded integer choices"
                 );
             }
@@ -557,14 +460,7 @@ impl ParticleBirth {
         }
         if let Some(model) = self.model {
             ensure!(
-                model.min >= 0.
-                    && model.max <= 255.
-                    && model.min.fract() == 0.
-                    && model.max.fract() == 0.
-                    && (model.min == model.max
-                        || (model.step >= 1.
-                            && model.step.fract() == 0.
-                            && (model.max - model.min) % model.step == 0.)),
+                model.is_integer_choice(255.),
                 "particle model requires discrete byte-sized choices"
             );
         }

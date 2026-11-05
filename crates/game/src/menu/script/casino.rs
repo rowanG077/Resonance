@@ -2,8 +2,8 @@
 //! validated decision once the script yields, preserving transaction timing.
 use super::*;
 use crate::casino::{
-    BlackjackPhase, Casino, DEAL_TICKS, Game, LINES, MAX_HAND_CARDS, Order, Outcome, SlotPhase,
-    total,
+    Blackjack, BlackjackPhase, Card, Casino, DEAL_TICKS, Game, LINES, MAX_HAND_CARDS, Order,
+    Outcome, SlotPhase, Slots, total,
 };
 use service::number;
 
@@ -45,37 +45,53 @@ phases!(
     SplitResult
 );
 
-const VIEW: Type = record! {
-    "game::casino::View",
-    phase: PHASE, expires: Bool, stake, maximum, chips, bet, payout, age, leader,
-};
 const OUTCOME: Type = variants!("game::casino::Outcome", Outcome, Win, Lose, Push);
 const CARD: Type = record!("game::casino::Card", suit, rank);
-const HAND: Type = record! {
-    "game::casino::Hand", count, score,
-    cards: Type::Array { element: &CARD, len: MAX_HAND_CARDS as u16 },
-};
-const ROUND: Type = record! {
-    "game::casino::Round",
-    hand, hidden: Bool, dealt, deal_ticks, joker, premium, outcome: OUTCOME,
-    wins, losses, draws, remaining, limit,
-};
-const BLACKJACK: Type = record! {
-    "game::casino::Blackjack", round: ROUND,
-    hands: Type::Array { element: &HAND, len: 3 },
-};
 const REELS: usize = LINES[0].len();
-const REEL: Type = record! {
-    "game::casino::Reel", offset: Type::F32, symbols: Type::Array { element: &I32, len: 4 },
-};
-const PAYLINE: Type = record! {
-    "game::casino::Payline", win, rows: Type::Array { element: &I32, len: REELS as u16 },
-};
-const MACHINE: Type = record! {
-    "game::casino::Slots", unit, stopped, active,
-    reels: Type::Array { element: &REEL, len: REELS as u16 },
-    paylines: Type::Array { element: &PAYLINE, len: LINES.len() as u16 },
-};
+
+menu_record! {
+    ROUND = casino::Round;
+    fn round(t: &Blackjack) {
+        let [wins, losses, draws] = t.record;
+    } -> {
+        hand = number(t.hand)?, hidden: Bool = t.dealer_hidden,
+        dealt = t.dealt.map_or(-1, |id| id as i32), deal_ticks = DEAL_TICKS,
+        joker = t.joker.map_or(0, |c| c.rank), premium = number(t.premium)?,
+        outcome: OUTCOME = t.outcome as i32, wins = number(wins)?,
+        losses = number(losses)?, draws = number(draws)?, remaining = t.remaining, limit = t.limit,
+    }
+}
+
+menu_record! {
+    HAND = casino::Hand;
+    fn hand(cards: &[Card]) {
+        if cards.len() > MAX_HAND_CARDS {
+            return Err("oversized blackjack hand".into());
+        }
+        let mut dealt = [[0; 2]; MAX_HAND_CARDS];
+        for (pair, card) in dealt.iter_mut().zip(cards) {
+            *pair = [card.suit, card.rank];
+        }
+    } -> {
+        count = number(cards.len())?, score = total(cards), cards: [CARD; MAX_HAND_CARDS] = dealt,
+    }
+}
+
+menu_record! {
+    REEL = casino::Reel;
+    fn reel(s: &Slots, column: usize) {
+        let (symbols, offset) = s.reel(column, 0.);
+    } -> {
+        offset: Type::F32, symbols: [I32; 4] = map_array(symbols, number)?,
+    }
+}
+
+menu_record! {
+    PAYLINE = casino::Payline;
+    fn payline(win: u32, rows: [usize; REELS]) {} -> {
+        win = number(win)?, rows: [I32; REELS] = map_array(rows, number)?,
+    }
+}
 
 impl<'a> ServiceView<'a> {
     fn casino(self) -> Result<&'a Casino, String> {
@@ -125,7 +141,7 @@ fn order(casino: &Casino, tag: i32, value: i32) -> Option<Order> {
 }
 
 menu_reads! {
-    casino::view() -> VIEW => |h, _| {
+    casino::view() => |h| {
         let c = h.service_view()?.casino()?;
         let chips = number(c.chips)?;
         // Stakes count chips in blackjack and active lines on slots.
@@ -139,65 +155,39 @@ menu_reads! {
                 s.bet, s.payout, s.age,
             ),
         };
-        Ok(NativeResult::Values(vec![
-            phase, expires.into(), stake, number(max)?, chips, number(bet)?, number(payout)?,
-            age.into(), number(c.leader.index())?,
-        ]))
+    } -> View {
+        phase: PHASE, expires: Bool, stake,
+        maximum = number(max)?, chips,
+        bet = number(bet)?, payout = number(payout)?, age,
+        leader = number(c.leader.index())?,
     };
-    casino::blackjack() -> BLACKJACK => |h, _| {
+    casino::blackjack() => |h| {
         let Game::Blackjack(t) = &h.service_view()?.casino()?.game else {
             return Err("not playing blackjack".into());
         };
-        let [wins, losses, draws] = t.record;
-        let mut values = Vec::with_capacity(BLACKJACK.slots());
-        values.extend([
-            number(t.hand)?, t.dealer_hidden.into(), t.dealt.map_or(-1, |id| id as i32),
-            DEAL_TICKS.into(), t.joker.map_or(0, |c| c.rank.into()), number(t.premium)?,
-            t.outcome as i32, number(wins)?, number(losses)?, number(draws)?,
-            t.remaining.into(), t.limit.into(),
-        ]);
+    } -> Blackjack {
+        round: ROUND = round(t)?,
         // The indices match the destination of a dealt card.
-        for cards in [&t.player, &t.second, &t.dealer] {
-            if cards.len() > MAX_HAND_CARDS {
-                return Err("oversized blackjack hand".into());
-            }
-            let end = values.len() + HAND.slots();
-            values.extend([number(cards.len())?, total(cards).into()]);
-            values.extend(cards.iter().flat_map(|c| [i32::from(c.suit), i32::from(c.rank)]));
-            values.resize(end, 0);
-        }
-        Ok(NativeResult::Values(values))
+        hands: [HAND; 3] = [hand(&t.player)?, hand(&t.second)?, hand(&t.dealer)?],
     };
-    casino::slots() -> MACHINE => |h, _| {
+    casino::slots() => |h| {
         let Game::Slots(s) = &h.service_view()?.casino()?.game else {
             return Err("not playing slots".into());
         };
-        let mut values = Vec::with_capacity(MACHINE.slots());
-        values.extend([
-            number(s.unit)?, number(s.stopped)?, s.winning_line.map_or(-1, |id| id as i32),
-        ]);
-        for column in 0..REELS {
-            let (symbols, offset) = s.reel(column, 0.);
-            values.push(offset.to_bits() as i32);
-            for symbol in symbols {
-                values.push(number(symbol)?);
-            }
-        }
-        for (win, rows) in s.wins.into_iter().zip(LINES) {
-            values.push(number(win)?);
-            for row in rows {
-                values.push(number(row)?);
-            }
-        }
-        Ok(NativeResult::Values(values))
+    } -> Slots {
+        unit = number(s.unit)?, stopped = number(s.stopped)?,
+        active = s.winning_line.map_or(-1, |id| id as i32),
+        reels: [REEL; REELS] = indexed::<REELS, _>(|i| reel(s, i))?,
+        paylines: [PAYLINE; LINES.len()] =
+            indexed::<{ LINES.len() }, _>(|i| payline(s.wins[i], LINES[i]))?,
     };
 }
 
 menu_api! {
-    casino::submit(command: COMMAND, stake) => |h, a| {
+    casino::submit(command: COMMAND, stake) => |h| {
         h.require_writable()?;
         let c = h.service_view()?.casino()?;
-        let command = order(c, a[0], a[1])
+        let command = order(c, command, stake)
             .filter(|_| matches!(h.menu.scripts.field_request, service::Request::Idle))
             .ok_or("invalid or duplicate casino command")?;
         h.menu.scripts.field_request = service::Request::Casino(command);

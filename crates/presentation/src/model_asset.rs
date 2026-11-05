@@ -1,6 +1,6 @@
 //! Immutable model layout, prepared once by the existing glTF loader.
-//! Renderers can instantiate it without cloning a world or discovering bones.
-use crate::materials::TitleSurface;
+//! Reserve mapped entities at spawn so each view binds its draws and skeleton once.
+use crate::materials::{MaterialSlot, TitleSurface};
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
     asset::{AssetPath, LoadContext},
@@ -12,7 +12,7 @@ use bevy::{
     mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
     prelude::*,
 };
-use resonance_content::{ScenePart, TextureBinding};
+use resonance_content::{SceneMaterial, ScenePart};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -36,6 +36,7 @@ pub(super) fn prepared(scene: &WorldAsset) -> Result<Arc<Data>> {
         .map_err(|error| anyhow::anyhow!(error.clone()))
 }
 
+#[derive(Default)]
 pub(super) struct Data {
     pub nodes: Vec<Node>,
     pub meshes: Vec<Vec<Handle<Mesh>>>,
@@ -53,10 +54,12 @@ pub(super) struct Node {
     pub suffix: Mat4,
     pub global: Mat4,
     pub camera_facing: bool,
+    /// Top-level authored node beneath a scene or non-authored wrapper.
+    pub particle_origin: bool,
 }
 pub(super) struct Draw {
     pub mesh: Handle<Mesh>,
-    pub slot: crate::materials::MaterialSlot,
+    pub slot: MaterialSlot,
     pub skin: Option<Skin>,
 }
 pub(super) struct Skin {
@@ -129,9 +132,7 @@ impl Data {
                 })
                 .transpose()?;
             ensure!(
-                world
-                    .get::<crate::materials::MaterialSlot>(source)
-                    .is_none()
+                world.get::<MaterialSlot>(source).is_none()
                     || world.get::<Mesh3d>(source).is_some(),
                 "material slot has no mesh"
             );
@@ -139,7 +140,7 @@ impl Data {
                 .get::<Mesh3d>(source)
                 .map(|mesh| -> Result<_> {
                     let slot = *world
-                        .get::<crate::materials::MaterialSlot>(source)
+                        .get::<MaterialSlot>(source)
                         .context("model mesh has no material slot")?;
                     slot.index(meshes.len())?;
                     let skin = world
@@ -177,6 +178,10 @@ impl Data {
                 suffix: Mat4::IDENTITY,
                 global: Mat4::IDENTITY,
                 camera_facing,
+                particle_origin: extras.is_some()
+                    && world
+                        .get::<ChildOf>(source)
+                        .is_none_or(|p| world.get::<bevy::gltf::GltfExtras>(p.parent()).is_none()),
             });
         }
         ensure!(
@@ -246,6 +251,8 @@ impl Data {
 
 #[derive(Clone, Default)]
 struct Prepared {
+    usage: bevy::asset::RenderAssetUsages,
+    rotate: bool,
     meshes: Vec<Vec<Handle<Mesh>>>,
 }
 impl GltfExtensionHandler for Prepared {
@@ -256,8 +263,13 @@ impl GltfExtensionHandler for Prepared {
         &mut self,
         context: &mut LoadContext<'_>,
         gltf: &gltf::Gltf,
-        _: &GltfLoaderSettings,
+        settings: &GltfLoaderSettings,
     ) {
+        self.usage = settings.load_meshes;
+        self.rotate = settings
+            .convert_coordinates
+            .unwrap_or_default()
+            .rotate_meshes;
         self.meshes = gltf
             .meshes()
             .map(|mesh| {
@@ -274,6 +286,40 @@ impl GltfExtensionHandler for Prepared {
                     .collect()
             })
             .collect();
+    }
+    async fn on_gltf_primitive(
+        &mut self,
+        _: &mut LoadContext<'_>,
+        _: &gltf::Gltf,
+        _: &gltf::Mesh<'_>,
+        primitive: &gltf::Primitive<'_>,
+        buffers: &[Vec<u8>],
+        _: &bevy::platform::collections::HashMap<Box<str>, bevy::mesh::MeshVertexAttribute>,
+        skinned: bool,
+        _: bool,
+        mesh: &mut Option<Mesh>,
+    ) {
+        if mesh.is_none() {
+            *mesh = crate::materials::vertex::load(
+                primitive,
+                buffers,
+                self.usage,
+                self.rotate,
+                skinned,
+            );
+        }
+    }
+
+    fn on_spawn_mesh_and_material(
+        &mut self,
+        _: &mut LoadContext<'_>,
+        _: &gltf::Primitive,
+        mesh: &gltf::Mesh,
+        _: &gltf::Material,
+        entity: &mut EntityWorldMut,
+        _: &str,
+    ) {
+        entity.insert(MaterialSlot(mesh.index()));
     }
     fn on_scene_completed(
         &mut self,
@@ -309,12 +355,26 @@ pub(super) struct Part {
     pub layout: Option<Arc<Data>>,
     pub(super) scene: Handle<WorldAsset>,
     pub(super) motions: Vec<Arc<resonance_content::animation::Motion>>,
-    pub(super) materials: Vec<Surface>,
+    /// Only referenced textures need to be resident. Index by the authored
+    /// texture number, independently of how many materials share each image.
+    pub(super) textures: Vec<Option<Handle<Image>>>,
+    pub(super) views: Vec<[Option<Handle<Image>>; 2]>,
 }
-pub(super) struct Surface {
-    pub(super) color: Option<(Handle<Image>, TextureBinding)>,
-    pub(super) multiply: Option<(Handle<Image>, TextureBinding)>,
-    pub(super) sampled: [Option<Handle<Image>>; 2],
+
+pub(super) fn sample_views(
+    material: &SceneMaterial,
+    images: &mut Assets<Image>,
+    cache: &mut super::scene::SampledImages,
+    mut texture: impl FnMut(usize) -> Result<Handle<Image>>,
+) -> Result<[Option<Handle<Image>>; 2]> {
+    let mut views = [None, None];
+    for (view, binding) in views.iter_mut().zip([&material.color, &material.multiply]) {
+        if let Some(binding) = binding {
+            let source = texture(binding.texture)?;
+            *view = super::scene::sampled_image(Some((source, binding.clone())), images, cache);
+        }
+    }
+    Ok(views)
 }
 
 /// Resolution owns sampler views alongside their source model. Every consumer
@@ -328,6 +388,20 @@ pub(super) struct ModelAssets<'w> {
     sampled: ResMut<'w, super::scene::SampledImages>,
 }
 impl Part {
+    #[cfg(test)]
+    pub(crate) fn fixture(spec: ScenePart) -> Self {
+        Self {
+            spec,
+            has_eye_material: false,
+            gltf: default(),
+            scene: default(),
+            layout: None,
+            textures: vec![],
+            views: vec![],
+            motions: vec![],
+        }
+    }
+
     pub(super) fn load(
         spec: ScenePart,
         server: &AssetServer,
@@ -346,41 +420,32 @@ impl Part {
             .load_builder()
             .with_guard(loads.ticket())
             .load(path(&spec.mesh));
-        let load = |b: &TextureBinding| {
-            (
+        let mut textures = vec![None; spec.textures.len()];
+        for binding in spec
+            .materials
+            .iter()
+            .flat_map(|m| m.color.iter().chain(&m.multiply))
+        {
+            textures[binding.texture].get_or_insert_with(|| {
                 server
                     .load_builder()
                     .with_guard(loads.ticket())
-                    .load(path(&spec.textures[b.texture])),
-                b.clone(),
-            )
-        };
+                    .load(path(&spec.textures[binding.texture]))
+            });
+        }
         let has_eye_material = spec
             .appearance
             .as_ref()
             .and_then(|a| a.eyes)
-            .is_some_and(|eyes| {
-                spec.materials
-                    .iter()
-                    .flat_map(|material| material.color.iter().chain(&material.multiply))
-                    .any(|binding| binding.texture == eyes)
-            });
-        let materials = spec
-            .materials
-            .iter()
-            .map(|m| Surface {
-                color: m.color.as_ref().map(load),
-                multiply: m.multiply.as_ref().map(load),
-                sampled: Default::default(),
-            })
-            .collect();
+            .is_some_and(|eyes| textures.get(eyes).is_some_and(Option::is_some));
         Self {
             gltf,
             layout: None,
             scene: Handle::default(),
             // The CPU preparation has already selected and bound each named clip.
             motions: spec.prepared_motion_snapshot().unwrap_or_default(),
-            materials,
+            textures,
+            views: Vec::new(),
             has_eye_material,
             spec,
         }
@@ -404,12 +469,11 @@ impl Part {
             self.spec.mesh
         );
         if !server.is_loaded_with_dependencies(self.gltf.id())
-            || !self.materials.iter().all(|m| {
-                m.color
-                    .iter()
-                    .chain(&m.multiply)
-                    .all(|(h, _)| images.contains(h.id()))
-            })
+            || !self
+                .textures
+                .iter()
+                .flatten()
+                .all(|h| images.contains(h.id()))
         {
             return Ok(false);
         }
@@ -421,35 +485,31 @@ impl Part {
             }
             let layout = prepared(scenes.get(&self.scene).context("loaded scene missing")?)?;
             ensure!(
-                layout.meshes.len() == self.materials.len(),
+                layout.meshes.len() == self.spec.materials.len(),
                 "model material recipe differs: {}",
                 self.spec.mesh
             );
             layout.check_bones(self.spec.bone_names.len())?;
+            // A prefetched view remains alive until the field is ready.
+            // SampledImages reuses it by source and sampler, even across parts.
+            self.views = self
+                .spec
+                .materials
+                .iter()
+                .map(|material| {
+                    sample_views(material, images, sampled, |i| {
+                        self.textures[i].clone().context("missing model texture")
+                    })
+                })
+                .collect::<Result<_>>()?;
             self.layout = Some(layout);
-            for material in &mut self.materials {
-                for (view, binding) in material
-                    .sampled
-                    .iter_mut()
-                    .zip([material.color.clone(), material.multiply.clone()])
-                {
-                    if view.is_none() {
-                        *view = super::scene::sampled_image(binding, images, sampled);
-                    }
-                }
-            }
         }
         Ok(true)
     }
 
     fn load_error(&self, server: &AssetServer) -> Option<String> {
         std::iter::once(self.gltf.id().untyped())
-            .chain(self.materials.iter().flat_map(|m| {
-                m.color
-                    .iter()
-                    .chain(&m.multiply)
-                    .map(|(h, _)| h.id().untyped())
-            }))
+            .chain(self.textures.iter().flatten().map(|h| h.id().untyped()))
             .find_map(|id| match server.get_load_states(id) {
                 Some((bevy::asset::LoadState::Failed(error), _, _))
                 | Some((_, _, bevy::asset::RecursiveDependencyLoadState::Failed(error))) => {
@@ -459,43 +519,103 @@ impl Part {
             })
     }
 
-    pub(super) fn surfaces(&self) -> Vec<TitleSurface> {
-        self.materials
+    pub(super) fn spawn(&self, commands: &mut Commands, bundle: impl Bundle) -> (Entity, Instance) {
+        let root = commands.spawn(bundle).id();
+        (root, self.instantiate(commands, root))
+    }
+
+    pub(super) fn instantiate(&self, commands: &mut Commands, root: Entity) -> Instance {
+        let data = self
+            .layout
+            .as_ref()
+            .expect("model must resolve before spawning");
+        instantiate(commands, root, self.scene.clone(), data.clone())
+    }
+
+    pub(super) fn pose_chains(&self, clip: Option<usize>) -> &[String] {
+        clip.and_then(|i| self.spec.clips.get(i))
+            .map_or(&[], |clip| &clip.pose_chains)
+    }
+
+    pub(super) fn outline_tint(&self, material: &resonance_content::SceneMaterial) -> Vec4 {
+        self.spec
+            .outline_color_for(material)
+            .map_or(Vec4::ONE, |color| {
+                Vec4::from_array(color.map(|c| f32::from(c) / 255.))
+            })
+    }
+
+    pub(super) fn hides_material(
+        &self,
+        slot: usize,
+        mut hidden: impl FnMut(&String) -> bool,
+    ) -> bool {
+        self.spec.material_nodes.get(slot).is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|&i| hidden(&self.spec.bone_names[usize::from(i)]))
+        })
+    }
+
+    pub(super) fn sampled_images(&self) -> impl Iterator<Item = AssetId<Image>> {
+        self.views.iter().flatten().flatten().map(Handle::id)
+    }
+
+    pub(super) fn surfaces(&self) -> impl Iterator<Item = TitleSurface> {
+        self.views
             .iter()
             .zip(&self.spec.materials)
-            .map(|(material, spec)| TitleSurface {
+            .map(|(views, material)| TitleSurface {
                 field_fog: true,
-                vertex_color: spec.vertex_color,
-                additive_light: spec.additive_light,
-                alpha_cutoff: spec.alpha_cutoff,
-                multiply: material.sampled[1].clone(),
-                constant_color: self.spec.outline_color_for(spec).is_some(),
-                blend: crate::materials::scene_blend(spec, false),
-                depth_write: spec.depth_write,
-                cull: spec.cull,
-                tint: self.spec.outline_color_for(spec).map_or(Vec4::ONE, |c| {
-                    Vec4::from_array(c.map(|v| f32::from(v) / 255.))
-                }),
-                ..TitleSurface::textured(material.sampled[0].clone())
+                ..TitleSurface::model(&self.spec, material, views.clone())
             })
-            .collect()
     }
 }
 
-/// Entity bindings belong to one live instance; immutable layout belongs to its scene.
+/// Session teardown needs only a tag, not a retained node map.
+#[derive(Component)]
+pub(super) struct Root;
+
+/// Temporary mapping from a prepared model to its live entities.
 #[derive(Component)]
 pub(super) struct Instance {
     pub data: Arc<Data>,
     pub nodes: Vec<Entity>,
 }
 impl Instance {
-    pub fn draws(&self) -> impl Iterator<Item = (Entity, &Draw)> {
+    /// Slot bounds were checked at capture and the material count at resolution.
+    pub fn draws(&self) -> impl Iterator<Item = (usize, Entity, usize)> {
         self.data
             .nodes
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| Some((self.nodes[index], node.draw.as_ref()?)))
+            .filter_map(|(i, node)| Some((i, self.nodes[i], node.draw.as_ref()?.slot.0)))
     }
+
+    pub fn bind_materials<M: Asset>(
+        &self,
+        commands: &mut Commands,
+        materials: &[Handle<M>],
+        mut configure: impl FnMut(bevy::ecs::system::EntityCommands, usize, usize),
+    ) {
+        for (index, entity, slot) in self.draws() {
+            let mut draw = commands.entity(entity);
+            draw.insert(crate::native::MeshMaterial3d(materials[slot].clone()));
+            configure(draw, index, slot);
+        }
+    }
+
+    /// The indexed skeleton may contain repeated names. Equipment historically
+    /// resolves the last indexed joint by name, independently of mesh wrappers.
+    pub fn indexed_joint(&self, spec: &ScenePart, name: &str) -> Option<(Entity, Entity)> {
+        let i = spec.bone_names.iter().rposition(|bone| bone == name)?;
+        let index = self.data.bones[i];
+        Some((
+            self.nodes[index],
+            self.nodes[self.data.nodes[index].parent?],
+        ))
+    }
+
     pub fn binding(&self, count: usize) -> Result<crate::sparse_animation::Binding> {
         self.data.check_bones(count)?;
         Ok(crate::sparse_animation::Binding(
@@ -507,23 +627,29 @@ impl Instance {
                 .collect(),
         ))
     }
-    pub fn named_bones(&self) -> BTreeMap<String, (Entity, Transform, Entity)> {
-        self.data
-            .named
+    /// Shadows may target named mesh wrappers as well as joints.
+    pub fn named_entity(&self, name: &str) -> Option<Entity> {
+        let i = self
+            .data
+            .nodes
             .iter()
-            .map(|(name, &index)| {
-                let node = &self.data.nodes[index];
-                (
-                    name.clone(),
-                    (
-                        self.nodes[index],
-                        node.transform,
-                        self.nodes[node.parent.unwrap()],
-                    ),
-                )
-            })
-            .collect()
+            .rposition(|node| node.name.as_ref().is_some_and(|n| n.as_str() == name))?;
+        Some(self.nodes[i])
     }
+
+    /// Reuse the loader's name index for dynamics and attachments.
+    pub fn joint(&self, name: &str) -> Option<(Entity, Entity)> {
+        let &i = self.data.named.get(name)?;
+        Some((self.nodes[i], self.nodes[self.data.nodes[i].parent?]))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skeleton(world: &World, root: Entity) -> Result<Self> {
+        let data = Arc::new(Data::capture(world, root, Vec::new())?);
+        let nodes = data.nodes.iter().map(|node| node.source).collect();
+        Ok(Self { data, nodes })
+    }
+
     pub fn facing(&self) -> Vec<Entity> {
         self.data
             .bones
@@ -534,35 +660,47 @@ impl Instance {
     }
 }
 
-/// Models are fully loaded before admission. Spawn synchronously within deferred
-/// commands so even short-lived particles receive a complete instance immediately.
-pub(super) fn instantiate(commands: &mut Commands, root: Entity, handle: Handle<WorldAsset>) {
+/// Bevy honors an existing entity map, including mapped skin joints. Reserve
+/// node IDs before the deferred scene copy so callers can enqueue their view
+/// components immediately after the copy, without a second discovery system.
+fn instantiate(
+    commands: &mut Commands,
+    root: Entity,
+    handle: Handle<WorldAsset>,
+    data: Arc<Data>,
+) -> Instance {
+    commands
+        .entity(root)
+        .insert(Root)
+        .insert_if_new(Visibility::Inherited);
+    let mut entities = bevy::ecs::entity::EntityHashMap::default();
+    let nodes = data
+        .nodes
+        .iter()
+        .map(|node| {
+            let entity = commands.spawn_empty().id();
+            entities.insert(node.source, entity);
+            entity
+        })
+        .collect();
     commands.queue(move |world: &mut World| {
         profile_span!("scene cloning");
-        world.entity_mut(root).insert_if_new(Visibility::Inherited);
         let result = world.resource_scope(|world, scenes: Mut<Assets<WorldAsset>>| -> Result<()> {
             let scene = scenes
                 .get(&handle)
                 .context("prepared model scene missing")?;
-            let data = prepared(scene)?;
             let registry = world.resource::<AppTypeRegistry>().clone();
-            let mut entities = bevy::ecs::entity::EntityHashMap::default();
             scene.write_to_world_with(world, &mut entities, &registry)?;
             for &entity in entities.values() {
                 if world.get::<ChildOf>(entity).is_none() {
                     world.entity_mut(entity).insert(ChildOf(root));
                 }
             }
-            let nodes = data
-                .nodes
-                .iter()
-                .map(|node| entities[&node.source])
-                .collect();
-            world.entity_mut(root).insert(Instance { data, nodes });
             Ok(())
         });
         if let Err(error) = result {
             crate::diagnostics::fatal(world, "model instantiation", error);
         }
     });
+    Instance { data, nodes }
 }

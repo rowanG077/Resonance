@@ -186,7 +186,7 @@ pub(crate) mod tests {
     use crate::battle::recoil;
     use resonance_battle::ResourceId;
     use resonance_content::{battle_scene::SpellRecipe, prepared::Files};
-    use std::{path::PathBuf, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
     fn contact_velocity_requires_a_projectile_that_uses_it() -> Result<()> {
@@ -254,10 +254,7 @@ pub(crate) mod tests {
 
     pub(crate) fn cooked_scene(id: u16) -> Result<(Files, EncounterScene<EffectResource>)> {
         use resonance_content::{battle_scene::document, resources::NativeBindings};
-        let root = PathBuf::from(
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
-        );
-        let library = resonance_content::library::Library::open(&root, &[])?;
+        let library = crate::battle::results::test_support::installed_assets()?;
         let mut snapshot = library.snapshot();
         snapshot.read(
             resonance_content::battle_recoil::PATH,
