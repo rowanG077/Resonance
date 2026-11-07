@@ -23,6 +23,28 @@ impl NativeHost<'_> {
             NativeValue::Asset(_) => self.resources.key(value),
         }
     }
+
+    pub(super) fn play_movie(&mut self, value: &NativeValue) -> Result<crate::Operation, String> {
+        let mut key = self.media_key::<movie::Definition>(value, "movie")?;
+        let mut original = match value {
+            NativeValue::Scalar(id) => Some(*id as u32),
+            NativeValue::Asset(_) => None,
+        };
+        // Named movies and other selectors always play their requested recording.
+        if original == Some(0)
+            && let Some(party) = &mut self.world.party
+            && let Some(alternate) = movie::alternate_opening(self.resources.namespace()?)
+                .map_err(|error| error.to_string())?
+        {
+            if party.use_second_opening {
+                key = self.resources.native_key("movie", alternate)?;
+                original = Some(alternate);
+            }
+            party.use_second_opening = !party.use_second_opening;
+        }
+        self.world.request_movie(key, original, self.resources)
+    }
+
     pub(crate) fn media(
         &mut self,
         op: NativeCall,
@@ -39,16 +61,7 @@ impl NativeHost<'_> {
         )?;
         let command = match op {
             NativeCall::PlayMovieBlocking => {
-                let key = self.media_key::<movie::Definition>(&a[0], "movie")?;
-                let original = if let NativeValue::Scalar(id) = a[0] {
-                    Some(id as u32)
-                } else {
-                    None
-                };
-                self.world.request_movie(key, original, self.resources)?;
-                *self.wait = Some(crate::operation::Wait::Complete(
-                    self.world.movie.as_ref().unwrap().operation.clone(),
-                ));
+                *self.wait = Some(crate::operation::Wait::Complete(self.play_movie(&a[0])?));
                 return Ok(NativeResult::Suspend);
             }
             NativeCall::PlayVoice if a[0] == NativeValue::Scalar(VoiceControl::Stop.raw()) => {
@@ -75,6 +88,7 @@ impl NativeHost<'_> {
                 .copied();
                 self.world.voice = Some(crate::VoicePlayback {
                     resource: a[0].clone(),
+                    completion: None,
                     end_tick: duration.map(|duration| self.world.tick.saturating_add(duration)),
                 });
                 self.world

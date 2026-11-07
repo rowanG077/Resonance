@@ -131,8 +131,7 @@ pub(super) const fn register(
         })
         .function_values("game::movies::play", &[MOVIE], None, true, |h, a, _| {
             let key = h.key::<movie::Definition>(&a[0])?;
-            h.world.request_movie(key, None, h.resources)?;
-            let operation = h.world.movie.as_ref().unwrap().operation.clone();
+            let operation = h.world.request_movie(key, None, h.resources)?;
             h.operations.track(&operation)?;
             *h.wait = Some(Wait::Complete(operation));
             Ok(NativeResult::Suspend)

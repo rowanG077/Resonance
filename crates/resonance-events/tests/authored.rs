@@ -447,7 +447,7 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         .unwrap();
     let program = compile(source);
     let text = |text: &str| {
-        vec![resonance_content::font::TextSpan {
+        vec![resonance_content::font::TextSpan::Text {
             text: text.into(),
             color: 0,
         }]

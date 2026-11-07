@@ -126,22 +126,24 @@ pub struct ResolvedMessage {
 }
 impl ResolvedMessage {
     pub fn from_spans(spans: &[resonance_content::font::TextSpan]) -> Self {
-        Self {
-            tokens: spans
-                .iter()
-                .flat_map(|span| {
-                    [
-                        TextToken::Control {
-                            opcode: 3,
-                            value: i32::from(span.color),
-                        },
-                        TextToken::Text {
-                            text: span.text.clone(),
-                        },
-                    ]
-                })
-                .collect(),
+        use resonance_content::font::TextSpan;
+        let mut tokens = Vec::new();
+        for span in spans {
+            match span {
+                TextSpan::Text { text, color } => {
+                    tokens.push(TextToken::Control {
+                        opcode: MessageControl::Color.raw(),
+                        value: i32::from(*color),
+                    });
+                    tokens.push(TextToken::Text { text: text.clone() });
+                }
+                TextSpan::Button { sprite } => tokens.push(TextToken::Control {
+                    opcode: MessageControl::InputGlyph.raw(),
+                    value: i32::from(*sprite),
+                }),
+            }
         }
+        Self { tokens }
     }
 }
 
@@ -169,7 +171,7 @@ impl crate::GameWorld {
             Choice {
                 operation: choice.clone(),
                 selection: Selection::Lines(LineSelection {
-                    page_start: 0,
+                    script_offset: 0,
                     first_line,
                     last_line,
                     selected_line: first_line,
@@ -314,6 +316,7 @@ pub(crate) fn resolve(
                         | MessageControl::Color
                         | MessageControl::Control7
                         | MessageControl::NumberInput
+                        | MessageControl::InputGlyph
                         | MessageControl::Voice,
                     ) => {
                         tokens.push(TextToken::Control {
@@ -393,8 +396,8 @@ pub enum Selection {
 /// The cursor uses zero-based lines on the visible page.
 #[derive(Debug, Clone)]
 pub struct LineSelection {
-    /// Number of message lines preceding the visible page.
-    pub(crate) page_start: u8,
+    /// Add to a visible row to get its zero-based row in the script.
+    pub(crate) script_offset: i32,
     pub first_line: u8,
     pub last_line: u8,
     pub selected_line: u8,
@@ -426,7 +429,7 @@ impl Selection {
     }
     pub fn value(&self) -> i32 {
         match self {
-            Self::Lines(lines) => i32::from(lines.page_start) + i32::from(lines.selected_line) + 1,
+            Self::Lines(lines) => lines.script_offset + i32::from(lines.selected_line) + 1,
             Self::Number(number) => number.value,
         }
     }
@@ -496,19 +499,17 @@ impl crate::GameWorld {
         key: resonance_content::movie::Key,
         original: Option<u32>,
         resources: &crate::ResourceLibrary,
-    ) -> Result<(), String> {
+    ) -> Result<Operation, String> {
         resources.entry(&key)?;
-        if !resources.movies.contains(&key) {
-            return Err(format!("movie {key} is not declared by this field"));
-        }
+        let operation = self.operations.begin()?;
         let movie = Movie {
             key,
             original,
-            operation: self.operations.begin()?,
+            operation: operation.clone(),
         };
         if let Some(old) = self.movie.replace(movie) {
             old.operation.cancel();
         }
-        Ok(())
+        Ok(operation)
     }
 }
