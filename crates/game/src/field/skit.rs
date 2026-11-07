@@ -40,6 +40,11 @@ pub(crate) struct Skits {
     visible: bool,
 }
 impl Skits {
+    pub(crate) fn change_language(&mut self, data: Option<Arc<SkitCatalog>>) {
+        // Catalogue positions are stable across translations.
+        self.data = data;
+    }
+
     pub fn reset(&mut self) {
         *self = Self {
             control_ticks: 0,
@@ -347,6 +352,70 @@ pub(crate) mod tests {
                 }),
             },
         )]))
+    }
+
+    #[test]
+    fn cooking_conditions_use_the_last_result_and_named_chef() {
+        let mut events = events();
+        let rule = Condition::All(vec![
+            Condition::CookingFull,
+            Condition::Not(Box::new(Condition::CookingSuccess)),
+            Condition::Chef(character("raine")),
+        ]);
+        for (full, success, chef, expected) in [
+            (false, false, "raine", false),
+            (true, false, "raine", true),
+            (true, true, "raine", false),
+            (true, false, "sheena", false),
+        ] {
+            let cooking = &mut events.world.party.as_mut().unwrap().cooking;
+            cooking.full = full;
+            cooking.last_success = success;
+            cooking.chef = character(chef);
+            let context = conditions::Context {
+                events: &events,
+                party: events.world.party.as_ref().unwrap(),
+                field: Some(&field(10)),
+                exploration_ticks: 0,
+                overworld: None,
+            };
+            assert_eq!(context.matches(&rule).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn poison_condition_uses_the_selected_members_persistent_ailment() {
+        use resonance_events::party::Poison;
+        let mut events = events();
+        for (poison, expected) in [
+            (Poison::None, false),
+            (Poison::Mild, true),
+            (Poison::Severe, false),
+            (Poison::Both, true),
+        ] {
+            events.world.party.as_mut().unwrap().members[0]
+                .ailments
+                .poison = poison;
+            let party = events.world.party.as_ref().unwrap();
+            let context = conditions::Context {
+                events: &events,
+                party,
+                field: Some(&field(10)),
+                exploration_ticks: 0,
+                overworld: None,
+            };
+            assert_eq!(
+                context
+                    .matches(&Condition::MildPoison(character("lloyd")))
+                    .unwrap(),
+                expected
+            );
+            assert!(
+                !context
+                    .matches(&Condition::MildPoison(character("colette")))
+                    .unwrap()
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub struct Cooking {
     /// Character identity, independent of formation order.
     pub chef: CharacterKey,
     pub full: bool,
+    #[serde(default)]
+    pub last_success: bool,
 }
 impl Cooking {
     pub fn knows(&self, recipe: &RecipeKey) -> bool {
@@ -279,6 +281,7 @@ impl Party {
             }
         }
         self.cooking.full = true;
+        self.cooking.last_success = meal.success;
         Ok(meal)
     }
 }
