@@ -37,6 +37,7 @@ pub use conditions::{Ailments, Poison, StatBuff};
 pub use cooking::{Cooking, CookingError, Meal};
 pub use items::{EncounterModifier, EquipmentInventoryFull};
 pub use stats::{EquipmentTraits, Stats};
+pub use strategy::SavedStrategyPreset;
 pub use travel::Travel;
 
 // Shared by save recovery and strict validation.
@@ -106,6 +107,29 @@ pub struct Member {
 }
 
 impl Member {
+    pub fn saved_name<'a, 'f>(
+        &'a self,
+        font: impl Into<Option<&'f resonance_content::font::BitmapFont>>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let name = self.name.as_deref()?;
+        Some(match font.into() {
+            Some(font) => font.player_text(name),
+            None => name.into(),
+        })
+    }
+
+    /// Only the saved override may come from a different language's keyboard.
+    /// Keep authored defaults subject to the normal glyph checks.
+    pub fn rendered_name<'a, 'f>(
+        &'a self,
+        data: &'a resonance_content::menu_data::MenuData,
+        font: impl Into<Option<&'f resonance_content::font::BitmapFont>>,
+    ) -> anyhow::Result<std::borrow::Cow<'a, str>> {
+        self.saved_name(font)
+            .or_else(|| self.display_name(data).map(Into::into))
+            .ok_or_else(|| anyhow::anyhow!("missing character name for {}", self.character))
+    }
+
     pub fn display_name<'a>(
         &'a self,
         data: &'a resonance_content::menu_data::MenuData,
@@ -729,7 +753,7 @@ pub(crate) mod tests {
                     party: false,
                 }),
             ),
-            (48, Some(Revive)),
+            (48, Some(Revive { hp: 40 })),
             (10, Some(Cure { party: false })),
             (
                 28,
@@ -892,16 +916,13 @@ pub(crate) mod tests {
 
     #[test]
     fn menu_forgetting_preserves_use_counts_and_clears_assignments() {
-        let menus = technique_menu();
+        let mut menus = technique_menu();
+        menus.techniques.get_mut(&key(2)).unwrap().alternatives = (2..=7).map(key).collect();
         let mut data = data();
-        data.characters.get_mut(&key(0)).unwrap().allowed_techniques =
-            vec![key(1), key(2), key(3), key(4)];
-        data.characters
-            .get_mut(&key(0))
-            .unwrap()
-            .level_techniques
-            .clear();
-        data.characters.get_mut(&key(0)).unwrap().techniques = [key(1), key(2), key(3)].into();
+        let character = data.characters.get_mut(&key(0)).unwrap();
+        character.allowed_techniques = (1..=7).map(key).collect();
+        character.level_techniques.clear();
+        character.techniques = character.allowed_techniques.iter().cloned().collect();
         let mut party = Party::new(&data, Default::default()).unwrap();
         party.formation = vec![key(0), key(1), key(2)];
         party.members[1].techniques.insert(key(10));
@@ -1032,7 +1053,7 @@ pub(crate) mod tests {
                 party.members[0].tp,
                 party.members[0].ailments
             ),
-            (30, 0, Ailments::default())
+            (40, 0, Ailments::default())
         );
         assert_eq!(party.members[3].tp, 52);
         party.members[0].ailments = Ailments {
@@ -1601,14 +1622,21 @@ pub struct Party {
     pub monsters: BTreeMap<resonance_content::monster::Key, MonsterKnowledge>,
     pub travel: Travel,
     pub cooking: Cooking,
-    /// Unedited saves use the cooked defaults.
+    /// Preset orders are saved together. Each caption can be renamed independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy_presets: Option<[resonance_content::menu_data::StrategyPreset; 3]>,
+    pub strategy_presets: Option<[SavedStrategyPreset; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encounter_modifier: Option<EncounterModifier>,
     /// Movement phase survives field transitions, but is not saved progression.
     #[serde(skip)]
     pub(crate) field_steps: u16,
+    /// The ending temporarily enables event voices across several fields.
+    /// Config writes always use the player's original preference.
+    #[serde(skip)]
+    pub(crate) event_voiceover_override: Option<bool>,
+    /// Steam starts on movie 13, then replays alternate from movie zero.
+    #[serde(skip)]
+    pub(crate) use_second_opening: bool,
     pub viewed_skits:
         BTreeSet<resonance_content::resources::Key<resonance_content::skit::document::Definition>>,
     pub members: Vec<Member>,
@@ -1634,6 +1662,24 @@ pub struct Party {
     pub settings: Settings,
 }
 impl Party {
+    pub fn event_voiceover(&self) -> bool {
+        self.event_voiceover_override
+            .unwrap_or(self.settings.preferences.event_voiceover)
+    }
+
+    pub fn field_audio_levels(&self) -> [u8; 3] {
+        let volumes = &self.settings.preferences.volumes;
+        [
+            volumes.music,
+            volumes.effects,
+            if self.event_voiceover() {
+                volumes.voice
+            } else {
+                0
+            },
+        ]
+    }
+
     fn validate_battle_flags(flags: u16) -> anyhow::Result<()> {
         anyhow::ensure!(
             flags & !crate::battle::Rules::SUPPORTED_MODIFIERS == 0,
@@ -1785,13 +1831,16 @@ impl Party {
             "invalid saved cooking state"
         );
         if let Some(presets) = &self.strategy_presets {
-            for preset in presets {
-                preset.validate()?;
+            for (index, preset) in presets.iter().enumerate() {
+                resonance_content::menu_data::StrategyPreset::validate_parts(
+                    preset.name.as_deref(),
+                    &preset.members,
+                )?;
                 for member in &self.members {
                     ensure!(
                         preset.members.contains_key(&member.character),
                         "saved strategy preset {} lacks orders for {}",
-                        preset.name,
+                        index + 1,
                         member.character
                     );
                 }
@@ -1939,9 +1988,12 @@ impl Party {
                 recipe: data.initial.recipes.first().cloned(),
                 chef: data.initial.chef.clone(),
                 full: false,
+                last_success: false,
             },
             encounter_modifier: None,
             field_steps: 0,
+            event_voiceover_override: None,
+            use_second_opening: false,
             members: data
                 .initial
                 .members

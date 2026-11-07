@@ -21,6 +21,7 @@ const GLYPH_ALPHA_STEP: u8 = 32;
 #[derive(Debug, Clone)]
 pub struct Glyph {
     pub character: char,
+    pub input_glyph: Option<u8>,
     pub color: [u8; 3],
     flashing: bool,
     pub delay: u16,
@@ -290,8 +291,8 @@ impl DialoguePlayer {
         } else {
             advance && !self.persistent && self.accepts_input()
         };
-        let next_page =
-            self.auto_pages && self.page + 1 < self.pages.len() && self.voice_finished();
+        // Automatic page breaks use the same last-glyph opacity check as a press.
+        let next_page = self.auto_pages && self.page + 1 < self.pages.len() && self.accepts_input();
         if (advance || next_page) && self.fully_revealed() {
             if self.page + 1 == self.pages.len() {
                 self.close();
@@ -371,9 +372,9 @@ impl DialoguePlayer {
             };
             self.voice_cursor += 1;
         }
-        // Publish readiness only after the final page and voice finish, so the next
-        // speaker cannot replace a line that is still being revealed or spoken.
-        if self.page + 1 == self.pages.len() && self.fully_revealed() && self.voice_finished() {
+        // DialogueReady observes the end of the text. Scripts can run actions
+        // while speech continues, then wait for the voice with MediaComplete.
+        if self.page + 1 == self.pages.len() && self.fully_revealed() {
             self.operation
                 .advance(self.page as u32 + 1)
                 .map_err(anyhow::Error::msg)?;
@@ -471,9 +472,13 @@ pub(crate) fn publish_field_audio(
 ) {
     for command in commands {
         match &command {
-            AudioCommand::Voice { resource, .. } => {
+            AudioCommand::Voice {
+                resource,
+                completion,
+            } => {
                 world.voice = Some(resonance_events::VoicePlayback {
                     resource: symphonia_script_vm::NativeValue::Scalar(*resource as i32),
+                    completion: completion.clone(),
                     end_tick: world
                         .voice_durations
                         .get(resource)
@@ -511,6 +516,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                         ensure!(count <= 8192, "dialogue is too long");
                         pages.last_mut().unwrap().glyphs.push(Glyph {
                             character,
+                            input_glyph: None,
                             color,
                             flashing,
                             delay: if character == '\n' { 0 } else { delay },
@@ -558,11 +564,30 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                     page.number = Some(start..start + *value as usize);
                     page.glyphs.extend((0..*value).map(|_| Glyph {
                         character: '0',
+                        input_glyph: None,
                         color,
                         flashing,
                         delay: 0,
                         followed_by_control: false,
                     }));
+                }
+                Ok(MessageControl::InputGlyph) => {
+                    use resonance_content::input_prompts::{ControllerGlyph, controller_glyph};
+                    let id = u8::try_from(*value)?;
+                    ensure!(
+                        matches!(controller_glyph(usize::from(id)), Some(glyph) if glyph != ControllerGlyph::Panel),
+                        "invalid dialogue input glyph {value}"
+                    );
+                    count += 1;
+                    ensure!(count <= 8192, "dialogue is too long");
+                    pages.last_mut().unwrap().glyphs.push(Glyph {
+                        character: '\u{fffc}',
+                        input_glyph: Some(id),
+                        color,
+                        flashing,
+                        delay,
+                        followed_by_control: false,
+                    });
                 }
                 Ok(MessageControl::Control7) => {}
                 _ => anyhow::bail!("dialogue control {opcode:#x} requires a UI service"),
@@ -586,7 +611,7 @@ mod tests {
                 (2, "Red"),
                 (255, "White"),
             ]
-            .map(|(color, text)| resonance_content::font::TextSpan {
+            .map(|(color, text)| resonance_content::font::TextSpan::Text {
                 color,
                 text: text.into(),
             }),
@@ -642,7 +667,7 @@ mod tests {
                     source::write(
                         root,
                         "movies/dialogue/movie.jsonc",
-                        &serde_json::json!({"file":"movies/dialogue/movie.mkv"}),
+                        &serde_json::json!({"file":"movies/dialogue/movie.m1v","audio":"movies/dialogue/audio.flac"}),
                     )?;
                     source::write(
                         root,
@@ -659,10 +684,6 @@ mod tests {
             .flat_map(u16::to_be_bytes)
             .collect::<Vec<_>>();
         let resources = resonance_events::ResourceLibrary {
-            movies: [library
-                .native_key::<resonance_content::movie::Definition>(1)
-                .unwrap()]
-            .into(),
             library: Some(library),
             ..Default::default()
         };
@@ -827,24 +848,24 @@ mod tests {
     }
 
     #[test]
-    fn ready_waits_for_final_page_and_spoken_line_to_finish() {
-        let (player, _scope) = player("AB\u{c}CD", flags::INSTANT | flags::AUTO_PAGES);
-        let mut player = player.with_voice_durations(Arc::new([(7, 10)].into()));
-        player.step(false, false).unwrap();
-        assert!(
-            !player.operation.progress().ready,
-            "opening a window is not readiness"
-        );
-        for _ in 0..9 {
+    fn automatic_pages_wait_for_opaque_text_and_publish_readiness_on_the_final_page() {
+        let (player, _scope) = player("AB\u{c}CD", flags::AUTO_PAGES);
+        let mut player = player.with_voice_durations(Arc::new([(7, 100)].into()));
+        while !player.fully_revealed() {
             player.step(false, false).unwrap();
         }
-        assert_eq!(player.page, 0, "automatic page must wait for its voice");
+        for _ in 0..6 {
+            player.step(false, false).unwrap();
+            assert_eq!(player.page, 0);
+        }
         assert!(!player.operation.progress().ready);
-        for _ in 0..4 {
-            player.step(false, false).unwrap();
-        }
+        player.step(false, false).unwrap();
         assert_eq!(player.page, 1);
+        assert!(!player.operation.progress().ready);
+        player.step(false, false).unwrap();
+        player.step(false, false).unwrap();
         assert!(player.operation.progress().ready);
+        assert!(player.is_talking());
         assert!(
             !player.closed,
             "persistent text remains until its script closes it"
@@ -882,10 +903,8 @@ mod tests {
             assert!(player.step(true, false).unwrap().is_empty());
             assert_eq!(player.phase, WindowPhase::Text);
         }
-        assert!(
-            !player.operation.progress().ready,
-            "voice still owns readiness"
-        );
+        assert!(player.operation.progress().ready);
+        assert!(!player.voice_finished());
         assert!(matches!(
             player.step(true, false).unwrap().as_slice(),
             [AudioCommand::StopVoice]
@@ -1034,7 +1053,7 @@ mod tests {
             player.step(false, false).unwrap();
         }
         assert!(!player.voice_finished());
-        assert!(!player.operation.progress().ready);
+        assert!(player.operation.progress().ready);
         assert!(player.is_talking());
         player
             .voice_completion

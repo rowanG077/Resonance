@@ -6,7 +6,7 @@ fn main() -> Result<()> {
     let library = resonance_content::library::Library::open(root, &[])?;
     let mut snapshot = library.snapshot();
     let key = library.native_key::<resonance_content::field::document::Definition>(340)?;
-    let (definition, field) =
+    let (_, field) =
         resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)?;
     resonance_content::preparation::gameplay(
         &mut snapshot,
@@ -43,7 +43,6 @@ fn main() -> Result<()> {
             data: Some(data),
             menu_files: files,
             available_fields: library.catalogue()?.clone(),
-            available_movies: definition.movies,
             ..Default::default()
         },
     )?

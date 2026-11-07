@@ -51,8 +51,6 @@ fn menu_files() -> Arc<resonance_content::prepared::Files> {
     scene_files(&common::original(340))
 }
 fn classroom(mut entry: FieldEntry) -> FieldSession {
-    // This device-free fixture acknowledges playback in skip_movie(). It must
-    // still bind the opening movie just like a prepared field package does.
     entry.menu_files = menu_files();
     let data = entry
         .data
@@ -61,15 +59,6 @@ fn classroom(mut entry: FieldEntry) -> FieldSession {
     if entry.persistent.party.is_none() {
         entry.persistent.party = Some(Party::new(&data, Default::default()).unwrap());
     }
-    let mut snapshot = entry.menu_files.library().unwrap().snapshot();
-    let key = entry
-        .menu_files
-        .library()
-        .unwrap()
-        .native_key::<resonance_content::movie::Definition>(1)
-        .unwrap();
-    resonance_content::movie::capture(&mut snapshot, &key).unwrap();
-    entry.available_movies.insert(key);
     entry.menu_data = Some(Arc::new(MenuData::load(&entry.menu_files).unwrap()));
     entry.text = Arc::new(resonance_content::session::GameText::load(&entry.menu_files).unwrap());
     let assets: FieldAssets = entry.menu_files.field(&common::original(340)).unwrap();
