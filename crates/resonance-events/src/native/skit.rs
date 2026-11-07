@@ -198,7 +198,7 @@ impl NativeHost<'_> {
         )?;
         let slot = scene.free_portrait_slot().ok_or("too many portraits")?;
         let color = std::array::from_fn(|i| a[7 + i] as u8 as f32 / 255.);
-        let fade = a[11].max(1) as f32;
+        let immediate = matches!(a[11], 0 | 1);
         scene.portraits.insert(
             slot,
             Portrait {
@@ -213,8 +213,12 @@ impl NativeHost<'_> {
                 }),
                 angle: a[6] as f32,
                 color,
-                opacity: if fade <= 1. { color[3] } else { 0. },
-                fade_step: color[3] / fade,
+                opacity: if immediate { color[3] } else { 0. },
+                fade_step: if immediate {
+                    0.
+                } else {
+                    f32::from(a[10] as u8) / a[11] as f32
+                },
                 timeline,
                 counters: random,
                 ..Portrait::from_tiles(a[0], resource, asset)
@@ -266,6 +270,9 @@ impl NativeHost<'_> {
                         property,
                         PositionX
                             | PositionY
+                            | WanderRadius
+                            | ScaleX
+                            | ScaleY
                             | TiltX
                             | TiltY
                             | ImmediateHeading
@@ -280,6 +287,11 @@ impl NativeHost<'_> {
                         PositionX | PositionY => Some(
                             &mut portrait.position[(property.raw() - PositionX.raw()) as usize],
                         ),
+                        // Portraits reuse the radius slot for a signed fade
+                        // rate and the scale axes for current and target size.
+                        WanderRadius => Some(&mut portrait.fade_step),
+                        ScaleX => Some(&mut portrait.scale),
+                        ScaleY => Some(&mut portrait.scale_target),
                         TiltX | TiltY => {
                             Some(&mut portrait.tilt[(property.raw() - TiltX.raw()) as usize])
                         }
@@ -287,9 +299,16 @@ impl NativeHost<'_> {
                         _ => None,
                     };
                     if let Some(scalar) = scalar {
-                        let old = *scalar as i32;
+                        let units = if matches!(property, ScaleX | ScaleY) {
+                            100.
+                        } else {
+                            1.
+                        };
+                        // Convert scale to a percentage in double precision
+                        // before truncating to an integer.
+                        let old = (f64::from(*scalar) * units) as i32;
                         if op == NativeCall::SetActorProperty {
-                            *scalar = a[2] as f32;
+                            *scalar = (f64::from(a[2]) / units) as f32;
                         }
                         return Ok(NativeResult::Continue(Some(old)));
                     }
