@@ -2,7 +2,7 @@
 use super::sparse_animation::affine::{Helper as TransformHelper, Locals, Pose};
 use super::{
     field_audit::{Applied, Request},
-    field_view::{ActorPart, State},
+    field_view::{ActorPart, State, save_point_for_actor},
 };
 use bevy::prelude::*;
 use std::collections::BTreeMap;
@@ -122,16 +122,17 @@ pub(super) fn finish_models(
         })
         .collect();
     let mut poses = Vec::new();
+    let scene = &state.get().events.world;
     for (entity, mut part, rig) in &mut actors {
         let part = &mut *part;
         if part.disabled || !part.prepared {
             continue;
         }
-        let Some(actor) = state.get().events.world.field_model_actor(part.actor) else {
+        let Some(actor) = scene.field_model_actor(part.actor) else {
             continue;
         };
         let spec = &art.models[&part.resource][part.part].spec;
-        let double_sided = actor.ring_station || art.save_points.contains(&part.resource);
+        let double_sided = actor.ring_station || save_point_for_actor(scene, part.actor).is_some();
         let world = helper
             .compute_global_transform(entity)
             .expect("prepared model root")

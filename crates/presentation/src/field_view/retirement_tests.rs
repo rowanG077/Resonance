@@ -127,7 +127,7 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
 #[ignore = "requires locally cooked field 7; no devices"]
 fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<()> {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
         PathBuf::from,
     );
     let library = resonance_content::library::Library::open(&root, &[])?;
