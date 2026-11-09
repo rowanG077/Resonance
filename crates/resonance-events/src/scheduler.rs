@@ -137,6 +137,45 @@ impl EventRuntime {
     pub fn resources(&self) -> &ResourceLibrary {
         &self.resources
     }
+
+    /// Authored tasks own their compiled templates until the task completes.
+    pub fn authored_task_active(&self) -> bool {
+        self.instances
+            .iter()
+            .flatten()
+            .any(|instance| instance.program.authored().is_some())
+    }
+
+    /// Native calls resolve messages through their owning scene. Keep the
+    /// executing scenario VMs, pending operations and memory intact.
+    pub fn change_language(
+        &mut self,
+        program: Arc<Program>,
+        resources: Arc<ResourceLibrary>,
+    ) -> Result<()> {
+        ensure!(
+            !self.authored_task_active(),
+            "cannot change language during an authored task"
+        );
+        ensure!(
+            self.program.same_scenario(&program),
+            "scenario code changed while switching languages"
+        );
+        resources.namespace().map_err(anyhow::Error::msg)?;
+        if let (Some(party), Some(data)) = (&mut self.world.party, &resources.session_data) {
+            party.validate(data)?;
+            party.bind_rules(data);
+        }
+        for instance in self.instances.iter_mut().flatten() {
+            if Arc::ptr_eq(&instance.program, &self.program) {
+                instance.program = program.clone();
+            }
+        }
+        self.program = program;
+        self.resources = resources;
+        Ok(())
+    }
+
     /// Publish a prepared selection without replacing the running scene or VM.
     pub fn install_resource(
         &mut self,
@@ -186,6 +225,14 @@ impl EventRuntime {
         );
         if let Some(prepared) = prepared {
             let resources = Arc::make_mut(&mut self.resources);
+            if matches!(
+                prepared
+                    .bindings
+                    .get(&(resonance_content::field::SAVE_POINT_RESOURCE as i32)),
+                Some((crate::ResourceKind::Model, _))
+            ) {
+                resources.memory_circle_text = prepared.memory_circle_text;
+            }
             resources.models.extend(prepared.models);
             resources.bindings.extend(prepared.bindings);
             resources.animations.extend(prepared.animations);
@@ -468,6 +515,12 @@ impl EventRuntime {
     pub fn memory(&self) -> &Memory {
         &self.memory
     }
+    /// A nested scripted scene has closed, including presentation-owned playback.
+    pub fn finish_script_scene(&mut self) -> Result<()> {
+        self.memory.reset_compiler_transient()?;
+        Ok(())
+    }
+
     pub fn restore_script_globals(
         &mut self,
         saved: &crate::SavedProgress,
@@ -1694,6 +1747,8 @@ impl EventRuntime {
                             anyhow::bail!("service completed without a result");
                         };
                         value
+                    } else if let Wait::ReturnZero(_) = wait {
+                        Some(0)
                     } else if let Wait::Menu(operation) = wait {
                         ensure!(
                             operation.progress().outcome

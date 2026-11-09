@@ -349,6 +349,23 @@ pub struct Menu {
     repeat: [DirectionRepeat; 6],
 }
 impl Menu {
+    /// Options has finished closing. Keep the current selection, progress
+    /// and open menu, and read optional pages in the new language on demand.
+    pub(crate) fn change_language(&mut self, resources: Arc<Resources>) {
+        if let Some(checkpoint) = &mut self.checkpoint {
+            checkpoint
+                .progress_mut()
+                .party
+                .bind_rules(&resources.session);
+        }
+        self.resources = Some(resources);
+        self.manual_data = None;
+        self.figurines_data = None;
+        self.synopsis_data = None;
+        self.customize_data = None;
+        self.rename_data = None;
+    }
+
     /// Optional pages decode their own verified bytes only when selected.
     fn admit_page(&mut self, page: Page) -> bool {
         let result = (|| -> anyhow::Result<()> {
@@ -1105,7 +1122,11 @@ impl Menu {
         held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
     ) -> bool {
         if self.page == Page::Customize {
-            let captured = self.customize.capture_input(held);
+            let labels = self.customize_data.as_ref().map_or_else(
+                || &resonance_content::options::engine().labels,
+                |data| &data.document.labels,
+            );
+            let captured = self.customize.capture_input(held, labels);
             if let Some(error) = self.customize.binding_error.take() {
                 self.notice = Some(error);
                 self.step_popup();
@@ -1114,10 +1135,13 @@ impl Menu {
         }
         if self.page == Page::Tech
             && let Some(checkpoint) = &mut self.checkpoint
+            && let Some(resources) = &self.resources
         {
-            let (captured, changed) = self
-                .tech
-                .capture_physical(&mut checkpoint.progress_mut().party, held);
+            let (captured, changed) = self.tech.capture_physical(
+                &mut checkpoint.progress_mut().party,
+                &resources.data,
+                held,
+            );
             self.party_changed |= changed;
             return captured;
         }
