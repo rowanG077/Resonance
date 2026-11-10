@@ -163,6 +163,67 @@ impl Party {
         Ok(true)
     }
 
+    /// Event equipment changes apply in order. An occupied non-accessory slot
+    /// adds the new item before removing one, losing the old item. At capacity,
+    /// the removal still happens even if the add fails. Accessories consume
+    /// first and return the item from slot 4.
+    pub(crate) fn equip_from_script(
+        &mut self,
+        data: &SessionData,
+        member: usize,
+        id: u16,
+    ) -> Result<(), String> {
+        let item = data.items.get(usize::from(id)).ok_or("unknown item")?;
+        let character = self.members.get(member).ok_or("unknown party member")?;
+        if self.items.get(&id).copied().unwrap_or(0) == 0
+            || item.allowed_characters & (1 << member) == 0
+        {
+            return Ok(());
+        }
+        let Some(slot) = item
+            .equipment_kind
+            .and_then(|kind| character.preferred_equipment_slot(kind))
+        else {
+            return Ok(());
+        };
+        let old = character.equipment[slot];
+        if item.equipment_kind == Some(4) {
+            self.change_item(data, id, -1)?;
+            if old != 0 {
+                self.change_item(data, old, 1)?;
+            }
+        } else {
+            if old != 0 {
+                self.change_item(data, id, 1)?;
+            }
+            self.change_item(data, id, -1)?;
+        }
+        self.members[member].equipment[slot] = id;
+        self.members[member].clamp_vitals();
+        Ok(())
+    }
+
+    /// A script clears the slot even when the inventory is full. The
+    /// equipment menu checks capacity before making the exchange.
+    pub(crate) fn unequip_from_script(
+        &mut self,
+        data: &SessionData,
+        member: usize,
+        slot: usize,
+    ) -> Result<(), String> {
+        let old = *self
+            .members
+            .get(member)
+            .and_then(|m| m.equipment.get(slot))
+            .ok_or("unknown equipment slot")?;
+        if old != 0 {
+            self.change_item(data, old, 1)?;
+        }
+        self.members[member].equipment[slot] = 0;
+        self.members[member].clamp_vitals();
+        Ok(())
+    }
+
     pub fn can_use_group_item(&self, menus: &MenuData, id: u16) -> bool {
         let Some(ItemUse::Recover {
             hp,
