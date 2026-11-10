@@ -1,18 +1,9 @@
 {
-  "6": {
-    "not": {
-      "flag": 55
-    }
-  },
   "7": {
-    "fields": {
-      "from": {
-        "id": 351
-      },
-      "through": {
-        "id": 352
-      }
-    }
+    "fields": [
+      351,
+      352
+    ]
   },
   "8": {
     "all": [
@@ -38,76 +29,23 @@
       }
     ]
   },
-  "9": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      },
-      {
-        "not": {
-          "flag": 647
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 41
-          },
-          "min": 2000
-        }
-      }
+  "12": {
+    "fields": [
+      416,
+      418
     ]
   },
-  "10": {
-    "range": {
-      "value": {
-        "global_word": 41
-      },
-      "min": 10000
-    }
-  },
-  "11": {
-    "range": {
-      "value": {
-        "global_word": 3
-      },
-      "max": 101
-    }
-  },
-  "12": {
-    "fields": {
-      "from": {
-        "id": 416
-      },
-      "through": {
-        "id": 418
-      }
-    }
-  },
   "16": {
-    "fields": {
-      "from": {
-        "id": 376
-      },
-      "through": {
-        "id": 382
-      }
-    }
+    "fields": [
+      376,
+      382
+    ]
   },
   "18": {
-    "fields": {
-      "from": {
-        "id": 75
-      },
-      "through": {
-        "id": 78
-      }
-    }
+    "fields": [
+      75,
+      78
+    ]
   },
   "25": {
     "range": {
@@ -117,42 +55,16 @@
     }
   },
   "27": {
-    "fields": {
-      "from": {
-        "id": 475
-      },
-      "through": {
-        "id": 478
-      }
-    }
+    "fields": [
+      475,
+      478
+    ]
   },
   "28": {
     "viewed": 27
   },
   "31": {
     "viewed": 694
-  },
-  "43": {
-    "all": [
-      {
-        "flag": 376
-      },
-      {
-        "flag": 27
-      }
-    ]
-  },
-  "44": {
-    "all": [
-      {
-        "flag": 1041
-      },
-      {
-        "not": {
-          "flag": 1049
-        }
-      }
-    ]
   },
   "45": {
     "all": [
@@ -183,24 +95,16 @@
       {
         "any": [
           {
-            "fields": {
-              "from": {
-                "id": 377
-              },
-              "through": {
-                "id": 382
-              }
-            }
+            "fields": [
+              377,
+              382
+            ]
           },
           {
-            "fields": {
-              "from": {
-                "id": 310
-              },
-              "through": {
-                "id": 314
-              }
-            }
+            "fields": [
+              310,
+              314
+            ]
           }
         ]
       }
@@ -209,28 +113,17 @@
   "47": {
     "item": 158
   },
-  "48": {
-    "flag": 1018
-  },
   "49": {
-    "fields": {
-      "from": {
-        "id": 500
-      },
-      "through": {
-        "id": 503
-      }
-    }
+    "fields": [
+      500,
+      503
+    ]
   },
   "50": {
-    "fields": {
-      "from": {
-        "id": 310
-      },
-      "through": {
-        "id": 314
-      }
-    }
+    "fields": [
+      310,
+      314
+    ]
   },
   "52": {
     "all": [
@@ -241,14 +134,10 @@
         "flag": 1061
       },
       {
-        "fields": {
-          "from": {
-            "id": 326
-          },
-          "through": {
-            "id": 326
-          }
-        }
+        "fields": [
+          326,
+          326
+        ]
       }
     ]
   },
@@ -258,19 +147,12 @@
         "flag": 1005
       },
       {
-        "fields": {
-          "from": {
-            "id": 344
-          },
-          "through": {
-            "id": 346
-          }
-        }
+        "fields": [
+          344,
+          346
+        ]
       }
     ]
-  },
-  "55": {
-    "flag": 11
   },
   "56": {
     "all": [
@@ -289,14 +171,10 @@
         ]
       },
       {
-        "fields": {
-          "from": {
-            "id": 168
-          },
-          "through": {
-            "id": 184
-          }
-        }
+        "fields": [
+          168,
+          184
+        ]
       }
     ]
   },
@@ -322,62 +200,21 @@
       }
     ]
   },
-  "58": {
-    "flag": 671
-  },
   "59": {
     "any": [
       {
-        "fields": {
-          "from": {
-            "id": 177
-          },
-          "through": {
-            "id": 177
-          }
-        }
+        "fields": [
+          177,
+          177
+        ]
       },
       {
-        "fields": {
-          "from": {
-            "id": 183
-          },
-          "through": {
-            "id": 183
-          }
-        }
+        "fields": [
+          183,
+          183
+        ]
       }
     ]
-  },
-  "60": {
-    "fields": {
-      "from": {
-        "id": 479
-      },
-      "through": {
-        "id": 484
-      }
-    }
-  },
-  "63": {
-    "fields": {
-      "from": {
-        "id": 128
-      },
-      "through": {
-        "id": 136
-      }
-    }
-  },
-  "64": {
-    "fields": {
-      "from": {
-        "id": 128
-      },
-      "through": {
-        "id": 136
-      }
-    }
   },
   "65": {
     "all": [
@@ -391,25 +228,12 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 128
-          },
-          "through": {
-            "id": 136
-          }
-        }
+        "fields": [
+          128,
+          136
+        ]
       }
     ]
-  },
-  "66": {
-    "range": {
-      "value": {
-        "global_word": 3
-      },
-      "min": 101,
-      "max": 200
-    }
   },
   "67": {
     "all": [
@@ -510,9 +334,6 @@
         "flag": 252
       }
     ]
-  },
-  "72": {
-    "flag": 258
   },
   "73": {
     "all": [
@@ -662,27 +483,6 @@
       }
     ]
   },
-  "79": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 34
-          },
-          "min": 6000,
-          "max": 19999
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      }
-    ]
-  },
   "80": {
     "all": [
       {
@@ -720,29 +520,10 @@
         ]
       },
       {
-        "fields": {
-          "from": {
-            "id": 447
-          },
-          "through": {
-            "id": 448
-          }
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      }
-    ]
-  },
-  "81": {
-    "all": [
-      {
-        "flag": 2
+        "fields": [
+          447,
+          448
+        ]
       },
       {
         "range": {
@@ -788,76 +569,6 @@
       }
     ]
   },
-  "83": {
-    "all": [
-      {
-        "flag": 319
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 11
-          },
-          "through": {
-            "id": 15
-          }
-        }
-      }
-    ]
-  },
-  "84": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 58
-          },
-          "min": 11000,
-          "max": 11000
-        }
-      },
-      {
-        "flag": 27
-      }
-    ]
-  },
-  "85": {
-    "range": {
-      "value": {
-        "global_word": 58
-      },
-      "min": 11000,
-      "max": 11000
-    }
-  },
-  "87": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 210
-          },
-          "through": {
-            "id": 217
-          }
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      }
-    ]
-  },
   "88": {
     "all": [
       {
@@ -869,14 +580,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 210
-          },
-          "through": {
-            "id": 217
-          }
-        }
+        "fields": [
+          210,
+          217
+        ]
       },
       {
         "viewed": 87
@@ -920,52 +627,10 @@
         ]
       },
       {
-        "fields": {
-          "from": {
-            "id": 208
-          },
-          "through": {
-            "id": 217
-          }
-        }
-      }
-    ]
-  },
-  "92": {
-    "all": [
-      {
-        "fields": {
-          "from": {
-            "id": 198
-          },
-          "through": {
-            "id": 207
-          }
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 38
-          },
-          "max": 11000
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 30
-          },
-          "max": 1000
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 31
-          },
-          "max": 6000
-        }
+        "fields": [
+          208,
+          217
+        ]
       }
     ]
   },
@@ -1000,14 +665,6 @@
         }
       }
     ]
-  },
-  "94": {
-    "range": {
-      "value": {
-        "global_word": 40
-      },
-      "min": 6000
-    }
   },
   "95": {
     "all": [
@@ -1175,64 +832,11 @@
       }
     ]
   },
-  "102": {
-    "flag": 364
-  },
   "103": {
     "viewed": 818
   },
-  "600": {
-    "fields": {
-      "from": {
-        "id": 330
-      },
-      "through": {
-        "id": 346
-      }
-    }
-  },
-  "606": {
-    "fields": {
-      "from": {
-        "id": 192
-      },
-      "through": {
-        "id": 193
-      }
-    }
-  },
   "607": {
     "terrain": "desert"
-  },
-  "611": {
-    "fields": {
-      "from": {
-        "id": 267
-      },
-      "through": {
-        "id": 281
-      }
-    }
-  },
-  "613": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 267
-          },
-          "through": {
-            "id": 281
-          }
-        }
-      }
-    ]
   },
   "616": {
     "viewed": 607
@@ -1251,34 +855,6 @@
       "min": 1,
       "max": 1
     }
-  },
-  "622": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 0
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 218
-          },
-          "through": {
-            "id": 221
-          }
-        }
-      }
-    ]
   },
   "623": {
     "all": [
@@ -1301,21 +877,6 @@
             "global_word": 39
           },
           "max": 1999
-        }
-      }
-    ]
-  },
-  "624": {
-    "all": [
-      {
-        "flag": 256
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
         }
       }
     ]
@@ -1350,16 +911,6 @@
       }
     ]
   },
-  "630": {
-    "fields": {
-      "from": {
-        "id": 267
-      },
-      "through": {
-        "id": 281
-      }
-    }
-  },
   "634": {
     "viewed": 639
   },
@@ -1369,14 +920,10 @@
   "645": {
     "all": [
       {
-        "fields": {
-          "from": {
-            "id": 416
-          },
-          "through": {
-            "id": 418
-          }
-        }
+        "fields": [
+          416,
+          418
+        ]
       },
       {
         "viewed": 19
@@ -1387,16 +934,6 @@
     "range": {
       "value": "exploration_seconds",
       "min": 3600
-    }
-  },
-  "649": {
-    "fields": {
-      "from": {
-        "id": 376
-      },
-      "through": {
-        "id": 382
-      }
     }
   },
   "650": {
@@ -1428,11 +965,6 @@
       }
     ]
   },
-  "652": {
-    "not": {
-      "flag": 40
-    }
-  },
   "653": {
     "all": [
       {
@@ -1442,46 +974,6 @@
       },
       {
         "viewed": 652
-      }
-    ]
-  },
-  "655": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 511
-          },
-          "through": {
-            "id": 518
-          }
-        }
-      }
-    ]
-  },
-  "656": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 900
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 511
-          },
-          "through": {
-            "id": 518
-          }
-        }
       }
     ]
   },
@@ -1507,14 +999,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 412
-          },
-          "through": {
-            "id": 415
-          }
-        }
+        "fields": [
+          412,
+          415
+        ]
       },
       {
         "not": {
@@ -1522,47 +1010,6 @@
         }
       }
     ]
-  },
-  "669": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 12,
-          "max": 12
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 412
-          },
-          "through": {
-            "id": 415
-          }
-        }
-      }
-    ]
-  },
-  "670": {
-    "fields": {
-      "from": {
-        "id": 412
-      },
-      "through": {
-        "id": 415
-      }
-    }
-  },
-  "671": {
-    "fields": {
-      "from": {
-        "id": 412
-      },
-      "through": {
-        "id": 415
-      }
-    }
   },
   "672": {
     "all": [
@@ -1644,14 +1091,10 @@
   "682": {
     "all": [
       {
-        "fields": {
-          "from": {
-            "id": 475
-          },
-          "through": {
-            "id": 478
-          }
-        }
+        "fields": [
+          475,
+          478
+        ]
       },
       {
         "viewed": 27
@@ -1670,14 +1113,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 475
-          },
-          "through": {
-            "id": 478
-          }
-        }
+        "fields": [
+          475,
+          478
+        ]
       }
     ]
   },
@@ -1697,14 +1136,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 475
-          },
-          "through": {
-            "id": 478
-          }
-        }
+        "fields": [
+          475,
+          478
+        ]
       }
     ]
   },
@@ -1769,29 +1204,6 @@
   "700": {
     "viewed": 699
   },
-  "706": {
-    "flag": 27
-  },
-  "707": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 222
-          },
-          "through": {
-            "id": 232
-          }
-        }
-      }
-    ]
-  },
   "709": {
     "all": [
       {
@@ -1812,14 +1224,10 @@
     "all": [
       {
         "not": {
-          "fields": {
-            "from": {
-              "id": 11
-            },
-            "through": {
-              "id": 28
-            }
-          }
+          "fields": [
+            11,
+            28
+          ]
         }
       },
       {
@@ -1836,11 +1244,6 @@
       }
     ]
   },
-  "714": {
-    "not": {
-      "flag": 43
-    }
-  },
   "716": {
     "all": [
       {
@@ -1850,66 +1253,6 @@
         "item": 66
       }
     ]
-  },
-  "717": {
-    "fields": {
-      "from": {
-        "id": 500
-      },
-      "through": {
-        "id": 506
-      }
-    }
-  },
-  "718": {
-    "fields": {
-      "from": {
-        "id": 500
-      },
-      "through": {
-        "id": 506
-      }
-    }
-  },
-  "720": {
-    "fields": {
-      "from": {
-        "id": 153
-      },
-      "through": {
-        "id": 167
-      }
-    }
-  },
-  "721": {
-    "fields": {
-      "from": {
-        "id": 156
-      },
-      "through": {
-        "id": 158
-      }
-    }
-  },
-  "722": {
-    "fields": {
-      "from": {
-        "id": 166
-      },
-      "through": {
-        "id": 167
-      }
-    }
-  },
-  "723": {
-    "fields": {
-      "from": {
-        "id": 153
-      },
-      "through": {
-        "id": 167
-      }
-    }
   },
   "724": {
     "all": [
@@ -1936,19 +1279,12 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 310
-          },
-          "through": {
-            "id": 312
-          }
-        }
+        "fields": [
+          310,
+          312
+        ]
       }
     ]
-  },
-  "725": {
-    "flag": 1165
   },
   "726": {
     "all": [
@@ -2033,45 +1369,6 @@
       "max": 600000
     }
   },
-  "731": {
-    "flag": 682
-  },
-  "732": {
-    "flag": 684
-  },
-  "733": {
-    "flag": 683
-  },
-  "735": {
-    "fields": {
-      "from": {
-        "id": 168
-      },
-      "through": {
-        "id": 184
-      }
-    }
-  },
-  "736": {
-    "fields": {
-      "from": {
-        "id": 168
-      },
-      "through": {
-        "id": 184
-      }
-    }
-  },
-  "738": {
-    "fields": {
-      "from": {
-        "id": 168
-      },
-      "through": {
-        "id": 184
-      }
-    }
-  },
   "739": {
     "all": [
       {
@@ -2102,118 +1399,18 @@
   "742": {
     "any": [
       {
-        "fields": {
-          "from": {
-            "id": 282
-          },
-          "through": {
-            "id": 284
-          }
-        }
+        "fields": [
+          282,
+          284
+        ]
       },
       {
-        "fields": {
-          "from": {
-            "id": 291
-          },
-          "through": {
-            "id": 292
-          }
-        }
+        "fields": [
+          291,
+          292
+        ]
       }
     ]
-  },
-  "743": {
-    "fields": {
-      "from": {
-        "id": 479
-      },
-      "through": {
-        "id": 484
-      }
-    }
-  },
-  "744": {
-    "fields": {
-      "from": {
-        "id": 479
-      },
-      "through": {
-        "id": 484
-      }
-    }
-  },
-  "745": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 2,
-      "max": 2
-    }
-  },
-  "746": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 3,
-      "max": 3
-    }
-  },
-  "747": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 4,
-      "max": 4
-    }
-  },
-  "748": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 5,
-      "max": 5
-    }
-  },
-  "749": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 6,
-      "max": 6
-    }
-  },
-  "750": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 7,
-      "max": 7
-    }
-  },
-  "751": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 8,
-      "max": 8
-    }
-  },
-  "752": {
-    "range": {
-      "value": {
-        "global_word": 57
-      },
-      "min": 9,
-      "max": 9
-    }
   },
   "755": {
     "range": {
@@ -2227,81 +1424,15 @@
   "757": {
     "all": [
       {
-        "fields": {
-          "from": {
-            "id": 376
-          },
-          "through": {
-            "id": 382
-          }
-        }
+        "fields": [
+          376,
+          382
+        ]
       },
       {
         "viewed": 649
       }
     ]
-  },
-  "758": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 251
-          },
-          "through": {
-            "id": 266
-          }
-        }
-      }
-    ]
-  },
-  "759": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 11,
-          "max": 11
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 251
-          },
-          "through": {
-            "id": 266
-          }
-        }
-      }
-    ]
-  },
-  "760": {
-    "fields": {
-      "from": {
-        "id": 330
-      },
-      "through": {
-        "id": 346
-      }
-    }
-  },
-  "761": {
-    "not": {
-      "flag": 318
-    }
   },
   "763": {
     "all": [
@@ -2347,15 +1478,6 @@
       }
     ]
   },
-  "764": {
-    "range": {
-      "value": {
-        "global_word": 3
-      },
-      "min": 201,
-      "max": 300
-    }
-  },
   "765": {
     "all": [
       {
@@ -2383,22 +1505,6 @@
       }
     ]
   },
-  "766": {
-    "range": {
-      "value": {
-        "global_word": 3
-      },
-      "min": 301
-    }
-  },
-  "767": {
-    "range": {
-      "value": {
-        "global_word": 3
-      },
-      "min": 301
-    }
-  },
   "768": {
     "all": [
       {
@@ -2413,12 +1519,6 @@
         "item": 52
       }
     ]
-  },
-  "769": {
-    "range": {
-      "value": "exploration_seconds",
-      "min": 600
-    }
   },
   "770": {
     "all": [
@@ -2446,37 +1546,16 @@
       }
     ]
   },
-  "771": {
-    "all": [
-      {
-        "flag": 2
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 218
-          },
-          "through": {
-            "id": 221
-          }
-        }
-      }
-    ]
-  },
   "772": {
     "viewed": 690
   },
   "773": {
     "all": [
       {
-        "fields": {
-          "from": {
-            "id": 362
-          },
-          "through": {
-            "id": 369
-          }
-        }
+        "fields": [
+          362,
+          369
+        ]
       },
       {
         "all": [
@@ -2516,36 +1595,6 @@
       }
     ]
   },
-  "774": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 18,
-          "max": 18
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 900
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 519
-          },
-          "through": {
-            "id": 521
-          }
-        }
-      },
-      {
-        "flag": 335
-      }
-    ]
-  },
   "775": {
     "all": [
       {
@@ -2555,14 +1604,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 519
-          },
-          "through": {
-            "id": 521
-          }
-        }
+        "fields": [
+          519,
+          521
+        ]
       }
     ]
   },
@@ -2575,37 +1620,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 519
-          },
-          "through": {
-            "id": 521
-          }
-        }
-      }
-    ]
-  },
-  "777": {
-    "all": [
-      {
-        "flag": 370
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 519
-          },
-          "through": {
-            "id": 521
-          }
-        }
+        "fields": [
+          519,
+          521
+        ]
       }
     ]
   },
@@ -2664,27 +1682,6 @@
       }
     ]
   },
-  "783": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 31
-          },
-          "min": 1000,
-          "max": 4000
-        }
-      }
-    ]
-  },
   "784": {
     "any": [
       {
@@ -2703,26 +1700,6 @@
           },
           "min": 2000,
           "max": 2000
-        }
-      }
-    ]
-  },
-  "785": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 301
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 40
-          },
-          "min": 11000
         }
       }
     ]
@@ -2843,26 +1820,6 @@
       }
     ]
   },
-  "791": {
-    "all": [
-      {
-        "range": {
-          "value": {
-            "global_word": 30
-          },
-          "max": 6999
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 31
-          },
-          "max": 11999
-        }
-      }
-    ]
-  },
   "792": {
     "all": [
       {
@@ -2893,151 +1850,6 @@
       }
     ]
   },
-  "794": {
-    "fields": {
-      "from": {
-        "id": 201
-      },
-      "through": {
-        "id": 207
-      }
-    }
-  },
-  "795": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 7,
-          "max": 7
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 7
-          },
-          "through": {
-            "id": 10
-          }
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      }
-    ]
-  },
-  "796": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 7,
-          "max": 7
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 7
-          },
-          "through": {
-            "id": 10
-          }
-        }
-      },
-      {
-        "not": {
-          "flag": 201
-        }
-      }
-    ]
-  },
-  "797": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 508
-          },
-          "through": {
-            "id": 510
-          }
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      },
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 8,
-          "max": 8
-        }
-      }
-    ]
-  },
-  "798": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 508
-          },
-          "through": {
-            "id": 510
-          }
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      },
-      {
-        "not": {
-          "flag": 202
-        }
-      }
-    ]
-  },
   "799": {
     "all": [
       {
@@ -3050,14 +1862,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 208
-          },
-          "through": {
-            "id": 217
-          }
-        }
+        "fields": [
+          208,
+          217
+        ]
       },
       {
         "range": {
@@ -3065,159 +1873,6 @@
             "global_word": 40
           },
           "min": 1000
-        }
-      }
-    ]
-  },
-  "800": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 35
-          },
-          "min": 11000,
-          "max": 13599
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 363
-          },
-          "through": {
-            "id": 369
-          }
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 3
-          },
-          "max": 300
-        }
-      }
-    ]
-  },
-  "801": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 35
-          },
-          "min": 11000,
-          "max": 13599
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 363
-          },
-          "through": {
-            "id": 369
-          }
-        }
-      }
-    ]
-  },
-  "802": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 35
-          },
-          "min": 11000,
-          "max": 13599
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 363
-          },
-          "through": {
-            "id": 369
-          }
-        }
-      }
-    ]
-  },
-  "803": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 35
-          },
-          "min": 11000,
-          "max": 13599
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 363
-          },
-          "through": {
-            "id": 369
-          }
-        }
-      }
-    ]
-  },
-  "804": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "range": {
-          "value": {
-            "global_word": 35
-          },
-          "min": 11000,
-          "max": 13599
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 363
-          },
-          "through": {
-            "id": 369
-          }
         }
       }
     ]
@@ -3241,182 +1896,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 235
-          },
-          "through": {
-            "id": 237
-          }
-        }
-      }
-    ]
-  },
-  "808": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 235
-          },
-          "through": {
-            "id": 237
-          }
-        }
-      }
-    ]
-  },
-  "809": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 15,
-          "max": 15
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 235
-          },
-          "through": {
-            "id": 237
-          }
-        }
-      }
-    ]
-  },
-  "810": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 323
-          },
-          "through": {
-            "id": 325
-          }
-        }
-      }
-    ]
-  },
-  "811": {
-    "all": [
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 323
-          },
-          "through": {
-            "id": 325
-          }
-        }
-      }
-    ]
-  },
-  "812": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 16,
-          "max": 16
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 125
-          },
-          "through": {
-            "id": 127
-          }
-        }
-      }
-    ]
-  },
-  "813": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 19,
-          "max": 19
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 492
-          },
-          "through": {
-            "id": 499
-          }
-        }
-      }
-    ]
-  },
-  "814": {
-    "all": [
-      {
-        "range": {
-          "value": "ring_mode",
-          "min": 19,
-          "max": 19
-        }
-      },
-      {
-        "range": {
-          "value": "exploration_seconds",
-          "min": 600
-        }
-      },
-      {
-        "fields": {
-          "from": {
-            "id": 492
-          },
-          "through": {
-            "id": 499
-          }
-        }
+        "fields": [
+          235,
+          237
+        ]
       }
     ]
   },
@@ -3526,32 +2009,6 @@
   "820": {
     "viewed": 70
   },
-  "821": {
-    "flag": 1033
-  },
-  "822": {
-    "fields": {
-      "from": {
-        "id": 75
-      },
-      "through": {
-        "id": 78
-      }
-    }
-  },
-  "824": {
-    "fields": {
-      "from": {
-        "id": 511
-      },
-      "through": {
-        "id": 518
-      }
-    }
-  },
-  "825": {
-    "flag": 1023
-  },
   "826": {
     "all": [
       {
@@ -3579,34 +2036,22 @@
       {
         "any": [
           {
-            "fields": {
-              "from": {
-                "id": 485
-              },
-              "through": {
-                "id": 486
-              }
-            }
+            "fields": [
+              485,
+              486
+            ]
           },
           {
-            "fields": {
-              "from": {
-                "id": 81
-              },
-              "through": {
-                "id": 94
-              }
-            }
+            "fields": [
+              81,
+              94
+            ]
           },
           {
-            "fields": {
-              "from": {
-                "id": 353
-              },
-              "through": {
-                "id": 354
-              }
-            }
+            "fields": [
+              353,
+              354
+            ]
           }
         ]
       }
@@ -3669,14 +2114,10 @@
         }
       },
       {
-        "fields": {
-          "from": {
-            "id": 519
-          },
-          "through": {
-            "id": 521
-          }
-        }
+        "fields": [
+          519,
+          521
+        ]
       }
     ]
   },
@@ -3692,9 +2133,6 @@
         "flag": 251
       }
     ]
-  },
-  "835": {
-    "flag": 4
   },
   "836": {
     "flag": 6
