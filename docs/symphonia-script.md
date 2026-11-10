@@ -1,9 +1,8 @@
 # SymphoniaScript
 
-SymphoniaScript runs original event bytecode and readable authored scripts against
-ordinary Rust game services. Authored source compiles to an immutable program;
-both execution profiles use the existing VM suspension/completion mechanism.
-Scene setup supplies asset mappings; presentation consumes the resulting state.
+SymphoniaScript runs imported events and authored scripts against Rust game
+services. Both use the same VM to suspend and resume execution. Scene setup
+supplies asset mappings and presentation consumes the resulting state.
 
 ## Crate boundaries
 
@@ -15,10 +14,8 @@ Scene setup supplies asset mappings; presentation consumes the resulting state.
 | `symphonia-script-tools` | Source discovery, immutable preparation cache and authoring commands |
 | `resonance-events` | Native service implementations, verified signatures, event scheduling, actor/camera/dialogue/effect state |
 
-The VM does not depend on game objects, scene IDs, Bevy or the native metadata
-catalog. Shims operate on high-level state, without CPU, native-pointer or GX
-emulation. The presentation adapter applies that state to meshes, animations,
-cameras, dialogue, audio and effects.
+The VM works independently of game objects, scene IDs and Bevy. The presentation
+adapter applies changes to meshes, animations, cameras, dialogue, audio and effects.
 
 ## Readable source
 
@@ -192,7 +189,7 @@ The host owns the view and validates lifetime, nonnegative counts and indices;
 stale views and out-of-range accesses fault rather than skipping elements. A view
 can remain in locals across waits when its host permits that lifetime. This adds
 no VM collection allocation, indexing or mutation API. Explicit count/get calls
-remain useful when a script needs original roster slot indices or a fresh roster
+remain useful when a script needs roster slot indices or a fresh roster
 on each update.
 
 ### Message templates
@@ -329,7 +326,7 @@ and saves are unavailable while it is queued or active.
 
 Field preparation rereads bindings and sources, including field revisits and
 save restores. Unchanged programs reuse the compiler cache; active tasks retain
-their original immutable generation. Compilation or missing-glyph errors block
+their current immutable generation. Compilation or missing-glyph errors block
 the replacement rather than falling back to old scripts. Message literals and
 typed substitutions are checked against the field's prepared font. Substitution
 checks cover item/character labels, the supported rename alphabet, and signed
@@ -404,7 +401,7 @@ invalid required modules fail preparation without an embedded runtime fallback.
 The development `--scripts` option selects a field-entry project; use ordinary
 content mods to override shared or model script files.
 
-## Legacy native registration
+## Scenario service registration
 
 `NativeCall` is a `#[repr(u8)]` enum covering the 233 catalogued native calls.
 Discriminants are their bytecode IDs. `TryFrom<u8>` checks conversion;
@@ -412,8 +409,9 @@ Discriminants are their bytecode IDs. `TryFrom<u8>` checks conversion;
 Calls with unresolved semantics retain `UnknownXX` names instead of guessed
 behavior. An enum variant does not grant a script access to a handler.
 
-The supported ABI is declared once in
-[`native/bindings.rs`](../crates/resonance-events/src/native/bindings.rs):
+The following examples show how
+[`native/bindings.rs`](../crates/resonance-events/src/native/bindings.rs)
+declares service signatures.
 
 ```rust
 SetActorPosition(4) -> () = dispatch;
@@ -431,86 +429,168 @@ and function pointer. The game-specific declaration converts enum IDs to bytes
 at this boundary. Registration needs no allocation or runtime initialization;
 duplicate IDs and signatures larger than the argument stack fail at compile
 time. Host state can borrow the active world, resources and instance registers.
-An empty host table is used to evaluate dialogue expressions without native
-capabilities.
+Pure expressions can use an empty host table; event dialogue expressions use
+the registered event services.
 
-When a native instruction executes, the VM looks up its binding before touching
-the argument stack. It passes only that signature's argument tail to the handler,
-preserving outer arguments during nested calls. Unregistered calls fail with the
-instruction address and bytecode ID. Handler errors additionally include the
-semantic call name and arguments.
+The VM checks each binding before passing the handler its arguments. Nested
+calls leave outer arguments intact. Handler errors include the call name and
+arguments.
 
-To implement another service:
+To add a service, keep its `NativeCall` discriminant, implement the handler
+using game state and register the signature in `native/bindings.rs`. Test both
+the resulting state and completion behavior.
 
-1. Use its existing `NativeCall` variant, giving an unresolved ID a semantic name
-   once its behavior is understood. Keep the discriminant unchanged.
-2. Implement the shim using game state and add its verified signature/handler to
-   `native/bindings.rs`. Inspection metadata (`NativeProcedure`) does not supply
-   default runtime implementations or return values.
-3. Test the resulting state and completion behavior. Validate original events
-   with the local assets and oracle fixtures that exercise the service.
-
-## Legacy execution and shared completion
-
-The VM checks the 64-value, 64-argument and 16-call limits, memory ranges, access
-widths and instruction targets. Arithmetic preserves the bytecode's 32-bit
-integer and shift semantics. Invalid operations, unsupported calls and exhausted
-instruction budgets are errors. Halt and failure are terminal.
+## Execution and shared completion
 
 Handlers return `NativeResult::Continue(value)` or `NativeResult::Suspend`.
 Immediate and deferred return values must match the registered signature.
 A suspended call must be completed exactly once before execution resumes.
-The scheduler supplies the corresponding wait condition: time, movement,
-animation, dialogue, choice, movie, voice or field handoff.
+The scheduler waits for the relevant timer, movement, animation, dialogue,
+choice, movie, voice or field handoff.
 
 The scheduler uses stable slot order, a 32-instance limit, 8,192 instructions
 per resume and 32,768 per update. Instances share script memory, while coordinate
 registers and VM stacks remain local to each instance. Resource/event handles are
 Rust IDs. Scene readiness gates script execution while dependencies are prepared.
 
-## Editing original scenarios
+<a name="editing-original-scenarios"></a>
 
-The `scenario` authoring commands expose the existing lossless assembler and
-disassembler:
+## Editing scenarios
 
-```sh
-cargo run -p symphonia-script-tools -- scenario disassemble scenario.ssb scenario.ssasm
-cargo run -p symphonia-script-tools -- scenario assemble scenario.ssasm edited.ssb
+Cooking publishes field, world, battle and skit programs as `.sym` source.
+Preparation compiles the selected source against the cooked `scripts/std/*.sym`
+definitions. Compilation errors block activation. New preparations pick up edits.
+Active tasks keep their existing compiled programs.
+
+Use `script scenario;` when editing these programs.
+
+```rust
+script scenario;
+use std::story;
+use std::characters;
+use std::items;
+
+events {
+    entry entry;
+    auxiliary auxiliary;
+}
+
+pub task entry() {
+    if (native::test_event_bit(bit: story::StoryFlag::ManualMovementLearned)) {
+        eval native::change_item_count(item_id: items::ItemId::MemoryGem, amount: 1);
+    }
+    eval native::remove_party_member(character_id: characters::CharacterId::Lloyd);
+    end;
+}
+
+auxiliary:
+data { hex("0000"); }
 ```
 
-The output assembly uses `.scenario`, `.code_base`, labels, instruction mnemonics,
-and `.word`/`.byte` directives. Semicolon comments show original offsets, encoded
-words, and event registry entries. Known instructions include `push.s8`,
-`push.s16`, `push.s32`, `load.s32`, `arg`, `proc`, `calc`, `jump`, `call`,
-`branch_false`, `ret` and `end`. Integer operands accept the shown hexadecimal or
-decimal notation. `proc` addresses the original native procedure table; it does
-not call an authored `.sym` function.
+The decompiler generates expressions, assignments, named arguments, `if` and
+`while` blocks. It uses labels, `goto`, `call`, `return` and `end` for other
+control flow. A `task` names an entry point without introducing local variables
+or an implicit return.
 
-Disassembly checks that reassembly preserves every input byte before writing the
-listing. Unknown or noncanonical words and unused data remain explicit raw
-directives. Diagnostics accompany the output; disassembly is also useful for
-inspecting data that is not an executable VM program. Assembly checks the result
-using the runtime `Program` admission rules before replacing the destination.
-Malformed assembly or invalid reachable instructions leave an existing output
-untouched. Writes use a temporary file in the destination directory and an atomic
-replacement. Inputs are bounded to 4 MiB of bytecode or 64 MiB of assembly.
+Declare entry points in `events`. Each `on` line associates an event kind and
+key with a task.
 
-Branch labels are absolute word PCs relative to `code_base`. They adjust when
-instructions move. The serialized header and registry overlay remain raw words:
-their entry PCs, counts, code base and auxiliary offset do not automatically
-follow labels. Auxiliary tables may also contain layout-dependent values. Keep
-those values consistent when adding or removing instructions. This preserves
-overlapping native layouts instead of inventing a high-level reconstruction.
-The assembly is a lossless editing tool, not a promise that every layout change
-preserves game behavior.
+```rust
+events {
+    entry entry;
+    auxiliary auxiliary;
+    on scenario::EventKind::Spawned(2100) => spawned_2100;
+    on scenario::EventKind::Region(2000) => region_2000;
+    on scenario::EventKind::Region(2000) => region_2000_r2;
+}
+```
 
-Keep working `.ssasm` files outside the cooked library. The scenario path selected
-by the current resource document is the authoritative installed `.ssb`; the game
-does not select between source and binary versions. Publish an edited binary at
-that path in a mod directory and restart Resonance. Dialogue remains editable in
-the owning `messages.json`. Neither editing path requires cooker hashes or a new
-dependency inventory. Gameplay changes do not invalidate saves; restored games
-use the current scripts.
+Import `std::scenario` for the named event kinds. Keys can also use imported
+constants, for example `characters::CharacterId::Lloyd` for an actor interaction.
+Every scenario needs an `entry`. Omit `auxiliary` when the resource has no
+auxiliary table. Lookup selects the first matching record, so keep duplicate
+keys in order. Place the `events` block before resource data.
+
+Use generated constants for persistent globals such as
+`globals[story::GlobalId::Story]`. Use the stage names for the
+selected global when available.
+Fields, world events, battles and skits can give different meanings to the same
+numeric value. Scene-local actors and loaded handles keep their local values.
+
+Use `eval expression;` to finish an expression. A standalone native call can
+leave its result on the operand stack. Native calls can also appear inside
+other calls and arithmetic. Use `flags(Enum::First, Enum::Second)` to combine
+constant masks at compile time.
+
+### Scenario messages
+
+Use labels to refer to text in auxiliary tables. The compiler updates declared
+references when edits change the text length.
+
+```rust
+auxiliary:
+data {
+    relative32(greeting, auxiliary);
+    relative32(bone_name, auxiliary);
+}
+greeting:
+data { sjis("Welcome, Lloyd.\n"); byte(0); }
+bone_name:
+data { sjis("Bone_atama"); byte(0); }
+```
+
+`sjis` encodes its quoted UTF-8 source as Shift-JIS bytes, without appending a
+terminator. Text that cannot be represented is a compile error. Ordinary quote,
+backslash and newline escapes work as they do elsewhere in `.sym` files.
+
+Use `message_control` for substitutions and embedded calculations. This
+example uses `std::scenario` and `std::items`.
+
+```rust
+data {
+    sjis("Found ");
+    message_control(scenario::MessageControl::ItemName, items::ItemId::AppleGel);
+    sjis("!");
+    byte(0);
+}
+```
+
+Keep explicit terminators and formatting controls. Unrecognized data stays
+in `data` blocks, including text that cannot round-trip through Shift-JIS.
+
+### Scenario tools
+
+Use the following commands to inspect a compiled scenario and export an edit.
+
+```sh
+cargo run -p resonance-script -- scenario decompile scenario.ssb scenario.sym --assets local/cooked
+cargo run -p resonance-script -- scenario compile scenario.sym edited.ssb --assets local/cooked
+```
+
+Without `--assets`, these commands generate the standard definitions from Rust.
+With it, they use the specified library's actual `.sym` definitions. Use the same
+current cooked library for both commands so edited aliases stay consistent.
+
+Decompilation verifies that compiling the generated source reproduces every
+input byte. Compilation checks the VM program and writes the file atomically,
+leaving existing output intact on failure. Use `scenario disassemble` and
+`scenario assemble` for lower-level `.ssasm` inspection.
+
+For a collection of cooked scenario binaries, run the corpus example to
+generate sources, standard definitions and per-file verification reports.
+
+```sh
+cargo run -p symphonia-script-tools --example decompile_corpus -- local/all-assets local/readable-scripts
+```
+
+Check `verification.tsv` for each script's round-trip result and
+`identifiers.tsv` for symbolic and unresolved values. With these reports and
+your local assets, use `tools/scenario_identity_context.py` to inspect flag
+usage. Add `--all-uses` to include reads and clears.
+
+```sh
+python3 tools/scenario_identity_context.py 553
+```
 
 ## Verification
 
@@ -519,12 +599,7 @@ cargo test -p symphonia-script -p symphonia-script-compiler -p symphonia-script-
 cargo test -p resonance-game --test classroom_script --test new_game_setup -- --ignored
 ```
 
-The second command needs locally cooked assets; `RESONANCE_TEST_ASSETS` selects
-another cooked directory. These tests open no audio or graphics devices. Tests
-cover enum/catalog agreement, registered signatures, duplicate registration,
-borrowed host state, nested arguments, immediate/deferred results, unsupported
-calls, stack/memory limits and the original classroom/setup events. Bytecode
-`.ssb` files retain the original VM instruction encoding. Preparation reads the
-current selected bytes and checks the program structure; there is no comparison
-against a mandatory cooker-recorded hash. Derived identities track gameplay for
-save admission and internal cache reuse.
+The second command requires locally cooked assets. Set `RESONANCE_TEST_ASSETS`
+to select a different directory. The tests exercise service registration,
+nested arguments, immediate and deferred results, VM limits, and classroom and
+new-game events without opening audio or graphics devices.
