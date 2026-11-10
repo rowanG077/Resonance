@@ -87,13 +87,23 @@ impl NativeHost<'_> {
                 return Ok(NativeResult::Continue(None));
             }
             (DialogueClosed | DialogueReady, _) => {
-                let Some(dialogue) = self.world.dialogue.get(&(value as u8)) else {
-                    return self.yield_update();
-                };
-                if command == DialogueClosed {
-                    Wait::Complete(dialogue.operation.clone())
+                require(value >= 0, "negative dialogue wait slot")?;
+                // Compare the full signed selector. Values of 3 or more target the
+                // main window. Recheck its status each tick in case another script
+                // replaced the window while this caller waited.
+                let slot = if value < i32::from(crate::dialogue::DIALOGUE_SLOTS) {
+                    value as u8
                 } else {
-                    Wait::Ready(dialogue.operation.clone())
+                    0
+                };
+                Wait::Dialogue {
+                    slot,
+                    ready: command == DialogueReady,
+                    operation: self
+                        .world
+                        .dialogue
+                        .get(&slot)
+                        .map(|window| window.operation.clone()),
                 }
             }
             (ActorMotion | ActorExit, true) => return self.yield_update(),
