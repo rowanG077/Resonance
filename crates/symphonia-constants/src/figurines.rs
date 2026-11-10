@@ -290,3 +290,9 @@ ids! {
         BushBaby = 287 => "bush-baby-0287",
     }
 }
+
+// Each operation returns whether the figurine was already owned.
+// The party can own at most one of each figurine.
+ids! { pub enum FigurineOperation: u8 {
+    SetOwned = 0, ClearOwned = 1, QueryOwned = 2,
+} }

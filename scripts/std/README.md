@@ -19,6 +19,9 @@ use std::music::MusicId;
 
 Modules cover characters, fields, music, items, monsters, figurines, world
 landmarks, travel, story flags, globals, quest milestones and shared sound cues.
+They also cover techniques, recipes, packed titles, EX skills, skits, portraits,
+shared field model/motion resources and original scenario ABI selectors. These
+catalogs supply the importer's initial asset names as well as script symbols.
 Field IDs and world landmark IDs are separate types. Track IDs and music bank
 IDs are separate types. Unidentified flags do not need thousands of placeholder
 constants: scripts can still use a raw number or declare their own constant.

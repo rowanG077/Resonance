@@ -17,6 +17,10 @@ ids! {
         RingPrepare = 31 => "ring-prepare",
         RingFire = 32 => "ring-fire",
         MenuOpen = 33 => "menu-open",
+        // Plays for item and technique awards, exchanges and Lloyd's Eternal Swordsman title.
+        AcquisitionFanfare = 36 => "cue-0036",
+        // Cue 37 accompanies title awards, recipes and pass-code notices.
+        LearningFanfare = 37 => "cue-0037",
         Page = 38 => "page",
         RingElectric = 41 => "ring-electric",
         RingLightning = 42 => "ring-lightning",
@@ -26,10 +30,16 @@ ids! {
         SilentPlaceholder0067 = 67 => "silent-placeholder-0067",
         SilentPlaceholder0068 = 68 => "silent-placeholder-0068",
         SilentPlaceholder0070 = 70 => "silent-placeholder-0070",
+        /// Body impacts in falls, collisions, comic reprimands and combat scenes.
+        /// Movement and damage are controlled separately.
+        BodyImpact = 71 => "cue-0071",
         SilentPlaceholder0074 = 74 => "silent-placeholder-0074",
         SilentPlaceholder0075 = 75 => "silent-placeholder-0075",
         SilentPlaceholder0078 = 78 => "silent-placeholder-0078",
         SilentPlaceholder0079 = 79 => "silent-placeholder-0079",
+        /// Fanfare for party joins, rewards and recipe notices. Also plays
+        /// when clearing plants in Gaoracchia.
+        SuccessFanfare = 80 => "cue-0080",
         SilentPlaceholder0083 = 83 => "silent-placeholder-0083",
         SilentPlaceholder0086 = 86 => "silent-placeholder-0086",
         RingWind = 87 => "ring-wind",
@@ -54,16 +64,47 @@ ids! {
         SilentPlaceholder0149 = 149 => "silent-placeholder-0149",
         SilentPlaceholder0150 = 150 => "silent-placeholder-0150",
         SilentPlaceholder0151 = 151 => "silent-placeholder-0151",
+        /// Door knocks in Flanoir's visitor scenes and Heimdall's
+        /// overnight conversations.
+        DoorKnock = 156 => "cue-0156",
         SilentPlaceholder0159 = 159 => "silent-placeholder-0159",
         SilentPlaceholder0161 = 161 => "silent-placeholder-0161",
         SilentPlaceholder0162 = 162 => "silent-placeholder-0162",
         SilentPlaceholder0163 = 163 => "silent-placeholder-0163",
+        /// Follows the small fish along its route in Ymir Forest.
+        YmirFishMovement = 175 => "cue-0175",
+        /// Low rumble for tremors, moving scenery, mechanisms and statues.
+        /// Camera shake and controller vibration are separate effects.
+        LowRumble = 181 => "cue-0181",
         RingLightningVariant0186 = 186 => "ring-lightning-variant-0186",
+        /// Electrical discharge during rod activation, the shock scene
+        /// and alternating flashes in the Lightning Temple.
+        ElectricalDischarge = 187 => "cue-0187",
+        // Machines and consoles use a variation of the radar ring sound.
+        ElectronicBeep = 189 => "cue-0189",
         RingShatter = 191 => "ring-shatter",
         RingBombBlastPart1Variant0193 = 193 => "ring-bomb-blast-part-1-variant-0193",
         RingBombBlast = 194 => "ring-bomb-blast",
+        /// Weapon draw or ready sound. Also plays during attacks and
+        /// Vidarr's rescue scene. Equipment changes happen separately.
+        WeaponReady = 195 => "cue-0195",
+        /// Accompanies the earthquake and floor collapse in the Earth Temple,
+        /// including Gnomelette 3's fall.
+        StoneFloorCollapse = 210 => "cue-0210",
         SilentPlaceholder0225 = 225 => "silent-placeholder-0225",
         RingDarkness = 236 => "ring-darkness",
+        MechanicalSlide = 239 => "cue-0239",
+        /// Signal for switches, mechanisms and puzzle reactions. It also
+        /// plays in cutscenes independently of puzzle progress.
+        MechanismSignal = 246 => "cue-0246",
+        /// Higher-pitched machinery sound used for arriving lifts, other
+        /// transport and the Tower of Salvation cutscene.
+        MachineryMotionVariant0248 = 248 => "cue-0248",
+        /// Accompanies moving lifts, platforms, conveyors and other mechanisms.
+        MachineryMotion = 251 => "cue-0251",
+        /// Separately configurable variant of the machinery sound used for
+        /// Altamira transport and pushing blocks in the Tethe'alla Base.
+        MachineryMotionVariant0252 = 252 => "cue-0252",
         SilentPlaceholder0260 = 260 => "silent-placeholder-0260",
         RingManaVariant0262 = 262 => "ring-mana-variant-0262",
         RingRadar = 263 => "ring-radar",
@@ -71,8 +112,22 @@ ids! {
         RingManaVariant0271 = 271 => "ring-mana-variant-0271",
         RingEarthquake = 272 => "ring-earthquake",
         RingEarthquakePart4Variant0273 = 273 => "ring-earthquake-part-4-variant-0273",
+        /// Plays during magical appearances and disappearances. Scripts
+        /// control visibility and movement separately.
+        MagicalFade = 275 => "cue-0275",
+        /// Jump and launch sound. Also plays when Colette stumbles in Ozette.
+        JumpTakeoff = 282 => "cue-0282",
+        /// Landing impact, also used for impacts in cutscenes.
+        LandingImpact = 283 => "cue-0283",
         RingShrink = 287 => "ring-shrink",
         RingBubble = 289 => "ring-bubble",
+        /// Alarm for ranch and base warnings, lock notices and gate controls
+        /// at the Tower of Salvation.
+        AlarmSignal = 299 => "cue-0299",
+        // Played three times before Altamira's elevator departure.
+        ElevatorDepartureBeep = 306 => "cue-0306",
+        // Shared by ring mode changes and returns to normal.
+        RingModeChange = 320 => "cue-0320",
         RingBombDebris = 330 => "ring-bomb-debris",
         SilentPlaceholder0340 = 340 => "silent-placeholder-0340",
         SilentPlaceholder0341 = 341 => "silent-placeholder-0341",
@@ -90,11 +145,20 @@ ids! {
         SilentPlaceholder0361 = 361 => "silent-placeholder-0361",
         SilentPlaceholder0363 = 363 => "silent-placeholder-0363",
         SilentPlaceholder0364 = 364 => "silent-placeholder-0364",
+        /// Plays with rising orbs when approaching a teleport pad, before
+        /// the party uses the pad.
+        TeleportPadActivation = 366 => "cue-0366",
+        /// Teleport departure sound. Also plays when puzzle blocks rise
+        /// and shrink away in Derris-Kharlan.
+        TeleportDissolve = 367 => "cue-0367",
         RingLightningVariant0368 = 368 => "ring-lightning-variant-0368",
         SilentPlaceholder0369 = 369 => "silent-placeholder-0369",
         SilentPlaceholder0370 = 370 => "silent-placeholder-0370",
         SilentPlaceholder0371 = 371 => "silent-placeholder-0371",
         SilentPlaceholder0372 = 372 => "silent-placeholder-0372",
+        /// Plays just before the smoke appears when the Wonder Chef arrives
+        /// or departs. Recipe and ingredient rewards are separate.
+        WonderChefPoof = 373 => "cue-0373",
         SilentPlaceholder0374 = 374 => "silent-placeholder-0374",
         SilentPlaceholder0375 = 375 => "silent-placeholder-0375",
         SilentPlaceholder0376 = 376 => "silent-placeholder-0376",
@@ -104,6 +168,21 @@ ids! {
         SilentPlaceholder0380 = 380 => "silent-placeholder-0380",
         SilentPlaceholder0381 = 381 => "silent-placeholder-0381",
         SilentPlaceholder0382 = 382 => "silent-placeholder-0382",
+        /// Looping fire ambience for Balacruf torches, Thoda, Niflheim,
+        /// hearths, burning Iselia and the Tower of Salvation.
+        FireAmbience = 384 => "cue-0384",
+        /// Surf at the shore and during the Izoold boat departure.
+        /// Also used in Kuchinawa's Mizuho scene.
+        SurfAmbience = 385 => "cue-0385",
+        /// Flowing water beside rivers and streams. The two panned voices
+        /// start at different times.
+        FlowingWaterAmbience = 386 => "cue-0386",
+        /// Sustained waterfall sound with vibrato at Toize and Latheon.
+        /// Also used in forests, hot springs, boat scenes and Mizuho.
+        WaterfallAmbience = 394 => "cue-0394",
+        /// Sustained drive sound for Asgard Ranch machinery, the Toize Mine
+        /// lift route and moving mechanisms at the Tower of Salvation.
+        MachineryDrive = 405 => "cue-0405",
         RingSplash = 414 => "ring-splash",
         SilentPlaceholder0417 = 417 => "silent-placeholder-0417",
         SilentPlaceholder0418 = 418 => "silent-placeholder-0418",
@@ -116,6 +195,20 @@ ids! {
         SilentPlaceholder0450 = 450 => "silent-placeholder-0450",
         SilentPlaceholder0453 = 453 => "silent-placeholder-0453",
         SilentPlaceholder0454 = 454 => "silent-placeholder-0454",
+        /// Pink flower call before the boar appears in Ymir Forest.
+        YmirBoarCall = 456 => "cue-0456",
+        /// Blue flower call before the small fish moves in Ymir Forest.
+        YmirFishCall = 457 => "cue-0457",
+        /// Follows the charging boar in Ymir Forest.
+        YmirBoarMovement = 458 => "cue-0458",
+        /// Plays with the impact sound and camera shake when the boar hits its target.
+        YmirBoarImpact = 459 => "cue-0459",
+        /// White flower call for bird transport in Ymir Forest.
+        YmirBirdCall = 460 => "cue-0460",
+        /// Default Ymir animal call, used by the introduction, unselected-target
+        /// branches and fish/bird branches before their progress thresholds.
+        /// Program 667 reuses sample 309 with different processing from cue 457.
+        YmirDefaultAnimalCall = 461 => "cue-0461",
         SilentPlaceholder0467 = 467 => "silent-placeholder-0467",
         SilentPlaceholder0468 = 468 => "silent-placeholder-0468",
         SilentPlaceholder0476 = 476 => "silent-placeholder-0476",

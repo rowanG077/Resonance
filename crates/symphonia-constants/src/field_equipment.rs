@@ -20,3 +20,9 @@ ids! {
         KratosShield = 131358 => "props/model-131315/alternate",
     }
 }
+
+// Scripts place both accessories before the arm slot, which holds a shield,
+// gauntlet or bracelet.
+ids! { pub enum EquipmentSlot: u8 {
+    Weapon = 0, Body = 1, Head = 2, Accessory1 = 3, Accessory2 = 4, Arm = 5,
+} }

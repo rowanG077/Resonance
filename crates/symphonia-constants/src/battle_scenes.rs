@@ -1,6 +1,17 @@
 //! Stored spell and skill sequences.
 //! Publication names are independent of localized battle captions.
 
+// Battle camera commands start at 2. Commands 0 and 1 serve other purposes.
+ids! { pub enum BattleCameraCommand: u8 {
+    SetPose = 2, MoveTo = 3, MoveBy = 4, PitchTo = 5, PitchBy = 6,
+    HeadingTo = 7, HeadingBy = 8, MoveInHeading = 9, SetFovTenths = 10,
+} }
+// Control preferences follow one-based formation slots. An invalid slot
+// reads the first slot's preference without changing it.
+ids! { pub enum BattleControlSlot: u8 { Slot1 = 1, Slot2 = 2, Slot3 = 3, Slot4 = 4 } }
+// The new game menu offers Manual, Semi-Auto and Auto.
+ids! { pub enum BattleControlMode: i32 { Query = -1, Manual = 0, SemiAuto = 1, Auto = 2 } }
+
 ids! {
     pub enum BattleSceneId: u16 {
         Spread = 201 => "spread-0201",
