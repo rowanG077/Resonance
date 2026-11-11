@@ -6,26 +6,27 @@ use crate::cook::{
 use anyhow::{Result, ensure};
 use serde::Serialize;
 
-#[derive(Clone, Copy, Serialize)]
-pub struct Key {
-    pub object: u16,
-    pub transpose: i8,
-    /// Values 0..127 offset the incoming pan by -64..63; bit 7 selects surround.
-    pub pan: u8,
-    pub priority_delta: i16,
-    pub reserved: u16,
+read::records! {
+    #[derive(Clone, Copy, Serialize)]
+    pub struct Key {
+        object: u16 = 0, transpose: i8 = 2,
+        /// Values 0..127 offset the incoming pan by -64..63; bit 7 selects surround.
+        pan: u8 = 3, priority_delta: i16 = 4, reserved: u16 = 6,
+    }
+
+    #[derive(Clone, Copy, Serialize)]
+    pub struct LayerEntry {
+        object: u16 = 0, minimum_key: u8 = 2, maximum_key: u8 = 3, transpose: i8 = 4,
+        /// Multiplies incoming velocity and divides by 127.
+        velocity_scale: u8 = 5,
+        /// Accumulates across matching layers, in their authored order.
+        priority_delta: i16 = 6, pan: u8 = 8, reserved: [u8; 3] = 9,
+    }
 }
 
 pub fn key(bytes: &[u8], index: u8) -> Result<Key> {
     ensure!(bytes.len() == 128 * 8, "invalid keymap length");
-    let entry = read::slice(bytes, usize::from(index) * 8, 8)?;
-    Ok(Key {
-        object: read::u16(entry, 0)?,
-        transpose: entry[2] as i8,
-        pan: entry[3],
-        priority_delta: read::u16(entry, 4)? as i16,
-        reserved: read::u16(entry, 6)?,
-    })
+    Key::read(read::slice(bytes, usize::from(index) * 8, 8)?)
 }
 
 #[derive(Serialize)]
@@ -45,35 +46,10 @@ pub fn keymap(bank: &Bank<'_>, id: u16) -> Result<Keymap> {
     })
 }
 
-#[derive(Clone, Copy, Serialize)]
-pub struct LayerEntry {
-    pub object: u16,
-    pub minimum_key: u8,
-    pub maximum_key: u8,
-    pub transpose: i8,
-    /// Multiplies incoming velocity and divides by 127.
-    pub velocity_scale: u8,
-    /// Accumulates across matching layers, in their authored order.
-    pub priority_delta: i16,
-    pub pan: u8,
-    pub reserved: [u8; 3],
-}
-
 pub fn layer_entries(bytes: &[u8]) -> Result<impl Iterator<Item = Result<LayerEntry>> + '_> {
     let count = usize::from(read::u16(bytes, 2)?);
     ensure!(bytes.len() == 4 + count * 12, "invalid layer length");
-    Ok(bytes[4..].as_chunks::<12>().0.iter().map(|entry| {
-        Ok(LayerEntry {
-            object: read::u16(entry, 0)?,
-            minimum_key: entry[2],
-            maximum_key: entry[3],
-            transpose: entry[4] as i8,
-            velocity_scale: entry[5],
-            priority_delta: read::u16(entry, 6)? as i16,
-            pan: entry[8],
-            reserved: entry[9..12].try_into()?,
-        })
-    }))
+    Ok(bytes[4..].chunks_exact(12).map(LayerEntry::read))
 }
 
 #[derive(Serialize)]

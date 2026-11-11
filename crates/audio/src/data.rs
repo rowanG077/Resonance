@@ -15,41 +15,23 @@ pub(crate) fn is_u8<const VALUE: u8>(value: &u8) -> bool {
     *value == VALUE
 }
 
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Variable {
-    Local(u8),
-    Global(u8),
-    Controller(Controller),
+// Instrument operands use the same external tag convention in editable assets.
+macro_rules! operands {
+    ($($name:ident { $($member:tt)* })*) => {$(
+        #[cfg_attr(test, derive(PartialEq))]
+        #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($member)* }
+    )*};
 }
-
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Controller {
-    Paired(u8),
-    PitchBend,
-    Surround,
-    Lfo,
-}
-
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Operand {
-    Variable(Variable),
-    Constant(i16),
-}
-
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Arithmetic {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
+operands! {
+    Variable { Local(u8), Global(u8), Controller(Controller) }
+    Controller { Paired(u8), PitchBend, Surround, Lfo }
+    Operand { Variable(Variable), Constant(i16) }
+    Arithmetic { Add, Subtract, Multiply, Divide }
+    Comparison { Equal, Less }
+    PanAxis { Pan, Surround }
+    MessageTarget { Handle(Variable), Macro(u16) }
 }
 
 impl Arithmetic {
@@ -63,14 +45,6 @@ impl Arithmetic {
         }
         .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
     }
-}
-
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Comparison {
-    Equal,
-    Less,
 }
 
 #[derive(
@@ -109,14 +83,6 @@ pub enum Interpolation {
     Direct,
 }
 
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PanAxis {
-    Pan,
-    Surround,
-}
-
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]
@@ -148,6 +114,19 @@ pub enum TremoloInput {
     Midpoint,
     Zero,
     Lfo,
+}
+
+/// Pitch and selector amounts give the fractional part the sign of the whole.
+pub(crate) fn signed_fraction(whole: i32, fraction: i32) -> i32 {
+    if whole < 0 {
+        whole - fraction
+    } else {
+        whole + fraction
+    }
+}
+
+pub(crate) fn pitch_depth(semitones: i8, cents: i8) -> i16 {
+    signed_fraction(i32::from(semitones) * 256, i32::from(cents) * 256 / 100) as i16
 }
 
 impl ControlTarget {
@@ -183,41 +162,63 @@ impl VolumeCurve {
     }
 }
 
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageTarget {
-    Handle(Variable),
-    Macro(u16),
+// One definition drives import, serialization, validation and playback. Cooked
+// commands keep public named fields and their serialized order. A field marked
+// `= default` may be omitted and is skipped when writing its default value. The transient operation owns
+// its operands during import; playback borrows large curves from the score.
+macro_rules! commands {
+    (borrow $curve:ident; $(
+        $(#[$meta:meta])* $variant:ident $({
+            $($(#[$attr:meta])* $field:ident: $ty:ty $(as $mode:ident)? $(= $default:ident)?),+ $(,)?
+        })?,
+    )*) => {
+        #[cfg_attr(test, derive(PartialEq))]
+        #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        #[serde(tag = "operation", rename_all = "snake_case")]
+        pub enum Command {
+            $($(#[$meta])* $variant $({
+                $($(#[$attr])* $(#[serde($default, skip_serializing_if = "is_default")])?
+                    $field: $ty),+
+            })?),*
+        }
+
+        #[derive(Clone, Copy)]
+        pub(crate) enum Op<$curve> {
+            $($variant $(($($ty),+))?),*
+        }
+
+        impl Command {
+            pub(crate) fn operation(&self) -> Op<&$curve> {
+                match self {
+                    $(Self::$variant $({ $($field),+ })? =>
+                        Op::$variant $(($(commands!(@get $field $($mode)?)),+))?),*
+                }
+            }
+        }
+
+        #[cfg(feature = "cook")]
+        impl From<Op<$curve>> for Command {
+            fn from(operation: Op<$curve>) -> Self {
+                match operation {
+                    $(Op::$variant $(($($field),+))? => Self::$variant $({ $($field),+ })?),*
+                }
+            }
+        }
+    };
+    (@get $field:ident borrowed) => { $field.as_ref() };
+    (@get $field:ident) => { *$field };
 }
 
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub enum Command {
-    VoiceHandle {
-        destination: Variable,
-        #[serde(default, skip_serializing_if = "is_default")]
-        child: bool,
-    },
-    SendMessage {
-        target: MessageTarget,
-        value: Variable,
-    },
-    ReceiveMessage {
-        destination: Variable,
-    },
-    MessageTrap {
-        program: u16,
-        instruction: usize,
-    },
+commands! {
+    borrow VolumeCurve;
+    VoiceHandle { destination: Variable, child: bool = default },
+    SendMessage { target: MessageTarget, value: Variable },
+    ReceiveMessage { destination: Variable },
+    MessageTrap { program: u16, instruction: usize },
     ClearMessageTrap,
     Noop,
     End,
-    SetVariable {
-        destination: Variable,
-        value: i16,
-    },
+    SetVariable { destination: Variable, value: i16 },
     Calculate {
         destination: Variable,
         #[serde(rename = "arithmetic")]
@@ -229,139 +230,80 @@ pub enum Command {
         comparison: Comparison,
         left: Variable,
         right: Variable,
-        #[serde(default, skip_serializing_if = "is_default")]
-        invert: bool,
+        invert: bool = default,
         instruction: usize,
     },
-    Jump {
-        program: u16,
-        instruction: usize,
-    },
+    Jump { program: u16, instruction: usize },
     SpawnMacro {
         program: u16,
         instruction: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        key_offset: i8,
+        key_offset: i8 = default,
         priority: u8,
         max_voices: u8,
     },
-    RandomBranch {
-        minimum: u8,
-        program: u16,
-        instruction: usize,
-    },
+    RandomBranch { minimum: u8, program: u16, instruction: usize },
     Loop {
         instruction: usize,
         count: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        key_off: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        sample_end: bool,
+        key_off: bool = default,
+        sample_end: bool = default,
     },
     RandomLoop {
         instruction: usize,
         /// Exclusive upper bound, sampled only when entering the loop.
         count: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        key_off: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        sample_end: bool,
+        key_off: bool = default,
+        sample_end: bool = default,
     },
-    Envelope {
-        envelope: Envelope,
-    },
-    PitchEnvelope {
-        envelope: dls::Timing,
-        sustain: u16,
-        depth_8: i16,
-    },
-    StartSample {
-        sample: u16,
-    },
+    Envelope { envelope: Envelope },
+    PitchEnvelope { envelope: dls::Timing, sustain: u16, depth_8: i16 },
+    StartSample { sample: u16 },
     StopSample,
     Release,
     PitchOffset {
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_original: bool,
+        from_original: bool = default,
         semitones: i8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        cents: i8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        wait_ms: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_start: bool,
+        cents: i8 = default,
+        wait_ms: u16 = default,
+        from_start: bool = default,
     },
     SetNote {
         key: u8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        cents: i8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        wait_ms: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_start: bool,
+        cents: i8 = default,
+        wait_ms: u16 = default,
+        from_start: bool = default,
     },
     RandomNote {
         low: u8,
         high: u8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        cents: i8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        random_cents: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        relative: bool,
+        cents: i8 = default,
+        random_cents: bool = default,
+        relative: bool = default,
     },
-    PanRamp {
-        axis: PanAxis,
-        initial: u8,
-        delta: i8,
-        milliseconds: u16,
-    },
-    ScaleVolume {
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_velocity: bool,
-        factor: u16,
-    },
+    PanRamp { axis: PanAxis, initial: u8, delta: i8, milliseconds: u16 },
+    ScaleVolume { from_velocity: bool = default, factor: u16 },
     SetVolume {
         factor: u8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        offset: u8,
+        offset: u8 = default,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        curve: Option<VolumeCurve>,
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_velocity: bool,
+        curve: Option<VolumeCurve> as borrowed,
+        from_velocity: bool = default,
     },
     FadeVolume {
         factor: u8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        offset: u8,
+        offset: u8 = default,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        curve: Option<VolumeCurve>,
+        curve: Option<VolumeCurve> as borrowed,
         milliseconds: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_silence: bool,
+        from_silence: bool = default,
     },
-    Auxiliary {
-        bus: u8,
-        value: u8,
-    },
-    VolumeControl {
-        value: u16,
-    },
+    Auxiliary { bus: u8, value: u8 },
+    VolumeControl { value: u16 },
     /// Replace a controller route with a scaled signed variable or constant.
-    SelectControl {
-        target: ControlTarget,
-        source: Operand,
-        scale: i32,
-    },
-    SetAge {
-        value: u16,
-    },
-    AddAge {
-        value: i16,
-    },
-    AgePeriod {
-        milliseconds: u32,
-    },
+    SelectControl { target: ControlTarget, source: Operand, scale: i32 },
+    SetAge { value: u16 },
+    AddAge { value: i16 },
+    AgePeriod { milliseconds: u32 },
     PitchSweep {
         #[serde(default, skip_serializing_if = "SweepSlot::is_first")]
         slot: SweepSlot,
@@ -369,81 +311,40 @@ pub enum Command {
         period: u8,
         wait_ms: u16,
     },
-    KeyOffTrap {
-        program: u16,
-        instruction: usize,
-    },
+    KeyOffTrap { program: u16, instruction: usize },
     ClearKeyOffTrap,
     Wait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         milliseconds: Option<u16>,
-        #[serde(default, skip_serializing_if = "is_default")]
-        from_start: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        key_off: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        sample_end: bool,
+        from_start: bool = default,
+        key_off: bool = default,
+        sample_end: bool = default,
     },
     BeatWait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ticks: Option<u16>,
-        #[serde(default, skip_serializing_if = "is_default")]
-        key_off: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        sample_end: bool,
+        key_off: bool = default,
+        sample_end: bool = default,
     },
     /// Uniform duration below the authored bound, drawn from the shared synthesizer.
-    RandomWait {
-        upper_ms: u16,
-        #[serde(default, skip_serializing_if = "is_default")]
-        key_off: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        sample_end: bool,
-    },
-    Priority {
-        value: u8,
-    },
+    RandomWait { upper_ms: u16, key_off: bool = default, sample_end: bool = default },
+    Priority { value: u8 },
     /// Starting this group ends or releases older voices in the same group.
-    ExclusiveGroup {
-        group: u8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        kill: bool,
-    },
-    VolumeCurve {
-        #[serde(default, skip_serializing_if = "is_default")]
-        alternate: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        interaural_delay: bool,
-    },
-    Interpolation {
-        mode: Interpolation,
-        coefficients: u8,
-    },
-    ModulationDepth {
-        semitones: i8,
-        #[serde(default, skip_serializing_if = "is_default")]
-        cents: i8,
-    },
+    ExclusiveGroup { group: u8, kill: bool = default },
+    VolumeCurve { alternate: bool = default, interaural_delay: bool = default },
+    Interpolation { mode: Interpolation, coefficients: u8 },
+    ModulationDepth { semitones: i8, cents: i8 = default },
     Vibrato {
         period_ms: u16,
         /// Unsigned 8.8 semitones after authored sign normalization.
         depth_8: u16,
         /// Start half a cycle ahead.
-        #[serde(default, skip_serializing_if = "is_default")]
-        reverse: bool,
-        #[serde(default, skip_serializing_if = "is_default")]
-        scale_by_modulation: bool,
+        reverse: bool = default,
+        scale_by_modulation: bool = default,
     },
-    Lfo {
-        period_ms: u16,
-    },
-    TremoloInput {
-        input: TremoloInput,
-    },
-    Tremolo {
-        scale: u16,
-        modulation_scale: u16,
-    },
+    Lfo { period_ms: u16 },
+    TremoloInput { input: TremoloInput },
+    Tremolo { scale: u16, modulation_scale: u16 },
 }
 
 pub struct Resources {
@@ -484,29 +385,12 @@ pub(crate) enum Link {
 
 impl Command {
     pub(crate) fn program_target(&self) -> Option<(u16, usize, Link)> {
-        match *self {
-            Self::Jump {
-                program,
-                instruction,
+        match self.operation() {
+            Op::Jump(id, pc) | Op::KeyOffTrap(id, pc) => Some((id, pc, Link::Jump)),
+            Op::RandomBranch(_, id, pc) | Op::MessageTrap(id, pc) => {
+                Some((id, pc, Link::Conditional))
             }
-            | Self::KeyOffTrap {
-                program,
-                instruction,
-            } => Some((program, instruction, Link::Jump)),
-            Self::RandomBranch {
-                program,
-                instruction,
-                ..
-            }
-            | Self::MessageTrap {
-                program,
-                instruction,
-            } => Some((program, instruction, Link::Conditional)),
-            Self::SpawnMacro {
-                program,
-                instruction,
-                ..
-            } => Some((program, usize::from(instruction), Link::Child)),
+            Op::SpawnMacro(id, pc, ..) => Some((id, usize::from(pc), Link::Child)),
             _ => None,
         }
     }
@@ -528,11 +412,11 @@ impl Command {
             );
             return Ok(());
         }
-        match *self {
-            Self::SetVariable { destination, .. }
-            | Self::VoiceHandle { destination, .. }
-            | Self::ReceiveMessage { destination } => destination.validate_write()?,
-            Self::SendMessage { target, value } => {
+        match self.operation() {
+            Op::SetVariable(destination, _)
+            | Op::VoiceHandle(destination, _)
+            | Op::ReceiveMessage(destination) => destination.validate_write()?,
+            Op::SendMessage(target, value) => {
                 value.validate()?;
                 match target {
                     MessageTarget::Handle(variable) => variable.validate()?,
@@ -541,29 +425,21 @@ impl Command {
                     }
                 }
             }
-            Self::Calculate {
-                destination,
-                left,
-                right,
-                ..
-            } => {
+            Op::Calculate(destination, _, left, right) => {
                 destination.validate_write()?;
                 left.validate()?;
                 if let Operand::Variable(variable) = right {
                     variable.validate()?;
                 }
             }
-            Self::SelectControl {
-                source: Operand::Variable(variable),
-                ..
-            } => variable.validate()?,
-            Self::StartSample { sample } => {
+            Op::SelectControl(_, Operand::Variable(variable), _) => variable.validate()?,
+            Op::StartSample(sample) => {
                 resources.sample(sample)?;
             }
-            Self::Loop { instruction, .. }
-            | Self::RandomLoop { instruction, .. }
-            | Self::Branch { instruction, .. } => {
-                if let Self::Branch { left, right, .. } = *self {
+            op @ (Op::Loop(instruction, ..)
+            | Op::RandomLoop(instruction, ..)
+            | Op::Branch(_, _, _, _, instruction)) => {
+                if let Op::Branch(_, left, right, ..) = op {
                     left.validate()?;
                     right.validate()?;
                 }
@@ -572,35 +448,31 @@ impl Command {
                     "instrument loop target is out of bounds"
                 );
                 ensure!(
-                    !matches!(self, Self::RandomLoop { count: 0, .. }),
+                    !matches!(op, Op::RandomLoop(_, 0, ..)),
                     "random loop requires a nonzero bound"
                 );
             }
-            Self::Interpolation { coefficients, .. } => {
+            Op::Interpolation(_, coefficients) => {
                 ensure!(coefficients < 4, "invalid interpolation coefficients")
             }
-            Self::PitchEnvelope {
-                envelope, sustain, ..
-            } => {
+            Op::PitchEnvelope(envelope, sustain, _) => {
                 ensure!(sustain <= 193, "invalid pitch envelope sustain");
                 envelope.validate()?;
             }
-            Self::SetNote { key, .. } => {
+            Op::SetNote(key, ..) => {
                 ensure!(key < 128, "invalid instrument key")
             }
-            Self::Auxiliary { bus, value } => ensure!(
+            Op::Auxiliary(bus, value) => ensure!(
                 bus < 2 && value < 128,
                 "invalid instrument auxiliary control"
             ),
-            Self::VolumeControl { value } => {
+            Op::VolumeControl(value) => {
                 ensure!(value < 16384, "invalid volume selector")
             }
-            Self::Envelope {
-                envelope: Envelope::Ordinary(p),
-            } => ensure!(p.sustain <= 32767, "invalid ordinary sustain"),
-            Self::Envelope {
-                envelope: Envelope::Dls(p),
-            } => {
+            Op::Envelope(Envelope::Ordinary(p)) => {
+                ensure!(p.sustain <= 32767, "invalid ordinary sustain")
+            }
+            Op::Envelope(Envelope::Dls(p)) => {
                 ensure!(p.sustain <= 193, "invalid DLS logarithmic sustain");
                 p.timing.validate()?;
             }
@@ -753,6 +625,25 @@ pub enum EventKind {
     Modulation {
         value: u16,
     },
+}
+
+impl EventKind {
+    pub(crate) fn apply(&self, controls: &mut Controls) -> Option<(VoiceSource, &[Note], u16)> {
+        match *self {
+            Self::Volume { value } => controls.set_coarse(7, value),
+            Self::Pan { value } => controls.set_coarse(10, value),
+            Self::Expression { value } => controls.set_coarse(11, value),
+            Self::Auxiliary { bus, value } => controls.post[usize::from(bus)] = value,
+            Self::PitchBend { value } => controls.pitch_bend = value,
+            Self::Modulation { value } => controls.paired[1] = value,
+            Self::Notes {
+                source,
+                ref voices,
+                length,
+            } => return Some((source, voices, length)),
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

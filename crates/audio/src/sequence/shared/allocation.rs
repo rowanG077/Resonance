@@ -5,7 +5,7 @@ use crate::{
     data::{ScoreOrigin, VoiceSource},
     sequence::{MUSIC_VOICE_BUDGET, SOUND_EFFECT_VOICE_BUDGET, VOICE_BUDGET},
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lease {
@@ -21,16 +21,17 @@ struct Occupant {
     initialized: bool,
     handle: u32,
     group_handle: Option<u32>,
-    older: Option<Lease>,
-    newer: Option<Lease>,
 }
 
-pub(super) struct Pool {
+// At most 64 slots. Families are contiguous, root first and youngest child
+// immediately after its parent. A root handle passes to the next member on
+// retirement. Slot lookup stays constant time even in the audio frame loop.
+pub(in crate::sequence) struct Pool {
     slots: [Option<Occupant>; VOICE_BUDGET],
     available: VecDeque<usize>,
+    families: Vec<usize>,
     order: u64,
     next_handle: u32,
-    handles: BTreeMap<u32, Lease>,
 }
 
 impl Default for Pool {
@@ -38,18 +39,20 @@ impl Default for Pool {
         Self {
             slots: std::array::from_fn(|_| None),
             available: (0..VOICE_BUDGET).collect(),
+            families: Vec::with_capacity(VOICE_BUDGET),
             order: 0,
             next_handle: 0,
-            handles: BTreeMap::new(),
         }
     }
 }
 
 impl Pool {
+    fn get(&self, lease: Lease) -> Option<&Occupant> {
+        self.slots[lease.slot].as_ref().filter(|v| v.lease == lease)
+    }
+
     pub fn owns(&self, lease: Lease) -> bool {
-        self.slots[lease.slot]
-            .as_ref()
-            .is_some_and(|slot| slot.lease == lease)
+        self.get(lease).is_some()
     }
 
     pub fn allocate(
@@ -62,55 +65,37 @@ impl Pool {
     }
 
     pub fn child(&mut self, parent: Lease, priority: u16, max_voices: u8) -> Option<Lease> {
-        let voice = self.slots[parent.slot]
-            .as_ref()
-            .filter(|voice| voice.lease == parent)?;
-        let result = self.allocate_excluding(voice.source, priority, max_voices, Some(parent))?;
-        let older = self.slots[parent.slot]
-            .as_mut()
-            .unwrap()
-            .older
-            .replace(result);
-        if let Some(older) = older {
-            self.slots[older.slot].as_mut().unwrap().newer = Some(result);
-        }
-        let child = self.slots[result.slot].as_mut().unwrap();
-        child.group_handle = None;
-        child.older = older;
-        child.newer = Some(parent);
-        Some(result)
+        self.allocate_excluding(self.get(parent)?.source, priority, max_voices, Some(parent))
     }
 
     pub fn handle(&self, lease: Lease) -> u32 {
-        self.slots[lease.slot]
-            .as_ref()
-            .filter(|voice| voice.lease == lease)
-            .map_or(u32::MAX, |voice| voice.handle)
+        self.get(lease).map_or(u32::MAX, |v| v.handle)
     }
 
     pub fn resolve(&self, handle: u32) -> Option<Lease> {
-        self.handles
-            .get(&handle)
-            .copied()
-            .filter(|&lease| self.owns(lease))
+        self.slots
+            .iter()
+            .flatten()
+            .find(|v| v.handle == handle || v.group_handle == Some(handle))
+            .map(|v| v.lease)
     }
 
-    fn unlink(&mut self, lease: Lease) {
-        let voice = self.slots[lease.slot].as_ref().unwrap();
-        let (group, older, newer) = (voice.group_handle, voice.older, voice.newer);
-        self.handles.retain(|_, owner| *owner != lease);
-        if let Some(newer) = newer {
-            self.slots[newer.slot].as_mut().unwrap().older = older;
-        } else if let Some(group) = group {
-            if let Some(older) = older {
-                self.handles.insert(group, older);
-                self.slots[older.slot].as_mut().unwrap().group_handle = Some(group);
-            } else {
-                self.handles.remove(&group);
-            }
-        }
-        if let Some(older) = older {
-            self.slots[older.slot].as_mut().unwrap().newer = newer;
+    fn position(&self, slot: usize) -> usize {
+        self.families.iter().position(|&id| id == slot).unwrap()
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let index = self.position(slot);
+        self.families.remove(index);
+        if let Some(group) = self.slots[slot].take().unwrap().group_handle
+            && let Some(&next) = self.families.get(index)
+        {
+            // A member already holding a group handle begins the next family.
+            self.slots[next]
+                .as_mut()
+                .unwrap()
+                .group_handle
+                .get_or_insert(group);
         }
     }
 
@@ -147,19 +132,20 @@ impl Pool {
                 .map(|voice| voice.lease.slot)
         }?;
         self.order += 1;
-        if let Some(previous) = &self.slots[candidate] {
-            self.unlink(previous.lease);
+        if self.slots[candidate].is_some() {
+            self.unlink(candidate);
         }
         let lease = Lease {
             slot: candidate,
             generation: self.order,
         };
-        while self.next_handle == u32::MAX || self.handles.contains_key(&self.next_handle) {
+        while self.next_handle == u32::MAX || self.resolve(self.next_handle).is_some() {
             self.next_handle = self.next_handle.wrapping_add(1);
         }
         let handle = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1);
-        self.handles.insert(handle, lease);
+        let index = blocked.map_or(self.families.len(), |parent| self.position(parent.slot) + 1);
+        self.families.insert(index, candidate);
         self.slots[candidate] = Some(Occupant {
             lease,
             source,
@@ -167,37 +153,27 @@ impl Pool {
             age: 0,
             initialized: false,
             handle,
-            group_handle: Some(handle),
-            older: None,
-            newer: None,
+            group_handle: blocked.is_none().then_some(handle),
         });
         Some(lease)
     }
 
     pub fn initialize(&mut self, lease: Lease) {
-        if let Some(voice) = self.slots[lease.slot]
-            .as_mut()
-            .filter(|voice| voice.lease == lease)
-        {
-            voice.initialized = true;
+        if let Some(v) = self.get(lease) {
+            self.update(lease, (v.priority, v.age), true);
         }
     }
 
     pub fn update(&mut self, lease: Lease, priority: (u16, u32), initialized: bool) {
-        let Some(voice) = &mut self.slots[lease.slot] else {
-            return;
-        };
-        if voice.lease != lease {
-            return;
+        if let Some(v) = self.slots[lease.slot].as_mut().filter(|v| v.lease == lease) {
+            (v.priority, v.age) = priority;
+            v.initialized |= initialized;
         }
-        (voice.priority, voice.age) = priority;
-        voice.initialized |= initialized;
     }
 
     pub fn free(&mut self, lease: Lease) {
         if self.owns(lease) {
-            self.unlink(lease);
-            self.slots[lease.slot] = None;
+            self.unlink(lease.slot);
             self.available.push_back(lease.slot);
         }
     }

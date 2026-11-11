@@ -1,10 +1,10 @@
 //! Compile instrument bytes directly to the native audio command model.
 use crate::cook::{
     bank::{Bank, MissingObject, ObjectKind},
-    read,
+    parameters, read,
 };
 use crate::data::{
-    self, Arithmetic, Command, Comparison, ControlTarget, Controller, Envelope, Interpolation,
+    self, Arithmetic, Command, Comparison, ControlTarget, Controller, Envelope, Interpolation, Op,
     Operand, Variable, VolumeCurve,
 };
 pub use crate::data::{PanAxis as Axis, Resources};
@@ -32,7 +32,7 @@ fn variable(controller: u8, index: u8) -> Result<Variable> {
 pub fn programs(
     bank: &Bank<'_>,
     roots: impl IntoIterator<Item = u16>,
-    sustains: &crate::cook::parameters::Sustains,
+    sustains: &parameters::Sustains,
 ) -> Result<Resources> {
     let mut pending: Vec<_> = roots.into_iter().collect();
     let mut resources = Resources {
@@ -92,91 +92,57 @@ pub(crate) fn command(
     bank: &Bank<'_>,
     a: u32,
     b: u32,
-    sustains: &crate::cook::parameters::Sustains,
+    sustains: &parameters::Sustains,
 ) -> Result<Command> {
-    let opcode = (a as u8) & !0x80; // The dispatch byte reserves its high bit.
-    let milliseconds = b >> 8 & 1 != 0;
+    // The byte offsets below are positions in the eight-byte bank instruction.
+    // Depending on the opcode, an adjacent pair may encode a little-endian word.
+    let [dispatch, p1, p2, p3] = a.to_le_bytes();
+    let [p4, p5, p6, p7] = b.to_le_bytes();
+    let opcode = dispatch & 0x7f; // The dispatch byte reserves its high bit.
+    let object = u16::from_le_bytes([p1, p2]);
+    let program = u16::from_le_bytes([p2, p3]);
+    let instruction = usize::from(b as u16);
+    let duration = u16::from_le_bytes([p6, p7]);
+    let milliseconds = p5 & 1 != 0;
+    let from_start = p4 & 1 != 0;
+    let key_off = p1 & 1 != 0;
+    let random = p2 & 1 != 0;
+    let sample_end = p3 & 1 != 0;
     Ok(match opcode {
-        0 => Command::End,
+        0 => Op::End,
         0x04 | 0x07 => {
-            let duration = (b >> 16) as u16;
+            let time = (duration != u16::MAX).then_some(duration);
             let milliseconds = opcode == 7 || milliseconds;
-            let random = a >> 16 & 1 != 0;
-            let from_start = b & 1 != 0;
-            let key_off = a >> 8 & 1 != 0;
-            let sample_end = a >> 24 & 1 != 0;
             if random {
                 ensure!(
                     milliseconds && !from_start,
                     "random waits require relative milliseconds"
                 );
-                Command::RandomWait {
-                    upper_ms: duration,
-                    key_off,
-                    sample_end,
-                }
+                Op::RandomWait(duration, key_off, sample_end)
             } else if milliseconds {
-                Command::Wait {
-                    milliseconds: (duration != u16::MAX).then_some(duration),
-                    from_start,
-                    key_off,
-                    sample_end,
-                }
+                Op::Wait(time, from_start, key_off, sample_end)
             } else {
                 ensure!(
                     !from_start,
                     "absolute beat waits require the global synthesizer clock"
                 );
-                Command::BeatWait {
-                    ticks: (duration != u16::MAX).then_some(duration),
-                    key_off,
-                    sample_end,
-                }
+                Op::BeatWait(time, key_off, sample_end)
             }
         }
-        0x05 => {
-            let instruction = usize::from(b as u16);
-            let count = (b >> 16) as u16;
-            let key_off = a >> 8 & 1 != 0;
-            let sample_end = a >> 24 & 1 != 0;
-            if a >> 16 & 1 != 0 {
-                Command::RandomLoop {
-                    instruction,
-                    count,
-                    key_off,
-                    sample_end,
-                }
-            } else {
-                Command::Loop {
-                    instruction,
-                    count,
-                    key_off,
-                    sample_end,
-                }
-            }
-        }
-        0x06 => Command::Jump {
-            program: (a >> 16) as u16,
-            instruction: usize::from(b as u16),
-        },
-        0x08 => Command::SpawnMacro {
-            program: (a >> 16) as u16,
-            instruction: b as u16,
-            key_offset: (a >> 8) as i8,
-            priority: (b >> 16) as u8,
-            max_voices: (b >> 24) as u8,
-        },
+        0x05 if random => Op::RandomLoop(instruction, duration, key_off, sample_end),
+        0x05 => Op::Loop(instruction, duration, key_off, sample_end),
+        0x06 => Op::Jump(program, instruction),
+        0x08 => Op::SpawnMacro(program, b as u16, p1 as i8, p6, p7),
         0x0c => {
-            let bytes = bank.object(ObjectKind::Table, (a >> 8) as u16)?;
-            let envelope = if a >> 24 == 0 {
-                Envelope::Ordinary(crate::cook::parameters::ordinary(bytes)?)
+            let bytes = bank.object(ObjectKind::Table, object)?;
+            Op::Envelope(if p3 == 0 {
+                Envelope::Ordinary(parameters::ordinary(bytes)?)
             } else {
-                Envelope::Dls(crate::cook::parameters::dls(bytes, sustains)?)
-            };
-            Command::Envelope { envelope }
+                Envelope::Dls(parameters::dls(bytes, sustains)?)
+            })
         }
         0x0d | 0x0f | 0x14 => {
-            let curve_id = ((a >> 24) | ((b & 255) << 8)) as u16;
+            let curve_id = u16::from_le_bytes([p3, p4]);
             let curve = if curve_id == u16::MAX {
                 None
             } else {
@@ -186,96 +152,45 @@ pub(crate) fn command(
                     Err(error) => return Err(error),
                 }
             };
-            let factor = (a >> 8) as u8;
-            let offset = (a >> 16) as u8;
             if opcode == 0x0d {
-                Command::SetVolume {
-                    factor,
-                    offset,
-                    curve,
-                    from_velocity: (b >> 8) as u8 != 0,
-                }
+                Op::SetVolume(p1, p2, curve, p5 != 0)
             } else {
                 ensure!(milliseconds, "beat-based volume fades are not implemented");
-                Command::FadeVolume {
-                    factor,
-                    offset,
-                    curve,
-                    milliseconds: (b >> 16) as u16,
-                    from_silence: opcode == 0x14,
-                }
+                Op::FadeVolume(p1, p2, curve, duration, opcode == 0x14)
             }
         }
-        0x0e | 0x15 => Command::PanRamp {
-            axis: if opcode == 0x0e {
-                Axis::Pan
-            } else {
-                Axis::Surround
-            },
-            initial: (a >> 8) as u8,
-            delta: b as i8,
-            milliseconds: (a >> 16) as u16,
-        },
+        0x0e => Op::PanRamp(Axis::Pan, p1, p4 as i8, program),
+        0x15 => Op::PanRamp(Axis::Surround, p1, p4 as i8, program),
         // An invalid sample handle leaves the existing voice unchanged.
-        0x10 if (a >> 8) as u16 == u16::MAX => Command::Noop,
+        0x10 if object == u16::MAX => Op::Noop,
         0x10 => {
-            let sample = (a >> 8) as u16;
-            let format = bank.sample_format(sample)?;
+            let format = bank.sample_format(object)?;
             ensure!(format == 0, "unsupported instrument sample format {format}");
             // ADPCM decoding begins at its first predictor block; byte offsets
             // in this operation do not select a different playback position.
-            Command::StartSample { sample }
+            Op::StartSample(object)
         }
-        0x11 => Command::StopSample,
-        0x12 => Command::Release,
-        0x13 => Command::RandomBranch {
-            minimum: (a >> 8) as u8,
-            program: (a >> 16) as u16,
-            instruction: b as u16 as usize,
-        },
-        0x17 => Command::RandomNote {
-            low: (a >> 8) as u8,
-            high: (a >> 24) as u8,
-            cents: (a >> 16) as i8,
-            random_cents: b as u8 != 0,
-            relative: (b >> 8) as u8 != 0,
-        },
+        0x11 => Op::StopSample,
+        0x12 => Op::Release,
+        0x13 => Op::RandomBranch(p1, program, instruction),
+        0x17 => Op::RandomNote(p1, p3, p2 as i8, p4 != 0, p5 != 0),
         0x18 | 0x19 => {
-            let wait_ms = (b >> 16) as u16;
-            let from_start = b & 1 != 0;
-            let cents = (a >> 16) as i8;
+            let offset = opcode == 0x18;
+            let name = if offset { "pitch-offset" } else { "SetNote" };
             ensure!(
-                wait_ms == 0 || milliseconds,
-                "beat-based {} waits are not implemented",
-                if opcode == 0x18 {
-                    "pitch-offset"
-                } else {
-                    "SetNote"
-                }
+                duration == 0 || milliseconds,
+                "beat-based {name} waits are not implemented"
             );
-            if opcode == 0x18 {
-                Command::PitchOffset {
-                    from_original: a >> 24 != 0,
-                    semitones: (a >> 8) as i8,
-                    cents,
-                    wait_ms,
-                    from_start,
-                }
+            if offset {
+                Op::PitchOffset(p3 != 0, p1 as i8, p2 as i8, duration, from_start)
             } else {
-                Command::SetNote {
-                    key: ((a >> 8) & 127) as u8,
-                    cents,
-                    wait_ms,
-                    from_start,
-                }
+                Op::SetNote(p1 & 127, p2 as i8, duration, from_start)
             }
         }
         0x1c => {
-            let period_ms = (b >> 16) as u16;
-            let semitones = (a >> 8) as i8;
-            let cents = (a >> 16) as i8;
-            let scale_by_modulation = a >> 24 & 3 != 0;
-            let (depth_8, reverse) = if period_ms == 0 {
+            let semitones = p1 as i8;
+            let cents = p2 as i8;
+            let (depth, reverse) = if duration == 0 {
                 (0, false)
             } else {
                 ensure!(milliseconds, "beat-based vibrato is not implemented");
@@ -292,118 +207,60 @@ pub(crate) fn command(
                     reverse,
                 )
             };
-            Command::Vibrato {
-                period_ms,
-                depth_8,
-                reverse,
-                scale_by_modulation,
-            }
+            Op::Vibrato(duration, depth, reverse, p3 & 3 != 0)
         }
         0x1d | 0x1e => {
-            ensure!(
-                (b >> 8) as u8 == 1 && b & 255 == 0,
-                "unsupported pitch-sweep wait"
-            );
-            Command::PitchSweep {
-                slot: if opcode == 0x1d {
-                    data::SweepSlot::First
-                } else {
-                    data::SweepSlot::Second
-                },
-                step_hz: (a >> 16) as i16,
-                period: (a >> 8) as u8,
-                wait_ms: (b >> 16) as u16,
-            }
+            ensure!(p5 == 1 && p4 == 0, "unsupported pitch-sweep wait");
+            let slot = if opcode == 0x1d {
+                data::SweepSlot::First
+            } else {
+                data::SweepSlot::Second
+            };
+            Op::PitchSweep(slot, program as i16, p1, duration)
         }
         0x20 => {
-            let bytes = bank.pitch_envelope((a >> 8) as u16)?;
-            let coarse = i32::from(b as i8) * 256;
-            let fine = i32::from((b >> 8) as i8) * 256 / 100;
-            Command::PitchEnvelope {
-                envelope: crate::cook::parameters::timing(bytes)?,
-                sustain: crate::cook::parameters::pitch_sustain(bytes, sustains)?,
-                depth_8: (if coarse < 0 {
-                    coarse - fine
-                } else {
-                    coarse + fine
-                }) as i16,
-            }
+            let bytes = bank.pitch_envelope(object)?;
+            Op::PitchEnvelope(
+                parameters::timing(bytes)?,
+                parameters::pitch_sustain(bytes, sustains)?,
+                data::pitch_depth(p4 as i8, p5 as i8),
+            )
         }
-        0x21 => Command::ScaleVolume {
-            from_velocity: a >> 24 != 0,
-            factor: (a >> 8) as u16,
+        0x21 => Op::ScaleVolume(p3 != 0, object),
+        0x22 => Op::ModulationDepth(p1 as i8, p2 as i8),
+        0x23 => Op::Tremolo(object, b as u16),
+        0x28 | 0x29 => match (opcode, p1) {
+            (0x28, 0) => Op::KeyOffTrap(program, instruction),
+            (0x28, 2) => Op::MessageTrap(program, instruction),
+            (0x29, 0) => Op::ClearKeyOffTrap,
+            (0x29, 2) => Op::ClearMessageTrap,
+            _ => bail!("unsupported instrument trap slot {p1}"),
         },
-        0x22 => Command::ModulationDepth {
-            semitones: (a >> 8) as i8,
-            cents: (a >> 16) as i8,
-        },
-        0x23 => Command::Tremolo {
-            scale: (a >> 8) as u16,
-            modulation_scale: b as u16,
-        },
-        0x28 => {
-            let program = (a >> 16) as u16;
-            let instruction = (b & 0xffff) as usize;
-            match (a >> 8) as u8 {
-                0 => Command::KeyOffTrap {
-                    program,
-                    instruction,
-                },
-                2 => Command::MessageTrap {
-                    program,
-                    instruction,
-                },
-                slot => bail!("unsupported instrument trap slot {slot}"),
-            }
-        }
-        0x29 => match (a >> 8) as u8 {
-            0 => Command::ClearKeyOffTrap,
-            2 => Command::ClearMessageTrap,
-            slot => bail!("unsupported instrument trap slot {slot}"),
-        },
-        0x2a => Command::SendMessage {
-            target: if (a >> 8) as u8 != 0 {
-                data::MessageTarget::Handle(variable(0, b as u8)?)
+        0x2a => {
+            let target = if p1 != 0 {
+                data::MessageTarget::Handle(variable(0, p4)?)
             } else {
                 ensure!(
-                    a >> 16 != 0xffff,
+                    program != u16::MAX,
                     "host message callbacks are not implemented"
                 );
-                data::MessageTarget::Macro((a >> 16) as u16)
-            },
-            value: variable(0, (b >> 8) as u8)?,
-        },
-        0x2b => Command::ReceiveMessage {
-            destination: variable(0, (a >> 8) as u8)?,
-        },
-        0x2c => Command::VoiceHandle {
-            destination: variable(0, (a >> 8) as u8)?,
-            child: (a >> 16) as u8 != 0,
-        },
-        0x30 => Command::AddAge {
-            value: (a >> 16) as i16,
-        },
-        0x31 => Command::SetAge {
-            value: (a >> 16) as u16,
-        },
-        0x36 => Command::Priority {
-            value: (a >> 8) as u8,
-        },
-        0x38 => Command::AgePeriod { milliseconds: b },
-        0x40..=0x4c => {
-            let coarse = i32::from((a >> 16) as i16) * 65536 / 100;
-            let fine = i32::from((b >> 16) as i8) * 256 / 100;
-            let scale = if coarse < 0 {
-                coarse - fine
-            } else {
-                coarse + fine
+                data::MessageTarget::Macro(program)
             };
-            let source = (a >> 8) as u8;
-            ensure!(
-                b as u8 == 0,
-                "combined controller selectors are not implemented"
+            Op::SendMessage(target, variable(0, p5)?)
+        }
+        0x2b => Op::ReceiveMessage(variable(0, p1)?),
+        0x2c => Op::VoiceHandle(variable(0, p1)?, p2 != 0),
+        0x30 => Op::AddAge(program as i16),
+        0x31 => Op::SetAge(program),
+        0x36 => Op::Priority(p1),
+        0x38 => Op::AgePeriod(b),
+        0x40..=0x4c => {
+            let scale = data::signed_fraction(
+                i32::from(program as i16) * 65536 / 100,
+                i32::from(p6 as i8) * 256 / 100,
             );
-            if (b >> 8) as u8 != 0 {
+            ensure!(p4 == 0, "combined controller selectors are not implemented");
+            if p5 != 0 {
                 let target = match opcode {
                     0x40 => ControlTarget::Volume,
                     0x41 => ControlTarget::Pan,
@@ -414,86 +271,76 @@ pub(crate) fn command(
                     0x4c => ControlTarget::PostAuxiliaryB,
                     opcode => bail!("unsupported variable selector destination {opcode:#04x}"),
                 };
-                Command::SelectControl {
-                    target,
-                    source: if scale == 0 {
-                        Operand::Constant(0)
-                    } else {
-                        Operand::Variable(variable(0, source)?)
-                    },
-                    scale,
-                }
+                let source = if scale == 0 {
+                    Operand::Constant(0)
+                } else {
+                    Operand::Variable(variable(0, p1)?)
+                };
+                Op::SelectControl(target, source, scale)
             } else {
-                let input = match (opcode, source, scale) {
+                let input = match (opcode, p1, scale) {
                     (0x49, _, 0) => data::TremoloInput::Zero,
                     (0x49, 130, 65536) => data::TremoloInput::Lfo,
                     _ => bail!("unsupported controller selector"),
                 };
-                Command::TremoloInput { input }
+                Op::TremoloInput(input)
             }
         }
         0x50 => {
             ensure!(
-                (a >> 8) as u8 == 0 && b == 0,
+                p1 == 0 && b == 0,
                 "only LFO 0 with default phase is implemented"
             );
-            Command::Lfo {
-                period_ms: (a >> 16) as u16,
-            }
+            Op::Lfo(program)
         }
-        0x58 => Command::VolumeCurve {
-            alternate: (a >> 8) as u8 != 0,
-            interaural_delay: (a >> 16) as u8 != 0,
-        },
-        0x59 => Command::ExclusiveGroup {
-            group: (a >> 8) as u8,
-            kill: (a >> 16) as u8 != 0,
-        },
+        0x58 => Op::VolumeCurve(p1 != 0, p2 != 0),
+        0x59 => Op::ExclusiveGroup(p1, p2 != 0),
         0x5a => {
-            let mode = match (a >> 8) as u8 {
+            let mode = match p1 {
                 0 => Interpolation::Polyphase,
                 1 => Interpolation::Linear,
                 2 => Interpolation::Direct,
                 _ => bail!("unsupported interpolation mode"),
             };
-            ensure!(((a >> 16) as u8) < 4, "invalid interpolation coefficients");
-            Command::Interpolation {
-                mode,
-                coefficients: (a >> 16) as u8,
-            }
+            ensure!(p2 < 4, "invalid interpolation coefficients");
+            Op::Interpolation(mode, p2)
         }
-        0x60..=0x64 => Command::Calculate {
-            destination: variable((a >> 8) as u8, (a >> 16) as u8)?,
-            operation: match opcode {
+        0x60..=0x64 => {
+            let arithmetic = match opcode {
                 0x61 => Arithmetic::Subtract,
                 0x62 => Arithmetic::Multiply,
                 0x63 => Arithmetic::Divide,
                 _ => Arithmetic::Add,
-            },
-            left: variable((a >> 24) as u8, b as u8)?,
-            right: if opcode == 0x64 {
-                Operand::Constant((b >> 8) as i16)
-            } else {
-                Operand::Variable(variable((b >> 8) as u8, (b >> 16) as u8)?)
-            },
-        },
-        0x65 => Command::SetVariable {
-            destination: variable((a >> 8) as u8, (a >> 16) as u8)?,
-            value: b as i16,
-        },
-        0x70 | 0x71 => Command::Branch {
-            comparison: if opcode == 0x70 {
+            };
+            Op::Calculate(
+                variable(p1, p2)?,
+                arithmetic,
+                variable(p3, p4)?,
+                if opcode == 0x64 {
+                    Operand::Constant((b >> 8) as i16)
+                } else {
+                    Operand::Variable(variable(p5, p6)?)
+                },
+            )
+        }
+        0x65 => Op::SetVariable(variable(p1, p2)?, b as i16),
+        0x70 | 0x71 => {
+            let comparison = if opcode == 0x70 {
                 Comparison::Equal
             } else {
                 Comparison::Less
-            },
-            left: variable((a >> 8) as u8, (a >> 16) as u8)?,
-            right: variable((a >> 24) as u8, b as u8)?,
-            invert: (b >> 8) as u8 != 0,
-            instruction: (b >> 16) as usize,
-        },
+            };
+            Op::Branch(
+                comparison,
+                variable(p1, p2)?,
+                variable(p3, p4)?,
+                p5 != 0,
+                usize::from(duration),
+            )
+        }
         opcode => bail!("unsupported instrument opcode {opcode:#04x}"),
-    })
+    }
+    .into())
 }
 
 #[cfg(test)]

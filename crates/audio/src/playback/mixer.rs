@@ -3,8 +3,11 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{
+            AtomicU8, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
         mpsc::{self, Receiver, SyncSender},
     },
     time::Duration,
@@ -13,49 +16,42 @@ use std::{
 type Source = Box<dyn super::Source>;
 type Factory = Box<dyn FnOnce() -> Result<Source> + Send>;
 
-/// One worker failure shared by output polling, source handles and new requests.
-/// The first observer receives the original error. Later observers still fail
-/// with its originating backtrace, even if another observer consumed the error.
-#[derive(Default)]
-pub(crate) struct Failure {
-    failed: AtomicBool,
-    detail: Mutex<FailureDetail>,
+/// Output polling, source handles and new requests observe the same worker
+/// failure. Only the first observer can take ownership of the original error.
+struct Failure {
+    original: Mutex<Option<anyhow::Error>>,
+    report: String,
 }
 
-#[derive(Default)]
-struct FailureDetail {
-    error: Option<anyhow::Error>,
-    report: Option<String>,
+pub(super) struct Transport {
+    pub(super) clock: Arc<Clock>,
+    rendered: AtomicU64,
+    next_epoch: AtomicU64,
+    failure: OnceLock<Failure>,
 }
-
-impl Failure {
-    pub(crate) fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
-    }
-
-    fn record(&self, error: anyhow::Error) {
-        self.detail.lock().expect("audio fault lock poisoned").error = Some(error);
-        self.failed.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        if !self.is_failed() {
-            return Ok(());
-        }
-        let mut detail = self.detail.lock().expect("audio fault lock poisoned");
-        if let Some(error) = detail.error.take() {
-            detail.report = Some(format!(
+impl Transport {
+    pub(super) fn fail(&self, error: anyhow::Error) {
+        let _ = self.failure.set(Failure {
+            report: format!(
                 "audio mixer failed: {error:#}\n\nOriginating audio worker backtrace:\n{:#}",
                 error.backtrace()
-            ));
-            return Err(error.context("audio mixer failed"));
+            ),
+            original: Mutex::new(Some(error)),
+        });
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        let Some(fault) = self.failure.get() else {
+            return Ok(());
+        };
+        let mut original = fault.original.lock().expect("audio fault lock poisoned");
+        match original.take() {
+            Some(error) => Err(error.context("audio mixer failed")),
+            None => anyhow::bail!("{}", fault.report),
         }
-        anyhow::bail!(
-            "{}",
-            detail.report.as_deref().unwrap_or("audio mixer failed")
-        );
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Priming,
@@ -69,21 +65,23 @@ pub enum State {
 #[derive(Clone, Copy)]
 struct Span {
     start: u64,
-    end: u64,
     // Source positions and rate use tenths of a source frame. Device positions
     // remain whole mix frames, including across pauses and speed changes.
     source: u64,
     source_end: u64,
     rate: u64,
 }
+// Source and transport pauses are independent. Snapshot all reasons a source
+// cannot run with a single load, including the two terminal conditions.
+const PAUSED: u8 = 1;
+const SUSPENDED: u8 = 2;
+const STOPPED: u8 = 4;
+const ENDED: u8 = 8;
 struct Shared {
-    failure: Arc<Failure>,
-    clock: Arc<Clock>,
-    paused: AtomicBool,
+    transport: Arc<Transport>,
+    at: u64,
+    flags: AtomicU8,
     rate: AtomicU64,
-    suspended: AtomicBool,
-    stopped: AtomicBool,
-    ended: AtomicBool,
     rendered_units: AtomicU64,
     timeline: Mutex<VecDeque<Span>>,
 }
@@ -95,29 +93,29 @@ pub struct Handle {
 impl Handle {
     /// Change playback rate without changing the source's own pause state.
     pub fn set_transport(&self, paused: bool, speed: Speed) {
-        self.shared.suspended.store(paused, Ordering::Release);
-        self.shared.rate.store(speed.tenths(), Ordering::Release);
+        self.shared.set(SUSPENDED, paused);
+        self.shared.rate.store(speed.tenths(), Release);
     }
     pub fn pause(&self) {
-        self.shared.paused.store(true, Ordering::Release);
+        self.shared.set(PAUSED, true);
     }
     pub fn play(&self) {
-        self.shared.paused.store(false, Ordering::Release);
+        self.shared.set(PAUSED, false);
     }
     pub fn stop(&self) {
-        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.set(STOPPED, true);
     }
     pub fn is_paused(&self) -> bool {
-        self.shared.paused.load(Ordering::Acquire) || self.shared.suspended.load(Ordering::Acquire)
+        self.shared.has(PAUSED | SUSPENDED)
     }
     pub fn position(&self) -> Duration {
         duration(self.audible_frames())
     }
     pub fn rendered_frames(&self) -> u64 {
-        self.shared.rendered_units.load(Ordering::Acquire) / 10
+        self.shared.rendered_units.load(Acquire) / 10
     }
     pub fn audible_frames(&self) -> u64 {
-        let audible = self.shared.clock.audible().0;
+        let audible = self.shared.transport.clock.audible().0;
         let spans = self
             .shared
             .timeline
@@ -126,26 +124,24 @@ impl Handle {
         let Some(span) = spans.iter().rev().find(|s| s.start <= audible) else {
             return 0;
         };
-        (span.source + audible.min(span.end).saturating_sub(span.start) * span.rate)
-            .min(span.source_end)
-            / 10
+        let advance = (audible - span.start).saturating_mul(span.rate);
+        span.source.saturating_add(advance).min(span.source_end) / 10
     }
     pub fn empty(&self) -> bool {
-        self.shared.stopped.load(Ordering::Acquire)
-            || (self.shared.ended.load(Ordering::Acquire)
-                && self.audible_frames() >= self.rendered_frames())
+        self.shared.has(STOPPED)
+            || (self.shared.has(ENDED) && self.audible_frames() >= self.rendered_frames())
     }
     pub fn state(&self) -> State {
-        if self.shared.failure.is_failed() {
+        if self.shared.transport.failure.get().is_some() {
             return State::Failed;
         }
-        if self.shared.stopped.load(Ordering::Acquire) {
+        if self.shared.has(STOPPED) {
             State::Stopped
         } else if self.empty() {
             State::Ended
         } else if self.is_paused() {
             State::Paused
-        } else if self.shared.ended.load(Ordering::Acquire) {
+        } else if self.shared.has(ENDED) {
             State::Draining
         } else if self.rendered_frames() == 0 {
             State::Priming
@@ -154,15 +150,10 @@ impl Handle {
         }
     }
 }
-struct Pending {
-    factory: Factory,
-    handle: Handle,
-    at: NativeFrame,
-}
+type Pending = (Factory, Arc<Shared>);
 struct Playing {
     source: Source,
-    handle: Handle,
-    at: NativeFrame,
+    state: Arc<Shared>,
     held: Option<[f32; 2]>,
     phase: u64,
 }
@@ -171,7 +162,7 @@ impl Playing {
     fn read(&mut self) -> Result<Option<[f32; 2]>> {
         let Some(left) = self.source.next() else {
             if !self.source.is_pending() {
-                self.handle.shared.ended.store(true, Ordering::Release);
+                self.state.set(ENDED, true);
             }
             return Ok(None);
         };
@@ -187,35 +178,24 @@ impl Playing {
     }
 
     fn sample(&mut self, rate: u64) -> Result<([f32; 2], u64)> {
+        // Whole-frame speeds preserve the original add/divide arithmetic.
+        // Fractional speeds integrate tenths, carrying a held frame across
+        // speed changes and arbitrary output block boundaries.
+        let units = if self.phase == 0 && rate >= 10 { 1 } else { 10 };
+        let target = rate * units / 10;
         let mut samples = [0.; 2];
         let mut read = 0;
-        // Preserve the exact ordinary and double-speed mixing paths.
-        if self.phase == 0 && rate >= 10 {
-            for _ in 0..rate / 10 {
-                let Some(next) = self.read()? else { break };
-                samples[0] += next[0];
-                samples[1] += next[1];
-                read += 1;
-            }
-            if read > 0 {
-                samples = samples.map(|v| v / read as f32);
-            }
-            return Ok((samples, read * 10));
-        }
-        // Hold a source sample across output frames at slow rates. Integrate
-        // partial samples when changing speed, keeping both channels and the
-        // source clock continuous across arbitrary output block boundaries.
-        while read < rate {
+        while read < target {
             if self.held.is_none() {
                 self.held = self.read()?;
             }
             let Some(next) = self.held else { break };
-            let amount = (10 - self.phase).min(rate - read);
+            let amount = (units - self.phase).min(target - read);
             samples[0] += next[0] * amount as f32;
             samples[1] += next[1] * amount as f32;
             read += amount;
             self.phase += amount;
-            if self.phase == 10 {
+            if self.phase == units {
                 self.phase = 0;
                 self.held = None;
             }
@@ -223,16 +203,13 @@ impl Playing {
         if read > 0 {
             samples = samples.map(|v| v / read as f32);
         }
-        Ok((samples, read))
+        Ok((samples, read * 10 / units))
     }
 }
 #[derive(Clone)]
 pub struct Control {
     send: SyncSender<Pending>,
-    clock: Arc<Clock>,
-    rendered: Arc<AtomicU64>,
-    next_epoch: Arc<AtomicU64>,
-    failure: Arc<Failure>,
+    transport: Arc<Transport>,
 }
 impl Control {
     /// Schedule at an absolute native mix frame; late requests use the earliest
@@ -243,27 +220,20 @@ impl Control {
         paused: bool,
         factory: impl FnOnce() -> Result<Source> + Send + 'static,
     ) -> Result<Handle> {
-        self.failure.check()?;
+        self.transport.check()?;
         let handle = Handle {
-            epoch: self.next_epoch.fetch_add(1, Ordering::Relaxed),
+            epoch: self.transport.next_epoch.fetch_add(1, Relaxed),
             shared: Arc::new(Shared {
-                failure: self.failure.clone(),
-                clock: self.clock.clone(),
-                paused: AtomicBool::new(paused),
+                transport: self.transport.clone(),
+                at: at.0,
+                flags: AtomicU8::new(if paused { PAUSED } else { 0 }),
                 rate: AtomicU64::new(Speed::Normal.tenths()),
-                suspended: AtomicBool::new(false),
-                stopped: AtomicBool::new(false),
-                ended: AtomicBool::new(false),
                 rendered_units: AtomicU64::new(0),
                 timeline: Mutex::new(VecDeque::with_capacity(512)),
             }),
         };
         self.send
-            .try_send(Pending {
-                factory: Box::new(factory),
-                handle: handle.clone(),
-                at,
-            })
+            .try_send((Box::new(factory), handle.shared.clone()))
             .map_err(|_| anyhow::anyhow!("audio source queue is full or stopped"))?;
         Ok(handle)
     }
@@ -275,162 +245,148 @@ impl Control {
         self.schedule(self.rendered(), paused, factory)
     }
     pub fn rendered(&self) -> NativeFrame {
-        NativeFrame(self.rendered.load(Ordering::Acquire))
+        NativeFrame(self.transport.rendered.load(Acquire))
     }
 }
 /// The same mixer is driven by a live worker or explicitly by the recorder.
 pub struct Mixer {
     receive: Receiver<Pending>,
     playing: Vec<Playing>,
-    control: Control,
+    pub(super) transport: Arc<Transport>,
     pub(crate) frame: u64,
 }
 impl Mixer {
-    pub(crate) fn fail(&self, error: anyhow::Error) {
-        self.control.failure.record(error);
-    }
-    pub(crate) fn failure(&self) -> Arc<Failure> {
-        self.control.failure.clone()
-    }
-    pub(crate) fn clock(&self) -> Arc<Clock> {
-        self.control.clock.clone()
-    }
     pub fn new(clock: Arc<Clock>) -> (Control, Self) {
         let (send, receive) = mpsc::sync_channel(128);
+        let transport = Arc::new(Transport {
+            clock,
+            rendered: AtomicU64::new(0),
+            next_epoch: AtomicU64::new(1),
+            failure: OnceLock::new(),
+        });
         let control = Control {
             send,
-            clock,
-            rendered: Arc::new(AtomicU64::new(0)),
-            next_epoch: Arc::new(AtomicU64::new(1)),
-            failure: Arc::new(Failure::default()),
+            transport: transport.clone(),
         };
-        (
-            control.clone(),
-            Self {
-                receive,
-                playing: Vec::with_capacity(16),
-                control,
-                frame: 0,
-            },
-        )
+        let mixer = Self {
+            receive,
+            playing: Vec::with_capacity(16),
+            transport,
+            frame: 0,
+        };
+        (control, mixer)
     }
     pub fn render(&mut self, output: &mut [[f32; 2]]) -> Result<()> {
-        for pending in self.receive.try_iter() {
-            if pending.handle.shared.stopped.load(Ordering::Acquire) {
+        for (factory, state) in self.receive.try_iter() {
+            if state.has(STOPPED) {
                 continue;
             }
             ensure!(self.playing.len() < 128, "audio source limit exceeded");
             self.playing.push(Playing {
-                source: (pending.factory)()?,
-                handle: pending.handle,
-                at: pending.at,
+                source: factory()?,
+                state,
                 held: None,
                 phase: 0,
             });
         }
         output.fill([0.; 2]);
         for playing in &mut self.playing {
-            let state = playing.handle.shared.clone();
-            if state.stopped.load(Ordering::Acquire)
-                || state.paused.load(Ordering::Acquire)
-                || state.suspended.load(Ordering::Acquire)
-                || state.ended.load(Ordering::Acquire)
-            {
+            let state = &playing.state;
+            if state.flags.load(Acquire) != 0 {
                 continue;
             }
-            let start = playing
-                .at
-                .0
-                .saturating_sub(self.frame)
-                .min(output.len() as u64) as usize;
-            let rate = state.rate.load(Ordering::Acquire);
-            let mut count = 0;
+            let start = state.at.max(self.frame);
+            let offset = (start - self.frame).min(output.len() as u64) as usize;
+            let dest = &mut output[offset..];
+            let rate = state.rate.load(Acquire);
             let mut consumed = 0;
-            for frame in &mut output[start..] {
+            for frame in dest {
                 let (samples, read) = playing.sample(rate)?;
                 if read == 0 {
                     break;
                 }
                 frame[0] += samples[0];
                 frame[1] += samples[1];
-                count += 1;
                 consumed += read;
             }
-            if count > 0 {
-                let source = state.rendered_units.load(Ordering::Relaxed);
-                let span = Span {
-                    start: self.frame + start as u64,
-                    end: self.frame + start as u64 + count,
-                    source,
-                    source_end: source + consumed,
-                    rate,
-                };
-                let mut spans = state.timeline.lock().expect("audio timeline poisoned");
-                if let Some(previous) = spans.back_mut()
-                    && previous.end == span.start
-                    && previous.rate == rate
-                    && previous.source_end == source
-                    && previous.source_end
-                        == previous.source + (previous.end - previous.start) * rate
-                {
-                    previous.end = span.end;
-                    previous.source_end = span.source_end;
-                } else {
-                    if spans.len() == 512 {
-                        spans.pop_front();
-                    }
-                    spans.push_back(span);
-                }
-                state
-                    .rendered_units
-                    .store(source + consumed, Ordering::Release);
+            if consumed != 0 {
+                playing.state.publish(start, rate, consumed);
             }
         }
         // All source destruction happens here, never in the device callback.
-        self.playing.retain(|p| {
-            !p.handle.shared.stopped.load(Ordering::Acquire)
-                && !p.handle.shared.ended.load(Ordering::Acquire)
-        });
+        self.playing.retain(|p| !p.state.has(STOPPED | ENDED));
         self.frame += output.len() as u64;
-        self.control.rendered.store(self.frame, Ordering::Release);
+        self.transport.rendered.store(self.frame, Release);
         Ok(())
+    }
+}
+
+impl Shared {
+    fn has(&self, mask: u8) -> bool {
+        self.flags.load(Acquire) & mask != 0
+    }
+
+    fn set(&self, flag: u8, value: bool) {
+        if value {
+            self.flags.fetch_or(flag, Release);
+        } else {
+            self.flags.fetch_and(!flag, Release);
+        }
+    }
+
+    fn publish(&self, start: u64, rate: u64, consumed: u64) {
+        let source = self.rendered_units.load(Relaxed);
+        let source_end = source + consumed;
+        let mut spans = self.timeline.lock().expect("audio timeline poisoned");
+        // The committed source endpoint already accounts for fractional frames.
+        // Merge only if extending the old rate to this start lands exactly there.
+        if let Some(last) = spans.back_mut()
+            && last.rate == rate
+            && last.source_end == source
+            && source - last.source == (start - last.start).saturating_mul(rate)
+        {
+            last.source_end = source_end;
+        } else {
+            if spans.len() == 512 {
+                spans.pop_front();
+            }
+            spans.push_back(Span {
+                start,
+                rate,
+                source,
+                source_end,
+            });
+        }
+        self.rendered_units.store(source_end, Release);
     }
 }
 pub struct Offline {
     mixer: Mixer,
-    clock: Arc<Clock>,
-    channel: usize,
-    frame: [[f32; 2]; 1],
+    right: Option<f32>,
 }
 impl Offline {
     pub fn new() -> (Control, Self) {
         let clock = Arc::new(Clock::new(super::SOURCE_RATE));
         clock.manual(NativeFrame(0));
-        let (control, mixer) = Mixer::new(clock.clone());
-        (
-            control,
-            Self {
-                mixer,
-                clock,
-                channel: 0,
-                frame: [[0.; 2]],
-            },
-        )
+        let (control, mixer) = Mixer::new(clock);
+        (control, Self { mixer, right: None })
     }
 }
 impl Iterator for Offline {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        if self.channel == 0 {
+        if let Some(right) = self.right.take() {
             self.mixer
-                .render(&mut self.frame)
-                .expect("offline audio render failed");
+                .transport
+                .clock
+                .manual(NativeFrame(self.mixer.frame));
+            return Some(right);
         }
-        let value = self.frame[0][self.channel];
-        self.channel ^= 1;
-        if self.channel == 0 {
-            self.clock.manual(NativeFrame(self.mixer.frame));
-        }
-        Some(value)
+        let mut frame = [[0.; 2]];
+        self.mixer
+            .render(&mut frame)
+            .expect("offline audio render failed");
+        self.right = Some(frame[0][1]);
+        Some(frame[0][0])
     }
 }

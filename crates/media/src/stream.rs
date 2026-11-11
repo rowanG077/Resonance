@@ -2,12 +2,12 @@
 use crate::{
     AudioChunk, MovieDecoder, MovieEvent, Mpeg1, Track, VideoFrame, decoder, output::Resampler,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use resonance_audio::playback::{Converter, Pcm, SOURCE_BLOCK};
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -17,16 +17,10 @@ use std::{
 struct Shared {
     audio: Arc<Pcm>,
     cancelled: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: OnceLock<String>,
 }
 impl Shared {
-    fn feed(
-        &self,
-        mut prepared: VecDeque<AudioChunk>,
-        decoder: Track<AudioChunk>,
-        input_rate: u32,
-        output_rate: u32,
-    ) -> Result<()> {
+    fn feed(&self, decoder: Track<AudioChunk>, input_rate: u32, output_rate: u32) -> Result<()> {
         let mut resampler = (input_rate != output_rate)
             .then(|| Resampler::between(input_rate, output_rate))
             .transpose()?;
@@ -49,11 +43,7 @@ impl Shared {
             Ok(())
         };
         while !self.cancelled.load(Ordering::Acquire) {
-            let chunk = match prepared.pop_front() {
-                Some(chunk) => Some(chunk),
-                None => decoder.try_next()?,
-            };
-            if let Some(chunk) = chunk {
+            if let Some(chunk) = decoder.try_next()? {
                 ensure!(chunk.start_frame == decoded, "discontinuous movie audio");
                 decoded += chunk.samples.len() as u64 / 2;
                 let Some(resampler) = &mut resampler else {
@@ -91,39 +81,29 @@ impl MovieStream {
     /// Deliver both prepared and newly decoded audio at the requested output rate.
     pub fn start(decoder: MovieDecoder, prepared: VecDeque<MovieEvent>, rate: u32) -> Result<Self> {
         ensure!(rate > 0, "invalid movie output rate");
-        let mut audio = VecDeque::new();
-        let mut video = VecDeque::new();
         for event in prepared {
             match event {
-                MovieEvent::Audio(chunk) => audio.push_back(chunk),
-                MovieEvent::Video(frame) => video.push_back(frame),
+                MovieEvent::Audio(chunk) => decoder.audio.queue().prepared.push_back(chunk),
+                MovieEvent::Video(frame) => decoder.video.track.queue().prepared.push_back(frame),
                 MovieEvent::End => anyhow::bail!("movie ended during preparation"),
             }
         }
         let shared = Arc::new(Shared {
             audio: Arc::new(Pcm::new(rate)),
             cancelled: AtomicBool::new(false),
-            error: Mutex::new(None),
+            error: OnceLock::new(),
         });
         let state = shared.clone();
-        let MovieDecoder {
-            audio: decoder_audio,
-            video: mut decoder_video,
-            format,
-            ..
-        } = decoder;
         thread::Builder::new()
             .name("resonance-movie-feed".into())
             .spawn(move || {
-                if let Err(error) = state.feed(audio, decoder_audio, format.sample_rate, rate) {
-                    *state.error.lock().expect("movie fault queue poisoned") =
-                        Some(format!("{error:#}"));
+                if let Err(error) = state.feed(decoder.audio, decoder.format.sample_rate, rate) {
+                    let _ = state.error.set(format!("{error:#}"));
                 }
             })?;
-        decoder_video.prepared = Mutex::new(video);
         Ok(Self {
             shared,
-            video: decoder_video,
+            video: decoder.video,
         })
     }
     pub fn audio(&self) -> Arc<Pcm> {
@@ -140,7 +120,7 @@ impl MovieStream {
         self.video.advance_video(frames, lookahead, position)
     }
     pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        self.video.try_video()
+        self.video.track.try_next()
     }
     pub fn complete(&self) -> bool {
         self.shared.audio.finished() && self.video_complete()
@@ -166,13 +146,7 @@ impl MovieStream {
         }
     }
     pub fn check(&self) -> Result<()> {
-        if let Some(error) = self
-            .shared
-            .error
-            .lock()
-            .expect("movie fault queue poisoned")
-            .as_ref()
-        {
+        if let Some(error) = self.shared.error.get() {
             anyhow::bail!("movie feed failed: {error}");
         }
         Ok(())
@@ -187,8 +161,7 @@ impl Drop for MovieStream {
 /// A bounded decoder driven by the caller's clock. Credits supply their own
 /// music, so they need only this part of ordinary movie playback.
 pub struct VideoStream {
-    video: Track<VideoFrame>,
-    prepared: Mutex<VecDeque<VideoFrame>>,
+    pub(super) track: Track<VideoFrame>,
 }
 
 impl Mpeg1 {
@@ -204,33 +177,26 @@ impl VideoStream {
         capacity: usize,
         audio_duration: Option<Duration>,
     ) -> Result<Self> {
-        let video = Track::start("movie-video-decoder", capacity, move |stop, sender| {
-            // Even late pictures may be references for the next frame. Decode
-            // in order and let the consumer choose the newest due picture.
-            let mut count = 0;
-            while !stop.load(Ordering::Acquire) {
-                let Some(frame) = reader.next_frame()? else {
-                    ensure!(count != 0, "movie contains no video frames");
-                    if let Some(audio) = audio_duration {
-                        let video = decoder::timestamp(reader.rate, count);
-                        ensure!(
-                            video.abs_diff(audio) < Duration::from_millis(100),
-                            "movie audio and video durations disagree: {audio:?} audio, {video:?} video"
-                        );
-                    }
-                    break;
-                };
+        // Even late pictures may be references for the next frame. Decode
+        // in order and let the consumer choose the newest due picture.
+        let mut count = 0;
+        let track = Track::decode("movie-video-decoder", capacity, move || {
+            let frame = reader.next_frame()?;
+            if frame.is_some() {
                 count += 1;
-                sender
-                    .send(Ok(Some(frame)))
-                    .context("movie consumer closed")?;
+            } else {
+                ensure!(count != 0, "movie contains no video frames");
+                if let Some(audio) = audio_duration {
+                    let video = decoder::timestamp(reader.rate, count);
+                    ensure!(
+                        video.abs_diff(audio) < Duration::from_millis(100),
+                        "movie audio and video durations disagree: {audio:?} audio, {video:?} video"
+                    );
+                }
             }
-            Ok(())
+            Ok(frame)
         })?;
-        Ok(Self {
-            video,
-            prepared: Default::default(),
-        })
+        Ok(Self { track })
     }
 
     pub fn advance_video(
@@ -252,7 +218,7 @@ impl VideoStream {
             if frames.len() >= lookahead {
                 break;
             }
-            let Some(frame) = self.try_video()? else {
+            let Some(frame) = self.track.try_next()? else {
                 break;
             };
             frames.push_back(frame);
@@ -260,19 +226,7 @@ impl VideoStream {
         Ok(latest)
     }
 
-    pub(super) fn try_video(&self) -> Result<Option<VideoFrame>> {
-        if let Some(frame) = self
-            .prepared
-            .lock()
-            .expect("movie frames poisoned")
-            .pop_front()
-        {
-            return Ok(Some(frame));
-        }
-        self.video.try_next()
-    }
-
     pub fn video_complete(&self) -> bool {
-        self.video.complete()
+        self.track.complete()
     }
 }

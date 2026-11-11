@@ -4,30 +4,26 @@ use super::*;
 use crate::data::Command;
 
 pub fn simple_pcm(loaded: Arc<Loaded>) -> Result<Option<Vec<i16>>> {
+    let resources = loaded.resources();
+    let simple = |command: &Command| {
+        matches!(
+            command,
+            Command::AgePeriod { .. }
+                | Command::Interpolation { .. }
+                | Command::SelectControl { .. }
+                | Command::StartSample { .. }
+                | Command::Wait { .. }
+                | Command::StopSample
+                | Command::SetAge { .. }
+                | Command::End
+        )
+    };
     if loaded.score().first_events.is_empty()
-        || loaded
-            .resources()
+        || resources
             .samples
             .values()
             .any(|sample| sample.loop_length != 0)
-        || loaded
-            .resources()
-            .programs
-            .values()
-            .flatten()
-            .any(|command| {
-                !matches!(
-                    command,
-                    Command::AgePeriod { .. }
-                        | Command::Interpolation { .. }
-                        | Command::SelectControl { .. }
-                        | Command::StartSample { .. }
-                        | Command::Wait { .. }
-                        | Command::StopSample
-                        | Command::SetAge { .. }
-                        | Command::End
-                )
-            })
+        || !resources.programs.values().flatten().all(simple)
     {
         return Ok(None);
     }
@@ -46,8 +42,5 @@ pub fn simple_pcm(loaded: Arc<Loaded>) -> Result<Option<Vec<i16>>> {
             pcm.extend(frame[0].map(|v| v as i16));
         }
     }
-    if pcm.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(pcm))
+    Ok((!pcm.is_empty()).then_some(pcm))
 }

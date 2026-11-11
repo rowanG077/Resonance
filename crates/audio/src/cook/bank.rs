@@ -22,31 +22,22 @@ pub struct MissingObject {
     pub id: u16,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Sound {
-    pub object: u16,
-    pub priority: u8,
-    pub max_voices: u8,
-    pub volume: u8,
-    pub pan: u8,
-    pub key: u8,
-    pub volume_group: u8,
-}
+read::records! {
+    #[derive(Clone, Copy, Debug, Serialize)]
+    pub struct Sound {
+        object: u16 = 2, priority: u8 = 5, max_voices: u8 = 4,
+        volume: u8 = 6, pan: u8 = 7, key: u8 = 8, volume_group: u8 = 9,
+    }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct Page {
-    pub object: u16,
-    pub priority: u8,
-    pub max_voices: u8,
-}
+    #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+    pub struct Page {
+        object: u16 = 0, priority: u8 = 2, max_voices: u8 = 3,
+    }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct Channel {
-    pub program: u8,
-    pub volume: u8,
-    pub pan: u8,
-    pub reverb: u8,
-    pub chorus: u8,
+    #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+    pub struct Channel {
+        program: u8 = 0, volume: u8 = 1, pan: u8 = 2, reverb: u8 = 3, chorus: u8 = 4,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -173,15 +164,7 @@ impl<'a> Bank<'a> {
                 let records = read::slice(sections[0], extra + 4, count * 10)?;
                 for record in records.as_chunks::<10>().0 {
                     let id = read::u16(record, 0)?;
-                    let sound = Sound {
-                        object: read::u16(record, 2)?,
-                        priority: record[5],
-                        max_voices: record[4],
-                        volume: record[6],
-                        pan: record[7],
-                        key: record[8],
-                        volume_group: record[9],
-                    };
+                    let sound = Sound::read(record)?;
                     ensure!(
                         sound.volume <= 127 && sound.pan <= 127 && sound.key <= 127,
                         "invalid sound controls for {id}"
@@ -224,23 +207,8 @@ impl<'a> Bank<'a> {
 
     pub fn music_setups(&self) -> Result<BTreeMap<u16, BTreeMap<u16, MusicSetup>>> {
         self.music_groups
-            .iter()
-            .map(|(&group, &at)| {
-                let mut cursor = read::u32(self.sections[0], at + 36)? as usize;
-                let mut setups = BTreeMap::new();
-                loop {
-                    let id = read::u16(self.sections[0], cursor)?;
-                    if id == u16::MAX {
-                        break;
-                    }
-                    ensure!(
-                        setups.insert(id, self.music_setup(group, id)?).is_none(),
-                        "duplicate music setup {id}"
-                    );
-                    cursor += 84;
-                }
-                Ok((group, setups))
-            })
+            .keys()
+            .map(|&id| Ok((id, self.setups(id, None)?)))
             .collect()
     }
 
@@ -352,70 +320,78 @@ impl<'a> Bank<'a> {
 
     /// Resolve a music group and setup into program pages and sixteen channel states.
     pub fn music_setup(&self, group: u16, setup: u16) -> Result<MusicSetup> {
-        let at = *self
+        self.setups(group, Some(setup))?
+            .remove(&setup)
+            .with_context(|| format!("music setup {setup} is missing in group {group}"))
+    }
+
+    // A group shares its pages. Read them once even when enumerating the
+    // entire directory. A single lookup still stops at the requested setup.
+    fn setups(&self, group: u16, wanted: Option<u16>) -> Result<BTreeMap<u16, MusicSetup>> {
+        let start = *self
             .music_groups
             .get(&group)
             .with_context(|| format!("music group {group} is missing"))?;
         let project = self.sections[0];
-        let descriptor = read::slice(project, at, 40)?;
-        let pages = |at| -> Result<BTreeMap<u8, Page>> {
-            let mut at = at;
+        let descriptor = read::slice(project, start, 40)?;
+        let mut at = read::u32(descriptor, 36)? as usize;
+        let mut setups = BTreeMap::new();
+        // An empty directory has no setup and need not provide page tables.
+        if wanted.is_none() && read::u16(project, at)? == u16::MAX {
+            return Ok(setups);
+        }
+        let pages = |offset| -> Result<_> {
+            let mut cursor = read::u32(descriptor, offset)? as usize;
             let mut result = BTreeMap::new();
             loop {
-                let entry = read::slice(project, at, 6)?;
+                let entry = read::slice(project, cursor, 6)?;
                 let program = entry[4];
                 if program == 255 {
-                    break;
+                    return Ok(result);
                 }
                 ensure!(program < 128, "invalid instrument program");
-                let page = Page {
-                    object: read::u16(entry, 0)?,
-                    priority: entry[2],
-                    max_voices: entry[3],
-                };
                 ensure!(
-                    result.insert(program, page).is_none(),
+                    result.insert(program, Page::read(entry)?).is_none(),
                     "duplicate instrument program {program}"
                 );
-                at += 6;
+                cursor += 6;
             }
-            Ok(result)
         };
-        let normal = pages(read::u32(descriptor, 28)? as usize)?;
-        let drums = pages(read::u32(descriptor, 32)? as usize)?;
-        let mut at = read::u32(descriptor, 36)? as usize;
-        let record = loop {
+        let normal = pages(28)?;
+        let drums = pages(32)?;
+        loop {
             let id = read::u16(project, at)?;
-            ensure!(
-                id != u16::MAX,
-                "music setup {setup} is missing in group {group}"
-            );
-            let record = read::slice(project, at, 84)?;
-            if id == setup {
-                break record;
+            if id == u16::MAX {
+                break;
             }
+            ensure!(!setups.contains_key(&id), "duplicate music setup {id}");
+            let record = read::slice(project, at, 84)?;
             at += 84;
-        };
-        let mut channels = [Channel::default(); 16];
-        for (channel, bytes) in channels.iter_mut().zip(record[4..].as_chunks::<5>().0) {
-            ensure!(
-                bytes.iter().all(|v| *v <= 127),
-                "invalid music setup control"
+            if wanted.is_some_and(|target| target != id) {
+                continue;
+            }
+            let mut channels = [Channel::default(); 16];
+            for (channel, bytes) in channels.iter_mut().zip(record[4..].chunks_exact(5)) {
+                ensure!(
+                    bytes.iter().all(|v| *v <= 127),
+                    "invalid music setup control"
+                );
+                *channel = Channel::read(bytes)?;
+            }
+            setups.insert(
+                id,
+                MusicSetup {
+                    group,
+                    normal: normal.clone(),
+                    drums: drums.clone(),
+                    channels,
+                },
             );
-            *channel = Channel {
-                program: bytes[0],
-                volume: bytes[1],
-                pan: bytes[2],
-                reverb: bytes[3],
-                chorus: bytes[4],
-            };
+            if wanted.is_some() {
+                break;
+            }
         }
-        Ok(MusicSetup {
-            group,
-            normal,
-            drums,
-            channels,
-        })
+        Ok(setups)
     }
 
     fn sample_entry(&self, id: u16) -> Result<(&'a [u8], &'a [u8], &'a [u8])> {
@@ -448,11 +424,12 @@ impl<'a> Bank<'a> {
         ensure!(format_count >> 24 == 0, "sample {id}: unsupported encoding");
         let count = format_count & 0x00ff_ffff;
         let metadata = read::slice(directory, read::u32(entry, 28)? as usize, 40)?;
-        let mut coefficients = [[0i16; 2]; 8];
-        for (index, pair) in coefficients.iter_mut().enumerate() {
-            pair[0] = read::u16(metadata, 8 + index * 4)? as i16;
-            pair[1] = read::u16(metadata, 10 + index * 4)? as i16;
-        }
+        let coefficients = std::array::from_fn(|pair| {
+            std::array::from_fn(|i| {
+                let at = 8 + pair * 4 + i * 2;
+                i16::from_be_bytes([metadata[at], metadata[at + 1]])
+            })
+        });
         let payload = read::slice(
             payload,
             read::u32(entry, 4)? as usize,
@@ -465,35 +442,31 @@ impl<'a> Bank<'a> {
             u64::from(loop_start) + u64::from(loop_length) <= u64::from(count),
             "sample loop exceeds payload"
         );
+        let decode = |range, predictor_scale, history| {
+            dsp::decode_range(
+                payload,
+                range,
+                coefficients,
+                dsp::State {
+                    predictor_scale,
+                    history,
+                },
+            )
+        };
         Ok(Sample {
             key: (rate_key >> 24) as u8,
             rate: rate_key as u16,
             loop_start,
             loop_length,
-            pcm: dsp::decode_range(
-                payload,
-                0..count,
-                coefficients,
-                dsp::State {
-                    predictor_scale: metadata[2],
-                    history: [0; 2],
-                },
-            )?,
-            loop_pcm: if loop_length != 0 {
-                dsp::decode_range(
-                    payload,
-                    loop_start..loop_start + loop_length,
-                    coefficients,
-                    dsp::State {
-                        predictor_scale: metadata[3],
-                        history: [
-                            read::u16(metadata, 6)? as i16,
-                            read::u16(metadata, 4)? as i16,
-                        ],
-                    },
-                )?
-            } else {
+            pcm: decode(0..count, metadata[2], [0; 2])?,
+            loop_pcm: if loop_length == 0 {
                 Vec::new()
+            } else {
+                let history = [
+                    read::u16(metadata, 6)? as i16,
+                    read::u16(metadata, 4)? as i16,
+                ];
+                decode(loop_start..loop_start + loop_length, metadata[3], history)?
             },
         })
     }

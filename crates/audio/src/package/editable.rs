@@ -114,93 +114,92 @@ impl Program {
             .or(environment)
             .context("audio program requires a playback environment")?;
         cache.prune();
-        let mut captured = BTreeMap::new();
-        let mut samples = BTreeMap::new();
+        let mut captured = BTreeMap::<String, Arc<[u8]>>::new();
         const BUDGET_ERROR: &str = "music bank exceeds decoded frame budget";
         let mut remaining = 32_000_000usize;
+        let mut samples = BTreeMap::new();
         for (id, sample) in self.samples {
-            if let Some(clock) = sample.silence {
+            let Sample {
+                path,
+                silence,
+                key,
+                loop_start,
+                loop_length,
+            } = sample;
+            // Silence and recordings have precisely the same first-pass/loop
+            // layout. Charge every binding, including cache hits, to this bank.
+            let bind = |rate, pcm, loop_pcm| {
+                Arc::new(super::Sample {
+                    key,
+                    rate,
+                    loop_start,
+                    loop_length,
+                    pcm,
+                    loop_pcm,
+                })
+            };
+            let decoded = if let Some(clock) = silence {
                 ensure!(
-                    sample.path.is_empty()
-                        && clock.sample_rate > 0
-                        && clock.frames > sample.loop_length,
+                    path.is_empty() && clock.sample_rate > 0 && clock.frames > loop_length,
                     "invalid silent instrument"
                 );
-                remaining = remaining
-                    .checked_sub(clock.frames as usize)
-                    .context(BUDGET_ERROR)?;
-                samples.insert(
-                    id,
-                    Arc::new(super::Sample {
-                        key: sample.key,
-                        rate: clock.sample_rate,
-                        loop_start: sample.loop_start,
-                        loop_length: sample.loop_length,
-                        pcm: vec![0; (clock.frames - sample.loop_length) as usize],
-                        loop_pcm: vec![0; sample.loop_length as usize],
-                    }),
-                );
-                continue;
-            }
-            recording_path(&sample.path)?;
-            let bytes = match captured.entry(sample.path.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let bytes = read(&sample.path, MAX_SAMPLE_BYTES)
-                        .with_context(|| format!("instrument sample {}", sample.path))?;
+                ensure!(clock.frames as usize <= remaining, BUDGET_ERROR);
+                bind(
+                    clock.sample_rate,
+                    vec![0; (clock.frames - loop_length) as usize],
+                    vec![0; loop_length as usize],
+                )
+            } else {
+                recording_path(&path)?;
+                let bytes = if let Some(bytes) = captured.get(&path) {
+                    bytes
+                } else {
+                    let bytes = read(&path, MAX_SAMPLE_BYTES)
+                        .with_context(|| format!("instrument sample {path}"))?;
                     ensure!(
                         bytes.len() <= MAX_SAMPLE_BYTES,
                         "instrument sample exceeds read budget"
                     );
-                    entry.insert(bytes).clone()
+                    captured.entry(path.clone()).or_insert(bytes)
+                };
+                // The weak input keeps its allocation address unique while
+                // cached. Never compare the contents of captured files.
+                let identity = (bytes.as_ptr() as usize, key, loop_start, loop_length);
+                if let Some(cached) = cache
+                    .0
+                    .get(&identity)
+                    .and_then(|(_, sample)| sample.upgrade())
+                {
+                    cached
+                } else {
+                    let reader = crate::flac::Reader::from_bytes(bytes)
+                        .with_context(|| format!("decode instrument {path}"))?;
+                    let spec = reader.format();
+                    ensure!(spec.frames as usize <= remaining, BUDGET_ERROR);
+                    ensure!(
+                        spec.channels == 1,
+                        "instrument {path} requires mono PCM16 FLAC"
+                    );
+                    let first = spec
+                        .frames
+                        .checked_sub(loop_length)
+                        .with_context(|| format!("loop waveform exceeds instrument {path}"))?;
+                    let rate = spec
+                        .sample_rate
+                        .try_into()
+                        .context("unsupported instrument sample rate")?;
+                    let mut pcm = reader.decode(remaining)?;
+                    let loop_pcm = pcm.split_off(first as usize);
+                    let decoded = bind(rate, pcm, loop_pcm);
+                    cache
+                        .0
+                        .insert(identity, (Arc::downgrade(bytes), Arc::downgrade(&decoded)));
+                    decoded
                 }
             };
-            // The weak input reference keeps its allocation address unique
-            // while cached; this cache never compares file contents.
-            let key = (
-                bytes.as_ptr() as usize,
-                sample.key,
-                sample.loop_start,
-                sample.loop_length,
-            );
-            if let Some(cached) = cache.0.get(&key).and_then(|(_, sample)| sample.upgrade()) {
-                remaining = remaining
-                    .checked_sub(cached.pcm.len() + cached.loop_pcm.len())
-                    .context(BUDGET_ERROR)?;
-                samples.insert(id, cached);
-                continue;
-            }
-            let reader = crate::flac::Reader::from_bytes(&bytes)
-                .with_context(|| format!("decode instrument {}", sample.path))?;
-            let spec = reader.format();
-            ensure!(spec.frames as usize <= remaining, BUDGET_ERROR);
-            ensure!(
-                spec.channels == 1,
-                "instrument {} requires mono PCM16 FLAC",
-                sample.path
-            );
-            let first_frames = spec
-                .frames
-                .checked_sub(sample.loop_length)
-                .with_context(|| format!("loop waveform exceeds instrument {}", sample.path))?;
-            let rate = spec
-                .sample_rate
-                .try_into()
-                .context("unsupported instrument sample rate")?;
-            let mut pcm = reader.decode(remaining)?;
-            remaining -= pcm.len();
-            let loop_pcm = pcm.split_off(first_frames as usize);
-            let decoded = Arc::new(super::Sample {
-                key: sample.key,
-                rate,
-                loop_start: sample.loop_start,
-                loop_length: sample.loop_length,
-                pcm,
-                loop_pcm,
-            });
-            cache
-                .0
-                .insert(key, (Arc::downgrade(&bytes), Arc::downgrade(&decoded)));
+            remaining = remaining
+                .checked_sub(decoded.pcm.len() + decoded.loop_pcm.len())
+                .context(BUDGET_ERROR)?;
             samples.insert(id, decoded);
         }
         Loaded::new(

@@ -7,10 +7,12 @@ use super::{
     kernel::Kernel,
     stream::{Output, Stream},
 };
+#[cfg(test)]
+use crate::data::Note;
 use crate::{
     BLOCK_FRAMES, CONTROLS_PER_BLOCK,
-    data::{Note, VoiceSource},
-    music_voice::{HostRequest, MessageTarget, Voice},
+    data::VoiceSource,
+    music_voice::{HostRequest, MessageTarget},
     package::Loaded,
 };
 use anyhow::{Result, ensure};
@@ -23,10 +25,10 @@ pub(crate) use allocation::Lease;
 
 #[derive(Clone)]
 pub(crate) struct Control(Arc<Mutex<ControlState>>);
-struct ControlState {
+pub(super) struct ControlState {
     state: u32,
     draws: u64,
-    pool: allocation::Pool,
+    pub(super) pool: allocation::Pool,
     variables: [i32; 16],
 }
 impl Default for Control {
@@ -40,7 +42,7 @@ impl Default for Control {
     }
 }
 impl Control {
-    fn state(&self) -> MutexGuard<'_, ControlState> {
+    pub(super) fn state(&self) -> MutexGuard<'_, ControlState> {
         self.0.lock().expect("synthesizer control lock poisoned")
     }
 
@@ -60,49 +62,20 @@ impl Control {
     pub(crate) fn below(&self, upper: u16) -> u16 {
         self.next() % upper
     }
-    pub(super) fn allocate(
-        &self,
-        source: VoiceSource,
-        note: Note,
+}
+
+impl ControlState {
+    pub(super) fn publish(
+        &mut self,
+        active: &super::Active<'_>,
         priority: Option<u16>,
-    ) -> Option<Lease> {
-        self.state().pool.allocate(
-            source,
-            priority.unwrap_or(u16::from(note.priority)),
-            note.max_voices,
-        )
-    }
-    pub(super) fn free(&self, lease: Lease) {
-        self.state().pool.free(lease);
-    }
-    pub(super) fn child(&self, parent: Lease, note: Note, priority: Option<u16>) -> Option<Lease> {
-        self.state().pool.child(
-            parent,
-            priority.unwrap_or(u16::from(note.priority)),
-            note.max_voices,
-        )
-    }
-    pub(super) fn owns(&self, lease: Lease) -> bool {
-        self.state().pool.owns(lease)
-    }
-    pub(super) fn handle(&self, lease: Lease) -> u32 {
-        self.state().pool.handle(lease)
-    }
-    fn resolve(&self, handle: u32) -> Option<Lease> {
-        self.state().pool.resolve(handle)
-    }
-    pub(super) fn update(
-        &self,
-        lease: Lease,
-        voice: &crate::music_voice::Voice<'_>,
-        initialized: bool,
-        priority: Option<u16>,
+        started: bool,
     ) {
-        let (authored, age) = voice.allocation_priority();
-        self.state().pool.update(
-            lease,
+        let (authored, age) = active.voice.allocation_priority();
+        self.pool.update(
+            active.lease,
             (priority.unwrap_or(u16::from(authored)), age),
-            initialized,
+            started,
         );
     }
 }
@@ -135,7 +108,6 @@ struct Entry {
     output: Arc<Mutex<Output>>,
     inputs: [LiveControls; CONTROLS_PER_BLOCK],
     complete: bool,
-    messages_sent: usize,
 }
 
 impl Entry {
@@ -189,7 +161,6 @@ impl State {
         for quantum in 0..CONTROLS_PER_BLOCK {
             // Publish all priority changes before admitting any notes.
             for entry in &mut self.entries {
-                entry.messages_sent = 0;
                 let priority = entry.inputs[quantum].priority;
                 entry.update(|kernel| kernel.set_priority(priority));
             }
@@ -218,14 +189,15 @@ impl State {
         }
     }
 
-    /// Snapshot recipients in creation order. Delivery may retire another
-    /// recipient, so every operation checks the original slot generation.
-    fn select(&self, matches: impl Fn(Lease, &Voice<'_>) -> bool) -> Vec<(usize, Lease)> {
+    /// Snapshot positions in creation order. Within a pass an entry can only
+    /// append voices or mark them retired. No position can change hands until
+    /// block publication, even when a newly spawned child reuses a stolen slot.
+    fn select(&self, matches: impl Fn(&super::Active<'_>) -> bool) -> Vec<(usize, usize)> {
         let mut selected = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
-            for (lease, voice) in entry.kernel().active() {
-                if matches(lease, voice) {
-                    selected.push((index, lease));
+            for (id, active) in entry.kernel().voices.iter().enumerate() {
+                if !active.retired && matches(active) {
+                    selected.push((index, id));
                 }
             }
         }
@@ -234,32 +206,44 @@ impl State {
 
     fn run_macros(&mut self, errors: &mut Vec<anyhow::Error>) {
         self.sync_slots();
-        let ready = self.select(|_, v| v.commands_ready());
         // Children and delivered messages become runnable in the next quantum.
         let mut messages = Vec::new();
-        for (index, slot) in ready {
+        // Each entry's voices are consecutive. Roll back only its messages on error.
+        let mut sender = None;
+        let mut first = 0;
+        for (index, id) in self.select(|v| v.voice.commands_ready()) {
+            if sender != Some(index) {
+                sender = Some(index);
+                first = messages.len();
+            }
             let result = (|| -> Result<()> {
                 let mut fuel = crate::music_voice::INSTRUCTION_BUDGET;
                 while let Some(request) =
-                    self.entries[index].update(|kernel| kernel.run_macro(slot, &mut fuel))?
+                    self.entries[index].update(|k| k.run_macro(id, &mut fuel))?
                 {
                     match request {
                         HostRequest::Group { group, kill } => {
-                            self.apply_group(index, slot, group, kill, errors);
+                            for (recipient, other) in
+                                self.select(|v| v.voice.exclusive_group == group)
+                            {
+                                if (recipient, other) != (index, id)
+                                    && let Err(error) = self.entries[recipient]
+                                        .update(|k| k.apply_group(other, kill))
+                                {
+                                    self.fail(recipient, error, errors);
+                                }
+                            }
                         }
                         HostRequest::Message { target, value } => {
                             ensure!(
-                                self.entries[index].messages_sent < super::MESSAGE_BUDGET,
+                                messages.len() - first < super::MESSAGE_BUDGET,
                                 "audio message-delivery budget exceeded"
                             );
-                            self.entries[index].messages_sent += 1;
-                            messages.push((index, target, value));
+                            messages.push((target, value));
                         }
                         HostRequest::Spawn { note, instruction } => {
-                            self.entries[index]
-                                .update(|kernel| kernel.spawn_child(slot, note, instruction))?;
-                            // Allocation may retire another ready voice, including
-                            // one belonging to another entry.
+                            self.entries[index].update(|k| k.spawn_child(id, note, instruction))?;
+                            // Allocation can retire another entry's ready voice.
                             self.sync_slots();
                         }
                     }
@@ -267,13 +251,33 @@ impl State {
                 Ok(())
             })();
             if let Err(error) = result {
-                messages.retain(|(sender, _, _)| *sender != index);
+                messages.truncate(first);
                 self.fail(index, error, errors);
             }
         }
-        let mut full_mailboxes = Vec::new();
-        for (_, target, value) in messages {
-            self.send_message(target, value, &mut full_mailboxes, errors);
+        let mut full = Vec::new();
+        for (target, value) in messages {
+            let recipients = match target {
+                MessageTarget::Handle(handle) => {
+                    let Some(lease) = self.random.state().pool.resolve(handle) else {
+                        continue;
+                    };
+                    self.select(|v| v.lease == lease)
+                }
+                MessageTarget::Macro(program) => self.select(|v| v.voice.note.macro_id == program),
+            };
+            for (index, id) in recipients {
+                if !full.contains(&(index, id))
+                    && let Err(error) =
+                        self.entries[index].update(|k| k.voices[id].voice.send_message(value))
+                {
+                    full.push((index, id));
+                    errors.push(error.context(format!(
+                        "audio message recipient at source frame {}",
+                        self.frame
+                    )));
+                }
+            }
         }
     }
 
@@ -294,59 +298,6 @@ impl State {
             self.frame
         )));
     }
-
-    fn send_message(
-        &mut self,
-        target: MessageTarget,
-        value: i32,
-        full_mailboxes: &mut Vec<Lease>,
-        errors: &mut Vec<anyhow::Error>,
-    ) {
-        let targets = match target {
-            MessageTarget::Handle(handle) => {
-                let Some(recipient) = self.random.resolve(handle) else {
-                    return;
-                };
-                self.select(|lease, _| lease == recipient)
-            }
-            MessageTarget::Macro(program) => {
-                self.select(|_, voice| voice.original_macro == program)
-            }
-        };
-        for (index, lease) in targets {
-            if full_mailboxes.contains(&lease) {
-                continue;
-            }
-            if let Err(error) =
-                self.entries[index].update(|kernel| kernel.send_message(lease, value))
-            {
-                full_mailboxes.push(lease);
-                errors.push(error.context(format!(
-                    "audio message recipient at source frame {}",
-                    self.frame
-                )));
-            }
-        }
-    }
-
-    fn apply_group(
-        &mut self,
-        caller: usize,
-        slot: Lease,
-        group: u8,
-        kill: bool,
-        errors: &mut Vec<anyhow::Error>,
-    ) {
-        for (index, other) in self.select(|_, voice| voice.exclusive_group == group) {
-            if (index, other) == (caller, slot) {
-                continue;
-            }
-            if let Err(error) = self.entries[index].update(|kernel| kernel.apply_group(other, kill))
-            {
-                self.fail(index, error, errors);
-            }
-        }
-    }
 }
 
 /// Ordinary FLAC effects occupy the same bounded effect slots as programs.
@@ -360,7 +311,7 @@ impl EffectVoice {
         self.control.below(100) < u16::from(percent)
     }
     pub(crate) fn active(&self) -> bool {
-        self.control.owns(self.lease)
+        self.control.state().pool.owns(self.lease)
     }
     pub(crate) fn priority(&self, priority: u16) {
         self.control
@@ -374,7 +325,7 @@ impl EffectVoice {
 }
 impl Drop for EffectVoice {
     fn drop(&mut self) {
-        self.control.free(self.lease);
+        self.control.state().pool.free(self.lease);
     }
 }
 
@@ -427,7 +378,6 @@ impl Synthesizer {
             output: output.clone(),
             inputs: [LiveControls::default(); CONTROLS_PER_BLOCK],
             complete: false,
-            messages_sent: 0,
         });
         Ok(Stream {
             output,
@@ -440,7 +390,7 @@ impl Synthesizer {
             .entries
             .iter_mut()
             .find(|entry| Arc::ptr_eq(&entry.output, &stream.output))
-            .and_then(|entry| entry.update(|kernel| kernel.take_preview()))
+            .and_then(|entry| entry.update(|kernel| kernel.result.take()))
     }
 
     pub(super) fn last_loop_frame(&self, stream: &Stream) -> Option<u64> {
@@ -448,7 +398,7 @@ impl Synthesizer {
             .entries
             .iter()
             .find(|entry| Arc::ptr_eq(&entry.output, &stream.output))
-            .and_then(|entry| entry.kernel().last_loop_frame())
+            .and_then(|entry| entry.kernel().last_loop_frame)
     }
 
     /// Set all players' controls before this call, then read their current frame.

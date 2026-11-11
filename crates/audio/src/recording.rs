@@ -9,7 +9,7 @@ use std::{collections::VecDeque, fs::File, io::Seek, ops::Range, sync::Arc};
 /// A rational source position shared by streaming music and resident effects.
 /// A loop preserves fractional overshoot. Its last sample blends into the loop
 /// entry, while a one-shot holds its last sample until the clock runs out.
-pub(crate) struct Point {
+struct Point {
     pub index: u32,
     pub next: u32,
     fraction: f32,
@@ -52,22 +52,28 @@ impl Point {
     }
 }
 
-pub(crate) fn stereo_sample(pcm: &[i16], stereo: bool, index: u32) -> Option<[i16; 2]> {
-    if stereo {
-        pcm.as_chunks::<2>().0.get(index as usize).copied()
-    } else {
-        pcm.get(index as usize).map(|&sample| [sample; 2])
-    }
-}
-
-struct Page {
+/// One pinned FLAC block for a streaming player, or an entire resident effect.
+pub(crate) struct Page {
     start: u32,
-    stereo: bool,
-    pcm: Vec<i16>,
+    pub format: Format,
+    pub pcm: Vec<i16>,
 }
 impl Page {
+    pub(crate) fn resident(format: Format, pcm: Vec<i16>) -> Self {
+        Self {
+            start: 0,
+            format,
+            pcm,
+        }
+    }
+
     fn sample(&self, index: u32) -> Option<[i16; 2]> {
-        stereo_sample(&self.pcm, self.stereo, index.checked_sub(self.start)?)
+        let at = index.checked_sub(self.start)? as usize;
+        if self.format.channels == 2 {
+            self.pcm.as_chunks::<2>().0.get(at).copied()
+        } else {
+            self.pcm.get(at).map(|&v| [v; 2])
+        }
     }
 
     fn read(reader: &mut Reader<'_>, index: u32) -> Result<Self> {
@@ -75,9 +81,20 @@ impl Page {
         let start = reader.append_block(index, &mut pcm)?;
         Ok(Self {
             start,
-            stereo: reader.format().channels == 2,
+            format: reader.format(),
             pcm,
         })
+    }
+
+    pub(crate) fn frame(&self, position: &mut u64, repeat: Option<Range<u32>>) -> Option<[f32; 2]> {
+        let point = Point::at(position, crate::SOURCE_RATE, self.format.frames, repeat)?;
+        let pcm = if self.pcm.is_empty() {
+            [0.; 2] // A silent placeholder owns only a frame clock.
+        } else {
+            point.blend(self.sample(point.index)?, self.sample(point.next)?)
+        };
+        *position += u64::from(self.format.sample_rate);
+        Some(pcm)
     }
 }
 

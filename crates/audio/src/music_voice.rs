@@ -268,16 +268,18 @@ impl Controls {
         self.paired[index] = (u16::from(value) << 7) | (self.paired[index] & 127);
     }
     pub(crate) fn child(&self) -> Self {
-        let mut child = Self::default();
+        let mut child = Self {
+            mono: self.mono,
+            group_volume: self.group_volume,
+            source_volume: self.source_volume,
+            pitch_bend: self.pitch_bend,
+            surround: self.surround,
+            ..Default::default()
+        };
         for index in [7, 10] {
             child.paired[index] = self.paired[index];
         }
         child.post[0] = self.post[0];
-        child.pitch_bend = self.pitch_bend;
-        child.surround = self.surround;
-        child.group_volume = self.group_volume;
-        child.source_volume = self.source_volume;
-        child.mono = self.mono;
         child
     }
 }
@@ -371,64 +373,69 @@ struct Source<'a> {
     delay: Option<mix::StereoDelay>,
 }
 
-pub(crate) struct Voice<'a> {
-    resources: &'a Resources,
-    tables: &'a Tables,
-    pub macro_id: u16,
-    pc: usize,
+/// Control flow belongs to the macro, independent of sample retriggers.
+#[derive(Default)]
+struct Program {
+    address: (u16, usize),
     loop_remaining: u16,
-    frame: u64,
-    /// Absolute source-frame timestamps retain deadlines independently of control scheduling.
-    started_at: u64,
-    macro_started_at: Option<u64>,
-    wait_reference: u64,
-    bpm_1024: u32,
-    random: crate::sequence::shared::Control,
     wait: Wait,
     key_off: bool,
     effect_released: bool,
     key_off_trap: Option<(u16, usize)>,
     message_trap: Option<(u16, usize)>,
     messages: std::collections::VecDeque<i32>,
+    variables: [i32; 16],
     done: bool,
-    original_key: u8,
-    key: u8,
-    cents: i8,
-    velocity: u8,
-    volume: u32,
-    last_volume_update: u64,
-    volume_update_pending: bool,
+}
+
+/// Routes and oscillators retain their phase while an instrument waits.
+#[derive(Default)]
+struct Automation<'a> {
     volume_control: Option<u16>,
     selectors: [Option<(Operand, i32)>; ControlTarget::COUNT],
-    volume_ramp: Option<VolumeRamp>,
     auxiliary_override: [Option<u8>; 2],
-    pitch_sweeps: [Option<Sweep>; 2],
     alternate_volume: bool,
     interaural_delay: bool,
-    pan: crate::volume::Ramp,
-    source_mode: Interpolation,
-    coefficient_set: usize,
-    source: Option<Source<'a>>,
-
-    envelope: envelope::Generator<'a>,
+    pitch_sweeps: [Option<Sweep>; 2],
     pitch_envelope: Option<(dls::Envelope<'a>, i16)>,
     vibrato: modulation::Vibrato,
     lfo: modulation::Oscillator,
     tremolo: modulation::Tremolo,
     tremolo_input: TremoloInput,
+}
 
-    priority: u8,
-    pub(crate) exclusive_group: u8,
-
-    variables: [i32; 16],
-    pub(crate) original_macro: u16,
+pub(crate) struct Voice<'a> {
+    resources: &'a Resources,
+    tables: &'a Tables,
+    random: crate::sequence::shared::Control,
+    program: Program,
+    pub(crate) note: Note,
     pub(crate) handle: u32,
     pub(crate) last_child: u32,
+    pub(crate) exclusive_group: u8,
+    priority: u8,
     priority_age: crate::volume::Ramp,
     /// Source frames to fade an authored age to zero; zero holds the age.
     age_period_frames: u64,
-    tremolo_scale: f32,
+    /// Absolute source-frame timestamps retain deadlines independently of control scheduling.
+    started_at: u64,
+    frame: u64,
+    macro_started_at: Option<u64>,
+    wait_reference: u64,
+    bpm_1024: u32,
+    last_volume_update: u64,
+    volume_update_pending: bool,
 
+    key: u8,
+    cents: i8,
+    volume: u32,
+    volume_ramp: Option<VolumeRamp>,
+    pan: crate::volume::Ramp,
+    automation: Automation<'a>,
+    tremolo_scale: f32,
+    interpolation: (Interpolation, u8),
+    source: Option<Source<'a>>,
+    envelope: envelope::Generator<'a>,
     last_mix: Option<BusFrame>,
     release: crate::release::Release,
 }
@@ -468,59 +475,35 @@ impl<'a> Voice<'a> {
         Ok(Self {
             resources,
             tables,
-            macro_id: note.macro_id,
-            pc: 0,
-            loop_remaining: 0,
-            frame: 0,
-            started_at: start_frame,
-            wait_reference: start_frame,
-            macro_started_at: Some(start_frame),
-            bpm_1024: 120 * 1024,
             random,
-            wait: Wait::default(),
-            key_off: false,
-            effect_released: false,
-            key_off_trap: None,
-            message_trap: None,
-            messages: Default::default(),
-            done: false,
-            original_key: note.key,
-            key: note.key,
-            cents: 0,
-            velocity: note.velocity,
-            volume: u32::from(note.velocity) << 16,
-            last_volume_update: 0,
-            volume_update_pending: false,
-            volume_control: None,
-            selectors: [None; ControlTarget::COUNT],
-            volume_ramp: None,
-            auxiliary_override: [None; 2],
-            pitch_sweeps: [None, None],
-            alternate_volume: false,
-            interaural_delay: false,
-            pan: pan_ramp(note.pan, 0, 0),
-            source_mode: Interpolation::Polyphase,
-            coefficient_set: 0,
-            source: None,
-
-            envelope: envelope::Generator::new(Default::default()),
-            pitch_envelope: None,
-            vibrato: Default::default(),
-            lfo: Default::default(),
-            tremolo: Default::default(),
-            tremolo_input: TremoloInput::default(),
-
-            priority: note.priority,
-            exclusive_group: 0,
-
-            variables: [0; 16],
-            original_macro: note.macro_id,
+            program: Program {
+                address: (note.macro_id, 0),
+                ..Default::default()
+            },
+            note,
             handle: u32::MAX,
             last_child: u32::MAX,
+            exclusive_group: 0,
+            priority: note.priority,
             priority_age: crate::volume::Ramp::new(i32::from(INITIAL_PRIORITY_AGE), 0, age_frames),
             age_period_frames: age_frames,
+            started_at: start_frame,
+            frame: 0,
+            macro_started_at: Some(start_frame),
+            wait_reference: start_frame,
+            bpm_1024: 120 * 1024,
+            last_volume_update: 0,
+            volume_update_pending: false,
+            key: note.key,
+            cents: 0,
+            volume: u32::from(note.velocity) << 16,
+            volume_ramp: None,
+            pan: pan_ramp(note.pan, 0, 0),
+            automation: Default::default(),
             tremolo_scale: 1.,
-
+            interpolation: (Interpolation::Polyphase, 0),
+            source: None,
+            envelope: envelope::Generator::new(Default::default()),
             last_mix: None,
             release: Default::default(),
         })
@@ -532,12 +515,11 @@ impl<'a> Voice<'a> {
             self.frame.is_multiple_of(CONTROL_FRAMES as u64),
             "note-off must be on a control boundary"
         );
-        self.key_off = true;
-        if let Some((id, pc)) = self.key_off_trap.take() {
-            self.macro_id = id;
-            self.pc = pc;
+        self.program.key_off = true;
+        if let Some(target) = self.program.key_off_trap.take() {
+            self.program.address = target;
             self.wake();
-        } else if self.wait.key_off {
+        } else if self.program.wait.key_off {
             self.wake();
         }
         Ok(())
@@ -545,7 +527,7 @@ impl<'a> Voice<'a> {
 
     pub(crate) fn release_effect(&mut self) -> Result<()> {
         self.key_off()?;
-        self.effect_released = true;
+        self.program.effect_released = true;
         self.finish_unreachable_wait();
         Ok(())
     }
@@ -553,29 +535,28 @@ impl<'a> Voice<'a> {
     fn finish_unreachable_wait(&mut self) {
         // A custom program can park a looping sample indefinitely, even after
         // a timed lead-in. Once released it can finish through its envelope.
-        if self.effect_released
-            && self.wait.until == u64::MAX
-            && !self.wait.sample_end
-            && self.key_off_trap.is_none()
-            && self.message_trap.is_none()
+        if self.program.effect_released
+            && self.program.wait.until == u64::MAX
+            && !self.program.wait.sample_end
+            && self.program.key_off_trap.is_none()
+            && self.program.message_trap.is_none()
         {
             self.finish_program();
         }
     }
 
     pub fn is_done(&self) -> bool {
-        self.done && !self.source_active()
+        self.program.done && !self.source_active()
     }
 
     pub(crate) fn send_message(&mut self, value: i32) -> Result<()> {
         ensure!(
-            self.messages.len() < crate::sequence::MESSAGE_BUDGET,
+            self.program.messages.len() < crate::sequence::MESSAGE_BUDGET,
             "audio pending-message budget exceeded"
         );
-        self.messages.push_back(value);
-        if let Some((program, instruction)) = self.message_trap.take() {
-            self.macro_id = program;
-            self.pc = instruction;
+        self.program.messages.push_back(value);
+        if let Some(target) = self.program.message_trap.take() {
+            self.program.address = target;
             self.wake();
         }
         Ok(())
@@ -587,30 +568,24 @@ impl<'a> Voice<'a> {
     }
 
     pub(crate) fn commands_ready(&self) -> bool {
-        !self.done
-            && (self.now() >= self.wait.until
-                || self.interrupted(self.wait.key_off, self.wait.sample_end))
+        !self.program.done
+            && (self.now() >= self.program.wait.until
+                || self.interrupted(self.program.wait.key_off, self.program.wait.sample_end))
     }
 
     fn interrupted(&self, key_off: bool, sample_end: bool) -> bool {
-        (key_off && self.key_off) || (sample_end && self.source.is_none())
+        (key_off && self.program.key_off) || (sample_end && self.source.is_none())
     }
 
     fn wake(&mut self) {
-        self.wait = Wait::default();
+        self.program.wait = Wait::default();
         self.wait_reference = self.now();
-    }
-
-    fn wake_on_sample_end(&mut self) {
-        if !self.done && self.wait.sample_end && self.source.is_none() {
-            self.wake();
-        }
     }
 
     /// A finite sample may finish after its program. A looping sample instead
     /// releases its authored envelope when the program ends.
     fn finish_program(&mut self) {
-        self.done = true;
+        self.program.done = true;
         if self
             .source
             .as_ref()
@@ -622,14 +597,14 @@ impl<'a> Voice<'a> {
 
     fn release_envelopes(&mut self) {
         self.envelope.release();
-        if let Some((envelope, _)) = &mut self.pitch_envelope {
+        if let Some((envelope, _)) = &mut self.automation.pitch_envelope {
             envelope.release();
         }
     }
 
     pub(crate) fn kill(&mut self) {
         self.source = None;
-        self.done = true;
+        self.program.done = true;
     }
 
     pub(crate) fn output_pending(&self) -> bool {
@@ -646,8 +621,8 @@ impl<'a> Voice<'a> {
         )?;
         // Note velocity selects envelope timing; inherited gain may be louder.
         child.volume = self.volume;
-        child.pc = usize::from(instruction);
-        child.interaural_delay = self.interaural_delay;
+        child.program.address.1 = usize::from(instruction);
+        child.automation.interaural_delay = self.automation.interaural_delay;
         child.macro_started_at = None;
         Ok(child)
     }
@@ -719,24 +694,34 @@ impl<'a> Voice<'a> {
         if self.is_done() {
             return Ok(None);
         }
-        let pitch_envelope = self.pitch_envelope.as_mut().map_or(0, |(envelope, depth)| {
-            (i32::from(*depth) * i32::from(envelope.next_gain())) >> 7
-        });
+        let pitch_envelope = self
+            .automation
+            .pitch_envelope
+            .as_mut()
+            .map_or(0, |(envelope, depth)| {
+                (i32::from(*depth) * i32::from(envelope.next_gain())) >> 7
+            });
         if self.frame.is_multiple_of(CONTROL_FRAMES as u64) {
-            let sweep: i64 = self.pitch_sweeps.iter().flatten().map(Sweep::value).sum();
+            let sweep: i64 = self
+                .automation
+                .pitch_sweeps
+                .iter()
+                .flatten()
+                .map(Sweep::value)
+                .sum();
             if let Some(Source { cursor, filter, .. }) = &mut self.source {
                 let pitch = (i32::from(self.key) << 16)
                     + (i32::from(self.cents) << 16) / 100
                     + (i32::from(controls.pitch_bend) - 8192) * 2 * 8
                     + pitch_envelope
-                    + self.vibrato.pitch_offset(controls.paired[1]);
+                    + self.automation.vibrato.pitch_offset(controls.paired[1]);
                 filter.set_ratio(pitch::playback_ratio(pitch, cursor.sample(), sweep)?);
             }
-            self.tremolo_scale = self.tremolo.gain(
-                match self.tremolo_input {
+            self.tremolo_scale = self.automation.tremolo.gain(
+                match self.automation.tremolo_input {
                     TremoloInput::Midpoint => 8192,
                     TremoloInput::Zero => 0,
-                    TremoloInput::Lfo => (i32::from(self.lfo.value) * 2 + 8192) as u16,
+                    TremoloInput::Lfo => (i32::from(self.automation.lfo.value) * 2 + 8192) as u16,
                 },
                 controls.paired[1],
                 &self.tables.modulation,
@@ -756,14 +741,19 @@ impl<'a> Voice<'a> {
             self.volume_update_pending = false;
         }
         let output = self.render_source(controls, pan_offset);
-        self.wake_on_sample_end();
+        if !self.program.done && self.program.wait.sample_end && self.source.is_none() {
+            self.wake();
+        }
         self.pan.advance(1);
-        for sweep in self.pitch_sweeps.iter_mut().flatten() {
+        for sweep in self.automation.pitch_sweeps.iter_mut().flatten() {
             sweep.advance(1);
         }
         self.priority_age.advance(1);
-        self.lfo.advance(1, &self.tables.modulation);
-        self.vibrato.oscillator.advance(1, &self.tables.modulation);
+        self.automation.lfo.advance(1, &self.tables.modulation);
+        self.automation
+            .vibrato
+            .oscillator
+            .advance(1, &self.tables.modulation);
         self.frame += 1;
         Ok(output)
     }
@@ -772,6 +762,7 @@ impl<'a> Voice<'a> {
     fn render_source(&mut self, controls: &Controls, pan_offset: i16) -> Option<BusFrame> {
         self.source.as_ref()?;
         let controller = self
+            .automation
             .volume_control
             .unwrap_or_else(|| control::volume(controls.paired[7], controls.paired[11]));
         let select = |target, default| self.control(target, default, controls);
@@ -781,7 +772,7 @@ impl<'a> Voice<'a> {
             .map(|target| select(target, 0));
         let post = std::array::from_fn(|i| {
             let target = [ControlTarget::PostAuxiliaryA, ControlTarget::PostAuxiliaryB][i];
-            let value = self.auxiliary_override[i].unwrap_or(controls.post[i]);
+            let value = self.automation.auxiliary_override[i].unwrap_or(controls.post[i]);
             select(target, u16::from(value) << 7)
         });
         let pan = if controls.mono {
@@ -817,7 +808,7 @@ impl<'a> Voice<'a> {
             scale: self.tremolo_scale * controls.source_volume,
             group_volume: controls.group_volume,
             aux_a: 128,
-            alternate: self.alternate_volume,
+            alternate: self.automation.alternate_volume,
             interaural_delay: delay.is_some(),
         });
         let enveloped = if self.envelope.is_done() {

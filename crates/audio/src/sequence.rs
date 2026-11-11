@@ -1,5 +1,7 @@
 //! Score sequencing with shared voices, a precise musical clock and two reverb buses.
-use crate::{BLOCK_FRAMES, CONTROL_FRAMES, data::EventKind, music_voice::Voice, reverb::Studio};
+#[cfg(test)]
+use crate::data::EventKind;
+use crate::{BLOCK_FRAMES, CONTROL_FRAMES, music_voice::Voice, reverb::Studio};
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 mod kernel;
@@ -9,6 +11,10 @@ pub mod stream;
 
 /// Dry, auxiliary A and auxiliary B, each in unclipped stereo PCM units.
 pub type BusFrame = [[i32; 2]; 3];
+
+pub(crate) fn pcm16(frame: [i32; 2]) -> [i16; 2] {
+    frame.map(|s| s.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+}
 
 /// Accumulate without quantizing until all dry and effects buses have been mixed.
 pub(crate) fn add_frame(output: &mut BusFrame, input: BusFrame) {
@@ -132,11 +138,7 @@ pub fn render_preview_with_volume(
         let length = stream.render_block(controls, &mut block)?;
         block[length..].fill([[0; 2]; 3]);
         for buses in &block[..((frames - start) as usize).min(block.len())] {
-            pcm.extend(
-                studio
-                    .process(*buses)
-                    .map(|sample| sample.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
-            );
+            pcm.extend(pcm16(studio.process(*buses)));
         }
     }
     let mut result = stream.take_preview();

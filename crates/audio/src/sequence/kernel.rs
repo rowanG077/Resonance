@@ -27,9 +27,9 @@ pub(super) struct Kernel<'a> {
     bpm: u32,
     clock: MusicalClock,
     loop_offset: u128,
-    last_loop_frame: Option<u64>,
-    voices: Vec<Active<'a>>,
-    result: Option<Preview>,
+    pub(super) last_loop_frame: Option<u64>,
+    pub(super) voices: Vec<Active<'a>>,
+    pub(super) result: Option<Preview>,
     random: shared::Control,
 }
 impl Drop for Kernel<'_> {
@@ -73,9 +73,7 @@ impl<'a> Kernel<'a> {
             random,
         })
     }
-    pub(super) fn last_loop_frame(&self) -> Option<u64> {
-        self.last_loop_frame
-    }
+
     /// Pausing removes active notes while preserving the score cursor.
     pub(super) fn pause(&mut self, paused: bool) {
         if paused && !self.paused {
@@ -105,70 +103,57 @@ impl<'a> Kernel<'a> {
         self.ended = true;
     }
     fn free_slots(&self) {
-        for active in self.voices.iter().filter(|voice| !voice.retired) {
-            self.random.free(active.lease);
+        let mut state = self.random.state();
+        for active in self.voices.iter().filter(|v| !v.retired) {
+            state.pool.free(active.lease);
         }
     }
     pub(super) fn output_complete(&self) -> bool {
         !self.paused && !self.looping && self.events.is_empty() && self.voices.is_empty()
     }
     pub(super) fn sync_slots(&mut self) {
-        let random = &self.random;
-        for active in &mut self.voices {
-            let lease = active.lease;
-            if !active.retired && !random.owns(lease) {
-                active.voice.kill();
+        {
+            let state = self.random.state();
+            for active in &mut self.voices {
+                if !active.retired && !state.pool.owns(active.lease) {
+                    active.voice.kill();
+                }
             }
         }
         self.retire_finished(self.frame);
     }
-    pub(super) fn active(&self) -> impl Iterator<Item = (shared::Lease, &Voice<'a>)> {
-        self.voices
-            .iter()
-            .filter(|v| !v.retired)
-            .map(|v| (v.lease, &v.voice))
-    }
 
     pub(super) fn run_macro(
         &mut self,
-        slot: shared::Lease,
+        id: usize,
         fuel: &mut usize,
     ) -> Result<Option<crate::music_voice::HostRequest>> {
         // An earlier command may already have retired a voice in this quantum's snapshot.
-        let Some(active) = self
-            .voices
-            .iter_mut()
-            .find(|v| !v.retired && v.lease == slot)
-        else {
+        let Some(active) = self.voices.get_mut(id).filter(|v| !v.retired) else {
             return Ok(None);
         };
-        let request = active.voice.prepare_commands(
-            active
-                .sound_controls
-                .as_mut()
-                .unwrap_or(&mut self.controls[active.channel]),
-            fuel,
-        )?;
-        self.random.update(slot, &active.voice, true, self.priority);
+        let controls = active
+            .sound_controls
+            .as_mut()
+            .unwrap_or(&mut self.controls[active.channel]);
+        let request = active.voice.prepare_commands(controls, fuel)?;
+        self.random.state().publish(active, self.priority, true);
         self.retire_finished(self.frame);
         Ok(request)
     }
-    pub(super) fn spawn_child(
-        &mut self,
-        parent: shared::Lease,
-        note: Note,
-        instruction: u16,
-    ) -> Result<()> {
-        let random = &self.random;
-        let Some(lease) = random.child(parent, note, self.priority) else {
+
+    pub(super) fn spawn_child(&mut self, id: usize, note: Note, instruction: u16) -> Result<()> {
+        let active = &mut self.voices[id];
+        let priority = self.priority.unwrap_or(u16::from(note.priority));
+        let Some(lease) = self
+            .random
+            .state()
+            .pool
+            .child(active.lease, priority, note.max_voices)
+        else {
             return Ok(());
         };
-        let active = self
-            .voices
-            .iter_mut()
-            .find(|v| !v.retired && v.lease == parent)
-            .unwrap();
-        active.voice.last_child = random.handle(lease);
+        active.voice.last_child = self.random.state().pool.handle(lease);
         let mut voice = active.voice.child(note, instruction, self.frame)?;
         voice.handle = active.voice.last_child;
         let (channel, end_tick) = (active.channel, active.end_tick);
@@ -217,29 +202,15 @@ impl<'a> Kernel<'a> {
             .filter(|voice| !voice.retired && voice.voice.is_done())
         {
             active.retired = true;
-            self.random.free(active.lease);
+            self.random.state().pool.free(active.lease);
             if let Some(result) = &mut self.result {
                 result.voice_lifetimes[active.lifetime].end_frame = Some(frame as u32);
             }
         }
     }
 
-    pub(super) fn send_message(&mut self, lease: shared::Lease, value: i32) -> Result<()> {
-        if let Some(active) = self
-            .voices
-            .iter_mut()
-            .find(|v| !v.retired && v.lease == lease)
-        {
-            active.voice.send_message(value)?;
-        }
-        Ok(())
-    }
-    pub(super) fn apply_group(&mut self, slot: shared::Lease, kill: bool) -> Result<()> {
-        let Some(active) = self
-            .voices
-            .iter_mut()
-            .find(|v| !v.retired && v.lease == slot)
-        else {
+    pub(super) fn apply_group(&mut self, id: usize, kill: bool) -> Result<()> {
+        let Some(active) = self.voices.get_mut(id).filter(|v| !v.retired) else {
             return Ok(());
         };
         if kill {
@@ -251,7 +222,7 @@ impl<'a> Kernel<'a> {
         Ok(())
     }
 
-    fn apply_tempos(&mut self) {
+    fn dispatch_events(&mut self, sound_velocity: Option<u8>) -> Result<()> {
         let tick = self.clock.tick() - self.loop_offset;
         while let [tempo, rest @ ..] = self.tempos
             && u128::from(tempo.tick) <= tick
@@ -259,61 +230,45 @@ impl<'a> Kernel<'a> {
             self.tempos = rest;
             self.bpm = tempo.bpm_1024;
         }
-    }
-    fn dispatch_events(&mut self, sound_velocity: Option<u8>) -> Result<()> {
-        let tick = self.clock.tick() - self.loop_offset;
         while let [event, rest @ ..] = self.events
             && u128::from(event.tick) <= tick
         {
             self.events = rest;
             let channel = usize::from(event.channel);
-            match &event.kind {
-                EventKind::Volume { value } => self.controls[channel].set_coarse(7, *value),
-                EventKind::Pan { value } => self.controls[channel].set_coarse(10, *value),
-                EventKind::Expression { value } => self.controls[channel].set_coarse(11, *value),
-                EventKind::Auxiliary { bus, value } => {
-                    self.controls[channel].post[usize::from(*bus)] = *value
+            let controls = &mut self.controls[channel];
+            let Some((source, voices, length)) = event.kind.apply(controls) else {
+                continue;
+            };
+            if let Some(result) = &mut self.result {
+                result.notes += 1;
+            }
+            let sound = source.origin() == ScoreOrigin::SoundEffect;
+            let own_controls = sound.then_some(*controls);
+            let end =
+                (!sound).then_some(self.loop_offset + u128::from(event.tick) + u128::from(length));
+            for mut note in voices.iter().copied() {
+                if sound && let Some(velocity) = sound_velocity {
+                    note.velocity = (u16::from(note.velocity) * u16::from(velocity) / 127) as u8;
                 }
-                EventKind::PitchBend { value } => self.controls[channel].pitch_bend = *value,
-                EventKind::Modulation { value } => self.controls[channel].paired[1] = *value,
-                EventKind::Notes {
-                    source,
-                    voices: notes,
-                    length,
-                } => {
-                    if let Some(result) = &mut self.result {
-                        result.notes += 1;
-                    }
-                    let sound = source.origin() == ScoreOrigin::SoundEffect;
-                    let end_tick = (!sound)
-                        .then_some(self.loop_offset + u128::from(event.tick) + u128::from(*length));
-                    for mut note in notes.iter().copied() {
-                        if sound && let Some(velocity) = sound_velocity {
-                            note.velocity =
-                                (u16::from(note.velocity) * u16::from(velocity) / 127) as u8;
-                        }
-                        let mut voice = Voice::new_at(
-                            self.loaded.resources(),
-                            self.loaded.tables(),
-                            note,
-                            self.frame,
-                            self.random.clone(),
-                        )?;
-                        let Some(lease) = self.random.allocate(*source, note, self.priority) else {
-                            continue;
-                        };
-                        self.sync_slots();
-                        voice.handle = self.random.handle(lease);
-                        self.register_voice(
-                            voice,
-                            lease,
-                            note,
-                            channel,
-                            end_tick,
-                            sound.then_some(self.controls[channel]),
-                        );
-                    }
-                }
+                let mut voice = Voice::new_at(
+                    self.loaded.resources(),
+                    self.loaded.tables(),
+                    note,
+                    self.frame,
+                    self.random.clone(),
+                )?;
+                let priority = self.priority.unwrap_or(u16::from(note.priority));
+                let Some(lease) =
+                    self.random
+                        .state()
+                        .pool
+                        .allocate(source, priority, note.max_voices)
+                else {
+                    continue;
+                };
+                self.sync_slots();
+                voice.handle = self.random.state().pool.handle(lease);
+                self.register_voice(voice, lease, note, channel, end, own_controls);
             }
         }
         Ok(())
@@ -326,9 +281,9 @@ impl<'a> Kernel<'a> {
         self.publish_priorities();
     }
     fn publish_priorities(&self) {
-        for active in self.voices.iter().filter(|voice| !voice.retired) {
-            self.random
-                .update(active.lease, &active.voice, false, self.priority);
+        let mut state = self.random.state();
+        for active in self.voices.iter().filter(|v| !v.retired) {
+            state.publish(active, self.priority, false);
         }
     }
     pub(super) fn prepare_controls(&mut self, input: LiveControls) -> Result<()> {
@@ -350,7 +305,6 @@ impl<'a> Kernel<'a> {
             controls.mono = input.mono;
         };
         self.controls.iter_mut().for_each(apply_mix);
-        self.apply_tempos();
         self.dispatch_events(input.sound_velocity)?;
         while self.looping && self.clock.tick() - self.loop_offset >= u128::from(end_tick) {
             self.last_loop_frame = Some(frame);
@@ -358,7 +312,6 @@ impl<'a> Kernel<'a> {
             self.events = loop_events;
             self.tempos = &song.tempos;
             self.bpm = song.initial_bpm_1024;
-            self.apply_tempos();
             self.dispatch_events(input.sound_velocity)?;
             if let Some(result) = &mut self.result {
                 result.loop_starts.push(frame as u32);
@@ -428,8 +381,5 @@ impl<'a> Kernel<'a> {
         // Completion follows the last queued sample or release tail.
         self.ended = self.output_complete();
         BLOCK_FRAMES
-    }
-    pub(super) fn take_preview(&mut self) -> Option<Preview> {
-        self.result.take()
     }
 }

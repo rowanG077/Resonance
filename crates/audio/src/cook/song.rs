@@ -1,9 +1,10 @@
 //! Decode arrangements into timed notes, modulation and pitch events.
 //! Keeps musical ticks and exact event ordering; no MIDI conversion or playback.
-use crate::cook::read;
 pub use crate::data::Tempo;
+use crate::{control::transpose, cook::read};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 const LIMIT: usize = 1_000_000;
 
@@ -174,85 +175,66 @@ impl Song {
 
     /// First traversal only. Equal-time events follow existing queue entries.
     pub fn events(&self) -> Vec<Event> {
-        self.ordered_events(vec![0; self.tracks.len()])
+        Self::ordered_events(self.tracks.iter().map(|t| t.events.as_slice()).collect())
     }
 
     /// Restart each track at its selected region, retaining the queue's tie order.
     /// Setup regions are not replayed merely because they share the song's clock.
     pub fn loop_events(&self) -> Result<Vec<Event>> {
-        let starts = self
-            .tracks
-            .iter()
-            .map(|track| {
-                // A stopped track has no loop event. It remains exhausted
-                // while the other tracks restart their selected regions.
-                let Some(region) = track.loop_region.map(usize::from) else {
-                    return Ok(track.events.len());
-                };
-                track
-                    .events
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, event)| matches!(event.kind, EventKind::Pattern { .. }))
-                    .nth(region)
-                    .map(|(index, _)| index)
-                    .context("missing loop region event")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(self.ordered_events(starts))
+        let mut starts = Vec::new();
+        for track in &self.tracks {
+            // Stopped tracks stay exhausted when the other tracks restart.
+            let Some(region) = track.loop_region else {
+                continue;
+            };
+            let (start, _) = track
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.kind, EventKind::Pattern { .. }))
+                .nth(usize::from(region))
+                .context("missing loop region event")?;
+            starts.push(&track.events[start..]);
+        }
+        Ok(Self::ordered_events(starts))
     }
 
-    fn ordered_events(&self, starts: Vec<usize>) -> Vec<Event> {
-        let mut cursors: Vec<_> = starts.into_iter().map(|start| (start, 0usize)).collect();
-        let mut serial = self.tracks.len();
-        for (i, cursor) in cursors.iter_mut().enumerate() {
-            cursor.1 = i;
+    // Only the front event of each track participates. A fresh serial for every
+    // successor places it behind all already queued events at the same tick.
+    fn ordered_events(mut tracks: Vec<&[Event]>) -> Vec<Event> {
+        let mut queue = BinaryHeap::new();
+        for (i, events) in tracks.iter().enumerate() {
+            if let Some(event) = events.first() {
+                queue.push(Reverse((event.tick, i, i)));
+            }
         }
         let mut result = Vec::new();
-        loop {
-            let next = self
-                .tracks
-                .iter()
-                .zip(&cursors)
-                .enumerate()
-                .filter_map(|(i, (track, &(at, serial)))| {
-                    track.events.get(at).map(|e| (e.tick, serial, i))
-                })
-                .min();
-            let Some((_, _, i)) = next else {
-                break;
-            };
-            result.push(self.tracks[i].events[cursors[i].0].clone());
-            cursors[i] = (cursors[i].0 + 1, serial);
-            serial += 1;
+        while let Some(Reverse((_, _, i))) = queue.pop() {
+            let (event, rest) = tracks[i].split_first().unwrap();
+            result.push(event.clone());
+            tracks[i] = rest;
+            if let Some(next) = rest.first() {
+                queue.push(Reverse((next.tick, tracks.len() + result.len(), i)));
+            }
         }
         result
     }
 
     pub fn playback_interval(&self) -> Result<(u32, u32)> {
-        let mut looping = self
+        let end = self
             .tracks
             .iter()
-            .filter(|track| track.loop_region.is_some());
-        let Some(first) = looping.next() else {
-            let end = self
-                .tracks
-                .iter()
-                .map(|track| track.end_tick)
-                .max()
-                .context("song has no tracks")?
-                .checked_add(1)
-                .context("song end tick overflow")?;
-            return Ok((0, end));
-        };
-        let end = first.end_tick;
+            .map(|t| t.end_tick)
+            .max()
+            .context("song has no tracks")?;
+        if self.tracks.iter().all(|t| t.loop_region.is_none()) {
+            return Ok((0, end.checked_add(1).context("song end tick overflow")?));
+        }
         ensure!(
-            looping.all(|track| track.end_tick == end)
-                && self.tracks.iter().all(|track| {
-                    track.end_tick <= end
-                        && (track.loop_region.is_some()
-                            || track.events.last().is_none_or(|event| event.tick <= end))
-                }),
+            self.tracks.iter().all(|track| match track.loop_region {
+                Some(_) => track.end_tick == end,
+                None => track.events.last().is_none_or(|event| event.tick <= end),
+            }),
             "song does not have one shared loop interval"
         );
         // Patterns finish before their loop markers are consumed. The shared
@@ -304,39 +286,34 @@ fn parse_pattern(
             let length = read::u16(bytes, at)?;
             at += 2;
             EventKind::Note {
-                key: (i16::from(key) + i16::from(region[10] as i8)).clamp(0, 127) as u8,
-                velocity: (i16::from(velocity) + i16::from(region[11] as i8)).clamp(0, 127) as u8,
+                key: transpose(key, region[10] as i8),
+                velocity: transpose(velocity, region[11] as i8),
                 length,
             }
         };
         local.push((tick, 2u8, kind));
     }
-    for (offset, initial, priority) in [(pitch, 8192u16, 1u8), (modulation, 0, 0)] {
-        if offset == 0 {
+    // Delta streams use the same clock, with distinct origins and tie priorities.
+    let pitch_event = EventKind::PitchBend as fn(u16) -> EventKind;
+    for (mut stream, mut value, priority, event) in [
+        (pitch, 8192u16, 1, pitch_event),
+        (modulation, 0, 0, EventKind::Modulation),
+    ] {
+        if stream == 0 {
             continue;
         }
-        let mut stream = offset;
-        let mut value = initial;
         let mut time = 0u32;
-        while let Some((delta_time, delta)) = stream_value(bytes, &mut stream)? {
+        while let Some((dt, delta)) = stream_value(bytes, &mut stream)? {
             *total += 1;
             ensure!(*total <= LIMIT, "song controller budget exhausted");
             time = time
-                .checked_add(u32::from(delta_time))
+                .checked_add(u32::from(dt))
                 .context("controller tick overflow")?;
             if time > tick {
                 break;
             }
             value = value.wrapping_add_signed(delta);
-            local.push((
-                time,
-                priority,
-                if priority == 0 {
-                    EventKind::Modulation(value)
-                } else {
-                    EventKind::PitchBend(value)
-                },
-            ));
+            local.push((time, priority, event(value)));
         }
     }
     // Equal-tick events apply modulation first, then pitch, then notes.
@@ -353,28 +330,24 @@ fn parse_pattern(
 }
 
 fn stream_value(bytes: &[u8], at: &mut usize) -> Result<Option<(u16, i16)>> {
-    let first = read::slice(bytes, *at, 2)?;
-    if first == [0x80, 0] {
+    if read::u16(bytes, *at)? == 0x8000 {
         *at += 2;
         return Ok(None);
     }
-    let time = if first[0] & 128 != 0 {
-        *at += 2;
-        (u16::from(first[0] & 127) << 8) | u16::from(first[1])
-    } else {
-        *at += 1;
-        u16::from(first[0])
+    // Both operands have seven or fifteen payload bits. Only the delta is signed.
+    let mut next = || -> Result<(u16, u32)> {
+        let [first] = read::array(bytes, *at)?;
+        let (word, len) = if first & 128 == 0 {
+            (u16::from(first), 1)
+        } else {
+            (read::u16(bytes, *at)? & 0x7fff, 2)
+        };
+        *at += len;
+        Ok((word, if len == 1 { 9 } else { 1 }))
     };
-    let first = read::slice(bytes, *at, 1)?[0];
-    let delta = if first & 128 != 0 {
-        let word = (u16::from(first & 127) << 8) | u16::from(read::slice(bytes, *at + 1, 1)?[0]);
-        *at += 2;
-        (word | ((word & 0x4000) << 1)) as i16
-    } else {
-        *at += 1;
-        i16::from((first | ((first & 0x40) << 1)) as i8)
-    };
-    Ok(Some((time, delta)))
+    let (time, _) = next()?;
+    let (delta, shift) = next()?;
+    Ok(Some((time, ((delta << shift) as i16) >> shift)))
 }
 
 #[cfg(test)]

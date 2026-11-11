@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path},
 };
+use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
 pub mod editable;
 
@@ -16,9 +17,9 @@ pub mod editable;
 pub struct RecordingReference<const SAMPLE: bool = false>;
 pub type SampleReference = RecordingReference<true>;
 
-impl<const SAMPLE: bool> symphonia_script::schema::AssetSchema for RecordingReference<SAMPLE> {
-    fn register(graph: &mut symphonia_script::schema::Graph) -> symphonia_script::schema::TypeId {
-        graph.declare::<Self>(|graph| symphonia_script::schema::Shape::StringReference {
+impl<const SAMPLE: bool> AssetSchema for RecordingReference<SAMPLE> {
+    fn register(graph: &mut Graph) -> TypeId {
+        graph.declare::<Self>(|graph| Shape::StringReference {
             string: graph.register::<String>(),
             family: if SAMPLE {
                 "media:sample"
@@ -82,19 +83,17 @@ pub(crate) fn validate_playback(
     tables.validate()?;
     resources.validate()?;
     score.validate(resources)?;
+    let needs_delay = |command: &Command| {
+        matches!(
+            command,
+            Command::VolumeCurve {
+                interaural_delay: true,
+                ..
+            }
+        )
+    };
     ensure!(
-        tables.mix.spatial.is_some()
-            || !resources
-                .programs
-                .values()
-                .flatten()
-                .any(|command| matches!(
-                    command,
-                    Command::VolumeCurve {
-                        interaural_delay: true,
-                        ..
-                    }
-                )),
+        tables.mix.spatial.is_some() || !resources.programs.values().flatten().any(needs_delay),
         "instrument requires uncooked spatial audio tables"
     );
     Ok(())
@@ -144,14 +143,13 @@ pub(crate) fn recording_path(path: &str) -> Result<()> {
 }
 
 pub(crate) mod array {
+    use super::{Graph, TypeId};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
     pub struct Wire;
     impl<T: symphonia_script::schema::AssetSchema, const N: usize>
         symphonia_script::schema::Wire<[T; N]> for Wire
     {
-        fn register(
-            graph: &mut symphonia_script::schema::Graph,
-        ) -> symphonia_script::schema::TypeId {
+        fn register(graph: &mut Graph) -> TypeId {
             graph.register::<[T; N]>()
         }
     }
@@ -173,12 +171,11 @@ pub(crate) mod array {
 }
 
 pub(crate) mod coefficients {
+    use super::{Graph, TypeId};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
     pub struct Wire;
     impl symphonia_script::schema::Wire<[[[i16; 4]; 128]; 4]> for Wire {
-        fn register(
-            graph: &mut symphonia_script::schema::Graph,
-        ) -> symphonia_script::schema::TypeId {
+        fn register(graph: &mut Graph) -> TypeId {
             graph.register::<[i16; 2048]>()
         }
     }
@@ -186,13 +183,7 @@ pub(crate) mod coefficients {
         value: &[[[i16; 4]; 128]; 4],
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        value
-            .iter()
-            .flatten()
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>()
-            .serialize(serializer)
+        value.as_flattened().as_flattened().serialize(serializer)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
@@ -201,10 +192,12 @@ pub(crate) mod coefficients {
         if values.len() != 2048 {
             return Err(D::Error::custom("expected 2048 interpolation coefficients"));
         }
-        let mut tables = [[[0; 4]; 128]; 4];
-        for (target, value) in tables.iter_mut().flatten().flatten().zip(values) {
-            *target = value;
-        }
-        Ok(tables)
+        Ok(values
+            .as_chunks::<4>()
+            .0
+            .as_chunks::<128>()
+            .0
+            .try_into()
+            .expect("checked coefficient count"))
     }
 }

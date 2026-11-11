@@ -23,10 +23,38 @@ mod read {
         data.get(at..at.checked_add(size).context("sound range overflow")?)
             .context("sound resource is truncated")
     }
+    pub fn array<const N: usize>(data: &[u8], at: usize) -> Result<[u8; N]> {
+        Ok(slice(data, at, N)?.try_into()?)
+    }
+
+    /// Big-endian records list the source offsets next to their public fields.
+    /// Field order in the editable representation need not match physical order.
+    macro_rules! records {
+        ($(
+            $(#[$meta:meta])* pub struct $name:ident {
+                $($(#[$doc:meta])* $field:ident: $ty:tt = $offset:literal),+ $(,)?
+            }
+        )*) => {$(
+            $(#[$meta])* pub struct $name {
+                $($(#[$doc])* pub $field: $ty),+
+            }
+            impl $name {
+                fn read(bytes: &[u8]) -> anyhow::Result<Self> {
+                    Ok(Self { $($field: read::records!(@field bytes, $offset, $ty)),+ })
+                }
+            }
+        )*};
+        (@field $bytes:ident, $at:literal, [u8; $size:literal]) => { read::array($bytes, $at)? };
+        (@field $bytes:ident, $at:literal, $ty:ident) => {
+            $ty::from_be_bytes(read::array($bytes, $at)?)
+        };
+    }
+    pub(super) use records;
+
     pub fn u16(data: &[u8], at: usize) -> Result<u16> {
-        Ok(u16::from_be_bytes(slice(data, at, 2)?.try_into()?))
+        Ok(u16::from_be_bytes(array(data, at)?))
     }
     pub fn u32(data: &[u8], at: usize) -> Result<u32> {
-        Ok(u32::from_be_bytes(slice(data, at, 4)?.try_into()?))
+        Ok(u32::from_be_bytes(array(data, at)?))
     }
 }

@@ -14,11 +14,12 @@ use resonance_content::{
     movie,
 };
 use std::{
+    collections::VecDeque,
     fs::File,
     io::Seek,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
@@ -81,11 +82,17 @@ impl Format {
     }
 }
 
+// Both tracks deliver prepared frames first, then drain the bounded worker
+// queue. Only the worker completion event retires a queue.
+struct Pending<T> {
+    prepared: VecDeque<T>,
+    receiver: Option<Receiver<DecodeResult<T>>>,
+}
 struct Track<T> {
-    receiver: Mutex<Option<Receiver<DecodeResult<T>>>>,
+    pending: Mutex<Pending<T>>,
     cancelled: Arc<AtomicBool>,
 }
-impl<T: Send + 'static> Track<T> {
+impl<T: Send + Sync + 'static> Track<T> {
     fn start(
         name: &str,
         capacity: usize,
@@ -101,25 +108,50 @@ impl<T: Send + 'static> Track<T> {
             }
         })?;
         Ok(Self {
-            receiver: Mutex::new(Some(receiver)),
+            pending: Mutex::new(Pending {
+                prepared: VecDeque::new(),
+                receiver: Some(receiver),
+            }),
             cancelled,
         })
     }
+    // Both codecs are pull-based. Only the worker handles backpressure and
+    // cancellation, including cancellation while blocked in a send.
+    fn decode(
+        name: &str,
+        capacity: usize,
+        mut next: impl FnMut() -> Result<Option<T>> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start(name, capacity, move |stop, sender| {
+            while !stop.load(Ordering::Acquire)
+                && let Some(frame) = next()?
+            {
+                sender
+                    .send(Ok(Some(frame)))
+                    .context("movie consumer closed")?;
+            }
+            Ok(())
+        })
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Pending<T>> {
+        self.pending.lock().expect("movie receiver poisoned")
+    }
     fn complete(&self) -> bool {
-        self.receiver
-            .lock()
-            .expect("movie receiver poisoned")
-            .is_none()
+        self.queue().receiver.is_none()
     }
     fn try_next(&self) -> Result<Option<T>> {
-        let mut receiver = self.receiver.lock().expect("movie receiver poisoned");
-        let Some(queue) = receiver.as_ref() else {
+        let mut pending = self.queue();
+        if let Some(frame) = pending.prepared.pop_front() {
+            return Ok(Some(frame));
+        }
+        let Some(queue) = &pending.receiver else {
             return Ok(None);
         };
         match queue.try_recv() {
             Ok(Ok(Some(frame))) => Ok(Some(frame)),
             Ok(Ok(None)) => {
-                receiver.take();
+                pending.receiver.take();
                 Ok(None)
             }
             Ok(Err(error)) => Err(anyhow::Error::msg(error)),
@@ -133,11 +165,7 @@ impl<T: Send + 'static> Track<T> {
 impl<T> Drop for Track<T> {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        // Closing the receiver releases a worker blocked on its full queue.
-        self.receiver
-            .get_mut()
-            .expect("movie receiver poisoned")
-            .take();
+        // Dropping the receiver releases a worker blocked on its full queue.
     }
 }
 
@@ -195,9 +223,7 @@ impl MovieDecoder {
             f64::from(soundtrack.frames) / f64::from(soundtrack.sample_rate),
         );
         let video = VideoStream::start(reader, format.video_lookahead(), Some(duration))?;
-        let audio = Track::start("movie-audio-decoder", 16, move |stop, sender| {
-            decoder::audio(audio, stop, sender)
-        })?;
+        let audio = Track::decode("movie-audio-decoder", 16, decoder::audio(audio))?;
         Ok(Self {
             video,
             audio,
@@ -216,7 +242,7 @@ impl MovieDecoder {
     }
 
     pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        self.video.try_video()
+        self.video.track.try_next()
     }
     pub fn try_audio(&self) -> Result<Option<AudioChunk>> {
         self.audio.try_next()
