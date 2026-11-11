@@ -1,25 +1,33 @@
 //! Decode the party's seven directional attack tables into elapsed events.
-use crate::{battle_party_native as native, dol, rel::Rel};
+use crate::{
+    battle_party_native::{self as native, float, half, signed},
+    rel::Rel,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::battle_action::{ActionPose, WeaponSlot};
-use resonance_content::battle_normal::{Attack, Continuation, Event, WeaponFlight};
+use resonance_content::battle_normal::{Attack, Continuation, Event, WeaponFlight, document::Role};
+use symphonia_constants::PartyCharacterId;
 
-pub(crate) fn read(module: &Rel) -> Result<Vec<[Attack; 7]>> {
+pub(crate) fn read(module: &Rel) -> Result<resonance_content::battle_rules::NativeNormals> {
     const ROOT: usize = 0x3a48;
     let at = |pointer: (usize, usize)| module.tail(pointer.0, pointer.1);
     let flights = weapon_flights(module.tail(5, 0x1cbc)?)?;
-    (0..9)
-        .map(|character| {
+    PartyCharacterId::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(character, owner)| {
             let entry = ROOT + character * 12;
             let directory = module.pointer(5, entry)?;
             let rules = at(module.pointer(5, entry + 4)?)?;
             let selectors = at(module.pointer(5, entry + 8)?)?;
-            (0..7)
-                .map(|variant| {
+            let attacks = Role::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(variant, role)| {
                     let part = |index: usize| {
                         at(module.pointer(directory.0, directory.1 + variant * 16 + index * 4)?)
                     };
-                    decode(
+                    let attack = decode(
                         part(0)?,
                         rules,
                         part(1)?,
@@ -28,11 +36,11 @@ pub(crate) fn read(module: &Rel) -> Result<Vec<[Attack; 7]>> {
                         continuation(selectors, variant)?,
                         &flights,
                     )
-                    .with_context(|| format!("party {} normal attack {variant}", character + 1))
+                    .with_context(|| format!("party {} normal attack {variant}", character + 1))?;
+                    Ok((role, attack))
                 })
-                .collect::<Result<Vec<_>>>()?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid normal attack count"))
+                .collect::<Result<_>>()?;
+            Ok((owner, attacks))
         })
         .collect()
 }
@@ -162,7 +170,7 @@ fn decode(
                     (2..=3).contains(&half(commands, cursor + 6)?),
                     "invalid normal voice priority"
                 );
-                (Event::Voice(native::sound(operand)), 8)
+                (Event::Voice(crate::battle_audio::voice(operand)), 8)
             }
             28 => {
                 ensure!(
@@ -277,14 +285,4 @@ fn stream(
         )?;
     }
     anyhow::bail!("unterminated normal stream")
-}
-
-fn half(bytes: &[u8], offset: usize) -> Result<u16> {
-    dol::u16(bytes, offset)
-}
-fn signed(bytes: &[u8], offset: usize) -> Result<i16> {
-    Ok(half(bytes, offset)? as i16)
-}
-fn float(bytes: &[u8], offset: usize) -> Result<f32> {
-    Ok(f32::from_bits(dol::u32(bytes, offset)?))
 }
