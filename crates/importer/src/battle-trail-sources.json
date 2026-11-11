@@ -1,0 +1,338 @@
+{
+  "angel-commander-yellow": {
+    "source": {"family": "enemy", "id": 109, "part": 0}
+  },
+  "angel-swordian-cream": {
+    "source": {"family": "enemy", "id": 108, "part": 0},
+    "shared": {
+      "enemy": {
+        "1": [108]
+      }
+    }
+  },
+  "armored-grey": {
+    "source": {"family": "enemy", "id": 47, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [48, 70, 71, 84, 86, 87],
+        "2": [41]
+      }
+    }
+  },
+  "armored-white": {
+    "source": {"family": "enemy", "id": 107, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [38, 39, 57, 245, 247, 248, 249],
+        "1": [248]
+      }
+    }
+  },
+  "blue-rounded": {
+    "source": {"family": "equipment", "id": 262, "part": 0},
+    "shared": {
+      "enemy": {
+        "3": [234]
+      },
+      "equipment": {
+        "0": [159, 162, 163, 165, 166, 167, 170, 171, 174, 177, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 259, 260, 261, 264, 266, 268, 271],
+        "1": [159, 162, 163, 165, 166, 167, 170, 171, 174, 259, 260, 261, 262, 264, 266, 268, 271]
+      }
+    }
+  },
+  "blue-tapered": {
+    "source": {"family": "enemy", "id": 215, "part": 0},
+    "shared": {
+      "enemy": {
+        "4": [234]
+      },
+      "equipment": {
+        "0": [136, 137, 138, 140, 141, 142, 143, 145, 148, 149, 151, 152, 154, 155, 156, 157, 158, 191, 192, 198, 199, 202, 219, 221, 222, 224, 225, 226, 228, 229, 230, 231, 234, 239, 241, 242, 243, 244, 245, 246, 247, 249, 250, 251, 252, 529],
+        "1": [136, 137, 138, 140, 141, 142, 143, 145, 148, 149, 151, 152, 155, 156, 157, 158]
+      }
+    }
+  },
+  "botta-blue": {
+    "source": {"family": "enemy", "id": 229, "part": 0}
+  },
+  "botta-red": {
+    "source": {"family": "enemy", "id": 228, "part": 0}
+  },
+  "brown-sparks": {
+    "source": {"family": "equipment", "id": 254, "part": 1},
+    "shared": {
+      "equipment": {
+        "1": [242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 255, 256, 257, 532]
+      }
+    }
+  },
+  "brown-tapered": {
+    "source": {"family": "equipment", "id": 240, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [135, 190, 193, 220, 532],
+        "1": [135]
+      },
+      "scene": {
+        "0": [301, 312, 314]
+      }
+    }
+  },
+  "cardinal-knight-green": {
+    "source": {"family": "enemy", "id": 102, "part": 0}
+  },
+  "commander-knight-yellow": {
+    "source": {"family": "enemy", "id": 103, "part": 0}
+  },
+  "doom-guard-pink": {
+    "source": {"family": "enemy", "id": 53, "part": 0}
+  },
+  "dragon-knight-cream": {
+    "source": {"family": "enemy", "id": 176, "part": 0}
+  },
+  "duelist-grey": {
+    "source": {"family": "enemy", "id": 85, "part": 0}
+  },
+  "evil-sorcerer-yellow": {
+    "source": {"family": "enemy", "id": 106, "part": 0}
+  },
+  "garr-blue": {
+    "source": {"family": "enemy", "id": 100, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [230, 231],
+        "1": [100],
+        "2": [230],
+        "3": [230]
+      }
+    }
+  },
+  "gnome-brown": {
+    "source": {"family": "enemy", "id": 196, "part": 0}
+  },
+  "green-rounded": {
+    "source": {"family": "equipment", "id": 176, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [160],
+        "1": [160]
+      }
+    }
+  },
+  "green-tapered": {
+    "source": {"family": "enemy", "id": 235, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [203, 235]
+      }
+    }
+  },
+  "kvar-blue": {
+    "source": {"family": "enemy", "id": 234, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [205, 217, 227, 243],
+        "1": [234, 243],
+        "2": [191],
+        "3": [191]
+      }
+    }
+  },
+  "living-armor-white": {
+    "source": {"family": "enemy", "id": 44, "part": 0}
+  },
+  "magnius-red": {
+    "source": {"family": "enemy", "id": 105, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [104, 193, 216],
+        "1": [191]
+      }
+    }
+  },
+  "orange-red-tapered": {
+    "source": {"family": "enemy", "id": 241, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [242]
+      },
+      "equipment": {
+        "0": [236]
+      }
+    }
+  },
+  "orange-rounded": {
+    "source": {"family": "equipment", "id": 161, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [173],
+        "1": [161, 173]
+      }
+    }
+  },
+  "orange-tapered": {
+    "source": {"family": "equipment", "id": 254, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [147, 232],
+        "1": [147]
+      }
+    }
+  },
+  "origin-blue": {
+    "source": {"family": "enemy", "id": 204, "part": 0},
+    "shared": {
+      "enemy": {
+        "1": [204],
+        "2": [204],
+        "3": [204]
+      }
+    }
+  },
+  "phantom-knight-purple": {
+    "source": {"family": "enemy", "id": 55, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [54]
+      }
+    }
+  },
+  "pronyma-yellow": {
+    "source": {"family": "enemy", "id": 222, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [223]
+      }
+    }
+  },
+  "purple-rounded": {
+    "source": {"family": "equipment", "id": 164, "part": 0},
+    "shared": {
+      "equipment": {
+        "1": [164]
+      }
+    }
+  },
+  "purple-tapered": {
+    "source": {"family": "equipment", "id": 248, "part": 0},
+    "shared": {
+      "enemy": {
+        "2": [234]
+      },
+      "equipment": {
+        "0": [139, 150, 194, 238, 257],
+        "1": [139, 150]
+      }
+    }
+  },
+  "red-rounded": {
+    "source": {"family": "equipment", "id": 189, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [175]
+      }
+    }
+  },
+  "red-tapered": {
+    "source": {"family": "equipment", "id": 200, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [144, 153, 197, 201, 204, 223, 227, 253, 256],
+        "1": [144, 153, 154]
+      }
+    }
+  },
+  "rogue-purple": {
+    "source": {"family": "enemy", "id": 88, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [82, 83],
+        "1": [83]
+      }
+    }
+  },
+  "skeleton-pink": {
+    "source": {"family": "enemy", "id": 96, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [40, 41, 68, 69, 94, 95],
+        "2": [40]
+      }
+    }
+  },
+  "solid-blue": {
+    "source": {"family": "enemy", "id": 94, "part": 1},
+    "shared": {
+      "enemy": {
+        "0": [56, 93],
+        "1": [104]
+      },
+      "equipment": {
+        "0": [205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 258, 263, 265, 267, 269, 270, 272, 273, 531],
+        "1": [205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 258, 263, 265, 267, 269, 270, 272, 273, 531],
+        "2": [258, 259, 260, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273],
+        "3": [258, 259, 260, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273]
+      },
+      "skill": {
+        "0": [228]
+      }
+    }
+  },
+  "sorceress-yellow": {
+    "source": {"family": "enemy", "id": 92, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [91]
+      }
+    }
+  },
+  "spearman-yellow": {
+    "source": {"family": "enemy", "id": 101, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [99, 200],
+        "1": [101]
+      }
+    }
+  },
+  "spirit-grey": {
+    "source": {"family": "enemy", "id": 49, "part": 0},
+    "shared": {
+      "enemy": {
+        "0": [50]
+      }
+    }
+  },
+  "sword-dancer-orange": {
+    "source": {"family": "enemy", "id": 191, "part": 0}
+  },
+  "undertaker-blue": {
+    "source": {"family": "enemy", "id": 42, "part": 0}
+  },
+  "vidarr-orange": {
+    "source": {"family": "enemy", "id": 219, "part": 0},
+    "shared": {
+      "enemy": {
+        "1": [219]
+      }
+    }
+  },
+  "yellow-rounded": {
+    "source": {"family": "equipment", "id": 172, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [168, 169, 178],
+        "1": [168, 169, 172]
+      }
+    }
+  },
+  "yellow-tapered": {
+    "source": {"family": "equipment", "id": 255, "part": 0},
+    "shared": {
+      "equipment": {
+        "0": [146, 195, 196, 233, 237],
+        "1": [146]
+      }
+    }
+  }
+}
