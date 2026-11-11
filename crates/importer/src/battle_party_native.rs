@@ -1,5 +1,6 @@
 //! Native event records shared by party attack converters.
-use crate::{battle_enemy_rules, dol, native_archive};
+pub(crate) use crate::dol::{signed, u16 as half, u32 as word};
+use crate::{battle_enemy_rules, native_archive};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_action::*,
@@ -7,15 +8,6 @@ use resonance_content::{
     battle_voice::Sound,
 };
 
-pub(crate) fn half(bytes: &[u8], at: usize) -> Result<u16> {
-    dol::u16(bytes, at)
-}
-pub(crate) fn signed(bytes: &[u8], at: usize) -> Result<i16> {
-    Ok(half(bytes, at)? as i16)
-}
-pub(crate) fn word(bytes: &[u8], at: usize) -> Result<u32> {
-    dol::u32(bytes, at)
-}
 pub(crate) fn float(bytes: &[u8], at: usize) -> Result<f32> {
     Ok(f32::from_bits(word(bytes, at)?))
 }
@@ -29,17 +21,13 @@ pub(crate) fn vector(bytes: &[u8], at: usize) -> Result<[f32; 3]> {
 pub(crate) fn member(bytes: &[u8], index: usize) -> Result<&[u8]> {
     native_archive::member(bytes, index, 14)?.context("missing resident battle member")
 }
-pub(crate) fn sound(encoded: u16) -> Option<Sound> {
-    match encoded {
-        0 => None,
-        n if n & 0x8000 != 0 => Some(Sound::Stream(n & 0x7fff)),
-        n => Some(Sound::Cue(n + 501)),
-    }
-}
 pub(crate) fn duration(usual: &[u8], sound: Sound) -> Result<u16> {
     let index = match sound {
         Sound::Stream(n) => n,
-        Sound::Cue(n) => n.checked_sub(501).context("not an actor voice")?,
+        Sound::Cue(n) => n
+            .checked_sub(crate::battle_audio::VOICE_CUE_BASE)
+            .context("not an actor voice")?,
+        Sound::Named(_) => anyhow::bail!("prepared sound handle is not native input"),
     };
     half(member(usual, 12)?, usize::from(index) * 2)
 }
