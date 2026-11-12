@@ -1,4 +1,4 @@
-//! Replace opted-in equipment placeholders on playable characters' KK joints.
+//! Replace opted-in equipment placeholders, including separately staged props.
 //! The original prop still owns choreography, visibility, flight and lifetime.
 use crate::native::MeshMaterial3d;
 mod choreography;
@@ -7,10 +7,11 @@ use equipment::Equipment;
 #[cfg(test)]
 use equipment::capture;
 pub(super) use equipment::{EquipmentCache, prepare};
+mod props;
 mod publication;
 mod ropes;
 use super::{
-    draw_order::DrawOrder,
+    draw_order::{ActorPhase, DrawOrder, Layer},
     field_view::{ActorPart, Art, Failures, State},
     materials::TitleSurface,
     sparse_animation::{Binding, affine::Locals},
@@ -70,7 +71,7 @@ impl Readiness<'_, '_> {
             let Some(actor) = world.field_model_actor(part.actor) else {
                 return true;
             };
-            let Some((binding, item)) = selection(actor, world) else {
+            let Some((binding, item)) = selection(actor, world, &cache.props) else {
                 return true;
             };
             if !part.current(actor) {
@@ -132,15 +133,20 @@ pub(super) fn retire(world: &mut World) {
 fn selection<'a>(
     actor: &resonance_events::Actor,
     world: &'a resonance_events::GameWorld,
+    props: &props::Bindings,
 ) -> Option<(resonance_events::FieldWeapon, Option<&'a ItemKey>)> {
-    let binding = carried(actor, world)?;
-    let owner = actor.field_weapon_owner.as_ref().or_else(|| {
-        world
-            .actors
-            .get(&actor.attachment.as_ref()?.actor)?
-            .character
-            .as_ref()
-    })?;
+    let (binding, owner) = if let Some(binding) = carried(actor, world) {
+        let owner = actor.field_weapon_owner.as_ref().or_else(|| {
+            world
+                .actors
+                .get(&actor.attachment.as_ref()?.actor)?
+                .character
+                .as_ref()
+        })?;
+        (binding, owner)
+    } else {
+        props.staged(actor)?
+    };
     let member = world.party.as_ref()?.member(owner)?;
     let slot = match (binding.character, binding.slot) {
         (PartyCharacterId::Zelos | PartyCharacterId::Kratos, 1) => EquipmentSlot::Arm,
@@ -160,12 +166,12 @@ struct LayerState {
 impl Equipment {
     fn has_dynamics(&self, layer: usize) -> bool {
         let layer = &self.layers[layer];
-        !layer.art.spec.secondary_motion.is_empty()
-            && !self.layers[layer.rig_layer]
+        layer.art.spec.secondary_motion.has_active_chains()
+            && self.layers[layer.rig_layer]
                 .art
                 .spec
                 .secondary_motion
-                .is_empty()
+                .has_active_chains()
     }
 
     fn part(&self, binding: resonance_events::FieldWeapon) -> Option<u8> {
@@ -268,7 +274,7 @@ pub(super) fn instances(
         }
         let Some((binding, item)) = world
             .field_model_actor(part.actor)
-            .and_then(|actor| selection(actor, world))
+            .and_then(|actor| selection(actor, world, &cache.props))
         else {
             continue;
         };
@@ -431,7 +437,7 @@ pub(super) fn render(
                 }
             }
             let age = field.effect_clock.tick().wrapping_sub(root.birth);
-            let fraction = effect_fraction(field, &prediction, root.actor);
+            let fraction = effect_fraction(field, &prediction, root.actor, &cache.props);
             let body_material = owner
                 .materials
                 .first()
@@ -450,7 +456,10 @@ pub(super) fn render(
                 let spec = &layer.art.spec.materials[index];
                 if let Some(order) = order {
                     let next = DrawOrder(
-                        order.0,
+                        Layer::field_actor(
+                            pose.draw_layer,
+                            ActorPhase::for_material(&layer.art.spec, index),
+                        ),
                         order.1,
                         2 * resonance_content::field::MODEL_DRAW_SPAN
                             + u32::from(root.slot) * 4 * resonance_content::field::MODEL_DRAW_SPAN
@@ -486,7 +495,7 @@ pub(super) fn render(
                     Some(Blend::Additive)
                 } else {
                     pose.blend
-                        .or((spec.blend || surface.tint.w < 1.).then_some(Blend::Alpha))
+                        .or_else(|| crate::materials::scene_blend(spec, surface.tint.w < 1.))
                 };
                 surface.depth_write =
                     spec.depth_write && pose.depth_write && !layer.preview.additive;
@@ -529,12 +538,14 @@ fn next_actor<'a>(
     field: &resonance_game::field::FieldSession,
     prediction: &'a super::field_view::Prediction,
     id: i32,
+    props: &props::Bindings,
 ) -> Option<&'a resonance_game::field::FieldSession> {
     let next = prediction.field()?;
     let current = field.events.world.field_model_actor(id)?;
     let future = next.events.world.field_model_actor(id)?;
     (super::field_view::prediction::continuous_pose(current, future)
-        && selection(current, &field.events.world) == selection(future, &next.events.world))
+        && selection(current, &field.events.world, props)
+            == selection(future, &next.events.world, props))
     .then_some(next)
 }
 
@@ -542,8 +553,9 @@ fn effect_fraction(
     field: &resonance_game::field::FieldSession,
     prediction: &super::field_view::Prediction,
     id: i32,
+    props: &props::Bindings,
 ) -> f32 {
-    next_actor(field, prediction, id)
+    next_actor(field, prediction, id, props)
         .filter(|next| next.effect_clock.tick() == field.effect_clock.tick().wrapping_add(1))
         .map_or(0., |_| prediction.alpha)
 }
@@ -604,9 +616,10 @@ fn sample<const VISIT: u8>(
         let layer = &model.layers[root.layer];
         let root = &mut *root;
         let age = current.effect_clock.tick().wrapping_sub(root.birth);
-        let next_age = next_actor(current, &prediction, root.actor).map_or(age, |next| {
-            next.effect_clock.tick().wrapping_sub(root.birth)
-        });
+        let next_age = next_actor(current, &prediction, root.actor, &cache.props)
+            .map_or(age, |next| {
+                next.effect_clock.tick().wrapping_sub(root.birth)
+            });
         let fraction = match VISIT {
             FUTURE => 1.,
             DRAW => prediction.alpha,
@@ -741,7 +754,7 @@ fn dynamics<const VISIT: u8>(
             }
             let actor_id = root.actor;
             let field = if VISIT == FUTURE {
-                next_actor(field, &prediction, actor_id).unwrap_or(field)
+                next_actor(field, &prediction, actor_id, &cache.props).unwrap_or(field)
             } else {
                 field
             };
