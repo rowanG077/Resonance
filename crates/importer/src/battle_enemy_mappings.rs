@@ -1,11 +1,21 @@
 //! Native enemy directory IDs into readable battle resource names.
 use crate::dol;
 use anyhow::{Context, Result, ensure};
-use resonance_content::library::Mappings;
+use resonance_content::{
+    battle_enemy::document::{Entry, Key, NativeActions},
+    resources::{Key as ResourceKey, NativeBindings},
+};
 use std::{collections::BTreeMap, fs, path::Path};
 use symphonia_constants::MonsterId;
 
-pub fn cook_battle_enemy_mappings(root: &Path, library: &Path) -> Result<()> {
+pub(crate) fn source_key(id: u16) -> Result<Key> {
+    crate::authoring::source_key(MonsterId::try_from(u8::try_from(id)?)?)
+}
+pub(crate) fn native_actions_key(id: u16) -> Result<ResourceKey<NativeActions>> {
+    crate::authoring::source_key(MonsterId::try_from(u8::try_from(id)?)?)
+}
+
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let disc = root.join("disc1/files/BTL");
     let usual = fs::read(disc.join("BTLusual.dat"))?;
     ensure!(dol::u32(&usual, 0)? > 10, "enemy directory is absent");
@@ -23,14 +33,16 @@ pub fn cook_battle_enemy_mappings(root: &Path, library: &Path) -> Result<()> {
             "enemy {} has no native package",
             id.raw()
         );
-        let name = id
-            .resource_name()
-            .context("enemy ID has no readable name")?;
-        names.insert(u32::from(id.raw()), name.to_owned());
+        names.insert(u32::from(id.raw()), source_key(u16::from(id.raw()))?);
     }
     ensure!(names.len() == 251, "incomplete enemy catalogue");
-    let mappings = Mappings::new(names)?;
-    let output = library.join("battle/enemies/mappings.json");
+    let mappings = NativeBindings::<Entry>::new(names)?;
+    let native = crate::authoring::native_bindings::<NativeActions, MonsterId>()?;
+    crate::output::json(
+        &library.join(resonance_content::battle_enemy::document::NATIVE_ACTIONS),
+        &native,
+    )?;
+    let output = library.join("bindings/enemies.jsonc");
     crate::output::json(&output, &mappings)?;
     Ok(())
 }
