@@ -1,6 +1,9 @@
 //! Direct reader for the native `ef1` battle-effect program bank.
 //! Conversion stays strict: unsupported commands cannot silently become a
 //! partial cooked definition.
+use crate::battle_effect_media::{
+    AtlasEntry, ResidentAtlas, model_artwork, read_atlases, resident_archive,
+};
 use crate::{battle_effect_media, battle_effect_tints, dol};
 use anyhow::{Context, Result, ensure};
 use resonance_content::battle_effect::{
@@ -17,7 +20,6 @@ use resonance_content::battle_effect::{
 use std::collections::HashSet;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -43,6 +45,30 @@ impl Row<'_> {
     fn color(&self, at: usize) -> [i16; 4] {
         std::array::from_fn(|axis| self.short(at + axis * 2))
     }
+}
+
+/// Collect native spawn selectors before each owner's declaration policy runs.
+pub(crate) fn palette_selectors(programs: &[Vec<ScheduledEvent>]) -> BTreeMap<u8, BTreeSet<u8>> {
+    let mut used = BTreeMap::<u8, BTreeSet<u8>>::new();
+    for event in programs.iter().flatten() {
+        if let EffectOperation::Spawn {
+            particle,
+            palette,
+            birth,
+            ..
+        } = &event.operation
+        {
+            let selectors = used.entry(*particle).or_default();
+            selectors.extend(palette);
+            for range in [birth.palette, birth.alpha_palette].into_iter().flatten() {
+                selectors.extend(
+                    range.min.round().clamp(0., 255.) as u8
+                        ..=range.max.round().clamp(0., 255.) as u8,
+                );
+            }
+        }
+    }
+    used
 }
 
 fn duration(value: i16) -> Result<Option<u32>> {
@@ -597,6 +623,39 @@ impl<'a> NativeBank<'a> {
 
     pub fn simple_particle(&self, index: u8) -> Result<Declaration> {
         simple_particle(self.actor(index)?, self.uv)
+    }
+
+    /// Exact atlas requests shared by stored scene and skill programs.
+    pub fn palette_requests(
+        &self,
+        programs: &[Vec<ScheduledEvent>],
+    ) -> Result<BTreeMap<(u8, u8), BTreeSet<u8>>> {
+        let mut requested = BTreeMap::<(u8, u8), BTreeSet<u8>>::new();
+        for (actor, mut selectors) in palette_selectors(programs) {
+            let declaration = self.simple_particle(actor)?;
+            let Declaration::Particle { visual, template } = declaration else {
+                ensure!(
+                    matches!(declaration, Declaration::ModelParticle { .. }),
+                    "effect declaration {actor}: unsupported declaration"
+                );
+                continue;
+            };
+            if let ParticleTexture::Atlas { slot, .. } = visual.texture {
+                selectors.extend(template.state.palettes);
+                if let Some(UvAnimation::Frames { frames, .. }) = &template.uv_animation {
+                    for frame in frames {
+                        if let UvChange::Palette { index } = frame.change {
+                            selectors.insert(index);
+                        }
+                    }
+                }
+                requested
+                    .entry((slot, self.actor(actor)?[6]))
+                    .or_default()
+                    .extend(selectors);
+            }
+        }
+        Ok(requested)
     }
 
     fn scalar_slot<'b>(
@@ -1603,51 +1662,21 @@ pub(crate) fn name_programs(
     Ok((names, templates))
 }
 
-pub fn cook_common_effects(root: &Path, library: &Path) -> Result<()> {
-    let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    let bank = NativeBank::read(battle_effect_media::member(&usual, 2)?)?;
-    let technique = NativeBank::read(battle_effect_media::member(&usual, 3)?)?;
-    let (textures, sets) = resident_atlas(&usual, &bank, &technique)?;
-    let mut programs = (0..bank.count)
-        .map(|index| bank.simple_program(index))
-        .collect::<Result<Vec<_>>>()?;
-    let (template_names, templates) =
-        name_programs(&bank, &mut programs, &[19], |actor, declaration| {
-            if let Declaration::Particle { visual, .. } = declaration
-                && let ParticleTexture::Atlas {
-                    slot, palette_set, ..
-                } = &mut visual.texture
-            {
-                *palette_set = *sets
-                    .get(&(*slot, bank.actor(actor)?[6]))
-                    .context("effect atlas palette binding is missing")?;
-            }
-            Ok(())
-        })?;
-    let definition = Definition {
-        programs,
-        template_names,
-        templates,
-        artwork: Some(Artwork {
-            textures,
-            models: battle_effect_media::model_artwork(&usual, None)?,
-        }),
-    };
-    let target = library.join("battle/effects/common/effects.json");
-    crate::output::json(&target, &definition)?;
-    Ok(())
+enum Resident {
+    Common,
+    Techniques,
 }
 
-fn resident_atlas(
-    usual: &[u8],
-    common: &NativeBank<'_>,
-    technique: &NativeBank<'_>,
-) -> Result<(
-    BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>,
-    BTreeMap<(u8, u8), u8>,
-)> {
+fn resident_banks(usual: &[u8]) -> Result<[NativeBank<'_>; 2]> {
+    Ok([
+        NativeBank::read(battle_effect_media::member(usual, 2)?)?,
+        NativeBank::read(battle_effect_media::member(usual, 3)?)?,
+    ])
+}
+
+fn resident_bindings(banks: &[NativeBank<'_>; 2]) -> Result<Vec<(u8, u8)>> {
     let mut bindings = Vec::new();
-    for source in [common, technique] {
+    for source in banks {
         for (index, actor) in source.actors.chunks_exact(352).enumerate() {
             if let Ok(Declaration::Particle { visual, .. }) =
                 source.simple_particle(u8::try_from(index)?)
@@ -1660,62 +1689,127 @@ fn resident_atlas(
     // Stored scene effects also select this resident window (for example,
     // Dreaded Wave). It must exist in the common artwork before scene lookup.
     bindings.push((0, 32));
-    battle_effect_media::atlas_artwork(usual, &bindings, None)
+    Ok(bindings)
+}
+
+fn resident_atlas(
+    bindings: Vec<(u8, u8)>,
+    mut atlas: ResidentAtlas,
+) -> Result<(
+    BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>,
+    BTreeMap<(u8, u8), u8>,
+)> {
+    let mut sets = BTreeMap::new();
+    for (slot, stride) in bindings {
+        if let Some(entries) = atlas.get_mut(&slot) {
+            let set = AtlasEntry::register(entries, |capacity| {
+                if capacity == 0 || stride == 0 {
+                    capacity
+                } else {
+                    usize::from(stride)
+                }
+            })?;
+            sets.insert((slot, stride), set);
+        }
+    }
+    let textures = atlas
+        .into_iter()
+        .map(|(slot, entries)| {
+            (
+                slot,
+                entries.into_iter().map(|entry| entry.effect).collect(),
+            )
+        })
+        .collect();
+    Ok((textures, sets))
 }
 
 /// Resolve local effect actor strides against the resident atlas definition.
 /// This uses the same palette deduplication as the common bank but writes no media.
 pub(crate) fn resident_palette_sets(root: &Path) -> Result<BTreeMap<(u8, u8), u8>> {
-    let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    let common = NativeBank::read(battle_effect_media::member(&usual, 2)?)?;
-    let technique = NativeBank::read(battle_effect_media::member(&usual, 3)?)?;
-    Ok(resident_atlas(&usual, &common, &technique)?.1)
+    let usual = resident_archive(root)?;
+    let banks = resident_banks(&usual)?;
+    Ok(resident_atlas(resident_bindings(&banks)?, read_atlases(&usual, None)?.0)?.1)
+}
+
+pub fn cook_common_effects(root: &Path, library: &Path) -> Result<()> {
+    cook_one(root, library, Resident::Common)
 }
 
 pub fn cook_technique_effects(root: &Path, library: &Path) -> Result<()> {
-    let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    let common = NativeBank::read(battle_effect_media::member(&usual, 2)?)?;
-    let bank = NativeBank::read(battle_effect_media::member(&usual, 3)?)?;
-    let (textures, sets) = resident_atlas(&usual, &common, &bank)?;
-    let mut programs = (0..bank.count)
-        .map(|index| bank.simple_program(index))
-        .collect::<Result<Vec<_>>>()?;
-    let (template_names, templates) =
-        name_programs(&bank, &mut programs, &[], |actor, declaration| {
-            if let Declaration::Particle { visual, .. } = declaration
-                && let ParticleTexture::Atlas {
-                    slot, palette_set, ..
-                } = &mut visual.texture
-            {
-                *palette_set = *sets
-                    .get(&(*slot, bank.actor(actor)?[6]))
-                    .context("effect atlas palette binding is missing")?;
-            }
-            Ok(())
-        })?;
-    let definition = Definition {
-        programs,
-        template_names,
-        templates,
-        artwork: Some(Artwork {
-            textures,
-            models: battle_effect_media::model_artwork(&usual, None)?,
-        }),
+    cook_one(root, library, Resident::Techniques)
+}
+
+fn cook_one(root: &Path, library: &Path, owner: Resident) -> Result<()> {
+    let usual = resident_archive(root)?;
+    let banks = resident_banks(&usual)?;
+    let (textures, sets) =
+        resident_atlas(resident_bindings(&banks)?, read_atlases(&usual, None)?.0)?;
+    let artwork = Artwork {
+        textures,
+        models: model_artwork(&usual, None)?,
     };
-    let target = library.join("battle/effects/techniques/effects.json");
-    crate::output::json(&target, &definition)?;
+    write_resident(library, &banks, artwork, &sets, &[owner])
+}
+
+fn write_resident(
+    library: &Path,
+    banks: &[NativeBank<'_>; 2],
+    artwork: Artwork,
+    sets: &BTreeMap<(u8, u8), u8>,
+    selected: &[Resident],
+) -> Result<()> {
+    for owner in selected {
+        let (bank, directory, include): (_, _, &[u8]) = match owner {
+            Resident::Common => (&banks[0], "common", &[19]),
+            Resident::Techniques => (&banks[1], "techniques", &[]),
+        };
+        let mut programs = (0..bank.count)
+            .map(|index| bank.simple_program(index))
+            .collect::<Result<Vec<_>>>()?;
+        let (template_names, templates) =
+            name_programs(bank, &mut programs, include, |actor, declaration| {
+                if let Declaration::Particle { visual, .. } = declaration
+                    && let ParticleTexture::Atlas {
+                        slot, palette_set, ..
+                    } = &mut visual.texture
+                {
+                    *palette_set = *sets
+                        .get(&(*slot, bank.actor(actor)?[6]))
+                        .context("effect atlas palette binding is missing")?;
+                }
+                Ok(())
+            })?;
+        let definition = Definition {
+            programs,
+            template_names,
+            templates,
+            artwork: Some(artwork.clone()),
+        };
+        crate::output::json(
+            &library.join(format!("battle/effects/{directory}/effects.jsonc")),
+            &definition,
+        )?;
+    }
     Ok(())
 }
 
 /// Convert the shared resident effect library once, with one owner for each file.
-pub fn cook_battle_effects(root: &Path, library: &Path) -> Result<()> {
-    battle_effect_tints::cook_battle_effect_tints(root, library)?;
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
+    battle_effect_tints::cook(root, library)?;
     eprintln!("  Cooking shared battle effect atlas pages");
-    battle_effect_media::cook_battle_effect_atlases(root, library)?;
+    let usual = resident_archive(root)?;
+    let (atlas, _) = read_atlases(&usual, Some(library))?;
     eprintln!("  Cooking shared battle effect models");
-    battle_effect_media::cook_battle_effect_models(root, library)?;
-    eprintln!("  Building common battle effect bindings");
-    cook_common_effects(root, library)?;
-    eprintln!("  Building technique battle effect bindings");
-    cook_technique_effects(root, library)
+    let models = model_artwork(&usual, Some(library))?;
+    eprintln!("  Building common and technique battle effect bindings");
+    let banks = resident_banks(&usual)?;
+    let (textures, sets) = resident_atlas(resident_bindings(&banks)?, atlas)?;
+    write_resident(
+        library,
+        &banks,
+        Artwork { textures, models },
+        &sets,
+        &[Resident::Common, Resident::Techniques],
+    )
 }

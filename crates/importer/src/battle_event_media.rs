@@ -1,11 +1,9 @@
 //! Battle event actors reference shared models and publish only their own motions.
-use crate::{
-    battle_party_mappings, battle_party_model, character_models, dol, field_core, text, world_gpl,
-    world_motion,
-};
+use crate::output::clip;
+use crate::{battle_party_model, character_models, dol, field_core, text, world_gpl, world_motion};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    AppearanceTextures, AtlasChannel, SceneClip,
+    AppearanceTextures, AtlasChannel,
     battle_audio::Selection,
     battle_event::document::{Actor, ActorSource, Definition},
 };
@@ -26,7 +24,7 @@ fn resource(root: &Path, exe: &[u8], id: u32) -> Result<Vec<u8>> {
     );
     let row = dol::slice(exe, 0x801f_86b8 + (group - 1) * 12, 4)?;
     let declared = text::string(exe, dol::u32(row, 0)?)?;
-    let path = battle_party_mappings::native_path(&root.join("disc1/files"), &declared)?
+    let path = crate::native_archive::path(&root.join("disc1/files"), &declared)?
         .with_context(|| format!("missing event resource archive {declared}"))?;
     let mut file = File::open(&path)?;
     let size = file.metadata()?.len();
@@ -57,17 +55,6 @@ fn resource(root: &Path, exe: &[u8], id: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn clip(motion: String, slot: u16, bank: Option<u32>) -> SceneClip {
-    SceneClip {
-        motion,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: bank,
-        pose_chains: Vec::new(),
-    }
-}
-
 fn party_actor(root: &Path, exe: &[u8], character: u8, external: &[u32]) -> Result<Actor> {
     let name = PartyCharacterId::try_from(character)?
         .resource_name()
@@ -78,11 +65,11 @@ fn party_actor(root: &Path, exe: &[u8], character: u8, external: &[u32]) -> Resu
         .enumerate()
         .map(|(index, &id)| {
             let slot = if index == 0 { 0 } else { 26 };
-            let native = battle_party_model::expanded_motion(&resource(root, exe, id)?)?;
+            let native = world_motion::expand(&resource(root, exe, id)?)?;
             let shared = field_core::optional_section(&bank, slot + 2)?
                 .context("event clip has no shared party motion")?;
             ensure!(
-                native == battle_party_model::expanded_motion(shared)?,
+                native == world_motion::expand(shared)?,
                 "event character {name} motion {id:#x} differs from shared slot {slot}"
             );
             Ok(clip(
@@ -96,8 +83,11 @@ fn party_actor(root: &Path, exe: &[u8], character: u8, external: &[u32]) -> Resu
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Actor {
+        character: Some(crate::characters::source_key(u32::from(character))?),
         source: ActorSource::Party {
-            path: format!("battle/party/{name}/default/party.json"),
+            path: resonance_content::battle_model::document::PartyKey::new(format!(
+                "battle/party/{name}/default"
+            ))?,
         },
         clips,
         appearance: None,
@@ -109,7 +99,7 @@ fn soldier(root: &Path, exe: &[u8]) -> Result<(Actor, Vec<(String, Vec<u8>)>)> {
     let body = field_core::optional_section(&package, 0)?.context("soldier body is absent")?;
     let (paths, alpha, _) = character_models::texture_paths(
         crate::world_texture::model_palette(body)?,
-        "meshes/characters/renegade",
+        "models/field/characters/renegade",
         "body",
         None,
     )?;
@@ -121,7 +111,7 @@ fn soldier(root: &Path, exe: &[u8]) -> Result<(Actor, Vec<(String, Vec<u8>)>)> {
     for slot in [3_u16, 6, 7, 8, 9, 10, 12, 14, 15, 16, 17] {
         let source = field_core::optional_section(&package, usize::from(slot) + 2)?
             .with_context(|| format!("soldier motion {slot} is absent"))?;
-        let expanded = battle_party_model::expanded_motion(source)?;
+        let expanded = world_motion::expand(source)?;
         let path = format!("{base}/motion-{slot}.glb");
         files.push((
             path.clone(),
@@ -138,8 +128,8 @@ fn soldier(root: &Path, exe: &[u8]) -> Result<(Actor, Vec<(String, Vec<u8>)>)> {
         "soldier motion 13 does not alias motion 10"
     );
     clips.push(clip(format!("{base}/motion-10.glb"), 13, None));
-    let external = battle_party_model::expanded_motion(&resource(root, exe, 0x10aa0)?)?;
-    let local = battle_party_model::expanded_motion(
+    let external = world_motion::expand(&resource(root, exe, 0x10aa0)?)?;
+    let local = world_motion::expand(
         field_core::optional_section(&package, 9)?.context("soldier motion 7 is absent")?,
     )?;
     ensure!(
@@ -149,8 +139,11 @@ fn soldier(root: &Path, exe: &[u8]) -> Result<(Actor, Vec<(String, Vec<u8>)>)> {
     clips.push(clip(format!("{base}/motion-7.glb"), 0, Some(0x10aa0)));
     Ok((
         Actor {
+            character: None,
             source: ActorSource::Model {
-                path: "meshes/figurines/renegade-0150/model.json".into(),
+                path: resonance_content::model_preview::Key::new(
+                    "models/previews/figurines/renegade-0150",
+                )?,
                 body_parts: None,
             },
             clips,
@@ -173,35 +166,43 @@ fn write(library: &Path, path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 fn actor_path(name: &str) -> String {
-    format!("battle/events/actors/{name}.json")
+    format!("battle/events/actors/{name}/actor.jsonc")
 }
 
 /// Resource selections for the two fixed native SSB programs. Sound names are
 /// catalogue IDs; this small maintained list lives beside their event recipes.
-fn audio(rescue: bool) -> Selection {
+fn audio(library: &Path, rescue: bool) -> Result<Selection> {
     let mut sounds: BTreeSet<u16> = [
         1, 2, 3, 4, 6, 28, 29, 30, 31, 32, 33, 38, 41, 42, 43, 62, 87, 104, 107, 110, 129, 130,
         132, 191, 194, 236, 263, 270, 272, 287, 289, 330, 414,
     ]
     .into_iter()
     .collect();
-    let voices = if rescue {
+    let voices: BTreeSet<u32> = if rescue {
         sounds.extend([54, 63, 72, 195, 199]);
         [655401, 655402, 655403, 655404].into_iter().collect()
     } else {
         sounds.insert(111);
         [655400].into_iter().collect()
     };
-    Selection {
-        sounds,
+    Ok(Selection {
+        sounds: crate::authoring::native_keys(
+            library,
+            resonance_content::field_audio::document::EFFECTS,
+            sounds.into_iter().map(u32::from),
+        )?,
         streams: BTreeSet::new(),
-        voices,
+        voices: crate::authoring::native_keys(
+            library,
+            resonance_content::field_audio::document::SPEECH,
+            voices,
+        )?,
         music: BTreeSet::new(),
-    }
+    })
 }
 
 /// Convert shared actor references and the soldier's native local motions.
-pub fn cook_battle_event_media(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
+pub fn cook(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let events = match selected {
         Some(id) => {
@@ -220,8 +221,11 @@ pub fn cook_battle_event_media(root: &Path, library: &Path, selected: Option<u16
         (
             "vidarr",
             Actor {
+                character: None,
                 source: ActorSource::Model {
-                    path: "meshes/monsters/vidarr-0219/model.json".into(),
+                    path: resonance_content::model_preview::Key::new(
+                        "models/previews/monsters/vidarr-0219",
+                    )?,
                     body_parts: Some(2),
                 },
                 clips: Vec::new(),
@@ -265,15 +269,15 @@ pub fn cook_battle_event_media(root: &Path, library: &Path, selected: Option<u16
             actors.insert(9, actor_path("kratos"));
         }
         let definition = Definition {
-            script: format!("battle/scripts/{name}.ssb"),
-            messages: Some(format!("battle/scripts/{name}-messages.json")),
+            script: format!("battle/events/{name}/scenario.sym"),
+            messages: Some(format!("battle/events/{name}/messages.jsonc")),
             blink: None,
-            audio: audio(event.raw() == 3),
+            audio: audio(library, event.raw() == 3)?,
             actors,
         };
         write(
             library,
-            &format!("battle/events/{name}/event.json"),
+            &format!("battle/events/{name}/event.jsonc"),
             &resonance_asset_writer::json::encode(&definition)?,
         )?;
         ensure!(

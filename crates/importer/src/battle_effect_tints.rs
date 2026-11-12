@@ -36,9 +36,9 @@ fn convert(root: &Path) -> Result<Tints> {
     })
 }
 
-pub fn cook_battle_effect_tints(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let document = convert(root)?;
-    let output = library.join("battle/effects/tints.json");
+    let output = library.join("battle/effects/tints.jsonc");
     crate::output::json(&output, &document)?;
     Ok(())
 }

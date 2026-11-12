@@ -1,17 +1,55 @@
 //! Resident battle visual-effect media from the native battle archive.
 use crate::world_texture::texture_key;
-use crate::{compression, dol, world_gpl, world_texture};
+use crate::{compression, dol, output, world_gpl, world_texture};
 use anyhow::{Context, Result, ensure};
 use resonance_asset_writer::texture::Pixels;
+use resonance_content::battle_model::document::Model;
+use resonance_content::{battle_effect::EffectTexture, font::UiTexture};
 use std::collections::BTreeMap;
 use std::{fs, path::Path};
 
 pub(crate) const ATLAS_SLOTS: [usize; 5] = [10, 0, 11, 12, 1];
 
-fn model_texture(tpl: &[u8], index: usize) -> Result<(Vec<Pixels>, bool)> {
-    let pixels = world_texture::tpl_pixels(tpl, index, 0, false, true)?;
-    let transparent = world_texture::has_alpha(&pixels[0].rgba);
-    Ok((pixels, transparent))
+/// Resident effects, scenes and skills share the geometry layout. Each owner
+/// decides which texture path to publish for the decoded native pixels.
+pub(crate) fn static_model(
+    source: &[u8],
+    stem: &str,
+    mut texture: impl FnMut(String, Vec<Pixels>) -> Result<String>,
+) -> Result<(Vec<u8>, resonance_content::ScenePart)> {
+    let tpl = world_texture::model_palette(source)?;
+    let mut paths = Vec::new();
+    let mut alpha = Vec::new();
+    for index in 0..dol::u32(tpl, 4)? as usize {
+        let pixels = world_texture::tpl_pixels(tpl, index, 0, false, true)?;
+        alpha.push(world_texture::has_alpha(&pixels[0].rgba));
+        paths.push(texture(format!("{stem}-texture-{index}.ktx2"), pixels)?);
+    }
+    let (glb, mut scene) = world_gpl::static_model(source, paths, alpha)?;
+    scene.mesh = format!("{stem}.glb");
+    Ok((glb, scene))
+}
+
+pub(crate) fn layer(
+    scene: resonance_content::ScenePart,
+) -> resonance_content::model_preview::PreviewPart {
+    resonance_content::model_preview::PreviewPart {
+        scene,
+        animation: None,
+        attached_to: None,
+        additive: false,
+        uv_offsets: Vec::new(),
+    }
+}
+
+pub(crate) fn effect_model(
+    scenes: impl IntoIterator<Item = resonance_content::ScenePart>,
+) -> Model {
+    Model {
+        attachment_nodes: Default::default(),
+        independent_layers: Default::default(),
+        layers: scenes.into_iter().map(layer).collect(),
+    }
 }
 
 pub(crate) fn member(bytes: &[u8], index: usize) -> Result<&[u8]> {
@@ -20,21 +58,9 @@ pub(crate) fn member(bytes: &[u8], index: usize) -> Result<&[u8]> {
         (1..=64).contains(&count) && index < count,
         "invalid effect member table"
     );
-    let start = dol::u32(bytes, 4 + index * 4)? as usize;
-    let end = (0..count)
-        .map(|other| dol::u32(bytes, 4 + other * 4).map(|offset| offset as usize))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|&offset| offset > start)
-        .min()
-        .unwrap_or(bytes.len());
-    ensure!(
-        start >= 4 + count * 4 && end > start,
-        "invalid effect member {index}"
-    );
-    bytes
-        .get(start..end)
-        .context("effect member exceeds archive")
+    crate::native_archive::member(bytes, index, count)?
+        .filter(|member| !member.is_empty())
+        .with_context(|| format!("invalid effect member {index}"))
 }
 
 /// Convert one selected resident effect atlas page. Both the common and
@@ -48,19 +74,27 @@ pub fn cook_battle_effect_texture(
     let slot = *ATLAS_SLOTS
         .get(source_member)
         .context("invalid resident effect texture source")?;
-    let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    let atlas = member(member(&usual, 4)?, source_member)?;
-    let decoded = if atlas.starts_with(&[0, 0x20, 0xaf, 0x30]) {
-        atlas.to_vec()
-    } else {
-        compression::decode(atlas)?
-    };
+    let usual = resident_archive(root)?;
+    let decoded = atlas_tpl(member(&usual, 4)?, source_member)?;
     let (ktx, _) = world_texture::tpl_texture(&decoded, texture_index)?;
     let target = library.join(format!(
         "battle/effects/common/textures/atlas-{slot}-{texture_index}-palette-0.ktx2"
     ));
-    crate::output::write(&target, &ktx)?;
+    output::write(&target, &ktx)?;
     Ok(())
+}
+
+fn atlas_tpl(directory: &[u8], index: usize) -> Result<Vec<u8>> {
+    let source = member(directory, index)?;
+    if source.starts_with(&[0, 0x20, 0xaf, 0x30]) {
+        Ok(source.to_vec())
+    } else {
+        compression::decode(source)
+    }
+}
+
+pub(crate) fn resident_archive(root: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?)
 }
 
 pub(crate) fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -118,33 +152,18 @@ pub(crate) fn palette_strides(usual: &[u8]) -> Result<[usize; 5]> {
 /// The native effect banks determine overlapping palette windows. Repeated
 /// windows are emitted once, with their first page number retained as its name.
 pub fn cook_battle_effect_atlases(root: &Path, library: &Path) -> Result<usize> {
-    let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    let mut jobs = Vec::new();
-    atlas_artwork(&usual, &[], Some(&mut jobs))?;
-    crate::parallel::for_each(&jobs, |_, (target, pixels)| {
-        crate::output::write(
-            &library.join(target),
-            &resonance_asset_writer::gpu::encode(pixels)?,
-        )
-    })?;
-    Ok(jobs.len())
+    let usual = resident_archive(root)?;
+    Ok(read_atlases(&usual, Some(library))?.1)
 }
 
 /// Export the thirteen shared effect meshes and their embedded textures.
 /// The technique bank references these same meshes; it does not own a copy.
 pub fn cook_battle_effect_models(root: &Path, library: &Path) -> Result<usize> {
-    let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    Ok(model_artwork(
-        &usual,
-        Some(&mut |path, bytes| crate::output::write(&library.join(path), &bytes)),
-    )?
-    .len())
+    let usual = resident_archive(root)?;
+    Ok(model_artwork(&usual, Some(library))?.len())
 }
 
-pub(crate) fn model_artwork(
-    usual: &[u8],
-    mut emit: Option<&mut dyn FnMut(&str, Vec<u8>) -> Result<()>>,
-) -> Result<BTreeMap<u8, serde_json::Value>> {
+pub(crate) fn model_artwork(usual: &[u8], library: Option<&Path>) -> Result<BTreeMap<u8, Model>> {
     let directory = member(usual, 6)?;
     let count = dol::u32(directory, 0)? as usize;
     ensure!(count == 13, "unexpected resident effect model count");
@@ -152,87 +171,75 @@ pub(crate) fn model_artwork(
     let mut artwork = BTreeMap::new();
     for index in 0..count {
         let model = member(directory, index)?;
-        let palette = world_texture::model_palette(model)?;
         let stem = format!("battle/effects/common/models/model-{}-layer-0", index + 1);
-        let mut paths = Vec::new();
-        let mut alpha = Vec::new();
-        for texture_index in 0..dol::u32(palette, 4)? as usize {
-            let (pixels, transparent) = model_texture(palette, texture_index)?;
-            let path = world_texture::shared_path(&mut seen, texture_key(&pixels), || {
-                let path = format!("{stem}-texture-{texture_index}.ktx2");
-                if let Some(emit) = emit.as_mut() {
-                    emit(&path, resonance_asset_writer::gpu::encode(&pixels)?)?;
+        let (mesh, scene) = static_model(model, &stem, |path, pixels| {
+            output::shared_path(&mut seen, texture_key(&pixels), |_| {
+                if let Some(library) = library {
+                    output::write(
+                        &library.join(&path),
+                        &resonance_asset_writer::gpu::encode(&pixels)?,
+                    )?;
                 }
                 Ok(path)
-            })?;
-            paths.push(path);
-            alpha.push(transparent);
+            })
+        })?;
+        if let Some(library) = library {
+            output::write(&library.join(&scene.mesh), &mesh)?;
         }
-        let (mesh, mut scene) = world_gpl::static_model(model, paths, alpha)?;
-        scene.mesh = format!("{stem}.glb");
-        if let Some(emit) = emit.as_mut() {
-            emit(&scene.mesh, mesh)?;
-        }
-        let document = resonance_content::battle_model::document::Model {
-            attachment_nodes: Default::default(),
-            independent_layers: Default::default(),
-            layers: vec![resonance_content::model_preview::PreviewPart {
-                scene,
-                animation: None,
-                attached_to: None,
-                additive: false,
-                uv_offsets: Vec::new(),
-            }],
-        };
-        artwork.insert(u8::try_from(index + 1)?, serde_json::to_value(document)?);
+        artwork.insert(u8::try_from(index + 1)?, effect_model([scene]));
     }
     Ok(artwork)
 }
 
-struct AtlasEntry {
-    effect: resonance_content::battle_effect::EffectTexture,
-    capacity: usize,
-    pages: BTreeMap<usize, usize>,
+pub(crate) struct AtlasEntry {
+    pub effect: EffectTexture,
+    pub capacity: usize,
+    pub pages: BTreeMap<usize, usize>,
 }
 
 impl AtlasEntry {
-    fn selectors(&self, stride: u8) -> Vec<Option<usize>> {
-        if self.capacity == 0 {
+    pub fn selectors(pages: &BTreeMap<usize, usize>, step: usize) -> Vec<Option<usize>> {
+        if step == 0 {
             return vec![Some(0); 256];
         }
-        let step = if stride == 0 {
-            self.capacity
-        } else {
-            usize::from(stride)
-        };
         (0..256)
-            .map(|selector| self.pages.get(&(selector * step)).copied())
+            .map(|selector| pages.get(&(selector * step)).copied())
             .collect()
+    }
+
+    /// A palette set is shared only if every texture has the same selector map.
+    pub fn register(entries: &mut [Self], step: impl Fn(usize) -> usize) -> Result<u8> {
+        let maps = entries
+            .iter()
+            .map(|entry| Self::selectors(&entry.pages, step(entry.capacity)))
+            .collect::<Vec<_>>();
+        let count = entries[0].effect.palette_sets.len();
+        if let Some(set) = (0..count).find(|&set| {
+            entries
+                .iter()
+                .zip(&maps)
+                .all(|(entry, map)| entry.effect.palette_sets[set] == *map)
+        }) {
+            return Ok(u8::try_from(set)?);
+        }
+        for (entry, map) in entries.iter_mut().zip(maps) {
+            entry.effect.palette_sets.push(map);
+        }
+        Ok(u8::try_from(count)?)
     }
 }
 
-/// Reconstruct editable image bindings directly from the resident TPL pages.
-/// `bindings` are the native (slot, palette stride) pairs in actor order.
-pub(crate) fn atlas_artwork(
-    usual: &[u8],
-    bindings: &[(u8, u8)],
-    mut output: Option<&mut Vec<(String, Vec<Pixels>)>>,
-) -> Result<(
-    BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>,
-    BTreeMap<(u8, u8), u8>,
-)> {
-    use resonance_content::{battle_effect::EffectTexture, font::UiTexture};
+pub(crate) type ResidentAtlas = BTreeMap<u8, Vec<AtlasEntry>>;
+
+/// Reconstruct each unique page once. Only media commands encode and write pixels.
+pub(crate) fn read_atlases(usual: &[u8], library: Option<&Path>) -> Result<(ResidentAtlas, usize)> {
+    let mut jobs = Vec::new();
     let strides = palette_strides(usual)?;
     let directory = member(usual, 4)?;
     let mut seen = BTreeMap::<[u8; 32], String>::new();
     let mut atlas = BTreeMap::<u8, Vec<AtlasEntry>>::new();
     for (source_member, &slot) in ATLAS_SLOTS.iter().enumerate() {
-        let source = member(directory, source_member)?;
-        let tpl = if source.starts_with(&[0, 0x20, 0xaf, 0x30]) {
-            source.to_vec()
-        } else {
-            compression::decode(source)?
-        };
+        let tpl = atlas_tpl(directory, source_member)?;
         let count = dol::u32(&tpl, 4)? as usize;
         let table = dol::u32(&tpl, 8)? as usize;
         let mut entries = Vec::new();
@@ -258,12 +265,12 @@ pub(crate) fn atlas_artwork(
             let mut offsets = BTreeMap::new();
             for page in 0..pages {
                 let pixels = world_texture::tpl_pixels(&tpl, index, page * step, false, true)?;
-                let path = world_texture::shared_path(&mut seen, texture_key(&pixels), || {
+                let path = output::shared_path(&mut seen, texture_key(&pixels), |_| {
                     let path = format!(
                         "battle/effects/common/textures/atlas-{slot}-{index}-palette-{page}.ktx2"
                     );
-                    if let Some(output) = output.as_mut() {
-                        output.push((path.clone(), pixels));
+                    if library.is_some() {
+                        jobs.push((path.clone(), pixels));
                     }
                     Ok(path)
                 })?;
@@ -280,53 +287,25 @@ pub(crate) fn atlas_artwork(
                     });
                 offsets.insert(page * step, image);
             }
-            let mut entry = AtlasEntry {
+            entries.push(AtlasEntry {
                 effect: EffectTexture {
                     images,
                     sampler: world_texture::sampler(&tpl, descriptor)?,
-                    palette_sets: Vec::new(),
+                    palette_sets: vec![AtlasEntry::selectors(&offsets, capacity)],
                 },
                 capacity,
                 pages: offsets,
-            };
-            entry.effect.palette_sets.push(entry.selectors(0));
-            entries.push(entry);
+            });
         }
         atlas.insert(slot as u8, entries);
     }
-    let mut sets = BTreeMap::new();
-    for &(slot, stride) in bindings {
-        let Some(textures) = atlas.get_mut(&slot) else {
-            continue;
-        };
-        let maps = textures
-            .iter()
-            .map(|texture| texture.selectors(stride))
-            .collect::<Vec<_>>();
-        let existing = (0..textures[0].effect.palette_sets.len()).find(|&set| {
-            textures
-                .iter()
-                .zip(&maps)
-                .all(|(texture, map)| texture.effect.palette_sets[set] == *map)
-        });
-        let set = existing.unwrap_or(textures[0].effect.palette_sets.len());
-        if existing.is_none() {
-            for (texture, map) in textures.iter_mut().zip(maps) {
-                texture.effect.palette_sets.push(map);
-            }
-        }
-        sets.insert((slot, stride), u8::try_from(set)?);
+    if let Some(library) = library {
+        crate::parallel::for_each(&jobs, |_, (target, pixels)| {
+            output::write(
+                &library.join(target),
+                &resonance_asset_writer::gpu::encode(pixels)?,
+            )
+        })?;
     }
-    Ok((
-        atlas
-            .into_iter()
-            .map(|(slot, textures)| {
-                (
-                    slot,
-                    textures.into_iter().map(|texture| texture.effect).collect(),
-                )
-            })
-            .collect(),
-        sets,
-    ))
+    Ok((atlas, jobs.len()))
 }
