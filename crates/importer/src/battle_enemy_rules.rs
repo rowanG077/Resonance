@@ -2,46 +2,49 @@
 //!
 //! Native variants without a direct editable rule remain explicitly gated.
 use crate::{
+    battle_audio::voice as decode_voice,
     battle_enemy_media, battle_enemy_profile, battle_enemy_projectiles, battle_equipment,
-    battle_party_native::{duration, sound as native_sound},
-    dol,
+    battle_party_native::duration,
+    dol::{signed, u16 as half, u32 as word},
     enemy_package::EnemyPackages,
+    output,
     rel::Rel,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    AtlasChannel, SceneClip,
+    AtlasChannel,
     animation::{Motion, Skeleton, Transform, euler_rotation},
     battle_action::{
-        ActionHit, Condition, EnemyPredicate, EnemyRequirements, HitCondition, HitElement, Power,
-        TargetPolicy,
+        ActionHit, Condition, ContactAttachments, EnemyAction, EnemyActionVoices, EnemyActions,
+        EnemyApproach, EnemyAttack, EnemyEvent, EnemyExecution, EnemyPredicate, EnemyRequirements,
+        HitCondition, HitElement, MeleeContact, Power, TargetPolicy,
     },
+    battle_enemy::{EntryRow, Presentation, WeaponVisibility},
     battle_model::{
         AttachedModel, AttachmentPlacement,
         document::{Model, enemy::Secondary},
     },
-    battle_projectile::DamageKind,
+    battle_projectile::{DamageKind, HitShape},
     battle_voice::{Sound, TimedVoice},
     model_preview::ModelPreview,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
-use symphonia_constants::MonsterId;
+use symphonia_constants::FIRST_SPELL_ACTION;
+use symphonia_constants::{
+    BattleCue, BattleStream, EnemyPolicyId as Policy, MonsterId, PartyCharacterId,
+};
 
 fn byte(data: &[u8], at: usize) -> Result<u8> {
     data.get(at).copied().context("truncated enemy byte")
 }
-fn half(data: &[u8], at: usize) -> Result<u16> {
-    dol::u16(data, at)
-}
-fn signed(data: &[u8], at: usize) -> Result<i16> {
-    Ok(half(data, at)? as i16)
-}
-fn word(data: &[u8], at: usize) -> Result<u32> {
-    dol::u32(data, at)
-}
 fn float(data: &[u8], at: usize) -> Result<f32> {
-    Ok(f32::from_bits(word(data, at)?))
+    let value = f32::from_bits(word(data, at)?);
+    ensure!(
+        value.is_finite(),
+        "non-finite native enemy number at {at:#x}"
+    );
+    Ok(value)
 }
 fn rounded(value: f32) -> f32 {
     (value * 1000.).round() / 1000.
@@ -71,13 +74,7 @@ fn joint_names(library: &Path, name: &str) -> Result<Vec<String>> {
     let path = library.join(format!("meshes/monsters/{name}/meshes/body.glb"));
     let glb =
         fs::read(&path).with_context(|| format!("read {} before enemy rules", path.display()))?;
-    ensure!(
-        glb.starts_with(b"glTF") && word_le(&glb, 16)? == 0x4e4f_534a,
-        "invalid enemy body GLB"
-    );
-    let json_size = word_le(&glb, 12)? as usize;
-    let document: Value =
-        serde_json::from_slice(glb.get(20..20 + json_size).context("truncated body GLB")?)?;
+    let document = crate::world_gpl::glb_json(&glb)?;
     document["nodes"]
         .as_array()
         .context("body GLB has no nodes")?
@@ -91,17 +88,15 @@ fn joint_names(library: &Path, name: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-fn word_le(data: &[u8], at: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        data.get(at..at + 4)
-            .context("truncated GLB word")?
-            .try_into()?,
-    ))
-}
-
-pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Value> {
-    let model = format!("meshes/monsters/{name}/model.json");
-    let preview: ModelPreview = serde_json::from_slice(&fs::read(library.join(&model))?)?;
+fn artwork(
+    package: &[u8],
+    id: u8,
+    library: &Path,
+    name: &str,
+) -> Result<resonance_content::battle_model::document::enemy::Definition> {
+    let model =
+        resonance_content::model_preview::Key::new(format!("models/previews/monsters/{name}"))?;
+    let preview: ModelPreview = crate::authoring::read_json(library, &model.entry_path())?;
     preview.validate_definition()?;
     let profile = section(package, 4)?;
     let secondary_body = if half(profile, 0xb4)? & 0x8400 != 0 {
@@ -164,7 +159,7 @@ pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Valu
                 };
                 let placement = if row[3] & 0x80 != 0 {
                     ensure!(
-                        byte(section(package, 12)?, 8)? == 16,
+                        Policy::try_from(byte(section(package, 12)?, 8)?)? == Policy::Meredy,
                         "unsupported independent attached model"
                     );
                     transform.translation = [0.; 3];
@@ -229,14 +224,7 @@ pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Valu
         if part.scene.clips.iter().any(|clip| clip.resource_slot == 0) {
             part.animation = Some(0);
         } else if library.join(&motion).exists() {
-            part.scene.clips.push(SceneClip {
-                motion,
-                joints: Default::default(),
-                resource_slot: 0,
-                duration_seconds: 0.,
-                animation_resource: None,
-                pose_chains: Vec::new(),
-            });
+            part.scene.clips.push(output::clip(motion, 0, None));
             part.animation = Some(0);
         }
         model.layers.push(part);
@@ -244,30 +232,7 @@ pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Valu
     let mut trails = BTreeMap::new();
     let mut uv_animation = BTreeMap::new();
     for (&slot, model) in &attachments {
-        let carried = battle_enemy_media::member(package, 0x160 + usize::from(slot) * 4)?
-            .context("enemy attachment package is missing")?;
-        let sections = word(carried, 0)? as usize;
-        ensure!(
-            matches!(sections, 5 | 6),
-            "invalid enemy attachment package"
-        );
-        let start = word(carried, 4)? as usize;
-        ensure!(
-            start >= 4 + sections * 4,
-            "invalid enemy attachment metadata"
-        );
-        let end = (1..sections)
-            .map(|index| word(carried, 4 + index * 4))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .map(|offset| offset as usize)
-            .filter(|&offset| offset > start)
-            .min()
-            .unwrap_or(carried.len());
-        let metadata = carried
-            .get(start..end)
-            .filter(|data| data.len() >= 0x1c)
-            .context("enemy attachment metadata is missing")?;
+        let metadata = battle_enemy_media::attachment_metadata(package, slot)?;
         let mesh = &model
             .layers
             .first()
@@ -275,7 +240,11 @@ pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Valu
             .scene
             .mesh;
         let glb = fs::read(library.join(mesh))?;
-        if let Some(trail) = battle_equipment::trail(&glb, metadata)? {
+        if let Some(trail) = crate::battle_trails::assign(
+            (crate::battle_trails::Family::Enemy, id.into()),
+            slot,
+            battle_equipment::trail(&glb, metadata)?,
+        )? {
             trails.insert(slot, trail);
         }
         let mut animation = battle_equipment::texture_animation(metadata)?.unwrap_or_default();
@@ -285,8 +254,8 @@ pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Valu
             uv_animation.insert(slot, animation);
         }
     }
-    Ok(serde_json::from_slice(&serde_json::to_vec(
-        &resonance_content::battle_model::document::enemy::Definition {
+    Ok(
+        resonance_content::battle_model::document::enemy::Definition {
             model,
             attachment_nodes,
             attachments,
@@ -297,10 +266,10 @@ pub(crate) fn artwork(package: &[u8], library: &Path, name: &str) -> Result<Valu
             }),
             attached_models,
             uv_animation,
-            weapon_variants: battle_enemy_media::variant_artwork(package, library, name)?,
+            weapon_variants: battle_enemy_media::variant_artwork(package, id, library, name)?,
             trails,
         },
-    )?)?)
+    )
 }
 
 fn pose_value(row: &[u8], blend: u8) -> Result<Value> {
@@ -417,7 +386,7 @@ fn poses(data: &[u8], start: u16, library: &Path, name: &str) -> Result<Vec<(u16
                 end as f32
             } else {
                 let preview: ModelPreview = serde_json::from_slice(&fs::read(
-                    library.join(format!("meshes/monsters/{name}/model.json")),
+                    library.join(format!("models/previews/monsters/{name}/model.jsonc")),
                 )?)?;
                 let motion = preview
                     .parts
@@ -711,14 +680,7 @@ fn commands(
                     matches!(priority, 2 | 3),
                     "enemy voice priority needs a decoder"
                 );
-                let encoded = half(source, cursor + 4)?;
-                let sound = if encoded == 0 {
-                    Value::Null
-                } else if encoded & 0x8000 != 0 {
-                    json!({"stream":encoded & 0x7fff})
-                } else {
-                    json!({"cue":encoded + 501})
-                };
+                let sound = decode_voice(half(source, cursor + 4)?);
                 (
                     json!({"voice":{"sound":sound,"announcement":priority == 3}}),
                     8,
@@ -875,7 +837,7 @@ fn contact_recovery(data: &[u8], row: &[u8]) -> Result<Option<Value>> {
                         half(source, cursor + 6)? == 2,
                         "enemy recovery voice priority needs a decoder"
                     );
-                    voice = native_sound(half(source, cursor + 4)?);
+                    voice = decode_voice(half(source, cursor + 4)?);
                     cursor += 8;
                 }
                 _ => anyhow::bail!("enemy contact recovery command {opcode} needs a decoder"),
@@ -890,15 +852,6 @@ fn contact_recovery(data: &[u8], row: &[u8]) -> Result<Option<Value>> {
         "voice":voice,
         "expressions":expressions
     })))
-}
-
-fn intern(definitions: &mut serde_json::Map<String, Value>, kind: &str, value: Value) -> String {
-    if let Some((name, _)) = definitions.iter().find(|(_, old)| **old == value) {
-        return name.clone();
-    }
-    let name = format!("{kind}-{}", definitions.len() + 1);
-    definitions.insert(name.clone(), value);
-    name
 }
 
 fn requirements(row: &[u8], flags: u32) -> Result<EnemyRequirements> {
@@ -1002,15 +955,23 @@ fn choice(
     row: &[u8],
     flags: u32,
     requirements: EnemyRequirements,
-    execution: Value,
-) -> Result<Value> {
+    execution: EnemyExecution,
+) -> Result<EnemyAction> {
     let approach = if byte(row, 48)? == 0 {
-        json!(if flags & 0x40 != 0 { "run" } else { "walk" })
+        if flags & 0x40 != 0 {
+            EnemyApproach::Run
+        } else {
+            EnemyApproach::Walk
+        }
     } else {
         let speed = float(row, 40)?;
         let rate = float(row, 44)?;
         ensure!(speed > 0. && rate > 0., "invalid enemy custom approach");
-        json!({"custom":{"clip":"walk","rate":rate,"speed":speed}})
+        EnemyApproach::Custom {
+            clip: 1,
+            rate,
+            speed,
+        }
     };
     let target = byte(row, 1)?;
     let target_policy = (target != 0)
@@ -1026,34 +987,39 @@ fn choice(
     } else {
         native_weight
     };
-    let spell = half(row, 64)? >= 200;
+    let spell = half(row, 64)? >= FIRST_SPELL_ACTION;
     let cast_ticks = if spell {
         Some(half(row, 14)?).filter(|&ticks| ticks != 0)
     } else {
         None
     };
     let cast_armor = spell.then(|| byte(row, 49)).transpose()?;
-    Ok(json!({
-        "weight":weight,
-        "required_flag":(half(row, 58)? != 0).then_some(half(row, 58)?),
-        "voices":{"begin":native_sound(half(row, 60)?),"release":native_sound(half(row, 62)?)},
-        "chain_group":byte(row, 32)?,
-        "followup_chance":(byte(row, 50)? as i8).max(0) as u8,
-        "approach":approach,
-        "requirements":requirements,
-        "target_policy":target_policy,
-        "target_allies":flags & 0x200 != 0 && target != 0,
-        "range":[signed(row, 16)?,signed(row, 18)?],
-        "approach_range":signed(row, 20)?,
-        "approach_minimum":signed(row, 22)?,
-        "guard_chance":byte(row, 35)? as i8,
-        "tp":byte(row, 52)?,
-        "return_to_formation":flags & 0x20 == 0,
-        "run_return":flags & 0x60 == 0x40,
-        "cast_ticks":cast_ticks,
-        "cast_armor":cast_armor,
-        "execution":execution
-    }))
+    Ok(EnemyAction {
+        weight,
+        physical_arte: (1..FIRST_SPELL_ACTION).contains(&half(row, 64)?),
+        required_flag: (half(row, 58)? != 0).then_some(half(row, 58)?),
+        voices: EnemyActionVoices {
+            begin: decode_voice(half(row, 60)?),
+            release: decode_voice(half(row, 62)?),
+        },
+        chain_group: byte(row, 32)?,
+        followup_chance: (byte(row, 50)? as i8).max(0) as u8,
+        approach,
+        requirements,
+        target_policy,
+        target_allies: flags & 0x200 != 0 && target != 0,
+        range: [signed(row, 16)?, signed(row, 18)?],
+        approach_range: signed(row, 20)?,
+        approach_minimum: signed(row, 22)?,
+        guard_chance: byte(row, 35)? as i8,
+        tp: byte(row, 52)?,
+        return_to_formation: flags & 0x20 == 0,
+        run_return: flags & 0x60 == 0x40,
+        cast_ticks,
+        cast_armor,
+        execution: Some(execution),
+        unsupported_reason: None,
+    })
 }
 
 fn damage_kind(value: u8) -> Result<DamageKind> {
@@ -1154,17 +1120,15 @@ fn actions(
     library: &Path,
     name: &str,
     common: Option<&[u8]>,
-    id: u8,
-) -> Result<(Value, Value, Value, Value)> {
+    id: MonsterId,
+    selector: Policy,
+) -> Result<EnemyActions> {
     let source = section(data, 10)?;
     let policy = section(data, 12)?;
     ensure!(
         !source.is_empty()
             && source.len().is_multiple_of(68)
             && policy.len() >= 26
-            // Selector 25's active REL callback initializes its state, then
-            // delegates to the common scheduler; back-row choices stay data.
-            && matches!(policy[8], 0..=13 | 15..=27)
             && usize::from(policy[23]) == source.len() / 68
             && policy[24] <= 4
             && policy[11] == 0
@@ -1189,9 +1153,6 @@ fn actions(
     );
     let contact_source = section(data, 16)?;
     let mut rows = Vec::new();
-    let mut attacks = serde_json::Map::new();
-    let mut contacts = serde_json::Map::new();
-    let mut projectiles = serde_json::Map::new();
     let mut weapon_change = [53, 145];
     let mut station_change = 60;
     for (index, row) in source.chunks_exact(68).enumerate() {
@@ -1208,16 +1169,21 @@ fn actions(
         );
         let requirements = requirements(row, flags)?;
         if flags & 0x0200_0000 != 0 {
-            rows.push(choice(row, flags, requirements, json!("leave_arena"))?);
-            continue;
-        }
-        let technique = half(row, 64)?;
-        if technique >= 200 {
             rows.push(choice(
                 row,
                 flags,
                 requirements,
-                json!({"spell":technique}),
+                EnemyExecution::LeaveArena,
+            )?);
+            continue;
+        }
+        let technique = half(row, 64)?;
+        if technique >= FIRST_SPELL_ACTION {
+            rows.push(choice(
+                row,
+                flags,
+                requirements,
+                EnemyExecution::Spell(technique),
             )?);
             continue;
         }
@@ -1335,10 +1301,10 @@ fn actions(
                 }
             }
         }
-        if policy[8] == 9 && index == 2 {
+        if selector == Policy::Vidarr && index == 2 {
             weapon_change = weapon_change.map(|at| elapsed(at, &holds));
         }
-        if policy[8] == 11 && index == 2 {
+        if selector == Policy::WingedDragon && index == 2 {
             station_change = elapsed(station_change, &holds);
         }
         let duration = elapsed(native_duration, &holds)
@@ -1373,18 +1339,17 @@ fn actions(
                 if common.is_some() {
                     physical_feedback(data, &mut definition.hit)?;
                 }
-                let name = intern(
-                    &mut projectiles,
-                    "projectile",
-                    serde_json::to_value(definition)?,
-                );
                 events.push((
                     if contact_at + contact_delay == 0 {
                         u16::from(opening_hold)
                     } else {
                         elapsed(contact_at + contact_delay, &holds)
                     },
-                    json!({"projectile":name}),
+                    serde_json::to_value(EnemyEvent::Projectile {
+                        definition: Box::new(definition.definition),
+                        hit: definition.hit,
+                        feedback: definition.feedback,
+                    })?,
                 ));
                 next_contact_at = contact_at + 1;
                 cursor += 32;
@@ -1400,15 +1365,18 @@ fn actions(
             let attachments = match byte(contact, 4)? {
                 254 => {
                     ensure!(count == 1, "enemy body-bone contact has multiple groups");
-                    json!({"body_bone":byte(contact, 5)?})
+                    ContactAttachments::BodyBone(u16::from(byte(contact, 5)?))
                 }
                 255 => {
                     ensure!(count == 1, "enemy body-center contact has multiple groups");
-                    json!({"body_center":{}})
+                    ContactAttachments::BodyCenter {}
                 }
-                _ => {
-                    json!({"groups":contact.get(4..4 + count).context("truncated enemy contact groups")?})
-                }
+                _ => ContactAttachments::Groups(
+                    contact
+                        .get(4..4 + count)
+                        .context("truncated enemy contact groups")?
+                        .to_vec(),
+                ),
             };
             let source_duration = u16::try_from(byte(contact, 2)? as i8)? + 1;
             let end = authored_at + source_duration;
@@ -1433,66 +1401,46 @@ fn actions(
                 physical_feedback(data, &mut hit)?;
             }
             let shape = match byte(contact, 16)? {
-                0 => json!({"kind":"box"}),
-                1 => json!({"kind":"cylinder"}),
-                2 => json!({"kind":"ground_circle"}),
-                3 => json!({"kind":"ring","width":float(contact, 28)?}),
-                4 => json!({"kind":"sphere"}),
+                0 => HitShape::Box,
+                1 => HitShape::Cylinder,
+                2 => HitShape::GroundCircle,
+                3 => HitShape::Ring {
+                    width: float(contact, 28)?,
+                },
+                4 => HitShape::Sphere,
                 _ => unreachable!(),
             };
-            let mut definition = json!({
-                "duration":duration,
-                "shape":shape,
-                "radius":rounded(float(contact, 8)?),
-                "height":rounded(float(contact, 12)?),
-                "hit":hit
-            });
-            definition
-                .as_object_mut()
-                .context("invalid contact definition")?
-                .extend(
-                    attachments
-                        .as_object()
-                        .context("invalid contact attachments")?
-                        .clone(),
-                );
-            let name = intern(&mut contacts, "contact", definition);
-            events.push((
-                start,
-                if contact_at > authored_at {
-                    json!({"continue_contact":name})
-                } else {
-                    json!({"contact":name})
-                },
-            ));
+            let definition = MeleeContact {
+                duration,
+                attachments,
+                shape,
+                radius: rounded(float(contact, 8)?),
+                height: rounded(float(contact, 12)?),
+                hit,
+            };
+            let event = if contact_at > authored_at {
+                EnemyEvent::ContinueContact(definition)
+            } else {
+                EnemyEvent::Contact(definition)
+            };
+            events.push((start, serde_json::to_value(event)?));
             next_contact_at = end - 1;
             contact_delay += 1;
             cursor += 32;
         }
-        if policy[8] == 18 && (2..=5).contains(&index) {
+        if selector == Policy::Seles && (2..=5).contains(&index) {
             events.extend((20..=88).step_by(4).map(|at| (
                 elapsed(at, &holds)-1,
                 json!({"carried_effect":{"slot":0,"bone":0,"member":if index < 4 {8} else {7}}})
             )));
         }
-        if policy[8] == 17 && index == 4 {
+        if selector == Policy::Plantix && index == 4 {
             let template = battle_enemy_media::member(data, 0x1c8)?
                 .and_then(|table| table.get(400..800))
                 .context("missing ground eruption template")?;
             let hit = hit_rule(hit, 0, template[0x13], damage_kind(template[0x11])?)?;
-            let shots = [3, 4]
-                .into_iter()
-                .map(|effect| -> Result<String> {
-                    let definition = battle_enemy_projectiles::with_model_effect(
-                        data, 1, effect, library, name,
-                    )?;
-                    Ok(intern(
-                        &mut projectiles,
-                        "projectile",
-                        json!({"definition":definition,"hit":hit}),
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let first = battle_enemy_projectiles::with_model_effect(data, 1, 3, library, name)?;
+            let second = battle_enemy_projectiles::with_model_effect(data, 1, 4, library, name)?;
             // Apply the effect at action age 26.
             let at = elapsed(26, &holds)
                 .checked_sub(1)
@@ -1500,10 +1448,14 @@ fn actions(
             ensure!(at < duration, "ground eruption exceeds attack duration");
             events.push((
                 at,
-                json!({"ground_projectiles":{"projectiles":shots,"retreat":225.}}),
+                serde_json::to_value(EnemyEvent::GroundProjectiles {
+                    definitions: Box::new([first, second]),
+                    hit,
+                    retreat: 225.,
+                })?,
             ));
         }
-        if policy[8] == 23 && index == 5 {
+        if selector == Policy::MithosFirst && index == 5 {
             let at = elapsed(120, &holds)
                 .checked_sub(1)
                 .context("invalid affliction tick")?;
@@ -1528,40 +1480,46 @@ fn actions(
         let chain_tick = half(row, 30)?;
         let chain_at = (byte(row, 50)? as i8 > 0 && chain_tick <= half(row, 14)?)
             .then(|| elapsed(chain_tick, &holds));
-        let attack = json!({
-            "duration":duration,
-            "chain_at":chain_at,
-            "recovery_ticks":recovery_ticks,
-            "recovery_pose":recovery_pose,
-            "vulnerable":[
-                elapsed(half(row, 36)?, &holds) + u16::from((partial_opening || delayed_opening) && half(row, 36)? == 0),
-                elapsed(half(row, 38)?, &holds) + u16::from((partial_opening || delayed_opening) && half(row, 38)? == 0)
+        let attack = EnemyAttack {
+            duration,
+            chain_at,
+            recovery_ticks,
+            recovery_pose: serde_json::from_value(recovery_pose)?,
+            vulnerable: [
+                elapsed(half(row, 36)?, &holds)
+                    + u16::from((partial_opening || delayed_opening) && half(row, 36)? == 0),
+                elapsed(half(row, 38)?, &holds)
+                    + u16::from((partial_opening || delayed_opening) && half(row, 38)? == 0),
             ],
-            "contact_recovery":contact_recovery(data, row)?,
-            "armor":byte(row, 49)?,
-            "events":events
-        });
-        let attack_name = intern(&mut attacks, "attack", attack);
+            contact_recovery: contact_recovery(data, row)?
+                .map(serde_json::from_value)
+                .transpose()?,
+            armor: byte(row, 49)?,
+            events: events
+                .into_iter()
+                .map(|(at, event)| Ok((at, serde_json::from_value(event)?)))
+                .collect::<Result<_>>()?,
+        };
         let execution = if technique == 0 {
-            json!({"attack":attack_name})
+            EnemyExecution::Attack(attack)
         } else {
-            json!({"physical":{"technique":technique,"attack":attack_name}})
+            EnemyExecution::Physical { technique, attack }
         };
         rows.push(choice(row, flags, requirements, execution)?);
     }
     let mut decision = json!({"back_row":back_row});
-    match policy[8] {
-        9 => {
+    match selector {
+        Policy::Vidarr => {
             decision["event_hp_hold"] = json!(true);
             decision["behavior"] = json!({"replace_weapon":{"action":2,"hide_at":weapon_change[0],"replace_at":weapon_change[1],"source":1,"destination":0,"disabled_action":0}});
         }
-        11 => {
+        Policy::WingedDragon => {
             decision["behavior"] = json!({"three_stations":{"change_at":station_change,"stations":[
                 {"position":[1650.,0.,0.],"heading":-90.},{"position":[-825.,0.,1428.],"heading":150.},{"position":[-825.,0.,-1428.],"heading":30.}
             ]}})
         }
-        18 | 24 => {
-            let seles = policy[8] == 18;
+        Policy::Seles | Policy::Abyssion => {
+            let seles = selector == Policy::Seles;
             let groups = if seles {
                 json!([[[0, 0], [1, 1]], [[3, 0], [1, 1]], [[2, 0], [1, 1]]])
             } else {
@@ -1594,7 +1552,7 @@ fn actions(
         }
         _ => {}
     }
-    if policy[8] == 26 {
+    if selector == Policy::MithosFinal {
         decision["normalize_affinities"] = json!([
             {"flags":[311],"elements":["fire","ice"]},
             {"flags":[312],"elements":["water","lightning"]},
@@ -1602,10 +1560,10 @@ fn actions(
             {"flags":[311,312,313],"neutral":true}
         ]);
     }
-    if id == 165 {
+    if id == MonsterId::Bacura {
         decision["fixed_hp"] = json!(255);
     }
-    if policy[8] == 7 {
+    if selector == Policy::Kilia {
         decision["behavior"] = json!({"transformation":{
             "reveal_hp_percent":75,"reveal_armor":1,
             "revealed_bones":["sc_Bone_ude_L","sc_Bone_ude_R","sc_Bone_kata_L","sc_Bone_kata_R","sc_Bone_body","sc_Bone_ashi_L","sc_Bone_ashi_R","sc_Bone_koshi"],
@@ -1614,60 +1572,61 @@ fn actions(
             "hover_height":25.,"initial_actions":{"start":0,"end":5},"final_actions":{"start":5,"end":9}
         }});
     }
-    if policy[8] == 13 {
+    if selector == Policy::Guardians {
         ensure!(
-            (208..=210).contains(&id),
+            matches!(
+                id,
+                MonsterId::TheFugitive | MonsterId::TheNeglected | MonsterId::TheJudged
+            ),
             "unknown guardian model-parts owner"
         );
         let mut scales = vec![json!(["kk06_Hane", 0.5])];
-        if id != 209 {
+        if id != MonsterId::TheNeglected {
             scales.extend([json!(["Bone21_BArm_L", 0.]), json!(["Bone21_BArm_R", 0.])]);
         }
-        if id != 208 {
+        if id != MonsterId::TheFugitive {
             scales.extend([json!(["Bone11_FArm_L", 0.]), json!(["Bone11_FArm_R", 0.])]);
         }
         decision["behavior"] = json!({"model_parts":{"bone_scales":scales}});
     }
-    if policy[8] == 19 {
+    if selector == Policy::YggdrasillRetreat {
         decision["behavior"] = json!({"retreat":{"hp_percent":50,"after_ticks":3600}});
     }
-    if policy[8] == 17 {
+    if selector == Policy::Plantix {
         decision["behavior"] = json!({"health_stage":{
             "hp_percent":50,"common_motion_offset":30,"initial_station":{"position":[850.,0.,0.],"heading":-90.},
             "initial_actions":{"start":0,"end":5},"final_actions":{"start":5,"end":9}
         }});
     }
-    if matches!(policy[8], 21 | 23) {
+    if matches!(selector, Policy::YggdrasillFinal | Policy::MithosFirst) {
         decision["behavior"] = json!({"health_recoil":{
             "hp_percent":50,"knockdown_immune":true,"clear_pending_on_hit":true
         }});
     }
-    if policy[8] == 5 {
+    if selector == Policy::Volt {
         // Active US_r REL initializes the primary carried model's clock once.
         decision["behavior"] = json!({"carried_animation_rate":{"slot":0,"rate":0.15}});
     }
-    if policy[8] == 3 {
+    if selector == Policy::Botta {
         // Active US_r REL callback: low HP adopts motion 45 and clears RUN_APPROACH.
         let mut walk = json!({"hp_percent":25,"speed":2.83,"motion_alias":["walk","slot-45"]});
-        if name == "botta-0229" {
+        if id == MonsterId::Botta229 {
             walk["last_enemy_hard_cast_ticks"] = json!(0);
         }
         decision["walk_override"] = walk;
     }
-    if policy[8] == 27 {
+    if selector == Policy::Kuchinawa {
         // Disable items while the effect is active.
         decision["items_forbidden"] = json!(true);
     }
-    Ok((
-        json!({"rows":rows,"policy":decision}),
-        Value::Object(attacks),
-        Value::Object(contacts),
-        Value::Object(projectiles),
-    ))
+    Ok(EnemyActions {
+        rows,
+        policy: serde_json::from_value(decision)?,
+    })
 }
 
 fn enemy_entrance(
-    selector: u8,
+    selector: Policy,
     data: &[u8],
     metadata: &[u8],
     fallback: TimedVoice,
@@ -1682,7 +1641,7 @@ fn enemy_entrance(
     let mut entrance =
         json!({"ticks":0,"gravity":0.,"flash":null,"launches":[],"cues":[],"camera":null});
     match selector {
-        2 => {
+        Policy::SwordDancer => {
             entrance["ticks"] = json!(360);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
@@ -1698,7 +1657,7 @@ fn enemy_entrance(
             cam["minimum_elevation"] = json!(10.);
             entrance["camera"] = cam;
         }
-        10 => {
+        Policy::Celsius => {
             entrance["ticks"] = json!(570);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
@@ -1710,7 +1669,7 @@ fn enemy_entrance(
                 [10,{"effect":1}],[220,{"shake":{"duration":30,"amplitude":24}}],
                 [220,{"feedback":{"duration":160,"limit":6,"alpha":160}}],
                 [240,{"pose":{"clip":"slot-44","rate":0.5,"repeat":false,"blend":0}}],
-                [240,{"vertical":-0.4}],[280,{"voice":{"stream":2077}}],
+                [240,{"vertical":-0.4}],[280,{"voice":{"stream":BattleStream::CelsiusOpening.raw()}}],
                 [490,{"pose":{"clip":"slot-45","rate":0.3,"repeat":false,"blend":8}}]
             ]);
             let mut cam = camera(1750., 120., 180., 22.);
@@ -1720,7 +1679,7 @@ fn enemy_entrance(
             cam["minimum_elevation"] = json!(18.5);
             entrance["camera"] = cam;
         }
-        12 => {
+        Policy::Gnome => {
             entrance["ticks"] = json!(300);
             entrance["gravity"] = json!(-1.);
             entrance["show_party"] = json!(true);
@@ -1745,8 +1704,8 @@ fn enemy_entrance(
                 [1,{"height":1000.}],[1,{"pose":{"clip":"slot-36","rate":0.5,"repeat":false,"blend":4}}],
                 [1,{"expression":4}],[10,{"effect":1}],
                 [86,{"pose":{"clip":"slot-37","rate":0.4,"repeat":false,"blend":4}}],
-                [86,{"shake":{"duration":45,"amplitude":16}}],[86,{"sound":{"cue":93}}],
-                [86,{"expression":1}],[86,{"vertical":14.}],[104,{"voice":{"stream":2075}}],
+                [86,{"shake":{"duration":45,"amplitude":16}}],[86,{"sound":{"cue":BattleCue::GnomeOpening.raw()}}],
+                [86,{"expression":1}],[86,{"vertical":14.}],[104,{"voice":{"stream":BattleStream::GnomeOpening.raw()}}],
                 [134,{"pose":{"clip":"taunt","rate":0.4,"repeat":false,"blend":4}}],
                 [134,{"expression":0}],[196,{"pose":{"clip":"idle","rate":0.5,"repeat":true,"blend":4}}]
             ]);
@@ -1757,7 +1716,7 @@ fn enemy_entrance(
             cam["minimum_elevation"] = json!(16.5);
             entrance["camera"] = cam;
         }
-        26 => {
+        Policy::MithosFinal => {
             entrance["ticks"] = json!(210);
             entrance["cues"] = json!([[210, "dissolve"]]);
             let mut cam = camera(
@@ -1769,18 +1728,18 @@ fn enemy_entrance(
             cam["focus_height_step"] = json!(0.1);
             entrance["camera"] = cam;
         }
-        21 => {
+        Policy::YggdrasillFinal => {
             let opening = camera(1150., 75., -170., 5.);
             entrance["ticks"] = json!(715);
             entrance["camera"] = opening.clone();
             entrance["cues"] = json!([
-                [25,{"voice":{"stream":2047}}],
+                [25,{"voice":{"stream":BattleStream::YggdrasillOpening.raw()}}],
                 [40,{"pose":{"clip":"taunt","rate":0.2,"repeat":false,"blend":10}}],
-                [300,"dissolve"],[320,{"party_voice":{"stream":2048}}],[320,"party_active_expression"],
-                [530,{"voice":{"stream":2049}}],[550,"dissolve"],
+                [300,"dissolve"],[320,{"party_voice":{"stream":BattleStream::LloydYggdrasillReply.raw()}}],[320,"party_active_expression"],
+                [530,{"voice":{"stream":BattleStream::YggdrasillOpeningFollowup.raw()}}],[550,"dissolve"],
                 [650,{"feedback":{"duration":50,"limit":16,"alpha":160}}]
             ]);
-            entrance["staging"] = json!({"character":1,
+            entrance["staging"] = json!({"character":PartyCharacterId::Lloyd.raw(),
                 "party_positions":[[-300.,0.,0.],[-450.,0.,200.],[-450.,0.,100.],[-600.,0.,-200.]],
                 "enemy_position":[300.,0.,0.],"hide_party_at":550,
                 "shots":[
@@ -1790,8 +1749,8 @@ fn enemy_entrance(
                 ]
             });
         }
-        15 | 22 => {
-            let duel = selector == 15;
+        Policy::KratosDuel | Policy::Zelos => {
+            let duel = selector == Policy::KratosDuel;
             entrance["ticks"] = json!(if duel { 430 } else { 660 });
             entrance["letterbox"] = json!(if duel { 64 } else { 0 });
             let opening = camera(
@@ -1804,15 +1763,15 @@ fn enemy_entrance(
             entrance["cues"] = if duel {
                 json!([
                     [5,{"pose":{"clip":"slot-23","rate":0.65,"repeat":false,"blend":10}}],
-                    [30,{"voice":{"stream":2008}}],[150,"dissolve"],[165,{"voice":{"stream":2009}}],
+                    [30,{"voice":{"stream":BattleStream::KratosDuelOpening.raw()}}],[150,"dissolve"],[165,{"voice":{"stream":BattleStream::KratosDuelFollowup.raw()}}],
                     [165,{"party_pose":{"clip":"slot-100","rate":0.5,"repeat":false,"blend":10}}],
-                    [165,"party_active_expression"],[210,{"sound":{"cue":60}}],[430,"dissolve"]
+                    [165,"party_active_expression"],[210,{"sound":{"cue":BattleCue::KratosDuelOpening.raw()}}],[430,"dissolve"]
                 ])
             } else {
                 json!([
                     [2,{"pose":{"clip":"idle","rate":0.4,"repeat":true,"blend":8}}],
-                    [25,{"voice":{"stream":1998}}],[210,"dissolve"],[220,{"party_voice":{"stream":1999}}],
-                    [220,"party_active_expression"],[330,{"voice":{"stream":2000}}],[330,"active_expression"],
+                    [25,{"voice":{"stream":BattleStream::ZelosOpening.raw()}}],[210,"dissolve"],[220,{"party_voice":{"stream":BattleStream::LloydZelosReply.raw()}}],
+                    [220,"party_active_expression"],[330,{"voice":{"stream":BattleStream::ZelosOpeningFollowup.raw()}}],[330,"active_expression"],
                     [330,"dissolve"],[450,{"pose":{"clip":"taunt","rate":0.3,"repeat":false,"blend":8}}],
                     [660,"dissolve"]
                 ])
@@ -1829,7 +1788,7 @@ fn enemy_entrance(
                 );
                 shots.push(json!([530,{"party":false,"camera":camera(700.,100.,170.,5.),"lateral":0.,"lateral_step":0.}]));
             }
-            entrance["staging"] = json!({"character":1,
+            entrance["staging"] = json!({"character":PartyCharacterId::Lloyd.raw(),
                 "party_positions":if duel {vec![[-300.,0.,0.]]} else {vec![[-300.,0.,0.],[-450.,0.,200.],[-450.,0.,100.],[-600.,0.,-200.]]},
                 "enemy_position":[300.,0.,0.],"enemy_heading":(!duel).then_some(-90.),"hide_party_at":if duel {Value::Null} else {json!(330)},
                 "fallback":(!duel).then_some(fallback),"shots":shots
@@ -1841,11 +1800,34 @@ fn enemy_entrance(
 }
 
 /// Publish one ordinary enemy's editable rules; its body GLB must already be cooked.
-pub fn cook_battle_enemy_rules(root: &Path, library: &Path, id: u8) -> Result<()> {
-    let name = MonsterId::try_from(id)?
-        .resource_name()
-        .context("enemy has no name")?;
-    let (mut packages, usual) = EnemyPackages::open_with_usual(&root.join("disc1"))?;
+pub fn cook(root: &Path, library: &Path, id: u8) -> Result<()> {
+    let destination = output::Destination::new(library, &[root])?;
+    publisher(&destination)?(id)
+}
+
+/// Prepare shared native tables once for the whole enemy rules pass.
+pub(crate) fn publisher(
+    destination: &output::Destination,
+) -> Result<impl Fn(u8) -> Result<()> + '_> {
+    let root = destination.extraction()?;
+    let library = destination.path();
+    let packages = EnemyPackages::open(&root.join("disc1"))?;
+    let audio = crate::battle_audio::sound_keys(library)?;
+    let spells = crate::techniques::spell_actions(&fs::read(root.join("disc1/sys/main.dol"))?)?;
+    Ok(move |id| publish(root, destination, id, &packages, &spells, &audio))
+}
+
+fn publish(
+    root: &Path,
+    destination: &output::Destination,
+    id: u8,
+    packages: &EnemyPackages,
+    spell_actions: &BTreeMap<u16, resonance_content::action::Key>,
+    mut audio: &impl Fn(Sound) -> Result<resonance_content::sound::Key>,
+) -> Result<()> {
+    let library = destination.path();
+    let monster = MonsterId::try_from(id)?;
+    let name = monster.resource_name().context("enemy has no name")?;
     let data = packages.read(id)?;
     ensure!(data.starts_with(b"em8\0"), "invalid enemy package");
     let strategy = section(&data, 6)?;
@@ -1855,78 +1837,158 @@ pub fn cook_battle_enemy_rules(root: &Path, library: &Path, id: u8) -> Result<()
             let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
             let default = module.slice(4, 0x10ef, 1)?[0];
             (
-                "random",
+                EntryRow::Random,
                 resonance_content::battle_recoil::strategy_guard_recovery(default),
             )
         }
-        1 => ("front", 0),
-        2 => ("middle", 5),
-        3 => ("back", 25),
+        1 => (EntryRow::Front, 0),
+        2 => (EntryRow::Middle, 5),
+        3 => (EntryRow::Back, 25),
         _ => anyhow::bail!("enemy entry strategy {row} needs a decoder"),
     };
     let target_strategy = TargetPolicy::try_from(byte(strategy, 0)?)?;
     let nodes = joint_names(library, name)?;
     let profile_source = section(&data, 4)?;
-    let selector = byte(section(&data, 12)?, 8)?;
-    let shared_defeat = matches!(selector, 3 | 6..=10 | 12 | 13 | 18..=27);
-    let common = crate::native_archive::member(&usual, 8, 14)?;
-    let (actions, attacks, contacts, projectiles) = actions(&data, library, name, common, id)?;
-    let mut profile = battle_enemy_profile::profile(profile_source, &nodes, &usual)?;
-    let presentation = if shared_defeat || matches!(selector, 2 | 15 | 16) {
-        if let Some(sound) = native_sound(half(profile_source, 0xf4)?) {
+    let selector = Policy::try_from(byte(section(&data, 12)?, 8)?)?;
+    let usual = &packages.usual;
+    let shared_defeat = matches!(
+        selector,
+        Policy::Botta
+            | Policy::Assassin
+            | Policy::Kilia
+            | Policy::Convict226
+            | Policy::Vidarr
+            | Policy::Celsius
+            | Policy::Gnome
+            | Policy::Guardians
+            | Policy::Seles
+            | Policy::YggdrasillRetreat
+            | Policy::SharedBossOpening
+            | Policy::YggdrasillFinal
+            | Policy::Zelos
+            | Policy::MithosFirst
+            | Policy::Abyssion
+            | Policy::SharedScheduler
+            | Policy::MithosFinal
+            | Policy::Kuchinawa
+    );
+    let cinematic = shared_defeat
+        || matches!(
+            selector,
+            Policy::SwordDancer | Policy::KratosDuel | Policy::Meredy
+        );
+    let physical = section(&data, 10)?
+        .chunks_exact(68)
+        .any(|row| (1..FIRST_SPELL_ACTION).contains(&u16::from_be_bytes([row[64], row[65]])));
+    let common = if physical || word(profile_source, 0x104)? != 0 || cinematic {
+        crate::native_archive::member(usual, 8, 14)?
+    } else {
+        None
+    };
+    let native_actions = actions(&data, library, name, common, monster, selector)?;
+    let mut profile = battle_enemy_profile::profile(profile_source, &nodes, usual)?;
+    let presentation = if cinematic {
+        if let Some(sound) = decode_voice(half(profile_source, 0xf4)?) {
             profile.voices.get_or_insert_with(Default::default).defeat = Some(sound);
         }
         let sound = profile.voices.as_ref().and_then(|voices| voices.defeat);
         let timed = |sound: Option<Sound>| -> Result<TimedVoice> {
             let ticks = sound
-                .map(|line| duration(&usual, line))
+                .map(|line| duration(usual, line))
                 .transpose()?
                 .unwrap_or(0);
             Ok(TimedVoice { sound, ticks })
         };
-        let opening = if matches!(selector, 2 | 10 | 12 | 15 | 21 | 22 | 26) {
+        let opening = if matches!(
+            selector,
+            Policy::SwordDancer
+                | Policy::Celsius
+                | Policy::Gnome
+                | Policy::KratosDuel
+                | Policy::YggdrasillFinal
+                | Policy::Zelos
+                | Policy::MithosFinal
+        ) {
             enemy_entrance(
                 selector,
                 &data,
                 profile_source,
-                timed(native_sound(half(profile_source, 0xf6)?))?,
+                timed(decode_voice(half(profile_source, 0xf6)?))?,
                 &profile,
             )?
-        } else if matches!(selector, 3 | 6 | 8 | 19 | 20 | 23 | 24) {
-            json!({"voice":timed(native_sound(half(profile_source, 0xf6)?))?})
+        } else if matches!(
+            selector,
+            Policy::Botta
+                | Policy::Assassin
+                | Policy::Convict226
+                | Policy::YggdrasillRetreat
+                | Policy::SharedBossOpening
+                | Policy::MithosFirst
+                | Policy::Abyssion
+        ) {
+            json!({"voice":timed(decode_voice(half(profile_source, 0xf6)?))?})
         } else {
             Value::Null
         };
         let mut defeat = timed(sound)?;
         // Keep the final defeat pause even when the boss has no voice clip.
         if shared_defeat && sound.is_none() {
-            defeat.ticks = half(crate::battle_party_native::member(&usual, 12)?, 6 * 2)?;
+            defeat.ticks = half(crate::battle_party_native::member(usual, 12)?, 6 * 2)?;
         }
         let mut presentation = json!({"opening":opening,"defeat":defeat});
-        if selector == 23 {
+        if selector == Policy::MithosFirst {
             // Mithos's half-health exchange includes Colette's replies when present.
-            let line = |speaker: Option<u8>, stream: u16| -> Result<Value> {
-                Ok(json!({"speaker":speaker,"voice":timed(Some(Sound::Stream(stream)))?}))
+            let line = |speaker: Option<PartyCharacterId>, stream: BattleStream| -> Result<Value> {
+                Ok(
+                    json!({"speaker":speaker.map(PartyCharacterId::raw),"voice":timed(Some(stream.into()))?}),
+                )
             };
+            use BattleStream as Voice;
+            let opening = [
+                line(None, Voice::MithosHalfHpFirst)?,
+                line(None, Voice::MithosHalfHpSecond)?,
+                line(None, Voice::MithosHalfHpThird)?,
+            ];
+            let with_colette = opening
+                .iter()
+                .cloned()
+                .chain([
+                    line(Some(PartyCharacterId::Colette), Voice::ColetteMithosReply)?,
+                    line(Some(PartyCharacterId::Lloyd), Voice::LloydMithosWithColette)?,
+                    line(None, Voice::MithosColetteResponse)?,
+                    line(
+                        Some(PartyCharacterId::Colette),
+                        Voice::ColetteMithosFollowup,
+                    )?,
+                ])
+                .collect::<Vec<_>>();
+            let with_lloyd = opening
+                .into_iter()
+                .chain([
+                    line(Some(PartyCharacterId::Lloyd), Voice::LloydMithosReply)?,
+                    line(None, Voice::MithosLloydResponse)?,
+                    line(Some(PartyCharacterId::Lloyd), Voice::LloydMithosFollowup)?,
+                ])
+                .collect::<Vec<_>>();
             presentation["conversation"] = json!({"hp_percent":50,"branches":[
-                {"party":[1,2],"lines":[
-                    line(None,2050)?,line(None,2051)?,line(None,2052)?,
-                    line(Some(2),2038)?,line(Some(1),2039)?,line(None,2040)?,line(Some(2),2041)?
-                ]},
-                {"party":[1],"lines":[
-                    line(None,2050)?,line(None,2051)?,line(None,2052)?,
-                    line(Some(1),2035)?,line(None,2036)?,line(Some(1),2037)?
-                ]}
+                {"party":[PartyCharacterId::Lloyd.raw(),PartyCharacterId::Colette.raw()],"lines":with_colette},
+                {"party":[PartyCharacterId::Lloyd.raw()],"lines":with_lloyd}
             ]});
         }
-        if selector == 24 {
-            // Abyssion speaks continuously at 75% HP.
+        if selector == Policy::Abyssion {
+            let lines = [
+                BattleStream::AbyssionFirst,
+                BattleStream::AbyssionSecond,
+                BattleStream::AbyssionThird,
+                BattleStream::AbyssionFourth,
+            ]
+            .into_iter()
+            .map(|stream| -> Result<Value> {
+                Ok(json!({"speaker":null,"voice":timed(Some(stream.into()))?}))
+            })
+            .collect::<Result<Vec<_>>>()?;
             presentation["conversation"] = json!({
-                "hp_percent":75,"timing":"continuous","branches":[{"party":[],"lines":
-                    (2064..=2067).map(|stream| -> Result<Value> {
-                        Ok(json!({"speaker":null,"voice":timed(Some(Sound::Stream(stream)))?}))
-                    }).collect::<Result<Vec<_>>>()?
-                }]
+                "hp_percent":75,"timing":"continuous","branches":[{"party":[],"lines":lines}]
             });
         }
         presentation
@@ -1935,39 +1997,113 @@ pub fn cook_battle_enemy_rules(root: &Path, library: &Path, id: u8) -> Result<()
     };
     let count = (word(&data, 0x14)? as usize).max(31);
     ensure!(count <= (0x160 - 0x20) / 4, "enemy motion table is invalid");
-    let mut null_motions = Vec::new();
+    let mut null_motions = std::collections::BTreeSet::new();
     for slot in 0..count {
         if word(&data, 0x20 + slot * 4)? == 0 {
-            null_motions.push(slot);
+            null_motions.insert(u16::try_from(slot)?);
         }
     }
-    let rules = json!({
-        "null_motions":null_motions,
-        "profile":profile,
-        "weapon_visibility":match id {
-            105 => [("1".into(),json!("alternating"))].into_iter().collect(),
-            208 | 209 => (0..4).map(|slot| (slot.to_string(), json!("hidden"))).collect::<serde_json::Map<_,_>>(),
-            236 | 237 | 238 => [("0".into(),json!("hidden"))].into_iter().collect(),
-            _ => serde_json::Map::new()
-        },
-        "presentation":presentation,
-        "actions":actions,
-        "attacks":attacks,
-        "contacts":contacts,
-        "projectiles":projectiles,
-        "target_strategy":target_strategy,
-        "entry_row":entry_row,
-        "guard_recovery_bonus":guard_recovery_bonus
-    });
-    let compact: resonance_content::battle_enemy::rules::Rules = serde_json::from_value(rules)?;
-    compact.clone().into_definition()?;
-
-    let output = library.join(format!("battle/enemies/{name}/enemy.json"));
-    let entry = resonance_content::battle_enemy::document::Entry {
-        rules: compact,
-        artwork: artwork(&data, library, name)?,
-        effects: Some(format!("battle/enemies/{name}/effects/effects.json")),
+    let weapon_visibility = match monster {
+        MonsterId::Convict105 => BTreeMap::from([(1, WeaponVisibility::Alternating)]),
+        MonsterId::TheFugitive | MonsterId::TheNeglected => (0..4)
+            .map(|slot| (slot, WeaponVisibility::Hidden))
+            .collect(),
+        MonsterId::Yggdrasill236 | MonsterId::Yggdrasill237 | MonsterId::Yggdrasill238 => {
+            BTreeMap::from([(0, WeaponVisibility::Hidden)])
+        }
+        _ => BTreeMap::new(),
     };
-    crate::output::json(&output, &entry)?;
-    Ok(())
+    use resonance_content::{
+        action,
+        battle_enemy::{document as enemy, rules::Rules},
+    };
+    let presentation: Option<Presentation> = serde_json::from_value(presentation)?;
+    let bank = enemy::EffectsKey::new(format!("battle/enemies/{name}/effects"))?;
+    let presentation = presentation
+        .map(|value| {
+            value.try_map(
+                &mut |id| crate::characters::source_key(u32::from(id)),
+                &mut audio,
+                &mut |program| {
+                    Ok(enemy::Effect {
+                        bank: bank.clone(),
+                        program,
+                    })
+                },
+            )
+        })
+        .transpose()?;
+    let action_root = format!("battle/artes/enemies/{name}");
+    let mut files = Vec::new();
+    let mut private = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (index, row) in native_actions.rows.into_iter().enumerate() {
+        rows.push(row.try_map(
+            |execution| {
+                if let EnemyExecution::Spell(magic) = execution {
+                    return spell_actions.get(&magic).cloned().with_context(|| {
+                        format!("enemy {name} native spell {magic} has no actual arte action")
+                    });
+                }
+                let attack = format!("action-{}", index + 1);
+                let key = action::Key::new(format!("{action_root}/{attack}"))?;
+                private.insert(attack.clone(), std::sync::Arc::new(execution));
+                files.push(output::resource_file(
+                    &key,
+                    &action::Definition {
+                        motions: BTreeMap::new(),
+                        execution: action::Execution::NativeEnemy {
+                            original_enemy: u16::from(id),
+                            attack,
+                        },
+                    },
+                )?);
+                Ok(key)
+            },
+            &mut audio,
+            |id| crate::battle_enemy_mappings::source_key(id),
+        )?);
+    }
+    let rules = Rules {
+        sword_dancer: monster == MonsterId::SwordDancer,
+        body_collider: match monster {
+            MonsterId::SewerRat34 => resonance_content::battle_profile::StandingCollider {
+                radius: 35.,
+                height: 70.,
+            },
+            MonsterId::PumpkinTree => resonance_content::battle_profile::StandingCollider {
+                radius: 65.,
+                height: 190.,
+            },
+            _ => resonance_content::battle_profile::StandingCollider {
+                radius: 35.,
+                height: 160.,
+            },
+        },
+        null_motions,
+        profile: profile.try_map(&mut audio)?,
+        weapon_visibility,
+        actions: EnemyActions {
+            rows,
+            policy: native_actions.policy,
+        },
+        target_strategy: Some(target_strategy),
+        entry_row,
+        guard_recovery_bonus,
+        presentation,
+    };
+    let native_key = crate::battle_enemy_mappings::native_actions_key(u16::from(id))?;
+    let native = output::resource_file(&native_key, &enemy::NativeActions(private))?;
+    let key = crate::battle_enemy_mappings::source_key(u16::from(id))?;
+    let entry = enemy::Entry {
+        monster: resonance_content::monster::Key::new(format!("monsters/{name}"))?,
+        rules,
+        artwork: Some(artwork(&data, id, library, name)?),
+        effects: Some(bank),
+    };
+    output::Publication {
+        scopes: vec![output::Scope::Tree(&action_root)],
+        files,
+    }
+    .write(destination, [native, output::resource_file(&key, &entry)?])
 }
