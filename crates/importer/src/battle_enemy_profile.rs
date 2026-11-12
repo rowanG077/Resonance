@@ -1,26 +1,26 @@
 //! Native actor profile bytes directly into editable battle profiles.
-use crate::{dol, native_archive};
+use crate::{
+    dol::{signed, u16 as half, u32 as word},
+    native_archive,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_conditions::{Condition, ConditionSet},
     battle_profile::{
         Casting, Expression, ExpressionTexture, FacialTexture, HeadAnchor, HostedBody, Profile,
-        ProfileTraits, RecurringEffect, Shadow, TargetAnchor, TargetOrigin, WeaponStyle,
+        ProfileBody, ProfileTraits, RecurringEffect, Shadow, TargetAnchor, TargetOrigin,
+        WeaponStyle,
     },
     battle_voice::{Sound, Voices},
 };
 
-fn half(b: &[u8], at: usize) -> Result<u16> {
-    dol::u16(b, at)
-}
-fn signed(b: &[u8], at: usize) -> Result<i16> {
-    Ok(half(b, at)? as i16)
-}
-fn word(b: &[u8], at: usize) -> Result<u32> {
-    dol::u32(b, at)
-}
 fn float(b: &[u8], at: usize) -> Result<f32> {
-    Ok(f32::from_bits(word(b, at)?))
+    let value = f32::from_bits(word(b, at)?);
+    ensure!(
+        value.is_finite(),
+        "non-finite native actor profile at {at:#x}"
+    );
+    Ok(value)
 }
 fn vector(b: &[u8], at: usize) -> Result<[f32; 3]> {
     Ok([float(b, at)?, float(b, at + 4)?, float(b, at + 8)?])
@@ -143,10 +143,35 @@ mod information_tests {
         assert!(!empty.initial_weakness_known && !empty.initial_resistance_known);
         assert_eq!(empty.one_damage_per_hit, None);
     }
+
+    #[test]
+    fn native_profile_rejects_nonfinite_rates_and_casting_frame_overflow() -> Result<()> {
+        let mut source = [0; 496];
+        let nodes = ["root".to_owned()];
+        for rate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            source[0xa0..0xa4].copy_from_slice(&rate.to_bits().to_be_bytes());
+            assert!(profile(&source, &nodes, &[]).is_err());
+        }
+        source[0xa0..0xa4].copy_from_slice(&f32::MAX.to_bits().to_be_bytes());
+        for offset in [0x9d, 0xa4, 0xa8] {
+            source[offset] = 2;
+            assert!(profile(&source, &nodes, &[]).is_err(), "frame {offset:#x}");
+            source[offset] = 0;
+        }
+        source[0xa0..0xa4].copy_from_slice(&(-0.5_f32).to_bits().to_be_bytes());
+        source[0x9d] = 2;
+        source[0xa4] = 4;
+        source[0xa8] = 6;
+        let prepared = profile(&source, &nodes, &[])?;
+        assert_eq!(prepared.casting.chant_loop_start, 1.);
+        assert_eq!(prepared.casting.release_start, -2.);
+        assert_eq!(prepared.casting.release_loop_start, -3.);
+        Ok(())
+    }
 }
 
 fn voices(profile: &[u8], usual: &[u8], party: bool) -> Result<Option<Voices>> {
-    use crate::battle_party_native::sound;
+    use crate::battle_audio::voice as sound;
     let base = word(profile, 0x104)?;
     if base == 0 {
         return Ok(None);
@@ -176,7 +201,7 @@ fn voices(profile: &[u8], usual: &[u8], party: bool) -> Result<Option<Voices>> {
         Some(if streams[index / 8] & (1 << (index % 8)) != 0 {
             Sound::Stream(index as u16)
         } else {
-            Sound::Cue(index as u16 + 501)
+            Sound::Cue(index as u16 + crate::battle_audio::VOICE_CUE_BASE)
         })
     };
     let (alternate_defeat, enemy_victory) = if party {
@@ -231,8 +256,8 @@ pub(crate) fn profile(data: &[u8], nodes: &[String], usual: &[u8]) -> Result<Pro
 pub(crate) fn party_profile(data: &[u8], usual: &[u8]) -> Result<Profile> {
     let mut profile = read_profile(data, None, usual)?;
     let anchors = crate::world_gpl::animation_target_bindings(vec![
-        (0, profile.head_anchor.bone),
-        (1, profile.overlimit_bone),
+        (0, profile.body.head_anchor.bone.clone()),
+        (1, profile.body.overlimit_bone.clone()),
     ]);
     profile.head_anchor.bone = anchors[0].1.clone();
     profile.overlimit_bone = anchors[1].1.clone();
@@ -313,122 +338,132 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
         .then(|| float(b, 0x88).map(|scale| Shadow { scale, color }))
         .transpose()?;
     let rate = float(b, 0xa0)?;
+    let scaled_frame = |at: usize| -> Result<f32> {
+        let frame = f32::from(b[at]) * rate;
+        ensure!(
+            frame.is_finite(),
+            "native casting frame overflows at {at:#x}"
+        );
+        Ok(frame)
+    };
     let profile = Profile {
-        walk_speed: float(b, 0x20)?,
-        run_speed: float(b, 0x24)?,
-        turn_ticks: b[0x2c],
-        idle_ticks: b[0x94],
-        idle_variation: b[0x95],
-        initial_motion: b[0x97],
-        initial_motion_override: b[0xc1],
-        body_alpha: b[0x9b],
-        expressions,
-        weapon_styles: std::array::from_fn(|slot| {
-            let flags = b[0x124 + slot * 24];
-            WeaponStyle {
-                before_body: flags & 1 != 0,
-                toon: flags & 2 != 0,
-                additive: flags & 0x10 != 0,
-            }
-        }),
-        initial_conditions: conditions(word(b, 0x10)?, word(b, 0x14)?, false)?,
-        intrinsic_conditions: conditions(word(b, 0x38)?, word(b, 0x3c)?, false)?,
-        immunities: conditions(word(b, 0x18)?, word(b, 0x1c)?, true)?,
-        recoil_weight: category(
-            &[
-                RecoilWeight::Normal,
-                RecoilWeight::Light,
-                RecoilWeight::Heavy,
-                RecoilWeight::Grounded,
-            ],
-            usize::from(b[0x28]),
-            "recoil weight",
-        )?,
-        species: category(
-            &[
-                Species::Unknown,
-                Species::Plant,
-                Species::Undead,
-                Species::Beast,
-                Species::Magical,
-                Species::Machine,
-                Species::Human,
-                Species::Bird,
-                Species::Insect,
-                Species::Aquatic,
-                Species::Immaterial,
-                Species::Dragon,
-                Species::Angel,
-            ],
-            usize::from(half(b, 0x2a)?),
-            "species",
-        )?,
-        stun_resistance: b[0x2d],
-        stagger_threshold: b[0x2e],
-        guard_reduction: b[0x2f],
-        stagger_ticks: b[0x55],
-        guard_pressure_limit: signed(b, 0x58)?.max(0) as u32,
-        traits: traits(flags, body),
-        hosted_body: (body & 0x20 != 0).then_some(HostedBody {
-            release_on_hurt: body & 0x40 != 0,
-            release_below_half_health: body & 0x2000 != 0,
-            release_on_defeat: body & 0x1000 != 0,
-            launch_on_release: body & 0x80 != 0,
-        }),
-        armor: b[0x11b],
-        center_offset: vector(b, 0x60)?,
-        target_anchor: target,
-        head_anchor: head,
-        model_scale: float(b, 0x84)?,
-        shadow,
-        effect_scale: float(b, 0x8c)?,
-        passive_effects: std::iter::once((half(b, 0xbe)?, b[0xc0]))
-            .chain((0..6).map(|slot| (u16::from(b[0xc2 + slot]), b[0xc8 + slot])))
-            .filter(|(interval, _)| *interval != 0)
-            .map(|(interval, program)| RecurringEffect {
-                program: u16::from(program),
-                interval,
-            })
-            .collect(),
-        idle_effect: (b[0xe8] != 0).then_some(RecurringEffect {
-            program: u16::from(b[0xe9]),
-            interval: u16::from(b[0xe8]),
-        }),
-        movement_effect: (b[0xeb] != 0).then_some(RecurringEffect {
-            program: u16::from(b[0xeb]),
-            interval: u16::from(b[0xea]),
-        }),
-        size: category(
-            &[Size::Small, Size::Medium, Size::Large, Size::Huge],
-            usize::from(b[0xe7]),
-            "size",
-        )?,
-        voices: voices(b, usual, party)?,
-        death_motion: b[0x9c],
-        overlimit_bone,
-        overlimit_scale: float(b, 0xb0)?,
-        overlimit_gain: b[0xad],
-        initial_overlimit: signed(b, 0xae)?,
-        ground_offset: float(b, 0x90)?,
-        casting: Casting {
-            base_ticks: signed(b, 0x56)?,
-            chant_once: b[0x30] & 4 != 0,
-            chant_loop_start: f32::from(b[0x9d]) * rate.abs(),
-            recovery_motion: (b[0xa6] != 0).then_some(b[0xa6]),
-            opening_clip: 13,
-            opening_start: 0.,
-            opening_end: None,
-            opening_rate: 0.5,
-            opening_blend: 4,
-            opening_repeat: b[0x30] & 1 != 0,
-            release_clip: 12,
-            release_start: f32::from(b[0xa4]) * rate,
-            release_end: None,
-            release_rate: rate,
-            release_blend: b[0xa5],
-            release_repeat: b[0x30] & 2 != 0,
-            release_loop_start: f32::from(b[0xa8]) * rate,
+        body: ProfileBody {
+            walk_speed: float(b, 0x20)?,
+            run_speed: float(b, 0x24)?,
+            turn_ticks: b[0x2c],
+            idle_ticks: b[0x94],
+            idle_variation: b[0x95],
+            initial_motion: b[0x97],
+            initial_motion_override: b[0xc1],
+            body_alpha: b[0x9b],
+            expressions,
+            weapon_styles: std::array::from_fn(|slot| {
+                let flags = b[0x124 + slot * 24];
+                WeaponStyle {
+                    before_body: flags & 1 != 0,
+                    toon: flags & 2 != 0,
+                    additive: flags & 0x10 != 0,
+                }
+            }),
+            initial_conditions: conditions(word(b, 0x10)?, word(b, 0x14)?, false)?,
+            intrinsic_conditions: conditions(word(b, 0x38)?, word(b, 0x3c)?, false)?,
+            immunities: conditions(word(b, 0x18)?, word(b, 0x1c)?, true)?,
+            recoil_weight: category(
+                &[
+                    RecoilWeight::Normal,
+                    RecoilWeight::Light,
+                    RecoilWeight::Heavy,
+                    RecoilWeight::Grounded,
+                ],
+                usize::from(b[0x28]),
+                "recoil weight",
+            )?,
+            species: category(
+                &[
+                    Species::Unknown,
+                    Species::Plant,
+                    Species::Undead,
+                    Species::Beast,
+                    Species::Magical,
+                    Species::Machine,
+                    Species::Human,
+                    Species::Bird,
+                    Species::Insect,
+                    Species::Aquatic,
+                    Species::Immaterial,
+                    Species::Dragon,
+                    Species::Angel,
+                ],
+                usize::from(half(b, 0x2a)?),
+                "species",
+            )?,
+            stun_resistance: b[0x2d],
+            stagger_threshold: b[0x2e],
+            guard_reduction: b[0x2f],
+            stagger_ticks: b[0x55],
+            guard_pressure_limit: signed(b, 0x58)?.max(0) as u32,
+            traits: traits(flags, body),
+            hosted_body: (body & 0x20 != 0).then_some(HostedBody {
+                release_on_hurt: body & 0x40 != 0,
+                release_below_half_health: body & 0x2000 != 0,
+                release_on_defeat: body & 0x1000 != 0,
+                launch_on_release: body & 0x80 != 0,
+            }),
+            armor: b[0x11b],
+            center_offset: vector(b, 0x60)?,
+            target_anchor: target,
+            head_anchor: head,
+            model_scale: float(b, 0x84)?,
+            shadow,
+            effect_scale: float(b, 0x8c)?,
+            passive_effects: std::iter::once((half(b, 0xbe)?, b[0xc0]))
+                .chain((0..6).map(|slot| (u16::from(b[0xc2 + slot]), b[0xc8 + slot])))
+                .filter(|(interval, _)| *interval != 0)
+                .map(|(interval, program)| RecurringEffect {
+                    program: u16::from(program),
+                    interval,
+                })
+                .collect(),
+            idle_effect: (b[0xe8] != 0).then_some(RecurringEffect {
+                program: u16::from(b[0xe9]),
+                interval: u16::from(b[0xe8]),
+            }),
+            movement_effect: (b[0xeb] != 0).then_some(RecurringEffect {
+                program: u16::from(b[0xeb]),
+                interval: u16::from(b[0xea]),
+            }),
+            size: category(
+                &[Size::Small, Size::Medium, Size::Large, Size::Huge],
+                usize::from(b[0xe7]),
+                "size",
+            )?,
+            death_motion: b[0x9c],
+            overlimit_bone,
+            overlimit_scale: float(b, 0xb0)?,
+            overlimit_gain: b[0xad],
+            initial_overlimit: signed(b, 0xae)?,
+            ground_offset: float(b, 0x90)?,
+            casting: Casting {
+                base_ticks: signed(b, 0x56)?,
+                chant_once: b[0x30] & 4 != 0,
+                chant_loop_start: scaled_frame(0x9d)?.abs(),
+                recovery_motion: (b[0xa6] != 0).then_some(b[0xa6]),
+                opening_clip: 13,
+                opening_start: 0.,
+                opening_end: None,
+                opening_rate: 0.5,
+                opening_blend: 4,
+                opening_repeat: b[0x30] & 1 != 0,
+                release_clip: 12,
+                release_start: scaled_frame(0xa4)?,
+                release_end: None,
+                release_rate: rate,
+                release_blend: b[0xa5],
+                release_repeat: b[0x30] & 2 != 0,
+                release_loop_start: scaled_frame(0xa8)?,
+            },
         },
+        voices: voices(b, usual, party)?,
     };
     profile.blinks()?;
     Ok(profile)

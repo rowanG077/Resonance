@@ -15,7 +15,27 @@ use resonance_content::{
         DamageKind, Projectile, ProjectileBoneDirection, ProjectileMotion, ProjectileOrigin,
     },
 };
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
+type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
+
+/// Observe original rows with the same decoder and required artwork as cooking.
+pub fn inspect_enemy_projectiles(
+    data: &[u8],
+    original: u8,
+    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+) -> Result<Vec<Projectile>> {
+    let name = symphonia_constants::MonsterId::try_from(original)?
+        .resource_name()
+        .context("enemy has no source name")?;
+    let rows = member(data, 0x1c8)?;
+    ensure!(rows.len() % 400 == 0, "truncated enemy projectile table");
+    rows.chunks_exact(400)
+        .map(|row| {
+            let row = row.try_into().unwrap();
+            record(row, model_missile(row)?, data, &mut read, name)
+        })
+        .collect()
+}
 
 fn member(data: &[u8], field: usize) -> Result<&[u8]> {
     let start = dol::u32(data, field)? as usize;
@@ -145,7 +165,7 @@ fn record(
     row: &[u8; 400],
     missile: bool,
     data: &[u8],
-    library: &Path,
+    read: &mut Reader<'_>,
     name: &str,
 ) -> Result<Projectile> {
     let flags = dol::u32(row, 8)? & !0x10;
@@ -242,7 +262,7 @@ fn record(
             .ground_ricochet = true;
     }
     if model_contact {
-        shot.motion.contact_path = model_contact_path(row, &shot, data, library, name)?;
+        shot.motion.contact_path = model_contact_path(row, &shot, data, read, name)?;
     }
     Ok(shot)
 }
@@ -251,7 +271,7 @@ fn model_contact_path(
     row: &[u8; 400],
     shot: &Projectile,
     data: &[u8],
-    library: &Path,
+    read: &mut Reader<'_>,
     name: &str,
 ) -> Result<Vec<Vec<[f32; 3]>>> {
     let flags = dol::u32(row, 8)?;
@@ -267,18 +287,16 @@ fn model_contact_path(
             && shot.acceleration == [0.; 3]
             && shot.motion == ProjectileMotion::default()
             && shot.contact.offset == [0.; 3]
-            && shot.birth_effect.bank == 2,
+            && shot.bindings.birth_effect.bank == 2,
         "moving model contact is not prepared"
     );
     let lifetime = shot.lifetime.context("model contact needs a lifetime")?;
-    let effect_path = format!("battle/enemies/{name}/effects/effects.json");
-    let effect: Definition = serde_json::from_slice(
-        &crate::authoring::read_document(library, &effect_path)
-            .with_context(|| format!("missing native-cooked {effect_path}"))?,
-    )?;
+    let effect_path = format!("battle/enemies/{name}/effects/effects.jsonc");
+    let effect: Definition = resonance_content::library::decode(&read(&effect_path)?)
+        .with_context(|| format!("missing native-cooked {effect_path}"))?;
     let program = effect
         .programs
-        .get(usize::from(shot.birth_effect.member))
+        .get(usize::from(shot.bindings.birth_effect.member))
         .context("missing projectile effect program")?;
     let mut selected = None;
     for event in program {
@@ -342,23 +360,21 @@ fn model_contact_path(
             .all(|v| v == [0.; 3]),
         "animated particle transforms in model contact"
     );
-    let model: Model = serde_json::from_value(
-        effect
-            .artwork
-            .as_ref()
-            .context("effect bank has no artwork")?
-            .models
-            .get(&binding.slot)
-            .context("missing contact model slot")?
-            .clone(),
-    )?;
+    let model: Model = effect
+        .artwork
+        .as_ref()
+        .context("effect bank has no artwork")?
+        .models
+        .get(&binding.slot)
+        .context("missing contact model slot")?
+        .clone();
     let scene = &model
         .layers
         .first()
         .context("contact model has no layers")?
         .scene;
     resonance_content::validate_asset_path(&scene.mesh)?;
-    let glb = fs::read(library.join(&scene.mesh))?;
+    let glb = read(&scene.mesh)?;
     let skeleton = Skeleton::from_glb(&glb)?;
     let bones = skeleton
         .bones
@@ -400,10 +416,7 @@ fn model_contact_path(
         "ambiguous model-contact animation"
     );
     resonance_content::validate_asset_path(&clip.motion)?;
-    ensure!(
-        library.join(&clip.motion).is_file(),
-        "missing model-contact clip"
-    );
+    read(&clip.motion)?;
     let source_model = member(data, 0x180 + usize::from(binding.slot) * 4)?;
     let source_motion = member(data, 0x1b0 + usize::from(binding.slot) * 4)?;
     let bindings = world_gpl::animation_bindings(source_model)?;
@@ -450,7 +463,13 @@ pub(crate) fn with_model_effect(
         "model effect variant needs a model contact"
     );
     row[0x5d] = member_id;
-    record(&row, model_missile(&row)?, data, library, name)
+    record(
+        &row,
+        model_missile(&row)?,
+        data,
+        &mut |path| Ok(fs::read(library.join(path))?.into()),
+        name,
+    )
 }
 
 /// Convert one emitted shot. The action owner interns equal returned recipes.
@@ -462,7 +481,13 @@ pub(crate) fn projectile(
     name: &str,
 ) -> Result<Shot> {
     let (row, recoil, missile) = modified(data, contact)?;
-    let mut definition = record(&row, missile, data, library, name)?;
+    let mut definition = record(
+        &row,
+        missile,
+        data,
+        &mut |path| Ok(fs::read(library.join(path))?.into()),
+        name,
+    )?;
     if definition.motion.origin != ProjectileOrigin::TargetFloor {
         definition.motion.origin = if contact[5] == 0 {
             ProjectileOrigin::Actor
