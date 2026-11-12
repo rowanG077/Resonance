@@ -11,6 +11,11 @@ use resonance_game::{
 use symphonia_constants::InventoryTab;
 use symphonia_constants::ItemCategory;
 
+// At 720p, currency digits advance 14 pixels. The 31-pixel cell spans
+// 26 texels including padding, of which 24 belong to the digit.
+const DIGIT_ADVANCE: f32 = 14. / 1.5;
+const DIGIT_WIDTH: f32 = (31. / 1.5) * (24. / 26.);
+
 impl Drawing<'_> {
     pub(super) fn shop(&mut self, shop: &Shop, party: &Party) -> Result<[f32; 2]> {
         let data = &shop.resources.data;
@@ -30,7 +35,7 @@ impl Drawing<'_> {
             14.,
             GOLD,
         )?;
-        self.currency(party.gald, [192., 298.], [14., 24.])?;
+        self.currency(party.gald, [150., 298.], DIGIT_WIDTH, DIGIT_ADVANCE)?;
         if shop.focus != Focus::Root {
             self.text(
                 menu_label(&self.spec.labels, "shop_total")?,
@@ -38,24 +43,35 @@ impl Drawing<'_> {
                 14.,
                 GOLD,
             )?;
-            self.currency(shop.total(party), [396., 298.], [14., 24.])?;
+            self.currency(shop.total(party), [354., 298.], DIGIT_WIDTH, DIGIT_ADVANCE)?;
         }
         let mut anchor = if shop.focus == Focus::Root {
             let mut x = 48.;
             let mut selected = [x + left, 72.];
-            for (choice, key) in
-                Choice::ALL
-                    .into_iter()
-                    .zip(["shop_buy", "shop_sell", "shop_equip", "shop_exit"])
-            {
-                let label = menu_label(&self.spec.labels, key)?;
-                let width = self.text_width(label, 24.)?;
+            let labels = &self.spec.labels;
+            let choices = [
+                menu_label(labels, "shop_buy")?,
+                menu_label(labels, "shop_sell")?,
+                menu_label(labels, "shop_equip")?,
+                menu_label(labels, "shop_exit")?,
+            ];
+            let total = choices
+                .iter()
+                .map(|label| self.text_width(label, 24.))
+                .sum::<Result<f32>>()?;
+            // Reserve a final glyph cell as in fitted_width, then tighten gaps
+            // before narrowing letters in longer translations.
+            let available = 418. - x - 24.;
+            let gap = ((available - total) / 3.).floor().clamp(8., 20.);
+            let cell = 24. * ((available - gap * 3.) / total.max(1.)).min(1.);
+            for (choice, label) in Choice::ALL.into_iter().zip(choices) {
+                let width = self.text_width(label, cell)?;
                 if choice == shop.choice {
                     self.highlight([x, 64., width, 24.], 255);
                     selected = [x + left, 72.];
                 }
-                self.text(label, [x, 64.], 24., WHITE)?;
-                x += width + 20.;
+                self.text(label, [x, 64.], cell, WHITE)?;
+                x += width + gap;
             }
             for (row, (button, key)) in [
                 (33, "shop_select"),
@@ -395,9 +411,7 @@ impl Drawing<'_> {
         self.portrait(character, [428., 60.])?;
         self.equipment_marker_data(resources, party, member, key, [468., 100.])?;
         self.text(
-            character
-                .display_name(data)
-                .context("missing shop character name")?,
+            &character.rendered_name(data, self.font)?,
             [500., 60.],
             16.,
             WHITE,
@@ -484,15 +498,14 @@ impl Drawing<'_> {
             }
         } else {
             let label = menu_label(&self.spec.labels, "shop_cannot_equip")?;
-            self.text(
-                label,
-                [
-                    428. + ((192. - self.text_width(label, 16.)?) / 2.).floor(),
-                    212.,
-                ],
-                16.,
-                DISABLED,
-            )?;
+            let cell = self.fitted_width(label, 16., 192.)?;
+            let step = 24. + LINE_SPACING;
+            let mut y = 212. - label.matches('\n').count() as f32 * step / 2.;
+            for line in label.lines().map(str::trim) {
+                let x = (524. - self.text_width(line, cell)? / 2.).floor();
+                self.text(line, [x, y], cell, DISABLED)?;
+                y += step;
+            }
         }
         Ok([500., 68.])
     }

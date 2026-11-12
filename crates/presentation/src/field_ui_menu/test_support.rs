@@ -14,7 +14,7 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn load() -> Result<Self> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             Into::into,
         );
         let library = resonance_content::library::Library::open(&root, &[])?;

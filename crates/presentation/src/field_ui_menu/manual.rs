@@ -1,5 +1,4 @@
 use super::*;
-use resonance_content::menu_data::MenuSpan;
 
 impl Drawing<'_> {
     pub(super) fn manual(&mut self, menu: &Menu) -> Result<[f32; 2]> {
@@ -39,22 +38,7 @@ impl Drawing<'_> {
             self.cursor(chapter_cursor, 127);
             self.offset = [0., bottom];
             let topic = &topics[state.topic];
-            for (row, line) in topic.paragraphs[state.paragraph].lines.iter().enumerate() {
-                let mut x = 32.;
-                let y = 320. + row as f32 * 26.;
-                for span in line {
-                    match span {
-                        MenuSpan::Text { text, color } => {
-                            self.text(text, [x, y], 20., usize::from(*color))?;
-                            x += self.text_width(text, 20.)?;
-                        }
-                        MenuSpan::Button { sprite } => {
-                            self.button(usize::from(*sprite), [x, y])?;
-                            x += 24.;
-                        }
-                    }
-                }
-            }
+            self.menu_text(&topic.paragraphs[state.paragraph], [32., 320.])?;
             if state.paragraph > 0 {
                 self.scroll_arrow(SCROLL_UP, [306., 304.])?;
             }

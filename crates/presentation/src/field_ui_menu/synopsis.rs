@@ -12,13 +12,14 @@ impl Drawing<'_> {
         self.offset = [0., -(fade * 132 / 256) as f32];
         self.frame([304., 60., 316., 60.])?;
         self.text(&entry.heading, [312., 64.], 16., WHITE)?;
-        self.text("Lv", [312., 92.], 16., GOLD)?;
+        let label = self.stat_label("level", "Lv");
+        self.text(label, [312., 92.], 16., GOLD)?;
         let level = record
             .level
             .map_or_else(|| " --".into(), |v| format!("{v:3}"));
         self.text(
             &level,
-            [312. + self.text_width("Lv", 16.)?, 92.],
+            [312. + self.text_width(label, 16.)?, 92.],
             16.,
             WHITE,
         )?;
