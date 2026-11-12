@@ -247,7 +247,10 @@ fn readiness_uses_current_equipment_after_a_swap() -> Result<()> {
         slot: 0,
     });
     prop.field_weapon_owner = Some(character.clone());
-    assert_eq!(selection(&prop, &world).unwrap().1, Some(&first));
+    assert_eq!(
+        selection(&prop, &world, &Default::default()).unwrap().1,
+        Some(&first)
+    );
     let mut artwork = EquipmentCache::default();
     artwork.equipment.insert(
         first,

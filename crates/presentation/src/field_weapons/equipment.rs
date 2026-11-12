@@ -6,7 +6,10 @@ use crate::{
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 use resonance_content::{
-    battle_model::AttachmentTextureAnimation, items::Key as ItemKey, model_preview::PreviewPart,
+    ScenePart,
+    battle_model::{AttachmentAnimation, AttachmentTextureAnimation},
+    items::Key as ItemKey,
+    model_preview::PreviewPart,
     prepared::Files,
 };
 use std::{
@@ -21,6 +24,7 @@ use symphonia_constants::ItemCategory;
 #[derive(Resource, Default)]
 pub(crate) struct EquipmentCache {
     pub(super) equipment: BTreeMap<ItemKey, Equipment>,
+    pub(super) props: super::props::Bindings,
     pending: Option<(ItemKey, Task<Captured>)>,
 }
 
@@ -126,17 +130,7 @@ pub(super) fn capture(
                 }
                 preview.selected_clip()?;
                 let independent = model.layer_skeletons.contains_key(&preview.scene.resource);
-                let animation = controls.and_then(|controls| {
-                    if independent {
-                        &controls.independent
-                    } else {
-                        &controls.primary
-                    }
-                    .clone()
-                });
-                if let Some(animation) = &animation {
-                    validate_texture_animation(animation, preview.scene.textures.len())?;
-                }
+                let animation = layer_texture_animation(&preview.scene, independent, controls)?;
                 layers.push(CapturedLayer {
                     part: slot,
                     rig_layer: if independent { layers.len() } else { primary },
@@ -149,8 +143,22 @@ pub(super) fn capture(
     Ok(Captured {
         shield,
         layers,
-        files: Files::from_snapshot(snapshot, cancelled, diagnostics.clone())?,
+        files: Files::from_snapshot(snapshot, cancelled, diagnostics.clone())?.without_library(),
     })
+}
+
+fn layer_texture_animation(
+    scene: &ScenePart,
+    independent: bool,
+    controls: Option<&AttachmentAnimation>,
+) -> Result<Option<AttachmentTextureAnimation>> {
+    let animation = controls
+        .and_then(|controls| controls.texture_for_layer(scene, independent))
+        .cloned();
+    if let Some(animation) = &animation {
+        validate_texture_animation(animation, scene.textures.len())?;
+    }
+    Ok(animation)
 }
 
 fn validate_texture_animation(
@@ -197,6 +205,7 @@ fn validate_texture_animation(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     mut cache: ResMut<EquipmentCache>,
+    art: Option<Res<crate::field_view::Art>>,
     live: Option<Res<crate::new_game::Session>>,
     checkpoint: Option<Res<crate::field_view::Session>>,
     resident: Res<Resident>,
@@ -255,6 +264,11 @@ pub(crate) fn prepare(
         let world = &field.events.world;
         if world.party.is_none() {
             return Ok(());
+        }
+        if let Some(art) = art {
+            cache
+                .props
+                .refresh(&art.model_revision, field.events.resources());
         }
         // Prepare the whole roster before presentation, including characters
         // that the next cutscene has not created yet.

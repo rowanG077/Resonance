@@ -1,4 +1,5 @@
 //! Transfer the prop's deformation, leaving equipment's own motion intact.
+use super::props::Grip;
 use super::*;
 use crate::{
     secondary_motion::Deformation,
@@ -121,6 +122,8 @@ pub(super) struct Mapping {
     parents: Vec<(Option<usize>, Affine3A)>,
     default: u16,
     ball: Option<u16>,
+    shard: Option<Entity>,
+    pub(super) broken: bool,
 }
 impl Mapping {
     #[allow(clippy::too_many_arguments)]
@@ -130,6 +133,7 @@ impl Mapping {
         source: &ScenePart,
         target: &ScenePart,
         additive: bool,
+        grip: Option<Grip>,
         binding: &Binding,
         rig: &crate::field_animation::Rig,
         parents: &Query<&ChildOf>,
@@ -164,13 +168,33 @@ impl Mapping {
             }
             links.push((parent, group));
         }
-        let bones = bone_map(
-            source,
-            target,
-            &links.iter().map(|p| p.0).collect::<Vec<_>>(),
-            additive,
-        );
-        let default = draw_bone(source, target.outline_color.is_some());
+        // A staged rig animates the grip itself. Its bind translation is part
+        // of the blocking, and its helper joints are not equipment joints.
+        let (default, offset, shard) = match grip {
+            Some(Grip::Held(index)) => (index, Some(Affine3A::IDENTITY), None),
+            // Equipment extends along -Y. The upright prop extends along +Z
+            // from the base joint, with the blade still pointing along +X.
+            Some(Grip::Breakable { base, shard }) => (
+                base,
+                Some(Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+                rig.bone_at(shard),
+            ),
+            None => (
+                draw_bone(source, target.outline_color.is_some()),
+                None,
+                None,
+            ),
+        };
+        let bones = if grip.is_some() {
+            vec![default; binding.0.len()]
+        } else {
+            bone_map(
+                source,
+                target,
+                &links.iter().map(|p| p.0).collect::<Vec<_>>(),
+                additive,
+            )
+        };
         let ball = source
             .bone_names
             .iter()
@@ -185,8 +209,12 @@ impl Mapping {
             let entity = rig
                 .bone_at(index)
                 .context("missing prop choreography joint")?;
-            let authored = relative(entity, owner, parents, helper, &rest)?;
-            let inverse = (authored.matrix3.determinant().abs() > 1e-8).then(|| authored.inverse());
+            let inverse = if let Some(offset) = offset {
+                Some(offset)
+            } else {
+                let authored = relative(entity, owner, parents, helper, &rest)?;
+                (authored.matrix3.determinant().abs() > 1e-8).then(|| authored.inverse())
+            };
             source_inverse.insert(index, (entity, inverse));
         }
         Ok(Self {
@@ -197,6 +225,8 @@ impl Mapping {
             parents: links,
             default,
             ball,
+            shard,
+            broken: false,
         })
     }
 }
@@ -256,13 +286,28 @@ pub(crate) fn apply<const VISIT: u8>(
                         source,
                         &layer.art.spec,
                         layer.preview.additive,
+                        cache.props.grip(owner.resource),
                         binding,
                         rig,
                         &parents,
                         &helper,
                     )?);
                 }
-                let map = root.choreography.as_ref().unwrap();
+                let map = root.choreography.as_mut().unwrap();
+                if VISIT == DRAW
+                    && let Some(shard) = map.shard
+                {
+                    // The two parallel joints shake together until impact.
+                    // Ignore sub-degree differences from quantized keys.
+                    let rotation = |entity| -> Result<_> {
+                        Ok(crate::sparse_animation::affine::rotation(
+                            helper.local(entity)?.global().affine(),
+                        ))
+                    };
+                    let base = map.source_inverse[&map.default].0;
+                    map.broken =
+                        rotation(base)?.angle_between(rotation(shard)?) > 1f32.to_radians();
+                }
                 let owner_world = helper
                     .global_with(root.owner, &attached_roots, None)?
                     .affine();
