@@ -95,8 +95,14 @@ impl Coverage {
             } else {
                 alpha
             };
+            let [sx, sy] = art.layout.scale;
             self.quads[count] = Quad {
-                rect: Vec4::new(a[0] + 320., 240. - a[1], b[0] + 320., 240. - b[1]),
+                rect: Vec4::new(
+                    a[0] * sx + 320.,
+                    240. - a[1] * sy,
+                    b[0] * sx + 320.,
+                    240. - b[1] * sy,
+                ),
                 uv: Vec4::new(
                     uv0[0] / texture.width as f32,
                     uv0[1] / texture.height as f32,

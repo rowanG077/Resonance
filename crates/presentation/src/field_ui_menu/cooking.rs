@@ -78,7 +78,7 @@ impl Drawing<'_> {
             }
         };
         if category > 0 {
-            self.sprite(
+            self.item_category_icon(
                 self.spec.sprite(Sprite::Items, usize::from(category - 1))?,
                 [x, y],
             );
@@ -174,7 +174,12 @@ impl Drawing<'_> {
                 127
             },
         );
-        self.text(menu.character_name(chef_index), [28., 60.], 20., WHITE)?;
+        self.text(
+            &member.rendered_name(data, self.font)?,
+            [28., 60.],
+            20.,
+            WHITE,
+        )?;
         self.portrait(member, [320., 46.])?;
         if known && let Some(cook) = cook {
             let stars = usize::from(cook.base_stars);

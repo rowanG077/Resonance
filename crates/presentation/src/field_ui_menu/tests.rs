@@ -318,7 +318,7 @@ fn status_titles_and_costumes_draw_with_numeric_growth_and_fit_the_panels() -> R
             }
         }
     }
-    assert_eq!(count, 159);
+    assert_eq!(count, fixture.data.titles.len());
     Ok(())
 }
 
@@ -530,7 +530,7 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
     data.presentation.strategy.as_mut().unwrap().groups[0][choice]
         .as_mut()
         .unwrap()
-        .details
+        .description[0]
         .push('🙂');
     for (id, tech) in data.presentation.techniques.as_mut().unwrap().iter_mut() {
         if id != &selected

@@ -5,7 +5,8 @@ use GaugeLayout::{Compact, Full, Stacked, Unlabelled};
 use bevy::camera::visibility::RenderLayers;
 use resonance_content::{
     HEIGHT, SCENE_HEIGHT,
-    menu::{MenuArt, Sprite},
+    menu::{MenuArt, MenuTexture, Sprite},
+    menu_data::{MenuSpan, MenuText},
 };
 use resonance_game::menu::{
     ConfirmationKind, MAIN_COLUMNS, MAIN_ENTRIES, Menu, Mode, Page, PopupContent, SLOTS_PER_BANK,
@@ -14,6 +15,8 @@ use resonance_game::menu::{
     ex_skills::Focus as ExFocus, items::Focus as ItemFocus, strategy::Focus as StrategyFocus,
     techniques::Focus as TechFocus, world_map::Focus as WorldMapFocus,
 };
+#[path = "field_ui_menu/casino.rs"]
+mod casino;
 #[path = "field_ui_menu/collection.rs"]
 mod collection;
 #[path = "field_ui_menu/cooking.rs"]
@@ -72,7 +75,7 @@ pub(super) fn model_preview_depth() -> f32 {
 const ATLAS: MaterialKey = MaterialKey::Texture(MenuArt::ATLAS_TEXTURE);
 const PORTRAITS: usize = MenuArt::PORTRAIT_TEXTURES.start;
 const WORLD_MAPS: usize = MenuArt::WORLD_MAP_TEXTURES.start;
-type WorldHudArt = (Handle<Surface>, [u32; 2], Vec<[u32; 4]>);
+type WorldHudArt<'a> = (&'a Handle<Surface>, [u32; 2], &'a [[u32; 4]; 7]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum MaterialKey {
@@ -195,6 +198,7 @@ enum ActivePage {
     Menu(Page),
     Shop,
     Crafting,
+    Casino,
     WorldNotice,
 }
 
@@ -230,6 +234,25 @@ fn menu_repeat(spec: &MenuArt, index: usize, repeat: bool) -> [bool; 2] {
         }
     }
     [repeat; 2]
+}
+
+// Paths share pixels, but a border can require different wrapping on each axis.
+fn menu_sampler(repeat: [bool; 2]) -> Image {
+    let [u, v] = repeat.map(|repeat| {
+        if repeat {
+            ImageAddressMode::Repeat
+        } else {
+            ImageAddressMode::ClampToEdge
+        }
+    });
+    Image {
+        sampler: ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: u,
+            address_mode_v: v,
+            ..ImageSamplerDescriptor::linear()
+        }),
+        ..default()
+    }
 }
 
 #[derive(Resource, Clone, Default, bevy::render::extract_resource::ExtractResource)]
@@ -268,6 +291,43 @@ struct MenuMaterial {
     material: Handle<Surface>,
 }
 
+impl MenuMaterial {
+    fn texture(
+        surfaces: &mut Assets<Surface>,
+        texture: &MenuTexture,
+        image: Handle<Image>,
+        sampling: Handle<Image>,
+        previous: Option<&Self>,
+    ) -> Self {
+        let surface = Surface {
+            source: image.clone(),
+            sampling: sampling.clone(),
+            frame_mask: image.clone(),
+            color_mask: image.clone(),
+            coverage: Coverage::default(),
+            interpolation: UiInterpolation::Centroid,
+            additive: false,
+            texture_effect: Default::default(),
+            opaque: texture.opaque,
+        };
+        // Existing canvases in the field and battle both retain this handle.
+        let material = if let Some(old) = previous
+            && let Some(mut slot) = surfaces.get_mut(&old.material)
+        {
+            *slot = surface;
+            old.material.clone()
+        } else {
+            surfaces.add(surface)
+        };
+        Self {
+            image,
+            sampling,
+            size: [texture.width, texture.height],
+            material,
+        }
+    }
+}
+
 pub(super) struct MenuAssets<'a> {
     pub server: &'a AssetServer,
     pub materials: &'a mut Assets<Surface>,
@@ -292,6 +352,33 @@ pub(super) struct MenuArtwork {
     active_page: Option<ActivePage>,
     animation: MenuAnimation,
     resident: std::sync::Weak<std::sync::Mutex<super::resident::Inventory>>,
+}
+
+#[cfg(test)]
+impl super::Artwork {
+    pub(crate) fn input_sprite(&self, key: &str) -> ([u32; 4], [u32; 2]) {
+        (
+            self.menu.input_atlas().icons[key],
+            self.menu.materials[&MaterialKey::InputIcons].size,
+        )
+    }
+
+    pub(crate) fn item_sprite(&self, key: &str) -> Result<([u32; 4], Handle<Image>)> {
+        use resonance_content::{items, menu_data::ui_handle};
+        let items = self.menu.library.catalogue::<items::Entry>()?;
+        let slot = ui_handle(items.resolve(&items::Key::new(key)?)?)?;
+        let (rect, index) = self
+            .menu
+            .spec
+            .sprite_with_texture(Sprite::ItemImages, slot.into())?
+            .context("missing item icon")?;
+        Ok((
+            rect,
+            self.menu.materials[&MaterialKey::Texture(index)]
+                .image
+                .clone(),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -375,7 +462,7 @@ impl WorldNotice {
     }
 }
 impl MenuAnimation {
-    fn advance(&mut self, source: Source<'_>) {
+    fn advance(&mut self, source: Source<'_>, labels: &BTreeMap<String, String>) {
         if let Source::World(session, message) = source {
             let acknowledgement = matches!(
                 session.prompt(),
@@ -386,9 +473,13 @@ impl MenuAnimation {
             );
             self.world_notice
                 .step(session.events.tick(), message.map(|s| (s, acknowledgement)));
-            let label = session.ship_action().map(|action| match action {
-                resonance_game::overworld::travel::ShipAction::Embark => "Embark",
-                resonance_game::overworld::travel::ShipAction::Disembark => "Disembark",
+            let label = session.ship_action().map(|action| {
+                use resonance_game::overworld::travel::ShipAction;
+                let (key, fallback) = match action {
+                    ShipAction::Embark => ("world_embark", "Embark"),
+                    ShipAction::Disembark => ("world_disembark", "Disembark"),
+                };
+                labels.get(key).map_or(fallback, String::as_str)
             });
             self.ship_notice
                 .step(session.events.tick(), label.map(|s| (s, false)));
@@ -396,6 +487,121 @@ impl MenuAnimation {
     }
 }
 impl MenuArtwork {
+    pub(super) fn changed_images(
+        &self,
+        menu: &MenuArt,
+        localized: impl Fn(&str) -> bool,
+    ) -> Vec<usize> {
+        menu.textures
+            .iter()
+            .filter_map(|(&index, texture)| {
+                let old = self.spec.textures.get(&index);
+                let material = self.materials.get(&MaterialKey::Texture(index));
+                // The language switch already refreshes path-bound images. An
+                // image decoded on a previous switch has no AssetServer path.
+                (old.is_none_or(|old| old.path != texture.path)
+                    || material
+                        .is_none_or(|m| m.image.path().is_none() && localized(&texture.path)))
+                .then_some(index)
+            })
+            .collect()
+    }
+
+    pub(super) fn change_language(
+        &mut self,
+        world: &mut World,
+        library: &resonance_content::library::Library,
+        menu: MenuArt,
+        mut images: BTreeMap<usize, Image>,
+        (font, cursor, input_atlas): (
+            &BitmapFont,
+            &resonance_content::font::UiTexture,
+            std::sync::Arc<crate::input_icons::Atlas>,
+        ),
+        dialogue_images: &BTreeMap<usize, Handle<Image>>,
+    ) {
+        self.library = library.clone();
+        self.input_atlas = input_atlas;
+        if let Some(material) = self.materials.get_mut(&MaterialKey::InputIcons) {
+            material.size = self.input_atlas.size;
+        }
+        for (key, slot, size) in [
+            (FONT, FONT_ATLAS, [font.width, font.height]),
+            (
+                MaterialKey::Cursor,
+                CURSOR_ATLAS,
+                [cursor.width, cursor.height],
+            ),
+        ] {
+            let Some(material) = self.materials.get_mut(&key) else {
+                continue;
+            };
+            material.size = size;
+            if let Some(image) = dialogue_images.get(&slot) {
+                if material.sampling == material.image {
+                    material.sampling = image.clone();
+                }
+                material.image = image.clone();
+                if let Some(mut surface) = world
+                    .resource_mut::<Assets<Surface>>()
+                    .get_mut(&material.material)
+                {
+                    if surface.frame_mask == surface.source && surface.color_mask == surface.source
+                    {
+                        surface.frame_mask = image.clone();
+                        surface.color_mask = image.clone();
+                    }
+                    surface.source = image.clone();
+                    surface.sampling = material.sampling.clone();
+                }
+            }
+        }
+        for (&index, texture) in &menu.textures {
+            let key = MaterialKey::Texture(index);
+            let prior = self.materials.get_mut(&key);
+            let previous = self.spec.textures.get(&index);
+            let repeat = menu_repeat(&menu, index, texture.repeat);
+            let same_sampler =
+                previous.is_some_and(|old| menu_repeat(&self.spec, index, old.repeat) == repeat);
+            let replacement = images.remove(&index);
+            if replacement.is_none()
+                && same_sampler
+                && previous.is_some_and(|old| old.opaque == texture.opaque)
+                && let Some(material) = prior
+            {
+                material.size = [texture.width, texture.height];
+                continue;
+            }
+            let mut assets = world.resource_mut::<Assets<Image>>();
+            let image = replacement
+                .map(|image| assets.add(image))
+                .unwrap_or_else(|| prior.as_ref().expect("new image prepared").image.clone());
+            let sampling = prior.as_ref().filter(|_| same_sampler).map_or_else(
+                || assets.add(menu_sampler(repeat)),
+                |old| old.sampling.clone(),
+            );
+            let material = MenuMaterial::texture(
+                &mut world.resource_mut::<Assets<Surface>>(),
+                texture,
+                image,
+                sampling,
+                prior.as_deref(),
+            );
+            self.materials.insert(key, material);
+        }
+        self.materials.retain(|key, _| {
+            !matches!(key, MaterialKey::Texture(index) if !menu.textures.contains_key(index))
+        });
+        self.spec = menu;
+    }
+
+    pub(super) fn copy_language(&mut self, common: &Self) {
+        self.library = common.library.clone();
+        self.spec.clone_from(&common.spec);
+        self.input_atlas.clone_from(&common.input_atlas);
+        self.materials.clone_from(&common.materials);
+    }
+
     pub(super) fn warm_canvases(
         &self,
         resident: &super::resident::Resident,
@@ -549,24 +755,35 @@ impl MenuArtwork {
         self.spec.windows[&usize::from(window)].cursor_motion
     }
 
-    pub(super) fn world_map_art(&self, world: usize) -> Result<(Handle<Surface>, [u32; 2])> {
+    pub(super) fn label(&self, key: &str) -> Result<&str> {
+        menu_label(&self.spec.labels, key)
+    }
+
+    /// GameCube and earlier menu documents omit the world prompts.
+    pub(super) fn world_label(&self, key: &str, fallback: &'static str) -> &str {
+        self.spec.labels.get(key).map_or(fallback, String::as_str)
+    }
+
+    pub(super) fn world_map_art(&self, world: usize) -> Result<(&Handle<Surface>, [u32; 2])> {
         let material = self
             .materials
             .get(&MaterialKey::Texture(WORLD_MAPS + world))
             .context("missing world map material")?;
-        Ok((material.material.clone(), material.size))
+        Ok((&material.material, material.size))
     }
 
-    pub(super) fn world_hud_art(&self) -> Result<WorldHudArt> {
+    pub(super) fn world_hud_art(&self) -> Result<WorldHudArt<'_>> {
         let atlas = self
             .materials
             .get(&ATLAS)
             .context("missing world HUD atlas")?;
-        Ok((
-            atlas.material.clone(),
-            atlas.size,
-            self.spec.sprites.group(Sprite::WorldHud)?.to_vec(),
-        ))
+        let sprites = self
+            .spec
+            .sprites
+            .group(Sprite::WorldHud)?
+            .try_into()
+            .context("world HUD artwork is incomplete")?;
+        Ok((&atlas.material, atlas.size, sprites))
     }
 
     pub(super) fn prepare_world_maps(&self) -> Result<Vec<Handle<Image>>> {
@@ -636,54 +853,19 @@ impl MenuArtwork {
         spec.prepare_resources(&read, library)?;
         spec.validate_structure()?;
         let mut samplers = BTreeMap::new();
-        let mut sampler = |repeat: [bool; 2]| {
+        let mut sampler = |repeat| {
             samplers
                 .entry(repeat)
-                .or_insert_with(|| {
-                    let [u, v] = repeat.map(|repeat| {
-                        if repeat {
-                            ImageAddressMode::Repeat
-                        } else {
-                            ImageAddressMode::ClampToEdge
-                        }
-                    });
-                    // Image files are cached by path. Bind a separate tiny sampler
-                    // image so the same pixels can be used with different wrapping.
-                    server.add(Image {
-                        sampler: ImageSampler::Descriptor(ImageSamplerDescriptor {
-                            address_mode_u: u,
-                            address_mode_v: v,
-                            ..ImageSamplerDescriptor::linear()
-                        }),
-                        ..default()
-                    })
-                })
+                .or_insert_with(|| server.add(menu_sampler(repeat)))
                 .clone()
         };
         let mut prepared = BTreeMap::new();
         for (&index, texture) in &spec.textures {
             let image = menu_image(server, texture.path.clone(), texture.repeat);
             let sampling = sampler(menu_repeat(&spec, index, texture.repeat));
-            let material = materials.add(Surface {
-                source: image.clone(),
-                sampling: sampling.clone(),
-                frame_mask: image.clone(),
-                color_mask: image.clone(),
-                coverage: Coverage::default(),
-                interpolation: UiInterpolation::Centroid,
-                additive: false,
-                texture_effect: Default::default(),
-                opaque: texture.opaque,
-            });
-            let key = MaterialKey::Texture(index);
             prepared.insert(
-                key,
-                MenuMaterial {
-                    image,
-                    sampling,
-                    size: [texture.width, texture.height],
-                    material,
-                },
+                MaterialKey::Texture(index),
+                MenuMaterial::texture(materials, texture, image, sampling, None),
             );
         }
         let crate::input_icons::Prepared {
@@ -780,10 +962,8 @@ impl MenuArtwork {
         self.layers
             .iter()
             .filter(|(_, layer)| layer.visible)
-            .flat_map(|(&(_, _, material), _)| {
-                let material = &self.materials[&material];
-                [&material.image, &material.sampling]
-            })
+            .filter_map(|(&(_, _, material), _)| self.materials.get(&material))
+            .flat_map(|material| [&material.image, &material.sampling])
     }
 
     pub(super) fn published(&self, session: &FieldSession) -> bool {
@@ -800,6 +980,7 @@ impl MenuArtwork {
                     .map(|menu| ActivePage::Menu(menu.page))
                     .or_else(|| session.shop.as_ref().map(|_| ActivePage::Shop))
                     .or_else(|| session.crafting.as_ref().map(|_| ActivePage::Crafting))
+                    .or_else(|| session.casino.as_ref().map(|_| ActivePage::Casino))
     }
 
     /// Only textures referenced by this completed drawing admit the selected page.
@@ -1033,6 +1214,14 @@ impl MenuArtwork {
                     ));
                     layer
                 });
+            // A language-specific icon slot can disappear and later return
+            // while this canvas remains available.
+            if layer.material != prepared.material {
+                layer.material = prepared.material.clone();
+                commands
+                    .entity(layer.entity)
+                    .insert(MeshMaterial2d(layer.material.clone()));
+            }
             layer.update(batch, size);
             layer.show(true, commands);
         }
@@ -1156,6 +1345,13 @@ impl MenuArtwork {
         animation: &MenuAnimation,
     ) -> Result<PageDrawing> {
         let menu = source.menu();
+        let casino = match source {
+            Source::Field(session) => session
+                .casino
+                .as_ref()
+                .zip(session.events.world.party.as_ref()),
+            _ => None,
+        };
         let shop = match source {
             Source::Field(session) => session
                 .shop
@@ -1187,6 +1383,7 @@ impl MenuArtwork {
             None
         };
         if menu.is_none()
+            && casino.is_none()
             && shop.is_none()
             && crafting.is_none()
             && notice.is_none()
@@ -1209,6 +1406,7 @@ impl MenuArtwork {
             })
             .or_else(|| shop.map(|_| ActivePage::Shop))
             .or_else(|| crafting.map(|_| ActivePage::Crafting))
+            .or_else(|| casino.map(|_| ActivePage::Casino))
             .or_else(|| {
                 notice
                     .as_ref()
@@ -1222,6 +1420,7 @@ impl MenuArtwork {
             .and_then(Menu::preferences)
             .or_else(|| shop.map(|(_, party)| &party.settings.preferences))
             .or_else(|| crafting.map(|(_, party)| &party.settings.preferences))
+            .or_else(|| casino.map(|(_, party)| &party.settings.preferences))
             .or_else(|| match source {
                 Source::World(session, _) => session
                     .events
@@ -1486,6 +1685,8 @@ impl MenuArtwork {
             let anchor = draw.crafting(crafting, party)?;
             draw.plane = 4;
             draw.cursor_trail(anchor, 255 - crafting.fade);
+        } else if let Some((game, _)) = casino {
+            draw.casino(game)?;
         } else if let (Source::World(_, _), Some((message, acknowledgement, opacity))) =
             (source, notice)
         {
@@ -1510,8 +1711,15 @@ impl MenuArtwork {
                 draw.text_size(line, [left, top + index as f32 * 26.], [24., 24.], WHITE)?;
             }
             if !acknowledgement {
-                draw.world_button(6, "Enter", [504., 76.])?;
-                draw.world_button(8, "Leave", [504., 104.])?;
+                let enter = self.world_label("world_enter", "Enter");
+                let leave = self.world_label("world_leave", "Leave");
+                let width = draw
+                    .text_width(enter, 24.)?
+                    .max(draw.text_width(leave, 24.)?);
+                // Leave 8 pixels beyond the ribbon's 4-pixel offset and two 16-pixel ends.
+                let x = 504_f32.min(596. - width);
+                draw.world_button(6, enter, [x, 76.])?;
+                draw.world_button(8, leave, [x, 104.])?;
             }
         } else if let Some((label, _, opacity)) = ship_notice {
             draw.opacity = opacity;
@@ -1546,7 +1754,7 @@ impl MenuArtwork {
             let next = source.at_endpoint(endpoint).expect("same menu endpoint");
             let mut animation = self.animation.clone();
             animation.trail = trail;
-            animation.advance(next);
+            animation.advance(next, &self.spec.labels);
             self.sample(next, font, dialogue, frame, &animation)
                 .map(|(next_page, batches, _)| (next_page == page).then_some((batches, alpha)))
         });
@@ -1569,7 +1777,7 @@ impl MenuArtwork {
         commands: &mut Commands,
     ) -> Result<()> {
         self.resolution = resolution;
-        self.animation.advance(source);
+        self.animation.advance(source, &self.spec.labels);
         let frame = MenuFrame {
             previous_page: self.active_page,
             interpolating: false,
@@ -1631,7 +1839,12 @@ struct Drawing<'a> {
     batches: DrawBatches,
     scroll: ScrollMotion,
 }
-impl Drawing<'_> {
+impl<'a> Drawing<'a> {
+    /// Older libraries use the English abbreviations on every party panel.
+    fn stat_label(&self, key: &str, fallback: &'static str) -> &'a str {
+        self.spec.labels.get(key).map_or(fallback, String::as_str)
+    }
+
     fn batch(&mut self, texture: MaterialKey) -> &mut Batch {
         self.batch_role(DrawRole::Text, texture)
     }
@@ -2174,6 +2387,10 @@ impl Drawing<'_> {
         }
         self.fitted_text(label, [x + 26., y + 2.], [14., 20.], right - x - 26., GOLD)
     }
+    fn fitted_width(&self, text: &str, width: f32, maximum: f32) -> Result<f32> {
+        let measured = self.text_width(text, width)? + width;
+        Ok(width * (maximum / measured.max(1.)).min(1.))
+    }
     fn fitted_text(
         &mut self,
         text: &str,
@@ -2182,14 +2399,45 @@ impl Drawing<'_> {
         maximum: f32,
         color: usize,
     ) -> Result<()> {
-        let measured = self.text_width(text, width)? + width;
         self.text_size(
             text,
             position,
-            [width * (maximum / measured.max(1.)).min(1.), height],
+            [self.fitted_width(text, width, maximum)?, height],
             color,
         )
     }
+    fn menu_text(&mut self, text: &MenuText, [x, y]: [f32; 2]) -> Result<()> {
+        for (row, line) in text.lines.iter().enumerate() {
+            self.menu_line(line, [x, y + row as f32 * 26.], 20.)?;
+        }
+        Ok(())
+    }
+
+    fn menu_line_width(&self, line: &[MenuSpan], width: f32) -> Result<f32> {
+        line.iter()
+            .map(|span| match span {
+                MenuSpan::Text { text, .. } => self.text_width(text, width),
+                MenuSpan::Button { .. } => Ok(24.),
+            })
+            .sum()
+    }
+
+    fn menu_line(&mut self, line: &[MenuSpan], [mut x, y]: [f32; 2], width: f32) -> Result<()> {
+        for span in line {
+            match span {
+                MenuSpan::Text { text, color } => {
+                    self.text(text, [x, y], width, usize::from(*color))?;
+                    x += self.text_width(text, width)?;
+                }
+                MenuSpan::Button { sprite } => {
+                    self.button(usize::from(*sprite), [x, y])?;
+                    x += 24.;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn button(&mut self, id: usize, [x, y]: [f32; 2]) -> Result<()> {
         if resonance_content::input_prompts::PANEL_GLYPHS.contains(&id) {
             self.sprite(self.spec.sprite(Sprite::Buttons, id)?, [x, y]);
@@ -2279,6 +2527,15 @@ impl Drawing<'_> {
     fn sprite_rect(&mut self, sprite: [u32; 4], rect: [f32; 4], color: [f32; 4]) {
         self.quad_role(DrawRole::Content, ATLAS, rect, glyph_uv(sprite), color);
     }
+    fn item_category_icon(&mut self, rect: [u32; 4], [x, y]: [f32; 2]) {
+        let [w, h] = self
+            .spec
+            .sprites
+            .item_category_size
+            .unwrap_or([rect[2], rect[3]]);
+        self.sprite_rect(rect, [x, y, x + w as f32, y + h as f32], [1.; 4]);
+    }
+
     fn sprite_color(&mut self, rect: [u32; 4], [x, y]: [f32; 2], color: [f32; 4]) {
         self.sprite_rect(rect, [x, y, x + rect[2] as f32, y + rect[3] as f32], color);
     }
@@ -2393,12 +2650,18 @@ impl Drawing<'_> {
         }
         Ok(())
     }
-    fn currency(&mut self, value: u32, [right, y]: [f32; 2], size: [f32; 2]) -> Result<()> {
+    fn currency(
+        &mut self,
+        value: u32,
+        [right, y]: [f32; 2],
+        width: f32,
+        advance: f32,
+    ) -> Result<()> {
         for (i, digit) in value.to_string().chars().rev().enumerate() {
-            let x = right - (i + 1) as f32 * size[0] - (i / 3) as f32 * size[0] / 2.;
-            self.text_size(&digit.to_string(), [x, y], size, WHITE)?;
+            let x = right - (i + 1) as f32 * advance - (i / 3) as f32 * advance / 2.;
+            self.text(&digit.to_string(), [x, y], width, WHITE)?;
             if i > 0 && i.is_multiple_of(3) {
-                self.text_size(",", [x + size[0], y], size, WHITE)?;
+                self.text(",", [x + advance, y], width, WHITE)?;
             }
         }
         Ok(())
@@ -2581,7 +2844,12 @@ impl Drawing<'_> {
         if layout == Unlabelled {
             Ok(())
         } else {
-            self.text_size(if tp { "TP" } else { "HP" }, [x, y], [w, h], GOLD)
+            let label = if tp {
+                self.stat_label("tp", "TP")
+            } else {
+                self.stat_label("hp", "HP")
+            };
+            self.text_size(label, [x, y], [w, h], GOLD)
         }
     }
     fn technique(&mut self, [x, y]: [f32; 2], balance: i8) -> Result<()> {
@@ -2694,13 +2962,22 @@ impl Drawing<'_> {
         );
         Ok(())
     }
+    fn slot_message(&mut self, key: &str, x: f32, width: f32, color: usize) -> Result<()> {
+        self.fitted_text(
+            menu_label(&self.spec.labels, key)?,
+            [x, 201.],
+            [width, 24.],
+            608. - x,
+            color,
+        )
+    }
     fn slots(&mut self, menu: &Menu, mode: Mode) -> Result<[f32; 2]> {
         self.heading(menu_label(
             &self.spec.labels,
             if mode == Mode::Save { "save" } else { "load" },
         )?)?;
         self.frame([324., 18., 296., 32.])?;
-        for (bank, x) in [336., 480.].into_iter().enumerate() {
+        for (bank, (key, x)) in [("slot_a", 336.), ("slot_b", 480.)].into_iter().enumerate() {
             if bank == menu.bank {
                 self.highlight(
                     [x, 22., 120., 24.],
@@ -2711,21 +2988,18 @@ impl Drawing<'_> {
                     },
                 );
             }
-            self.text(
-                if bank == 0 { "Slot A" } else { "Slot B" },
+            self.fitted_text(
+                menu_label(&self.spec.labels, key)?,
                 [x, 22.],
-                24.,
+                [24.; 2],
+                120.,
                 if bank == menu.bank { WHITE } else { DISABLED },
             )?;
         }
         if menu.slots.is_empty() {
             self.frame([120., 60., 500., 306.])?;
-            let message = if menu.busy {
-                "Please wait..."
-            } else {
-                "Cannot read slots. Confirm to retry."
-            };
-            self.text(message, [160., 201.], 20., WHITE)?;
+            let key = if menu.busy { "slot_wait" } else { "slot_retry" };
+            self.slot_message(key, 160., 20., WHITE)?;
             return Ok([336. + menu.bank as f32 * 144., 30.]);
         }
         let filled = !menu.busy
@@ -2790,18 +3064,11 @@ impl Drawing<'_> {
             self.scroll_arrow(SCROLL_DOWN, [50., 358.])?;
         }
         if menu.busy {
-            self.text("Please wait...", [264., 201.], 24., WHITE)?;
+            self.slot_message("slot_wait", 264., 24., WHITE)?;
         } else if menu.focus == SlotFocus::List {
             match &menu.slots[menu.index()] {
-                Slot::Empty => self.text(
-                    menu_label(&self.spec.labels, "empty")?,
-                    [310., 201.],
-                    24.,
-                    WHITE,
-                )?,
-                Slot::Invalid(_) => {
-                    self.text("Cannot load this data", [236., 201.], 24., DISABLED)?
-                }
+                Slot::Empty => self.slot_message("empty", 310., 24., WHITE)?,
+                Slot::Invalid(_) => self.slot_message("slot_cannot_load", 236., 24., DISABLED)?,
                 Slot::Saved {
                     played_ticks,
                     party,
@@ -2809,15 +3076,22 @@ impl Drawing<'_> {
                     ..
                 } => {
                     self.party(party, true, 0, None, Some(vitals))?;
-                    for (key, position) in [
-                        ("gald", [32., 380.]),
-                        ("play_time", [32., 406.]),
-                        ("encounters", [320., 380.]),
-                        ("max_combo", [320., 406.]),
+                    // Reserve space for the right-aligned values in both columns.
+                    for (key, position, width) in [
+                        ("gald", [32., 380.], 92.),
+                        ("play_time", [32., 406.], 140.),
+                        ("encounters", [320., 380.], 144.),
+                        ("max_combo", [320., 406.], 144.),
                     ] {
-                        self.text(menu_label(&self.spec.labels, key)?, position, 20., GOLD)?;
+                        self.fitted_text(
+                            menu_label(&self.spec.labels, key)?,
+                            position,
+                            [20., 24.],
+                            width,
+                            GOLD,
+                        )?;
                     }
-                    self.currency(party.gald, [268., 380.], [16., 24.])?;
+                    self.currency(party.gald, [268., 380.], 16., 16.)?;
                     self.time(*played_ticks, [172., 406.], [16., 24.], WHITE, true)?;
                     for (value, y) in [
                         (party.battles.total, 380.),
@@ -2906,7 +3180,7 @@ impl Drawing<'_> {
                 20.,
                 GOLD,
             )?;
-            self.currency(checkpoint.progress().party.gald, [604., 113.], [14., 24.])?;
+            self.currency(checkpoint.progress().party.gald, [604., 113.], 14., 14.)?;
             self.text(
                 menu_label(&self.spec.labels, "time")?,
                 [478., 171.],
@@ -2977,6 +3251,18 @@ impl Drawing<'_> {
             Ok(anchor)
         }
     }
+    fn party_level(&mut self, level: u8, [x, y]: [f32; 2], width: f32) -> Result<()> {
+        let label = self.stat_label("level", "Lv");
+        // The level and its caption share five cells in both layouts.
+        let label_width = if level >= 100 && label.chars().count() > 2 {
+            self.fitted_width(label, width, width * 2.)?
+        } else {
+            width
+        };
+        self.text(label, [x, y], label_width, GOLD)?;
+        self.number(u32::from(level), [x + width * 5., y], [width, 24.], WHITE)
+    }
+
     fn party(
         &mut self,
         party: &resonance_events::party::Party,
@@ -3008,14 +3294,13 @@ impl Drawing<'_> {
                 None => member.maximum_vitals(),
             };
             let name = member
-                .name
-                .as_deref()
+                .saved_name(self.font)
                 .or_else(|| {
                     self.spec
                         .sprites
                         .names
                         .get(character_index)
-                        .map(String::as_str)
+                        .map(|name| name.as_str().into())
                 })
                 .context("missing menu party name")?;
             let [x, y, w, h] = if compact {
@@ -3055,14 +3340,8 @@ impl Drawing<'_> {
                 );
             }
             if compact {
-                self.text(name, [x + 80., y + 2.], 16., WHITE)?;
-                self.text("Lv", [x + 176., y + 2.], 12., GOLD)?;
-                self.number(
-                    u32::from(member.level),
-                    [x + 236., y + 2.],
-                    [12., 24.],
-                    WHITE,
-                )?;
+                self.text(&name, [x + 80., y + 2.], 16., WHITE)?;
+                self.party_level(member.level, [x + 176., y + 2.], 12.)?;
                 self.gauge(
                     false,
                     [x + 148., y + 26.],
@@ -3080,7 +3359,7 @@ impl Drawing<'_> {
                     Compact,
                 )?;
             } else {
-                self.text(name, [x + 80., y], 24., WHITE)?;
+                self.text(&name, [x + 80., y], 24., WHITE)?;
                 if let Some(data) = statistics {
                     let technique_type = if member.active_balance() > 0 {
                         &data.status_text()?.strike_type
@@ -3131,13 +3410,7 @@ impl Drawing<'_> {
                     }
                     continue;
                 }
-                self.text("Lv", [x + 80., y + 50.], 16., GOLD)?;
-                self.number(
-                    u32::from(member.level),
-                    [x + 160., y + 50.],
-                    [16., 24.],
-                    WHITE,
-                )?;
+                self.party_level(member.level, [x + 80., y + 50.], 16.)?;
                 self.text(
                     menu_label(&self.spec.labels, "next")?,
                     [x + 204., y + 50.],

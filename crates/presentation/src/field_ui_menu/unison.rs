@@ -25,13 +25,11 @@ impl Drawing<'_> {
         use resonance_content::input::StandardAction as A;
         self.opacity = 255;
         self.offset = [0.; 2];
-        let title = page
-            .data
-            .presentation
-            .labels
-            .get("unison_title")
-            .context("Unison title was not prepared")?;
-        self.heading(&format!("{title} Loadout"))?;
+        self.heading(
+            page.data
+                .label("unison_title")
+                .context("Unison title was not prepared")?,
+        )?;
         self.framed([16., 60., 604., 242.], true)?;
         let mut choices = Vec::new();
         let mut selected = None;
@@ -71,8 +69,7 @@ impl Drawing<'_> {
                 );
             }
             self.fitted_text(
-                page.character_name(member)
-                    .context("Unison character name is missing")?,
+                &page.party.members[member].rendered_name(page.data, self.font)?,
                 [40., y + 8.],
                 [20., 24.],
                 204.,
@@ -90,47 +87,38 @@ impl Drawing<'_> {
         self.framed([16., 312., 604., 116.], true)?;
         let map = &page.party.settings.preferences.keymap;
         let editable = page.editable_member().is_some();
-        for (action, label, x, right) in [
+        for (action, key, x, right) in [
             (
                 A::Confirm,
                 if page.state.focus == Focus::List {
-                    "Assign"
+                    "tech_bind"
                 } else {
-                    "Select arte"
+                    "tech_select_arte"
                 },
                 28.,
                 222.,
             ),
-            (A::Alternate, "Clear", 254., 420.),
-            (A::Cancel, "Back", 474., 608.),
+            (A::Alternate, "tech_remove", 254., 420.),
+            (A::Cancel, "keymap_back", 474., 608.),
         ] {
             if action == A::Cancel
                 || editable && (action != A::Alternate || page.state.focus == Focus::Loadout)
             {
-                self.input_hint(map, action, label, [x, 326.], right)?;
+                self.input_hint(map, action, page.data.label(key)?, [x, 326.], right)?;
             }
         }
-        if let Some(key) = selected {
-            let description = &page.data.technique_text(key)?.description;
-            for (line, text) in self
-                .wrap_notice(description, 16., 576.)?
-                .iter()
-                .take(2)
-                .enumerate()
-            {
-                self.text_size(text, [28., 364. + line as f32 * 22.], [16., 20.], WHITE)?;
-            }
-        } else {
-            self.text_size(
-                if editable {
-                    "Select one Unison arte for this character."
-                } else {
-                    "Remove the Narikiri Doll to assign a Unison arte."
-                },
-                [28., 364.],
-                [16., 20.],
-                WHITE,
-            )?;
+        let description = match selected {
+            Some(key) => &page.data.technique_text(key)?.description,
+            None if editable => page.data.label("tech_unison_help")?,
+            None => page.data.label("tech_unison_doll")?,
+        };
+        for (line, text) in self
+            .wrap_notice(description, 16., 576.)?
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            self.text_size(text, [28., 364. + line as f32 * 22.], [16., 20.], WHITE)?;
         }
         if page.state.focus == Focus::List {
             self.plane += 2;

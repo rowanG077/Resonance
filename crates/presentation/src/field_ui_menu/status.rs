@@ -54,7 +54,9 @@ impl Drawing<'_> {
                 anchor[0],
                 anchor[1],
                 match state.focus {
-                    Focus::Name => self.text_width(&menu.full_name(index)?, 20.)?,
+                    Focus::Name => {
+                        self.text_width(&menu.full_name_for(index, Some(self.font))?, 20.)?
+                    }
                     Focus::Title => 248.,
                     Focus::Costume => 264.,
                 },
@@ -133,12 +135,19 @@ impl Drawing<'_> {
             .native_role
             == Some(resonance_content::overworld::PartyCharacter::Lloyd);
         let title = data.title_text(&member.title)?;
-        self.text(&menu.full_name(index)?, [32., 68.], 20., WHITE)?;
+        let name = menu.full_name_for(index, Some(self.font))?;
+        self.text(&name, [32., 68.], 20., WHITE)?;
         self.fitted_text(&title.name, [48., 94.], [18., 20.], 248., WHITE)?;
-        self.text_size("Costume", [32., 116.], [12., 18.], GOLD)?;
+        self.fitted_text(
+            data.label("status_costume")?,
+            [32., 116.],
+            [12., 18.],
+            72.,
+            GOLD,
+        )?;
         // Prefer the selector's first owned title. Events can also choose an
         // outfit without granting a title, so keep the same order as fallback.
-        let costume = data
+        let costume = match data
             .titles
             .iter()
             .filter(|(_, title)| {
@@ -146,20 +155,16 @@ impl Drawing<'_> {
                     && title.costume.as_ref() == Some(&member.costume)
             })
             .min_by_key(|(key, title)| (!member.titles.contains(*key), title.order, *key))
-            .map(|(key, _)| data.title_text(key).map(|text| text.name.as_str()))
-            .transpose()?
-            .unwrap_or_else(|| {
-                if menu.wearing_default_costume(member) {
-                    "Default"
-                } else {
-                    "Custom"
-                }
-            });
+        {
+            Some((key, _)) => data.title_text(key)?.name.as_str(),
+            None if menu.wearing_default_costume(member) => data.label("status_default")?,
+            None => data.label("status_custom")?,
+        };
         self.fitted_text(costume, [104., 116.], [16., 18.], 192., WHITE)?;
         if menu.status.details {
             self.status_traits(menu, member)?;
         } else {
-            self.text_size("Lv", [32., 136.], [20.; 2], GOLD)?;
+            self.text_size(self.stat_label("level", "Lv"), [32., 136.], [20.; 2], GOLD)?;
             self.number(u32::from(member.level), [136., 136.], [16., 20.], WHITE)?;
             self.technique([172., 134.], member.active_balance())?;
             self.gauge(false, [32., 156.], [16., 20.], member.hp, stats.hp, Full)?;
@@ -170,11 +175,14 @@ impl Drawing<'_> {
                 .copied()
                 .unwrap_or(member.experience)
                 .saturating_sub(member.experience);
+            let experience = self.stat_label("experience", "EXP");
             for (label, value, y) in [
-                ("EXP", member.experience, 196.),
+                (experience, member.experience, 196.),
                 (data.label("next")?, next, 216.),
             ] {
-                self.text_size(label, [32., y], [20.; 2], GOLD)?;
+                let digits = value.max(1).ilog10() + 1;
+                let width = 244. - 32. - 16. * digits as f32;
+                self.fitted_text(label, [32., y], [20.; 2], width, GOLD)?;
                 self.number(value, [244., y], [16., 20.], WHITE)?;
             }
             let thrust = show_thrust(lloyd, member, None);
@@ -265,7 +273,7 @@ impl Drawing<'_> {
                 _ => "",
             };
             if !label.is_empty() {
-                self.text(data.label(label)?, [x + 24., y], 12., WHITE)?;
+                self.fitted_text(data.label(label)?, [x + 24., y], [12., 24.], 64., WHITE)?;
             }
             count += 1;
         }
@@ -380,16 +388,21 @@ impl Drawing<'_> {
         self.plane = 4;
         self.offset = [list_offset, 0.];
         self.frame([16., 60., 280., 368.])?;
-        self.text(
-            if costumes { "Costumes" } else { "Titles" },
+        self.fitted_text(
+            data.label(if costumes {
+                "status_costumes"
+            } else {
+                "status_titles"
+            })?,
             [32., 72.],
-            20.,
+            [20., 24.],
+            248.,
             GOLD,
         )?;
         for (row, choice) in choices.iter().skip(first).take(VISIBLE_TITLES).enumerate() {
             let y = 108. + row as f32 * 28.;
             let name = match choice {
-                Choice::Default => "Default",
+                Choice::Default => data.label("status_default")?,
                 Choice::Title(key) => data.title_text(key)?.name.as_str(),
             };
             if first + row == menu.status.row {
@@ -419,27 +432,30 @@ impl Drawing<'_> {
             16.,
             WHITE,
         )?;
-        self.text("Equipped", [192., 396.], 12., GOLD)?;
+        self.fitted_text(
+            data.label("status_equipped")?,
+            [192., 396.],
+            [12., 24.],
+            88.,
+            GOLD,
+        )?;
 
         let selected = choices
             .get(menu.status.row)
             .context("missing status selection")?;
-        let title = match selected {
-            Choice::Default => None,
-            Choice::Title(key) => Some(data.title_text(key)?),
+        let (name, description) = match selected {
+            Choice::Default => (
+                data.label("status_default")?,
+                data.label("status_default_description")?,
+            ),
+            Choice::Title(key) => {
+                let title = data.title_text(key)?;
+                (title.name.as_str(), title.description.as_str())
+            }
         };
         self.offset = [card_offset, 0.];
         self.frame([304., 60., 320., 368.])?;
-        self.fitted_text(
-            title.map_or("Default", |title| title.name.as_str()),
-            [320., 72.],
-            [20., 24.],
-            288.,
-            WHITE,
-        )?;
-        let description = title.map_or("Use the character's current story outfit.", |title| {
-            title.description.as_str()
-        });
+        self.fitted_text(name, [320., 72.], [20., 24.], 288., WHITE)?;
         let description = description.replace('\n', " ");
         let mut cell = 16.;
         let mut lines = self.wrap_notice(&description, cell, 288.)?;
@@ -464,9 +480,13 @@ impl Drawing<'_> {
                 .get(selected)
                 .context("selected title is unavailable")?
                 .growth;
-            self.text("Bonus per level", [320., 188.], 18., GOLD)?;
-            self.text("Current", [468., 218.], 12., GOLD)?;
-            self.text("Selected", [546., 218.], 12., GOLD)?;
+            for (key, position, width, maximum) in [
+                ("status_bonus_per_level", [320., 188.], 18., 288.),
+                ("status_current", [468., 218.], 12., 72.),
+                ("status_selected", [546., 218.], 12., 62.),
+            ] {
+                self.fitted_text(data.label(key)?, position, [width, 24.], maximum, GOLD)?;
+            }
             for (stat, label) in [
                 "growth_hp",
                 "growth_tp",

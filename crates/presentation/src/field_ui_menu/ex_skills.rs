@@ -1,5 +1,5 @@
 use super::*;
-use resonance_content::menu_data::{ExTendency, MenuSpan};
+use resonance_content::menu_data::ExTendency;
 use resonance_game::menu::ex_skills::{Description, Focus, VISIBLE_CHOICES};
 
 impl Drawing<'_> {
@@ -37,10 +37,10 @@ impl Drawing<'_> {
                 [200., 16., 264., 80.],
                 [1.; 4],
             )?;
-            form.ex_skills.name.as_str()
+            form.ex_skills.name.as_str().into()
         } else {
             self.portrait(member, [208., 16.])?;
-            menu.character_name(menu.member_index())
+            member.rendered_name(data, self.font)?
         };
         self.technique([280., 16.], member.active_balance())?;
         self.opacity = if state.focus == Focus::Character {
@@ -50,7 +50,7 @@ impl Drawing<'_> {
         };
         self.highlight([32., 64., 144., 24.], 255);
         self.opacity = opacity;
-        self.text(name, [32., 64.], 24., WHITE)?;
+        self.text(&name, [32., 64.], 24., WHITE)?;
         let slot_x = if gem_list { 32. } else { 112. };
         let slot_y = 92. + state.slot as f32 * 26.;
         if !matches!(state.focus, Focus::Character | Focus::Compounds) {
@@ -129,7 +129,7 @@ impl Drawing<'_> {
                 let item_text = data.item_text(id)?;
                 let y = 218. + row as f32 * 25. - rows.offset;
                 if let Some(sprite) = self.item_sprite(item.category)? {
-                    self.sprite(sprite, [24., y]);
+                    self.item_category_icon(sprite, [24., y]);
                 }
                 self.text(&item_text.name, [48., y], 16., WHITE)?;
                 self.text(":", [196., y], 16., 5)?;
@@ -351,22 +351,7 @@ impl Drawing<'_> {
                 )?;
             }
             caption.description.validate()?;
-            for (row, line) in caption.description.lines.iter().enumerate() {
-                let mut x = 72.;
-                let y = 372. + row as f32 * 26.;
-                for span in line {
-                    match span {
-                        MenuSpan::Text { text, color } => {
-                            self.text(text, [x, y], 20., usize::from(*color))?;
-                            x += self.text_width(text, 20.)?;
-                        }
-                        MenuSpan::Button { sprite } => {
-                            self.button(usize::from(*sprite), [x, y])?;
-                            x += 24.;
-                        }
-                    }
-                }
-            }
+            self.menu_text(&caption.description, [72., 372.])?;
         } else if let Description::Gem(level) = description {
             self.item_description(
                 menu,

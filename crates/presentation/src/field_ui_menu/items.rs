@@ -1,6 +1,5 @@
 use super::*;
 use anyhow::ensure;
-use resonance_content::menu_data::MenuSpan;
 use resonance_game::battle::command::ListFrame;
 use resonance_game::menu::items::{Description, Focus, ItemRow, VISIBLE_ITEMS};
 use symphonia_constants::EquipmentClass;
@@ -453,19 +452,32 @@ impl Drawing<'_> {
             [36., 348., 100., 412.],
             [1.; 4],
         )?;
-        self.text(&item_text.description, [120., 344.], 20., WHITE)?;
-        self.text(&item_text.details, [120., 370.], 20., WHITE)?;
         let category = data
             .items_text()?
             .item_categories
             .get(item.category.index())
             .context("unknown item category caption")?;
-        self.text(
-            category,
-            [612. - self.text_width(category, 20.)?, 344.],
-            20.,
-            5,
-        )
+        let category_x = 612. - self.text_width(category, 20.)?;
+        // Some descriptions already end in a line break before the
+        // separately stored details. Start those details on that blank line.
+        let blank =
+            |span: &MenuSpan| matches!(span, MenuSpan::Text { text, .. } if text.trim().is_empty());
+        let description = match item_text.description.lines.as_slice() {
+            [lines @ .., last] if !lines.is_empty() && last.iter().all(blank) => lines,
+            lines => lines,
+        };
+        let lines = description.iter().chain(&item_text.details.lines);
+        for (row, line) in lines.enumerate() {
+            let right = if row == 0 { category_x - 4. } else { 612. };
+            // Advances round down per glyph. Fit the final cell as well,
+            // keeping controller icons at their fixed 24-pixel size.
+            let mut width = 20.;
+            while width > 1. && self.menu_line_width(line, width)? + width > right - 120. {
+                width -= 1.;
+            }
+            self.menu_line(line, [120., 344. + row as f32 * 26.], width)?;
+        }
+        self.text(category, [category_x, 344.], 20., 5)
     }
 
     fn item_target(&mut self, menu: &Menu, id: u16, visual: Visual) -> Result<()> {
@@ -498,7 +510,12 @@ impl Drawing<'_> {
         let base_opacity = self.opacity;
         self.opacity = opacity;
         self.portrait(target, [32., 350.])?;
-        self.text(menu.character_name(member_index), [96., 336.], 24., WHITE)?;
+        self.text(
+            &target.rendered_name(data, self.font)?,
+            [96., 336.],
+            24.,
+            WHITE,
+        )?;
         self.opacity = base_opacity;
         self.gauge(false, [248., 336.], [16., 24.], target.hp, stats.hp, Full)?;
         self.gauge(true, [432., 336.], [16., 24.], target.tp, stats.tp, Full)?;
@@ -606,32 +623,15 @@ impl Drawing<'_> {
         })?;
         let spans = if all { data.item_group_prompt()? } else { &[] };
         let width = if all {
-            spans
-                .iter()
-                .map(|span| match span {
-                    MenuSpan::Text { text, .. } => self.text_width(text, 24.),
-                    MenuSpan::Button { .. } => Ok(24.),
-                })
-                .sum::<Result<f32>>()?
+            self.menu_line_width(spans, 24.)?
         } else {
             self.text_width(label, 24.)?
         };
         let y = 20. - (u32::from(255 - opacity) * 28 / 256) as f32;
         self.frame([316. - width / 2., y - 4., width + 8., 32.])?;
-        let mut x = 320. - width / 2.;
+        let x = 320. - width / 2.;
         if all {
-            for span in spans {
-                match span {
-                    MenuSpan::Text { text, color } => {
-                        self.text(text, [x, y], 24., usize::from(*color))?;
-                        x += self.text_width(text, 24.)?;
-                    }
-                    MenuSpan::Button { sprite } => {
-                        self.button(usize::from(*sprite), [x, y])?;
-                        x += 24.;
-                    }
-                }
-            }
+            self.menu_line(spans, [x, y], 24.)?;
         } else {
             self.text(label, [x, y], 24., WHITE)?;
         }
