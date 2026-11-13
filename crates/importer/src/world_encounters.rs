@@ -60,25 +60,6 @@ const REGION_NAMES: [[&str; AREA_COUNT]; 2] = [
     ],
 ];
 
-fn surface(id: usize) -> TerrainSurface {
-    use TerrainSurface::*;
-    match id {
-        0 | 8 | 9 | 12 | 14 => Barrier,
-        1 => Grassland,
-        2 => Road,
-        3 => Wasteland,
-        4 => Snowfield,
-        5 => Desert,
-        6 => Forest,
-        7 => DeepForest,
-        10 => Beach,
-        11 => Water,
-        13 => Bridge,
-        15 => Pier,
-        _ => unreachable!(),
-    }
-}
-
 fn native_areas(rel: &Rel) -> Result<Vec<Vec<Option<NativeArea>>>> {
     let end = AREA_ROWS + 3 * AREA_COUNT * AREA_BYTES;
     let expected: BTreeSet<_> = (AREA_ROWS..end).step_by(AREA_BYTES).collect();
@@ -135,7 +116,7 @@ fn native_surfaces(rel: &Rel) -> Result<Vec<[Option<Terrain>; 12]>> {
         .map(|row| {
             let mut values = [None; resonance_content::overworld::SURFACES];
             for (native, &id) in row.iter().enumerate() {
-                let kind = surface(native);
+                let kind = crate::world_terrain_collision::surface(native as u32)?;
                 if kind != TerrainSurface::Barrier {
                     values[kind.index()] = if id == u8::MAX {
                         None
@@ -193,11 +174,18 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
         .max_by_key(|(_, count)| *count)
         .map(|(pair, _)| pair)
         .unwrap_or([0; 2]);
-    let compact = |area: NativeArea| -> TerrainGroups {
+    let pair_keys = |pair: [u16; 2]| -> Result<_> {
+        Ok([
+            crate::battle_formations::pool_source_key(pair[0])?,
+            crate::battle_formations::pool_source_key(pair[1])?,
+        ])
+    };
+    let compact = |area: NativeArea| -> Result<TerrainGroups> {
         Terrain::ALL
             .into_iter()
             .zip(area)
-            .filter_map(|(terrain, pair)| (pair != default).then(|| (terrain, Groups::new(pair))))
+            .filter(|(_, pair)| *pair != default)
+            .map(|(terrain, pair)| Ok((terrain, Groups::new(pair_keys(pair)?))))
             .collect()
     };
     let continent = |world: usize| -> Result<Continent> {
@@ -216,7 +204,7 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
                 RegionGroups::Shared(owner.clone())
             } else {
                 owners.insert(area, name.clone());
-                RegionGroups::Inline(compact(area))
+                RegionGroups::Inline(compact(area)?.into())
             };
             let later = if world == 1 {
                 let late = *areas[2][id]
@@ -231,7 +219,7 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
                     Some(RegionGroups::Shared(owner.clone()))
                 } else {
                     later_owners.insert(late, name.clone());
-                    Some(RegionGroups::Inline(compact(late)))
+                    Some(RegionGroups::Inline(compact(late)?.into()))
                 }
             } else {
                 None
@@ -257,7 +245,9 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
                     .iter()
                     .copied(),
             )
-            .collect();
+            .filter(|(terrain, _)| surfaces[world].contains(&Some(*terrain)))
+            .map(|(terrain, id)| Ok((terrain, crate::battle_stages::source_key(u16::from(id))?)))
+            .collect::<Result<_>>()?;
         let surface_terrain: SurfaceTerrain = surfaces[world]
             .iter()
             .enumerate()
@@ -289,7 +279,7 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
         })
         .collect::<Result<_>>()?;
     Ok(Definition {
-        default_group: Groups::new(default),
+        default_group: Groups::new(pair_keys(default)?),
         surface_terrain: surfaces[0]
             .iter()
             .enumerate()
@@ -302,8 +292,8 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
     })
 }
 
-pub fn cook_world_encounters(root: &Path, library: &Path) -> Result<()> {
-    let output = library.join("world/encounters.json");
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
+    let output = library.join("world/encounters.jsonc");
     let document = convert(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
     crate::output::json(&output, &document)?;
     Ok(())

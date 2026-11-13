@@ -3,10 +3,11 @@ use crate::{dol, rel::Rel, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::overworld::{
     EntryOverride, EntryPlacement, FlightFloor, Guidepost, Interaction, Landmark, Landmarks,
-    Marker, Mount, PartyCharacter, ShipCameraClearance, ShopVariant,
+    Marker, Mount, ShipCameraClearance, ShopVariant, World,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, num::NonZeroU16, path::Path};
+use symphonia_constants::NATIVE_SHOP_COUNT;
 
 const LOCATIONS: [(u32, usize); 2] = [(0x8026ae80, 100), (0x8026b650, 83)];
 const WORLD_TABLES: u32 = 0x8035a1c8;
@@ -38,29 +39,87 @@ fn rel_float(rel: &Rel, at: usize) -> Result<f32> {
     float(rel.slice(5, at, 4)?, 0)
 }
 
-fn list(exe: &[u8], address: u32) -> Result<Option<Vec<u8>>> {
+fn list(
+    exe: &[u8],
+    address: u32,
+    shops: &resonance_content::resources::NativeBindings<
+        resonance_content::menu_data::world_map::Shop,
+    >,
+) -> Result<Option<Vec<resonance_content::menu_data::world_map::ShopKey>>> {
     if address == 0 {
         return Ok(None);
     }
     let count = dol::slice(exe, address, 1)?[0] as usize;
-    ensure!(count <= 52, "world shop list exceeds catalogue");
+    ensure!(
+        count <= NATIVE_SHOP_COUNT,
+        "world shop list exceeds catalogue"
+    );
     let values = dol::slice(exe, address, count + 1)?[1..].to_vec();
-    ensure!(values.iter().all(|&id| id < 52), "invalid world shop ID");
-    Ok(Some(values))
+    ensure!(
+        values.iter().all(|&id| usize::from(id) < NATIVE_SHOP_COUNT),
+        "invalid world shop ID"
+    );
+    Ok(Some(
+        values
+            .into_iter()
+            .map(|id| shops.target(u32::from(id)).cloned())
+            .collect::<Result<_>>()?,
+    ))
 }
 
-fn landmark(landmarks: &mut Landmarks, id: u16) -> Result<&mut Landmark> {
+type Locations = BTreeMap<u16, Landmark>;
+fn landmark(landmarks: &mut Locations, id: u16) -> Result<&mut Landmark> {
     landmarks
-        .worlds
-        .iter_mut()
-        .flatten()
-        .find(|entry| entry.id == id)
-        .with_context(|| format!("missing world landmark {id}"))
+        .get_mut(&id)
+        .with_context(|| format!("missing native world location {id}"))
 }
 
-fn native_locations(exe: &[u8]) -> Result<Landmarks> {
-    let mut worlds: [Vec<Landmark>; 2] = Default::default();
-    for (world, entries) in worlds.iter_mut().enumerate() {
+/// One source-name projection reused by location publication and field/UI adapters.
+pub(crate) fn source_bindings(
+    exe: &[u8],
+) -> Result<resonance_content::resources::NativeBindings<Landmark>> {
+    let labels: BTreeMap<u16, String> =
+        serde_json::from_str(include_str!("world-location-labels.json"))?;
+    let mut result = BTreeMap::new();
+    for (world, (address, count)) in LOCATIONS.into_iter().enumerate() {
+        let mut names = BTreeMap::new();
+        for (index, row) in dol::slice(exe, address, count * 20)?
+            .chunks_exact(20)
+            .enumerate()
+            .skip(1)
+        {
+            if dol::u32(row, 0)? == u32::MAX || dol::u32(row, 4)? == u32::MAX {
+                break;
+            }
+            let id = (world * 256 + index) as u16;
+            let caption = labels
+                .get(&id)
+                .cloned()
+                .unwrap_or(text::string(exe, dol::u32(row, 16)?)?);
+            let name = resonance_content::menu_data::document::unique_name(&caption, &names);
+            names.insert(name.clone(), ());
+            result.insert(
+                u32::from(id),
+                resonance_content::overworld::landmarks::Key::new(format!(
+                    "world/locations/{}/{name}",
+                    ["sylvarant", "tethe-alla"][world]
+                ))?,
+            );
+        }
+    }
+    resonance_content::resources::NativeBindings::new(result)
+}
+
+fn native_locations(
+    exe: &[u8],
+    library: &Path,
+    extracted: &Path,
+    keys: &resonance_content::resources::NativeBindings<Landmark>,
+) -> Result<Locations> {
+    let shop_bindings = crate::authoring::read_json(library, "bindings/shops.jsonc")?;
+    let formations = crate::battle_formations::source_bindings(extracted)?;
+    let mut locations = BTreeMap::new();
+    for world in 0..2 {
         let address = dol::u32(dol::slice(exe, WORLD_TABLES + world as u32 * 4, 4)?, 0)?;
         ensure!(
             address == LOCATIONS[world].0,
@@ -91,7 +150,7 @@ fn native_locations(exe: &[u8]) -> Result<Landmarks> {
             } else {
                 0
             };
-            let mut shops = list(exe, shop_address)?.unwrap_or_default();
+            let mut shops = list(exe, shop_address, &shop_bindings)?.unwrap_or_default();
             let mut shop_variants = Vec::new();
             let variant = match id {
                 7 => Some((62, 500_000, 0x8035a190, 0x8035a194)),
@@ -100,11 +159,11 @@ fn native_locations(exe: &[u8]) -> Result<Landmarks> {
                 _ => None,
             };
             if let Some((global, at_least, before, after)) = variant {
-                shops = list(exe, before)?.context("missing before-stock list")?;
+                shops = list(exe, before, &shop_bindings)?.context("missing before-stock list")?;
                 shop_variants.push(ShopVariant {
                     global,
                     at_least,
-                    shops: list(exe, after)?.context("missing after-stock list")?,
+                    shops: list(exe, after, &shop_bindings)?.context("missing after-stock list")?,
                 });
             }
             let interaction = match row[14] & 0x7f {
@@ -115,41 +174,85 @@ fn native_locations(exe: &[u8]) -> Result<Landmarks> {
             };
             let marker = match row[15] {
                 0 => Marker::None,
-                id @ 1..=17 => Marker::Model(id),
+                id @ 1..=17 => Marker::Model(crate::world_markers::source_key(world, id)?),
                 0xfe => Marker::FieldPoint,
                 0xff => Marker::Unmodeled,
                 value => anyhow::bail!("unknown world marker {value}"),
             };
             let elevation = float(row, 8)?;
-            entries.push(Landmark {
+            locations.insert(
                 id,
-                name: name.clone(),
-                position: [x as f32, z as f32],
-                height: if elevation == 0. {
-                    None
-                } else if elevation == 0.01 {
-                    Some(0.)
-                } else {
-                    Some(elevation)
+                Landmark {
+                    world: World::try_from(world as u8)?,
+                    order: index as i32,
+                    name: name.clone(),
+                    position: [x as f32, z as f32],
+                    height: if elevation == 0. {
+                        None
+                    } else if elevation == 0.01 {
+                        Some(0.)
+                    } else {
+                        Some(elevation)
+                    },
+                    radius: dol::u16(row, 12)? as f32,
+                    interaction,
+                    marker,
+                    map_listed: row[14] & 0x80 != 0,
+                    visit_alias: matches!(id, 43 | 44)
+                        .then(|| keys.target(7).cloned())
+                        .transpose()?,
+                    shops,
+                    shop_variants,
+                    automatic: name.starts_with('*'),
+                    event: Some(
+                        resonance_content::overworld::landmarks::LocationEvent::Native {
+                            selector: u32::from(id),
+                        },
+                    ),
+                    portal_to: match id {
+                        15 => Some(World::TetheAlla),
+                        271 => Some(World::Sylvarant),
+                        _ => None,
+                    },
+                    battle: (id == 94)
+                        .then(|| -> Result<_> {
+                            Ok(resonance_content::overworld::landmarks::LocationBattle {
+                                formation: formations.target(96)?.clone(),
+                                arena: crate::battle_stages::source_key(5)?,
+                                reward: Some(crate::items::source_key(u32::from(
+                                    symphonia_constants::ItemId::SoulEater.raw(),
+                                ))?),
+                                flags: vec![
+                                    symphonia_constants::StoryFlag::SandWormSoulEaterRewardReceived
+                                        .raw(),
+                                    symphonia_constants::StoryFlag::SoulEaterDevilsArmObtained
+                                        .raw(),
+                                ],
+                            })
+                        })
+                        .transpose()?,
+                    airborne: match id {
+                        24 | 280 => {
+                            Some(resonance_content::overworld::landmarks::AirborneContact::Always)
+                        }
+                        304 => Some(
+                            resonance_content::overworld::landmarks::AirborneContact::Height {
+                                tolerance: 200.,
+                            },
+                        ),
+                        _ => None,
+                    },
+                    ship_camera_clearance: None,
+                    flight_floor: None,
+                    entry_overrides: Vec::new(),
+                    reward_item: None,
+                    required_character: None,
+                    guidepost: None,
                 },
-                radius: dol::u16(row, 12)? as f32,
-                interaction,
-                marker,
-                map_listed: row[14] & 0x80 != 0,
-                visit_alias: matches!(id, 43 | 44).then_some(7),
-                shops,
-                shop_variants,
-                automatic: name.starts_with('*'),
-                ship_camera_clearance: None,
-                flight_floor: None,
-                entry_overrides: Vec::new(),
-                reward_item: None,
-                required_character: None,
-                guidepost: None,
-            });
+            );
         }
     }
-    let mut result = Landmarks { worlds };
+    let mut result = locations;
     for row in dol::slice(exe, REWARDS, 22 * 4)?.chunks_exact(4) {
         let id = dol::u16(row, 0)?;
         if id == 0 {
@@ -158,7 +261,11 @@ fn native_locations(exe: &[u8]) -> Result<Landmarks> {
         ensure!(
             landmark(&mut result, id)?
                 .reward_item
-                .replace(dol::u16(row, 2)?)
+                .replace(crate::authoring::native_key(
+                    library,
+                    "bindings/items.jsonc",
+                    u32::from(dol::u16(row, 2)?)
+                )?)
                 .is_none(),
             "duplicate world reward"
         );
@@ -168,7 +275,11 @@ fn native_locations(exe: &[u8]) -> Result<Landmarks> {
         if id == 0 {
             break;
         }
-        let character = PartyCharacter::try_from(u8::try_from(dol::u16(row, 2)?)?)?;
+        let character = crate::authoring::native_key(
+            library,
+            "bindings/characters.jsonc",
+            u32::from(dol::u16(row, 2)?),
+        )?;
         ensure!(
             landmark(&mut result, id)?
                 .required_character
@@ -180,7 +291,7 @@ fn native_locations(exe: &[u8]) -> Result<Landmarks> {
     Ok(result)
 }
 
-fn controller_rules(landmarks: &mut Landmarks, rel: &Rel) -> Result<()> {
+fn controller_rules(landmarks: &mut Locations, rel: &Rel) -> Result<()> {
     landmark(landmarks, 266)?.ship_camera_clearance = Some(ShipCameraClearance {
         near_margin: rel_float(rel, 0x954)?,
         far_margin: rel_float(rel, 0xb8c)?,
@@ -271,27 +382,44 @@ fn controller_rules(landmarks: &mut Landmarks, rel: &Rel) -> Result<()> {
     Ok(())
 }
 
-fn convert(exe: &[u8], module: Vec<u8>) -> Result<Landmarks> {
-    let mut landmarks = native_locations(exe)?;
+fn convert(
+    exe: &[u8],
+    module: Vec<u8>,
+    library: &Path,
+    extracted: &Path,
+    keys: &resonance_content::resources::NativeBindings<Landmark>,
+) -> Result<Landmarks> {
+    let mut landmarks = native_locations(exe, library, extracted, keys)?;
     controller_rules(&mut landmarks, &Rel::read(module)?)?;
     let labels: BTreeMap<u16, String> =
         serde_json::from_str(include_str!("world-location-labels.json"))?;
-    for entry in landmarks.worlds.iter_mut().flatten() {
-        if let Some(name) = labels.get(&entry.id) {
+    for (id, entry) in &mut landmarks {
+        if let Some(name) = labels.get(id) {
             entry.name.clone_from(name);
         }
     }
-    landmarks.validate()?;
-    Ok(landmarks)
+    let catalogue = resonance_content::resources::Catalogue::new(
+        landmarks
+            .into_iter()
+            .map(|(id, entry)| Ok((keys.target(u32::from(id))?.clone(), entry)))
+            .collect::<Result<Vec<_>>>()?,
+    )?;
+    Landmarks::from_catalogue(&catalogue)
 }
 
-pub fn cook_world_landmarks(root: &Path, library: &Path) -> Result<()> {
-    let output = library.join("world/landmarks.json");
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let extracted = root.join("disc1");
-    let document = convert(
-        &fs::read(extracted.join("sys/main.dol"))?,
+    let exe = fs::read(extracted.join("sys/main.dol"))?;
+    let keys = source_bindings(&exe)?;
+    let locations = convert(
+        &exe,
         fs::read(extracted.join("files/US_r_Top2field.rel"))?,
+        library,
+        root,
+        &keys,
     )?;
-    crate::output::json(&output, &document)?;
-    Ok(())
+    for location in locations.worlds.into_iter().flatten() {
+        crate::output::resource(library, &location.key, &location.definition)?;
+    }
+    crate::output::json(&library.join("bindings/world-locations.jsonc"), &keys)
 }
