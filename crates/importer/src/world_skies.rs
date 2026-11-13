@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::overworld::document::Model;
 use std::{fs, path::Path};
 
-pub fn cook_world_skies(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let rel = Rel::read(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
     for (name, pointer) in [("normal", 0x2a56c), ("late", 0x2a570)] {
         let (section, offset) = rel.pointer(6, pointer)?;
@@ -15,7 +15,7 @@ pub fn cook_world_skies(root: &Path, library: &Path) -> Result<()> {
             .get(start..end)
             .context("sky texture catalogue exceeds model")?;
         ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "missing sky TPL");
-        let owner = format!("world/skies/{name}");
+        let owner = format!("world/models/skies/{name}");
         let mut files = Vec::<(String, Vec<u8>)>::new();
         let mut paths = Vec::new();
         let mut alpha = Vec::new();
@@ -31,13 +31,14 @@ pub fn cook_world_skies(root: &Path, library: &Path) -> Result<()> {
         files.push((mesh.clone(), glb));
         part.mesh = mesh;
         files.push((
-            format!("{owner}/model.json"),
-            resonance_asset_writer::json::encode(&Model { parts: vec![part] })?,
+            format!("{owner}/model.jsonc"),
+            resonance_asset_writer::json::encode(&Model {
+                parts: vec![part],
+                rider: None,
+                marker_presentation: Default::default(),
+            })?,
         ));
-        for (path, bytes) in files {
-            let output = library.join(path);
-            crate::output::write(&output, &bytes)?;
-        }
+        crate::output::write_files(library, files)?;
     }
     Ok(())
 }

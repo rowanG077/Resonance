@@ -1,4 +1,5 @@
 //! World-actor models from the single disc-1 common archive.
+use crate::output::{self, clip};
 use crate::{
     compression, dol,
     native_archive::{member, read_named},
@@ -6,9 +7,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    AppearanceTextures, CullFace, SceneClip,
+    AppearanceTextures,
     field::document::Model as CharacterModel,
-    library::Mappings,
     overworld::document::{self, Model},
 };
 use std::{collections::BTreeMap, fs, path::Path};
@@ -37,15 +37,11 @@ const OWNERS: [(usize, WorldActorId); 20] = [
     (19, WorldActorId::WorldPortal),
 ];
 
-fn clip(path: String, slot: u16) -> SceneClip {
-    SceneClip {
-        motion: path,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: None,
-        pose_chains: Vec::new(),
-    }
+fn source_key(original: u16) -> Result<document::ModelKey> {
+    let name = WorldActorId::try_from(original)?
+        .resource_name()
+        .context("unnamed native world actor")?;
+    document::ModelKey::new(format!("world/models/actors/{name}"))
 }
 
 pub fn cook_world_actors_common(root: &Path, library: &Path) -> Result<()> {
@@ -69,7 +65,7 @@ pub fn cook_world_actors_common(root: &Path, library: &Path) -> Result<()> {
         );
         let tpl = world_texture::model_palette(resource)?;
         let count = dol::u32(tpl, 4)? as usize;
-        let base = format!("world/actors/{name}");
+        let base = format!("world/models/actors/{name}");
         let mut paths = Vec::new();
         let mut alpha = Vec::new();
         for index in 0..count {
@@ -97,12 +93,7 @@ pub fn cook_world_actors_common(root: &Path, library: &Path) -> Result<()> {
             part.mesh = mesh.clone();
             if index == 1 {
                 part.resource = 1;
-                part.outline_color = Some([0, 0, 0, 127]);
-                for material in &mut part.materials {
-                    material.cull = CullFace::Front;
-                    material.blend = true;
-                    material.draw_order += 65536;
-                }
+                world_gpl::outline(&mut part, 65536);
             } else {
                 let costume = resource.get(0x0f).and_then(|value| value.checked_sub(1));
                 part.appearance = Some(AppearanceTextures {
@@ -142,40 +133,40 @@ pub fn cook_world_actors_common(root: &Path, library: &Path) -> Result<()> {
             let path = format!("{base}/animations/motion-{index}.glb");
             files.insert(path.clone(), world_motion::encode(motion, &glbs[0])?);
             for part in &mut parts {
-                part.clips.push(clip(path.clone(), index as u16));
+                part.clips.push(clip(path.clone(), index as u16, None));
             }
         }
         if slot == 4 {
             member(package, 9, 19)?.context("missing ship motion alias")?;
             parts[0]
                 .clips
-                .push(clip(format!("{base}/animations/motion-1.glb"), 2));
+                .push(clip(format!("{base}/animations/motion-1.glb"), 2, None));
         }
         if matches!(slot, 5 | 6) {
             let motion = member(package, 2, 19)?.context("missing world actor idle motion")?;
             let path = format!("{base}/animations/idle.glb");
             files.insert(path.clone(), world_motion::encode(motion, &glbs[0])?);
-            parts[0].clips.push(clip(path, 0));
+            parts[0].clips.push(clip(path, 0, None));
         }
         files.insert(
-            format!("{base}/model.json"),
-            resonance_asset_writer::json::encode(&Model { parts })?,
+            format!("{base}/model.jsonc"),
+            resonance_asset_writer::json::encode(&Model {
+                parts,
+                rider: None,
+                marker_presentation: Default::default(),
+            })?,
         );
     }
     files.insert(
-        document::ACTORS.into(),
-        resonance_asset_writer::json::encode(&Mappings::new(
+        "bindings/world-actors.jsonc".into(),
+        resonance_asset_writer::json::encode(&resonance_content::resources::NativeBindings::new(
             WorldActorId::ALL
                 .into_iter()
-                .map(|id| (u32::from(id.raw()), id.resource_name().unwrap().to_owned()))
-                .collect(),
+                .map(|id| Ok((u32::from(id.raw()), source_key(id.raw())?)))
+                .collect::<Result<Vec<_>>>()?,
         )?)?,
     );
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    output::write_files(library, files)
 }
 
 /// Party bodies and ordinary motions belong to the shared character owner.
@@ -189,12 +180,11 @@ pub fn cook_world_actors_party(root: &Path, library: &Path) -> Result<()> {
     for (index, id) in (1_u16..=9).enumerate() {
         let actor = WorldActorId::try_from(id)?;
         let name = actor.resource_name().context("unnamed party world actor")?;
-        let base = format!("world/actors/{name}");
-        let character = format!("meshes/characters/{name}");
-        let model: CharacterModel = serde_json::from_slice(
-            &fs::read(library.join(format!("{character}/model.json")))
-                .with_context(|| format!("missing shared character model {name}"))?,
-        )?;
+        let base = format!("world/models/actors/{name}");
+        let character = format!("models/field/characters/{name}");
+        let model: CharacterModel =
+            crate::authoring::read_json(library, &format!("{character}/model.jsonc"))
+                .with_context(|| format!("missing shared character model {name}"))?;
         ensure!(
             !model.parts.is_empty(),
             "empty shared character model {name}"
@@ -245,6 +235,7 @@ pub fn cook_world_actors_party(root: &Path, library: &Path) -> Result<()> {
                 part.clips.push(clip(
                     format!("{base}/animations/motion-{}.glb", slot + 4),
                     (slot + 4) as u16,
+                    None,
                 ));
             }
         }
@@ -257,13 +248,13 @@ pub fn cook_world_actors_party(root: &Path, library: &Path) -> Result<()> {
             );
         }
         files.insert(
-            format!("{base}/model.json"),
-            resonance_asset_writer::json::encode(&Model { parts })?,
+            format!("{base}/model.jsonc"),
+            resonance_asset_writer::json::encode(&Model {
+                parts,
+                rider: Some(source_key(id + 203)?),
+                marker_presentation: Default::default(),
+            })?,
         );
     }
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    output::write_files(library, files)
 }
