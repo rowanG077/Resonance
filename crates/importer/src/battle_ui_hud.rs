@@ -3,6 +3,7 @@ mod atlas;
 use crate::{dol, native_archive, rel::Rel};
 use anyhow::{Context, Result, ensure};
 use atlas::{Atlas, Sheet};
+use resonance_content::characters::NATIVE_PARTY_NAMES;
 use resonance_content::{
     battle_ui::{
         Art, ComboArt, CommandArt, CommandMotion, DamageNumbers, FeedbackArt, HudRegions,
@@ -11,7 +12,6 @@ use resonance_content::{
     font::UiTexture,
 };
 use std::{fs, path::Path};
-use symphonia_constants::PartyCharacterId;
 
 fn hud_tpl(disc: &Path) -> Result<Vec<u8>> {
     let usual = fs::read(disc.join("files/BTL/BTLusual.dat"))?;
@@ -179,7 +179,7 @@ fn convert(disc: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         array(|index| array(|axis| half(&module, 0x4280 + index * 4 + axis * 2)))?;
     let regions = HudRegions::new(icon_origins);
     let portraits = std::array::from_fn(|index| {
-        let name = PartyCharacterId::RESOURCE_NAMES[index];
+        let name = NATIVE_PARTY_NAMES[index];
         Some(UiTexture {
             path: format!("ui/battle/portraits/{name}.ktx2"),
             width: 64,
@@ -187,7 +187,7 @@ fn convert(disc: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         })
     });
     let mut art = Art::<String> {
-        font: "fonts/battle.json".into(),
+        font: "fonts/battle/font.jsonc".into(),
         portraits,
         meters: MeterColors {
             bars: array(|side| array(|corner| color(&module, 0x4190 + side * 16 + corner * 4)))?,
@@ -269,18 +269,14 @@ fn convert(disc: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         ),
         (art.commands.texture.path.clone(), commands),
         (
-            "ui/battle/battle.json".into(),
+            "ui/battle/battle.jsonc".into(),
             resonance_asset_writer::json::encode(&art)?,
         ),
     ])
 }
 
 /// Cook battle HUD data and artwork. Fonts and character portraits have their own owners.
-pub fn cook_battle_ui_hud(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let files = convert(&root.join("disc1"))?;
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    crate::output::write_files(library, files)
 }

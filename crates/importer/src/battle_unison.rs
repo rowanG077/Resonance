@@ -1,17 +1,19 @@
 //! Native Unison rows directly into one named, editable battle document.
-use crate::{dol, rel::Rel, text};
+use crate::{dol, output, rel::Rel, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_action::{ActionHit, ActionPose, ContactAttachments, HitElement, MeleeContact, Power},
     battle_normal::Event,
     battle_projectile::{DamageKind, HitShape},
     battle_rules::Unison,
-    battle_unison::{Catalogue, Combination, Host, Opener, Placement, Prelude},
+    battle_unison::{
+        Host, NativeCatalogue as Catalogue, NativeCombination as Combination,
+        NativePlacement as Placement, Opener, Prelude,
+    },
     battle_voice::Sound,
-    library::Mappings,
 };
 use std::{collections::BTreeMap, fs, path::Path};
-use symphonia_constants::PartyCharacterId;
+use symphonia_constants::{BattleSequenceId, PartyCharacterId, UnisonRecipeId};
 
 fn float(bytes: &[u8], at: usize) -> Result<f32> {
     let value = f32::from_bits(dol::u32(bytes, at)?);
@@ -209,64 +211,8 @@ fn openers(module: &Rel) -> Result<Vec<Opener>> {
     Ok(openers)
 }
 
-fn action_names() -> Result<(Mappings, Mappings)> {
-    let physical: BTreeMap<u16, String> =
-        serde_json::from_str(include_str!("technique-names.json"))?;
-    let techniques = Mappings::new(
-        physical
-            .iter()
-            .map(|(&id, name)| (u32::from(id), name.clone()))
-            .collect(),
-    )?;
-    // The Unison action ID space reuses the same names as the technique table.
-    // Sparse numeric ranges translate between the two native ID spaces.
-    const RANGES: &[(u16, u16, i16)] = &[
-        (1, 42, 0),
-        (43, 44, 180),
-        (45, 55, 0),
-        (62, 73, 63),
-        (77, 78, 63),
-        (80, 80, 63),
-        (81, 127, 64),
-        (131, 137, 64),
-        (138, 139, -95),
-        (140, 140, 88),
-        (200, 262, -138),
-        (263, 263, -41),
-        (264, 266, -39),
-        (267, 272, -211),
-        (273, 275, -81),
-        (276, 277, -139),
-        (278, 281, -32),
-        (282, 282, -143),
-        (283, 283, -33),
-        (284, 286, -49),
-        (287, 289, -48),
-        (290, 290, -52),
-        (291, 291, -49),
-        (292, 292, -48),
-        (293, 293, -50),
-        (295, 295, -153),
-        (296, 296, -45),
-    ];
-    let mut groups = BTreeMap::new();
-    for &(first, last, shift) in RANGES {
-        for id in first..=last {
-            let physical_id = u16::try_from(i32::from(id) + i32::from(shift))?;
-            groups.insert(
-                u32::from(id),
-                physical
-                    .get(&physical_id)
-                    .with_context(|| format!("missing technique name {physical_id}"))?
-                    .clone(),
-            );
-        }
-    }
-    Ok((techniques, Mappings::new(groups)?))
-}
-
 fn combinations(exe: &[u8]) -> Result<Vec<Combination>> {
-    let table = dol::slice(exe, 0x802086c8, 19 * 64)?;
+    let table = dol::slice(exe, 0x802086c8, UnisonRecipeId::ALL.len() * 64)?;
     table
         .chunks_exact(64)
         .enumerate()
@@ -291,10 +237,19 @@ fn combinations(exe: &[u8]) -> Result<Vec<Combination>> {
                         .collect::<Result<Vec<_>>>()?,
                 );
             }
+            let recipe = UnisonRecipeId::try_from(u8::try_from(index + 1)?)?;
+            let scene = BattleSequenceId::try_from(dol::u16(row, 4)?)?;
+            ensure!(
+                matches!(
+                    recipe,
+                    UnisonRecipeId::MirageThrust | UnisonRecipeId::PowerThrust
+                ) == (scene == BattleSequenceId::MirageThrustAndPowerThrust),
+                "unexpected Unison sequence {scene} for {recipe}"
+            );
             Ok(Combination {
-                id: (index + 1) as u8,
+                id: recipe.raw(),
                 name: text::string(exe, dol::u32(row, 0)?)?,
-                native_id: dol::u16(row, 4)?,
+                native_id: scene.raw(),
                 participants: participants as u8,
                 recipes,
                 duration: dol::u16(row, 0x38)?,
@@ -304,35 +259,14 @@ fn combinations(exe: &[u8]) -> Result<Vec<Combination>> {
         .collect()
 }
 
-fn scene_name(combination: &Combination) -> String {
-    let slug = if combination.native_id == 303 {
-        "mirage-thrust-and-power-thrust".into()
-    } else {
-        combination
-            .name
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>()
-            .split('-')
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("-")
-    };
-    format!("{slug}-{:04}", combination.native_id)
-}
-
-fn convert(root: &Path) -> Result<Unison> {
+fn convert(root: &Path) -> Result<Catalogue> {
     let disc = root.join("disc1");
     let exe = fs::read(disc.join("sys/main.dol"))?;
     let module = Rel::read(fs::read(disc.join("files/US_r_Top2Btl.rel"))?)?;
-    let placements = dol::slice(&exe, 0x80202f90, 253 * 88)?
-        .chunks_exact(88)
-        .enumerate()
-        .skip(1)
+    let placements = crate::techniques::technique_rows(&exe)?
         .map(|(id, row)| {
             Ok((
-                id as u16,
+                id,
                 Placement {
                     native_id: dol::u16(row, 0)?,
                     altitude: dol::u32(row, 0x48)?,
@@ -345,13 +279,7 @@ fn convert(root: &Path) -> Result<Unison> {
     let voices: [Option<Sound>; 9] = (0..9)
         .map(|index| {
             let encoded = dol::u16(module.slice(4, 0xefc + index * 2, 2)?, 0)?;
-            Ok(match encoded {
-                0 => None,
-                value if value & 0x8000 != 0 => Some(Sound::Stream(value & 0x7fff)),
-                value => Some(Sound::Cue(
-                    value.checked_add(501).context("Unison cue overflow")?,
-                )),
-            })
+            Ok(crate::battle_audio::voice(encoded))
         })
         .collect::<Result<Vec<_>>>()?
         .try_into()
@@ -364,49 +292,124 @@ fn convert(root: &Path) -> Result<Unison> {
         placements,
     };
     catalogue.validate()?;
-    let (techniques, groups) = action_names()?;
-    let characters = Mappings::new(
-        PartyCharacterId::RESOURCE_NAMES
-            .iter()
-            .enumerate()
-            .map(|(index, name)| ((index + 1) as u32, (*name).to_owned()))
-            .collect(),
-    )?;
-    let scenes = Mappings::new(
-        catalogue
-            .combinations
-            .iter()
-            .map(|row| (u32::from(row.native_id), scene_name(row)))
-            .collect(),
-    )?;
-    let openers = Mappings::new(
-        (1..=9)
-            .map(|id| {
-                (
-                    id,
-                    match id {
-                        3 => "genis-strike",
-                        4 => "raine-strike",
-                        _ => "weapon-strike",
-                    }
-                    .into(),
-                )
-            })
-            .collect(),
-    )?;
-    Unison::from_catalogue(
-        &catalogue,
-        &techniques,
-        &characters,
-        &scenes,
-        groups,
-        &openers,
-    )
+    Ok(catalogue)
 }
 
-pub fn cook_battle_unison(root: &Path, library: &Path) -> Result<()> {
-    let document = convert(root)?;
-    let output = library.join("battle/unison.json");
-    crate::output::json(&output, &document)?;
-    Ok(())
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    let root = destination.extraction()?;
+    use resonance_content::{
+        action,
+        battle_rules::{UnisonMember, unison},
+        resources::NativeBindings,
+    };
+    let native = convert(root)?;
+    // Placements are ordered by technique row. The first occurrence is
+    // the canonical arte for all aliases of the same execution selector.
+    let mut groups = BTreeMap::new();
+    for (&id, placement) in &native.placements {
+        groups.entry(u32::from(placement.native_id)).or_insert(id);
+    }
+    let arte = crate::techniques::source_key;
+    let matching = NativeBindings::new(
+        groups
+            .into_iter()
+            .map(|(selector, id)| Ok((selector, arte(id.into())?)))
+            .collect::<Result<Vec<_>>>()?,
+    )?;
+    let audio = crate::battle_audio::sound_keys(destination.path())?;
+    let mut files = Vec::new();
+    let mut members = BTreeMap::new();
+    let mut native_openers = BTreeMap::new();
+    for (index, opener) in native.openers.into_iter().enumerate() {
+        let original = PartyCharacterId::ALL[index];
+        let owner = crate::characters::source_key(index as u32 + 1)?;
+        let key = action::Key::new(format!(
+            "battle/artes/unison-openers/{}",
+            original.resource_name().context("unnamed native opener")?
+        ))?;
+        files.push(output::resource_file(
+            &key,
+            &action::Definition {
+                motions: BTreeMap::new(),
+                execution: action::Execution::NativeUnisonOpener {
+                    original_character: original,
+                },
+            },
+        )?);
+        let voice = native.voices[index].map(&audio).transpose()?;
+        members.insert(
+            owner,
+            UnisonMember {
+                opener: key,
+                contact_ticks: opener.contact_ticks,
+                voice,
+            },
+        );
+        native_openers.insert(original, opener);
+    }
+    let placements = native
+        .placements
+        .into_iter()
+        .map(|(id, row)| {
+            Ok((
+                arte(id.into())?,
+                unison::Placement {
+                    matches: matching.target(row.native_id.into())?.clone(),
+                    altitude: row.altitude,
+                    distance: row.distance,
+                    duration: row.duration,
+                },
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let combinations = native
+        .combinations
+        .into_iter()
+        .map(|row| {
+            let name = BattleSequenceId::try_from(row.native_id)?
+                .resource_name()
+                .context("unnamed Unison scene")?;
+            Ok(unison::Combination {
+                name: row.name,
+                scene: resonance_content::battle_scene::document::Key::new(format!(
+                    "battle/scenes/{name}"
+                ))?,
+                recipes: row
+                    .recipes
+                    .into_iter()
+                    .map(|recipe| {
+                        recipe
+                            .into_iter()
+                            .map(|id| matching.target(id.into()).cloned())
+                            .collect::<Result<_>>()
+                    })
+                    .collect::<Result<_>>()?,
+                participants: row.participants,
+                duration: row.duration,
+                camera_pitch: row.camera_pitch,
+                native: Some(unison::NativeFamily {
+                    scene: row.native_id,
+                    recipe: row.id,
+                }),
+            })
+        })
+        .collect::<Result<_>>()?;
+    let document = Unison {
+        host: native.host,
+        members,
+        placements,
+        combinations,
+    };
+    output::Publication {
+        scopes: vec![output::Scope::Tree("battle/artes/unison-openers")],
+        files,
+    }
+    .write(
+        destination,
+        [
+            output::json_file(unison::OPENERS, &native_openers)?,
+            output::json_file(unison::MATCHING, &matching)?,
+            output::json_file(resonance_content::battle_unison::PATH, &document)?,
+        ],
+    )
 }
