@@ -1,6 +1,6 @@
 //! Shared bitmap text layout for menus and host overlays.
 use anyhow::{Context, Result};
-use resonance_content::font::BitmapFont;
+use resonance_content::font::{BitmapFont, uses_proportional_advance};
 
 pub(super) const LINE_SPACING: f32 = 2.;
 
@@ -20,9 +20,7 @@ fn advance(font: &BitmapFont, character: char, width: f32, spacing: Spacing) -> 
         .glyphs
         .get(&character)
         .with_context(|| format!("uncooked menu glyph {character:?}"))?;
-    // Full-width characters occupy one cell; Latin and half-width kana use
-    // the font's proportional advances.
-    Ok(if resonance_content::font::is_single_byte(character) {
+    Ok(if uses_proportional_advance(character) {
         (glyph.advance as f32 * width / 24.).trunc()
     } else {
         width
@@ -30,7 +28,13 @@ fn advance(font: &BitmapFont, character: char, width: f32, spacing: Spacing) -> 
 }
 
 pub(super) fn width(font: &BitmapFont, text: &str, width: f32, spacing: Spacing) -> Result<f32> {
-    text.chars().map(|c| advance(font, c, width, spacing)).sum()
+    text.split('\n').try_fold(0_f32, |widest, line| {
+        let measured = line
+            .chars()
+            .map(|c| advance(font, c, width, spacing))
+            .sum::<Result<f32>>()?;
+        Ok(widest.max(measured))
+    })
 }
 
 pub(super) fn draw(
@@ -65,7 +69,7 @@ mod tests {
 
     #[test]
     fn measurement_and_drawing_share_proportional_and_full_width_spacing() -> Result<()> {
-        let font = BitmapFont {
+        let mut font = BitmapFont {
             texture: String::new(),
             width: 24,
             height: 24,
@@ -83,8 +87,8 @@ mod tests {
                 })
                 .collect(),
         };
-        assert_eq!(width(&font, "A 界ｱ", 18., Spacing::Menu)?, 40.);
-        assert_eq!(width(&font, "A 界ｱ", 18., Spacing::Font)?, 43.);
+        assert_eq!(width(&font, "A 界ｱ\nA", 18., Spacing::Menu)?, 40.);
+        assert_eq!(width(&font, "A\nA 界ｱ", 18., Spacing::Font)?, 43.);
         let mut quads = Vec::new();
         draw(
             &font,
@@ -121,6 +125,33 @@ mod tests {
                 [48., 20., 66., 44.],
             ]
         );
+        // A saved name may contain a character from another keyboard. Keep
+        // its cell even on a font without a visible replacement glyph.
+        let saved = "AЏ界";
+        assert!(width(&font, saved, 18., Spacing::Menu).is_err());
+        assert_eq!(font.player_text(saved), "A 界");
+        font.glyphs.insert(
+            '?',
+            Glyph {
+                rect: [1, 0, 8, 24],
+                advance: 8,
+            },
+        );
+        let shown = font.player_text(saved);
+        assert_eq!(shown, "A?界");
+        assert_eq!(width(&font, &shown, 18., Spacing::Menu)?, 32.);
+        quads.clear();
+        draw(
+            &font,
+            &shown,
+            [0.; 2],
+            [18., 24.],
+            Spacing::Menu,
+            |rect, _| quads.push(rect),
+        )?;
+        assert_eq!(quads[2][0], 14.);
+        font.glyphs.insert('Џ', font.glyphs[&'A'].clone());
+        assert_eq!(font.player_text(saved), saved);
         Ok(())
     }
 }
