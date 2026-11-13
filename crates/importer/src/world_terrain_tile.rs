@@ -1,18 +1,13 @@
 //! One native terrain package directly into its final tile files.
 use crate::{dol, world_gpl, world_terrain_collision, world_texture};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use resonance_content::overworld::document::Terrain;
 use std::{
     fs,
     path::{Component, Path},
 };
 
-pub fn cook_world_terrain_tile(
-    source: &Path,
-    library: &Path,
-    owner: &str,
-    alternate: bool,
-) -> Result<()> {
+pub fn cook(source: &Path, library: &Path, owner: &str, alternate: bool) -> Result<()> {
     ensure!(
         !owner.is_empty()
             && Path::new(owner)
@@ -21,27 +16,14 @@ pub fn cook_world_terrain_tile(
         "terrain owner must be a relative library path"
     );
     let tile = fs::read(source)?;
-    let mut base_textures = Vec::new();
     if alternate {
-        let filename = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("alternate terrain source has no filename")?;
-        let stem = filename
-            .strip_suffix("a.dat")
-            .context("alternate terrain source must end in a.dat")?;
-        let base = fs::read(source.with_file_name(format!("{stem}.dat")))?;
-        let mut part = 0;
-        for layer in [0, 2] {
-            if dol::u32(&base, 4 + layer * 4)? == 0 {
-                continue;
-            }
-            for index in 0..world_texture::texture_count(&base, layer)? {
-                let path = format!("{owner}/part-{part}-texture-{index}.ktx2");
-                base_textures.push((path, world_texture::texture(&base, layer, index)?.0));
-            }
-            part += 1;
-        }
+        ensure!(
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("a.dat")),
+            "alternate terrain source must end in a.dat"
+        );
     }
     let prefix = if alternate { "alternate-" } else { "" };
     let mut files = Vec::<(String, Vec<u8>)>::new();
@@ -60,16 +42,7 @@ pub fn cook_world_terrain_tile(
         let mut alpha = Vec::new();
         for texture in 0..world_texture::texture_count(&tile, layer)? {
             let (bytes, transparent) = world_texture::texture(&tile, layer, texture)?;
-            let path = if let Some((path, _)) = base_textures
-                .iter()
-                .find(|(_, original)| original == &bytes)
-            {
-                ensure!(
-                    library.join(path).exists(),
-                    "missing base terrain texture {path}"
-                );
-                path.clone()
-            } else if let Some((path, _)) = files
+            let path = if let Some((path, _)) = files
                 .iter()
                 .find(|(path, original)| path.ends_with(".ktx2") && original == &bytes)
             {
@@ -89,17 +62,13 @@ pub fn cook_world_terrain_tile(
         parts.push(part);
     }
     let document = if alternate {
-        "alternate.json"
+        "alternate.jsonc"
     } else {
-        "terrain.json"
+        "terrain.jsonc"
     };
     files.push((
         format!("{owner}/{document}"),
         resonance_asset_writer::json::encode(&Terrain { collision, parts })?,
     ));
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    crate::output::write_files(library, files)
 }

@@ -1,18 +1,11 @@
 //! Native world tile declarations directly into the two continent directories.
 use crate::{rel::Rel, world_terrain_tile};
 use anyhow::{Result, ensure};
-use resonance_content::{
-    library::Mappings,
-    overworld::{
-        TILE_COLUMNS, TILE_ROWS,
-        document::{Continent, Tile},
-    },
+use resonance_content::overworld::{
+    TILE_COLUMNS, TILE_ROWS,
+    document::{Continent, Tile},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeSet, fs, path::Path};
 
 const AXIS: usize = 0x2a574;
 const TEMPLATES: [usize; 4] = [0x994, 0x9a4, 0x9b8, 0x9cc];
@@ -88,8 +81,10 @@ fn convert(rel: &Rel, sources: &BTreeSet<String>) -> Result<([Continent; 2], Vec
                 continent.terrain.push(Tile {
                     column: column as u8,
                     row: row as u8,
-                    base: format!("{root}/terrain.json"),
-                    alternate: alternate.as_ref().map(|_| format!("{root}/alternate.json")),
+                    base: format!("{root}/terrain.jsonc"),
+                    alternate: alternate
+                        .as_ref()
+                        .map(|_| format!("{root}/alternate.jsonc")),
                 });
                 tiles.push(SourceTile {
                     owner: root,
@@ -98,7 +93,7 @@ fn convert(rel: &Rel, sources: &BTreeSet<String>) -> Result<([Continent; 2], Vec
                 });
             }
         }
-        continent.validate(&format!("world/{}/world.json", NAMES[world]))?;
+        continent.validate(&format!("world/{}/continent.jsonc", NAMES[world]))?;
     }
     Ok((continents, tiles))
 }
@@ -119,47 +114,27 @@ fn declarations(root: &Path) -> Result<([Continent; 2], Vec<SourceTile>)> {
     convert(&rel, &sources)
 }
 
-fn write_directory(library: &Path, [first, second]: [Continent; 2]) -> Result<()> {
-    let paths = [
-        library.join("world/mappings.json"),
-        library.join("world/sylvarant/world.json"),
-        library.join("world/tethe-alla/world.json"),
-    ];
-    let mappings = Mappings::new(BTreeMap::from([
-        (0, NAMES[0].to_owned()),
-        (1, NAMES[1].to_owned()),
-    ]))?;
-    for (path, bytes) in [
-        (&paths[0], resonance_asset_writer::json::encode(&mappings)?),
-        (&paths[1], resonance_asset_writer::json::encode(&first)?),
-        (&paths[2], resonance_asset_writer::json::encode(&second)?),
-    ] {
-        crate::output::write(&path, &bytes)?;
+fn write_directory(library: &Path, continents: [Continent; 2]) -> Result<()> {
+    for (name, continent) in NAMES.into_iter().zip(continents) {
+        crate::output::json(
+            &library.join(format!("world/{name}/continent.jsonc")),
+            &continent,
+        )?;
     }
     Ok(())
 }
 
-pub fn cook_world_terrain_directory(root: &Path, library: &Path) -> Result<()> {
+pub fn cook_directory(root: &Path, library: &Path) -> Result<()> {
     write_directory(library, declarations(root)?.0)
 }
 
-pub fn cook_world_terrain(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let (continents, tiles) = declarations(root)?;
     let sources = root.join("disc1/files/FIELD");
     crate::parallel::for_each(&tiles, |_, tile| {
-        world_terrain_tile::cook_world_terrain_tile(
-            &sources.join(&tile.base),
-            library,
-            &tile.owner,
-            false,
-        )?;
+        world_terrain_tile::cook(&sources.join(&tile.base), library, &tile.owner, false)?;
         if let Some(alternate) = &tile.alternate {
-            world_terrain_tile::cook_world_terrain_tile(
-                &sources.join(alternate),
-                library,
-                &tile.owner,
-                true,
-            )?;
+            world_terrain_tile::cook(&sources.join(alternate), library, &tile.owner, true)?;
         }
         Ok(())
     })?;
