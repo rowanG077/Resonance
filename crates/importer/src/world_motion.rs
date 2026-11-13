@@ -6,6 +6,15 @@ use resonance_content::animation::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Native actor packages may store a motion directly or in a compressed entry.
+pub(crate) fn expand(native: &[u8]) -> Result<Vec<u8>> {
+    if dol::u32(native, 0)? == 0x007b_7960 {
+        Ok(native.to_vec())
+    } else {
+        crate::compression::decode(native)
+    }
+}
+
 fn float(bytes: &[u8], at: usize) -> Result<f32> {
     Ok(f32::from_bits(dol::u32(bytes, at)?))
 }
@@ -23,7 +32,6 @@ fn values<const N: usize>(bytes: &[u8], at: usize, width: usize, scale: f32) -> 
     Ok(output)
 }
 
-#[derive(PartialEq)]
 struct Curve<const N: usize> {
     value: Vec<[f32; N]>,
     incoming: Vec<[f32; N]>,
@@ -80,7 +88,6 @@ fn curve<const N: usize>(
     Ok(result)
 }
 
-#[derive(PartialEq)]
 struct SourceTrack {
     node: u16,
     duration: f32,
@@ -90,140 +97,144 @@ struct SourceTrack {
     translation: Option<Curve<3>>,
 }
 
-pub(crate) fn same_source(a: &[u8], b: &[u8]) -> Result<bool> {
-    if dol::u16(a, 12)? != dol::u16(b, 12)? || dol::u32(a, 36)? != dol::u32(b, 36)? {
-        return Ok(false);
-    }
-    let count = usize::from(dol::u16(a, 12)?);
-    Ok(source(a)? == source(b)?
-        && source_names(a, count).unwrap_or_default() == source_names(b, count).unwrap_or_default())
+/// Native curves and their source labels shared by the outputs for one motion.
+pub(crate) struct Decoded<'a> {
+    bytes: &'a [u8],
+    duration: f32,
+    tracks: Vec<SourceTrack>,
 }
 
-fn source(bytes: &[u8]) -> Result<(f32, Vec<SourceTrack>)> {
-    let track_count = usize::from(dol::u16(bytes, 12)?);
-    ensure!(
-        dol::u32(bytes, 0)? == 0x007b_7960
-            && dol::u32(bytes, 4)? == 24
-            && dol::u16(bytes, 10)? == 1
-            && (1..=512).contains(&track_count),
-        "unsupported world actor animation header: magic={:#x}, header={}, kind={}, tracks={track_count}",
-        dol::u32(bytes, 0)?,
-        dol::u32(bytes, 4)?,
-        dol::u16(bytes, 10)?
-    );
-    ensure!(
-        dol::u32(bytes, 28)? == 36
-            && usize::from(dol::u16(bytes, 32)?) == track_count
-            && dol::u16(bytes, 34)? == 0,
-        "unsupported world portal animation descriptor"
-    );
-    let mut tracks = Vec::new();
-    let mut duration = 0_f32;
-    for index in 0..track_count {
-        let at = 36 + index * 16;
-        let count = usize::from(dol::u16(bytes, at + 8)?);
-        let table = dol::u32(bytes, at + 4)? as usize;
-        let format = *bytes.get(at + 12).context("missing portal track format")?;
-        let flags = bytes[at + 13];
-        let period = float(bytes, at)?;
-        duration = duration.max(period);
-        let mode = bytes[at + 14];
-        let has_rotation = flags & 8 != 0;
-        let rotation_mode = mode >> 4;
-        let scale_mode = (mode >> 2) & 3;
-        let translation_mode = mode & 3;
+impl<'a> Decoded<'a> {
+    pub(crate) fn read(bytes: &'a [u8]) -> Result<Self> {
+        let track_count = usize::from(dol::u16(bytes, 12)?);
         ensure!(
-            period > 0.
-                && count >= 1
-                && (if has_rotation {
-                    matches!(rotation_mode, 0 | 4 | 5 | 6)
-                } else {
-                    rotation_mode == 0
+            dol::u32(bytes, 0)? == 0x007b_7960
+                && dol::u32(bytes, 4)? == 24
+                && dol::u16(bytes, 10)? == 1
+                && (1..=512).contains(&track_count),
+            "unsupported world actor animation header: magic={:#x}, header={}, kind={}, tracks={track_count}",
+            dol::u32(bytes, 0)?,
+            dol::u32(bytes, 4)?,
+            dol::u16(bytes, 10)?
+        );
+        ensure!(
+            dol::u32(bytes, 28)? == 36
+                && usize::from(dol::u16(bytes, 32)?) == track_count
+                && dol::u16(bytes, 34)? == 0,
+            "unsupported world portal animation descriptor"
+        );
+        let mut tracks = Vec::new();
+        let mut duration = 0_f32;
+        for index in 0..track_count {
+            let at = 36 + index * 16;
+            let count = usize::from(dol::u16(bytes, at + 8)?);
+            let table = dol::u32(bytes, at + 4)? as usize;
+            let format = *bytes.get(at + 12).context("missing portal track format")?;
+            let flags = bytes[at + 13];
+            let period = float(bytes, at)?;
+            duration = duration.max(period);
+            let mode = bytes[at + 14];
+            let has_rotation = flags & 8 != 0;
+            let rotation_mode = mode >> 4;
+            let scale_mode = (mode >> 2) & 3;
+            let translation_mode = mode & 3;
+            ensure!(
+                period > 0.
+                    && count >= 1
+                    && (if has_rotation {
+                        matches!(rotation_mode, 0 | 4 | 5 | 6)
+                    } else {
+                        rotation_mode == 0
+                    })
+                    && bytes[at + 15] == 1
+                    && flags & !0x0b == 0
+                    && flags & 0x0b != 0
+                    && matches!(format >> 4, 3 | 4),
+                "unsupported world actor animation track {index}"
+            );
+            let width = if format >> 4 == 4 { 4 } else { 2 };
+            let scale = if width == 4 {
+                1.
+            } else {
+                2_f32.powi(-i32::from(format & 15))
+            };
+            let keys = (0..count).map(|key| table + key * 12).collect::<Vec<_>>();
+            let times = keys
+                .iter()
+                .map(|&key| float(bytes, key))
+                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                times.first() == Some(&0.)
+                    && times.last().is_some_and(|&last| last <= period)
+                    && times.windows(2).all(|pair| pair[0] <= pair[1]),
+                "invalid world portal animation key times"
+            );
+            let scale_curve = (flags & 2 != 0)
+                .then(|| {
+                    curve(
+                        bytes,
+                        &keys,
+                        0,
+                        0,
+                        width,
+                        scale,
+                        scale_mode,
+                        scale_mode >= 2,
+                        scale_mode == 3,
+                    )
                 })
-                && bytes[at + 15] == 1
-                && flags & !0x0b == 0
-                && flags & 0x0b != 0
-                && matches!(format >> 4, 3 | 4),
-            "unsupported world actor animation track {index}"
-        );
-        let width = if format >> 4 == 4 { 4 } else { 2 };
-        let scale = if width == 4 {
-            1.
-        } else {
-            2_f32.powi(-i32::from(format & 15))
-        };
-        let keys = (0..count).map(|key| table + key * 12).collect::<Vec<_>>();
-        let times = keys
-            .iter()
-            .map(|&key| float(bytes, key))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            times.first() == Some(&0.)
-                && times.last().is_some_and(|&last| last <= period)
-                && times.windows(2).all(|pair| pair[0] <= pair[1]),
-            "invalid world portal animation key times"
-        );
-        let scale_curve = (flags & 2 != 0)
-            .then(|| {
-                curve(
-                    bytes,
-                    &keys,
-                    0,
-                    0,
-                    width,
-                    scale,
-                    scale_mode,
-                    scale_mode >= 2,
-                    scale_mode == 3,
-                )
-            })
-            .transpose()?;
-        let vector_stride = if scale_curve.is_some() { 3 * width } else { 0 };
-        let scale_controls = usize::from(scale_curve.is_some() && scale_mode >= 2);
-        let scale_ease = usize::from(scale_curve.is_some() && scale_mode == 3) * 4;
-        let rotation = has_rotation
-            .then(|| {
-                curve(
-                    bytes,
-                    &keys,
-                    vector_stride,
-                    scale_controls * 6 * width + scale_ease,
-                    2,
-                    1. / 16384.,
-                    rotation_mode,
-                    matches!(rotation_mode, 4 | 5),
-                    rotation_mode == 5,
-                )
-            })
-            .transpose()?;
-        let translation = (flags & 1 != 0)
-            .then(|| {
-                curve(
-                    bytes,
-                    &keys,
-                    vector_stride + usize::from(has_rotation) * 8,
-                    scale_controls * 6 * width
-                        + scale_ease
-                        + usize::from(has_rotation && matches!(rotation_mode, 4 | 5)) * 16
-                        + usize::from(has_rotation && rotation_mode == 5) * 4,
-                    width,
-                    scale,
-                    translation_mode,
-                    translation_mode >= 2,
-                    translation_mode == 3,
-                )
-            })
-            .transpose()?;
-        tracks.push(SourceTrack {
-            node: dol::u16(bytes, at + 10)?,
-            duration: period,
-            times,
-            scale: scale_curve,
-            rotation,
-            translation,
-        });
+                .transpose()?;
+            let vector_stride = if scale_curve.is_some() { 3 * width } else { 0 };
+            let scale_controls = usize::from(scale_curve.is_some() && scale_mode >= 2);
+            let scale_ease = usize::from(scale_curve.is_some() && scale_mode == 3) * 4;
+            let rotation = has_rotation
+                .then(|| {
+                    curve(
+                        bytes,
+                        &keys,
+                        vector_stride,
+                        scale_controls * 6 * width + scale_ease,
+                        2,
+                        1. / 16384.,
+                        rotation_mode,
+                        matches!(rotation_mode, 4 | 5),
+                        rotation_mode == 5,
+                    )
+                })
+                .transpose()?;
+            let translation = (flags & 1 != 0)
+                .then(|| {
+                    curve(
+                        bytes,
+                        &keys,
+                        vector_stride + usize::from(has_rotation) * 8,
+                        scale_controls * 6 * width
+                            + scale_ease
+                            + usize::from(has_rotation && matches!(rotation_mode, 4 | 5)) * 16
+                            + usize::from(has_rotation && rotation_mode == 5) * 4,
+                        width,
+                        scale,
+                        translation_mode,
+                        translation_mode >= 2,
+                        translation_mode == 3,
+                    )
+                })
+                .transpose()?;
+            tracks.push(SourceTrack {
+                node: dol::u16(bytes, at + 10)?,
+                duration: period,
+                times,
+                scale: scale_curve,
+                rotation,
+                translation,
+            });
+        }
+        Ok(Self {
+            bytes,
+            duration,
+            tracks,
+        })
     }
-    Ok((duration, tracks))
 }
 
 fn vector(curve: &Curve<3>, a: usize, b: usize, t: f32) -> [f32; 3] {
@@ -541,7 +552,12 @@ fn bake<const N: usize>(
 }
 
 pub(crate) fn encode(bytes: &[u8], model_glb: &[u8]) -> Result<Vec<u8>> {
-    encode_with_skeleton(bytes, Skeleton::from_glb(model_glb)?, None, None)
+    let skeleton = Skeleton::from_glb(model_glb)?;
+    let motion = Decoded::read(bytes)?;
+    motion.encode_tracks(
+        &skeleton,
+        motion.tracks.iter().map(|track| usize::from(track.node)),
+    )
 }
 
 /// Bake native half-frame attachment positions for collision. Visual glTF
@@ -554,16 +570,18 @@ pub(crate) fn sample_bound_points(
     bones: &[u16],
     lifetime: u32,
 ) -> Result<Vec<Vec<[f32; 3]>>> {
-    let (duration, source) = source(bytes)?;
+    let motion = Decoded::read(bytes)?;
+    let duration = motion.duration;
     ensure!(
         bindings.len() == skeleton.bones.len(),
         "native motion rig differs from model"
     );
-    let names = source_names(bytes, source.len()).unwrap_or_default();
+    let names = source_names(bytes, motion.tracks.len()).unwrap_or_default();
     let use_names = names
         .iter()
         .any(|name| bindings.iter().any(|(_, model)| model == name));
-    let selected = source
+    let selected = motion
+        .tracks
         .iter()
         .enumerate()
         .filter_map(|(index, track)| {
@@ -637,83 +655,105 @@ pub(crate) fn sample_bound_points(
         .collect()
 }
 
-/// Field-local animation banks have no single owner rig. Keep native indices as
-/// editable glTF node names; actors remap these nodes in their field document.
 pub(crate) fn indexed_joints(bytes: &[u8]) -> Result<Vec<u16>> {
-    let (_, tracks) = source(bytes)?;
-    let mut indices = tracks.iter().map(|track| track.node).collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices.dedup();
-    ensure!(
-        !indices.is_empty() && indices.len() <= 512,
-        "invalid field motion joints ({})",
-        indices.len()
-    );
-    Ok(indices)
+    Ok(Decoded::read(bytes)?.indexed_joints())
 }
 
-/// Pose chains follow native key counts; glTF baking may simplify those keys.
-pub(crate) fn indexed_animated_joints(bytes: &[u8]) -> Result<BTreeSet<u16>> {
-    Ok(source(bytes)?
-        .1
-        .into_iter()
-        .filter(|track| track.times.len() > 2)
-        .map(|track| track.node)
-        .collect())
-}
-
-/// Native labels for an ownerless motion, with stable numeric names where its
-/// optional name table is absent or unusable. Pass this map to encode_named_indexed.
-pub(crate) fn indexed_track_names(bytes: &[u8]) -> Result<BTreeMap<u16, String>> {
-    let (_, tracks) = source(bytes)?;
-    let labels = source_names(bytes, tracks.len()).unwrap_or_default();
-    let numeric: BTreeSet<_> = tracks
-        .iter()
-        .map(|track| format!("joint-{}", track.node))
-        .collect();
-    let mut names = BTreeMap::new();
-    let mut used = BTreeSet::new();
-    for (index, track) in tracks.iter().enumerate() {
-        if names.contains_key(&track.node) {
-            continue;
-        }
-        let fallback = format!("joint-{}", track.node);
-        let name = labels
-            .get(index)
-            .filter(|name| {
-                !name.is_empty()
-                    && (!numeric.contains(*name) || **name == fallback)
-                    && used.insert((*name).clone())
-            })
-            .cloned()
-            .unwrap_or_else(|| {
-                used.insert(fallback.clone());
-                fallback
-            });
-        names.insert(track.node, name);
-    }
-    Ok(names)
-}
-
-/// Encode an ownerless bank with its native joint labels where available.
 pub(crate) fn encode_named_indexed(bytes: &[u8], names: &BTreeMap<u16, String>) -> Result<Vec<u8>> {
-    let indices = indexed_joints(bytes)?;
-    let skeleton = Skeleton {
-        bones: indices
+    Decoded::read(bytes)?.encode_named_indexed(names)
+}
+
+fn unbound_bone(name: String) -> Bone {
+    Bone {
+        name,
+        shadow_bounds: false,
+        parent: None,
+        parent_transform: None,
+        bind: Transform::default(),
+    }
+}
+
+impl Decoded<'_> {
+    /// Field-local animation banks have no single owner rig. Keep native indices as
+    /// editable glTF node names; actors remap these nodes in their field document.
+    pub(crate) fn indexed_joints(&self) -> Vec<u16> {
+        let mut indices = self
+            .tracks
             .iter()
-            .map(|index| Bone {
-                name: names
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| format!("joint-{index}")),
-                shadow_bounds: false,
-                parent: None,
-                parent_transform: None,
-                bind: Transform::default(),
-            })
-            .collect(),
-    };
-    encode_with_skeleton(bytes, skeleton, Some(&indices), None)
+            .map(|track| track.node)
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    /// Pose chains follow native key counts; glTF baking may simplify those keys.
+    pub(crate) fn indexed_animated_joints(&self) -> BTreeSet<u16> {
+        self.tracks
+            .iter()
+            .filter(|track| track.times.len() > 2)
+            .map(|track| track.node)
+            .collect()
+    }
+
+    /// Native labels for an ownerless motion, with stable numeric names where its
+    /// optional name table is absent or unusable. Pass this map to encode_named_indexed.
+    pub(crate) fn indexed_track_names(&self) -> BTreeMap<u16, String> {
+        let tracks = &self.tracks;
+        let labels = source_names(self.bytes, tracks.len()).unwrap_or_default();
+        let numeric: BTreeSet<_> = tracks
+            .iter()
+            .map(|track| format!("joint-{}", track.node))
+            .collect();
+        let mut names = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for (index, track) in tracks.iter().enumerate() {
+            if names.contains_key(&track.node) {
+                continue;
+            }
+            let fallback = format!("joint-{}", track.node);
+            let name = labels
+                .get(index)
+                .filter(|name| {
+                    !name.is_empty()
+                        && (!numeric.contains(*name) || **name == fallback)
+                        && used.insert((*name).clone())
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    used.insert(fallback.clone());
+                    fallback
+                });
+            names.insert(track.node, name);
+        }
+        names
+    }
+
+    /// Encode an ownerless bank with its native joint labels where available.
+    pub(crate) fn encode_named_indexed(&self, names: &BTreeMap<u16, String>) -> Result<Vec<u8>> {
+        let indices = self.indexed_joints();
+        let skeleton = Skeleton {
+            bones: indices
+                .iter()
+                .map(|index| {
+                    unbound_bone(
+                        names
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| format!("joint-{index}")),
+                    )
+                })
+                .collect(),
+        };
+        self.encode_tracks(
+            &skeleton,
+            self.tracks.iter().map(|track| {
+                indices
+                    .binary_search(&track.node)
+                    .expect("indexed motion joint")
+            }),
+        )
+    }
 }
 
 fn source_names(bytes: &[u8], count: usize) -> Result<Vec<String>> {
@@ -741,9 +781,10 @@ pub(crate) fn shared_track_names(
     bytes: &[u8],
     owner: &[(u16, String, String)],
 ) -> Result<BTreeMap<u16, String>> {
-    let (_, tracks) = source(bytes)?;
-    let labels = shared_track_labels(bytes, owner)?;
-    Ok(tracks
+    let motion = Decoded::read(bytes)?;
+    let labels = motion.shared_track_labels(owner);
+    Ok(motion
+        .tracks
         .iter()
         .zip(labels)
         .fold(BTreeMap::new(), |mut names, (track, label)| {
@@ -752,62 +793,64 @@ pub(crate) fn shared_track_names(
         }))
 }
 
-fn shared_track_labels(bytes: &[u8], owner: &[(u16, String, String)]) -> Result<Vec<String>> {
-    let (_, tracks) = source(bytes)?;
-    // Some native banks advertise a truncated name table. Their numeric joint
-    // IDs remain valid, so bind by ID as the indexed motion writer does.
-    let names = source_names(bytes, tracks.len()).unwrap_or_default();
-    let use_names = names
-        .iter()
-        .any(|name| owner.iter().any(|(_, _, raw)| raw == name));
-    let readable = if use_names {
-        crate::world_gpl::animation_target_bindings(
-            tracks
-                .iter()
-                .zip(&names)
-                .map(|(track, name)| (track.node, name.clone()))
-                .collect(),
-        )
-    } else {
-        Vec::new()
-    };
-    let mut used = owner
-        .iter()
-        .map(|(_, target, _)| target.clone())
-        .collect::<BTreeSet<_>>();
-    let mut output = Vec::with_capacity(tracks.len());
-    let mut bound = BTreeSet::new();
-    for (index, track) in tracks.iter().enumerate() {
-        let matched = if use_names {
-            owner.iter().find(|(_, _, raw)| raw == &names[index])
+impl Decoded<'_> {
+    fn shared_track_labels(&self, owner: &[(u16, String, String)]) -> Vec<String> {
+        let tracks = &self.tracks;
+        // Some native banks advertise a truncated name table. Their numeric joint
+        // IDs remain valid, so bind by ID as the indexed motion writer does.
+        let names = source_names(self.bytes, tracks.len()).unwrap_or_default();
+        let use_names = names
+            .iter()
+            .any(|name| owner.iter().any(|(_, _, raw)| raw == name));
+        let readable = if use_names {
+            crate::world_gpl::animation_target_bindings(
+                tracks
+                    .iter()
+                    .zip(&names)
+                    .map(|(track, name)| (track.node, name.clone()))
+                    .collect(),
+            )
         } else {
-            owner.iter().find(|(id, _, _)| *id == track.node)
+            Vec::new()
         };
-        // The native receiver uses the first track for each actual target.
-        // Keep later tracks as separate editable nodes without replacing it.
-        if let Some((_, target, _)) = matched
-            && bound.insert(target.clone())
-        {
-            output.push(target.clone());
-            continue;
-        }
-        let base = matched
+        let mut used = owner
+            .iter()
             .map(|(_, target, _)| target.clone())
-            .or_else(|| readable.get(index).map(|(_, name)| name.clone()))
-            .unwrap_or_else(|| format!("joint-{}", track.node));
-        let mut name = base.clone();
-        if !used.insert(name.clone()) {
-            name = format!("{base}-source-{}", track.node);
-            for suffix in 2.. {
-                if used.insert(name.clone()) {
-                    break;
-                }
-                name = format!("{base}-source-{}-{suffix}", track.node);
+            .collect::<BTreeSet<_>>();
+        let mut output = Vec::with_capacity(tracks.len());
+        let mut bound = BTreeSet::new();
+        for (index, track) in tracks.iter().enumerate() {
+            let matched = if use_names {
+                owner.iter().find(|(_, _, raw)| raw == &names[index])
+            } else {
+                owner.iter().find(|(id, _, _)| *id == track.node)
+            };
+            // The native receiver uses the first track for each actual target.
+            // Keep later tracks as separate editable nodes without replacing it.
+            if let Some((_, target, _)) = matched
+                && bound.insert(target.clone())
+            {
+                output.push(target.clone());
+                continue;
             }
+            let base = matched
+                .map(|(_, target, _)| target.clone())
+                .or_else(|| readable.get(index).map(|(_, name)| name.clone()))
+                .unwrap_or_else(|| format!("joint-{}", track.node));
+            let mut name = base.clone();
+            if !used.insert(name.clone()) {
+                name = format!("{base}-source-{}", track.node);
+                for suffix in 2.. {
+                    if used.insert(name.clone()) {
+                        break;
+                    }
+                    name = format!("{base}-source-{}-{suffix}", track.node);
+                }
+            }
+            output.push(name);
         }
-        output.push(name);
+        output
     }
-    Ok(output)
 }
 
 /// Bind a motion to its reference body while retaining every native track.
@@ -818,96 +861,68 @@ pub fn encode_bound(bytes: &[u8], model_glb: &[u8], bindings: &[(u16, String)]) 
         bindings.len() == skeleton.bones.len(),
         "native model and GLB bone counts differ"
     );
-    let (_, source) = source(bytes)?;
+    let motion = Decoded::read(bytes)?;
     let owner = bindings
         .iter()
         .zip(&skeleton.bones)
         .map(|((id, raw), bone)| (*id, bone.name.clone(), raw.clone()))
         .collect::<Vec<_>>();
-    let labels = shared_track_labels(bytes, &owner)?;
-    let mut track_bones = Vec::with_capacity(source.len());
+    let labels = motion.shared_track_labels(&owner);
+    let mut track_bones = Vec::with_capacity(motion.tracks.len());
     for label in labels {
         let bone = if let Some(index) = skeleton.bones.iter().position(|bone| bone.name == label) {
             index
         } else {
             let index = skeleton.bones.len();
-            skeleton.bones.push(Bone {
-                name: label,
-                shadow_bounds: false,
-                parent: None,
-                parent_transform: None,
-                bind: Transform::default(),
-            });
+            skeleton.bones.push(unbound_bone(label));
             index
         };
         track_bones.push(bone);
     }
-    encode_with_skeleton(bytes, skeleton, None, Some(&track_bones))
+    motion.encode_tracks(&skeleton, track_bones)
 }
 
-fn encode_with_skeleton(
-    bytes: &[u8],
-    skeleton: Skeleton,
-    indices: Option<&[u16]>,
-    track_bones: Option<&[usize]>,
-) -> Result<Vec<u8>> {
-    let (duration, source) = source(bytes)?;
-    let selected: Vec<(usize, &SourceTrack)> = if let Some(bones) = track_bones {
-        ensure!(
-            bones.len() == source.len(),
-            "shared motion target count differs from tracks"
-        );
-        source
-            .iter()
-            .zip(bones)
-            .map(|(track, &bone)| (bone, track))
-            .collect()
-    } else {
-        source
-            .iter()
-            .map(|track| {
-                let index = indices
-                    .map(|ids| {
-                        ids.binary_search(&track.node)
-                            .expect("indexed motion joint")
-                    })
-                    .unwrap_or(usize::from(track.node));
-                (index, track)
+impl Decoded<'_> {
+    fn encode_tracks(
+        &self,
+        skeleton: &Skeleton,
+        bones: impl IntoIterator<Item = usize>,
+    ) -> Result<Vec<u8>> {
+        let tracks = bones
+            .into_iter()
+            .zip(&self.tracks)
+            .map(|(index, track)| {
+                let mut node = NodeTrack::new(
+                    skeleton
+                        .bones
+                        .get(index)
+                        .context("world motion joint exceeds model")?
+                        .bind,
+                );
+                if let Some(curve) = &track.scale {
+                    node.scale = Some(bake(track, false, 0.0005, |a, b, t| {
+                        vector(curve, a, b, t)
+                    })?);
+                }
+                if let Some(curve) = &track.rotation {
+                    node.rotation =
+                        Some(bake(track, true, 0.00001, |a, b, t| squad(curve, a, b, t))?);
+                }
+                if let Some(curve) = &track.translation {
+                    node.translation = Some(bake(track, false, 0.0005, |a, b, t| {
+                        vector(curve, a, b, t)
+                    })?);
+                }
+                Ok(Track {
+                    bone: index as u16,
+                    nodes: vec![node.into()],
+                })
             })
-            .collect()
-    };
-    let tracks = selected
-        .into_iter()
-        .map(|(index, track)| {
-            let mut node = NodeTrack::new(
-                skeleton
-                    .bones
-                    .get(index)
-                    .context("world motion joint exceeds model")?
-                    .bind,
-            );
-            if let Some(curve) = &track.scale {
-                node.scale = Some(bake(track, false, 0.0005, |a, b, t| {
-                    vector(curve, a, b, t)
-                })?);
-            }
-            if let Some(curve) = &track.rotation {
-                node.rotation = Some(bake(track, true, 0.00001, |a, b, t| squad(curve, a, b, t))?);
-            }
-            if let Some(curve) = &track.translation {
-                node.translation = Some(bake(track, false, 0.0005, |a, b, t| {
-                    vector(curve, a, b, t)
-                })?);
-            }
-            Ok(Track {
-                bone: index as u16,
-                nodes: vec![node.into()],
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Motion {
-        duration_frames: duration,
-        tracks,
+            .collect::<Result<Vec<_>>>()?;
+        Motion {
+            duration_frames: self.duration,
+            tracks,
+        }
+        .encode(skeleton)
     }
-    .encode(&skeleton)
 }
