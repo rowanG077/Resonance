@@ -1,16 +1,10 @@
 //! GameCube battle encounter tables directly into one editable formation catalogue.
-use crate::dol;
+use crate::{dol, output};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    battle_formation::{Actor, Formation, Formations, Resource, Settings, WeightedFormation},
-    battle_rules,
-    library::Mappings,
+    battle_formation::WeightedFormation, battle_rules, resources::NativeBindings,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeSet, fs, path::Path};
 use symphonia_constants::MonsterId;
 
 fn section(bytes: &[u8], index: usize) -> Result<&[u8]> {
@@ -20,87 +14,64 @@ fn section(bytes: &[u8], index: usize) -> Result<&[u8]> {
     bytes.get(start..end).context("battle table exceeds file")
 }
 
-fn read(usual: &[u8]) -> Result<Formations> {
-    let rows = section(usual, 1)?;
-    ensure!(
-        !rows.is_empty() && rows.len().is_multiple_of(96),
-        "invalid formation table"
-    );
-    let records = rows
-        .chunks_exact(96)
-        .map(|row| {
+/// Validate the native catalogue once. Naming and publication borrow its rows,
+/// so neither builds an intermediate runtime formation or encounter pool.
+struct Tables<'a> {
+    records: &'a [[u8; 96]],
+    pools: &'a [[u8; 32]],
+}
+
+impl<'a> Tables<'a> {
+    fn read(usual: &'a [u8]) -> Result<Self> {
+        let (records, tail) = section(usual, 1)?.as_chunks::<96>();
+        ensure!(
+            !records.is_empty() && tail.is_empty(),
+            "invalid formation table"
+        );
+        for row in records {
             ensure!(row.starts_with(b"gp3\0"), "invalid formation record");
-            let actor_count = usize::from(row[4]);
-            let resource_count = usize::from(row[5]);
+            ensure!(row[4] <= 8 && row[5] <= 4, "invalid formation counts");
+            for slot in 0..row[5] {
+                u16::try_from(enemy_id(row, slot)? as i16)?;
+            }
+        }
+        let (pools, tail) = section(usual, 0)?.as_chunks::<32>();
+        ensure!(tail.is_empty(), "invalid encounter pool table");
+        for row in pools {
             ensure!(
-                actor_count <= 8 && resource_count <= 4,
-                "invalid formation counts"
-            );
-            let signed = |at| -> Result<i16> { Ok(dol::u16(row, at)? as i16) };
-            let resources = (0..resource_count)
-                .map(|slot| {
-                    Ok(Resource {
-                        enemy: u16::try_from(signed(8 + slot * 2)?)?,
-                        hidden_name: row[7] & (1 << slot) != 0,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let actors = (0..actor_count)
-                .map(|slot| {
-                    let position = if row[6] & 2 == 0 {
-                        Some([signed(56 + slot * 4)?, signed(58 + slot * 4)?])
-                    } else {
-                        None
-                    };
-                    Ok(Actor {
-                        resource: row[16 + slot],
-                        variant: row[32 + slot],
-                        texture_variant: row[24 + slot],
-                        weapon_variant: row[40 + slot],
-                        position,
-                        unsupported_reason: (row[48 + slot] != 0)
-                            .then(|| "encounter appearance override is not prepared".into()),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Formation {
-                settings: Settings {
-                    play_music: row[6] & 0x10 == 0,
-                    celebrate: row[6] & (0x20 | 0x80) == 0,
-                    entry_voice: row[6] & 0x40 == 0,
-                    escape_restricted: row[6] & 1 != 0,
-                },
-                resources,
-                actors,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let pool_rows = section(usual, 0)?;
-    ensure!(
-        pool_rows.len().is_multiple_of(32),
-        "invalid encounter pool table"
-    );
-    let pools = pool_rows
-        .chunks_exact(32)
-        .map(|row| {
-            let count = usize::from(dol::u16(row, 2)?);
-            ensure!(
-                dol::u16(row, 0)? == 0 && (1..=6).contains(&count),
+                dol::u16(row, 0)? == 0 && (1..=6).contains(&dol::u16(row, 2)?),
                 "invalid encounter pool"
             );
-            (0..count)
-                .map(|slot| {
-                    Ok(WeightedFormation {
-                        formation: dol::u16(row, 4 + slot * 2)?,
-                        weight: dol::u16(row, 16 + slot * 2)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let table = Formations { records, pools };
-    table.validate()?;
-    Ok(table)
+        }
+        ensure!(
+            records.len() <= usize::from(u16::MAX) + 1,
+            "invalid formation catalogue"
+        );
+        for row in records {
+            ensure!(
+                actor_slots(row).iter().all(|&slot| slot < row[5]),
+                "formation refers to a missing enemy slot"
+            );
+        }
+        for row in pools {
+            for slot in 0..usize::from(dol::u16(row, 2)?) {
+                ensure!(
+                    usize::from(dol::u16(row, 4 + slot * 2)?) < records.len()
+                        && dol::u16(row, 16 + slot * 2)? > 0,
+                    "invalid encounter pool"
+                );
+            }
+        }
+        Ok(Self { records, pools })
+    }
+}
+
+fn actor_slots(row: &[u8; 96]) -> &[u8] {
+    &row[16..16 + usize::from(row[4])]
+}
+
+fn enemy_id(row: &[u8; 96], slot: u8) -> Result<u16> {
+    dol::u16(row, 8 + usize::from(slot) * 2)
 }
 
 fn enemy_name(id: u16) -> Result<&'static str> {
@@ -109,11 +80,10 @@ fn enemy_name(id: u16) -> Result<&'static str> {
         .context("formation enemy has no name")?)
 }
 
-fn formation_name(row: &Formation) -> Result<String> {
+fn formation_name(row: &[u8; 96]) -> Result<String> {
     let mut groups = Vec::<(String, usize)>::new();
-    for actor in &row.actors {
-        let resource = &row.resources[usize::from(actor.resource)];
-        let full = enemy_name(resource.enemy)?;
+    for &slot in actor_slots(row) {
+        let full = enemy_name(enemy_id(row, slot)?)?;
         let short = full.rsplit_once('-').map_or(full, |(stem, _)| stem);
         if let Some((_, count)) = groups.iter_mut().find(|(name, _)| name == short) {
             *count += 1;
@@ -137,50 +107,135 @@ fn formation_name(row: &Formation) -> Result<String> {
         .join("-and-"))
 }
 
-fn names(table: &Formations) -> Result<Mappings> {
-    let mut names = BTreeMap::<u32, String>::new();
+fn bindings(table: &Tables<'_>) -> Result<NativeBindings<battle_rules::Formation>> {
+    let mut names = Vec::new();
     let mut used = BTreeSet::new();
     for (id, row) in table.records.iter().enumerate() {
-        if let Some((previous, _)) = table.records[..id]
-            .iter()
-            .enumerate()
-            .find(|(_, old)| *old == row)
-        {
-            names.insert(
-                id as u32,
-                names
-                    .get(&(previous as u32))
-                    .context("missing repeated formation name")?
-                    .clone(),
-            );
-            continue;
-        }
         let base = formation_name(row)?;
         let mut name = base.clone();
         if used.contains(&name) {
             name = format!("{base}-{id:04}");
         }
         ensure!(used.insert(name.clone()), "duplicate formation name {name}");
-        names.insert(id as u32, name);
+        names.push((
+            id as u32,
+            battle_rules::FormationKey::new(format!("battle/formations/{name}"))?,
+        ));
     }
-    Mappings::new(names)
+    NativeBindings::new(names)
+}
+
+pub(crate) fn source_bindings(extracted: &Path) -> Result<NativeBindings<battle_rules::Formation>> {
+    let source = fs::read(extracted.join("disc1/files/BTL/BTLusual.dat"))?;
+    bindings(&Tables::read(&source)?)
+}
+
+pub(crate) fn pool_source_key(id: u16) -> Result<battle_rules::PoolKey> {
+    battle_rules::PoolKey::new(format!("battle/encounter-pools/pool-{id:04}"))
+}
+
+fn formation(row: &[u8; 96]) -> Result<battle_rules::Formation> {
+    let resource = |slot| -> Result<battle_rules::FormationReserve> {
+        Ok(battle_rules::FormationReserve {
+            enemy: resonance_content::battle_enemy::document::Key::new(format!(
+                "battle/enemies/{}",
+                enemy_name(enemy_id(row, slot)?)?
+            ))?,
+            hidden_name: row[7] & (1 << slot) != 0,
+        })
+    };
+    let slots = actor_slots(row);
+    let mut actors = Vec::<battle_rules::FormationActor>::new();
+    for (index, &slot) in slots.iter().enumerate() {
+        let reserve = resource(slot)?;
+        let entry = battle_rules::FormationActor {
+            enemy: reserve.enemy,
+            count: 1,
+            hidden_name: reserve.hidden_name,
+            variant: row[32 + index],
+            texture_variant: row[24 + index],
+            weapon_variant: row[40 + index],
+            position: if row[6] & 2 == 0 {
+                Some([
+                    dol::u16(row, 56 + index * 4)? as i16,
+                    dol::u16(row, 58 + index * 4)? as i16,
+                ])
+            } else {
+                None
+            },
+            unsupported_reason: (row[48 + index] != 0)
+                .then(|| "encounter appearance override is not prepared".into()),
+        };
+        if let Some(last) = actors.last_mut() {
+            let mut single = last.clone();
+            single.count = 1;
+            if single == entry {
+                last.count += 1;
+                continue;
+            }
+        }
+        actors.push(entry);
+    }
+    Ok(battle_rules::Formation {
+        actors,
+        reserves: (0..row[5])
+            .filter(|slot| !slots.contains(slot))
+            .map(resource)
+            .collect::<Result<_>>()?,
+        play_music: row[6] & 0x10 == 0,
+        celebrate: row[6] & 0x20 == 0,
+        entry_voice: row[6] & 0x40 == 0,
+        escape_restricted: row[6] & 1 != 0,
+    })
 }
 
 /// Convert the complete battle formation and encounter-pool owner from disc 1.
-pub fn cook_battle_formations(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    let extracted = destination.extraction()?;
     let source = fs::read(extracted.join("disc1/files/BTL/BTLusual.dat"))?;
-    let table = read(&source)?;
-    let enemies = Mappings::new(
-        MonsterId::ALL
-            .into_iter()
-            .filter_map(|id| {
-                id.resource_name()
-                    .map(|name| (u32::from(id.raw()), name.into()))
+    let table = Tables::read(&source)?;
+    let bindings = bindings(&table)?;
+    let mut files = Vec::new();
+    for (id, row) in table.records.iter().enumerate() {
+        files.push(output::resource_file(
+            bindings.target(id as u32)?,
+            &formation(row)?,
+        )?);
+    }
+    let mut pools = Vec::new();
+    for (id, row) in table.pools.iter().enumerate() {
+        let key = pool_source_key(u16::try_from(id)?)?;
+        let choices = (0..usize::from(dol::u16(row, 2)?))
+            .map(|slot| {
+                Ok(WeightedFormation {
+                    formation: bindings
+                        .target(u32::from(dol::u16(row, 4 + slot * 2)?))?
+                        .clone(),
+                    weight: dol::u16(row, 16 + slot * 2)?,
+                })
             })
-            .collect(),
-    )?;
-    let document = battle_rules::Formations::from_table(&table, &enemies, &names(&table)?)?;
-    let output = library.join("battle/formations.json");
-    crate::output::json(&output, &document)?;
-    Ok(())
+            .collect::<Result<_>>()?;
+        files.push(output::resource_file(
+            &key,
+            &battle_rules::FormationPool { choices },
+        )?);
+        pools.push((u32::try_from(id)?, key));
+    }
+    output::Publication {
+        scopes: vec![
+            output::Scope::entries::<battle_rules::Formation>(),
+            output::Scope::entries::<battle_rules::FormationPool>(),
+        ],
+        files,
+    }
+    .write(
+        destination,
+        [
+            output::json_file("bindings/formations.jsonc", &bindings)?,
+            output::json_file(
+                "bindings/encounter-pools.jsonc",
+                &NativeBindings::<battle_rules::FormationPool>::new(pools)?,
+            )?,
+        ],
+    )
 }

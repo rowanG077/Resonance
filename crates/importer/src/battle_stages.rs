@@ -1,10 +1,10 @@
 //! One native battle-stage package directly into an editable arena and media.
 use crate::{
-    battle_effect_recipes, compression, dol, rel::Rel, world_gpl, world_motion, world_texture,
+    battle_effect_recipes, compression, dol, output, rel::Rel, world_gpl, world_motion,
+    world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    SceneClip,
     battle_effect::{
         EffectTexture,
         declaration::Declaration,
@@ -74,29 +74,16 @@ fn native_stage(root: &Path, id: u16) -> Result<Vec<u8>> {
 fn section(package: &[u8], index: usize) -> Result<Option<&[u8]>> {
     let count = dol::u32(package, 0)? as usize;
     ensure!(
-        count >= 11 && count <= 64 && index < count,
+        (11..=64).contains(&count) && index < count,
         "invalid stage section table"
     );
-    let start = dol::u32(package, 4 + index * 4)? as usize;
-    if start == 0 {
+    if dol::u32(package, 4 + index * 4)? == 0 {
         return Ok(None);
     }
-    let end = (0..count)
-        .map(|other| dol::u32(package, 4 + other * 4).map(|value| value as usize))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|&other| other > start)
-        .min()
-        .unwrap_or(package.len());
-    ensure!(
-        start >= 4 + count * 4 && start < end,
-        "invalid stage section {index}"
-    );
-    Ok(Some(
-        package
-            .get(start..end)
-            .context("stage section exceeds package")?,
-    ))
+    let member = crate::native_archive::member(package, index, count)?
+        .filter(|member| !member.is_empty())
+        .with_context(|| format!("invalid stage section {index}"))?;
+    Ok(Some(member))
 }
 
 /// Convert the arena's local effect bank and atlas together. Program and
@@ -213,7 +200,7 @@ fn stage_effect_bank(
         }),
     };
     files.push((
-        format!("{base}/effects.json"),
+        format!("{base}/effects.jsonc"),
         resonance_asset_writer::json::encode(&definition)?,
     ));
     Ok(files)
@@ -372,14 +359,7 @@ fn convert(root: &Path, id: u16, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let animation_rate = if let Some(animation) = animation {
             let path = format!("{base}/{layer_name}-motion.glb");
             files.push((path.clone(), world_motion::encode(animation, &mesh)?));
-            scene.clips.push(SceneClip {
-                motion: path,
-                joints: Default::default(),
-                resource_slot: 0,
-                duration_seconds: 0.,
-                animation_resource: None,
-                pose_chains: Vec::new(),
-            });
+            scene.clips.push(output::clip(path, 0, None));
             scene.autoplay = true;
             let rate = if index < 5 {
                 f32::from_bits(dol::u32(data, 0x2c + slot * 0xa8 + 0xa0)?)
@@ -463,14 +443,18 @@ fn convert(root: &Path, id: u16, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
         layers,
         fade_step: if data[0x2d6] == 0 { 24 } else { data[0x2d6] },
         fog,
-        effects: effect_bank.map(|_| format!("{base}/effects.json")),
+        effects: effect_bank.map(|_| format!("{base}/effects.jsonc")),
         recurring_interval: (recurring != 0).then_some(recurring),
     };
     files.push((
-        format!("{base}/arena.json"),
+        format!("{base}/arena.jsonc"),
         resonance_asset_writer::json::encode(&definition)?,
     ));
     Ok(files)
+}
+
+pub(crate) fn source_key(id: u16) -> Result<resonance_content::battle_stage::document::Key> {
+    crate::authoring::source_key(ArenaId::try_from(id)?)
 }
 
 /// Write the native arena directory's known names as editable ID mappings.
@@ -487,24 +471,17 @@ pub fn cook_battle_stage_mappings(root: &Path, library: &Path) -> Result<()> {
         physical == known,
         "native arena directory differs from known arena IDs"
     );
-    let mappings = ArenaId::ALL
-        .iter()
-        .map(|id| (id.raw().to_string(), id.resource_name().unwrap().to_owned()))
-        .collect::<BTreeMap<_, _>>();
-    let output = library.join("battle/arenas/mappings.json");
-    crate::output::json(&output, &mappings)?;
-    Ok(())
+    output::json(
+        &library.join("bindings/arenas.jsonc"),
+        &crate::authoring::native_bindings::<Definition, ArenaId>()?,
+    )
 }
 
 /// Convert one selected native arena using its known publication name.
-pub fn cook_battle_stage(root: &Path, library: &Path, id: u16) -> Result<()> {
+pub fn cook(root: &Path, library: &Path, id: u16) -> Result<()> {
     let name = ArenaId::try_from(id)?
         .resource_name()
         .context("battle stage has no publication name")?;
     let files = convert(root, id, name)?;
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    output::write_files(library, files)
 }
