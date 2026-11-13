@@ -6,6 +6,7 @@ use bevy::image::ImageFilterMode;
 use resonance_content::{
     TextureWrap,
     effect::OverlayArt,
+    field::{LOCAL_MODEL_RESOURCES, RingScenery},
     texture::{Filter, Sampler},
 };
 use resonance_events::{GameWorld, OverlayKind};
@@ -14,6 +15,7 @@ struct Bank {
     sizes: Vec<[u32; 2]>,
     surfaces: Vec<Option<Handle<Surface>>>,
     controls: bool,
+    ending: bool,
 }
 
 pub(super) struct Artwork {
@@ -22,10 +24,124 @@ pub(super) struct Artwork {
     pub layers: Vec<Layer>,
     pub warm: Vec<Layer>,
     prepared: bool,
-    input_atlas: Option<std::sync::Arc<crate::input_icons::Atlas>>,
+    pub(super) input_atlas: Option<std::sync::Arc<crate::input_icons::Atlas>>,
+}
+
+pub(crate) struct Change {
+    pub(crate) resource: u32,
+    pub(crate) index: usize,
+    pub(crate) path: Option<String>,
+    size: [u32; 2],
+    sampling: Option<ImageSamplerDescriptor>,
+}
+
+impl Change {
+    pub(crate) fn capture(
+        overlays: &BTreeMap<i32, String>,
+        previous: &resonance_content::prepared::Files,
+        snapshot: &mut resonance_content::library::Snapshot,
+        formats: bevy::image::CompressedImageFormats,
+    ) -> Result<Vec<Self>> {
+        use resonance_content::{input_prompts, preparation::ASSET_LIMIT};
+        let mut changes = Vec::new();
+        for (&resource, path) in overlays {
+            let old = OverlayArt::load(path, |path| previous.read(path))?;
+            let new = OverlayArt::load(path, |path| snapshot.read(path, ASSET_LIMIT))?;
+            ensure!(
+                old.textures.len() == new.textures.len(),
+                "active overlay slots changed: {path}"
+            );
+            for (index, (old, new)) in old.textures.into_iter().zip(new.textures).enumerate() {
+                if path == input_prompts::FIELD_BANK_PATH
+                    && !input_prompts::PANEL_GLYPHS.contains(&index)
+                {
+                    continue;
+                }
+                ensure!(
+                    old.is_some() == new.is_some(),
+                    "active overlay slot changed: {path} [{index}]"
+                );
+                let (Some(old), Some(new)) = (old, new) else {
+                    continue;
+                };
+                let size = new.size.context("overlay bank needs an authored size")?;
+                let sampling = (old.sampler != new.sampler)
+                    .then(|| sampler(&new.sampler))
+                    .transpose()?;
+                if old.images != new.images {
+                    for image in &new.images {
+                        snapshot.read(image, ASSET_LIMIT)?;
+                    }
+                }
+                let path = (old.images[0] != new.images[0]).then(|| new.images[0].clone());
+                if let Some(path) = &path {
+                    // Validate the redirect before the field commits its new library.
+                    crate::texture::decode(
+                        path,
+                        &default(),
+                        formats,
+                        snapshot.read(path, ASSET_LIMIT)?.to_vec(),
+                    )?;
+                }
+                if old.size != new.size || path.is_some() || sampling.is_some() {
+                    changes.push(Self {
+                        resource: resource as u32,
+                        index,
+                        path,
+                        size,
+                        sampling,
+                    });
+                }
+            }
+        }
+        Ok(changes)
+    }
 }
 
 impl Artwork {
+    pub(super) fn change_language(
+        &mut self,
+        changes: &[Change],
+        server: &AssetServer,
+        surfaces: &mut Assets<Surface>,
+        images: &mut Assets<Image>,
+    ) {
+        for change in changes {
+            let Some(bank) = self.banks.get_mut(&change.resource) else {
+                continue;
+            };
+            bank.sizes[change.index] = change.size;
+            if change.path.is_none() && change.sampling.is_none() {
+                continue;
+            }
+            let Some(mut surface) = bank.surfaces[change.index]
+                .as_ref()
+                .and_then(|id| surfaces.get_mut(id))
+            else {
+                continue;
+            };
+            if let Some(path) = &change.path {
+                let image = server.load(path.clone());
+                surface.source = image.clone();
+                surface.frame_mask = image.clone();
+                surface.color_mask = image;
+            }
+            if let Some(descriptor) = &change.sampling {
+                surface.sampling = images.add(Image {
+                    sampler: ImageSampler::Descriptor(descriptor.clone()),
+                    ..default()
+                });
+            }
+        }
+        self.images = self
+            .banks
+            .values()
+            .flat_map(|bank| bank.surfaces.iter().flatten())
+            .filter_map(|id| surfaces.get(id))
+            .flat_map(|surface| [surface.source.clone(), surface.sampling.clone()])
+            .collect();
+    }
+
     pub fn load(
         overlays: &BTreeMap<i32, String>,
         read: impl Fn(&str) -> Result<Vec<u8>>,
@@ -119,6 +235,7 @@ impl Artwork {
                     sizes,
                     surfaces,
                     controls,
+                    ending: path.starts_with("ui/ending/"),
                 },
             );
         }
@@ -281,6 +398,7 @@ impl Artwork {
         prediction: Option<&mut crate::field_view::Prediction>,
         commands: &mut Commands,
         device: crate::input_icons::PromptDevice,
+        widescreen: bool,
     ) -> Result<Vec<i32>> {
         let (mut draws, handled) = self.sample(world, device)?;
         if let Some(prediction) = prediction
@@ -296,11 +414,22 @@ impl Artwork {
         // compositor does not yet reproduce inherited native depth writes.
         sort(&mut draws);
         let count = draws.len();
-        for (index, draw) in draws.into_iter().enumerate() {
-            let surface = self.banks[&draw.resource].surfaces[draw.texture]
-                .as_ref()
-                .unwrap()
-                .clone();
+        for (index, mut draw) in draws.into_iter().enumerate() {
+            let bank = &self.banks[&draw.resource];
+            // Both the ending pictures and the sunlight meter use the 720p
+            // canvas for the anchor and extent. Captions have their own layout.
+            let sunlight = world.ring_scenery == RingScenery::Sunlight
+                && LOCAL_MODEL_RESOURCES.contains(&draw.resource);
+            if widescreen
+                && (bank.ending || sunlight)
+                && matches!(draw.piece, Piece::Sprite(_))
+                && !bank.controls
+            {
+                for [x, y, _] in &mut draw.batch.positions {
+                    [*x, *y] = widescreen_mesh_position([320. + *x, 240. - *y]);
+                }
+            }
+            let surface = bank.surfaces[draw.texture].as_ref().unwrap().clone();
             if index == self.layers.len() {
                 // All material/vertex-layout combinations were warmed before play.
                 self.layers.push(allocate(surface.clone(), commands));
@@ -566,7 +695,8 @@ mod tests {
                     &events.world,
                     None,
                     &mut commands,
-                    crate::input_icons::PromptDevice::Controller
+                    crate::input_icons::PromptDevice::Controller,
+                    true,
                 )?,
                 [7]
             );

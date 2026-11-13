@@ -23,13 +23,6 @@ impl Artwork {
     ) -> Result<Self> {
         let mut common = super::Artwork::load_shared(
             files,
-            files
-                .document::<resonance_content::session::PartyRules>(
-                    resonance_content::session::PARTY_RULES,
-                )?
-                .experience
-                .clone()
-                .into(),
             &BTreeMap::new(),
             server,
             materials,
@@ -40,7 +33,7 @@ impl Artwork {
         common.images.extend(common.menu.prepare_world_maps()?);
         let graphics = match resident.0.lock().unwrap().world.clone() {
             Some(graphics) => graphics,
-            None => Graphics::prepare(&common.menu, &common.surfaces[9], commands)?,
+            None => Graphics::prepare(&common.menu, &common.surfaces[FONT_ATLAS], commands)?,
         };
         Ok(Self {
             common,
@@ -86,11 +79,11 @@ impl Artwork {
             skit::centered(
                 &mut batch,
                 &self.common.font,
-                if camera_mode {
-                    "Camera: distant view"
+                self.common.menu.label(if camera_mode {
+                    "world_camera_far"
                 } else {
-                    "Camera: close view"
-                },
+                    "world_camera_near"
+                })?,
                 408.,
                 18.,
                 1.,
@@ -98,6 +91,7 @@ impl Artwork {
             )?;
         }
         self.graphics.map.render(
+            &self.common.menu,
             session,
             prediction
                 .as_ref()
@@ -114,75 +108,84 @@ impl Artwork {
                         .then_some(alpha + (b - alpha) * p.alpha)
                 })
                 .unwrap_or(alpha);
-            let lines: Vec<_> = line.text.lines().collect();
-            let y = 424. - lines.len() as f32 * 26.;
-            batch.quad(
-                [0., y - 16., 640., 440.],
-                [0.5; 4],
-                [0., 0., 0., alpha * 0.5],
-            );
-            let width = lines
-                .iter()
-                .map(|line| cinematic_width(&self.common.font, line, 24.))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .fold(0., f32::max);
-            let x = ((640. - width) / 2.).trunc();
-            for (index, line) in lines.into_iter().enumerate() {
-                cinematic_text(
-                    &mut batch,
-                    &self.common.font,
-                    line,
-                    [x, y + 8. + index as f32 * 26.],
-                    24.,
-                    alpha,
-                )?;
-            }
             let name = session
                 .events
                 .world
                 .party
                 .as_ref()
                 .and_then(|party| party.member(&line.speaker))
-                .and_then(|member| member.name.as_ref())
-                .or_else(|| text.characters.get(&line.speaker));
-            if let Some(name) = name {
-                let width = cinematic_width(&self.common.font, name, 16.)?;
-                cinematic_text(
+                .and_then(|member| member.saved_name(self.common.font.as_ref()))
+                .or_else(|| {
+                    text.characters
+                        .get(&line.speaker)
+                        .map(|name| name.as_str().into())
+                });
+            if self.common.spec.layout.widescreen {
+                widescreen_subtitle(
                     &mut batch,
-                    &self.common.font,
-                    name,
-                    [x - width, y - 8.],
-                    16.,
+                    &self.common,
+                    resolution,
+                    &line.text,
+                    name.as_deref(),
                     alpha,
                 )?;
+            } else {
+                let font = &self.common.font;
+                let lines = line.text.lines();
+                let y = 424. - lines.clone().count() as f32 * 26.;
+                batch.quad(
+                    [0., y - 16., 640., 440.],
+                    [0.5; 4],
+                    [0., 0., 0., alpha * 0.5],
+                );
+                let width = lines
+                    .clone()
+                    .map(|line| cinematic_width(font, line, 24.))
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .fold(0., f32::max);
+                let x = ((640. - width) / 2.).trunc();
+                for (index, line) in lines.enumerate() {
+                    let position = [x, y + 8. + index as f32 * 26.];
+                    cinematic_text(&mut batch, font, line, position, 24., alpha)?;
+                }
+                if let Some(name) = name.as_deref() {
+                    let width = cinematic_width(font, name, 16.)?;
+                    cinematic_text(&mut batch, font, name, [x - width, y - 8.], 16., alpha)?;
+                }
             }
         }
+        let menu = &self.common.menu;
         let prompt = match session.prompt() {
             Some(resonance_game::overworld::Prompt::ChangeWorld { destination }) => Some(
                 if *destination == resonance_game::overworld::World::Sylvarant {
-                    "Go to Sylvarant?"
+                    menu.world_label("world_to_sylvarant", "Go to Sylvarant?")
                 } else {
-                    "Go to Tethe'alla?"
+                    menu.world_label("world_to_tethe_alla", "Go to Tethe'alla?")
                 }
                 .into(),
             ),
             Some(resonance_game::overworld::Prompt::Enter { name, .. }) => Some(name.clone()),
-            Some(resonance_game::overworld::Prompt::Guidepost { name }) => {
-                Some(format!("Long-range Mode is now available in\n{name}."))
-            }
+            Some(resonance_game::overworld::Prompt::Guidepost { name }) => Some(
+                menu.world_label(
+                    "world_guidepost",
+                    "Long-range Mode is now available in\n%s.",
+                )
+                .replace("%s", name),
+            ),
             Some(resonance_game::overworld::Prompt::Item { item, received }) => {
-                Some(if *received {
-                    format!(
-                        "Obtained {}.",
-                        text.items.get(item).context("world item name missing")?
-                    )
+                let template = if *received {
+                    menu.world_label("world_item", "Obtained %s.")
                 } else {
-                    format!(
-                        "Found {},\nbut you cannot carry any more.",
-                        text.items.get(item).context("world item name missing")?
+                    menu.world_label(
+                        "world_item_full",
+                        "Found %s,\nbut you cannot carry any more.",
                     )
-                })
+                };
+                Some(template.replace(
+                    "%s",
+                    text.items.get(item).context("world item name missing")?,
+                ))
             }
             None => None,
         };
@@ -249,6 +252,66 @@ impl Artwork {
             commands,
         )
     }
+}
+
+// The widescreen cutscene uses a 1280×720 canvas. Its bar reserves 30 pixels
+// per line, while the text printer advances by the glyph height plus three.
+fn widescreen_subtitle(
+    batch: &mut Batch,
+    art: &super::Artwork,
+    resolution: crate::Resolution,
+    text: &str,
+    name: Option<&str>,
+    alpha: f32,
+) -> Result<()> {
+    let lines = text.lines();
+    let top = 644. - lines.clone().count() as f32 * 30.;
+    let [left, _, right, _] = resolution.ui_rect();
+    batch.quad(
+        [left, (top - 22.) / 1.5, right, 666. / 1.5],
+        [0.5; 4],
+        [0., 0., 0., alpha * 0.5],
+    );
+
+    let texels = |c| art.spec.glyph_widths.get(&c).copied().unwrap_or(48).min(48);
+    let width = |s: &str, height: f32| {
+        s.chars()
+            .map(|c| (f32::from(texels(c)) * height / 48.).trunc())
+            .sum::<f32>()
+    };
+    let mut draw = |s: &str, mut x: f32, y: f32, height: f32| -> Result<()> {
+        for c in s.chars() {
+            let glyph = art.font.glyphs.get(&c).context("missing cinematic glyph")?;
+            let source_width = texels(c);
+            let w = f32::from(source_width) * height / 48.;
+            let left = 320. + (x - 640.) / 1.5;
+            // The printer samples one texel down and two beyond the advance.
+            let mut uv = dialogue_uv(glyph.rect, Some(source_width + 2));
+            let offset = glyph.rect[3] as f32 / 48.;
+            uv[1] += offset;
+            uv[3] += offset;
+            batch.quad(
+                [left, y / 1.5, left + w / 1.5, (y + height) / 1.5],
+                uv,
+                [1., 1., 1., alpha],
+            );
+            x += w.trunc();
+        }
+        Ok(())
+    };
+    let widest = lines
+        .clone()
+        .map(|line| width(line, 28.))
+        .fold(0., f32::max);
+    let x = ((1280. - widest) / 2.).trunc();
+    let y = top + 9.;
+    for (index, line) in lines.enumerate() {
+        draw(line, x, y + index as f32 * 31., 28.)?;
+    }
+    if let Some(name) = name {
+        draw(name, x - width(name, 22.), y - 22., 22.)?;
+    }
+    Ok(())
 }
 
 fn cinematic_width(font: &BitmapFont, text: &str, height: f32) -> Result<f32> {
