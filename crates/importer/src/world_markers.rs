@@ -1,13 +1,26 @@
 //! Native world markers directly into named models, textures and loop clips.
 use crate::{compression, dol, native_archive::member, world_gpl, world_motion, world_texture};
 use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    SceneClip,
-    library::Mappings,
-    overworld::document::{self, Model},
-};
+use resonance_content::overworld::document::{self, Model};
 use std::{collections::BTreeMap, fs, path::Path};
 use symphonia_constants::{SylvarantMarkerId, TetheAllaMarkerId};
+
+fn source_name(world: usize, id: u8) -> Option<&'static str> {
+    match world {
+        0 => SylvarantMarkerId::try_from(id)
+            .ok()
+            .and_then(SylvarantMarkerId::resource_name),
+        1 => TetheAllaMarkerId::try_from(id)
+            .ok()
+            .and_then(TetheAllaMarkerId::resource_name),
+        _ => None,
+    }
+}
+pub(crate) fn source_key(world: usize, id: u8) -> Result<document::ModelKey> {
+    let name =
+        source_name(world, id).context("native world marker has no maintained source name")?;
+    document::ModelKey::new(format!("world/models/markers/{name}"))
+}
 
 fn texture_path(name: &str, index: usize, count: usize) -> String {
     let shared = match (name, index) {
@@ -19,9 +32,9 @@ fn texture_path(name: &str, index: usize, count: usize) -> String {
     if let Some(shared) = shared {
         format!("world/markers/{shared}.ktx2")
     } else if count == 1 {
-        format!("world/markers/{name}/texture.ktx2")
+        format!("world/models/markers/{name}/texture.ktx2")
     } else {
-        format!("world/markers/{name}/texture-{}.ktx2", index + 1)
+        format!("world/models/markers/{name}/texture-{}.ktx2", index + 1)
     }
 }
 
@@ -34,7 +47,7 @@ fn insert(files: &mut BTreeMap<String, Vec<u8>>, path: String, bytes: Vec<u8>) -
     Ok(())
 }
 
-pub fn cook_world_markers(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let mut files = BTreeMap::new();
     let mut owners = BTreeMap::<String, Vec<u8>>::new();
     let mut mappings = BTreeMap::new();
@@ -42,17 +55,9 @@ pub fn cook_world_markers(root: &Path, library: &Path) -> Result<()> {
         let compressed = fs::read(root.join("disc1/files/FIELD").join(source))?;
         let archive = compression::cabinet(&compressed)?;
         for id in 1..=17u8 {
-            let name = if world == 0 {
-                SylvarantMarkerId::try_from(id)
-                    .ok()
-                    .and_then(SylvarantMarkerId::resource_name)
-            } else {
-                TetheAllaMarkerId::try_from(id)
-                    .ok()
-                    .and_then(TetheAllaMarkerId::resource_name)
-            };
+            let name = source_name(world, id);
             let Some(name) = name else { continue };
-            mappings.insert(world as u32 * 256 + u32::from(id), name.to_owned());
+            mappings.insert(world as u32 * 256 + u32::from(id), source_key(world, id)?);
             let package = member(&archive, usize::from(id - 1), 17)?
                 .with_context(|| format!("missing marker {world}:{id}"))?;
             let resource = if id == 1 {
@@ -80,41 +85,40 @@ pub fn cook_world_markers(root: &Path, library: &Path) -> Result<()> {
             }
             let (glb, mut part) = world_gpl::static_model(resource, paths, alpha)
                 .with_context(|| format!("convert marker {name}"))?;
-            let mesh = format!("world/markers/{name}/model.glb");
+            let mesh = format!("world/models/markers/{name}/model.glb");
             if id == 1 {
                 let motion = member(package, 2, 19)?.context("missing portal motion")?;
-                let path = format!("world/markers/{name}/portal-loop.glb");
+                let path = format!("world/models/markers/{name}/portal-loop.glb");
                 insert(
                     &mut files,
                     path.clone(),
                     world_motion::encode(motion, &glb)?,
                 )?;
-                part.clips.push(SceneClip {
-                    motion: path,
-                    joints: Default::default(),
-                    resource_slot: 0,
-                    duration_seconds: 0.,
-                    animation_resource: None,
-                    pose_chains: Vec::new(),
-                });
+                part.clips.push(crate::output::clip(path, 0, None));
             }
             insert(&mut files, mesh.clone(), glb)?;
             part.mesh = mesh;
             insert(
                 &mut files,
-                format!("world/markers/{name}/model.json"),
-                resonance_asset_writer::json::encode(&Model { parts: vec![part] })?,
+                format!("world/models/markers/{name}/model.jsonc"),
+                resonance_asset_writer::json::encode(&Model {
+                    parts: vec![part],
+                    rider: None,
+                    marker_presentation: match id {
+                        1 => document::MarkerPresentation::Portal,
+                        17 => document::MarkerPresentation::FieldPoint,
+                        _ => Default::default(),
+                    },
+                })?,
             )?;
         }
     }
     insert(
         &mut files,
-        document::MARKERS.into(),
-        resonance_asset_writer::json::encode(&Mappings::new(mappings)?)?,
+        "bindings/world-markers.jsonc".into(),
+        resonance_asset_writer::json::encode(&resonance_content::resources::NativeBindings::new(
+            mappings,
+        )?)?,
     )?;
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    crate::output::write_files(library, files)
 }
