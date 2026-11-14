@@ -1,14 +1,23 @@
 //! Fourteen world cutscenes directly from disc 1's FIELD/e00.d–e13.d.
+use crate::output::clip;
 use crate::{
     dol, native_archive::member, rel::Rel, world_cinematic_rules, world_gpl, world_motion,
     world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    AppearanceTextures, CameraKey, SceneClip,
+    AppearanceTextures, CameraKey,
     camera_motion::CameraMotion,
-    library::Mappings,
-    overworld::document::{self, Model, Presentation},
+    field_audio::document::{EFFECTS, SPEECH},
+    overworld::{
+        CinematicDialogue,
+        document::{
+            self, Model, ModelKey, Presentation,
+            cinematics::{Completion, CompletionEffect, Key},
+        },
+    },
+    resources::NativeBindings,
+    sound,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::Path};
@@ -17,17 +26,6 @@ use std::{collections::BTreeMap, fs, path::Path};
 struct Names {
     name: String,
     actors: BTreeMap<u8, String>,
-}
-
-fn clip(path: String, slot: u16) -> SceneClip {
-    SceneClip {
-        motion: path,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: None,
-        pose_chains: Vec::new(),
-    }
 }
 
 pub fn camera(source: &[u8]) -> Result<Vec<u8>> {
@@ -71,7 +69,7 @@ pub fn camera(source: &[u8]) -> Result<Vec<u8>> {
 
 /// The output set is collected before writing so an unsupported native asset
 /// cannot leave a half-published cinematic owner.
-pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
+pub fn cook(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
     let rel = Rel::read(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
     let rules = world_cinematic_rules::read(&rel)?;
     let names: BTreeMap<u16, Names> =
@@ -80,6 +78,21 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
         names.keys().copied().eq(513..=526),
         "incomplete cinematic names"
     );
+    let sound_bindings: NativeBindings<sound::Definition> =
+        crate::authoring::read_json(library, EFFECTS)?;
+    let voice_bindings: NativeBindings<sound::Definition> =
+        crate::authoring::read_json(library, SPEECH)?;
+    let bindings = NativeBindings::<Presentation>::new(
+        names
+            .iter()
+            .map(|(&id, scene)| {
+                Ok((
+                    u32::from(id),
+                    Key::new(format!("world/cinematics/{}", scene.name))?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    )?;
     let native_slots = rel.slice(5, 0x168, 8)?;
     let motion_slots = (0..4)
         .map(|index| {
@@ -91,7 +104,6 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
         })
         .collect::<Result<Vec<_>>>()?;
     let mut files = BTreeMap::<String, Vec<u8>>::new();
-    let mut artwork = Vec::<(String, Vec<u8>)>::new();
     let mut mappings = BTreeMap::new();
 
     for (index, (id, names)) in names.into_iter().enumerate() {
@@ -115,6 +127,9 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
         let mut actors = BTreeMap::new();
 
         for (slot, name) in names.actors {
+            let actor_key =
+                ModelKey::new(format!("world/models/cinematics/{}/{name}", names.name))?;
+            let actor_owner = actor_key.as_str();
             let package = member(&archive, usize::from(slot), count)?
                 .with_context(|| format!("missing cinematic {} actor {slot}", names.name))?;
             let package_count = dol::u32(package, 0)? as usize;
@@ -134,20 +149,9 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
             let mut textures = Vec::new();
             let mut alpha = Vec::new();
             for texture in 0..dol::u32(tpl, 4)? as usize {
-                let candidate = format!(
-                    "world/cinematics/artwork/{}-{name}-{}.ktx2",
-                    names.name,
-                    texture + 1
-                );
+                let path = format!("{actor_owner}/texture-{}.ktx2", texture + 1);
                 let (bytes, transparent) = world_texture::tpl_texture(tpl, texture)?;
-                let path = if let Some((path, _)) =
-                    artwork.iter().find(|(_, existing)| *existing == bytes)
-                {
-                    path.clone()
-                } else {
-                    artwork.push((candidate.clone(), bytes));
-                    candidate
-                };
+                files.insert(path.clone(), bytes);
                 textures.push(path);
                 alpha.push(transparent);
             }
@@ -166,7 +170,7 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
                 });
                 part.secondary_motion = world_gpl::thoda_cape(resource)?;
             }
-            let mesh = format!("{owner}/{name}.glb");
+            let mesh = format!("{actor_owner}/model.glb");
             files.insert(mesh.clone(), glb.clone());
             part.mesh = mesh;
             for (motion_index, &native_slot) in motion_slots.iter().enumerate() {
@@ -174,7 +178,7 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
                     continue;
                 }
                 if let Some(source) = member(package, native_slot, package_count)? {
-                    let path = format!("{owner}/{name}-motion-{motion_index}.glb");
+                    let path = format!("{actor_owner}/motion-{motion_index}.glb");
                     files.insert(
                         path.clone(),
                         world_motion::encode(source, &glb).with_context(|| {
@@ -184,43 +188,78 @@ pub fn cook_world_cinematics(root: &Path, library: &Path, selected: Option<u16>)
                             )
                         })?,
                     );
-                    let mut bound = clip(path, motion_index as u16);
+                    let mut bound = clip(path, motion_index as u16, None);
                     if matches!(id, 514 | 515) && slot == 1 {
                         bound.pose_chains = vec!["cape-left".into(), "cape-right".into()];
                     }
                     part.clips.push(bound);
                 }
             }
-            let path = format!("{owner}/{name}.json");
+            let path = actor_key.entry_path();
             files.insert(
                 path.clone(),
-                resonance_asset_writer::json::encode(&Model { parts: vec![part] })?,
+                resonance_asset_writer::json::encode(&Model {
+                    parts: vec![part],
+                    rider: None,
+                    marker_presentation: Default::default(),
+                })?,
             );
-            actors.insert(slot, path);
+            actors.insert(slot, actor_key);
         }
         files.insert(
-            format!("{owner}/cinematic.json"),
+            format!("{owner}/cinematic.jsonc"),
             resonance_asset_writer::json::encode(&Presentation {
                 world: rule.world,
-                presentation: rule.presentation.clone(),
+                return_state: None,
+                presentation: rule.presentation.clone().try_map(|id| {
+                    Ok::<_, anyhow::Error>(sound_bindings.target(u32::try_from(id)?)?.clone())
+                })?,
                 camera: camera_path,
                 actors,
-                dialogue: rule.dialogue.clone(),
+                dialogue: rule
+                    .dialogue
+                    .iter()
+                    .map(|line| {
+                        Ok(CinematicDialogue {
+                            tick: line.tick,
+                            duration: line.duration,
+                            speaker: crate::characters::source_key(u32::from(line.speaker))?,
+                            text: line.text.clone(),
+                            voice: voice_bindings.target(line.voice)?.clone(),
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+                sky: !matches!(id, 521 | 526),
+                camera_shake: match id {
+                    520 => Some(0),
+                    517 => Some(1620),
+                    _ => None,
+                },
+                completion: Completion {
+                    effects: match id {
+                        516 => vec![CompletionEffect::SetGlobal {
+                            index: 20,
+                            value: 1,
+                        }],
+                        518 => vec![CompletionEffect::SetReturnMount {
+                            mount: resonance_content::overworld::Mount::Rheairds,
+                        }],
+                        _ => vec![],
+                    },
+                    next: (id == 516)
+                        .then(|| bindings.target(517).cloned())
+                        .transpose()?,
+                },
             })?,
         );
-        mappings.insert(u32::from(id), names.name);
+        mappings.insert(u32::from(id), bindings.target(u32::from(id))?.clone());
     }
-    files.extend(artwork);
     ensure!(!mappings.is_empty(), "unknown world cinematic ID");
     if selected.is_none() {
         files.insert(
-            document::CINEMATICS.into(),
-            resonance_asset_writer::json::encode(&Mappings::new(mappings)?)?,
+            document::cinematics::BINDINGS.into(),
+            resonance_asset_writer::json::encode(&NativeBindings::<Presentation>::new(mappings)?)?,
         );
     }
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    crate::output::write_files(library, files)
 }

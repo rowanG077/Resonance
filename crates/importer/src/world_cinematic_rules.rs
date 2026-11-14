@@ -1,13 +1,13 @@
 //! Authored scene controls plus the few native REL tables they refer to.
 use crate::{dol, rel::Rel};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use resonance_content::{TextureAnimation, overworld::*};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 struct Catalogue {
-    atlas_sequences: BTreeMap<String, AtlasSequence>,
+    end_audio: Vec<CinematicAudio<i16>>,
     scenes: BTreeMap<u16, Recipe>,
 }
 
@@ -27,10 +27,12 @@ pub(crate) fn retained_sounds() -> Result<Vec<u32>> {
 struct Recipe {
     world: World,
     fade: CinematicFade,
-    initial_audio: Vec<CinematicAudio>,
-    audio: Vec<CinematicAudioEvent>,
-    end_audio: Vec<CinematicAudio>,
+    #[serde(default)]
+    initial_audio: Vec<CinematicAudio<i16>>,
+    #[serde(default)]
+    audio: Vec<CinematicAudioEvent<i16>>,
     sound_table: Option<SoundTable>,
+    #[serde(default)]
     actors: BTreeMap<u8, ActorRecipe>,
     dialogue: Option<DialogueRecipe>,
 }
@@ -55,8 +57,10 @@ struct DialogueStyle {
 
 #[derive(Deserialize)]
 struct ActorRecipe {
+    #[serde(default)]
     render: CinematicActor,
     opacity_table: Option<usize>,
+    #[serde(default)]
     uv: Vec<UvRecipe>,
 }
 
@@ -75,29 +79,13 @@ enum UvMotion {
     Scroll {
         axis: usize,
         period: u32,
-    },
-    Atlas {
-        axis: usize,
-        sequence: String,
-        window_table: Option<usize>,
+        step: Option<u32>,
     },
     Linear {
         axis: usize,
         hold: u32,
         pieces: Vec<LinearPiece>,
     },
-}
-
-#[derive(Deserialize)]
-struct AtlasSequence {
-    denominator: u16,
-    runs: Vec<AtlasRun>,
-}
-
-#[derive(Deserialize)]
-struct AtlasRun {
-    ticks: u16,
-    frame: u16,
 }
 
 #[derive(Deserialize)]
@@ -136,15 +124,9 @@ impl Scalar {
     }
 }
 
-fn uv_track(
-    recipe: UvRecipe,
-    rel: &Rel,
-    sequences: &BTreeMap<String, AtlasSequence>,
-) -> Result<CinematicUv> {
+fn uv_track(recipe: UvRecipe, rel: &Rel) -> Result<CinematicUv> {
     let axis = match &recipe.motion {
-        UvMotion::Scroll { axis, .. }
-        | UvMotion::Atlas { axis, .. }
-        | UvMotion::Linear { axis, .. } => *axis,
+        UvMotion::Scroll { axis, .. } | UvMotion::Linear { axis, .. } => *axis,
     };
     ensure!(axis < 2, "invalid cinematic UV axis");
     let offset = |value| {
@@ -152,67 +134,20 @@ fn uv_track(
         pair[axis] = value;
         pair
     };
-    let interpolation = if matches!(recipe.motion, UvMotion::Atlas { .. }) {
-        resonance_content::TextureInterpolation::Step
-    } else {
-        resonance_content::TextureInterpolation::Scroll
-    };
+    let interpolation = resonance_content::TextureInterpolation::Scroll;
     let (offsets, loop_start) = match recipe.motion {
-        UvMotion::Scroll { period, .. } => {
+        UvMotion::Scroll { period, step, .. } => {
+            let step = step.unwrap_or(1);
             ensure!(
-                (1..=36000).contains(&period),
+                (1..=36000).contains(&period) && step != 0 && period.is_multiple_of(step),
                 "invalid cinematic scroll period"
             );
             (
                 (0..period)
-                    .map(|tick| offset(tick as f32 / period as f32))
+                    .map(|tick| offset((tick / step * step) as f32 / period as f32))
                     .collect(),
                 0,
             )
-        }
-        UvMotion::Atlas {
-            sequence,
-            window_table,
-            ..
-        } => {
-            let sequence = sequences
-                .get(&sequence)
-                .context("missing cinematic atlas sequence")?;
-            ensure!(
-                sequence.denominator != 0 && !sequence.runs.is_empty(),
-                "invalid cinematic atlas sequence"
-            );
-            let duration: usize = sequence.runs.iter().map(|run| usize::from(run.ticks)).sum();
-            ensure!(
-                duration <= 36000 && sequence.runs.iter().all(|run| run.ticks != 0),
-                "invalid cinematic atlas duration"
-            );
-            let begin = if let Some(table) = window_table {
-                let row = rel.slice(5, table, 8)?;
-                let begin = dol::u32(row, 0)?;
-                let end = dol::u32(row, 4)?;
-                ensure!(
-                    begin <= end && end < 36000 && end - begin + 1 == duration as u32,
-                    "cinematic atlas window mismatch"
-                );
-                begin as usize
-            } else {
-                0
-            };
-            let mut offsets = vec![[0.; 2]; begin];
-            for run in &sequence.runs {
-                offsets.extend(std::iter::repeat_n(
-                    offset(f32::from(run.frame) / f32::from(sequence.denominator)),
-                    usize::from(run.ticks),
-                ));
-            }
-            let loop_start = if window_table.is_some() {
-                offsets.push([0.; 2]);
-                offsets.len() - 1
-            } else {
-                0
-            };
-            (offsets, loop_start)
         }
         UvMotion::Linear { hold, pieces, .. } => {
             ensure!(
@@ -253,10 +188,68 @@ fn uv_track(
     })
 }
 
+/// The ranch explosions share one controller. Its two native tables hold
+/// three burst windows and four pulse windows per scene, in actor-slot order.
+fn ranch_actors(rel: &Rel, id: u16) -> Result<BTreeMap<u8, CinematicActor>> {
+    let mut actors = BTreeMap::new();
+    for (first, count, table) in [(1, 3, 0x27c), (4, 4, 0x2c4)] {
+        let offset = table + usize::from(id - 522) * count * 8;
+        for (index, row) in rel.slice(5, offset, count * 8)?.chunks_exact(8).enumerate() {
+            let (begin, end) = (dol::u32(row, 0)?, dol::u32(row, 4)?);
+            let ticks = if first == 1 { 47 } else { 95 };
+            ensure!(
+                end < 36000 && end.checked_sub(begin) == Some(ticks - 1),
+                "cinematic atlas window mismatch"
+            );
+            let mut offsets = vec![[0.; 2]; begin as usize];
+            offsets.extend((0..ticks).map(|elapsed| {
+                let frame = if first == 1 {
+                    (((elapsed + 1) / 6 + 1) as f32) / 8.
+                } else {
+                    let pulse = match elapsed / 2 {
+                        0..3 => 1,
+                        3..9 => 2,
+                        9..16 => 3,
+                        16..24 => 4,
+                        24..29 => 3,
+                        29..34 => 2,
+                        34..43 => 1,
+                        _ => 0,
+                    };
+                    pulse as f32 / 4.
+                };
+                [0., frame]
+            }));
+            let loop_start = offsets.len();
+            offsets.push([0.; 2]);
+            actors.insert(
+                first + index as u8,
+                CinematicActor {
+                    depth_write: Some(false),
+                    depth_test: Some(true),
+                    blend: Some(CinematicBlend::Additive),
+                    uv: vec![CinematicUv {
+                        clock: CinematicClock::Scene,
+                        animation: TextureAnimation {
+                            texture: 0,
+                            interpolation: resonance_content::TextureInterpolation::Step,
+                            delay_ticks: 0,
+                            offsets,
+                            loop_start,
+                        },
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    Ok(actors)
+}
+
 pub(crate) struct SceneRule {
     pub world: World,
-    pub presentation: CinematicPresentation,
-    pub dialogue: Vec<CinematicDialogue>,
+    pub presentation: CinematicPresentation<i16>,
+    pub dialogue: Vec<CinematicDialogue<u32, u8>>,
 }
 
 pub(crate) fn read(rel: &Rel) -> Result<BTreeMap<u16, SceneRule>> {
@@ -301,7 +294,7 @@ pub(crate) fn read(rel: &Rel) -> Result<BTreeMap<u16, SceneRule>> {
                         tick: u32::try_from(i16::from_be_bytes(row[..2].try_into()?))?,
                         before_dialogue: false,
                         action: CinematicAudio::Sound {
-                            id: i16::from_be_bytes(row[2..4].try_into()?),
+                            sound: i16::from_be_bytes(row[2..4].try_into()?),
                             pan: 64,
                             volume: 127,
                             slot: None,
@@ -311,25 +304,29 @@ pub(crate) fn read(rel: &Rel) -> Result<BTreeMap<u16, SceneRule>> {
                 }
             }
             audio.sort_by_key(|event| (event.tick, !event.before_dialogue));
-            let actors = recipe
-                .actors
-                .into_iter()
-                .map(|(actor, mut source)| {
-                    if let Some(at) = source.opacity_table {
-                        let row = rel.slice(5, at, 4)?;
-                        source.render.opacity = Some(CinematicOpacity {
-                            begin: u32::from(dol::u16(row, 0)?),
-                            end: u32::from(dol::u16(row, 2)?),
-                        });
-                    }
-                    source.render.uv = source
-                        .uv
-                        .into_iter()
-                        .map(|uv| uv_track(uv, rel, &catalogue.atlas_sequences))
-                        .collect::<Result<_>>()?;
-                    Ok((actor, source.render))
-                })
-                .collect::<Result<_>>()?;
+            let actors = if (522..=524).contains(&id) {
+                ranch_actors(rel, id)?
+            } else {
+                recipe
+                    .actors
+                    .into_iter()
+                    .map(|(actor, mut source)| {
+                        if let Some(at) = source.opacity_table {
+                            let row = rel.slice(5, at, 4)?;
+                            source.render.opacity = Some(CinematicOpacity {
+                                begin: u32::from(dol::u16(row, 0)?),
+                                end: u32::from(dol::u16(row, 2)?),
+                            });
+                        }
+                        source.render.uv = source
+                            .uv
+                            .into_iter()
+                            .map(|uv| uv_track(uv, rel))
+                            .collect::<Result<_>>()?;
+                        Ok((actor, source.render))
+                    })
+                    .collect::<Result<_>>()?
+            };
             Ok((
                 id,
                 SceneRule {
@@ -338,7 +335,7 @@ pub(crate) fn read(rel: &Rel) -> Result<BTreeMap<u16, SceneRule>> {
                         fade: recipe.fade,
                         initial_audio: recipe.initial_audio,
                         audio,
-                        end_audio: recipe.end_audio,
+                        end_audio: catalogue.end_audio.clone(),
                         actors,
                     },
                     dialogue,
