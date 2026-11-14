@@ -4820,6 +4820,7 @@ dependencies = [
  "resonance-content",
  "resonance-importer",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

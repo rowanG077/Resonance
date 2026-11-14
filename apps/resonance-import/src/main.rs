@@ -5,6 +5,7 @@ use nod::{
     read::{DiscOptions, DiscReader, PartitionOptions},
 };
 use std::{
+    collections::BTreeSet,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -35,37 +36,17 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Build an additive arte mod from authored sources and a cooked reference pose.
-    PrepareArteMod {
-        #[arg(long)]
-        source: PathBuf,
-        #[arg(long)]
-        assets: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Inspect startup-resolved documents from granular assets and ordered mods.
-    Resolve {
-        #[arg(long)]
-        assets: PathBuf,
-        #[arg(long = "mod")]
-        mods: Vec<PathBuf>,
-        /// One logical document; omit to print all assembled documents.
-        #[arg(long)]
-        document: Option<String>,
-    },
-    /// Split a logical document into independently owned mod source files.
-    SplitDocument {
-        #[arg(long)]
-        input: PathBuf,
-        /// Logical runtime path, such as game/items.json.
-        #[arg(long)]
-        document: String,
-        #[arg(long)]
-        output: PathBuf,
-    },
     /// Decode native effect declarations for an external observation.
     InspectEffectTemplates,
+    /// Observe original projectile rows with their current declared artwork.
+    InspectEnemyProjectiles {
+        #[arg(long)]
+        package: PathBuf,
+        #[arg(long)]
+        assets: PathBuf,
+        #[arg(long)]
+        original: u8,
+    },
     /// Bind one observed package motion to its receiving party body.
     BindFixtureMotion {
         #[arg(long)]
@@ -105,69 +86,56 @@ fn main() -> Result<()> {
     let Some(command) = args.command else {
         let extracted = Path::new(EXTRACTED_DISCS);
         if let (Some(disc1), Some(disc2)) = (&args.disc1, &args.disc2) {
-            if extracted.exists() {
-                let extraction = extracted.canonicalize()?;
-                for disc in [disc1, disc2] {
-                    let source = disc
-                        .canonicalize()
-                        .with_context(|| format!("open disc image {}", disc.display()))?;
-                    ensure!(
-                        !source.starts_with(&extraction),
-                        "disc image {} must be outside extraction directory {}",
-                        disc.display(),
-                        extracted.display()
-                    );
-                }
-                fs::remove_dir_all(extracted)?;
+            resonance_importer::check_mods_directory(
+                &args.mods_directory,
+                &[disc1, disc2, extracted, &args.output],
+            )?;
+            resonance_importer::Destination::new(&args.output, &[disc1, disc2, extracted])?;
+            for image in [disc1, disc2] {
+                image
+                    .canonicalize()
+                    .with_context(|| format!("open disc image {}", image.display()))?;
+            }
+            for directory in ["disc1", "disc2"] {
+                resonance_importer::Destination::new(&extracted.join(directory), &[disc1, disc2])?;
             }
             eprintln!("Reading disc 1: {}", disc1.display());
-            extract(disc1, None, Some(0))?;
+            extract(disc1, None, Some(0), &args.mods_directory)?;
             eprintln!("Reading disc 2 supplement: {}", disc2.display());
-            extract(disc2, None, Some(1))?;
+            extract(disc2, None, Some(1), &args.mods_directory)?;
         }
         eprintln!("Cooking asset library: {}", args.output.display());
         cook(extracted, &args.output, &args.mods_directory)?;
         return Ok(());
     };
     match command {
-        Action::PrepareArteMod {
-            source,
+        Action::InspectEnemyProjectiles {
+            package,
             assets,
-            output,
+            original,
         } => {
-            resonance_importer::prepare_arte_mod(&source, &assets, &output)?;
-        }
-        Action::Resolve {
-            assets,
-            mods,
-            document,
-        } => {
-            let library = resonance_content::library::Library::open_paths(&assets, &mods)?;
-            let value = if let Some(path) = document {
-                library
-                    .snapshot()
-                    .json::<serde_json::Value>(&path, resonance_content::preparation::JSON_LIMIT)?
-            } else {
-                let documents = library
-                    .resolved_documents()
-                    .map(|(path, bytes)| {
-                        Ok((
-                            path.to_owned(),
-                            serde_json::from_slice::<serde_json::Value>(&bytes)?,
-                        ))
-                    })
-                    .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
-                serde_json::json!({"documents":documents})
-            };
-            println!("{}", serde_json::to_string_pretty(&value)?);
-        }
-        Action::SplitDocument {
-            input,
-            document,
-            output,
-        } => {
-            let value = serde_json::from_slice(&fs::read(input)?)?;
-            resonance_importer::publish_document(&output, &document, &value)?;
+            use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
+            use sha2::{Digest, Sha256};
+            let mut snapshot = Library::open(&assets, &[])?.snapshot();
+            let rows = resonance_importer::inspect_enemy_projectiles(
+                &fs::read(package)?,
+                original,
+                |path| snapshot.read(path, resonance_content::preparation::ASSET_LIMIT),
+            )?;
+            let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
+            let pins = files
+                .iter()
+                .map(|(path, bytes)| {
+                    (
+                        path,
+                        Sha256::digest(bytes)
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            println!("{}", serde_json::json!({"projectiles":rows,"files":pins}));
         }
         Action::InspectEffectTemplates => {
             let mut bytes = Vec::new();
@@ -197,12 +165,15 @@ fn main() -> Result<()> {
         Action::CookAll { extracted, output } => {
             cook(&extracted, &output, &args.mods_directory)?;
         }
-        Action::Extract { disc, output } => extract(&disc, output.as_deref(), None)?,
+        Action::Extract { disc, output } => {
+            extract(&disc, output.as_deref(), None, &args.mods_directory)?
+        }
     }
     Ok(())
 }
 
 fn cook(extracted: &Path, output: &Path, mods: &Path) -> Result<()> {
+    resonance_importer::check_mods_directory(mods, &[extracted, output])?;
     resonance_importer::cook_all(extracted, output)?;
     install_ghost_wolf(output, mods)?;
     println!("Cooked assets: {}", output.display());
@@ -211,10 +182,13 @@ fn cook(extracted: &Path, output: &Path, mods: &Path) -> Result<()> {
 
 fn install_ghost_wolf(assets: &Path, mods: &Path) -> Result<()> {
     let output = mods.join("000100-ghost-wolf");
-    eprintln!("Installing Ghost Wolf: {}", output.display());
-    resonance_importer::install_ghost_wolf(assets, &output)
-        .context("install bundled Ghost Wolf mod")?;
-    println!("Installed Ghost Wolf: {}", output.display());
+    if resonance_importer::install_ghost_wolf(assets, &output)
+        .context("install bundled Ghost Wolf mod")?
+    {
+        println!("Installed Ghost Wolf: {}", output.display());
+    } else {
+        println!("Kept existing Ghost Wolf files: {}", output.display());
+    }
     Ok(())
 }
 
@@ -230,12 +204,20 @@ const SUPPLEMENT: [&str; 9] = [
     "MOV/s10.h4m",
 ];
 
-fn extract(disc_path: &Path, output: Option<&Path>, expected_disc: Option<u8>) -> Result<()> {
+fn extract(
+    disc_path: &Path,
+    output: Option<&Path>,
+    expected_disc: Option<u8>,
+    mods: &Path,
+) -> Result<()> {
     let disc = DiscReader::new(disc_path, &DiscOptions::default())
         .with_context(|| format!("open disc image {}", disc_path.display()))?;
     let header = disc.header();
     ensure!(
-        header.game_id_str() == "GQSEAF" && header.disc_version == 0 && header.is_gamecube(),
+        header.game_id_str() == "GQSEAF"
+            && header.disc_version == 0
+            && header.is_gamecube()
+            && header.disc_num <= 1,
         "expected GameCube GQSEAF revision 0"
     );
     if let Some(number) = expected_disc {
@@ -250,10 +232,42 @@ fn extract(disc_path: &Path, output: Option<&Path>, expected_disc: Option<u8>) -
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
         Path::new(EXTRACTED_DISCS).join(format!("disc{}", u16::from(header.disc_num) + 1))
     });
-    let supplement_only = expected_disc == Some(1);
+    resonance_importer::check_mods_directory(mods, &[&output])?;
+    let supplement_only = header.disc_num == 1;
+    let destination = resonance_importer::Destination::new(&output, &[disc_path])?;
     let mut partition =
         disc.open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
     let meta = partition.meta()?;
+    let fst = meta.fst().map_err(anyhow::Error::msg)?;
+    let files = || {
+        fst.iter().filter(|(_, node, name)| {
+            node.is_file() && (!supplement_only || SUPPLEMENT.contains(&name.as_str()))
+        })
+    };
+    let mut missing = BTreeSet::from(SUPPLEMENT);
+    let mut total = 0;
+    for (_, _, name) in files() {
+        if supplement_only {
+            ensure!(
+                missing.remove(name.as_str()),
+                "duplicate disc two supplement entry: {name}"
+            );
+        }
+        ensure!(
+            !name.is_empty()
+                && !name.contains(['\\', ':'])
+                && Path::new(&name)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_))),
+            "unsafe disc path {name}"
+        );
+        total += 1;
+    }
+    ensure!(
+        !supplement_only || missing.is_empty(),
+        "disc two supplement is incomplete: missing {missing:?}"
+    );
+    destination.clear()?;
     if !supplement_only {
         fs::create_dir_all(output.join("sys"))?;
         for (name, bytes) in [
@@ -266,31 +280,13 @@ fn extract(disc_path: &Path, output: Option<&Path>, expected_disc: Option<u8>) -
             fs::write(output.join("sys").join(name), bytes)?;
         }
     }
-    let fst = meta.fst().map_err(anyhow::Error::msg)?;
-    let total = fst
-        .iter()
-        .filter(|(_, node, name)| {
-            node.is_file() && (!supplement_only || SUPPLEMENT.contains(&name.as_str()))
-        })
-        .count();
-    let mut count = 0;
-    for (_, node, name) in fst.iter() {
-        if !node.is_file() || supplement_only && !SUPPLEMENT.contains(&name.as_str()) {
-            continue;
-        }
-        ensure!(
-            !name.is_empty()
-                && Path::new(&name)
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_))),
-            "unsafe disc path {name}"
-        );
+    for (index, (_, node, name)) in files().enumerate() {
         let mut bytes = Vec::new();
         partition.open_file(node)?.read_to_end(&mut bytes)?;
         let target = output.join("files").join(&name);
         fs::create_dir_all(target.parent().expect("file has a parent"))?;
         fs::write(target, bytes)?;
-        count += 1;
+        let count = index + 1;
         if count % 100 == 0 || count == total {
             eprintln!(
                 "  [{count}/{total} files] Extracting {}: {name}",
@@ -298,10 +294,6 @@ fn extract(disc_path: &Path, output: Option<&Path>, expected_disc: Option<u8>) -
             );
         }
     }
-    ensure!(
-        !supplement_only || count == SUPPLEMENT.len(),
-        "disc 2 is missing required supplemental files"
-    );
-    eprintln!("Read {count} source files from {}", disc_path.display());
+    eprintln!("Read {total} source files from {}", disc_path.display());
     Ok(())
 }
