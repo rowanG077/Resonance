@@ -45,15 +45,7 @@ impl Playback {
         if let Some(party) = &field.events.world.party {
             let preferences = &party.settings.preferences;
             self.control.stereo(preferences.stereo)?;
-            self.control.levels([
-                preferences.volumes.music,
-                preferences.volumes.effects,
-                if preferences.event_voiceover {
-                    preferences.volumes.voice
-                } else {
-                    0
-                },
-            ])?;
+            self.control.levels(party.field_audio_levels())?;
         }
         self.control
             .movie(field.events.world.movie.as_ref().is_some_and(|movie| {

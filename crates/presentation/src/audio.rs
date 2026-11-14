@@ -214,11 +214,10 @@ pub fn record_title_music(
 mod tests {
     use super::*;
 
-    fn assets() -> std::path::PathBuf {
-        std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
-            Into::into,
-        )
+    fn menu_program_assets() -> Result<std::path::PathBuf> {
+        std::env::var_os("RESONANCE_TEST_ASSETS")
+            .map(std::path::PathBuf::from)
+            .context("set RESONANCE_TEST_ASSETS to a library with sequenced menu cues")
     }
 
     #[test]
@@ -228,7 +227,7 @@ mod tests {
             cue::Studio,
             sequence::{LiveControls, stream::Stream},
         };
-        let root = assets();
+        let root = menu_program_assets()?;
         let library = resonance_content::library::Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
         let startup: resonance_content::startup::Definition = snapshot.json(
@@ -353,7 +352,7 @@ mod tests {
     #[test]
     #[ignore = "requires cooked menu program samples; never opens a device"]
     fn every_menu_sample_preserves_complete_decoded_pcm() -> Result<()> {
-        let root = assets();
+        let root = menu_program_assets()?;
         let library = resonance_content::library::Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
         let startup: resonance_content::startup::Definition = snapshot.json(
@@ -513,7 +512,11 @@ mod tests {
     #[test]
     #[ignore = "requires cooked title music; never opens a device"]
     fn title_music_preserves_playback_across_the_first_score_loop() -> Result<()> {
-        let library = resonance_content::library::Library::open(&assets(), &[])?;
+        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
+            Into::into,
+        );
+        let library = resonance_content::library::Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
         let startup: resonance_content::startup::Definition = snapshot.json(
             resonance_content::startup::PATH,
