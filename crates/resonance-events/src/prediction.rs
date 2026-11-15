@@ -94,7 +94,7 @@ impl GameWorld {
             played_ticks: self.played_ticks,
             reset_play_time: self.reset_play_time,
             effect_tick: self.effect_tick,
-            current_field: self.current_field,
+            current_field: self.current_field.clone(),
             ring_scenery: self.ring_scenery,
             debug_session: self.debug_session,
             skit: self.skit.clone(),
@@ -128,10 +128,11 @@ impl GameWorld {
             field_transition: self.field_transition.fork(fork),
             world_transition: self.world_transition.fork(fork),
             field_exit: self.field_exit.as_ref().map(|exit| exit.fork(fork)),
-            preload_field: self.preload_field,
+            preload_field: self.preload_field.clone(),
             movie: self.movie.fork(fork),
             voice: self.voice.clone(),
             voice_durations: self.voice_durations.clone(),
+            voice_key_durations: self.voice_key_durations.clone(),
             field_camera: self.field_camera.clone(),
             input_enabled: self.input_enabled,
             menu_disabled: self.menu_disabled,
@@ -153,7 +154,7 @@ impl GameWorld {
             exit_door: self.exit_door,
             audio_commands: self.audio_commands.clone(),
             rumble: self.rumble,
-            ambient_voices: self.ambient_voices,
+            ambient_voices: self.ambient_voices.clone(),
             voice_banks: self.voice_banks,
             emotes: self.emotes.clone(),
             damage_numbers: self.damage_numbers.clone(),
@@ -205,8 +206,8 @@ mod tests {
         );
         world.insert_actor(1, actor);
         world.resource_requests.push(crate::ResourceRequest {
-            id: 1,
-            handle: 2,
+            selection: resonance_content::field::document::ResourceSelection::NativeAnimation(1),
+            action: crate::ResourceAction::Load { handle: 2 },
             operation: operation.clone(),
         });
         let mut fork = OperationFork::default();

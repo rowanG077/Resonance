@@ -1,5 +1,6 @@
 use crate::animation::{Animation, slot};
 use std::collections::BTreeMap;
+use symphonia_constants::{MusicControl, MusicId};
 
 /// Transient player dimensions. Field entry resets these; the scenario may
 /// restore them for a narrow passage through native 0x79.
@@ -74,8 +75,8 @@ pub(crate) struct FieldModelSample {
 #[derive(Clone)]
 pub struct FieldModelStart {
     pub instance: u64,
-    model_resource: u32,
-    pub resource: u32,
+    model_resource: Option<u32>,
+    pub resource: Option<u32>,
     pub tick: u32,
     pub effect_tick: u32,
     pub animation: Option<Animation>,
@@ -94,7 +95,12 @@ pub struct Actor {
     pub instance: u64,
     pub(crate) update_order: usize,
     pub(crate) authored_handle: Option<i32>,
-    pub resource: u32,
+    pub resource: Option<u32>,
+    pub character: Option<resonance_content::characters::Key>,
+    pub party_member: bool,
+    /// Native SetPlayerModel temporarily owns the body until explicit party/outfit restoration.
+    pub costume_override: bool,
+    pub native_resource: Option<u32>,
     pub position: [f32; 3],
     pub(crate) sampled_field_model: Option<FieldModelSample>,
     pub(crate) visual_lift: Option<crate::projectile::VisualLift>,
@@ -180,8 +186,9 @@ pub struct Actor {
     pub(crate) emitter: Option<crate::emitter::Emitter>,
     pub ring_station: bool,
     pub attachment: Option<Attachment>,
-    /// Equipment-placeholder identity, retained when a scene throws or hands it off.
+    /// Native equipment choreography and its actual owner survive detached throws.
     pub field_weapon: Option<FieldWeapon>,
+    pub field_weapon_owner: Option<resonance_content::characters::Key>,
     pub motion: Option<ActorMotion>,
     pub(crate) input_motion: bool,
     /// Native movement rate remains readable after a scripted destination ends.
@@ -247,11 +254,11 @@ impl Actor {
 
     /// Native model-less emitters draw particles instead of an actor model.
     pub fn is_model_less_emitter(&self) -> bool {
-        self.resource == 0 && self.emitter.is_some()
+        self.resource.is_none() && self.emitter.is_some()
     }
 
-    pub fn model_resource(&self) -> u32 {
-        resonance_content::appearance::costume_resource(self.resource, self.appearance.costume)
+    pub fn model_resource(&self) -> Option<u32> {
+        self.appearance.model.or(self.resource)
     }
     fn live_field_pose(&self) -> FieldModelPose {
         FieldModelPose {
@@ -527,12 +534,22 @@ impl Actor {
     }
 
     pub fn new(resource: u32, position: [f32; 3]) -> Self {
+        Self::with_model(Some(resource), position)
+    }
+    pub fn empty(position: [f32; 3]) -> Self {
+        Self::with_model(None, position)
+    }
+    fn with_model(resource: Option<u32>, position: [f32; 3]) -> Self {
         Self {
             role: ActorRole::Ordinary,
             operation: None,
             instance: 0,
             authored_handle: None,
             resource,
+            character: None,
+            party_member: false,
+            costume_override: false,
+            native_resource: None,
             position,
             sampled_field_model: None,
             visual_lift: None,
@@ -597,6 +614,7 @@ impl Actor {
             ring_station: false,
             attachment: None,
             field_weapon: None,
+            field_weapon_owner: None,
             motion: None,
             input_motion: false,
             movement_speed: 0.,
@@ -640,6 +658,38 @@ impl Actor {
         if let Some(ai) = &mut self.autonomy {
             ai.speed = speed;
         }
+    }
+    /// The player controller (0x80023260) chooses a turn direction from raw
+    /// angles, quantizes the target, and snaps when both reach one 20-degree sector.
+    pub(crate) fn step_player_heading(&mut self) {
+        const SPEED: f32 = 20.;
+        let current = self.heading;
+        let delta = (360. + current) - (360. + self.target_heading);
+        let mut step = if delta.trunc() == 0. {
+            0.
+        } else if delta.abs() >= 180. {
+            SPEED.copysign(delta)
+        } else {
+            -SPEED.copysign(delta)
+        };
+        let target = (self.target_heading as i32).rem_euclid(360) as f32;
+        self.target_heading = target;
+        let positive = if current < 0. {
+            current + 360.
+        } else {
+            current
+        };
+        let distance = (target - positive).abs();
+        if distance < SPEED {
+            step = if step < 0. { -distance } else { distance };
+        }
+        let next = ((current + step) as i32 % 360) as f32;
+        let sector = |angle: f32| (angle.rem_euclid(360.) as i32) / SPEED as i32;
+        self.heading = if sector(next) == sector(target) {
+            target
+        } else {
+            next
+        };
     }
     pub(crate) fn step_heading(&mut self, controlled: bool, moving: bool) {
         if self.wings.is_some() {
@@ -749,7 +799,7 @@ pub struct Attachment {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldWeapon {
-    pub character: u8,
+    pub character: symphonia_constants::PartyCharacterId,
     pub slot: u8,
 }
 
@@ -757,14 +807,9 @@ impl FieldWeapon {
     /// Weapon joints also carry scene props; only known placeholders follow equipment.
     pub fn from_attachment(resource: u32, character: u32, bone: &str) -> Option<Self> {
         symphonia_constants::FieldEquipmentModelId::try_from(resource).ok()?;
-        if !(1..=9).contains(&character) {
-            return None;
-        }
+        let character = symphonia_constants::PartyCharacterId::try_from(character).ok()?;
         let slot = bone.strip_prefix("kk")?.parse::<u8>().ok()?;
-        (slot < 8).then_some(Self {
-            character: character as u8,
-            slot,
-        })
+        (slot < 8).then_some(Self { character, slot })
     }
 }
 #[derive(Debug, Clone, Default)]
@@ -775,7 +820,7 @@ pub struct Appearance {
     pub mouth: Option<Face>,
     pub expression: u8,
     pub costume_frame: u8,
-    pub costume: u8,
+    pub model: Option<u32>,
     pub model_hidden: bool,
     pub secondary_motion_disabled: bool,
     pub hidden_nodes: std::collections::BTreeSet<u16>,
@@ -879,10 +924,11 @@ fn bone_fraction(tick: u32, first_tick: u32, duration: u32) -> f32 {
 pub struct CameraTrack {
     pub resource: u32,
     pub start_tick: u32,
-    pub(crate) start_frame: f32,
+    pub(crate) frame: f32,
+    pub(crate) sampled_frames: [f32; 2],
     pub(crate) rate: f32,
     pub(crate) playing: bool,
-    pub(crate) repeat: bool,
+    pub(crate) repeat: u8,
     pub(crate) completed: bool,
     pub(crate) target_actor: i32,
     pub(crate) target_offset: [f32; 3],
@@ -900,7 +946,7 @@ pub struct GameWorld {
     pub reset_play_time: bool,
     pub effect_tick: u32,
     /// The owning scene's map, also available to its nested skit scripts.
-    pub current_field: Option<u32>,
+    pub current_field: Option<resonance_content::field::document::Key>,
     pub ring_scenery: resonance_content::field::RingScenery,
     /// Debug sessions are disabled for ordinary starts and New Game Plus.
     pub debug_session: bool,
@@ -944,11 +990,12 @@ pub struct GameWorld {
     pub field_transition: Option<FieldTransition>,
     pub world_transition: Option<WorldTransition>,
     pub(crate) field_exit: Option<crate::field_exit::DoorExit>,
-    pub preload_field: Option<u32>,
+    pub preload_field: Option<resonance_content::field::document::Key>,
     pub movie: Option<crate::dialogue::Movie>,
     /// Spoken dialogue duration is supplied by the game audio adapter.
     pub voice: Option<VoicePlayback>,
     pub voice_durations: std::sync::Arc<BTreeMap<u32, u32>>,
+    pub voice_key_durations: std::sync::Arc<BTreeMap<resonance_content::sound::Key, u32>>,
     pub field_camera: Option<crate::camera::CameraRig>,
     /// Present only in the encounter-owned event runtime.
     pub battle_event: Option<crate::battle_event::State>,
@@ -1005,8 +1052,9 @@ pub struct GameWorld {
 
 #[derive(Debug, Clone)]
 pub struct VoicePlayback {
-    pub resource: u32,
-    pub end_tick: u32,
+    pub resource: symphonia_script_vm::NativeValue,
+    /// Unprepared dynamic voices receive their clock before the next simulation update.
+    pub end_tick: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1030,29 +1078,87 @@ impl SavePoint {
 
 #[derive(Debug, Clone)]
 pub struct FieldTransition {
-    pub map: u32,
+    pub map: resonance_content::field::document::Key,
     pub position: [f32; 3],
     pub heading: f32,
     pub camera: Option<crate::camera::EntryCamera>,
     pub operation: crate::Operation,
 }
 
-/// Script field IDs >= 3000 enter the world service. Their second and fifth
-/// arguments are a landmark and exit octant, rather than field coordinates.
+/// A validated request carries a real resource identity after native adaptation.
 #[derive(Debug, Clone)]
 pub struct WorldTransition {
-    pub location: u16,
-    pub direction: i16,
-    /// Numbered cinematics retire their caller and enter this destination afterward.
-    pub following: Option<SceneDestination>,
+    pub target: WorldTarget,
     pub operation: crate::Operation,
 }
-
 #[derive(Debug, Clone, PartialEq)]
-pub struct SceneDestination {
-    pub map: u32,
-    pub position: [f32; 3],
-    pub heading: f32,
+pub enum WorldTarget {
+    Resume,
+    Landmark {
+        key: resonance_content::overworld::landmarks::Key,
+        direction: i16,
+    },
+    Cinematic {
+        key: resonance_content::overworld::document::cinematics::Key,
+        original: Option<u16>,
+        following: SceneDestination,
+    },
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum SceneDestination {
+    Field {
+        field: resonance_content::field::document::Key,
+        position: [f32; 3],
+        heading: f32,
+    },
+    Landmark {
+        key: resonance_content::overworld::landmarks::Key,
+        direction: i16,
+    },
+    ResumeWorld,
+}
+
+impl GameWorld {
+    pub fn party_actor(
+        &self,
+        owner: &resonance_content::characters::Key,
+    ) -> Result<Option<i32>, String> {
+        let mut actors = self.actors.iter().filter(|(_, actor)| {
+            actor.party_member && !actor.retiring && actor.character.as_ref() == Some(owner)
+        });
+        let first = actors.next().map(|(&id, _)| id);
+        if actors.next().is_some() {
+            return Err(format!("character {owner} has multiple live party actors"));
+        }
+        Ok(first)
+    }
+    pub fn party_actor_slot(
+        &mut self,
+        resources: &crate::ResourceLibrary,
+        owner: &resonance_content::characters::Key,
+    ) -> Result<i32, String> {
+        if let Some(actor) = self.party_actor(owner)? {
+            return Ok(actor);
+        }
+        if let Some(slot) = resources.entry(owner)?.native_actor_slot {
+            if self
+                .actors
+                .get(&slot)
+                .is_some_and(|actor| actor.character.as_ref() != Some(owner))
+            {
+                return Err(format!(
+                    "native party slot {slot} is occupied by another actor"
+                ));
+            }
+            return Ok(slot);
+        }
+        loop {
+            let id = self.allocate_effect()?;
+            if !self.actors.contains_key(&id) {
+                return Ok(id);
+            }
+        }
+    }
 }
 
 impl GameWorld {
@@ -1069,77 +1175,167 @@ impl GameWorld {
         }
     }
 
-    /// Cinematic completion publishes another scene request. The source remains
-    /// alive until the destination owner has prepared and accepted it.
-    pub fn request_destination(&mut self, destination: SceneDestination) -> Result<(), String> {
+    pub fn validate_destination(
+        &self,
+        destination: &SceneDestination,
+        resources: &crate::ResourceLibrary,
+    ) -> Result<(), String> {
+        match destination {
+            SceneDestination::Field {
+                field,
+                position,
+                heading,
+            } => {
+                if resources.fields.resolve(field).is_err() {
+                    return Err(format!("field {field} is not available"));
+                }
+                if !position.iter().chain([heading]).all(|n| n.is_finite()) {
+                    return Err("invalid field destination".into());
+                }
+            }
+            SceneDestination::Landmark { key, .. } => {
+                resources.entry(key)?;
+            }
+            SceneDestination::ResumeWorld => {
+                if self
+                    .party
+                    .as_ref()
+                    .and_then(|party| party.travel.overworld.as_ref())
+                    .is_none()
+                {
+                    return Err("world resume has no return position".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn check_transition(&self) -> Result<(), String> {
         if self.field_transition.is_some()
             || self.world_transition.is_some()
             || self.field_exit.is_some()
         {
             return Err("scene transition is already pending".into());
         }
-        if !destination
-            .position
-            .iter()
-            .chain([&destination.heading])
-            .all(|n| n.is_finite())
-        {
-            return Err("invalid scene destination".into());
-        }
-        if destination.map >= 3000 {
-            let location = destination.position[0];
-            if location.fract() != 0.
-                || !(0. ..=337.).contains(&location)
-                || destination.heading.fract() != 0.
-                || destination.heading < f32::from(i16::MIN)
-                || destination.heading > f32::from(i16::MAX)
-            {
-                return Err("invalid world destination".into());
+        Ok(())
+    }
+    /// Completion reserves and publishes before its caller commits prevalidated effects.
+    pub fn request_destination(
+        &mut self,
+        destination: SceneDestination,
+        resources: &crate::ResourceLibrary,
+    ) -> Result<(), String> {
+        self.check_transition()?;
+        self.validate_destination(&destination, resources)?;
+        match destination {
+            SceneDestination::Field {
+                field,
+                position,
+                heading,
+            } => {
+                let operation = self.operations.begin()?;
+                self.field_transition = Some(FieldTransition {
+                    map: field,
+                    position,
+                    heading: heading.rem_euclid(360.),
+                    camera: None,
+                    operation,
+                });
+                self.input_enabled = false;
             }
-            self.request_world(location as u16, destination.heading as i16, None)?;
-        } else {
-            self.field_transition = Some(FieldTransition {
-                map: destination.map,
-                position: destination.position,
-                heading: destination.heading.rem_euclid(360.),
-                camera: None,
-                operation: self.operations.begin()?,
-            });
-            self.input_enabled = false;
+            SceneDestination::Landmark { key, direction } => {
+                self.request_world_target(WorldTarget::Landmark { key, direction }, resources)?;
+            }
+            SceneDestination::ResumeWorld => {
+                self.request_world_target(WorldTarget::Resume, resources)?;
+            }
         }
         Ok(())
     }
-
+    pub fn request_world_target(
+        &mut self,
+        target: WorldTarget,
+        resources: &crate::ResourceLibrary,
+    ) -> Result<crate::Operation, String> {
+        self.check_transition()?;
+        resources
+            .namespace()?
+            .catalogue::<resonance_content::overworld::document::Definition>()
+            .and_then(|catalogue| catalogue.get(&resonance_content::resources::Key::new("world")?))
+            .map_err(|e| format!("{e:#}"))?;
+        match &target {
+            WorldTarget::Resume => {
+                self.validate_destination(&SceneDestination::ResumeWorld, resources)?
+            }
+            WorldTarget::Landmark { key, direction } => self.validate_destination(
+                &SceneDestination::Landmark {
+                    key: key.clone(),
+                    direction: *direction,
+                },
+                resources,
+            )?,
+            WorldTarget::Cinematic {
+                key,
+                original,
+                following,
+            } => {
+                use resonance_content::overworld::document::cinematics;
+                resources.entry(key)?;
+                if let Some(original) = original {
+                    let bindings = resources.namespace()?.document::<resonance_content::resources::NativeBindings<cinematics::Presentation>>(cinematics::BINDINGS).map_err(|e| format!("{e:#}"))?;
+                    if bindings
+                        .target(u32::from(*original))
+                        .map_err(|e| format!("{e:#}"))?
+                        != key
+                    {
+                        return Err("cinematic provenance does not match its binding".into());
+                    }
+                }
+                if matches!(following, SceneDestination::ResumeWorld) {
+                    if self.party.is_none() {
+                        return Err("cinematic requires a party".into());
+                    }
+                    // Its selected world is staged and checked by the receiver before activation.
+                } else {
+                    self.validate_destination(following, resources)?;
+                }
+            }
+        }
+        let operation = self.operations.begin()?;
+        self.world_transition = Some(WorldTransition {
+            target,
+            operation: operation.clone(),
+        });
+        self.input_enabled = false;
+        Ok(operation)
+    }
+    /// The original selector is decoded once; ordinary requests never retain it as identity.
     pub fn request_world(
         &mut self,
         location: u16,
         direction: i16,
         following: Option<SceneDestination>,
+        resources: &crate::ResourceLibrary,
     ) -> Result<crate::Operation, String> {
-        if self.field_transition.is_some()
-            || self.world_transition.is_some()
-            || self.field_exit.is_some()
-        {
-            return Err("scene transition is already pending".into());
-        }
-        let cinematic = (513..=526).contains(&location);
-        if !(location == 0
-            || (1..=98).contains(&location)
-            || (257..=337).contains(&location)
-            || cinematic)
-            || cinematic != following.is_some()
-        {
-            return Err("invalid world scene or cinematic continuation".into());
-        }
-        let operation = self.operations.begin()?;
-        self.world_transition = Some(WorldTransition {
-            location,
-            direction,
-            following,
-            operation: operation.clone(),
-        });
-        self.input_enabled = false;
-        Ok(operation)
+        let target = if (513..=526).contains(&location) {
+            WorldTarget::Cinematic {
+                key: resources.native_key("world_cinematic", u32::from(location))?,
+                original: Some(location),
+                following: following.ok_or("cinematic requires a destination")?,
+            }
+        } else {
+            if following.is_some() {
+                return Err("ordinary world entry cannot have a cinematic continuation".into());
+            }
+            if location == 0 {
+                WorldTarget::Resume
+            } else {
+                WorldTarget::Landmark {
+                    key: resources.native_key("world_location", u32::from(location))?,
+                    direction,
+                }
+            }
+        };
+        self.request_world_target(target, resources)
     }
 }
 
@@ -1179,12 +1375,14 @@ impl TryFrom<i16> for MusicCommand {
 
     fn try_from(command: i16) -> Result<Self, Self::Error> {
         // Dispatch these wire values before ordinary track IDs.
-        Ok(match command {
-            -1 => Self::Stop,
-            -2 => Self::Suspend,
-            -3 => Self::Resume,
-            97 => Self::PlayJingle(97),
-            0.. => Self::Play(command as u16),
+        Ok(match MusicControl::try_from(i32::from(command)) {
+            Ok(MusicControl::Stop) => Self::Stop,
+            Ok(MusicControl::Suspend) => Self::Suspend,
+            Ok(MusicControl::Resume) => Self::Resume,
+            Err(_) if i32::from(command) == i32::from(MusicId::HaveASweatDream) => {
+                Self::PlayJingle(MusicId::HaveASweatDream.raw())
+            }
+            Err(_) if command >= 0 => Self::Play(command as u16),
             _ => return Err("unknown native music command"),
         })
     }
@@ -1192,6 +1390,7 @@ impl TryFrom<i16> for MusicCommand {
 
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
+    Named(NamedAudioCommand),
     SoundReverb(u8),
     Voice {
         resource: u32,
@@ -1228,6 +1427,37 @@ pub enum AudioCommand {
         slot: u8,
     },
 }
+#[derive(Debug, Clone)]
+pub enum NamedAudioCommand {
+    Sound {
+        sound: resonance_content::sound::Key,
+        pan: u8,
+        volume: u8,
+        slot: Option<u8>,
+        repeat: bool,
+    },
+    Voice {
+        sound: resonance_content::sound::Key,
+        sample_rate: Option<u32>,
+        completion: Option<VoiceCompletion>,
+    },
+    Music {
+        music: resonance_content::music::Key,
+        mode: MusicMode,
+    },
+}
+#[derive(Debug, Clone)]
+pub struct VoiceCompletion {
+    pub signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub operation: crate::Operation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MusicMode {
+    Background,
+    Jingle,
+}
+
 impl AudioCommand {
     pub fn voice(resource: u32) -> Self {
         Self::Voice {
@@ -1253,13 +1483,7 @@ pub struct Trigger {
     /// Touch-trigger action and destination/preload hints, independent of activation.
     pub touch_metadata: [u32; 3],
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i16)]
-pub(crate) enum TriggerKind {
-    Touch = 1,
-    Automatic = 2,
-    Confirmed = 3,
-}
+pub(crate) use symphonia_constants::TriggerKind;
 impl Trigger {
     pub(crate) fn registry_kind(&self) -> u32 {
         match self.kind() {
@@ -1293,17 +1517,19 @@ pub struct TreasureChest {
     pub kind: TreasureKind,
 }
 pub use symphonia_constants::TreasureKind;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreasureReward {
-    Item(u16),
+    Item(resonance_content::items::Key),
     Gald(u16),
 }
 impl TreasureReward {
-    pub fn from_source(value: u16) -> Self {
-        match value.checked_sub(1024) {
+    pub fn from_source(value: u16, resources: &crate::ResourceLibrary) -> Result<Self, String> {
+        Ok(match value.checked_sub(1024) {
             Some(amount) => Self::Gald(amount),
-            None => Self::Item(value),
-        }
+            None => Self::Item(
+                resources.item(&symphonia_script_vm::NativeValue::Scalar(i32::from(value)))?,
+            ),
+        })
     }
 }
 impl GameWorld {
@@ -1380,7 +1606,7 @@ impl GameWorld {
                 }
             }
             if let Some(mut actor) = actor
-                && resources.model(actor.resource).is_some()
+                && resources.actor_model(&actor).is_some()
             {
                 actor.retiring = true;
                 actor.emitter = None;
@@ -1567,7 +1793,7 @@ impl GameWorld {
             .is_some_and(|actor| actor.motion.is_some())
     }
     pub fn actor_for_resource(&self, resource: u32) -> Option<&Actor> {
-        self.actors.values().find(|a| a.resource == resource)
+        self.actors.values().find(|a| a.resource == Some(resource))
     }
 }
 
@@ -1639,6 +1865,8 @@ impl Fade {
 }
 #[derive(Debug, Clone)]
 pub struct Overlay {
+    /// Prepared image-bank handle; independent of the actor's absent 3D model.
+    pub resource: u32,
     pub born: u32,
     pub size: [i32; 2],
     /// Tint and target alpha; `alpha` supplies the displayed alpha.

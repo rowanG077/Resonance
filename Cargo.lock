@@ -4785,6 +4785,7 @@ dependencies = [
  "symphonia-script",
  "symphonia-script-compiler",
  "symphonia-script-vm",
+ "tempfile",
  "tracing",
 ]
 
