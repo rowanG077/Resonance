@@ -1,23 +1,61 @@
 //! Data that survives a field change. Actors, waits, and VM instances do not.
 use crate::{GameWorld, party::Party, world::EventRecord};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script::authored::ScriptState;
-use symphonia_script_vm::Memory;
+use symphonia_script::{
+    Width,
+    authored::{AssetReference, ScriptState},
+};
+use symphonia_script_vm::{Memory, NativeValue};
 
-pub(crate) const GLOBAL_BYTES: u16 = 0x400;
-// The first sixteen words are expression temporaries and native/choice results.
-// The story counter is the first persistent script variable.
-pub(crate) const STORY_GLOBALS_START: u16 = 0x40;
+pub(crate) const GLOBAL_BYTES: u16 = symphonia_script::scenario::STORY_GLOBALS.end;
+pub(crate) const STORY_GLOBALS_START: u16 = symphonia_script::scenario::STORY_GLOBALS.start;
+
+/// A resource fills one exact native-width cell; its numeric backing bytes are zero.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedAssetCell {
+    pub offset: u16,
+    pub width: u8,
+    pub asset: AssetReference,
+}
+impl SavedAssetCell {
+    fn native_width(&self) -> Result<Width> {
+        Ok(match self.width {
+            1 => Width::S8,
+            2 => Width::S16,
+            4 => Width::S32,
+            _ => anyhow::bail!("invalid script resource cell width {}", self.width),
+        })
+    }
+}
+
+pub(crate) fn capture_script_memory(memory: &Memory) -> Result<(Vec<i32>, Vec<SavedAssetCell>)> {
+    let range = STORY_GLOBALS_START..GLOBAL_BYTES;
+    let assets = memory
+        .asset_cells(range.clone())?
+        .map(|cell| SavedAssetCell {
+            offset: cell.offset,
+            width: cell.width.bytes() as u8,
+            asset: cell.asset.clone(),
+        })
+        .collect();
+    let mut words = vec![0; usize::from(GLOBAL_BYTES / 4)];
+    for (word, bytes) in words
+        .iter_mut()
+        .skip(usize::from(STORY_GLOBALS_START / 4))
+        .zip(memory.scalar_bytes(range)?.chunks_exact(4))
+    {
+        *word = i32::from_be_bytes(bytes.try_into().unwrap());
+    }
+    Ok((words, assets))
+}
 
 /// Read a persistent global by its script index, excluding expression temporaries.
 pub fn script_global(memory: &Memory, index: i32) -> Result<i32> {
-    let count = i32::from((GLOBAL_BYTES - STORY_GLOBALS_START) / 4);
-    ensure!((0..count).contains(&index), "invalid script global {index}");
-    Ok(memory.read(
-        STORY_GLOBALS_START + index as u16 * 4,
-        symphonia_script::Width::S32,
-    )?)
+    let address = symphonia_script::scenario::global_address(i64::from(index))
+        .with_context(|| format!("invalid script global {index}"))?;
+    Ok(memory.read(address, Width::S32)?)
 }
 
 /// Save only the data that already survives ordinary field changes.
@@ -25,6 +63,7 @@ pub fn script_global(memory: &Memory, index: i32) -> Result<i32> {
 #[serde(deny_unknown_fields)]
 pub struct SavedProgress {
     pub script_globals: Vec<i32>,
+    pub legacy_assets: Vec<SavedAssetCell>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub script_state: ScriptState,
     pub party: Party,
@@ -35,9 +74,96 @@ pub struct SavedProgress {
     pub tick: u32,
 }
 impl SavedProgress {
+    fn validate_memory_layout(&self) -> Result<()> {
+        ensure!(
+            self.script_globals.len() == usize::from(GLOBAL_BYTES / 4),
+            "invalid persistent script globals"
+        );
+        ensure!(
+            self.script_globals[..usize::from(STORY_GLOBALS_START / 4)]
+                .iter()
+                .all(|word| *word == 0),
+            "persistent save contains expression temporaries"
+        );
+        let mut occupied = [false; GLOBAL_BYTES as usize];
+        for cell in &self.legacy_assets {
+            let width = cell.native_width()?;
+            let start = usize::from(cell.offset);
+            let end = start + width.bytes();
+            ensure!(
+                start >= usize::from(STORY_GLOBALS_START) && end <= usize::from(GLOBAL_BYTES),
+                "script resource cell exceeds persistent memory"
+            );
+            for byte in start..end {
+                ensure!(!occupied[byte], "overlapping script resource cells");
+                ensure!(
+                    self.script_globals[byte / 4].to_be_bytes()[byte % 4] == 0,
+                    "resource cell contains numeric identity bytes"
+                );
+                occupied[byte] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visit actual saved resource values only after their exact cell layout is valid.
+    pub fn assets(&self) -> Result<impl Iterator<Item = &AssetReference>> {
+        self.validate_memory_layout()?;
+        Ok(self.legacy_assets.iter().map(|cell| &cell.asset).chain(
+            self.script_state
+                .values()
+                .filter_map(NativeValue::asset_ref),
+        ))
+    }
+    pub fn validate_assets(&self, data: &resonance_content::session::SessionData) -> Result<()> {
+        for asset in self.assets()? {
+            data.validate_asset(asset)
+                .with_context(|| format!("saved {} {}", asset.family, asset.key))?;
+        }
+        Ok(())
+    }
+
+    pub fn script_memory(&self, data: &resonance_content::session::SessionData) -> Result<Memory> {
+        self.validate_assets(data)?;
+        let mut memory = Memory::default();
+        for (index, word) in self
+            .script_globals
+            .iter()
+            .enumerate()
+            .skip(usize::from(STORY_GLOBALS_START / 4))
+        {
+            memory.write(index as u16 * 4, Width::S32, *word)?;
+        }
+        for cell in &self.legacy_assets {
+            memory.write_value(
+                cell.offset,
+                cell.native_width()?,
+                &NativeValue::Asset(cell.asset.clone()),
+            )?;
+        }
+        Ok(memory)
+    }
+
+    pub fn write_global(
+        &mut self,
+        data: &resonance_content::session::SessionData,
+        index: u16,
+        value: i32,
+    ) -> Result<()> {
+        ensure!(
+            (STORY_GLOBALS_START / 4..GLOBAL_BYTES / 4).contains(&index),
+            "invalid persistent script variable"
+        );
+        let mut memory = self.script_memory(data)?;
+        memory.write(index * 4, Width::S32, value)?;
+        (self.script_globals, self.legacy_assets) = capture_script_memory(&memory)?;
+        Ok(())
+    }
+
     pub fn new(party: Party) -> Self {
         Self {
             script_globals: vec![0; usize::from(GLOBAL_BYTES / 4)],
+            legacy_assets: Vec::new(),
             script_state: Default::default(),
             party,
             event_flags: Default::default(),
@@ -63,12 +189,8 @@ impl SavedProgress {
         mut self,
         data: &resonance_content::session::SessionData,
     ) -> Result<PersistentState> {
-        ensure!(
-            self.script_globals.len() == usize::from(GLOBAL_BYTES / 4),
-            "invalid persistent script globals"
-        );
+        let memory = self.script_memory(data)?;
         self.party.recover(data)?;
-        self.party.recover_story_costumes(data, &self.event_flags);
         self.event_records.retain(|id, record| {
             record.tick = record.tick.min(self.tick);
             record.level = record
@@ -79,15 +201,6 @@ impl SavedProgress {
                 .filter(|time| (0..=253402300799).contains(time));
             *id <= 200
         });
-        let mut memory = Memory::default();
-        for (index, value) in self
-            .script_globals
-            .into_iter()
-            .enumerate()
-            .skip(usize::from(STORY_GLOBALS_START / 4))
-        {
-            memory.write(index as u16 * 4, symphonia_script::Width::S32, value)?;
-        }
         Ok(PersistentState {
             memory,
             script_state: self.script_state,
