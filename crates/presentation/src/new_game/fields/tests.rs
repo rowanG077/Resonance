@@ -8,18 +8,19 @@ use resonance_content::{
 };
 use std::fs;
 
-// The Iselia fixture has a plain, unvoiced line at slot 16.
-fn patch_iselia_line(root: &Path, script: &str, from: &str, to: &str) -> Result<()> {
-    let patch = root.join(format!("{script}.patch"));
+const ISELIA_MESSAGES: &str = "localization/english/fields/iselia-0332/scenario.messages";
+
+fn patch_iselia_line(root: &Path, from: &str, to: &str) -> Result<()> {
+    let patch = root.join(format!("{ISELIA_MESSAGES}.patch"));
     fs::create_dir_all(patch.parent().unwrap())?;
     fs::write(
         patch,
         format!(
-            r#"--- a/{script}
-+++ b/{script}
-@@ -1 +1 @@
--    line_0016 = j"{from}\0";
-+    line_0016 = j"{to}\0";
+            r#"--- a/{ISELIA_MESSAGES}
++++ b/{ISELIA_MESSAGES}
+@@ -20 +20 @@
+-    line_0018 = u"{from}\0";
++    line_0018 = u"{to}\0";
 "#
         ),
     )?;
@@ -145,12 +146,7 @@ fn original_named_field_prepares_and_restores_without_inventory() -> Result<()> 
 
     // A one-file mod inherits the field, shared roots, scripts and artwork.
     let mod_root = work.path().join("dialogue");
-    patch_iselia_line(
-        &mod_root,
-        &first.assets.script,
-        "It's locked.",
-        "Edited village dialogue.",
-    )?;
+    patch_iselia_line(&mod_root, "It's locked.", "Edited village dialogue.")?;
     let library = Library::open(
         &root,
         &[Mod {
@@ -165,7 +161,7 @@ fn original_named_field_prepares_and_restores_without_inventory() -> Result<()> 
         second.files.catalogue()?.select([key.clone()])?,
     )?;
     assert_eq!(
-        field.events.program().string(16).as_deref(),
+        field.events.program().string(18).as_deref(),
         Some("Edited village dialogue.")
     );
     assert_ne!(
@@ -174,7 +170,7 @@ fn original_named_field_prepares_and_restores_without_inventory() -> Result<()> 
     );
     assert!(
         library
-            .provenance(&first.assets.script, "$")
+            .provenance(ISELIA_MESSAGES, "$")
             .is_some_and(|writer| writer.layer == "dialogue")
     );
 
@@ -236,13 +232,10 @@ fn named_mod_layers_survive_worker_preparation_and_restore() -> Result<()> {
     let root = installed_assets()?;
     let base = Library::open(&root, &[])?;
     let key = base.native_key(332)?;
-    let mut snapshot = base.snapshot();
-    let definition = resonance_content::field::document::Definition::read(&mut snapshot, &key)?;
     let work = tempfile::tempdir()?;
     let mods = [work.path().join("first"), work.path().join("second")];
-    let script = &definition.script;
-    patch_iselia_line(&mods[0], script, "It's locked.", "First translation")?;
-    let write = |text| patch_iselia_line(&mods[1], script, "First translation", text);
+    patch_iselia_line(&mods[0], "It's locked.", "First translation")?;
+    let write = |text| patch_iselia_line(&mods[1], "First translation", text);
     write("Selected translation")?;
     let library = Library::open_paths(&root, &mods)?;
     let first = FieldPackage::capture(
@@ -256,7 +249,7 @@ fn named_mod_layers_survive_worker_preparation_and_restore() -> Result<()> {
     let (active, _) =
         first.restore(&checkpoint, first.files.catalogue()?.select([key.clone()])?)?;
     assert_eq!(
-        active.events.program().string(16).as_deref(),
+        active.events.program().string(18).as_deref(),
         Some("Selected translation")
     );
     let saved = encode_field_save("Mod fixture", "Iselia", checkpoint.clone())?;
@@ -268,11 +261,11 @@ fn named_mod_layers_survive_worker_preparation_and_restore() -> Result<()> {
     let fresh = await_preparation(&task)?;
     let (revisited, _) = fresh.restore(&checkpoint, fresh.files.catalogue()?.select([key])?)?;
     assert_eq!(
-        revisited.events.program().string(16).as_deref(),
+        revisited.events.program().string(18).as_deref(),
         Some("Newly edited translation")
     );
     assert_eq!(
-        active.events.program().string(16).as_deref(),
+        active.events.program().string(18).as_deref(),
         Some("Selected translation")
     );
 
@@ -281,7 +274,7 @@ fn named_mod_layers_survive_worker_preparation_and_restore() -> Result<()> {
     let task = crate::loading::Pending::start(root, Some(saved), None, &resident)?;
     let restored = await_preparation(&task)?;
     assert_eq!(
-        restored.field().events.program().string(16).as_deref(),
+        restored.field().events.program().string(18).as_deref(),
         Some("Save restored")
     );
     Ok(())

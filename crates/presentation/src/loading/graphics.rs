@@ -242,6 +242,9 @@ impl Batch {
         if !ready {
             return Ok(false);
         }
+        // All guarded reads finished. Only the GPU handles need to survive
+        // a language change, not the snapshot used to load them.
+        self.loads = LoadTasks::default();
         let mut uploads = self.uploads.lock().unwrap();
         for part in self.parts.iter().filter_map(|model| model.part.as_ref()) {
             uploads.meshes.extend(

@@ -2106,7 +2106,7 @@ fn field_movies_play_after_startup_and_can_be_requested_again() -> Result<()> {
         while app.world().resource::<movie::Playback>().active {
             app.world_mut().run_system_once(movie::controls).unwrap();
             app.world_mut().run_system_once(movie::update).unwrap();
-            super::super::playthrough::attach::<movie::MovieAudio>(app.world_mut(), &mixer)?;
+            crate::audio_output::attach_players(app.world_mut(), &mixer)?;
             let movie = app.world().resource::<movie::Playback>();
             if movie.is_presenting() {
                 movie.wait_for_audio(534)?;

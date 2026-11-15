@@ -3,7 +3,6 @@ use super::super::loading::Cache;
 use super::*;
 use resonance_content::prepared::Files;
 use resonance_content::session::GameText;
-use std::collections::BTreeSet;
 mod preparation;
 #[cfg(test)]
 mod tests;
@@ -28,10 +27,64 @@ pub(crate) struct FieldPackage {
     authored: Option<resonance_game::authored::FieldEvent>,
     pub(crate) services: Arc<resonance_game::authored::FieldServices>,
     attachments: resonance_game::field::attachments::Attachments,
-    movies: BTreeSet<resonance_content::movie::Key>,
 }
 
 impl FieldPackage {
+    /// Keep live model selections, graphics, actor poses and script state.
+    pub(crate) fn change_language(
+        &mut self,
+        session: &mut FieldSession,
+        files: Arc<Files>,
+        common: &crate::loading::startup::Common,
+    ) -> Result<()> {
+        use resonance_content::field::{document, settings};
+        let program = resonance_game::field::PreparedProgram::new(Arc::unwrap_or_clone(
+            resonance_content::scenario::program(&files, &self.assets.script)?,
+        ));
+        let menu = Arc::new(resonance_game::menu::Resources {
+            session: common.data.clone(),
+            data: common
+                .data
+                .rules
+                .clone()
+                .context("field menu rules missing")?,
+            files: files.clone(),
+        });
+        let definition = files.resource(&self.assets.key)?;
+        let library = files.library().context("field namespace missing")?;
+        let scripts = preparation::compile_scripts(
+            &files.script_sources()?,
+            definition.entry.as_ref(),
+            ScriptResources::new(library, Some(&common.text), |path| files.read(path)),
+        )?;
+        let scene: document::Scene = files.json(&definition.scene)?;
+        let notices = files
+            .document::<settings::Settings>(&self.assets.effects)?
+            .resolve_save_point(scene.save_point, &self.assets.model_bindings)
+            .with_context(|| format!("field {}", self.assets.key))?;
+        session.change_language(
+            &program,
+            scripts.services.clone(),
+            menu,
+            common.text.clone(),
+            common.skits.clone(),
+            resonance_events::MemoryCircleText {
+                tutorial: notices.tutorial.0.clone(),
+                unlock: notices.unlock.0.clone(),
+                no_gem: notices.no_gem.0.clone(),
+            },
+        )?;
+        self.assets.set_save_point_text(notices);
+        self.program = program;
+        self.authored = scripts.authored;
+        self.services = scripts.services;
+        self.text = common.text.clone();
+        self.data = common.data.clone();
+        self.skits = common.skits.clone();
+        self.files = files;
+        Ok(())
+    }
+
     pub fn prepare(
         root: &Path,
         field: &resonance_content::field::document::Key,
@@ -93,7 +146,7 @@ impl FieldPackage {
         }: FieldState<'_>,
     ) -> Result<Self> {
         use resonance_content::{field::document, preparation, skit};
-        let common = cache.common.get().cloned();
+        let common = cache.common.get();
         let mut snapshot = cache.snapshot(library)?;
         // Adjacent fields can share media. Each preparation reads scripts afresh.
         if let Some(files) = cache.previous.upgrade().filter(|files| {
@@ -145,7 +198,6 @@ impl FieldPackage {
         };
         let self::preparation::Captured {
             mut snapshot,
-            definition,
             mut assets,
             mut audio,
             program,
@@ -177,13 +229,7 @@ impl FieldPackage {
         document::script::capture(&mut snapshot, &mut assets, scene_references, &cancelled)?;
         cache
             .audio
-            .augment_named(&mut audio, references.clone(), &mut snapshot, &cancelled)?;
-        let mut movies = definition.movies.clone();
-        for asset in references {
-            if asset.family == "movie" {
-                movies.insert(resonance_content::movie::Key::new(asset.key.clone())?);
-            }
-        }
+            .augment_named(&mut audio, references, &mut snapshot, &cancelled)?;
         let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
         cache.previous = Arc::downgrade(&files);
 
@@ -199,7 +245,7 @@ impl FieldPackage {
         Ok(Self {
             graphics: Default::default(),
             text,
-            program: resonance_game::field::PreparedProgram::new(program),
+            program,
             assets,
             data,
             skits,
@@ -209,7 +255,6 @@ impl FieldPackage {
             authored,
             services,
             attachments,
-            movies,
         })
     }
 
@@ -284,7 +329,6 @@ impl FieldPackage {
         entry.menu_data = self.data.rules.clone();
         entry.services = Some(self.services.clone());
         entry.attachments = self.attachments.clone();
-        entry.available_movies = self.movies.clone();
         entry.menu_files = self.files.clone();
         let mut field = FieldSession::enter_prepared(&self.program, &self.assets, entry)?;
         field.set_diagnostics(self.files.diagnostics().clone());
@@ -366,12 +410,11 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
                 kind: TextReferenceKind::Character,
                 ..
             } => {
+                // Validate authored defaults here. ResourceLibrary::names
+                // resolves saved overrides with the currently selected font.
                 for name in text.characters.values() {
                     self.message(name)?;
                 }
-                // Saved names accept printable ASCII. Validate the whole rename
-                // alphabet, since an active menu may change a name later.
-                self.message(&(' '..='~').collect::<String>())?;
             }
             Type::TextReference {
                 kind: TextReferenceKind::Item,
