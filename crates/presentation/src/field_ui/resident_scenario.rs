@@ -98,10 +98,7 @@ impl Scenario {
                 .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
         }
         crate::playthrough::check_exit(&self.app)?;
-        crate::playthrough::attach::<crate::field_audio::FieldSource>(
-            self.app.world_mut(),
-            &self.mixer,
-        )?;
+        crate::audio_output::attach_players(self.app.world_mut(), &self.mixer)?;
         for _ in 0..1600 {
             self.audio.next().context("offline audio stopped")?;
         }

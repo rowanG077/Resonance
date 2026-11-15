@@ -42,6 +42,7 @@ pub(super) fn install(app: &mut App) {
 }
 #[path = "field_ui_overlay.rs"]
 mod overlay;
+pub(super) use overlay::Change as OverlayChange;
 pub(super) fn model_preview_depth() -> f32 {
     menu::model_preview_depth()
 }
@@ -65,13 +66,264 @@ use bevy::{
     },
 };
 use coverage::Coverage;
-use resonance_content::font::{BitmapFont, DialogueArt};
+use resonance_content::font::{BitmapFont, DialogueArt, DialogueLayout};
 use resonance_events::dialogue::{DIALOGUE_SLOTS, Dialogue, DialogueAnchor, TextToken, flags};
 use resonance_game::{dialogue::DialoguePlayer, field::FieldSession};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs;
 pub(super) use world::Artwork as WorldArtwork;
+
+const FONT_ATLAS: usize = layer::TEXTURES[layer::FONT];
+const CURSOR_ATLAS: usize = layer::TEXTURES[layer::CURSOR];
+
+pub(super) struct Language {
+    spec: std::sync::Arc<DialogueArt>,
+    font: std::sync::Arc<BitmapFont>,
+    input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
+    dialogue_images: BTreeMap<usize, Image>,
+    menu: resonance_content::menu::MenuArt,
+    menu_images: BTreeMap<usize, Image>,
+    game_over: resonance_game::game_over::Assets,
+    game_over_atlas: Option<Image>,
+    game_over_background: Option<Image>,
+    credits: Option<credits::Prepared>,
+}
+
+impl Language {
+    pub(super) fn prepare(
+        previous: &resonance_content::library::Library,
+        library: &resonance_content::library::Library,
+        changed_media: &BTreeSet<String>,
+        files: &resonance_content::prepared::Files,
+        field: Option<&resonance_content::prepared::Files>,
+        formats: bevy::image::CompressedImageFormats,
+        resident: Option<&Resident>,
+    ) -> Result<Self> {
+        use resonance_content::{font::Key, game_over};
+        let mut menu = library
+            .document::<resonance_content::menu::MenuArt>("ui/menu.jsonc")?
+            .clone();
+        menu.prepare_resources(|path| files.read(path), library)?;
+        menu.validate_structure()?;
+        let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
+        let (spec, font) = dialogue_art(library, &|path| files.read(path))?;
+        let changed = |old: &str, new: &str| old != new || changed_media.contains(new);
+        let redirected = resident
+            .and_then(|resident| {
+                let inventory = resident.0.lock().unwrap();
+                Some(
+                    inventory
+                        .menu
+                        .as_ref()?
+                        .changed_images(&menu, |path| changed_media.contains(path)),
+                )
+            })
+            .unwrap_or_default();
+        let mut menu_images = BTreeMap::new();
+        for index in redirected {
+            let texture = menu.texture(index)?;
+            let image = ui_image(
+                &texture.path,
+                [texture.width, texture.height],
+                texture.repeat,
+                formats,
+                &|path| Ok(files.read(path)?.to_vec()),
+            )?;
+            menu_images.insert(index, image);
+        }
+        let (old_spec, old_font) = DialogueArt::select(previous, |_| Ok(()))?;
+        let mut dialogue_images = BTreeMap::new();
+        for (index, ((old, _), (path, size))) in dialogue_textures(&old_spec, old_font)
+            .zip(dialogue_textures(&spec, &font))
+            .enumerate()
+        {
+            if changed(old, path) {
+                let image = dialogue_image(index, path, size, formats, &|path| {
+                    Ok(files.read(path)?.to_vec())
+                })?;
+                dialogue_images.insert(index, image);
+            }
+        }
+        let old_art = previous.document::<game_over::Art>(game_over::document::PATH)?;
+        let old_game_over = previous
+            .catalogue::<BitmapFont>()?
+            .get(&Key::from_entry_path(&old_art.font)?)?;
+        let game_over_atlas = changed(&old_game_over.texture, &game_over.font.texture)
+            .then(|| {
+                ui_image(
+                    &game_over.font.texture,
+                    [game_over.font.width, game_over.font.height],
+                    false,
+                    formats,
+                    &|path| Ok(files.read(path)?.to_vec()),
+                )
+            })
+            .transpose()?;
+        let game_over_background =
+            changed(&old_art.background.path, &game_over.art.background.path)
+                .then(|| GameOverArt::background(&game_over, formats))
+                .transpose()?;
+        Ok(Self {
+            credits: match field {
+                Some(field) => credits::Prepared::load(field, &font, &spec.glyph_widths, formats)?,
+                None => None,
+            },
+            spec,
+            font,
+            input_atlas: library.document_arc(resonance_content::input_prompts::MANIFEST_PATH)?,
+            dialogue_images,
+            menu,
+            menu_images,
+            game_over,
+            game_over_atlas,
+            game_over_background,
+        })
+    }
+
+    /// The live and retained menus have separate metadata and share their canvases.
+    pub(super) fn install(
+        self,
+        world: &mut World,
+        library: &resonance_content::library::Library,
+        overlays: &[OverlayChange],
+    ) {
+        let Some(resident) = world.get_resource::<Resident>().cloned() else {
+            return;
+        };
+        let mut lock = resident.0.lock().unwrap();
+        let inventory = &mut *lock;
+        // Keep path-bound images intact for other consumers and pending loads.
+        let dialogue_images = self
+            .dialogue_images
+            .into_iter()
+            .map(|(index, image)| (index, world.resource_mut::<Assets<Image>>().add(image)))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(art) = &mut inventory.menu {
+            art.change_language(
+                world,
+                library,
+                self.menu,
+                self.menu_images,
+                (&self.font, &self.spec.cursor, self.input_atlas.clone()),
+                &dialogue_images,
+            );
+        }
+        let update_menu = |art: &mut menu::MenuArtwork| {
+            if let Some(common) = &inventory.menu {
+                art.copy_language(common);
+            }
+        };
+        world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
+            if let Some(dialogue) = &mut inventory.dialogue {
+                refresh_dialogue(
+                    &dialogue_images,
+                    &mut dialogue.images,
+                    &dialogue.surfaces,
+                    &dialogue.layers,
+                    &mut materials,
+                );
+            }
+            let mut update_field = |field: &mut Artwork| {
+                field.font = self.font.clone();
+                field.spec = self.spec.clone();
+                if let Some(atlas) = &mut field.overlays.input_atlas {
+                    atlas.clone_from(&self.input_atlas);
+                }
+                refresh_dialogue(
+                    &dialogue_images,
+                    &mut field.images,
+                    &field.surfaces,
+                    &field.layers,
+                    &mut materials,
+                );
+                if !dialogue_images.is_empty() {
+                    field.refresh_prompt(&mut materials);
+                }
+                update_menu(&mut field.menu);
+            };
+            if let Some(field) = &mut inventory.field {
+                update_field(field);
+            }
+            if let Some(mut field) = world.get_resource_mut::<Artwork>() {
+                update_field(&mut field);
+            }
+            if let Some(mut ui) = super::overworld::active_menu(world) {
+                update_field(&mut ui);
+            }
+        });
+        if let Some(art) = &mut inventory.game_over {
+            if let Some(mut images) = world.get_resource_mut::<Assets<Image>>() {
+                for (handle, image) in [
+                    (art.font_image(), self.game_over_atlas),
+                    (art.background_image(), self.game_over_background),
+                ] {
+                    if let Some(image) = image
+                        && let Some(mut old) = images.get_mut(handle)
+                    {
+                        *old = image;
+                    }
+                }
+            }
+            art.data = self.game_over;
+        }
+        if let Some(mut panel) = world.get_resource_mut::<pause::Panel>() {
+            panel.font = self.font.clone();
+            panel.input_atlas = self.input_atlas;
+        }
+        if let Some(mut title) = world.get_resource_mut::<MenuOverlay>() {
+            title.font = self.font.clone();
+            title.dialogue = self.spec.clone();
+            update_menu(&mut title.artwork);
+        }
+        if (!overlays.is_empty() || self.credits.is_some()) && world.contains_resource::<Artwork>()
+        {
+            world.resource_scope(|world, mut field: Mut<Artwork>| {
+                world.resource_scope(|world, mut surfaces: Mut<Assets<Surface>>| {
+                    if !overlays.is_empty() {
+                        let server = world.resource::<AssetServer>().clone();
+                        field.overlays.change_language(
+                            overlays,
+                            &server,
+                            &mut surfaces,
+                            &mut world.resource_mut::<Assets<Image>>(),
+                        );
+                    }
+                    if let Some(prepared) = self.credits {
+                        field.retire_credits(world);
+                        let mut credits = prepared.install(
+                            &field,
+                            &mut surfaces,
+                            &mut world.resource_mut::<Assets<Image>>(),
+                        );
+                        credits.prepare(&mut world.commands());
+                        field.credits = Some(credits);
+                    }
+                });
+            });
+        }
+    }
+}
+
+fn font_image(world: &World, texture: &str) -> Result<Handle<Image>> {
+    if let Some(resident) = world.get_resource::<Resident>() {
+        let inventory = resident.0.lock().unwrap();
+        if let Some(field) = &inventory.field
+            && field.font.texture == texture
+        {
+            return Ok(field.font_image().clone());
+        }
+        if let Some(art) = &inventory.game_over
+            && art.data.font.texture == texture
+        {
+            return Ok(art.font_image().clone());
+        }
+    }
+    world
+        .resource::<AssetServer>()
+        .get_handle::<Image>(texture.to_owned())
+        .context("scene font is not resident")
+}
 
 fn dialogue_art<B>(
     library: &resonance_content::library::Library,
@@ -141,8 +393,9 @@ mod layer {
     pub const TOP_FRAME: usize = 7; // Speaker tab and advance icon.
     pub const FONT: usize = 8;
     // Cooked atlas indices: fill, frame, color overlay, font and cursor.
-    pub const CURSOR: usize = 9;
-    pub const TEXTURES: [usize; 10] = [7, 7, 0, 1, 0, 0, 1, 0, 9, 10];
+    pub const INPUT: usize = 9;
+    pub const CURSOR: usize = 10;
+    pub const TEXTURES: [usize; 11] = [7, 7, 0, 1, 0, 0, 1, 0, 9, 9, 10];
 }
 
 #[derive(Asset, TypePath, Debug, Clone)]
@@ -246,7 +499,7 @@ impl SurfaceKey {
         if self.2 == TextureEffect::GlyphPattern {
             defs.push("GLYPH_PATTERN");
         }
-        if self.3 == UiInterpolation::Centroid {
+        if self.3 != UiInterpolation::Center {
             defs.push("CLAMP_UI_ATLAS");
         }
         if self.0 {
@@ -468,6 +721,10 @@ impl Layer {
 }
 
 impl Artwork {
+    pub(super) fn font_image(&self) -> &Handle<Image> {
+        &self.images[FONT_ATLAS]
+    }
+
     fn common_layers(&self) -> impl Iterator<Item = &Layer> {
         self.layers
             .values()
@@ -481,7 +738,15 @@ impl Artwork {
     pub(crate) fn set_prompt_device(&mut self, device: crate::input_icons::PromptDevice) {
         self.menu.set_prompt_device(device);
     }
+    fn retire_credits(&mut self, world: &mut World) {
+        if let Some(credits) = self.credits.take() {
+            for layer in credits.layers {
+                world.despawn(layer.entity);
+            }
+        }
+    }
     pub fn despawn(&mut self, world: &mut World) {
+        self.retire_credits(world);
         self.overlays.despawn(world);
         for layer in std::mem::take(&mut self.layers)
             .into_values()
@@ -490,11 +755,6 @@ impl Artwork {
             .chain(self.damage_layer.take())
             .chain(self.skits.layers.drain(..))
             .chain(self.skits.warm.drain(..))
-            .chain(
-                self.credits
-                    .iter_mut()
-                    .flat_map(|credits| credits.layers.drain(..)),
-            )
         {
             resident::retire(world, layer.entity);
         }
@@ -510,44 +770,34 @@ impl Artwork {
     }
     pub fn load_with(
         field: &resonance_content::field::FieldAssets,
-        session: std::sync::Arc<resonance_content::session::SessionData>,
         server: &AssetServer,
         materials: &mut Assets<Surface>,
         image_assets: &mut Assets<Image>,
+        formats: bevy::image::CompressedImageFormats,
         files: &resonance_content::prepared::Files,
         resident: &Resident,
     ) -> Result<Self> {
         let mut art = Self::load_shared(
             files,
-            session.experience.clone().into(),
             &field.overlays,
             server,
             materials,
             image_assets,
             resident,
         )?;
-        if resonance_content::credits::Manifest::captured(files) {
-            art.credits = Some(credits::Artwork::load(
-                files,
-                &art.font,
-                &art.surfaces[9],
-                server,
-                materials,
-            )?);
-        }
+        if let Some(prepared) =
+            credits::Prepared::load(files, &art.font, &art.spec.glyph_widths, formats)?
         {
+            art.credits = Some(prepared.install(&art, materials, image_assets));
+        }
+        if resident.0.lock().unwrap().game_over.is_none() {
             let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
-            for path in [&game_over.art.background.path, &game_over.font.texture] {
-                if files.contains_key(path) {
-                    art.images.push(server.load(path.clone()));
-                }
-            }
+            art.images.push(server.load(game_over.font.texture));
         }
         Ok(art)
     }
     fn load_shared(
         files: &resonance_content::prepared::Files,
-        experience: std::sync::Arc<[u32]>,
         overlays: &BTreeMap<i32, String>,
         server: &AssetServer,
         materials: &mut Assets<Surface>,
@@ -568,16 +818,7 @@ impl Artwork {
                 server
                     .load_builder()
                     .with_settings(move |s: &mut ImageLoaderSettings| {
-                        s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                            address_mode_u: ImageAddressMode::Repeat,
-                            address_mode_v: ImageAddressMode::Repeat,
-                            ..if index < 9 {
-                                // Keep frame slices and patterned backgrounds pixel-sharp.
-                                ImageSamplerDescriptor::nearest()
-                            } else {
-                                ImageSamplerDescriptor::linear()
-                            }
-                        });
+                        s.sampler = dialogue_sampler(index);
                     })
                     .load(path.to_owned())
             })
@@ -587,18 +828,24 @@ impl Artwork {
         let menu = menu::MenuArtwork::load(
             read,
             library,
-            experience,
+            files
+                .document::<resonance_content::session::PartyRules>(
+                    resonance_content::session::PARTY_RULES,
+                )?
+                .experience
+                .clone()
+                .into(),
             files.diagnostics(),
             menu::MenuAssets {
                 server,
                 materials,
-                font: (&surfaces[9], [font.width, font.height]),
+                font: (&surfaces[FONT_ATLAS], [font.width, font.height]),
                 cursor: &spec.cursor,
                 inputs: inputs.clone(),
                 resident,
             },
         )?;
-        let skits = skit::Artwork::new(materials, &surfaces[9], image_assets);
+        let skits = skit::Artwork::new(materials, &surfaces[FONT_ATLAS], image_assets);
         let (fade_image, fade_surface) = fade::surface(materials, image_assets);
         images.push(fade_image);
         images.push(menu.input_image());
@@ -735,6 +982,12 @@ impl Artwork {
             self.subtitle_layer = Some(layer);
         }
     }
+    pub(super) fn damage_visible(&self) -> bool {
+        self.damage_layer
+            .as_ref()
+            .is_some_and(|layer| layer.visible)
+    }
+
     pub(super) fn prepared_layers(&self) -> impl Iterator<Item = (&Handle<Surface>, bool)> {
         self.layers
             .values()
@@ -776,7 +1029,11 @@ impl Artwork {
                         &session.events.world,
                         &self.attached_positions,
                         height,
-                        self.resolution,
+                        DialogueViewport {
+                            resolution: self.resolution,
+                            layout: self.spec.layout,
+                            widths: &self.spec.glyph_widths,
+                        },
                     )
                     .ok()
                 });
@@ -796,12 +1053,18 @@ impl Artwork {
         prediction: Option<&mut crate::field_view::Prediction>,
         commands: &mut Commands,
     ) -> Result<Vec<i32>> {
-        self.overlays
-            .render(world, prediction, commands, self.menu.prompt_device())
+        self.overlays.render(
+            world,
+            prediction,
+            commands,
+            self.menu.prompt_device(),
+            self.spec.layout.widescreen,
+        )
     }
     pub fn render(
         &mut self,
         session: &FieldSession,
+        playback: Option<&mut credits::Playback>,
         mut prediction: Option<&mut crate::field_view::Prediction>,
         heads: &BTreeMap<i32, Vec3>,
         commands: &mut Commands,
@@ -811,6 +1074,8 @@ impl Artwork {
         if let Some(credits) = &mut self.credits {
             credits.render(
                 session.events.world.screen_request.as_ref(),
+                playback,
+                self.resolution,
                 prediction.as_ref().map_or(0., |p| p.alpha),
                 commands,
             );
@@ -910,6 +1175,32 @@ fn dialogue_textures<'a>(
         ])
 }
 
+fn dialogue_sampler(index: usize) -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..if (2..FONT_ATLAS).contains(&index) {
+            // Tiled backgrounds repeat. Frame slices use linear sampling
+            // within their own atlas bounds, including the coverage pass.
+            ImageSamplerDescriptor::nearest()
+        } else {
+            ImageSamplerDescriptor::linear()
+        }
+    })
+}
+
+fn dialogue_image(
+    index: usize,
+    path: &str,
+    size: [u32; 2],
+    formats: bevy::image::CompressedImageFormats,
+    read: &impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Image> {
+    let mut image = ui_image(path, size, true, formats, read)?;
+    image.sampler = dialogue_sampler(index);
+    Ok(image)
+}
+
 fn dialogue_surfaces(
     images: &[Handle<Image>],
     materials: &mut Assets<Surface>,
@@ -932,6 +1223,35 @@ fn dialogue_surfaces(
         .collect()
 }
 
+fn refresh_dialogue(
+    changes: &BTreeMap<usize, Handle<Image>>,
+    images: &mut [Handle<Image>],
+    surfaces: &[Handle<Surface>],
+    layers: &BTreeMap<(u8, usize), Layer>,
+    materials: &mut Assets<Surface>,
+) {
+    for (&index, image) in changes {
+        images[index] = image.clone();
+        if let Some(mut surface) = materials.get_mut(&surfaces[index]) {
+            surface.source = image.clone();
+            surface.sampling = image.clone();
+        }
+    }
+    // Draws pick the source per layer. Masks are shared by every layer,
+    // including the materials cloned from these templates before the switch.
+    if changes.contains_key(&0) || changes.contains_key(&1) {
+        for id in surfaces
+            .iter()
+            .chain(layers.values().map(|layer| &layer.material))
+        {
+            if let Some(mut surface) = materials.get_mut(id) {
+                surface.frame_mask = images[0].clone();
+                surface.color_mask = images[1].clone();
+            }
+        }
+    }
+}
+
 impl DialogueOverlay {
     fn load(
         spec: &DialogueArt,
@@ -945,15 +1265,7 @@ impl DialogueOverlay {
         let images = dialogue_textures(spec, font)
             .enumerate()
             .map(|(index, (path, size))| {
-                let mut image = ui_image(path, size, true, formats, &read)?;
-                if index < 9 {
-                    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-                        address_mode_u: ImageAddressMode::Repeat,
-                        address_mode_v: ImageAddressMode::Repeat,
-                        ..ImageSamplerDescriptor::nearest()
-                    });
-                }
-                Ok(image_assets.add(image))
+                Ok(image_assets.add(dialogue_image(index, path, size, formats, &read)?))
             })
             .collect::<Result<Vec<_>>>()?;
         let surfaces = dialogue_surfaces(&images, materials);
@@ -1050,6 +1362,11 @@ impl DialogueDraw<'_> {
 
         materials: &mut Assets<Surface>,
     ) -> Result<()> {
+        let viewport = DialogueViewport {
+            resolution: self.resolution,
+            layout: self.spec.layout,
+            widths: &self.spec.glyph_widths,
+        };
         let mut used = std::collections::BTreeSet::new();
         self.head_heights.retain(|operation, _| {
             world
@@ -1079,7 +1396,7 @@ impl DialogueDraw<'_> {
                 &camera,
                 self.attached_positions,
                 self.head_heights.get(&request.operation.id()).copied(),
-                self.resolution,
+                viewport,
             )?;
             let opening = player.opening_fraction();
             let expand = |rect: [f32; 4], pointer: Option<[f32; 2]>, fraction: Option<f32>| {
@@ -1121,7 +1438,7 @@ impl DialogueDraw<'_> {
                         next_camera,
                         self.attached_positions,
                         self.head_heights.get(&request.operation.id()).copied(),
-                        self.resolution,
+                        viewport,
                     )?;
                     // Switching sides of the speaker is a discrete layout change.
                     if above == target_above {
@@ -1151,25 +1468,41 @@ impl DialogueDraw<'_> {
                 .collect();
             let preferences = world.party.as_ref().map(|p| &p.settings.preferences);
             let window = preferences.map_or(self.spec.selection.mode, |p| p.window);
+            let frame_rect = viewport.frame_rect(rect);
+            // Framed widescreen windows tile a continuous backing at one
+            // texel per pixel on the 1280×720 canvas.
+            let fill_scale = viewport.canvas_scale().filter(|_| window != 0);
             let (cursor_image, cursor_size) = self.menu.choice_cursor(window).unwrap_or((
                 &self.images[layer::TEXTURES[layer::CURSOR]],
                 [self.spec.cursor.width, self.spec.cursor.height],
             ));
 
             if request.flags & flags::FRAMELESS == 0 {
+                let name_width = (!speaker.is_empty()).then(|| {
+                    speaker
+                        .chars()
+                        .filter_map(|c| {
+                            let glyph = self.font.glyphs.get(&c)?;
+                            Some(match viewport.widths.get(&c) {
+                                Some(width) => f32::from(width / 3),
+                                None => (glyph.advance as f32 - 3.) * viewport.layout.speaker_width,
+                            })
+                        })
+                        .sum()
+                });
                 frame(
                     &mut batches,
-                    rect,
-                    &speaker,
-                    self.font,
+                    frame_rect,
+                    name_width,
                     pointer.filter(|_| opening.is_none()),
                     (request.flags & !flags::PLACEMENT)
                         | if above { flags::ABOVE } else { flags::BELOW },
                     preferences,
+                    fill_scale,
                 );
             }
-            // Mask fills with the frame artwork: even translucent ornaments own
-            // their pixels and must not receive a second layer of background color.
+            // Cut out the underlying layers for windows whose translucent
+            // ornaments own their pixels.
             let speaker_coverage =
                 Coverage::frame(&batches[layer::TOP_FRAME], self.spec, opening.is_some())?;
             let speaker_fill_coverage = speaker_coverage.with_color(
@@ -1284,11 +1617,51 @@ impl DialogueDraw<'_> {
                     y += 25.;
                     continue;
                 }
+                let opacity = future
+                    .as_ref()
+                    .and_then(|endpoint| {
+                        let (players, a) = (endpoint.players, endpoint.alpha);
+                        let next = players.get(&slot).filter(|p| {
+                            p.operation.id() == player.operation.id() && p.page == player.page
+                        })?;
+                        let v = f32::from(player.glyph_alpha(index));
+                        Some((v + (f32::from(next.glyph_alpha(index)) - v) * a) / 255.)
+                    })
+                    .unwrap_or(f32::from(player.glyph_alpha(index)) / 255.);
+                if let Some(id) = glyph.input_glyph {
+                    let keymap = preferences.map(|p| &p.keymap).unwrap_or_else(|| {
+                        static DEFAULT: std::sync::LazyLock<resonance_content::input::Keymap> =
+                            std::sync::LazyLock::new(Default::default);
+                        &*DEFAULT
+                    });
+                    for prompt in crate::input_icons::controller_quads(
+                        self.menu.input_atlas(),
+                        keymap,
+                        usize::from(id),
+                        [x, y, x + DIALOGUE_INPUT_SIZE, y + DIALOGUE_INPUT_SIZE],
+                        presentation_tick % 40 < 20,
+                        self.menu.prompt_device(),
+                    )? {
+                        batches[layer::INPUT].quad(
+                            prompt.rect,
+                            glyph_uv(prompt.uv),
+                            [1., 1., 1., opacity],
+                        );
+                    }
+                    x += DIALOGUE_INPUT_SIZE;
+                    continue;
+                }
                 let spec =
                     self.font.glyphs.get(&glyph.character).with_context(|| {
                         format!("uncooked dialogue glyph {:?}", glyph.character)
                     })?;
-                let advance = body_advance(glyph.character, spec.advance);
+                let crop = viewport.widths.get(&glyph.character).copied();
+                let advance = body_advance(glyph.character, spec.advance, crop);
+                let width = if crop.is_some() {
+                    advance
+                } else {
+                    body_glyph_width(glyph.character)
+                };
                 if let Some(choice) = world.choices.get(&slot)
                     && let resonance_events::dialogue::Selection::Number(number) = &choice.selection
                     && let Some(range) = &player.current().number
@@ -1303,43 +1676,47 @@ impl DialogueDraw<'_> {
                     );
                 }
                 batches[layer::FONT].quad(
-                    [x, y, x + body_glyph_width(glyph.character), y + 25.],
-                    glyph_uv(spec.rect),
+                    [x, y, x + width, y + 25.],
+                    dialogue_uv(spec.rect, crop),
                     [
                         f32::from(glyph.color[0]) / 255.,
                         f32::from(glyph.color[1]) / 255.,
                         f32::from(glyph.color[2]) / 255.,
-                        future
-                            .as_ref()
-                            .and_then(|endpoint| {
-                                let (players, a) = (endpoint.players, endpoint.alpha);
-                                let next = players.get(&slot).filter(|p| {
-                                    p.operation.id() == player.operation.id()
-                                        && p.page == player.page
-                                })?;
-                                let v = f32::from(player.glyph_alpha(index));
-                                Some((v + (f32::from(next.glyph_alpha(index)) - v) * a) / 255.)
-                            })
-                            .unwrap_or(f32::from(player.glyph_alpha(index)) / 255.),
+                        opacity,
                     ],
                 );
                 x += advance;
             }
-            x = left - 6.;
-            let height = rect[3] - top;
-            let name_top = frame_top(top, height) - 24.;
+            let [inset, rise, name_height] = match viewport.canvas_scale() {
+                Some([sx, sy]) => [7. / sx, 28. / sy, 21. / sy],
+                None => [6., 24., 18.],
+            };
+            x = left - inset;
+            let name_top = frame_rect[1] - rise;
             for character in speaker.chars().filter(|_| opening.is_none()) {
                 let spec = self
                     .font
                     .glyphs
                     .get(&character)
                     .context("uncooked speaker-name glyph")?;
+                let crop = viewport.widths.get(&character).copied();
+                let scale = self.spec.layout.speaker_width;
+                let (width, advance) = match crop {
+                    Some(w) => {
+                        let width = proportional_width(w, scale);
+                        (width, width)
+                    }
+                    None => (
+                        spec.advance as f32 * scale,
+                        (spec.advance as f32 - 3.) * scale,
+                    ),
+                };
                 batches[layer::FONT].quad(
-                    [x, name_top, x + spec.advance as f32, name_top + 18.],
-                    glyph_uv(spec.rect),
+                    [x, name_top, x + width, name_top + name_height],
+                    dialogue_uv(spec.rect, crop),
                     [1.; 4],
                 );
-                x += spec.advance as f32 - 3.;
+                x += advance;
             }
             batches[layer::FONT].append(highlight);
             if !player.persistent
@@ -1354,7 +1731,7 @@ impl DialogueDraw<'_> {
                             .is_some_and(|c| c.operation.is_pending()))
             {
                 // Add the pulsing icon after the frame masks so the tail shows through it.
-                let bottom = frame_top(top, rect[3] - top) + (rect[3] - top).max(48.);
+                let bottom = frame_rect[3];
                 let pulse = |tick| {
                     let phase = (tick % 90) as f32 * 4.0f32.to_radians();
                     (phase.sin().abs() * 255.).trunc() / 255.
@@ -1385,6 +1762,9 @@ impl DialogueDraw<'_> {
                 let key = (slot, index);
                 used.insert(key);
                 let coverage = match index {
+                    // The widescreen frame blends over its backing. Cutting
+                    // it away under filtered edges exposes the scene.
+                    _ if fill_scale.is_some() => Coverage::default(),
                     layer::FRAME => ornament_coverage.clone(),
                     layer::POINTER => corner_coverage.clone(),
                     layer::CORNERS => speaker_fill_coverage.clone(),
@@ -1407,6 +1787,7 @@ impl DialogueDraw<'_> {
                 };
                 let size = match index {
                     layer::FONT => [self.font.width, self.font.height],
+                    layer::INPUT => self.menu.input_atlas().size,
                     layer::CURSOR => cursor_size,
                     _ => [
                         self.spec.textures[texture_index].width,
@@ -1420,16 +1801,29 @@ impl DialogueDraw<'_> {
                 let material = materials
                     .get(&layer.material)
                     .context("dialogue layer material was removed")?;
-                let source = if index == layer::CURSOR {
-                    cursor_image
-                } else {
-                    &self.images[texture_index]
+                let source = match index {
+                    layer::CURSOR => cursor_image,
+                    layer::INPUT => &self.menu.input_image(),
+                    _ => &self.images[texture_index],
                 };
-                if material.coverage != coverage || material.source != *source {
+                let sampling = if index == layer::FILL && fill_scale.is_some() {
+                    // The frame atlas already uses linear repeat sampling.
+                    &self.images[layer::TEXTURES[layer::FRAME]]
+                } else {
+                    source
+                };
+                if material.coverage != coverage
+                    || material.source != *source
+                    || material.sampling != *sampling
+                {
                     let mut material = materials.get_mut(&layer.material).unwrap();
                     material.coverage = coverage;
                     material.source = source.clone();
-                    material.sampling = source.clone();
+                    material.sampling = sampling.clone();
+                }
+                for position in &mut batch.positions {
+                    position[0] *= self.spec.layout.scale[0];
+                    position[1] *= self.spec.layout.scale[1];
                 }
                 layer.update(batch, size);
                 layer.show(true, commands);
@@ -1453,12 +1847,13 @@ struct DialogueCamera<'a> {
 impl<'a> DialogueCamera<'a> {
     fn speaker_position(&self, id: i32, attached: &BTreeMap<i32, Vec3>) -> Option<Vec3> {
         let actor = self.world.field_model_actor(id)?;
-        Some(
-            attached
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| Vec3::from_array(actor.field_model_pose().position)),
-        )
+        Some(attached.get(&id).copied().unwrap_or_else(|| {
+            if self.world.battle_event.is_some() {
+                Vec3::from_array(resonance_events::battle_event::actor_position(actor))
+            } else {
+                Vec3::from_array(actor.field_model_pose().position)
+            }
+        }))
     }
 
     fn field(world: &'a resonance_events::GameWorld) -> Self {
@@ -1522,6 +1917,7 @@ pub(super) fn subtitles(
     let ready = art.ready(&images);
     let Artwork {
         font,
+        spec,
         subtitle_layer,
         ..
     } = &mut **art;
@@ -1542,6 +1938,7 @@ pub(super) fn subtitles(
     draw_subtitle(
         cue.unwrap(),
         font,
+        &spec.glyph_widths,
         subtitle_layer,
         &mut commands,
         &mut failures,
@@ -1551,9 +1948,9 @@ pub(super) fn subtitles(
 fn draw_subtitle(
     cue: &resonance_content::font::SubtitleCue,
     font: &BitmapFont,
+    widths: &std::collections::BTreeMap<char, u16>,
     layer: &mut Option<Layer>,
     commands: &mut Commands,
-
     failures: &mut super::field_view::Failures,
 ) {
     let result = (|| -> Result<()> {
@@ -1565,13 +1962,30 @@ fn draw_subtitle(
                     .glyphs
                     .get(&character)
                     .with_context(|| format!("uncooked subtitle glyph {character:?}"))?;
-                let (width, scale) = if resonance_content::font::is_single_byte(character) {
-                    (18., 18. / 17.)
+                if let Some([width, height]) = line.widescreen_glyph_size {
+                    let crop = widths.get(&character).copied();
+                    let advance = (f32::from(crop.unwrap_or(48)) * f32::from(width) / 48.).trunc();
+                    let left = 320. + (x - 640.) * (2. / 3.);
+                    batch.quad(
+                        [
+                            left,
+                            y * (2. / 3.),
+                            left + advance * (2. / 3.),
+                            (y + f32::from(height)) * (2. / 3.),
+                        ],
+                        dialogue_uv(glyph.rect, crop),
+                        [1.; 4],
+                    );
+                    x += advance;
                 } else {
-                    (25., 1.)
-                };
-                batch.quad([x, y, x + width, y + 25.], glyph_uv(glyph.rect), [1.; 4]);
-                x += (glyph.advance as f32 * scale).trunc() - 1.;
+                    let (width, scale) = if resonance_content::font::is_single_byte(character) {
+                        (18., 18. / 17.)
+                    } else {
+                        (25., 1.)
+                    };
+                    batch.quad([x, y, x + width, y + 25.], glyph_uv(glyph.rect), [1.; 4]);
+                    x += (glyph.advance as f32 * scale).trunc() - 1.;
+                }
             }
         }
         if batch.positions.is_empty() {
@@ -1600,19 +2014,9 @@ fn glyph_uv([x, y, width, height]: [u32; 4]) -> [f32; 4] {
         y as f32 + height as f32,
     ]
 }
-const MIN_FRAME_HEIGHT: f32 = 48.;
 const POINTER_REACH: f32 = 36.;
 const FRAME_MARGIN: f32 = 41.;
 const HEAD_ANCHOR_PADDING: f32 = 30.;
-const HEAD_CLEARANCE: f32 = 12.;
-
-fn frame_top(top: f32, height: f32) -> f32 {
-    if height < MIN_FRAME_HEIGHT {
-        top + (height / 2.).trunc() - MIN_FRAME_HEIGHT / 2.
-    } else {
-        top
-    }
-}
 
 /// Expand the box from its speaker attachment while keeping frame slices
 /// full-size. Text and the speech pointer appear after expansion.
@@ -1679,6 +2083,85 @@ fn project_dialogue_point(
     [x.round().clamp(0., 640.), y.round().clamp(0., 480.)]
 }
 
+// Map 1280×720 canvas pixels to the centred, Y-up UI mesh. At 16:9 this
+// spans the overlay. Other aspects keep the same scale and centre.
+fn widescreen_mesh_position([x, y]: [f32; 2]) -> [f32; 2] {
+    [(x - 640.) / 1.5, (360. - y) / 1.5]
+}
+
+#[derive(Clone, Copy)]
+struct DialogueViewport<'a> {
+    resolution: super::Resolution,
+    layout: DialogueLayout,
+    widths: &'a BTreeMap<char, u16>,
+}
+impl DialogueViewport<'_> {
+    fn canvas_scale(self) -> Option<[f32; 2]> {
+        self.layout
+            .widescreen
+            .then(|| self.layout.scale.map(|s| s * 1.5))
+    }
+
+    // Center in integer canvas pixels. Recover the original extent before
+    // halving it so fractional layout units cannot move the frame a pixel.
+    fn half_extent(self, size: f32, axis: usize) -> f32 {
+        match self.canvas_scale() {
+            Some(scale) => ((size * scale[axis]).round() * 0.5).trunc() / scale[axis],
+            None => (size * 0.5).trunc(),
+        }
+    }
+
+    fn frame_rect(self, [left, top, right, bottom]: [f32; 4]) -> [f32; 4] {
+        let minimum = self.canvas_scale().map_or(48., |[_, sy]| 57. / sy);
+        let height = bottom - top;
+        if height < minimum {
+            let y = top + self.half_extent(height, 1) - self.half_extent(minimum, 1);
+            [left, y, right, y + minimum]
+        } else {
+            [left, top, right, bottom]
+        }
+    }
+
+    fn canvas(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        if self.layout.widescreen {
+            let [x, y] = widescreen_mesh_position([x, y]);
+            self.local([320. + x, 240. - y])
+        } else {
+            self.local([x, y])
+        }
+    }
+
+    fn grid(self, grid: i32) -> [f32; 2] {
+        if !(0..=8).contains(&grid) {
+            return [320., 240.];
+        }
+        let step = if self.layout.widescreen {
+            [213., 120.]
+        } else {
+            [106., 80.]
+        };
+        self.canvas([
+            step[0] * (2 * (grid % 3) + 1) as f32,
+            step[1] * (2 * (grid / 3) + 1) as f32,
+        ])
+    }
+
+    // The UI mesh origin is the centre of the 640×480 overlay.
+    fn local(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [
+            320. + (x - 320.) / self.layout.scale[0],
+            240. + (y - 240.) / self.layout.scale[1],
+        ]
+    }
+
+    fn screen(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [
+            320. + (x - 320.) * self.layout.scale[0],
+            240. + (y - 240.) * self.layout.scale[1],
+        ]
+    }
+}
+
 fn layout(
     font: &BitmapFont,
     request: &Dialogue,
@@ -1686,7 +2169,7 @@ fn layout(
     camera_world: &resonance_events::GameWorld,
     attached_positions: &BTreeMap<i32, Vec3>,
     head_height: Option<f32>,
-    resolution: super::Resolution,
+    viewport: DialogueViewport<'_>,
 ) -> Result<([f32; 4], Option<[f32; 2]>)> {
     layout_with_camera(
         font,
@@ -1695,12 +2178,25 @@ fn layout(
         &DialogueCamera::field(camera_world),
         attached_positions,
         head_height,
-        resolution,
+        viewport,
     )
-    .map(|(rect, pointer, _)| (rect, pointer))
+    .map(|([left, top, right, bottom], pointer, _)| {
+        let [left, top] = viewport.screen([left, top]);
+        let [right, bottom] = viewport.screen([right, bottom]);
+        (
+            [left, top, right, bottom],
+            pointer.map(|p| viewport.screen(p)),
+        )
+    })
 }
 
-fn dialogue_dimensions(font: &BitmapFont, player: &DialoguePlayer) -> Result<[f32; 2]> {
+const DIALOGUE_INPUT_SIZE: f32 = 24.;
+
+fn dialogue_dimensions(
+    font: &BitmapFont,
+    player: &DialoguePlayer,
+    widths: &BTreeMap<char, u16>,
+) -> Result<[f32; 2]> {
     let mut width = 0f32;
     let mut height = 25f32;
     for page in &player.pages {
@@ -1714,6 +2210,10 @@ fn dialogue_dimensions(font: &BitmapFont, player: &DialoguePlayer) -> Result<[f3
                 if index + 1 < page.glyphs.len() {
                     lines += 1.;
                 }
+            } else if glyph.input_glyph.is_some() {
+                x += DIALOGUE_INPUT_SIZE;
+            } else if let Some(width) = widths.get(&glyph.character) {
+                x += proportional_width(*width, 1.);
             } else {
                 // Box sizing retains control boundaries; glyph placement does not.
                 let measured =
@@ -1723,7 +2223,7 @@ fn dialogue_dimensions(font: &BitmapFont, player: &DialoguePlayer) -> Result<[f3
                     .get(&measured)
                     .with_context(|| format!("uncooked dialogue glyph {:?}", measured))?
                     .advance;
-                x += body_advance(glyph.character, advance);
+                x += body_advance(glyph.character, advance, None);
             }
         }
         width = width.max(x);
@@ -1739,16 +2239,35 @@ fn layout_with_camera(
     camera: &DialogueCamera,
     attached_positions: &BTreeMap<i32, Vec3>,
     head_height: Option<f32>,
-    resolution: super::Resolution,
+    viewport: DialogueViewport<'_>,
 ) -> Result<([f32; 4], Option<[f32; 2]>, bool)> {
+    let wide = viewport.layout.widescreen;
+    let unit_y = 1. / (1.5 * viewport.layout.scale[1]);
     let [width, height] = match request.dimensions {
+        Some([w, h]) if wide => [
+            f32::from(w) / (1.5 * viewport.layout.scale[0]),
+            f32::from(h) * unit_y,
+        ],
         Some(size) => size.map(f32::from),
-        None => dialogue_dimensions(font, player)?,
+        None => dialogue_dimensions(font, player, viewport.widths)?,
     };
     // Screen anchors remain usable without a scene camera.
-    let project = |point| {
+    let project = |point, below| {
         camera.transform.as_ref().map_or([320., 240.], |transform| {
-            project_dialogue_point(transform, camera.fov_degrees, point, resolution)
+            if wide {
+                let ndc = scene_ndc(transform, camera.fov_degrees, point, viewport.resolution);
+                let pad = if below { 76. } else { 0. };
+                return viewport.canvas([
+                    (640. * (1. + ndc.x)).ceil().clamp(-pad, 1280. + pad),
+                    (360. * (1. - ndc.y)).ceil().clamp(-pad, 720. + pad),
+                ]);
+            }
+            viewport.local(project_dialogue_point(
+                transform,
+                camera.fov_degrees,
+                point,
+                viewport.resolution,
+            ))
         })
     };
     let actor = request
@@ -1759,28 +2278,33 @@ fn layout_with_camera(
             request.flags & flags::POINTER != 0
                 || matches!(request.anchor, DialogueAnchor::Actor(_))
         })
-        .map(|position| project(position + camera.up * 80.));
-    let mut above = box_above_speaker(request.flags, pointer);
-    // Center integer pixel dimensions without introducing half-pixel offsets.
-    // Truncating only after subtraction shifts odd-sized boxes by one pixel.
-    let half_width = (width / 2.).trunc();
-    let half_height = (height / 2.).trunc();
+        .map(|position| project(position + camera.up * 80., false));
+    let mut above = if wide && request.flags & flags::AUTO_SIDE != 0 {
+        pointer.is_none_or(|[_, y]| y >= viewport.canvas([640., 284.])[1])
+    } else {
+        box_above_speaker(request.flags, pointer.map(|p| viewport.screen(p)))
+    };
+    let [left_margin, top_margin] = if wide {
+        let [left, top] = viewport.canvas([137., 95.]);
+        let edge = 320. - viewport.resolution.ui_size().x / 2.;
+        [left.max(viewport.local([edge, 0.])[0] + FRAME_MARGIN), top]
+    } else {
+        viewport.local([0., 0.]).map(|v| v + FRAME_MARGIN)
+    };
+    let right_limit = (640. - left_margin - width).max(left_margin);
+    let bottom_limit = (480. - top_margin - height).max(top_margin);
+    let half_width = viewport.half_extent(width, 0);
+    let half_height = viewport.half_extent(height, 1);
     let (mut left, mut top, clamp) = match request.anchor {
         DialogueAnchor::ScreenGrid(grid) => {
-            let [x, y] = match grid {
-                0..=8 => [
-                    [106., 318., 530.][(grid % 3) as usize],
-                    [80., 240., 400.][(grid / 3) as usize],
-                ],
-                _ => [320., 240.],
-            };
+            let [x, y] = viewport.grid(grid);
             (x - half_width, y - half_height, true)
         }
         DialogueAnchor::Screen([x, y]) => {
             let [x, y] = if x == 0. && y == 0. {
                 [320., 240.]
             } else {
-                [x, y]
+                viewport.canvas([x, y])
             };
             (x - half_width, y - half_height, false)
         }
@@ -1790,39 +2314,36 @@ fn layout_with_camera(
                     position
                         + camera.up
                             * (head_height.unwrap_or(170.) + f32::from(request.height_offset)),
+                    false,
                 )
             });
-            let mut upper_top = head[1] - 24. - height;
-            if above
+            let mut upper_top = head[1] - height - if wide { 43. * unit_y } else { 24. };
+            if !wide
+                && above
                 && request.flags & flags::FRAMELESS == 0
                 && let Some((position, head_height)) = actor.zip(head_height)
             {
                 // Keep the intended placement unless the visible tail intrudes
                 // into the sampled head's screen-space clearance. Unmeasured
                 // anchors, including battle dialogue, retain their placement.
-                upper_top = upper_top.clamp(
-                    FRAME_MARGIN,
-                    (480. - FRAME_MARGIN - height).max(FRAME_MARGIN),
-                );
-                let head_y = project(position + camera.up * (head_height - HEAD_ANCHOR_PADDING))[1];
-                let tip_y =
-                    frame_top(upper_top, height) + height.max(MIN_FRAME_HEIGHT) + POINTER_REACH;
-                let correction = (tip_y - (head_y - HEAD_CLEARANCE)).max(0.);
+                upper_top = upper_top.clamp(top_margin, bottom_limit);
+                let head_y = project(
+                    position + camera.up * (head_height - HEAD_ANCHOR_PADDING),
+                    false,
+                )[1];
+                let frame_bottom = |top| viewport.frame_rect([0., top, width, top + height])[3];
+                let tip_y = frame_bottom(upper_top) + POINTER_REACH;
+                let correction = (tip_y - (head_y - viewport.layout.head_clearance)).max(0.);
                 upper_top -= correction;
                 // At the upper margin the pointer can reach the speaker.
                 // Move below only if the window itself would cover their head.
-                if upper_top < FRAME_MARGIN {
-                    let frame_bottom =
-                        frame_top(FRAME_MARGIN, height) + height.max(MIN_FRAME_HEIGHT) + 16.;
-                    above = frame_bottom <= head_y;
+                if upper_top < top_margin {
+                    above = frame_bottom(top_margin) + 16. <= head_y;
                 }
             }
-            let [x, y] = actor.map_or(
-                [320., 240.],
-                |position| {
-                    if above { head } else { project(position) }
-                },
-            );
+            let [x, y] = actor.map_or([320., 240.], |position| {
+                if above { head } else { project(position, true) }
+            });
             if let Some(pointer) = &mut pointer {
                 // Attached pointers share the box anchor's X. The torso-height
                 // probe still selects whether the box belongs above or below.
@@ -1830,23 +2351,29 @@ fn layout_with_camera(
             }
             (
                 x - half_width,
-                if above { upper_top } else { y + 32. },
+                if above {
+                    upper_top
+                } else if wide {
+                    y + 38. * unit_y
+                } else {
+                    y + 32.
+                },
                 true,
             )
         }
     };
     if clamp {
-        left = left.clamp(
-            FRAME_MARGIN,
-            (640. - FRAME_MARGIN - width).max(FRAME_MARGIN),
-        );
-        top = top.clamp(
-            FRAME_MARGIN,
-            (480. - FRAME_MARGIN - height).max(FRAME_MARGIN),
-        );
+        left = left.clamp(left_margin, right_limit);
+        top = top.clamp(top_margin, bottom_limit);
+    } else if wide {
+        let [min_x, min_y] = viewport.canvas([96., 54.]);
+        left = left.max(min_x);
+        top = top.max(min_y);
     }
-    left = left.trunc();
-    top = top.trunc();
+    if !wide {
+        left = left.trunc();
+        top = top.trunc();
+    }
     Ok(([left, top, left + width, top + height], pointer, above))
 }
 
@@ -1861,16 +2388,13 @@ fn box_above_speaker(flags: u16, pointer: Option<[f32; 2]>) -> bool {
 /// Saved window style and pattern assembled from prepared frame slices.
 fn frame(
     batch: &mut [Batch; layer::TEXTURES.len()],
-    [x0, top, x1, bottom]: [f32; 4],
-    speaker: &str,
-    font: &BitmapFont,
+    [x0, y0, x1, y1]: [f32; 4],
+    name_width: Option<f32>,
     pointer: Option<[f32; 2]>,
     flags: u16,
     preferences: Option<&resonance_content::menu_data::CustomizeSettings>,
+    fill_scale: Option<[f32; 2]>,
 ) {
-    let h = (bottom - top).max(MIN_FRAME_HEIGHT);
-    let y0 = frame_top(top, bottom - top);
-    let y1 = y0 + h;
     let white = [1.; 4];
     let pointer_art = pointer
         .filter(|[x, _]| x - 16. >= x0 && x + 16. <= x1)
@@ -1900,12 +2424,7 @@ fn frame(
         colors.dialogue
     };
     let blue = tint.map(|c| f32::from(c) / 255.);
-    if !speaker.is_empty() {
-        let width: f32 = speaker
-            .chars()
-            .filter_map(|c| font.glyphs.get(&c))
-            .map(|g| g.advance as f32 - 3.)
-            .sum();
+    if let Some(width) = name_width {
         for (rect, uv, overlay) in [
             (
                 [x0 - 24., y0 - 28., x0 - 8., y0 + 4.],
@@ -1974,12 +2493,21 @@ fn frame(
         batch[layer::POINTER].quad(rect, uv, white);
         batch[layer::POINTER_FILL].quad(rect, overlay, blue);
     }
-    // Background repeats the 64-pixel authored pattern in encoded color space.
-    batch[layer::FILL].quad(
-        [x0 - 14., y0 - 14., x1 + 14., y1 + 14.],
-        [0., 0., x1 - x0, y1 - y0],
-        blue,
-    );
+    if let Some([sx, sy]) = fill_scale {
+        // The tiled rectangle includes 16 canvas pixels under each edge.
+        let (dx, dy) = (16. / sx, 16. / sy);
+        batch[layer::FILL].quad(
+            [x0 - dx, y0 - dy, x1 + dx, y1 + dy],
+            [0., 0., (x1 - x0) * sx + 32., (y1 - y0) * sy + 32.],
+            blue,
+        );
+    } else {
+        batch[layer::FILL].quad(
+            [x0 - 14., y0 - 14., x1 + 14., y1 + 14.],
+            [0., 0., x1 - x0, y1 - y0],
+            blue,
+        );
+    }
     // Frame styles share one atlas; background overlays occupy 32-pixel rows.
     let row = [96., 208., 152.][usize::from(preferences.window)];
     for index in [
@@ -2066,8 +2594,25 @@ fn body_glyph_width(character: char) -> f32 {
     }
 }
 
-fn body_advance(character: char, advance: u32) -> f32 {
-    (advance as f32 * (body_glyph_width(character) / 25.)).trunc()
+// Western glyphs occupy only the left part of a 48-texel cell. Round each
+// advance on the source's 30-pixel line before mapping to the UI's 25 units.
+fn proportional_width(width: u16, scale: f32) -> f32 {
+    (f32::from(width) * (30. / 48.) * scale).trunc() * (25. / 30.)
+}
+
+fn dialogue_uv(rect: [u32; 4], crop: Option<u16>) -> [f32; 4] {
+    let mut uv = glyph_uv(rect);
+    if let Some(width) = crop {
+        uv[2] = uv[0] + rect[2] as f32 * f32::from(width) / 48.;
+    }
+    uv
+}
+
+fn body_advance(character: char, advance: u32, crop: Option<u16>) -> f32 {
+    match crop {
+        Some(width) => proportional_width(width, 1.),
+        None => (advance as f32 * (body_glyph_width(character) / 25.)).trunc(),
+    }
 }
 
 /// Packed UI vertices retain atlas bounds and glyph coordinates independently of
@@ -2303,7 +2848,7 @@ mod tests {
         use resonance_game::menu::Page;
         use std::sync::{Arc, atomic::Ordering};
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             Into::into,
         );
         let library = resonance_content::library::Library::open(&root, &[])?;
@@ -2506,10 +3051,10 @@ mod tests {
                 .unwrap();
             let mut art = Artwork::load_with(
                 session.field_assets(),
-                session.data().clone(),
                 &server,
                 &mut materials,
                 &mut images,
+                bevy::image::CompressedImageFormats::NONE,
                 &files,
                 &crate::field_ui::Resident::default(),
             )?;
@@ -2839,6 +3384,7 @@ mod tests {
                                 frame: 1,
                                 lines: vec![SubtitleLine {
                                     position: [0.; 2],
+                                    widescreen_glyph_size: None,
                                     text: "A".into(),
                                 }],
                             };
@@ -2849,7 +3395,14 @@ mod tests {
                                 uploaded: None,
                                 visible: true,
                             });
-                            draw_subtitle(&cue, &font, &mut layer, &mut commands, &mut failures);
+                            draw_subtitle(
+                                &cue,
+                                &font,
+                                &Default::default(),
+                                &mut layer,
+                                &mut commands,
+                                &mut failures,
+                            );
                         },
                     )
                     .unwrap();
@@ -2992,21 +3545,14 @@ mod tests {
         assert!(box_above_speaker(0x40, Some([312., 176.])));
         assert!(box_above_speaker(0x80, pointer));
         assert!(!box_above_speaker(0x100, pointer));
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 1,
-            height: 1,
-            line_height: 25,
-            glyphs: Default::default(),
-        };
         let mut batches = std::array::from_fn(|_| Batch::default());
         frame(
             &mut batches,
             [173., 240., 451., 290.],
-            "",
-            &font,
+            None,
             pointer,
             0x40,
+            None,
             None,
         );
         // The upper outline uses atlas rows 232 → 208; row 184 is transparent.
@@ -3051,6 +3597,11 @@ mod tests {
         };
         for resolution in ["640x480", "1920x1080"] {
             let resolution = resolution.parse().unwrap();
+            let viewport = DialogueViewport {
+                resolution,
+                layout: Default::default(),
+                widths: &BTreeMap::new(),
+            };
             for up in [Vec3::Z, Vec3::Y] {
                 let camera = DialogueCamera {
                     world: &world,
@@ -3077,7 +3628,7 @@ mod tests {
                             &camera,
                             &BTreeMap::new(),
                             None,
-                            resolution,
+                            viewport,
                         )?;
                         let (rect, pointer, above) = layout_with_camera(
                             &font,
@@ -3086,7 +3637,7 @@ mod tests {
                             &camera,
                             &BTreeMap::new(),
                             Some(170.),
-                            resolution,
+                            viewport,
                         )?;
                         if flags != flags::ABOVE || offset != 0 {
                             assert_eq!((rect, pointer, above), baseline);
@@ -3095,7 +3646,8 @@ mod tests {
                         assert!(above);
                         assert!(rect[1] < baseline.0[1]);
                         let mut batches = std::array::from_fn(|_| Batch::default());
-                        frame(&mut batches, rect, "", &font, pointer, flags, None);
+                        let frame_rect = viewport.frame_rect(rect);
+                        frame(&mut batches, frame_rect, None, pointer, flags, None, None);
                         let tip_y = 240. - batches[layer::POINTER].positions[2][1];
                         let projected = project_dialogue_point(
                             camera.transform.as_ref().unwrap(),
@@ -3103,7 +3655,10 @@ mod tests {
                             up * 140.,
                             resolution,
                         );
-                        assert_eq!(tip_y, projected[1] - HEAD_CLEARANCE);
+                        assert_eq!(
+                            tip_y,
+                            projected[1] - DialogueLayout::default().head_clearance
+                        );
                     }
                 }
                 request.flags = flags::ABOVE;
@@ -3115,7 +3670,7 @@ mod tests {
                     &camera,
                     &BTreeMap::new(),
                     Some(300.),
-                    resolution,
+                    viewport,
                 )?;
                 assert!(above, "a clamped pointer may reach the speaker");
                 assert_eq!(rect[1], FRAME_MARGIN);
@@ -3126,7 +3681,7 @@ mod tests {
                     &camera,
                     &BTreeMap::new(),
                     Some(400.),
-                    resolution,
+                    viewport,
                 )?;
                 assert!(!above, "an overlapping close-up box must fit below instead");
                 request.dimensions = Some([250, 50]);
@@ -3145,7 +3700,7 @@ mod tests {
                             &camera,
                             &BTreeMap::new(),
                             head,
-                            resolution,
+                            viewport,
                         )
                     };
                     assert_eq!(draw(Some(170.))?, draw(None)?);
@@ -3165,8 +3720,42 @@ mod tests {
                 },
             );
         }
-        assert_eq!(dialogue_dimensions(&font, &player)?, [23., 25.]);
+        assert_eq!(
+            dialogue_dimensions(&font, &player, &BTreeMap::new())?,
+            [23., 25.]
+        );
         assert_eq!(body_glyph_width('“'), 25.);
+
+        // Steam buttons occupy one 24-pixel cell before the art scale is applied.
+        request.body.tokens.push(TextToken::Control {
+            opcode: symphonia_constants::MessageControl::InputGlyph.raw(),
+            value: 5,
+        });
+        request.dimensions = None;
+        request.anchor = DialogueAnchor::Screen([208., 160.]);
+        let player = DialoguePlayer::new(&request, 0)?;
+        assert_eq!(
+            dialogue_dimensions(&font, &player, &BTreeMap::new())?,
+            [47., 25.]
+        );
+        let viewport = DialogueViewport {
+            resolution: Default::default(),
+            widths: &BTreeMap::new(),
+            layout: DialogueLayout {
+                scale: [0.875, 0.8],
+                ..Default::default()
+            },
+        };
+        let (rect, _) = layout(
+            &font,
+            &request,
+            &player,
+            &world,
+            &BTreeMap::new(),
+            None,
+            viewport,
+        )?;
+        assert_eq!(rect, [187.875, 150.4, 229., 170.4]);
         Ok(())
     }
 

@@ -180,12 +180,23 @@ fn show_game_over(world: &mut World) -> Result<()> {
         .as_ref()
         .clone();
     let data = resonance_game::game_over::Assets::from_prepared(files)?;
+    let background = if let Some(art) = world
+        .get_resource::<Resident>()
+        .and_then(Resident::game_over)
+    {
+        art.background_image().clone()
+    } else {
+        let formats = world
+            .get_resource::<bevy::image::CompressedImageFormatSupport>()
+            .map_or(bevy::image::CompressedImageFormats::NONE, |formats| {
+                formats.0
+            });
+        let image = GameOverArt::background(&data, formats)?;
+        world.resource_mut::<Assets<Image>>().add(image)
+    };
     let font = data.font;
     let art = data.art;
-    let image = world
-        .resource::<AssetServer>()
-        .get_handle::<Image>(&font.texture)
-        .context("scene font is not resident")?;
+    let image = font_image(world, &font.texture)?;
     let geometry = game_over_text(&font, &art, 0)?;
     let material = world.resource_mut::<Assets<Surface>>().add(Surface {
         source: image.clone(),
@@ -198,28 +209,6 @@ fn show_game_over(world: &mut World) -> Result<()> {
         additive: false,
         texture_effect: Default::default(),
     });
-    let background = if data.files.contains_key(&art.background.path) {
-        world
-            .resource::<AssetServer>()
-            .get_handle::<Image>(&art.background.path)
-            .context("game-over background was not prepared")?
-    } else {
-        // The optional-art diagnostic was recorded during capture. A black
-        // surface preserves the screen's text and choices without stale artwork.
-        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-        world.resource_mut::<Assets<Image>>().add(Image::new_fill(
-            Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            &[0, 0, 0, 255],
-            TextureFormat::Rgba8Unorm,
-            bevy::asset::RenderAssetUsages::MAIN_WORLD
-                | bevy::asset::RenderAssetUsages::RENDER_WORLD,
-        ))
-    };
     let quad = world.resource_mut::<Assets<Mesh>>().add(Rectangle::new(
         resonance_content::WIDTH as f32,
         resonance_content::HEIGHT as f32,
@@ -387,14 +376,9 @@ mod tests {
             let session = new_game::Session::load_prepared(opening.clone(), None, None)?;
             let data =
                 resonance_game::game_over::Assets::from_prepared(session.files().as_ref().clone())?;
-            let _prepared = (
-                world
-                    .resource::<AssetServer>()
-                    .load::<Image>(data.font.texture),
-                world
-                    .resource::<AssetServer>()
-                    .load::<Image>(data.art.background.path),
-            );
+            let _prepared = world
+                .resource::<AssetServer>()
+                .load::<Image>(data.font.texture);
             new_game::activate(world, session);
             assert!(world.get::<Mesh3d>(title_mesh).is_none());
             world
@@ -441,6 +425,7 @@ mod tests {
                 Vec4::X
             );
             assert!(!world.contains_resource::<GameOver>());
+            assert!(world.contains_resource::<crate::TitleActive>());
             assert!(world.get::<Mesh3d>(title_mesh).is_some());
             assert!(Arc::ptr_eq(
                 world

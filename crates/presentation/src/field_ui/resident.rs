@@ -223,7 +223,6 @@ impl Warm {
         let field = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
             Artwork::load_shared(
                 &common.files,
-                common.data.experience.clone().into(),
                 &BTreeMap::new(),
                 &server,
                 &mut materials,
@@ -253,7 +252,7 @@ impl Warm {
             )?;
             for (id, texture) in common.cutins.iter().enumerate() {
                 hud.add_cutin(
-                    resonance_battle::TechniqueId(u16::try_from(id)?),
+                    (resonance_battle::TechniqueId(u16::try_from(id)?), 0),
                     texture,
                     &mut materials,
                     &server,
@@ -369,7 +368,7 @@ impl Warm {
                         "startup world UI",
                         super::world::Graphics::prepare(
                             &field.menu,
-                            &field.surfaces[9],
+                            &field.surfaces[FONT_ATLAS],
                             &mut world.commands(),
                         ),
                     )
