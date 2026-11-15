@@ -226,12 +226,24 @@ impl PhysicalState {
     ) -> Vec2 {
         // Even a small tilt commands full bank or pitch in flight. Filter the
         // raw axes independently before resolving the player's movement bindings.
+        self.replace_sticks(pads, FLIGHT_AXIS_DEAD_ZONE);
+        self.movement(map)
+    }
+    pub fn world_camera<'a>(
+        mut self,
+        map: &Keymap,
+        pads: impl IntoIterator<Item = &'a Gamepad>,
+    ) -> Vec2 {
+        // Travel applies its own per-axis dead zone to the camera stick.
+        self.replace_sticks(pads, 0.);
+        self.camera(map)
+    }
+    fn replace_sticks<'a>(&mut self, pads: impl IntoIterator<Item = &'a Gamepad>, dead_zone: f32) {
         self.values
             .retain(|input, _| !matches!(input, PhysicalInput::Axis(_)));
         for pad in pads {
-            self.merge_sticks(pad, std::convert::identity, FLIGHT_AXIS_DEAD_ZONE);
+            self.merge_sticks(pad, std::convert::identity, dead_zone);
         }
-        self.movement(map)
     }
     pub fn camera(&self, map: &Keymap) -> Vec2 {
         use StandardAction::*;

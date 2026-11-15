@@ -277,7 +277,6 @@ pub(super) fn return_to_title(world: &mut World) -> Result<()> {
         sound_test: old.sound_test,
         ..Default::default()
     }));
-    world.insert_resource(super::TitleActive);
     super::scene::resume_title(world);
     world.resource_mut::<super::timing::Ready>().0 = false;
     let projection =
