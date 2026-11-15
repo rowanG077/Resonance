@@ -31,7 +31,7 @@ impl Common {
             )
             .collect()
     }
-    fn capture(
+    pub(crate) fn capture(
         library: Library,
         diagnostics: resonance_content::diagnostics::Diagnostics,
         stop: Arc<AtomicBool>,
@@ -201,7 +201,7 @@ fn capture_cutins(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<resonance_content::font::UiTexture>> {
     use resonance_content::battle_scene::document::{Definition, Kind};
-    let mut cutins = Vec::new();
+    let mut cutins = std::collections::BTreeMap::new();
     for kind in [Kind::Technique, Kind::Skill] {
         let keys = diagnostics.preload(kind.mapping(), cancelled, || {
             Ok(snapshot
@@ -216,29 +216,30 @@ fn capture_cutins(
             continue;
         };
         for key in keys {
-            let image = diagnostics.preload(
+            let images = diagnostics.preload(
                 &format!("common battle cut-in {key}"),
                 cancelled,
                 || -> Result<_> {
                     let scene: Definition = snapshot.capture_resource(&key)?;
-                    let Some(cutin) = scene.cutin else {
-                        return Ok(None);
+                    let Some(mut cutin) = scene.cutin else {
+                        return Ok(Vec::new());
                     };
-                    anyhow::ensure!(cutin.images.len() == 1, "skill cut-in requires one image");
-                    let mut image = cutin.images.into_iter().next().unwrap();
-                    [image.width, image.height] = resonance_asset_writer::texture::dimensions(
-                        &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
-                    )?;
-                    image.validate()?;
-                    Ok(Some(image))
+                    anyhow::ensure!(!cutin.images.is_empty(), "empty skill cut-in");
+                    for image in &mut cutin.images {
+                        [image.width, image.height] = resonance_asset_writer::texture::dimensions(
+                            &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
+                        )?;
+                        image.validate()?;
+                    }
+                    Ok(cutin.images)
                 },
             )?;
-            if let Some(image) = image.flatten() {
-                cutins.push(image);
+            for image in images.into_iter().flatten() {
+                cutins.insert(image.path.clone(), image);
             }
         }
     }
-    Ok(cutins)
+    Ok(cutins.into_values().collect())
 }
 
 #[derive(Resource)]
@@ -337,11 +338,7 @@ fn update(world: &mut World) {
                         .unwrap()
                         .audio
                         .adopt_prepared(audio);
-                    world
-                        .resource::<Resident>()
-                        .common
-                        .set(common.clone())
-                        .map_err(|_| anyhow::anyhow!("common resources already installed"))?;
+                    world.resource::<Resident>().common.install(common.clone());
                     super::graphics::begin(world, &common)?;
                     let ui = Some(crate::field_ui::resident::Warm::new(world, &common)?);
                     let battle = crate::diagnostics::policy(world)
@@ -599,7 +596,7 @@ mod tests {
                 )
             );
             let mut cache = Cache::default();
-            cache.common.set(common).ok().unwrap();
+            cache.common.install(common);
             let healthy = library.native_key::<resonance_content::field::document::Definition>(
                 if field_bindings { 5 } else { 332 },
             )?;

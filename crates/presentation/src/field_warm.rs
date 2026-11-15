@@ -44,7 +44,7 @@ impl Preparation {
 
 pub(super) fn install(app: &mut App) {
     let shared = Shared::default();
-    let resident = app.world().resource::<Resident>().clone();
+    let resident = app.world().resource::<Resident>().clone_without_library();
     app.world()
         .resource::<crate::gpu_prepare::Registry>()
         .watch(&shared.0, |report| &mut report.draws, {
@@ -216,15 +216,16 @@ impl Preparation {
                     }
                 }
                 let constant = part.spec.outline_color_for(spec).is_some();
+                let blended = crate::materials::scene_blend(spec, false).is_some();
                 let materials = groups
-                    .entry((constant, spec.cull, spec.blend))
+                    .entry((constant, spec.cull, blended))
                     .or_insert_with(|| {
                         let actor = TitleSurface {
                             constant_color: constant,
                             cull: spec.cull,
                             ..default()
                         };
-                        model_variants(&actor, spec.blend)
+                        model_variants(&actor, blended)
                             .into_iter()
                             .map(|surface| crate::native::Prepare::from(&surface))
                             .collect::<Vec<_>>()
@@ -250,11 +251,12 @@ fn model_variants(surface: &TitleSurface, blended: bool) -> Vec<TitleSurface> {
     let mut variants = Vec::new();
     for depth_write in [false, true] {
         let base = TitleSurface {
-            blend: blended.then_some(Blend::Alpha),
             depth_write,
             ..surface.clone()
         };
-        variants.push(base.clone());
+        if !blended {
+            variants.push(base.clone());
+        }
         for blend in Blend::ACTOR_MODES {
             for cull in [base.cull, resonance_content::CullFace::None] {
                 variants.push(TitleSurface {
@@ -925,7 +927,7 @@ mod tests {
     #[ignore = "requires locally cooked field assets; CPU simulation of GPU acknowledgements"]
     fn background_only_field_holds_until_the_latest_model_submission() -> anyhow::Result<()> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             Into::into,
         );
         let package = crate::new_game::FieldPackage::prepare(

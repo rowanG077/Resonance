@@ -173,6 +173,10 @@ pub(super) fn install(app: &mut App) {
         .add_systems(Update, update.after(crate::new_game::transition));
 }
 
+pub(crate) fn reset(world: &mut World) {
+    world.insert_resource(Selected::default());
+}
+
 pub(crate) fn update(world: &mut World) {
     if !startup::ready(world) {
         return;
