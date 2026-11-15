@@ -2,28 +2,46 @@
 use crate::new_game::Session;
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
-use resonance_content::menu_data::CustomizeSettings;
+use resonance_content::{library::Library, menu_data::CustomizeSettings, options};
 use std::{fs, io::ErrorKind, path::PathBuf};
 
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub(crate) struct Preferences {
     /// At the title, battle_rank is the default difficulty for New Game.
     pub settings: CustomizeSettings,
     file: Option<PathBuf>,
-    /// No user choices yet. A restored party can supply the learning options.
-    implicit: bool,
+    /// Until the player saves preferences, loading a slot can temporarily
+    /// override New Game's learning options.
+    implicit: Option<LearningDefaults>,
 }
+
+#[derive(Default)]
+struct LearningDefaults {
+    both_paths: bool,
+    elemental: bool,
+}
+
+// A replay has no config file, but starts with the same library defaults
+// as a player who hasn't saved preferences yet.
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            settings: CustomizeSettings::default(),
+            file: None,
+            implicit: Some(LearningDefaults::default()),
+        }
+    }
+}
+
 impl Preferences {
     pub fn load(file: PathBuf) -> Result<Self> {
-        let load_error = || {
-            format!(
-                "Cannot load {}. Run resonance-import migrate-saves to upgrade older button_map settings. See Upgrade your preferences in the installation guide.",
-                file.display()
-            )
-        };
-        let (settings, implicit): (CustomizeSettings, bool) = match fs::read_to_string(&file) {
-            Ok(text) => (toml::from_str(&text).with_context(load_error)?, false),
-            Err(error) if error.kind() == ErrorKind::NotFound => (Default::default(), true),
+        let load_error = || format!("Cannot load {}", file.display());
+        let (settings, implicit) = match fs::read_to_string(&file) {
+            Ok(text) => (toml::from_str(&text).with_context(load_error)?, None),
+            Err(error) if error.kind() == ErrorKind::NotFound => (
+                CustomizeSettings::default(),
+                Some(LearningDefaults::default()),
+            ),
             Err(error) => return Err(error).with_context(load_error),
         };
         settings.validate().with_context(load_error)?;
@@ -34,11 +52,38 @@ impl Preferences {
         })
     }
 
+    /// A missing config starts with the same gameplay defaults as Customize.
+    /// The library has already selected its languages. Graphics changes must
+    /// still go through the player's display and backend controls.
+    pub(super) fn use_library_defaults(&mut self, library: &Library) -> Result<()> {
+        if let Some(learning) = &mut self.implicit
+            && library.contains_key(options::PATH)
+        {
+            let defaults = library
+                .document::<options::Document>(options::PATH)?
+                .validated_defaults()?;
+            learning.both_paths = defaults.learn_both_arte_paths;
+            learning.elemental = defaults.learn_elemental_artes;
+            self.settings = CustomizeSettings {
+                text_language: self.settings.text_language.clone(),
+                audio_language: self.settings.audio_language.clone(),
+                graphics_backend: self.settings.graphics_backend,
+                anti_aliasing: self.settings.anti_aliasing,
+                vsync: self.settings.vsync,
+                experimental_high_fps: self.settings.experimental_high_fps,
+                display_mode: self.settings.display_mode,
+                resolution: self.settings.resolution,
+                ..defaults
+            };
+        }
+        Ok(())
+    }
+
     pub fn commit(&mut self, settings: CustomizeSettings) -> Result<()> {
         settings.validate()?;
         // Keep the applied settings for this session even if the disk is unavailable.
         self.settings = settings;
-        self.implicit = false;
+        self.implicit = None;
         if let Some(file) = &self.file {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, toml::to_string_pretty(&self.settings)?)
@@ -55,19 +100,20 @@ impl Preferences {
     }
 
     pub fn apply(&mut self, session: &mut Session, new_game: bool) {
-        // Offline replays do not load a user configuration. Their default title
-        // preferences must not replace the checkpoint's settings or forget artes.
-        if !new_game && self.file.is_none() {
+        // Keep replay edits local to the session. Implicit settings below
+        // preserve the checkpoint's difficulty and learned artes on restore.
+        if !new_game && self.file.is_none() && self.implicit.is_none() {
             return;
         }
-        if self.implicit {
+        if let Some(defaults) = &self.implicit {
             // Mirror the save in memory so update() sees no edit on load. The save
             // stores the T/S choice, but only the learned variants reveal elemental
             // learning. Recompute for each slot and use the defaults for New Game.
             let restored = session.events().world.party.as_ref().filter(|_| !new_game);
-            self.settings.learn_both_arte_paths =
-                restored.is_some_and(|party| party.settings.preferences.learn_both_arte_paths);
-            self.settings.learn_elemental_artes = restored.is_some_and(|party| {
+            self.settings.learn_both_arte_paths = restored.map_or(defaults.both_paths, |party| {
+                party.settings.preferences.learn_both_arte_paths
+            });
+            self.settings.learn_elemental_artes = restored.map_or(defaults.elemental, |party| {
                 party.settings.preferences.learn_elemental_artes
                     || session.data().rules.as_ref().is_some_and(|rules| {
                         party
@@ -89,7 +135,7 @@ impl Preferences {
             };
             *settings = self.settings.clone();
             settings.battle_rank = rank;
-            if self.implicit && !new_game {
+            if self.implicit.is_some() && !new_game {
                 return;
             }
             if !settings.learn_elemental_artes {
@@ -153,6 +199,8 @@ mod input_tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("config.toml");
         let mut preferences = Preferences::load(path.clone())?;
+        assert_eq!(preferences.settings.text_language, "english");
+        assert_eq!(preferences.settings.audio_language, "english");
         assert_eq!(preferences.settings.display_mode, DisplayMode::Windowed);
         assert_eq!(preferences.settings.resolution, [640, 480]);
         assert!(!preferences.settings.vsync);
@@ -166,6 +214,8 @@ mod input_tests {
             .enumerate()
         {
             let settings = CustomizeSettings {
+                text_language: ["english", "french", "dutch"][index % 3].into(),
+                audio_language: ["english", "japanese"][index % 2].into(),
                 display_mode: DisplayMode::ALL[index % DisplayMode::ALL.len()],
                 graphics_backend: [
                     GraphicsBackend::Automatic,
@@ -182,10 +232,6 @@ mod input_tests {
             preferences.commit(settings.clone())?;
             assert_eq!(Preferences::load(path.clone())?.settings, settings);
         }
-        let old = root.path().join("old.toml");
-        fs::write(&old, "button_map = [0, 1, 2, 3, 4, 5, 6]")?;
-        let error = Preferences::load(old.clone()).err().unwrap().to_string();
-        assert!(error.contains(&old.display().to_string()) && error.contains("button_map"));
         Ok(())
     }
 

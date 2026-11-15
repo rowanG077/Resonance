@@ -16,7 +16,7 @@ pub(crate) use shadows::Shared as SharedShadows;
 pub(crate) mod water;
 use super::{
     camera::TitleProjection,
-    draw_order::{DrawOrder, Layer},
+    draw_order::{ActorPhase, DrawOrder, Layer},
     field_audit::{self as audit, Applied, Request},
     materials::{TitleOutput, TitleSurface},
 };
@@ -31,7 +31,9 @@ use bevy::{
 };
 use bevy::{
     ecs::system::SystemParam,
-    image::{ImageLoaderSettings, ImageSampler},
+    image::{
+        CompressedImageFormatSupport, CompressedImageFormats, ImageLoaderSettings, ImageSampler,
+    },
     prelude::*,
 };
 pub(super) use prediction::Prediction;
@@ -91,6 +93,11 @@ impl Failures<'_, '_> {
             }
         } else if let Some(shop) = &mut field.shop {
             shop.closed = true;
+        } else if field.casino.is_some()
+            && let Err(error) = field.close_casino()
+        {
+            self.fatal("closing casino", error);
+            return false;
         }
         true
     }
@@ -167,6 +174,7 @@ impl Plugin for FieldPlugin {
                 (advance_live, recover)
                     .chain()
                     .before(super::new_game::advance)
+                    .run_if(not(resource_exists::<super::language::Pending>))
                     .run_if(super::battle::field_running),
             )
             .add_systems(
@@ -363,7 +371,6 @@ pub(super) struct Art {
     pub(super) map: resonance_content::field::document::Key,
     pub(super) models: BTreeMap<u32, Vec<Part>>,
     pub(super) failed_models: BTreeSet<u32>,
-    pub(super) save_points: BTreeSet<u32>,
     pub(super) environment: resonance_content::field::FieldEnvironment,
     texture_animations: Vec<resonance_content::field::FieldTextureAnimation>,
     instances: BTreeMap<i32, Vec<Entity>>,
@@ -419,6 +426,7 @@ pub(super) struct ActorPart {
     pub(super) winding: super::field_pose::Winding,
     pub(super) prepared: bool,
     pub(super) disabled: bool,
+    /// Model node index and live entity for each successfully bound draw.
     pub(super) geometry: Vec<(usize, Entity)>,
     pub(super) active_clip: Option<usize>,
     shadow_anchor: Option<Entity>,
@@ -487,6 +495,7 @@ pub(super) fn model_surfaces<'a>(
             TitleSurface {
                 field_fog: true,
                 vertex_color: spec.vertex_color,
+                alpha_cutoff: spec.alpha_cutoff,
                 multiply: material.sampled[1].clone(),
                 toon_ramp: (!unlit)
                     .then(|| model_toon_ramp(models, toon_ramp, resource, index, spec, None))
@@ -495,7 +504,7 @@ pub(super) fn model_surfaces<'a>(
                 blend: if save_point {
                     Some(Blend::Additive)
                 } else {
-                    spec.blend.then_some(Blend::Alpha)
+                    crate::materials::scene_blend(spec, false)
                 },
                 depth_write: spec.depth_write,
                 // The circle's translucent shell is visible from both sides.
@@ -549,14 +558,6 @@ impl Art {
         })
     }
 
-    pub(super) fn register_model(&mut self, actor: &resonance_content::field::ActorAssets) {
-        if actor.native_resource == Some(resonance_content::field::SAVE_POINT_RESOURCE) {
-            self.save_points.insert(actor.resource);
-        } else {
-            self.save_points.remove(&actor.resource);
-        }
-    }
-
     /// Script replacements belong to this live entry, not the captured package.
     pub(super) fn invalidate(&mut self) {
         self.cacheable = false;
@@ -575,20 +576,6 @@ impl Art {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn surfaces<'a>(
-        &'a self,
-        resource: u32,
-        index: usize,
-    ) -> impl Iterator<Item = TitleSurface> + 'a {
-        model_surfaces(
-            &self.models,
-            &self.toon_ramp,
-            self.unlit,
-            resource,
-            index,
-            self.save_points.contains(&resource),
-        )
-    }
     pub(super) fn toon_ramp_for(
         &self,
         resource: u32,
@@ -615,7 +602,7 @@ impl Art {
             .into_iter()
             .flatten()
             .enumerate()
-            .filter(|(_, part)| !part.spec.secondary_motion.is_empty())
+            .filter(|(_, part)| part.spec.secondary_motion.has_active_chains())
             .map(|(index, _)| index)
     }
     pub(super) fn has_mouth(&self, resource: u32) -> bool {
@@ -634,6 +621,18 @@ impl Art {
 
 pub(super) fn shadow_diagnostic(world: &mut World) -> serde_json::Value {
     shadows::diagnostic(world)
+}
+
+// Ordinary actors can share a model with a memory circle.
+pub(super) fn save_point_for_actor(
+    world: &resonance_events::GameWorld,
+    actor: i32,
+) -> Option<(usize, &resonance_events::SavePoint)> {
+    world
+        .save_points
+        .iter()
+        .enumerate()
+        .find(|(_, point)| point.actor == actor)
 }
 
 pub(super) fn save_point_drawn(world: &World, actor: i32) -> bool {
@@ -788,6 +787,7 @@ fn load_live(
     art: Option<Res<Art>>,
     prefetch: Option<Res<super::loading::FieldPrefetch>>,
     server: Res<AssetServer>,
+    formats: Option<Res<CompressedImageFormatSupport>>,
     ui_resident: Res<super::field_ui::Resident>,
     shared_effects: Option<Res<super::field_effects::Shared>>,
     shared_shadows: Option<Res<SharedShadows>>,
@@ -808,10 +808,10 @@ fn load_live(
     let files = session.files();
     let mut ui = match super::field_ui::Artwork::load_with(
         session.field_assets(),
-        session.data().clone(),
         &server,
         &mut materials,
         &mut images,
+        formats.map_or(CompressedImageFormats::NONE, |formats| formats.0),
         &files,
         &ui_resident,
     ) {
@@ -1391,7 +1391,10 @@ fn ui(
     server: Res<AssetServer>,
     mut prediction: Option<ResMut<Prediction>>,
     mut art: ResMut<super::field_ui::Artwork>,
-    display: Option<Res<super::display::Display>>,
+    (display, mut credits): (
+        Option<Res<super::display::Display>>,
+        Option<ResMut<super::credits::Playback>>,
+    ),
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<super::field_ui::Surface>>,
     roots: Query<(Entity, &ActorPart, &super::field_animation::Rig)>,
@@ -1431,6 +1434,10 @@ fn ui(
         }
         if field.menu_is_open() {
             applied.loading(Request::Menu);
+        }
+        for &id in field.events.world.overlays.keys() {
+            applied.loading(Request::Overlay(id));
+            applied.loading(Request::Actor(id, 0));
         }
         for &slot in field.events.world.dialogue.keys() {
             applied.loading(Request::Dialogue(slot));
@@ -1505,7 +1512,7 @@ fn ui(
         &server,
     ) {
         Ok(true) => {
-            if field.menu.is_some() || field.shop.is_some() {
+            if field.menu_is_open() {
                 applied.ack(Request::Menu);
             }
         }
@@ -1540,6 +1547,7 @@ fn ui(
     }
     match art.render(
         field,
+        credits.as_deref_mut(),
         prediction.as_deref_mut(),
         &heads,
         &mut commands,
@@ -1549,6 +1557,9 @@ fn ui(
             failures.skip("field dialogue rendering", error);
         }
         Ok(()) => {
+            if art.damage_visible() {
+                applied.ack(Request::FieldDamage);
+            }
             if field.active_skit.is_some() {
                 applied.ack(Request::Skit);
             }
@@ -1751,14 +1762,6 @@ fn load_art_selected(
         environment: manifest.environment.clone(),
         models,
         failed_models: BTreeSet::new(),
-        save_points: manifest
-            .actors
-            .iter()
-            .filter(|actor| {
-                actor.native_resource == Some(resonance_content::field::SAVE_POINT_RESOURCE)
-            })
-            .map(|actor| actor.resource)
-            .collect(),
         instances: BTreeMap::new(),
         ready: false,
         gpu: None,
@@ -1860,7 +1863,9 @@ fn prepare(
                     // Translucent light panels must not occlude later scenery.
                     // Solid meshes keep depth between faces even if vertex opacity
                     // varies by one 4-bit alpha step, as on Flanoir’s statues.
-                    if material.blend && material.vertex_color {
+                    if material.vertex_color
+                        && crate::materials::scene_blend(material, false).is_some()
+                    {
                         material.depth_write &= !primitives.iter().any(|primitive| {
                             let mesh = meshes.get(primitive).expect("resolved field primitive");
                             matches!(
@@ -1962,7 +1967,8 @@ fn instances(
     mut missing_models: Local<BTreeSet<(resonance_content::field::document::Key, u32)>>,
 ) {
     profile_span!("field instances");
-    for (&id, actor) in session.get().events.world.field_model_actors() {
+    let world = &session.get().events.world;
+    for (&id, actor) in world.field_model_actors() {
         if let Some(entities) = art.instances.get(&id) {
             if !entities.is_empty()
                 && entities
@@ -1991,24 +1997,29 @@ fn instances(
             }
             continue;
         };
+        let save_point = save_point_for_actor(world, id).is_some();
+        let passes = if save_point {
+            2
+        } else if actor.wings.is_some() {
+            resonance_events::Wings::LAYERS
+        } else {
+            1
+        };
         let entities = parts
             .iter()
             .enumerate()
-            .flat_map(|(index, part)| {
-                (0..if art.save_points.contains(&resource) {
-                    2
-                } else if actor.wings.is_some() {
-                    resonance_events::Wings::LAYERS
-                } else {
-                    1
-                })
-                    .map(move |pass| (index, part, pass))
-            })
+            .flat_map(|(index, part)| (0..passes).map(move |pass| (index, part, pass)))
             .map(|(index, part, pass)| {
-                let materials = art
-                    .surfaces(resource, index)
-                    .map(|surface| surfaces.add(surface))
-                    .collect();
+                let materials = model_surfaces(
+                    &art.models,
+                    &art.toon_ramp,
+                    art.unlit,
+                    resource,
+                    index,
+                    save_point,
+                )
+                .map(|surface| surfaces.add(surface))
+                .collect();
                 let root = commands
                     .spawn((
                         Transform::default(),
@@ -2079,16 +2090,12 @@ fn pose(
     prediction: Option<Res<Prediction>>,
     session: State,
     art: Res<Art>,
-    children: Query<&Children>,
     mut roots: Query<(
-        Entity,
         &mut ActorPart,
         &mut Transform,
         &mut Visibility,
         &crate::model_asset::Instance,
     )>,
-    meshes: Query<&super::materials::MaterialSlot>,
-    names: Query<&Name>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut node_visibility: Query<&mut Visibility, Without<ActorPart>>,
     mut draw_orders: Query<&mut DrawOrder>,
@@ -2100,7 +2107,7 @@ fn pose(
     let session = session.get();
     let world = &session.events.world;
     let tick = session.events.tick();
-    for (root, mut instance, mut transform, mut visibility, _model) in &mut roots {
+    for (mut instance, mut transform, mut visibility, model) in &mut roots {
         if instance.disabled {
             *visibility = Visibility::Hidden;
             continue;
@@ -2149,8 +2156,8 @@ fn pose(
             continue;
         }
         let pose = actor.field_model_pose();
-        let save_point = world.save_points.iter().find(|p| p.actor == instance.actor);
-        let sealed = save_point.is_some_and(|p| !p.is_open(&world.event_flags));
+        let save_point = save_point_for_actor(world, instance.actor);
+        let sealed = save_point.is_some_and(|(_, p)| !p.is_open(&world.event_flags));
         let future = prediction.as_ref().and_then(|p| {
             let s = p.field()?;
             let a = s.events.world.field_model_actor(instance.actor)?;
@@ -2204,7 +2211,7 @@ fn pose(
                     |layer| echo_color.map_or(f32::from(layer.alpha), |rgba| rgba[3]),
                 ) / 255.,
             )
-            * if art.save_points.contains(&instance.resource) {
+            * if save_point.is_some() {
                 if sealed {
                     Vec4::new(255. / 64., 255. / 64., 255. / 64., 128. / 255.)
                 } else if instance.pass == 0 {
@@ -2217,7 +2224,7 @@ fn pose(
             };
         if actor.wings.is_none()
             && !actor.ring_station
-            && !art.save_points.contains(&instance.resource)
+            && save_point.is_none()
             && let Some((_, n, a)) = future
         {
             tint.w += (f32::from(n.field_model_pose().opacity) / 255. - tint.w) * a;
@@ -2272,16 +2279,13 @@ fn pose(
                 *shade = shade.lerp(color, alpha);
             }
         }
-        let mut glow_scale = save_point.filter(|_| !sealed).map_or(1., |p| p.glow_scale);
+        let mut glow_scale = save_point
+            .filter(|_| !sealed)
+            .map_or(1., |(_, p)| p.glow_scale);
         if !sealed
             && save_point.is_some()
             && let Some((s, _, alpha)) = future
-            && let Some(next) = s
-                .events
-                .world
-                .save_points
-                .iter()
-                .find(|p| p.actor == instance.actor)
+            && let Some((_, next)) = save_point_for_actor(&s.events.world, instance.actor)
             && next.is_open(&s.events.world.event_flags)
         {
             glow_scale += (next.glow_scale - glow_scale) * alpha;
@@ -2295,15 +2299,25 @@ fn pose(
                     .map_or(Vec4::ONE, |color| {
                         Vec4::from_array(color.map(|c| f32::from(c) / 255.))
                     });
-            let mut offset = [0.; 2];
-            if let Some(channels) = &part.spec.appearance
-                && let Some(binding) = &material.color
+            let mut offsets = Vec4::ZERO;
+            for (stage, binding) in [&material.color, &material.multiply]
+                .into_iter()
+                .enumerate()
             {
+                let Some(binding) = binding else { continue };
+                if let Some(layer) = &wing_layer
+                    && binding.texture == layer.uv_texture
+                {
+                    offsets[stage * 2] += layer.uv_offset;
+                }
+                let Some(channels) = &part.spec.appearance else {
+                    continue;
+                };
+                let v = &mut offsets[stage * 2 + 1];
                 if let Some(variant) = &channels.variant
                     && variant.texture == binding.texture
                 {
-                    offset[1] += f32::from(pose.texture_variant % variant.frames)
-                        / f32::from(variant.frames);
+                    *v += pose.texture_variant_offset(variant.frames);
                 }
                 if channels.eyes == Some(binding.texture) {
                     let frame = match session.events.eye_frame(actor) {
@@ -2313,7 +2327,7 @@ fn pose(
                             return;
                         }
                     };
-                    offset[1] += f32::from(frame) / 16.;
+                    *v += f32::from(frame) / 16.;
                     applied.ack(Request::Eyes(instance.actor));
                 }
                 if channels.mouth == Some(binding.texture) {
@@ -2324,25 +2338,11 @@ fn pose(
                         Some(Face::Blink) => effects.mouth_frame(tick),
                         _ => 0,
                     };
-                    offset[1] += f32::from(frame) / 8.;
+                    *v += f32::from(frame) / 8.;
                     applied.ack(Request::Mouth(instance.actor));
                 }
                 if channels.costume == Some(binding.texture) {
-                    offset[1] += f32::from(pose.costume_frame) / 4.;
-                }
-            }
-            let mut offsets = Vec4::new(offset[0], offset[1], 0., 0.);
-            if let Some(layer) = &wing_layer {
-                for (stage, binding) in [&material.color, &material.multiply]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if binding
-                        .as_ref()
-                        .is_some_and(|b| b.texture == layer.uv_texture)
-                    {
-                        offsets[stage * 2] += layer.uv_offset;
-                    }
+                    *v += f32::from(pose.costume_frame) / 4.;
                 }
             }
             for (index, animation) in art.texture_animations.iter().enumerate() {
@@ -2399,10 +2399,10 @@ fn pose(
             );
             let depth_write = material.depth_write && pose.depth_write;
             let blend = pose.blend.or_else(|| {
-                if actor.ring_station || (save_point.is_some() && !sealed) {
+                if save_point.is_some() && !sealed {
                     Some(Blend::Additive)
                 } else {
-                    (material.blend || tint.w < 1.).then_some(Blend::Alpha)
+                    crate::materials::scene_blend(material, tint.w < 1.)
                 }
             });
             if surfaces.get(&instance.materials[index]).is_some_and(|s| {
@@ -2454,21 +2454,32 @@ fn pose(
                 .clip_index(a, &part.spec.clips)
                 .map(|index| (a, index))
         });
-        let draw_stage = if save_point.is_some() {
-            Layer::FieldOverlay(0)
+        let fixed_stage = if save_point.is_some() {
+            Some(Layer::FieldOverlay(0))
         } else if (SCENERY_RESOURCE_BASE..=SCENERY_RESOURCE_BASE + u32::from(u16::MAX))
             .contains(&instance.resource)
         {
-            Layer::Scene(0)
+            Some(Layer::Scene(0))
         } else {
-            Layer::field_actor(pose.draw_layer)
+            None
+        };
+        let pass_order = u32::from(instance.pass) * MODEL_DRAW_SPAN;
+        let draw_order = |index: usize| {
+            let layer = fixed_stage.unwrap_or_else(|| {
+                Layer::field_actor(pose.draw_layer, ActorPhase::for_material(&part.spec, index))
+            });
+            DrawOrder::field_model(
+                layer,
+                actor_order,
+                part.spec.materials[index].draw_order + pass_order,
+            )
         };
         if !instance.prepared {
-            let mut descendants = 0;
-            for entity in children.iter_descendants(root) {
-                descendants += 1;
+            for (node_index, (node, &entity)) in
+                model.data.nodes.iter().zip(&model.nodes).enumerate()
+            {
                 if instance.part == 0
-                    && names.get(entity).is_ok_and(|name| {
+                    && node.name.as_ref().is_some_and(|name| {
                         part.spec
                             .bone_names
                             .get(usize::from(art.shadows.spec.anchor_node))
@@ -2479,8 +2490,8 @@ fn pose(
                 {
                     instance.shadow_anchor = Some(entity);
                 }
-                if let Ok(slot) = meshes.get(entity) {
-                    let index = match slot.index(instance.materials.len()) {
+                if let Some(draw) = &node.draw {
+                    let index = match draw.slot.index(instance.materials.len()) {
                         Ok(index) => index,
                         Err(error) => {
                             commands.entity(entity).insert(Visibility::Hidden);
@@ -2493,40 +2504,33 @@ fn pose(
                             continue;
                         }
                     };
-                    instance.geometry.push((index, entity));
+                    instance.geometry.push((node_index, entity));
                     commands.entity(entity).insert((
                         MeshMaterial3d(instance.materials[index].clone()),
                         ActorGeometry(instance.actor),
-                        DrawOrder::field_model(
-                            draw_stage,
-                            actor_order,
-                            part.spec.materials[index].draw_order
-                                + u32::from(instance.pass) * MODEL_DRAW_SPAN,
-                        ),
+                        draw_order(index),
                     ));
                 }
             }
-            instance.prepared = descendants > 0;
+            instance.prepared = !model.nodes.is_empty();
         }
-        for &(material, entity) in &instance.geometry {
+        let animated_hidden = super::field_animation::hidden_joints(part, actor, &instance, world);
+        let hidden_nodes = &actor.appearance.hidden_nodes;
+        for &(node_index, entity) in &instance.geometry {
+            let node = &model.data.nodes[node_index];
+            let material = node.draw.as_ref().expect("bound model draw").slot.0;
             if let Ok(mut order) = draw_orders.get_mut(entity) {
-                let next = DrawOrder::field_model(
-                    draw_stage,
-                    actor_order,
-                    part.spec.materials[material].draw_order
-                        + u32::from(instance.pass) * MODEL_DRAW_SPAN,
-                );
+                let next = draw_order(material);
                 if *order != next {
                     *order = next;
                 }
             }
-            // Hide only geometry attached to the script node; its transform
-            // and child bones must remain active.
-            let hidden = part.spec.material_nodes.get(material).is_some_and(|nodes| {
-                nodes
-                    .iter()
-                    .any(|node| actor.appearance.hidden_nodes.contains(node))
-            });
+            // Check every ancestor because a script can hide a group
+            // whose meshes all belong to child joints.
+            let hidden = (!hidden_nodes.is_empty() || !animated_hidden.is_empty())
+                && model.data.bone_chain(node).any(|joint| {
+                    hidden_nodes.contains(&(joint as u16)) || animated_hidden.contains(&joint)
+                });
             let visibility = if hidden {
                 Visibility::Hidden
             } else {
@@ -2539,27 +2543,9 @@ fn pose(
             }
         }
         instance.active_clip = animation.map(|(_, index)| index);
-        if instance.prepared
-            && part
-                .layout
-                .as_ref()
-                .unwrap()
-                .nodes
-                .iter()
-                .filter_map(|node| node.draw.as_ref())
-                .all(|draw| {
-                    instance
-                        .geometry
-                        .iter()
-                        .any(|(material, _)| *material == draw.slot.0)
-                })
-        {
+        if instance.prepared && instance.geometry.len() == model.draws().count() {
             applied.ack(Request::Actor(instance.actor, instance.part));
-            if let Some(index) = world
-                .save_points
-                .iter()
-                .position(|p| p.actor == instance.actor)
-            {
+            if let Some((index, _)) = save_point {
                 applied.ack(Request::SavePoint(index, instance.pass));
             }
         }
@@ -2972,6 +2958,7 @@ fn capture_field_cached(
 fn setup(
     mut commands: Commands,
     server: Res<AssetServer>,
+    formats: Option<Res<CompressedImageFormatSupport>>,
     manifest: Res<Manifest>,
     session: Res<Session>,
     mut images: ResMut<Assets<Image>>,
@@ -3001,19 +2988,12 @@ fn setup(
     )
     .expect("validated cooked field effects");
     commands.insert_resource(effects);
-    let data = session
-        .0
-        .events
-        .resources()
-        .session_data
-        .clone()
-        .expect("capture session data");
     let mut ui = super::field_ui::Artwork::load_with(
         &manifest.0,
-        data,
         &server,
         &mut ui_materials,
         &mut images,
+        formats.map_or(CompressedImageFormats::NONE, |formats| formats.0),
         &root.files,
         &crate::field_ui::Resident::default(),
     )
@@ -3046,7 +3026,7 @@ fn setup(
         camera_transform(camera),
         Projection::custom(TitleProjection(PerspectiveProjection {
             fov: camera.fov_degrees().to_radians(),
-            aspect_ratio: 4. / 3.,
+            aspect_ratio: size.aspect(),
             near: super::camera::FIELD_NEAR,
             far: super::camera::FIELD_FAR,
             ..default()

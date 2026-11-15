@@ -555,6 +555,7 @@ impl Plugin for OverworldPlugin {
         app.add_systems(
             FixedUpdate,
             advance
+                .run_if(not(resource_exists::<super::language::Pending>))
                 .run_if(super::battle::field_running)
                 .before(super::new_game::advance)
                 .before(super::field_view::advance_live),
@@ -653,7 +654,10 @@ pub(super) fn controls(
     input.travel.vehicle |= physical.edge(map, A::Cancel);
     input.travel.toggle_perspective |= physical.edge(map, A::Perspective);
     input.travel.cycle_map |= physical.edge(map, A::Start);
-    input.travel.rotate_camera = physical.value(map, A::Next) - physical.value(map, A::Previous);
+    let previous = physical.down(map, A::Previous);
+    let next = physical.down(map, A::Next);
+    input.travel.rotate_camera = f32::from(next) - f32::from(previous);
+    input.travel.recenter_camera = previous && next;
     input.confirm |= physical.edge(map, A::Confirm);
     input.cancel |= physical.edge(map, A::Cancel);
     input.skit |= physical.edge(map, A::Skit);
@@ -663,14 +667,18 @@ pub(super) fn controls(
         f32::from(physical.down(map, A::OrderRight)) - f32::from(physical.down(map, A::OrderLeft)),
         f32::from(physical.down(map, A::OrderUp)) - f32::from(physical.down(map, A::OrderCancel)),
     );
-    let movement = if session
+    let mount = session
         .as_deref()
         .and_then(|owner| owner.overworld())
-        .is_some_and(|scene| is_airborne(scene.session.travel.state().mount))
-    {
-        physical.flight_movement(map, pads)
-    } else {
-        physical.movement(map)
+        .map(|scene| scene.session.travel.state().mount);
+    let movement = match mount {
+        Some(Mount::Rheairds) => physical.flight_movement(map, pads),
+        Some(Mount::Ship) => physical.movement(map),
+        _ => {
+            let movement = physical.movement(map);
+            input.travel.secondary = physical.world_camera(map, pads).to_array();
+            movement
+        }
     };
     input.travel.stick = (movement + orders).clamp_length_max(1.).to_array();
 }
@@ -745,7 +753,7 @@ struct Retained([Option<Art>; 2]);
 
 #[derive(Resource)]
 struct Art {
-    package: Arc<game::Prepared>,
+    definition: Arc<resonance_content::overworld::Package>,
     world: game::World,
     cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
     generation: Arc<()>,
@@ -762,6 +770,13 @@ struct Art {
     retired: Vec<(Entity, Instance)>,
     dormant: residency::Dormant,
 }
+
+pub(super) fn active_menu(world: &mut World) -> Option<Mut<'_, super::field_ui::Artwork>> {
+    world
+        .get_resource_mut::<Art>()?
+        .filter_map_unchanged(|art| art.ui.as_mut().map(|ui| &mut ui.common))
+}
+
 impl Art {
     fn skit_ready(
         &mut self,
@@ -822,16 +837,14 @@ fn retire(world: &mut World) {
     if let Some(ui) = art.ui.take() {
         ui.despawn(world);
     }
-    let common = world
-        .resource::<super::loading::Resident>()
-        .common
-        .get()
-        .and_then(|common| common.world.as_ref());
+    let common = world.resource::<super::loading::Resident>().common.get();
     let retain = art.ready
         && art.spawned
         && art.cinematic.is_none()
         && common
-            .is_some_and(|common| Arc::ptr_eq(&common.world.definition, &art.package.definition))
+            .as_ref()
+            .and_then(|common| common.world.as_ref())
+            .is_some_and(|common| Arc::ptr_eq(&common.world.definition, &art.definition))
         && world.query::<&Instance>().iter(world).all(|i| i.prepared);
     let entities: Vec<_> = world
         .query_filtered::<Entity, With<Instance>>()
@@ -890,10 +903,9 @@ fn load(
     {
         // Both terrain appearances and skies belong to this immutable package;
         // fresh travel selects their visibility without rebuilding the graph.
-        if Arc::ptr_eq(&scene.package.definition, &cached.package.definition)
+        if Arc::ptr_eq(&scene.package.definition, &cached.definition)
             && scene.selected_models == cached.selected_models
         {
-            cached.package = scene.package.clone();
             cached.generation = scene.generation.clone();
             let dormant = std::mem::take(&mut cached.dormant);
             commands.queue(move |world: &mut World| dormant.resume(world));
@@ -933,7 +945,7 @@ fn load(
     }
     let loads = super::loading::LoadTasks::default();
     commands.insert_resource(Art {
-        package: scene.package.clone(),
+        definition: scene.package.definition.clone(),
         world: scene.session.travel.state().world,
         cinematic: scene.session.cinematic.as_ref().map(|c| c.key.clone()),
         generation: scene.generation.clone(),
@@ -1235,8 +1247,7 @@ fn bind(
                         // Complete the terrain and water before drawing the scene's
                         // actors, preserving each actor's own material sequence.
                         cinematic::draw_order(
-                            &art.package.definition.visuals.cinematics
-                                [art.cinematic.as_ref().unwrap()],
+                            &art.definition.visuals.cinematics[art.cinematic.as_ref().unwrap()],
                             actor,
                             part.spec.materials[slot].draw_order,
                         )
@@ -1939,7 +1950,7 @@ fn model_pose(
             let vehicle_blend = if instance.model == Model::Actor(RHEAIRD_EXHAUST) {
                 Some(Blend::Additive)
             } else {
-                (alpha < 1. || binding.blend).then_some(Blend::Alpha)
+                crate::materials::scene_blend(binding, alpha < 1.)
             };
             out.materials.push(interpolation::SurfacePose {
                 offsets: offset,
