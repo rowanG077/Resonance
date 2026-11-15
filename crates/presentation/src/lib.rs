@@ -65,6 +65,7 @@ mod field_warm;
 mod gpu_prepare;
 mod input;
 mod input_icons;
+mod language;
 mod loading;
 mod model_asset;
 #[cfg(all(test, feature = "preparation-trace"))]
@@ -215,6 +216,45 @@ struct TitleQuad {
     selected_index: Option<usize>,
     top: f32,
 }
+
+impl Art {
+    fn textures(
+        manifest: &TitleAssets,
+    ) -> impl Iterator<Item = &resonance_content::font::UiTexture> {
+        manifest
+            .iter()
+            .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
+    }
+
+    fn quads(
+        &self,
+        mesh: Handle<Mesh>,
+        text: &mut Assets<TitleText>,
+    ) -> Vec<(Mesh2d, MeshMaterial2d<TitleText>, Transform, TitleQuad)> {
+        let mut quads = Vec::with_capacity(self.manifest.len());
+        let mut index = 0;
+        for artwork in &self.manifest {
+            let selected_index = artwork.selected_image.as_ref().map(|_| index + 1);
+            quads.push((
+                Mesh2d(mesh.clone()),
+                MeshMaterial2d(text.add(TitleText {
+                    source: self.images[index].handle.clone(),
+                    opacity_pulse: Vec4::ZERO,
+                })),
+                Transform::from_xyz(0., 0., 1.),
+                TitleQuad {
+                    index,
+                    row: artwork.choice.map(|choice| choice.row()),
+                    selected_index,
+                    top: artwork.top,
+                },
+            ));
+            index += 1 + usize::from(selected_index.is_some());
+        }
+        quads
+    }
+}
+
 #[derive(Resource, Default, Clone)]
 struct RenderReady(Arc<AtomicBool>);
 #[derive(Resource)]
@@ -335,17 +375,35 @@ fn build_app(
         || matches!(options.capture_at, Some(CaptureAt::TitleTick(_)));
     let assets = fs::canonicalize(&options.assets).with_context(|| {
         format!(
-            "missing cooked assets at {}; run resonance-import cook-all first",
+            "Missing cooked assets at {}. Run resonance-import steam <STEAM_DIRECTORY> first.",
             options.assets.display()
         )
     })?;
+    let mut app = App::new();
+    diagnostics::install(&mut app);
+    let interactive_display = matches!(display_source, DisplaySource::Player(_))
+        && !options.headless()
+        && options.replay.is_none();
+    saves::install(&mut app, &options.saves, interactive_display)
+        .context("initializing saves and preferences")?;
+    let mut preferences = app.world_mut().resource_mut::<config::Preferences>();
+    let settings = &mut preferences.settings;
     info!(
-        "Opening content library: {}; mods={:?}",
+        "Opening content library: {}; mods={:?}; text={}; audio={}",
         assets.display(),
-        options.mods
+        options.mods,
+        settings.text_language,
+        settings.audio_language
     );
-    let library = resonance_content::library::Library::open_paths(&assets, &options.mods)
-        .with_context(|| format!("opening content library {}", assets.display()))?;
+    let library = resonance_content::library::Library::open_paths_with_languages(
+        &assets,
+        &options.mods,
+        &settings.text_language,
+        &settings.audio_language,
+    )
+    .with_context(|| format!("opening content library {}", assets.display()))?;
+    language::restore_choices(settings, &library);
+    preferences.use_library_defaults(&library)?;
     info!("Preparing title and startup media");
     let title_field::Prepared {
         scene,
@@ -374,8 +432,6 @@ fn build_app(
     let movie = movie::Playback::load(&library, &options)?;
     let boot = boot::Playback::from_assets(boot)?;
     let initial_clock = PresentationClock::new(options.presentation_start.unwrap_or(0));
-    let mut app = App::new();
-    diagnostics::install(&mut app);
     app.insert_resource(session_screen::Title {
         events: Some(events.fresh()?),
         audio: music.clone(),
@@ -384,11 +440,6 @@ fn build_app(
     app.insert_resource(crate::diagnostics::Diagnostics(diagnostics));
     app.insert_resource(TitleActive);
     let offscreen = matches!(display_source, DisplaySource::Offscreen(_));
-    let interactive_display = matches!(display_source, DisplaySource::Player(_))
-        && !options.headless()
-        && options.replay.is_none();
-    saves::install(&mut app, &options.saves, interactive_display)
-        .context("initializing saves and preferences")?;
     let state = TitleState {
         // Title input fixtures always start at New Game.
         selected: if replay.is_some() {
@@ -534,7 +585,8 @@ fn build_app(
                 advance,
                 new_game::advance.run_if(battle::field_running),
             )
-                .chain(),
+                .chain()
+                .run_if(not(resource_exists::<language::Pending>)),
         )
         .add_systems(
             Update,
@@ -737,6 +789,7 @@ fn setup(
         &mut text,
         &mut movie,
         source.clone(),
+        size,
     );
     boot::setup(
         &mut commands,
@@ -746,10 +799,7 @@ fn setup(
         &mut boot,
         source.clone(),
     );
-    art.images = art
-        .manifest
-        .iter()
-        .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
+    art.images = Art::textures(&art.manifest)
         .map(|image| TitleImage {
             handle: server.load(image.path.clone()),
             size: [image.width, image.height],
@@ -773,25 +823,7 @@ fn setup(
     ));
     field.load(&scene.assets, &events.0, &server, &mut commands);
     let quad = meshes.add(Rectangle::new(1., 1.));
-    let mut index = 0;
-    for artwork in &art.manifest {
-        let selected_index = artwork.selected_image.as_ref().map(|_| index + 1);
-        commands.spawn((
-            Mesh2d(quad.clone()),
-            MeshMaterial2d(text.add(TitleText {
-                source: art.images[index].handle.clone(),
-                opacity_pulse: Vec4::ZERO,
-            })),
-            Transform::from_xyz(0., 0., 1.),
-            TitleQuad {
-                index,
-                row: artwork.choice.map(|choice| choice.row()),
-                selected_index,
-                top: artwork.top,
-            },
-        ));
-        index += 1 + usize::from(selected_index.is_some());
-    }
+    commands.spawn_batch(art.quads(quad, &mut text));
 }
 
 #[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio asset ownership.

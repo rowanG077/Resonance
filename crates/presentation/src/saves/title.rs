@@ -20,7 +20,10 @@ impl TitleMenu {
         let document = library.document_arc::<resonance_content::options::Document>(
             resonance_content::options::PATH,
         )?;
-        Ok(Self(Menu::title_customize(preferences.clone(), document)?))
+        let mut menu = Menu::title_customize(preferences.clone(), document)?;
+        menu.customize
+            .set_languages(library.languages(), library.audio_languages());
+        Ok(Self(menu))
     }
 }
 
@@ -234,7 +237,7 @@ mod tests {
     #[ignore = "requires prepared menu artwork and title audio; no device"]
     fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<()> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             PathBuf::from,
         );
         let view = std::cell::RefCell::new(
@@ -381,7 +384,7 @@ mod tests {
         use std::{fs, time::Duration};
 
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             PathBuf::from,
         );
         let base = resonance_content::library::Library::open(&root, &[])?;

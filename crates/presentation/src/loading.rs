@@ -59,6 +59,7 @@ fn geometry_only(part: &resonance_content::ScenePart) -> resonance_content::Scen
         translation: part.translation,
         clips: Vec::new(),
         autoplay: false,
+        reset_pose: part.reset_pose,
         texture_animations: Vec::new(),
         bone_names: part.bone_names.clone(),
         prepared_motions: None,
@@ -69,15 +70,30 @@ fn geometry_only(part: &resonance_content::ScenePart) -> resonance_content::Scen
     }
 }
 
+/// The asset reader and preparation workers share the current language's inputs.
+/// Each in-flight read keeps its own immutable snapshot until it finishes.
+#[derive(Default, Clone)]
+pub(super) struct SharedCommon(Arc<RwLock<Option<Arc<startup::Common>>>>);
+
+impl SharedCommon {
+    pub fn get(&self) -> Option<Arc<startup::Common>> {
+        self.0.read().unwrap().clone()
+    }
+
+    pub fn install(&self, common: Arc<startup::Common>) {
+        *self.0.write().unwrap() = Some(common);
+    }
+}
+
 #[derive(Resource, Clone)]
 pub(super) struct Resident {
     /// Keep startup resolution alive independently of the current scene's bytes.
-    library: Option<resonance_content::library::Library>,
+    pub(super) library: Option<resonance_content::library::Library>,
     pub diagnostics: resonance_content::diagnostics::Diagnostics,
     pub files: Arc<RwLock<Option<Arc<Files>>>>,
     scopes: Arc<Mutex<Vec<std::sync::Weak<LoadScope>>>>,
     pub(crate) cache: Arc<Mutex<Cache>>,
-    pub common: Arc<std::sync::OnceLock<Arc<startup::Common>>>,
+    pub common: SharedCommon,
     pub active: Arc<AtomicBool>,
     pub battle: Arc<AtomicBool>,
     pub memory_reads: Arc<AtomicU64>,
@@ -85,7 +101,7 @@ pub(super) struct Resident {
 }
 impl Default for Resident {
     fn default() -> Self {
-        let common = Arc::new(std::sync::OnceLock::new());
+        let common = SharedCommon::default();
         Self {
             library: None,
             diagnostics: resonance_content::diagnostics::Diagnostics::new(true),
@@ -104,6 +120,30 @@ impl Default for Resident {
     }
 }
 impl Resident {
+    /// Read the currently selected captions even when no field menu is open.
+    pub(super) fn menu_labels(&self) -> &std::collections::BTreeMap<String, String> {
+        self.library
+            .as_ref()
+            .and_then(|library| {
+                library
+                    .document::<resonance_content::menu::MenuArt>("ui/menu.jsonc")
+                    .ok()
+            })
+            .map_or_else(
+                || &resonance_content::menu::engine().ui,
+                |menu| &menu.labels,
+            )
+    }
+
+    /// The reader and renderer outlive language changes. They use the shared
+    /// preparations and flags, never the library that was open at startup.
+    pub(super) fn clone_without_library(&self) -> Self {
+        Self {
+            library: None,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn scope(&self, files: Arc<Files>) -> LoadTasks {
         let scope = Arc::new(LoadScope {
             pending: AtomicUsize::new(0),
@@ -140,7 +180,21 @@ impl Resident {
         )?))
     }
 
-    /// Restart opens a new library and drops the resident preparations.
+    pub fn change_language(
+        &mut self,
+        library: resonance_content::library::Library,
+        common: Arc<startup::Common>,
+        audio: crate::field_audio::Cache,
+        files: Arc<Files>,
+    ) {
+        self.library = Some(library);
+        self.common.install(common);
+        let mut cache = self.cache.lock().unwrap();
+        cache.previous = Arc::downgrade(&files);
+        cache.audio.adopt_prepared(audio);
+        *self.files.write().unwrap() = Some(files);
+    }
+
     pub fn library(&self, root: &Path) -> Result<resonance_content::library::Library> {
         if let Some(library) = &self.library {
             return Ok(library.clone());
@@ -159,7 +213,7 @@ impl Resident {
 }
 #[derive(Default)]
 pub(super) struct Cache {
-    pub common: Arc<std::sync::OnceLock<Arc<startup::Common>>>,
+    pub common: SharedCommon,
     pub audio: super::field_audio::Cache,
     /// The most recently captured field's bytes, while that field is still alive.
     pub previous: std::sync::Weak<Files>,
@@ -288,12 +342,13 @@ pub(super) fn install(app: &mut App, library: Option<&resonance_content::library
             .unwrap_or_else(|| resonance_content::diagnostics::Diagnostics::new(true)),
         ..Default::default()
     };
-    app.insert_resource(resident.clone());
+    let reader = resident.clone_without_library();
+    app.insert_resource(resident);
     app.register_asset_source(
         AssetSourceId::Default,
         AssetSourceBuilder::new(move || {
             Box::new(super::texture::Textures {
-                reader: Box::new(resident.clone()),
+                reader: Box::new(reader.clone()),
             })
         }),
     );
@@ -575,6 +630,7 @@ impl<T: Send + 'static> Drop for Task<T> {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct Transitions<'w> {
     startup: startup::Status<'w>,
+    language: Option<Res<'w, super::language::Pending>>,
     pending: Option<Res<'w, Pending>>,
     field: Option<Res<'w, FieldPending>>,
     title_return: Option<Res<'w, super::game_over::Returning>>,
@@ -583,6 +639,7 @@ pub(super) struct Transitions<'w> {
 pub(super) fn black_hold(
     Transitions {
         startup,
+        language,
         pending,
         field,
         title_return,
@@ -594,8 +651,11 @@ pub(super) fn black_hold(
     art: Option<Res<super::field_view::Art>>,
     mut overlays: Query<&mut Camera, With<super::FieldOverlayCamera>>,
 ) {
-    let transition =
-        !startup.ready() || title_return.is_some() || pending.is_some() || field.is_some();
+    let transition = !startup.ready()
+        || language.is_some()
+        || title_return.is_some()
+        || pending.is_some()
+        || field.is_some();
     let field_loading =
         !resident.active.load(Ordering::Acquire) && session.is_some() && battle.is_none();
     // The overlay camera writes the composited field into the output material’s

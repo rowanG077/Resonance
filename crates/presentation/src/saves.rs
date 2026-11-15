@@ -128,6 +128,7 @@ fn scene_checkpoint(world: &mut World) -> Result<SceneCheckpoint> {
 
 pub(crate) fn scene_prepared(world: &mut World) -> bool {
     !world.contains_resource::<loading::Pending>()
+        && !world.contains_resource::<crate::language::Pending>()
         && !world.contains_resource::<loading::FieldPending>()
         && !world.contains_resource::<loading::WorldPending>()
         && world
@@ -185,6 +186,7 @@ pub(crate) fn install_loaded_ready(world: &mut World, candidate: new_game::Sessi
 
 pub(super) fn update(world: &mut World) {
     crate::config::update(world);
+    crate::language::update(world);
     menu::update(world);
 }
 

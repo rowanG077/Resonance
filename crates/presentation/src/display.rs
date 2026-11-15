@@ -333,7 +333,14 @@ pub(super) fn preview_preferences(
         if valid.is_err() || remaining.is_zero() {
             menu.customize.revert_display_change();
             if valid.is_err() {
-                menu.notice = Some("This resolution is not supported by the GPU.".into());
+                menu.notice = menu
+                    .customize_data()
+                    .map_or_else(
+                        |_| &resonance_content::options::engine().labels,
+                        |data| &data.document.labels,
+                    )
+                    .get("display_unsupported")
+                    .cloned();
             }
             display.confirmation = None;
         } else {
@@ -621,7 +628,7 @@ impl Targets {
     ) -> (Handle<Image>, Entity) {
         let targets = Self::new(images, size, true);
         targets.spawn_overlay(commands, 0);
-        let (quad, _) = targets.spawn_output(
+        let (quad, output_camera) = targets.spawn_output(
             commands,
             meshes,
             outputs,
@@ -630,6 +637,7 @@ impl Targets {
                 ..default()
             },
         );
+        commands.entity(output_camera).insert(OutputCamera);
         // The native renderer selects cameras by these targets, including offscreen.
         let source = targets.source.clone();
         commands.insert_resource(targets);
@@ -661,6 +669,7 @@ type DisplayCameras<'w, 's> = Query<
 /// camera fits the compositor surface; previews retain their authored framing.
 pub(super) fn initialize(
     display: Res<Display>,
+    title: Option<Res<super::TitleActive>>,
     targets: Option<Res<Targets>>,
     mut cameras: DisplayCameras<'_, '_>,
     mut output: Query<&mut Transform, With<OutputQuad>>,
@@ -674,6 +683,9 @@ pub(super) fn initialize(
             && let Some(p) = p.get_mut::<super::camera::TitleProjection>()
         {
             p.0.aspect_ratio = desired.aspect();
+            if title.is_some() {
+                p.0.fov = super::title_field::vertical_fov(desired.aspect());
+            }
         }
         let game_target = match target {
             RenderTarget::Image(image) => targets.as_ref().is_none_or(|t| image.handle == t.source),
@@ -2142,7 +2154,7 @@ mod tests {
         {
             let mut app = App::new();
             app.insert_resource(Display(size))
-                .add_systems(Startup, initialize);
+                .add_systems(Update, initialize);
             let window = window(size);
             assert!(!window.resizable && !window.enabled_buttons.maximize);
             assert!(window.enabled_buttons.minimize && window.enabled_buttons.close);
@@ -2198,8 +2210,8 @@ mod tests {
                 preview_clip,
                 "display initialization changed the preview's authored framing"
             );
-            let scene = projection(scene).get_clip_from_view();
-            assert!((scene.y_axis.y / scene.x_axis.x - size.aspect()).abs() < 0.00001);
+            let scene_clip = projection(scene).get_clip_from_view();
+            assert!((scene_clip.y_axis.y / scene_clip.x_axis.x - size.aspect()).abs() < 0.00001);
             let bounds = size.ui_size();
             assert_eq!(
                 app.world().get::<Transform>(quad).unwrap().scale,
@@ -2232,6 +2244,15 @@ mod tests {
                 );
                 assert!(present.area.center().length() < 0.001);
             }
+            app.insert_resource(crate::TitleActive);
+            app.update();
+            let title = app
+                .world()
+                .get::<Projection>(scene)
+                .unwrap()
+                .get_clip_from_view();
+            let native = crate::title_field::projection(4. / 3.).get_clip_from_view();
+            assert!((title.x_axis.x - native.x_axis.x).abs() < 0.00001);
         }
     }
 
