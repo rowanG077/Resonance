@@ -1,4 +1,12 @@
+use resonance_content::{
+    characters, costumes,
+    field::document::{Model, ModelKey, ResourceSelection},
+    items,
+    resources::{Key, NativeBindings, Resource},
+    titles,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use symphonia_script_vm::NativeValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
@@ -16,6 +24,7 @@ pub struct MemoryCircleText {
 }
 #[derive(Clone, Default)]
 pub struct ResourceLibrary {
+    pub library: Option<resonance_content::library::Library>,
     pub dynamic_resources: bool,
     pub local_resources: BTreeSet<u32>,
     pub joint_mappings: std::sync::Arc<BTreeMap<String, String>>,
@@ -34,10 +43,10 @@ pub struct ResourceLibrary {
     pub messages: Vec<symphonia_script::message::Message>,
     pub actor_names: BTreeMap<i32, String>,
     pub text: std::sync::Arc<resonance_content::session::GameText>,
-    pub movies: BTreeSet<u32>,
+    pub movies: BTreeSet<resonance_content::movie::Key>,
     pub locators: BTreeSet<i32>,
     pub session_data: Option<std::sync::Arc<resonance_content::session::SessionData>>,
-    pub fields: BTreeSet<u32>,
+    pub fields: resonance_content::field::document::Catalogue,
     pub doors: Vec<resonance_content::field::Door>,
     pub camera_tracks: BTreeMap<u32, resonance_content::camera_motion::CameraMotion>,
 }
@@ -47,27 +56,267 @@ pub enum ParticleKind {
     Flutter(resonance_content::effect::FlutterRecipe),
 }
 
-/// A suspended script request, completed after its selected asset is prepared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceAction {
+    Load { handle: i32 },
+    Prepare,
+}
+/// Preparation is scene-owned; only actual native loads publish a transient handle.
 #[derive(Debug, Clone)]
 pub struct ResourceRequest {
-    pub id: u32,
-    pub handle: i32,
+    pub selection: resonance_content::field::document::ResourceSelection,
+    pub action: ResourceAction,
     pub operation: crate::Operation,
 }
-impl ResourceLibrary {
-    pub fn names(&self, party: Option<&crate::party::Party>) -> BTreeMap<i32, String> {
-        let mut names = self.actor_names.clone();
-        names.extend(self.text.characters.clone());
-        if let Some(party) = party {
-            names.extend(
-                party
-                    .members
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| m.name.as_ref().map(|name| (i as i32 + 1, name.clone()))),
-            );
+impl crate::GameWorld {
+    pub fn request_resource(
+        &mut self,
+        selection: resonance_content::field::document::ResourceSelection,
+        action: ResourceAction,
+    ) -> Result<crate::Operation, String> {
+        if let Some(request) = self.resource_requests.iter().find(|request| {
+            request.selection == selection
+                && request.action == action
+                && request.operation.is_pending()
+        }) {
+            return Ok(request.operation.clone());
         }
-        names
+        let operation = self.operations.begin()?;
+        self.resource_requests.push(ResourceRequest {
+            selection,
+            action,
+            operation: operation.clone(),
+        });
+        Ok(operation)
+    }
+}
+impl ResourceLibrary {
+    pub(crate) fn prepared_model(&self, model: &ModelKey) -> Result<Option<u32>, String> {
+        let index = self
+            .namespace()?
+            .catalogue::<Model>()
+            .and_then(|catalogue| catalogue.resolve(model))
+            .map_err(|e| e.to_string())?;
+        let handle = u32::try_from(index).map_err(|_| "model handle exceeds range")?;
+        Ok(self.models.contains_key(&handle).then_some(handle))
+    }
+    pub fn selection(
+        &self,
+        selection: &ResourceSelection,
+    ) -> Result<Option<(ResourceKind, u32)>, String> {
+        Ok(match selection {
+            ResourceSelection::Model { model, .. } => self
+                .prepared_model(model)?
+                .map(|handle| (ResourceKind::Model, handle)),
+            ResourceSelection::NativeAnimation(resource) => self
+                .animations
+                .contains_key(resource)
+                .then_some((ResourceKind::Animation, *resource)),
+            ResourceSelection::NativeCamera { resource, .. } => self
+                .camera_tracks
+                .contains_key(resource)
+                .then_some((ResourceKind::Camera, *resource)),
+        })
+    }
+    pub fn namespace(&self) -> Result<&resonance_content::library::Library, String> {
+        let library = self
+            .library
+            .as_ref()
+            .ok_or("captured resource namespace is missing")?;
+        if let Some(namespace) = self
+            .session_data
+            .as_ref()
+            .and_then(|data| data.namespace.as_ref())
+        {
+            if !library.same_namespace(namespace) {
+                return Err("scene and party use different resource namespaces".into());
+            }
+        }
+        Ok(library)
+    }
+    pub(crate) fn entry<T: Resource>(&self, key: &Key<T>) -> Result<&T, String> {
+        self.namespace()?
+            .catalogue::<T>()
+            .and_then(|catalogue| catalogue.get(key))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn character_bindings<T: Resource>(
+        &self,
+        path: &str,
+        owner: &characters::Key,
+    ) -> Result<Option<&NativeBindings<T>>, String> {
+        Ok(self
+            .namespace()?
+            .document::<BTreeMap<characters::Key, NativeBindings<T>>>(path)
+            .map_err(|e| e.to_string())?
+            .get(owner))
+    }
+
+    fn native_title(&self, number: i32) -> Result<Option<titles::Key>, String> {
+        let Ok(number) = u16::try_from(number) else {
+            return Ok(None);
+        };
+        let library = self.namespace()?;
+        let Some(owner) = library
+            .native_asset_if_bound(characters::Entry::FAMILY, u32::from((number >> 8) + 1))
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        if !library.contains_key("bindings/titles.jsonc") {
+            return Ok(None);
+        }
+        let owner = characters::Key::new(owner.key).map_err(|e| e.to_string())?;
+        let key = self
+            .character_bindings::<titles::Entry>("bindings/titles.jsonc", &owner)?
+            .and_then(|bindings| bindings.find(u32::from(number & 255)))
+            .cloned();
+        if let Some(key) = &key {
+            if self.entry(key)?.character != owner {
+                return Err("native title binding belongs to another character".into());
+            }
+        }
+        Ok(key)
+    }
+    /// Bind an original selector in its command-specific domain, then require a prepared entry.
+    pub(crate) fn native_key<T: Resource>(&self, domain: &str, id: u32) -> Result<Key<T>, String> {
+        let reference = self
+            .namespace()?
+            .native_asset(domain, id)
+            .map_err(|e| format!("{e:#}"))?;
+        self.key(&NativeValue::Asset(reference))
+    }
+    pub fn key<T: Resource>(&self, value: &NativeValue) -> Result<Key<T>, String> {
+        self.key_if_bound(value)?
+            .ok_or_else(|| format!("unbound {} resource {value:?}", T::FAMILY))
+    }
+    pub fn key_if_bound<T: Resource>(&self, value: &NativeValue) -> Result<Option<Key<T>>, String> {
+        let path = match value {
+            NativeValue::Asset(reference) => {
+                if reference.family != T::FAMILY {
+                    return Err(format!("expected {}, got {}", T::FAMILY, reference.family));
+                }
+                Some(reference.key.clone())
+            }
+            NativeValue::Scalar(id) if T::FAMILY == titles::Entry::FAMILY => {
+                self.native_title(*id)?.map(|key| key.as_str().to_owned())
+            }
+            NativeValue::Scalar(id) => {
+                let Some(id) = native_selector(T::FAMILY, *id) else {
+                    return Ok(None);
+                };
+                self.namespace()?
+                    .native_asset_if_bound(T::FAMILY, id)
+                    .map_err(|e| e.to_string())?
+                    .map(|reference| reference.key)
+            }
+        };
+        path.map(|path| {
+            let key = Key::<T>::new(path).map_err(|e| e.to_string())?;
+            self.entry(&key)?;
+            Ok(key)
+        })
+        .transpose()
+    }
+    pub fn asset<T: Resource>(key: &Key<T>) -> NativeValue {
+        NativeValue::Asset(symphonia_script::authored::AssetReference {
+            family: T::FAMILY.into(),
+            key: key.as_str().into(),
+        })
+    }
+    pub fn actor(
+        &self,
+        resource: u32,
+        position: [f32; 3],
+        party: Option<&crate::party::Party>,
+    ) -> Result<crate::Actor, String> {
+        let mut actor = crate::Actor::new(resource, position);
+        let base = self.model(resource).ok_or("actor model is not prepared")?;
+        {
+            actor.character = base.character.clone();
+            let selected = if let Some(owner) = &base.character
+                && let Some(member) = party.and_then(|party| party.member(owner))
+                && let Some(initial) = &self.entry(owner)?.initial
+                && let Some(default_model) = &self.entry(&initial.costume)?.field
+                && base.key.as_ref() == Some(default_model)
+            {
+                self.costume_model(&member.costume)?
+            } else {
+                resource
+            };
+            let model = self
+                .model(selected)
+                .ok_or("selected model is not prepared")?;
+            actor.appearance.model = (selected != resource).then_some(selected);
+            actor.native_resource = model.native_resource;
+            actor
+                .appearance
+                .hidden_nodes
+                .clone_from(&model.hidden_nodes);
+        }
+        Ok(actor)
+    }
+    pub fn costume_model_key(
+        &self,
+        costume: &costumes::Key,
+    ) -> Result<resonance_content::field::document::ModelKey, String> {
+        self.entry(costume)?
+            .field
+            .clone()
+            .ok_or_else(|| "costume has no declared field model".into())
+    }
+    pub fn costume_model(&self, costume: &costumes::Key) -> Result<u32, String> {
+        let key = self.costume_model_key(costume)?;
+        self.prepared_model(&key)?
+            .ok_or_else(|| format!("selected costume model {key} is not prepared"))
+    }
+    pub fn item(&self, value: &NativeValue) -> Result<items::Key, String> {
+        self.key(value)
+    }
+    pub fn costume(
+        &self,
+        owner: &characters::Key,
+        value: &NativeValue,
+    ) -> Result<costumes::Key, String> {
+        let key = match value {
+            NativeValue::Asset(_) => self.key(value)?,
+            NativeValue::Scalar(id) => self
+                .character_bindings::<costumes::Entry>("bindings/costumes.jsonc", owner)?
+                .ok_or("character has no native costume selectors")?
+                .target(*id as u32)
+                .map_err(|e| e.to_string())?
+                .clone(),
+        };
+        if &self.entry(&key)?.character != owner {
+            return Err("costume belongs to another character".into());
+        }
+        Ok(key)
+    }
+    pub(crate) fn names(&self, world: &crate::GameWorld) -> crate::dialogue::Names {
+        let mut characters = self.text.characters.clone();
+        if let Some(party) = &world.party {
+            for member in &party.members {
+                if let Some(name) = &member.name {
+                    characters.insert(member.character.clone(), name.clone());
+                }
+            }
+        }
+        let mut actors = self.actor_names.clone();
+        let mut owners = BTreeMap::new();
+        for (&id, actor) in &world.actors {
+            if let Some(owner) = &actor.character {
+                owners.insert(id, owner.clone());
+                if let Some(name) = characters.get(owner) {
+                    actors.insert(id, name.clone());
+                }
+            }
+        }
+        crate::dialogue::Names {
+            actors,
+            characters,
+            owners,
+        }
     }
     pub fn character_names() -> BTreeMap<i32, String> {
         [
@@ -102,19 +351,22 @@ impl ResourceLibrary {
         let id = script_id as u32;
         // Native field-owned entries in the standalone-ID range are models.
         // In particular field model 33 shadows the global rock-motion bank 33.
-        if id < 53 && self.local_resources.contains(&id) {
-            return self.bindings.get(&script_id).copied();
-        }
-        if id < 53 && !self.local_resources.contains(&id) {
+        if id < symphonia_constants::FIRST_SHARED_FIELD_RESOURCE {
+            if self.local_resources.contains(&id) {
+                return self.bindings.get(&script_id).copied();
+            }
             let model = resonance_content::field::STANDALONE_MODEL_RESOURCE_BASE | id;
             return self
                 .animations
                 .contains_key(&id)
                 .then_some((ResourceKind::Animation, id))
                 .or_else(|| {
-                    self.models
-                        .contains_key(&model)
-                        .then_some((ResourceKind::Model, model))
+                    self.bindings
+                        .get(&(model as i32))
+                        .copied()
+                        .filter(|(kind, target)| {
+                            *kind == ResourceKind::Model && self.models.contains_key(target)
+                        })
                 })
                 .or_else(|| {
                     self.bindings
@@ -130,6 +382,11 @@ impl ResourceLibrary {
     }
     pub fn model(&self, asset: u32) -> Option<&ModelResource> {
         self.models.get(&asset)
+    }
+    pub fn actor_model(&self, actor: &crate::Actor) -> Option<&ModelResource> {
+        actor
+            .model_resource()
+            .and_then(|resource| self.model(resource))
     }
 
     pub fn clips(
@@ -151,9 +408,7 @@ impl ResourceLibrary {
         node: usize,
         tick: u32,
     ) -> Result<[f32; 3], String> {
-        let model = self
-            .model(actor.model_resource())
-            .ok_or("actor model is missing")?;
+        let model = self.actor_model(actor).ok_or("actor model is missing")?;
         let name = model.names.get(node).ok_or("bone index is missing")?;
         let matrix = self
             .bone_matrix(actor, name, tick)
@@ -173,9 +428,7 @@ impl ResourceLibrary {
         tick: u32,
     ) -> anyhow::Result<[f32; 3]> {
         use anyhow::Context;
-        let model = self
-            .model(actor.model_resource())
-            .context("node model missing")?;
+        let model = self.actor_model(actor).context("node model missing")?;
         let skeleton = model
             .attachments
             .skeleton
@@ -231,7 +484,7 @@ impl ResourceLibrary {
     ) -> anyhow::Result<resonance_content::animation::Matrix> {
         use anyhow::Context;
         let model = self
-            .model(actor.model_resource())
+            .actor_model(actor)
             .context("attachment model is missing")?;
         let skeleton = match actor
             .scenery_animations
@@ -287,13 +540,13 @@ impl ResourceLibrary {
         animation: &crate::Animation,
     ) -> Option<&AttachmentPose> {
         let resource = if animation.source == crate::animation::AnimationSource::Model
-            && animation.resource == actor.resource
+            && Some(animation.resource) == actor.resource
         {
-            actor.model_resource()
+            actor.model_resource()?
         } else {
             animation.resource
         };
-        self.model(actor.model_resource())?
+        self.actor_model(actor)?
             .attachments
             .clips
             .get(&(animation.source, resource, animation.slot))
@@ -307,6 +560,10 @@ impl ResourceLibrary {
 }
 #[derive(Clone, Default)]
 pub struct ModelResource {
+    pub key: Option<resonance_content::field::document::ModelKey>,
+    pub service_motions: BTreeMap<resonance_content::field::ServiceMotion, crate::Animation>,
+    pub character: Option<characters::Key>,
+    pub native_resource: Option<u32>,
     pub collision: std::sync::Arc<resonance_content::field::ModelCollision>,
     pub has_eyes: bool,
     pub toon_lighting: bool,
@@ -317,6 +574,23 @@ pub struct ModelResource {
     pub clips: BTreeMap<u16, AnimationClip>,
     /// Pose bindings belong to the receiving skeleton, including external motion banks.
     pub attachments: ModelAttachments,
+}
+impl ModelResource {
+    pub fn service_animation(
+        &self,
+        role: resonance_content::field::ServiceMotion,
+        tick: u32,
+    ) -> Result<crate::Animation, String> {
+        let mut animation = self.service_motions.get(&role).cloned().ok_or_else(|| {
+            format!(
+                "model {:?} has no declared {role:?} service motion",
+                self.key
+            )
+        })?;
+        animation.start_tick = tick;
+        animation.phase_tick = tick;
+        Ok(animation)
+    }
 }
 #[derive(Clone, Default)]
 pub struct ModelAttachments {
@@ -459,5 +733,87 @@ impl crate::Actor {
             }
         }
         local
+    }
+}
+
+// Item queries can carry a signed or unsigned 16-bit representation.
+fn native_selector(family: &str, number: i32) -> Option<u32> {
+    if family == items::Entry::FAMILY {
+        (i32::from(i16::MIN)..=i32::from(u16::MAX))
+            .contains(&number)
+            .then_some(u32::from(number as u16))
+    } else {
+        Some(number as u32)
+    }
+}
+
+impl symphonia_script_vm::NativeAssetResolver for ResourceLibrary {
+    fn matches_native(
+        &self,
+        asset: &symphonia_script::authored::AssetReference,
+        number: i32,
+    ) -> Result<bool, String> {
+        let library = self.namespace()?;
+        library.validate_asset(asset).map_err(|e| e.to_string())?;
+        if asset.family == titles::Entry::FAMILY {
+            return Ok(self
+                .native_title(number)?
+                .is_some_and(|key| key.as_str() == asset.key));
+        }
+        if asset.family == costumes::Entry::FAMILY {
+            let key = Key::<costumes::Entry>::new(asset.key.clone()).map_err(|e| e.to_string())?;
+            let owner = &self.entry(&key)?.character;
+            if !library.contains_key("bindings/costumes.jsonc") {
+                return Ok(false);
+            }
+            return Ok(self
+                .character_bindings::<costumes::Entry>("bindings/costumes.jsonc", owner)?
+                .and_then(|bindings| bindings.find(number as u32))
+                == Some(&key));
+        }
+        let Some(id) = native_selector(&asset.family, number) else {
+            return Ok(false);
+        };
+        library
+            .native_asset_matches(asset, id)
+            .map_err(|e| e.to_string())
+    }
+    fn project_native(
+        &self,
+        asset: &symphonia_script::authored::AssetReference,
+    ) -> Result<i32, String> {
+        let library = self.namespace()?;
+        library.validate_asset(asset).map_err(|e| e.to_string())?;
+        if asset.family == titles::Entry::FAMILY {
+            let key = Key::<titles::Entry>::new(asset.key.clone()).map_err(|e| e.to_string())?;
+            let owner = &self.entry(&key)?.character;
+            let local = self
+                .character_bindings::<titles::Entry>("bindings/titles.jsonc", owner)?
+                .ok_or("character has no native title selectors")?
+                .original(&key)
+                .map_err(|e| e.to_string())?;
+            let original = library
+                .original_asset(Self::asset(owner).asset_ref().unwrap())
+                .map_err(|e| e.to_string())?;
+            if !(1..=256).contains(&original) || local > 255 {
+                return Err("native title selector exceeds packed16 layout".into());
+            }
+            return Ok((((original - 1) << 8) | local) as i32);
+        }
+        let id = if asset.family == costumes::Entry::FAMILY {
+            let key = Key::<costumes::Entry>::new(asset.key.clone()).map_err(|e| e.to_string())?;
+            let owner = &self.entry(&key)?.character;
+            self.character_bindings::<costumes::Entry>("bindings/costumes.jsonc", owner)?
+                .ok_or("character has no native costume selectors")?
+                .original(&key)
+                .map_err(|e| e.to_string())?
+        } else {
+            library.original_asset(asset).map_err(|e| e.to_string())?
+        };
+        Ok(if asset.family == items::Entry::FAMILY {
+            i32::from(u16::try_from(id).map_err(|_| "native item selector exceeds 16 bits")? as i16)
+        } else {
+            id as i32
+        })
     }
 }

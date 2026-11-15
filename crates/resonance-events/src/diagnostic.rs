@@ -2,6 +2,7 @@
 use crate::operation::Wait;
 use crate::{GameWorld, Operation, Outcome};
 use serde::Serialize;
+use symphonia_script_vm::{NativeRegisters, NativeValue};
 
 #[derive(Debug, Serialize)]
 pub struct EventInstanceObservation {
@@ -14,9 +15,9 @@ pub struct EventInstanceObservation {
     pub legacy_return_stack: Vec<u32>,
     pub value_depth: usize,
     pub argument_depth: usize,
-    pub expression: Option<i32>,
+    pub expression: Option<NativeValue>,
     pub join: Option<i32>,
-    pub registers: [i32; 6],
+    pub registers: NativeRegisters,
     pub background: Option<BackgroundObservation>,
     pub wait: Option<WaitObservation>,
 }
@@ -55,7 +56,7 @@ pub enum WaitObservation {
     Voice,
     SkitMedia {
         ready: bool,
-        id: Option<u32>,
+        sound: Option<resonance_content::sound::Key>,
         position: Option<u32>,
     },
     Tick {
@@ -94,6 +95,16 @@ pub enum WaitObservation {
     },
     Complete {
         operation: OperationObservation,
+    },
+    Signal {
+        operation: OperationObservation,
+        signalled: bool,
+    },
+    CostumeChange {
+        operation: OperationObservation,
+        character: resonance_content::characters::Key,
+        previous: resonance_content::costumes::Key,
+        selected: resonance_content::costumes::Key,
     },
     Choice {
         result: OperationObservation,
@@ -146,11 +157,11 @@ pub(crate) fn wait(wait: &Wait, world: &GameWorld) -> WaitObservation {
         Wait::Voice => O::Voice,
         Wait::SkitMedia {
             ready,
-            id,
+            sound,
             position,
         } => O::SkitMedia {
             ready: *ready,
-            id: *id,
+            sound: sound.clone(),
             position: *position,
         },
         Wait::Tick(wake) => O::Tick { wake: *wake },
@@ -173,6 +184,24 @@ pub(crate) fn wait(wait: &Wait, world: &GameWorld) -> WaitObservation {
         Wait::ActorMotion(actor) => O::ActorMotion { actor: *actor },
         Wait::ActorHeading(actor) => O::ActorHeading { actor: *actor },
         Wait::ActorAnimation(actor) => O::ActorAnimation { actor: *actor },
+        Wait::Signal {
+            operation: op,
+            signal,
+        } => O::Signal {
+            operation: operation(op, world),
+            signalled: signal.load(std::sync::atomic::Ordering::Acquire),
+        },
+        Wait::CostumeChange {
+            operation: op,
+            character,
+            previous,
+            selected,
+        } => O::CostumeChange {
+            operation: operation(op, world),
+            character: character.clone(),
+            previous: previous.clone(),
+            selected: selected.clone(),
+        },
         Wait::Complete(op) | Wait::Result(op) => O::Complete {
             operation: operation(op, world),
         },
