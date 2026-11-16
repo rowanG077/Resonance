@@ -5,10 +5,7 @@ use crate::{TreasureKind, TreasureReward};
 
 const CHEST: Type = Type::Handle("game::treasure::Chest");
 const ACTOR: Type = Type::Handle("game::actors::Actor");
-const ITEM: Type = Type::TextReference {
-    name: "game::text::Item",
-    kind: TextReferenceKind::Item,
-};
+const ITEM: Type = Type::Asset("game::items::Item");
 
 const KIND: Type = Type::Enum {
     name: "game::treasure::Kind",
@@ -45,13 +42,16 @@ const REWARD: Type = Type::Enum {
     ],
 };
 
-fn chest<'a>(host: &'a FieldHost<'_>, handle: i32) -> Result<&'a crate::TreasureChest, String> {
+fn chest<'a>(host: &'a NativeHost<'_>, handle: i32) -> Result<&'a crate::TreasureChest, String> {
     host.world
         .treasures
         .get(usize::try_from(handle).map_err(|_| "invalid treasure handle")?)
         .ok_or_else(|| "treasure handle is stale".into())
 }
-fn animation<'a>(host: &'a mut FieldHost<'_>, id: i32) -> Result<&'a mut crate::Animation, String> {
+fn animation<'a>(
+    host: &'a mut NativeHost<'_>,
+    id: i32,
+) -> Result<&'a mut crate::Animation, String> {
     let id = host.actor_id(id)?;
     host.world
         .actors
@@ -59,26 +59,9 @@ fn animation<'a>(host: &'a mut FieldHost<'_>, id: i32) -> Result<&'a mut crate::
         .and_then(|a| a.animation.as_mut())
         .ok_or_else(|| "actor animation is missing".into())
 }
-fn sound(host: &mut FieldHost<'_>, id: i32, volume: i32) -> Result<NativeResult, String> {
-    let id = i16::try_from(id).map_err(|_| "invalid field sound")?;
-    let volume = u8::try_from(volume)
-        .ok()
-        .filter(|v| *v <= 127)
-        .ok_or("invalid field sound volume")?;
-    if host.world.audio_commands.len() >= 512 {
-        return Err("audio command queue is not being consumed".into());
-    }
-    host.world.audio_commands.push(crate::AudioCommand::Sound {
-        id,
-        pan: 64,
-        volume,
-        slot: None,
-    });
-    Ok(NativeResult::Continue(None))
-}
 pub(super) const fn register(
-    bindings: NativeBindings<FieldHost<'_>>,
-) -> NativeBindings<FieldHost<'_>> {
+    bindings: NativeBindings<NativeHost<'_>>,
+) -> NativeBindings<NativeHost<'_>> {
     bindings
         .function(
             "game::treasure::actor",
@@ -97,16 +80,24 @@ pub(super) const fn register(
             false,
             |h, a, _| Ok(NativeResult::Continue(Some(chest(h, a[0])?.kind as i32))),
         )
-        .function(
+        .function_values(
             "game::treasure::reward",
             &[CHEST],
             Some(REWARD),
             false,
             |h, a, _| {
-                Ok(NativeResult::Values(match chest(h, a[0])?.reward {
-                    TreasureReward::Item(item) => vec![RewardTag::Item as i32, i32::from(item)],
-                    TreasureReward::Gald(amount) => vec![RewardTag::Gald as i32, i32::from(amount)],
-                }))
+                Ok(NativeResult::TypedValues(
+                    match &chest(h, a[0].as_scalar()?)?.reward {
+                        TreasureReward::Item(item) => vec![
+                            NativeValue::Scalar(RewardTag::Item as i32),
+                            ResourceLibrary::asset(item),
+                        ],
+                        TreasureReward::Gald(amount) => vec![
+                            NativeValue::Scalar(RewardTag::Gald as i32),
+                            NativeValue::Scalar(i32::from(*amount)),
+                        ],
+                    },
+                ))
             },
         )
         .function(
@@ -176,26 +167,19 @@ pub(super) const fn register(
                 Ok(NativeResult::Continue(None))
             },
         )
-        .function(
-            "game::audio::sound",
-            &[Type::I32],
-            None,
-            false,
-            |h, a, _| sound(h, a[0], 127),
-        )
-        .function(
+        .function_values(
             "game::party::give_item",
             &[ITEM, Type::I32],
             Some(Type::Bool),
             false,
             |h, a, _| {
-                let id = u16::try_from(a[0]).map_err(|_| "invalid item ID")?;
+                let id = h.key::<resonance_content::items::Entry>(&a[0])?;
                 let data = h
                     .resources
                     .session_data
                     .as_ref()
                     .ok_or("item definitions missing")?;
-                let count = i8::try_from(a[1]).map_err(|_| "invalid item count")?;
+                let count = i8::try_from(a[1].as_scalar()?).map_err(|_| "invalid item count")?;
                 if count < 0 {
                     return Err("negative item reward".into());
                 }
@@ -204,7 +188,7 @@ pub(super) const fn register(
                     .party
                     .as_mut()
                     .ok_or("party is missing")?
-                    .change_item(data, id, count)?;
+                    .change_item(data, &id, count)?;
                 Ok(NativeResult::Continue(Some(i32::from(received))))
             },
         )
@@ -225,7 +209,7 @@ pub(super) const fn register(
                 Ok(NativeResult::Continue(Some(i32::from(received))))
             },
         )
-        .function(
+        .function_values(
             "game::field::instant_notice",
             &[Type::Message],
             None,
