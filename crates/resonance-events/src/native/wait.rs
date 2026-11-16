@@ -1,139 +1,164 @@
-use super::{NativeHost, NativeResult, Wait, require};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Command {
-    Ticks,
-    Resource,
-    DialogueClosed,
-    DialogueReady,
-    ActorMotion,
-    ActorExit,
-    ActorAnimation,
-    ActorHeading,
-    Camera,
-    CameraPath(u8),
-    MediaReady,
-    MediaComplete,
-    MediaLoaded,
-    MediaPosition,
-}
-
-impl Command {
-    fn decode(code: i32) -> Option<Self> {
-        Some(match code {
-            0 => Self::Ticks,
-            1 => Self::Resource,
-            2 => Self::DialogueClosed,
-            3 => Self::DialogueReady,
-            4 => Self::ActorMotion,
-            6 => Self::ActorExit,
-            7 => Self::ActorAnimation,
-            8 => Self::Camera,
-            9..=13 => Self::CameraPath(code as u8),
-            14 | 16 => Self::MediaReady,
-            15 => Self::MediaComplete,
-            17 => Self::MediaLoaded,
-            18 => Self::ActorHeading,
-            19 => Self::MediaPosition,
-            _ => return None,
-        })
-    }
-}
+use super::{Memory, NativeCall, NativeHost, NativeResult, NativeValue, Wait, require};
+use symphonia_constants::WaitCondition;
 
 impl NativeHost<'_> {
-    pub(super) fn yield_command(&mut self, code: i32, value: i32) -> Result<NativeResult, String> {
-        use Command::*;
-        let skit = self.world.skit.is_some();
-        let unsupported = || {
-            if skit {
-                format!("unsupported skit wait {code}")
-            } else {
-                format!("unsupported wait condition {code}")
+    pub(super) fn yield_values(
+        &mut self,
+        _: NativeCall,
+        args: &[NativeValue],
+        _: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        let code = args[0].as_scalar()?;
+        let command = u8::try_from(code)
+            .ok()
+            .and_then(|v| WaitCondition::try_from(v).ok());
+        match command {
+            Some(command) => self.yield_command(command, &args[1]),
+            None if matches!(args[1], NativeValue::Asset(_)) => {
+                Err("this wait requires a physical scalar operand".into())
             }
-        };
-        let command = Command::decode(code).ok_or_else(unsupported)?;
-        let actor = if !skit && value == crate::CONTROLLED_ACTOR {
-            self.world.controlled_actor
+            None => Err(self.unsupported_wait(code)),
+        }
+    }
+
+    fn unsupported_wait(&self, code: i32) -> String {
+        if self.world.skit.is_some() {
+            format!("unsupported skit wait {code}")
         } else {
-            value
-        };
-        let condition = match (command, skit) {
-            (Ticks, _) => {
-                require(value >= 0, "negative wait duration")?;
-                Wait::Tick(self.world.tick.checked_add(value as u32).ok_or(if skit {
-                    "skit wait overflow"
-                } else {
-                    "wait clock overflow"
-                })?)
+            format!("unsupported wait condition {code}")
+        }
+    }
+
+    pub(super) fn yield_command(
+        &mut self,
+        command: WaitCondition,
+        operand: &NativeValue,
+    ) -> Result<NativeResult, String> {
+        use WaitCondition::*;
+        let skit = self.world.skit.is_some();
+        let condition = match (command, operand) {
+            (Resource, _) if skit => {
+                self.portrait_resource(operand)?;
+                return Ok(NativeResult::Continue(None));
             }
-            (Resource, _) => {
-                if skit {
+            (MediaLoaded, _) if skit => {
+                let (original, sound) = self.resources.resolve_skit_voice(operand)?;
+                if original.is_none() {
                     require(
                         self.resources
                             .skits
                             .as_ref()
-                            .ok_or("skit catalog missing")?
-                            .portraits
-                            .contains_key(&(value as u32)),
-                        "wait for uncooked portrait",
+                            .is_some_and(|catalog| catalog.voices.contains_key(&sound)),
+                        "wait for unprepared skit voice",
                     )?;
+                }
+                Wait::SkitMedia {
+                    ready: false,
+                    sound: Some(sound),
+                    position: None,
+                }
+            }
+            (ActorMotion | ActorExit | ActorAnimation | ActorHeading, _) => {
+                let raw = match operand {
+                    NativeValue::Scalar(id) => *id,
+                    NativeValue::Asset(_) => {
+                        let owner = self.character(operand)?;
+                        self.world
+                            .party_actor(&owner)?
+                            .ok_or("wait character has no live party actor")?
+                    }
+                };
+                let actor = if !skit && raw == crate::CONTROLLED_ACTOR {
+                    self.world.controlled_actor
                 } else {
+                    raw
+                };
+                match command {
+                    ActorExit if skit || actor != self.world.controlled_actor => {
+                        Wait::DespawnAfterMotion(actor)
+                    }
+                    ActorMotion | ActorExit => Wait::ActorMotion(actor),
+                    ActorAnimation if !skit => Wait::ActorAnimation(actor),
+                    ActorHeading if !skit => Wait::ActorHeading(actor),
+                    _ => return Err(self.unsupported_wait(i32::from(command.raw()))),
+                }
+            }
+            (_, NativeValue::Asset(_)) => {
+                return Err("this wait requires a physical scalar operand".into());
+            }
+            (command, &NativeValue::Scalar(value)) => match command {
+                Ticks => {
+                    require(value >= 0, "negative wait duration")?;
+                    Wait::Tick(self.world.tick.checked_add(value as u32).ok_or(if skit {
+                        "skit wait overflow"
+                    } else {
+                        "wait clock overflow"
+                    })?)
+                }
+                Resource => {
                     require(
                         self.world.loaded_resources.contains_key(&value),
                         "wait refers to an unloaded resource",
                     )?;
+                    return Ok(NativeResult::Continue(None));
                 }
-                // Scene readiness already made cooked dependencies resident.
-                return Ok(NativeResult::Continue(None));
-            }
-            (DialogueClosed | DialogueReady, _) => {
-                let Some(dialogue) = self.world.dialogue.get(&(value as u8)) else {
-                    return self.yield_update();
-                };
-                if command == DialogueClosed {
-                    Wait::Complete(dialogue.operation.clone())
-                } else {
-                    Wait::Ready(dialogue.operation.clone())
-                }
-            }
-            (ActorExit, true) => return self.yield_update(),
-            (MediaReady | MediaComplete | MediaLoaded | MediaPosition, true) => Wait::SkitMedia {
-                ready: command == MediaReady,
-                id: (command == MediaLoaded).then_some(value as u32),
-                position: (command == MediaPosition && value >= 0).then_some(value as u32),
-            },
-            (ActorExit, false) if actor != self.world.controlled_actor => {
-                Wait::DespawnAfterMotion(actor)
-            }
-            (ActorMotion, _) | (ActorExit, false) => Wait::ActorMotion(actor),
-            (ActorAnimation, false) => Wait::ActorAnimation(actor),
-            (ActorHeading, false) => Wait::ActorHeading(actor),
-            (Camera, false) => Wait::Camera {
-                after: self.world.tick,
-            },
-            (CameraPath(channel), false) => Wait::CameraPath {
-                after: self.world.tick,
-                channel,
-            },
-            (MediaReady | MediaComplete, false) if self.world.voice.is_some() => {
-                if command == MediaReady {
-                    return self.yield_update();
-                }
-                Wait::Voice
-            }
-            (MediaReady | MediaComplete | MediaPosition, false) => {
-                let Some(movie) = &self.world.movie else {
-                    return self.yield_update();
-                };
-                match command {
-                    MediaReady => Wait::Ready(movie.operation.clone()),
-                    MediaPosition if value >= 0 => {
-                        Wait::Position(movie.operation.clone(), value as u32)
+                DialogueClosed | DialogueReady => {
+                    let slot = if value >= i32::from(super::DIALOGUE_SLOTS) {
+                        0
+                    } else {
+                        value
+                    };
+                    let Some(dialogue) = u8::try_from(slot)
+                        .ok()
+                        .and_then(|slot| self.world.dialogue.get(&slot))
+                    else {
+                        return self.yield_update();
+                    };
+                    if command == DialogueClosed {
+                        Wait::Complete(dialogue.operation.clone())
+                    } else {
+                        Wait::Ready(dialogue.operation.clone())
                     }
-                    _ => Wait::Complete(movie.operation.clone()),
                 }
-            }
-            _ => return Err(unsupported()),
+                Camera if !skit => Wait::Camera {
+                    after: self.world.tick,
+                },
+                CameraPathComplete | CameraPathPosition | CameraPathOffset | CameraPathAngles
+                | CameraPathFov
+                    if !skit =>
+                {
+                    Wait::CameraPath {
+                        after: self.world.tick,
+                        channel: command.raw(),
+                    }
+                }
+                MediaReady | MediaReadyAlternate | MediaComplete | MediaPosition if skit => {
+                    Wait::SkitMedia {
+                        ready: matches!(command, MediaReady | MediaReadyAlternate),
+                        sound: None,
+                        position: (command == MediaPosition && value >= 0).then_some(value as u32),
+                    }
+                }
+                MediaReady | MediaReadyAlternate | MediaComplete if self.world.voice.is_some() => {
+                    if command != MediaComplete {
+                        return self.yield_update();
+                    }
+                    Wait::Voice
+                }
+                MediaReady | MediaReadyAlternate | MediaComplete | MediaPosition => {
+                    let Some(movie) = &self.world.movie else {
+                        return self.yield_update();
+                    };
+                    match command {
+                        MediaReady | MediaReadyAlternate => Wait::Ready(movie.operation.clone()),
+                        MediaPosition if value >= 0 => {
+                            Wait::Position(movie.operation.clone(), value as u32)
+                        }
+                        _ => Wait::Complete(movie.operation.clone()),
+                    }
+                }
+                _ => return Err(self.unsupported_wait(i32::from(command.raw()))),
+            },
         };
         let mut wait = if matches!(condition, Wait::Tick(_)) {
             condition
