@@ -209,7 +209,7 @@ pub(crate) enum Wait {
     Voice,
     SkitMedia {
         ready: bool,
-        id: Option<u32>,
+        sound: Option<resonance_content::sound::Key>,
         position: Option<u32>,
     },
     Tick(u32),
@@ -233,7 +233,17 @@ pub(crate) enum Wait {
     ActorAnimation(i32),
     ActorAnimationFrame(i32, i32),
     Complete(Operation),
+    Signal {
+        operation: Operation,
+        signal: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     Result(Operation),
+    CostumeChange {
+        operation: Operation,
+        character: resonance_content::characters::Key,
+        previous: resonance_content::costumes::Key,
+        selected: resonance_content::costumes::Key,
+    },
     Choice {
         result: Operation,
         window: Box<Wait>,
@@ -256,6 +266,21 @@ impl Wait {
             Self::Choice { result, window } => Self::Choice {
                 result: fork.fork(result),
                 window: Box::new(window.fork(fork)),
+            },
+            Self::Signal { operation, signal } => Self::Signal {
+                operation: fork.fork(operation),
+                signal: signal.clone(),
+            },
+            Self::CostumeChange {
+                operation,
+                character,
+                previous,
+                selected,
+            } => Self::CostumeChange {
+                operation: fork.fork(operation),
+                character: character.clone(),
+                previous: previous.clone(),
+                selected: selected.clone(),
             },
             Self::Complete(op) => Self::Complete(fork.fork(op)),
             Self::Result(op) => Self::Result(fork.fork(op)),
@@ -286,7 +311,8 @@ impl Wait {
                 scope.track(result)?;
                 window.track(scope)
             }
-            Self::Complete(op)
+            Self::Signal { operation: op, .. }
+            | Self::Complete(op)
             | Self::Result(op)
             | Self::Battle(op)
             | Self::Menu(op)
@@ -312,7 +338,7 @@ impl Wait {
             Self::ControlReleased => return Ok(true),
             Self::SkitMedia {
                 ready,
-                id,
+                sound,
                 position,
             } => {
                 let scene = world
@@ -321,8 +347,8 @@ impl Wait {
                     .ok_or("skit media wait outside a skit")?;
                 return Ok(if *ready {
                     scene.media.as_ref().is_none_or(|m| m.ready(world.tick))
-                } else if let Some(id) = id {
-                    scene.media.as_ref().is_some_and(|m| m.id == *id)
+                } else if let Some(sound) = sound {
+                    scene.media.as_ref().is_some_and(|m| &m.sound == sound)
                 } else {
                     scene.media.as_ref().is_none_or(|m| {
                         m.finished(world.tick)
@@ -335,7 +361,7 @@ impl Wait {
                 return Ok(world
                     .voice
                     .as_ref()
-                    .is_none_or(|v| world.tick >= v.end_tick));
+                    .is_none_or(|v| v.end_tick.is_some_and(|end| world.tick >= end)));
             }
             Self::ActorAnimation(id) => {
                 return Ok(world
@@ -365,6 +391,17 @@ impl Wait {
             }
             Self::ActorMotion(id) => return Ok(!world.actor_is_moving(*id)),
             Self::DespawnAfterMotion(id) => {
+                if let Some(scene) = &mut world.skit {
+                    let Some((&slot, portrait)) = scene.portraits.iter().find(|(_, p)| p.id == *id)
+                    else {
+                        return Ok(false);
+                    };
+                    if portrait.motion.is_some() {
+                        return Ok(false);
+                    }
+                    scene.portraits.remove(&slot);
+                    return Ok(true);
+                }
                 if world.actors.get(id).is_some_and(|a| a.motion.is_some()) {
                     return Ok(false);
                 }
@@ -405,8 +442,15 @@ impl Wait {
                         .and_then(|rig| rig.motion.as_ref())
                         .is_none_or(|m| m.settled(*channel)));
             }
+            Self::Signal { operation, signal } => {
+                if operation.is_pending() && signal.load(std::sync::atomic::Ordering::Acquire) {
+                    operation.complete(None)?;
+                }
+                operation
+            }
             Self::Choice { result, .. } => result,
-            Self::Complete(op)
+            Self::CostumeChange { operation: op, .. }
+            | Self::Complete(op)
             | Self::Result(op)
             | Self::Battle(op)
             | Self::Menu(op)
@@ -421,7 +465,9 @@ impl Wait {
                 _ => Ok(true),
             },
             None => Ok(match self {
-                Self::Complete(_)
+                Self::Signal { .. }
+                | Self::CostumeChange { .. }
+                | Self::Complete(_)
                 | Self::Result(_)
                 | Self::Choice { .. }
                 | Self::Menu(_)
@@ -553,8 +599,8 @@ mod tests {
         // Another caller can start a voice after this caller's wait cleared.
         // That must not re-block an already completed service command.
         world.voice = Some(crate::VoicePlayback {
-            resource: 7,
-            end_tick: 100,
+            resource: symphonia_script_vm::NativeValue::Scalar(7),
+            end_tick: Some(100),
         });
         assert!(!wait.poll(&mut world).unwrap());
         world.tick += 1;
