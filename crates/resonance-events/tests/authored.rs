@@ -1,3 +1,5 @@
+#[path = "../../game/tests/common/menu_fixture.rs"]
+mod source;
 use resonance_events::{
     EventRuntime, GameWorld, Outcome, ResourceLibrary, authored::native_declarations,
 };
@@ -55,21 +57,27 @@ fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
         use game::field;
         use game::text;
         use game::story;
+        use game::characters::Character;
+        use game::items::Item;
+        asset Lloyd: Character = "characters/test-1";
+        asset AppleGel: Item = "items/test-007";
         message found(who: text::Character, item: text::Item, count: i32) = "{who} found {count} {item}.";
         pub task main() {
-            let who = text::character(1);
-            let item = text::item(7);
+            let who = text::character(Lloyd);
+            let item = text::item(AppleGel);
             let body = found(who, item, -2);
             await field::notice(body);
             story::set_flag(42, true);
         }
     "#,
     );
+    let (_root, library) = source::library_with(|_| Ok(())).unwrap();
     let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
         actor_names: [(1, "Default Lloyd".into())].into(),
         text: Arc::new(resonance_content::session::GameText {
-            characters: [(1, "Lloyd".into())].into(),
-            items: [(7, "Apple Gels".into())].into(),
+            characters: [(source::character(1), "Lloyd".into())].into(),
+            items: [(source::item(7), "Apple Gels".into())].into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -96,10 +104,15 @@ fn typed_templates_expand_in_rust_and_wait_for_their_notice() {
     assert!(runtime.world.event_flags.contains(&42));
     assert!(runtime.player_has_control());
 
-    let invalid = compile("use game::text; pub task main() { let item = text::item(-1); }");
-    runtime.start_authored(invalid, "test::main", &[]).unwrap();
-    let error = format!("{:#}", runtime.step().unwrap_err());
-    assert!(error.contains("invalid item text ID"), "{error}");
+    let mut sources = resonance_script_content::modules();
+    sources.insert(
+        "test".into(),
+        "script field; use game::text; pub task main() { let item = text::item(-1); }".into(),
+    );
+    let error = symphonia_script_compiler::compile("test", &sources, &native_declarations())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("game::items::Item"), "{error}");
 }
 
 #[test]
@@ -376,7 +389,12 @@ fn authored_state_survives_field_retirement_without_retaining_a_vm() {
         .start_authored(script.clone(), "test::main", &[])
         .unwrap();
     first.step().unwrap();
-    assert_eq!(first.world.script_state["test::visits"], 1);
+    assert_eq!(
+        first.world.script_state["test::visits"]
+            .as_scalar()
+            .unwrap(),
+        1
+    );
 
     let (mut world, memory) = first.persistent_state().unwrap().into_world();
     world.input_enabled = true;
@@ -386,7 +404,12 @@ fn authored_state_survives_field_retirement_without_retaining_a_vm() {
             .unwrap();
     second.start_authored(script, "test::main", &[]).unwrap();
     second.step().unwrap();
-    assert_eq!(second.world.script_state["test::visits"], 2);
+    assert_eq!(
+        second.world.script_state["test::visits"]
+            .as_scalar()
+            .unwrap(),
+        2
+    );
 }
 
 #[test]
@@ -429,7 +452,21 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
             color: 0,
         }]
     };
+    let gem = resonance_content::items::Key::new("items/memory-gem").unwrap();
+    let (_root, library) = source::library_with(|root| {
+        source::write(
+            root,
+            &gem.entry_path(),
+            &serde_json::json!({"category":"article","characters":"all","stack_limit":20}),
+        )
+    })
+    .unwrap();
+    let data =
+        resonance_content::session::SessionData::load(&source::files(&library).unwrap()).unwrap();
+    let party = resonance_events::party::Party::new(&data, Default::default()).unwrap();
     let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        session_data: Some(Arc::new(data)),
         memory_circle_text: resonance_events::MemoryCircleText {
             unlock: text("Unlock?\nYes\nNo"),
             no_gem: text("No memory gems."),
@@ -437,15 +474,7 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         },
         ..Default::default()
     });
-    runtime.world.party = Some(
-        serde_json::from_value(serde_json::json!({
-            "members": [], "formation": [], "items": {}, "found_items": [],
-            "recent_items": [], "gald": 0, "spent_gald": 0,
-            "battles": resonance_events::party::BattleStatistics::default(),
-            "settings": resonance_events::party::Settings::default()
-        }))
-        .unwrap(),
-    );
+    runtime.world.party = Some(party);
     runtime.world.save_points.push(resonance_events::SavePoint {
         actor: 0,
         position: [0.; 3],
@@ -456,7 +485,7 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         glow_scale: 0.08,
     });
     let task = runtime
-        .start_authored(program.clone(), "test::unlock", &[0])
+        .start_authored(program.clone(), "test::unlock", &[0.into()])
         .unwrap();
     runtime.step().unwrap();
     runtime.cancel_authored(task).unwrap();
@@ -480,9 +509,9 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
             .as_mut()
             .unwrap()
             .items
-            .insert(491, gems);
+            .insert(gem.clone(), gems);
         runtime
-            .start_authored(program.clone(), "test::unlock", &[0])
+            .start_authored(program.clone(), "test::unlock", &[0.into()])
             .unwrap();
         runtime.step().unwrap();
         let choice = runtime.world.choices.get_mut(&0).unwrap();
@@ -504,7 +533,7 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
                 .as_ref()
                 .unwrap()
                 .items
-                .get(&491)
+                .get(&gem)
                 .copied()
                 .unwrap_or(0),
             gems - u8::from(unlocked)

@@ -5,16 +5,17 @@ use resonance_events::EventRuntime;
 use std::sync::Arc;
 use symphonia_script::authored::{MessagePart, Type};
 pub use symphonia_script_compiler::AssetReference;
-use symphonia_script_compiler::{ScriptKind, SourceResolver};
+use symphonia_script_compiler::SourceResolver;
+pub use symphonia_script_compiler::{ScriptKind, script_kind};
 use symphonia_script_tools::{PreparationCache, PreparedModule};
 mod field;
-pub use field::{FieldEvent, FieldProject, FieldScripts};
+pub use field::FieldEvent;
 
 pub struct Entry<'a> {
     pub module: &'a str,
     /// Unqualified function name in the entry module.
     pub task: &'a str,
-    pub arguments: &'a [i32],
+    pub arguments: &'a [symphonia_script_vm::NativeValue],
 }
 
 /// The scene owner resolves every static asset and message before activation.
@@ -30,7 +31,7 @@ pub trait Resources {
 pub struct PreparedEvent {
     module: Arc<PreparedModule>,
     task: String,
-    arguments: Vec<i32>,
+    arguments: Vec<symphonia_script_vm::NativeValue>,
 }
 
 impl PreparedEvent {
@@ -69,12 +70,17 @@ impl PreparedEvent {
             function.is_task && function.results == 0,
             "event entry must be a task without a return value"
         );
-        symphonia_script_vm::Vm::validate_arguments(
-            &module.program,
-            function.entry,
-            entry.arguments,
-        )
-        .with_context(|| format!("invalid arguments for event entry {task}"))?;
+        symphonia_script_vm::Vm::validate_values(&module.program, function.entry, entry.arguments)
+            .with_context(|| format!("invalid arguments for event entry {task}"))?;
+        for argument in entry.arguments {
+            if let symphonia_script_vm::NativeValue::Asset(reference) = argument {
+                resources.asset(&AssetReference {
+                    index: 0,
+                    kind: reference.family.clone(),
+                    path: reference.key.clone(),
+                })?;
+            }
+        }
         prepare_resources(&module, resources)?;
         Ok(Self {
             module,
@@ -95,10 +101,30 @@ impl PreparedEvent {
     pub fn start_with_arguments(
         &self,
         events: &mut EventRuntime,
-        arguments: &[i32],
+        arguments: &[symphonia_script_vm::NativeValue],
     ) -> Result<i32> {
         events.start_authored(self.module.program.clone(), &self.task, arguments)
     }
+}
+
+/// Compile a selected scene with the same declarations and resource checks as field events.
+pub fn prepare_program(
+    module: &str,
+    sources: &impl SourceResolver,
+    resources: &mut impl Resources,
+) -> Result<Arc<symphonia_script::Program>> {
+    let generation = PreparationCache::default().prepare(
+        [module],
+        sources,
+        &resonance_events::authored::native_declarations(),
+    )?;
+    let prepared = generation
+        .module(module)
+        .context("selected scene module is missing")?;
+    if prepared.program.authored().is_some() {
+        prepare_resources(prepared, resources)?;
+    }
+    Ok(prepared.program.clone())
 }
 
 pub(crate) fn prepare_resources(
@@ -161,10 +187,10 @@ impl FieldServices {
             .map(Arc::new)
         };
         Ok(Self {
-            treasure: prepare("field::treasure", "open", &[0])?,
+            treasure: prepare("field::treasure", "open", &[0.into()])?,
             memory_tutorial: prepare("field::memory", "tutorial", &[])?,
-            memory_unlock: prepare("field::memory", "unlock", &[0])?,
-            station: prepare("field::station", "interact", &[0])?,
+            memory_unlock: prepare("field::memory", "unlock", &[0.into()])?,
+            station: prepare("field::station", "interact", &[0.into()])?,
         })
     }
 }
