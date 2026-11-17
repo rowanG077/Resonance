@@ -1,13 +1,16 @@
 //! A skit owns its portraits and media clock while the field is suspended.
 use anyhow::{Context, Result};
 use resonance_content::skit::{
-    PortraitAsset, PortraitFrame, PortraitRecipe, PortraitTile, SkitCatalog, TILE_SIZE,
+    PortraitAsset, PortraitFrame, PortraitRecipe, PortraitTile, SkitCatalog,
 };
 use std::collections::BTreeMap;
 
 #[derive(Default, Clone)]
 pub struct Scene {
+    pub definition: Option<resonance_content::skit::document::Key>,
     pub portraits: BTreeMap<u8, Portrait>,
+    /// Native LoadPortrait slots, allocated in call order for this skit.
+    pub loaded_portraits: Vec<u32>,
     pub subtitle: String,
     pub subtitle_started: u32,
     pub panel_started: Option<u32>,
@@ -15,18 +18,52 @@ pub struct Scene {
 }
 #[derive(Debug, Clone)]
 pub struct Request {
-    pub id: u16,
+    pub key: resonance_content::skit::document::Key,
     pub skippable: bool,
     pub preview: bool,
     pub operation: crate::Operation,
 }
+impl crate::GameWorld {
+    /// One scene-scoped operation identifies even requests without a VM waiter.
+    pub fn queue_skit(
+        &mut self,
+        key: resonance_content::skit::document::Key,
+        skippable: bool,
+        preview: bool,
+        operation: Option<crate::Operation>,
+    ) -> Result<crate::Operation, String> {
+        if self.skit.is_some()
+            || self
+                .skit_request
+                .as_ref()
+                .is_some_and(|request| request.operation.is_pending())
+        {
+            return Err("nested skit request".into());
+        }
+        let operation = match operation {
+            Some(operation) => operation,
+            None => self.operations.begin()?,
+        };
+        if !operation.is_pending() {
+            return Err("skit request was cancelled".into());
+        }
+        self.skit_request = Some(Request {
+            key,
+            skippable,
+            preview,
+            operation: operation.clone(),
+        });
+        Ok(operation)
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Media {
-    pub id: u32,
+    pub original: Option<u32>,
     pub started: u32,
     pub frames: u32,
     pub sample_rate: u32,
     voice_pending: bool,
+    pub sound: resonance_content::sound::Key,
 }
 impl Media {
     // Header preparation and output-buffer priming take ten resident updates.
@@ -35,13 +72,20 @@ impl Media {
     // Completion includes the final complete block and the mono output buffer.
     const PCM_FIFO_SAMPLES: u64 = 4096;
 
-    pub(crate) fn new(id: u32, started: u32, media: &resonance_content::skit::SkitMedia) -> Self {
+    pub(crate) fn new(
+        original: Option<u32>,
+        started: u32,
+        sound: resonance_content::sound::Key,
+        media: &resonance_content::skit::SkitMedia,
+        sample_rate: u32,
+    ) -> Self {
         Self {
-            id,
+            original,
             started,
             frames: media.frames,
-            sample_rate: media.sample_rate,
+            sample_rate,
             voice_pending: media.voice.is_some(),
+            sound,
         }
     }
     pub fn ready(&self, tick: u32) -> bool {
@@ -71,7 +115,13 @@ impl Media {
     fn step(&mut self, tick: u32) -> Option<crate::AudioCommand> {
         if self.voice_pending && tick.saturating_sub(self.started) > Self::PREPARE_UPDATES {
             self.voice_pending = false;
-            return Some(crate::AudioCommand::voice(self.id));
+            return Some(crate::AudioCommand::Named(
+                crate::NamedAudioCommand::Voice {
+                    sound: self.sound.clone(),
+                    sample_rate: Some(self.sample_rate),
+                    completion: None,
+                },
+            ));
         }
         None
     }
@@ -79,6 +129,7 @@ impl Media {
 #[derive(Clone)]
 pub struct Portrait {
     pub id: i32,
+    pub(crate) authored_handle: Option<i32>,
     pub resource: u32,
     pub position: [f32; 3],
     /// Sampled after travel, before the next script writes to the position.
@@ -94,6 +145,8 @@ pub struct Portrait {
     pub talking: bool,
     pub timeline: Option<u16>,
     pub tiles: Vec<PortraitTile>,
+    pub state: Option<String>,
+    pub track: Option<(String, usize, u32)>,
     pub(crate) fade_step: f32,
     pub(crate) scale_target: f32,
     pub(crate) scale_step: f32,
@@ -102,11 +155,111 @@ pub struct Portrait {
     pub(crate) counters: [i16; 3],
 }
 impl Portrait {
+    pub fn new(id: i32, resource: u32, asset: &PortraitAsset) -> Self {
+        Self {
+            authored_handle: Some(id),
+            state: asset
+                .states
+                .contains_key(&asset.initial)
+                .then(|| asset.initial.clone()),
+            ..Self::from_tiles(id, resource, asset)
+        }
+    }
+
+    pub(crate) fn from_tiles(id: i32, resource: u32, asset: &PortraitAsset) -> Self {
+        Self {
+            id,
+            authored_handle: None,
+            resource,
+            position: [320., 240., 0.],
+            drawn_position: [320., 240.],
+            motion: None,
+            size: asset.size.map(|v| v as f32),
+            angle: 0.,
+            tilt: [0.; 2],
+            color: [1.; 4],
+            opacity: 1.,
+            scale: 1.,
+            talking: false,
+            timeline: None,
+            tiles: Self::initial_tiles(asset),
+            state: None,
+            track: None,
+            fade_step: 0.,
+            scale_target: 1.,
+            scale_step: 0.,
+            cursors: [0; 3],
+            forced: [None; 2],
+            counters: [0; 3],
+        }
+    }
+    pub fn selected_image<'a>(
+        &self,
+        asset: &'a PortraitAsset,
+    ) -> Result<Option<&'a resonance_content::skit::PortraitImage>> {
+        self.state
+            .as_ref()
+            .or_else(|| asset.native_states.get(&self.tiles))
+            .map(|name| {
+                asset
+                    .states
+                    .get(name)
+                    .with_context(|| format!("portrait state {name} is absent"))
+            })
+            .transpose()
+    }
+    pub fn select_state(&mut self, asset: &PortraitAsset, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            asset.states.contains_key(name),
+            "portrait state {name} is absent"
+        );
+        self.state = Some(name.into());
+        self.track = None;
+        self.timeline = None;
+        Ok(())
+    }
+    pub fn play_track(&mut self, asset: &PortraitAsset, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            asset.tracks.contains_key(name),
+            "portrait track {name} is absent"
+        );
+        self.track = Some((name.into(), 0, 0));
+        self.timeline = None;
+        Ok(())
+    }
+    pub fn copy_layer(
+        &mut self,
+        asset: &PortraitAsset,
+        name: &str,
+        position: [i16; 2],
+    ) -> Result<()> {
+        let image = *asset
+            .layers
+            .get(name)
+            .with_context(|| format!("portrait layer {name} is absent"))?;
+        let mut tiles = self.tiles.clone();
+        resonance_content::skit::document::portraits::copy_named_tiles(
+            asset.size,
+            &asset
+                .images
+                .iter()
+                .map(|image| image.size)
+                .collect::<Vec<_>>(),
+            &mut tiles,
+            &PortraitFrame {
+                image: Some(image),
+                position,
+                ticks: 0,
+            },
+        )?;
+        self.tiles = tiles;
+        self.state = None;
+        self.track = None;
+        self.timeline = None;
+        Ok(())
+    }
     pub(crate) fn initial_tiles(asset: &PortraitAsset) -> Vec<PortraitTile> {
-        let count = asset.size[0].div_ceil(TILE_SIZE) * asset.size[1].div_ceil(TILE_SIZE);
-        (0..count)
-            .map(|block| PortraitTile { image: 0, block })
-            .collect()
+        resonance_content::skit::document::portraits::initial_tiles(asset.size)
     }
 
     fn step(&mut self, asset: &PortraitAsset, recipe: Option<&PortraitRecipe>) -> Result<()> {
@@ -130,6 +283,44 @@ impl Portrait {
             self.scale = self.scale_target;
         } else {
             self.scale += self.scale_step;
+        }
+        if let Some((name, cursor, elapsed)) = self.track.clone() {
+            let track = asset
+                .tracks
+                .get(&name)
+                .context("portrait track is absent")?;
+            let frame = track
+                .frames
+                .get(cursor)
+                .context("portrait track cursor is invalid")?;
+            if elapsed == 0 {
+                match &frame.action {
+                    Some(resonance_content::skit::document::portraits::Action::State(state)) => {
+                        anyhow::ensure!(
+                            asset.states.contains_key(state),
+                            "portrait state is absent"
+                        );
+                        self.state = Some(state.clone());
+                    }
+                    Some(resonance_content::skit::document::portraits::Action::Layer {
+                        image,
+                        position,
+                    }) => {
+                        self.copy_layer(asset, image, *position)?;
+                    }
+                    None => {}
+                }
+            }
+            self.track = if elapsed + 1 < frame.duration_ticks {
+                Some((name, cursor, elapsed + 1))
+            } else if cursor + 1 < track.frames.len() {
+                Some((name, cursor + 1, 0))
+            } else if track.repeat {
+                Some((name, 0, 0))
+            } else {
+                None
+            };
+            return Ok(());
         }
         let Some(recipe) = recipe else {
             return Ok(());
@@ -164,7 +355,7 @@ impl Portrait {
                 }
             }
         }
-        for channel in [2, 0, 1] {
+        for channel in PortraitRecipe::COPY_ORDER {
             if let Some(frame) = frames[channel] {
                 self.patch(asset, frame)?;
             }
@@ -173,46 +364,52 @@ impl Portrait {
     }
 
     fn patch(&mut self, asset: &PortraitAsset, frame: &PortraitFrame) -> Result<()> {
-        let Some(image) = frame.image else {
-            return Ok(());
-        };
-        let size = asset
-            .images
-            .get(usize::from(image))
-            .context("portrait patch image is absent")?
-            .size;
-        let [x, y] = frame
-            .position
-            .map(|value| i32::from(value) / TILE_SIZE as i32);
-        let stride = (asset.size[0] / TILE_SIZE) as i32;
-        let mut source = 0;
-        for row in 0..size[1] / TILE_SIZE {
-            for column in 0..size[0] / TILE_SIZE {
-                let destination = x + stride * (y + row as i32) + column as i32;
-                let destination =
-                    usize::try_from(destination).context("portrait patch precedes canvas")?;
-                let tile = if image == 0 {
-                    *self
-                        .tiles
-                        .get(source as usize)
-                        .context("portrait self-copy outside canvas")?
-                } else {
-                    PortraitTile {
-                        image,
-                        block: source,
-                    }
-                };
-                *self
-                    .tiles
-                    .get_mut(destination)
-                    .context("portrait patch exceeds canvas")? = tile;
-                source += 1;
-            }
-        }
-        Ok(())
+        self.state = None;
+        resonance_content::skit::document::portraits::copy_tiles(
+            asset.size,
+            &asset
+                .images
+                .iter()
+                .map(|image| image.size)
+                .collect::<Vec<_>>(),
+            &mut self.tiles,
+            frame,
+        )
     }
 }
 impl Scene {
+    // The VM exposes native file handles as integers. A script can use the
+    // actual bits in arithmetic or as a coordinate (as Traitors does).
+    const PORTRAIT_HANDLE_BASE: i32 = 0xfffe0000u32 as i32;
+
+    pub(crate) fn set_subtitle(&mut self, text: String, tick: u32) {
+        self.subtitle = text;
+        self.subtitle_started = tick;
+        self.panel_started.get_or_insert(tick);
+    }
+
+    pub(crate) fn free_portrait_slot(&self) -> Option<u8> {
+        (0..resonance_content::skit::MAX_PORTRAITS as u8)
+            .find(|slot| !self.portraits.contains_key(slot))
+    }
+
+    pub(crate) fn load_portrait(&mut self, resource: u32) -> Result<i32, String> {
+        if self.loaded_portraits.len() >= 64 {
+            return Err("skit portrait load slots exhausted".into());
+        }
+        let handle = Self::PORTRAIT_HANDLE_BASE + self.loaded_portraits.len() as i32;
+        self.loaded_portraits.push(resource);
+        Ok(handle)
+    }
+
+    pub(crate) fn is_portrait_handle(value: i32) -> bool {
+        value >> 16 == Self::PORTRAIT_HANDLE_BASE >> 16
+    }
+
+    pub(crate) fn loaded_portrait(&self, value: i32) -> Option<u32> {
+        self.loaded_portraits.get((value as u8) as usize).copied()
+    }
+
     pub(crate) fn step(
         &mut self,
         catalog: &SkitCatalog,
@@ -227,7 +424,8 @@ impl Scene {
                 .timeline
                 .map(|index| {
                     catalog
-                        .portrait_recipes
+                        .native_portraits
+                        .recipes
                         .get(&index)
                         .context("uncooked portrait timeline")
                 })
@@ -247,6 +445,11 @@ mod tests {
         let asset = PortraitAsset {
             size: [16; 2],
             scale: [1; 2],
+            states: Default::default(),
+            native_states: Default::default(),
+            initial: String::new(),
+            tracks: Default::default(),
+            layers: Default::default(),
             images: [[16; 2], [8; 2], [8; 2], [8; 2]]
                 .into_iter()
                 .map(|size| PortraitImage {
@@ -256,26 +459,11 @@ mod tests {
                 .collect(),
         };
         let portrait = Portrait {
-            id: 0,
-            resource: 0,
             position: [0.; 3],
             drawn_position: [0.; 2],
-            motion: None,
-            size: [16.; 2],
-            angle: 0.,
-            tilt: [0.; 2],
-            color: [1.; 4],
-            opacity: 1.,
-            scale: 1.,
             talking: true,
             timeline: Some(0),
-            tiles: Portrait::initial_tiles(&asset),
-            fade_step: 0.,
-            scale_target: 1.,
-            scale_step: 0.,
-            cursors: [0; 3],
-            forced: [None; 2],
-            counters: [0; 3],
+            ..Portrait::from_tiles(0, 0, &asset)
         };
         (asset, portrait)
     }
@@ -290,7 +478,7 @@ mod tests {
 
     #[test]
     fn portrait_tiles_persist_and_copy_in_order_with_signed_linear_positions() -> Result<()> {
-        let (asset, mut portrait) = fixture();
+        let (mut asset, mut portrait) = fixture();
         let mut recipe = PortraitRecipe {
             tracks: std::array::from_fn(|channel| {
                 vec![
@@ -302,9 +490,35 @@ mod tests {
         };
         portrait.step(&asset, Some(&recipe))?;
         assert_eq!(portrait.tiles[0].image, 2); // Mouth overwrites eyes and extra.
+        asset.states.insert(
+            "known-mouth".into(),
+            PortraitImage {
+                texture: "portraits/test/states/mouth.ktx2".into(),
+                size: asset.size,
+            },
+        );
+        asset.initial = "known-mouth".into();
+        let authored = Portrait::new(7, 0, &asset);
+        assert_eq!(authored.authored_handle, Some(7));
+        assert_eq!(
+            authored.selected_image(&asset)?.unwrap().texture,
+            "portraits/test/states/mouth.ktx2"
+        );
+        let native = Portrait::from_tiles(7, 0, &asset);
+        assert_eq!(native.authored_handle, None);
+        assert!(native.selected_image(&asset)?.is_none());
+        asset
+            .native_states
+            .insert(portrait.tiles.clone(), "known-mouth".into());
+        assert_eq!(
+            portrait.selected_image(&asset)?.unwrap().texture,
+            "portraits/test/states/mouth.ktx2"
+        );
         recipe.tracks[2][1].image = Some(3);
         portrait.step(&asset, Some(&recipe))?;
         assert_eq!(portrait.tiles[0].image, 3); // Skipped writes do not restore old expressions.
+        assert!(portrait.selected_image(&asset)?.is_none()); // Valid unmapped copies retain native representation.
+        assert!(portrait.select_state(&asset, "missing").is_err());
         recipe.tracks[2][1].image = None;
         portrait.step(&asset, Some(&recipe))?;
         assert_eq!(portrait.tiles[0].image, 3);
@@ -314,6 +528,17 @@ mod tests {
         assert_eq!(portrait.tiles[0].image, 1);
         assert!(portrait.patch(&asset, &frame(Some(1), 0, [-8, 0])).is_err());
         assert!(portrait.patch(&asset, &frame(Some(1), 0, [0, 16])).is_err());
+        asset.layers.insert("base".into(), 0);
+        portrait.copy_layer(&asset, "base", [0; 2])?;
+        assert_eq!(portrait.tiles, Portrait::initial_tiles(&asset)); // Named base restores source, not self-copy.
+        asset.images[1].size = [16, 8];
+        asset.layers.insert("eyes".into(), 1);
+        for position in [[8, 0], [-8, 8], [0, 16], [0, 1]] {
+            assert!(portrait.copy_layer(&asset, "eyes", position).is_err());
+            assert_eq!(portrait.tiles, Portrait::initial_tiles(&asset));
+        }
+        portrait.copy_layer(&asset, "eyes", [0, 8])?;
+        assert_eq!(portrait.tiles[3], PortraitTile { image: 1, block: 1 });
         let mut narrow = asset;
         narrow.size = [10, 8];
         narrow.images[0].size = narrow.size;
@@ -328,7 +553,7 @@ mod tests {
 
     #[test]
     fn portrait_timing_uses_signed_counters_byte_cursors_and_control_records() -> Result<()> {
-        let (asset, mut portrait) = fixture();
+        let (mut asset, mut portrait) = fixture();
         let mut recipe = PortraitRecipe {
             tracks: [
                 vec![frame(Some(1), -1, [0; 2]), frame(Some(2), 1, [0; 2])],
@@ -369,6 +594,42 @@ mod tests {
             ),
             (2, 0, 7)
         );
+        use resonance_content::skit::document::portraits::{Action, NamedFrame, NamedTrack};
+        for name in ["resting", "blink"] {
+            asset.states.insert(
+                name.into(),
+                PortraitImage {
+                    texture: format!("portraits/test/states/{name}.ktx2"),
+                    size: asset.size,
+                },
+            );
+        }
+        asset.initial = "resting".into();
+        asset.tracks.insert(
+            "blink".into(),
+            NamedTrack {
+                repeat: false,
+                frames: vec![
+                    NamedFrame {
+                        duration_ticks: 2,
+                        action: Some(Action::State("blink".into())),
+                    },
+                    NamedFrame {
+                        duration_ticks: 1,
+                        action: Some(Action::State("resting".into())),
+                    },
+                ],
+            },
+        );
+        portrait.play_track(&asset, "blink")?;
+        for name in ["blink", "blink", "resting", "resting"] {
+            portrait.step(&asset, None)?;
+            assert_eq!(
+                portrait.selected_image(&asset)?.unwrap().texture,
+                format!("portraits/test/states/{name}.ktx2")
+            );
+        }
+        assert!(portrait.track.is_none());
         Ok(())
     }
 }
