@@ -3,13 +3,13 @@ use crate::{
     ActorMotion, Animation, AudioCommand, BoneAdjustment, Fade, FieldTransition, GameWorld,
     ResourceLibrary, animation::slot,
 };
-use resonance_content::field::{Door, FIELD_SERVICE_MOTION_RESOURCE_BASE};
+use resonance_content::field::{Door, ServiceMotion};
 
 const APPROACH_SPEED: f32 = 6.;
 const APPROACH_LIMIT: u32 = 90;
 const OPENING_CONTACT_TICK: f32 = 24.;
 const FADE_TICKS: u32 = 33;
-const SCENERY_ACTOR: i32 = 999_996;
+const SCENERY_ACTOR: i32 = symphonia_constants::ActorSelector::MainScenery.raw();
 const HINGE_ADJUSTMENT: u8 = 255;
 
 #[derive(Debug, Clone)]
@@ -63,24 +63,23 @@ impl GameWorld {
         });
         if let Some(door) = nearest {
             let actor = &self.actors[&self.controlled_actor];
-            let resource = FIELD_SERVICE_MOTION_RESOURCE_BASE + actor.resource;
-            let slot = if door.pull { 24 } else { 20 };
-            if resources
-                .animations
-                .get(&resource)
-                .and_then(|clips| clips.get(&slot))
-                .is_none()
-            {
-                return Err(format!(
-                    "door-opening animation {resource:#x}/{slot} is not cooked"
-                ));
-            }
+            resources
+                .actor_model(actor)
+                .ok_or("door actor has no prepared model")?
+                .service_animation(
+                    if door.pull {
+                        ServiceMotion::PullDoor
+                    } else {
+                        ServiceMotion::OpenDoor
+                    },
+                    self.tick,
+                )?;
             if !self.actors.contains_key(&SCENERY_ACTOR) {
                 return Err("door scenery actor is missing".into());
             }
             let actor = self.actors.get_mut(&self.controlled_actor).unwrap();
             actor.scripted_animation = true;
-            self.preload_field = Some(request.map);
+            self.preload_field = Some(request.map.clone());
             self.field_exit = Some(DoorExit {
                 request,
                 door,
@@ -106,11 +105,11 @@ impl GameWorld {
                 // A request preserves the current pose until the door service
                 // runs. Preparation does not start the approach in the same poll.
                 if let Some(clip) = resources
-                    .model(actor.resource)
+                    .actor_model(actor)
                     .and_then(|m| m.clips.get(&slot::EVENT_IDLE))
                 {
                     let mut animation = Animation::new(
-                        actor.resource,
+                        actor.model_resource().ok_or("door actor has no model")?,
                         slot::EVENT_IDLE,
                         clip.duration_ticks,
                         self.tick,
@@ -142,11 +141,17 @@ impl GameWorld {
                 }
             }
             Phase::StartAnimation => {
-                let resource = FIELD_SERVICE_MOTION_RESOURCE_BASE + actor.resource;
-                let slot = if exit.door.pull { 24 } else { 20 };
-                let clip = &resources.animations[&resource][&slot];
-                let mut animation = Animation::new(resource, slot, clip.duration_ticks, self.tick);
-                animation.source = crate::animation::AnimationSource::Resource;
+                let mut animation = resources
+                    .actor_model(actor)
+                    .ok_or("door actor has no prepared model")?
+                    .service_animation(
+                        if exit.door.pull {
+                            ServiceMotion::PullDoor
+                        } else {
+                            ServiceMotion::OpenDoor
+                        },
+                        self.tick,
+                    )?;
                 animation.blend_ticks = 1;
                 animation.repeat = false;
                 actor.animation = Some(animation);
@@ -229,8 +234,23 @@ mod tests {
                     angle: 90.,
                 })
                 .into(),
+            models: [(
+                1,
+                crate::ModelResource {
+                    service_motions: [(
+                        ServiceMotion::OpenDoor,
+                        crate::Animation {
+                            source: crate::animation::AnimationSource::Resource,
+                            ..crate::Animation::new(7, 20, 60, 0)
+                        },
+                    )]
+                    .into(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
             animations: [(
-                FIELD_SERVICE_MOTION_RESOURCE_BASE + 1,
+                7,
                 [(
                     20,
                     crate::resources::AnimationClip {
@@ -246,7 +266,8 @@ mod tests {
         for (selected, expected) in [(None, 0), (Some(1), 1)] {
             world.exit_door = selected;
             let request = FieldTransition {
-                map: 38,
+                map: resonance_content::field::document::Key::new("fields/door-destination")
+                    .unwrap(),
                 position: [0.; 3],
                 heading: 0.,
                 camera: None,
