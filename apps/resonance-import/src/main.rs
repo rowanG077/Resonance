@@ -121,32 +121,17 @@ fn main() -> Result<()> {
             id,
             gamecube,
         } => {
-            check_separate_directory(mods, &[assets, &directory])?;
             if let Some(category) = category {
+                check_separate_directory(mods, &[assets, &directory])?;
                 resonance_steam_importer::cook_category(&directory, assets, category, &id)?;
             } else {
-                let source = gamecube
-                    .as_deref()
-                    .map(|disc| {
-                        check_separate_directory(assets, &[disc])?;
-                        check_separate_directory(mods, &[disc])?;
-                        Disc::open(disc)
-                    })
-                    .transpose()?;
-                resonance_steam_importer::cook_all(&directory, assets)?;
-                if let Some(source) = source {
-                    source.install(assets, mods)?;
-                }
-                let example = mods.join("000100-ghost-wolf");
-                if resonance_importer::install_ghost_wolf(assets, &example)? {
-                    println!("Installed Ghost Wolf: {}", example.display());
-                } else {
-                    println!(
-                        "Kept existing Ghost Wolf files in {}. To refresh after an upgrade, move this folder outside {} and rerun the full Steam import.",
-                        example.display(),
-                        mods.display()
-                    );
-                }
+                resonance_steam_importer::import(
+                    &directory,
+                    assets,
+                    mods,
+                    gamecube.as_deref(),
+                    &|_| {},
+                )?;
             }
             println!("Cooked Steam assets: {}", assets.display());
         }

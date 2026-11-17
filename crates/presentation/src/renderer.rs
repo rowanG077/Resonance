@@ -42,8 +42,9 @@ pub fn render_plugins(render: bevy::render::RenderPlugin) -> bevy::app::PluginGr
         .add(crate::texture::TexturePlugin)
         .add_before::<bevy::transform::TransformPlugin>(SerialTransformPlugin)
         .disable::<bevy::transform::TransformPlugin>()
-        // The game draws every camera itself. The preview's sprite renderer
-        // requires Bevy's core pipeline, so disable both here.
+        // The game draws every camera itself. The UI and sprite renderers
+        // enabled by setup require Bevy's core pipeline, so disable all three.
+        .disable::<bevy::ui_render::UiRenderPlugin>()
         .disable::<bevy::sprite_render::SpriteRenderPlugin>()
         .disable::<bevy::core_pipeline::CorePipelinePlugin>()
         .add(FramePlugin)

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 mod assets;
 mod crash_dumps;
+mod first_run;
 mod logging;
 
 #[derive(Parser)]
@@ -129,6 +130,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(result) = crash_dumps::monitor_command() {
         return result;
     }
+    if let Some(result) = first_run::process::worker_command() {
+        return result;
+    }
     if let Some(result) = crash_dumps::self_test_command() {
         return result;
     }
@@ -189,6 +193,13 @@ fn run(mut args: Args) -> anyhow::Result<()> {
     }
     if let Some(key) = args.preview_skit {
         return resonance_presentation::preview_skit(args.assets, args.mods, key, args.silent);
+    }
+    if args.record_music.is_none()
+        && args.record_playthrough.is_none()
+        && args.capture.is_none()
+        && !first_run::process::imported(&args.assets)
+    {
+        return first_run::run(args.assets, args.mods_directory, args.save_directory);
     }
     // Keep the fixture and default save slots alive for this run only. The
     // ordinary checkpoint loader then owns rendering, audio and flight input.

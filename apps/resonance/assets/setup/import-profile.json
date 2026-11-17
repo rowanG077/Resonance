@@ -1,0 +1,389 @@
+{
+  "schema": 1,
+  "runs": [
+    {
+      "cores": 12,
+      "conversion_seconds": 404.206
+    }
+  ],
+  "stages": [
+    {
+      "name": "descriptor",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "scripts",
+      "seconds": {
+        "12": 0.024
+      }
+    },
+    {
+      "name": "field directory and foraging",
+      "seconds": {
+        "12": 0.001
+      }
+    },
+    {
+      "name": "items",
+      "seconds": {
+        "12": 0.137
+      }
+    },
+    {
+      "name": "recipes and ingredient groups",
+      "seconds": {
+        "12": 0.002
+      }
+    },
+    {
+      "name": "techniques",
+      "seconds": {
+        "12": 0.014
+      }
+    },
+    {
+      "name": "EX skills",
+      "seconds": {
+        "12": 0.004
+      }
+    },
+    {
+      "name": "titles and award bindings",
+      "seconds": {
+        "12": 0.008
+      }
+    },
+    {
+      "name": "character defaults and progression",
+      "seconds": {
+        "12": 0.001
+      }
+    },
+    {
+      "name": "battle formations",
+      "seconds": {
+        "12": 0.048
+      }
+    },
+    {
+      "name": "recoil",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "manual, name editor and options",
+      "seconds": {
+        "12": 0.001
+      }
+    },
+    {
+      "name": "dialogue font and artwork",
+      "seconds": {
+        "12": 5.278
+      }
+    },
+    {
+      "name": "menu artwork and captions",
+      "seconds": {
+        "12": 16.868
+      }
+    },
+    {
+      "name": "defeat artwork and captions",
+      "seconds": {
+        "12": 0.521
+      }
+    },
+    {
+      "name": "strategy rules and presets",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "Grade Shop and crafting",
+      "seconds": {
+        "12": 0.005
+      }
+    },
+    {
+      "name": "journal entries",
+      "seconds": {
+        "12": 0.012
+      }
+    },
+    {
+      "name": "world-map shops and destinations",
+      "seconds": {
+        "12": 0.002
+      }
+    },
+    {
+      "name": "shared menu page captions",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "Monster Book records",
+      "seconds": {
+        "12": 0.113
+      }
+    },
+    {
+      "name": "figurine records",
+      "seconds": {
+        "12": 0.008
+      }
+    },
+    {
+      "name": "party models and field motions",
+      "seconds": {
+        "12": 2.461
+      }
+    },
+    {
+      "name": "shared field models",
+      "seconds": {
+        "12": 10.019
+      }
+    },
+    {
+      "name": "shared field settings",
+      "seconds": {
+        "12": 0.035
+      }
+    },
+    {
+      "name": "field scripts and collision",
+      "seconds": {
+        "12": 33.184
+      }
+    },
+    {
+      "name": "field scenery and cameras",
+      "seconds": {
+        "12": 100.532
+      }
+    },
+    {
+      "name": "field actors and animation bindings",
+      "seconds": {
+        "12": 62.698
+      }
+    },
+    {
+      "name": "figurine previews",
+      "seconds": {
+        "12": 5.202
+      }
+    },
+    {
+      "name": "music and speech recordings",
+      "seconds": {
+        "12": 14.588
+      }
+    },
+    {
+      "name": "party battle speech",
+      "seconds": {
+        "12": 0.264
+      }
+    },
+    {
+      "name": "enemy battle speech",
+      "seconds": {
+        "12": 0.357
+      }
+    },
+    {
+      "name": "effect recordings and mappings",
+      "seconds": {
+        "12": 2.919
+      }
+    },
+    {
+      "name": "menu audio and mix settings",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "boot logos and title artwork",
+      "seconds": {
+        "12": 0.773
+      }
+    },
+    {
+      "name": "skit catalogue and scenarios",
+      "seconds": {
+        "12": 2.056
+      }
+    },
+    {
+      "name": "skit portrait images and tracks",
+      "seconds": {
+        "12": 35.916
+      }
+    },
+    {
+      "name": "movies and subtitles",
+      "seconds": {
+        "12": 6.731
+      }
+    },
+    {
+      "name": "ending artwork and credits",
+      "seconds": {
+        "12": 2.992
+      }
+    },
+    {
+      "name": "battle audio settings and common cues",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "field audio and movie selections",
+      "seconds": {
+        "12": 0.105
+      }
+    },
+    {
+      "name": "Defense System rules",
+      "seconds": {
+        "12": 0.012
+      }
+    },
+    {
+      "name": "Unison rules and scene mappings",
+      "seconds": {
+        "12": 0.014
+      }
+    },
+    {
+      "name": "resident projectiles and spell rules",
+      "seconds": {
+        "12": 0.001
+      }
+    },
+    {
+      "name": "resident battle effect banks",
+      "seconds": {
+        "12": 3.021
+      }
+    },
+    {
+      "name": "battle party costume mappings",
+      "seconds": {
+        "12": 0.0
+      }
+    },
+    {
+      "name": "battle party models and motions",
+      "seconds": {
+        "12": 3.945
+      }
+    },
+    {
+      "name": "party normal attacks",
+      "seconds": {
+        "12": 0.001
+      }
+    },
+    {
+      "name": "party martial attacks",
+      "seconds": {
+        "12": 0.008
+      }
+    },
+    {
+      "name": "party battle profiles and policies",
+      "seconds": {
+        "12": 0.062
+      }
+    },
+    {
+      "name": "equipment models and controls",
+      "seconds": {
+        "12": 0.61
+      }
+    },
+    {
+      "name": "battle environments and local effects",
+      "seconds": {
+        "12": 12.637
+      }
+    },
+    {
+      "name": "battle HUD, fonts and portraits",
+      "seconds": {
+        "12": 7.917
+      }
+    },
+    {
+      "name": "stored battle scenes and skill artwork",
+      "seconds": {
+        "12": 10.209
+      }
+    },
+    {
+      "name": "enemy models and battle motions",
+      "seconds": {
+        "12": 10.172
+      }
+    },
+    {
+      "name": "enemy effect programs, textures and models",
+      "seconds": {
+        "12": 3.102
+      }
+    },
+    {
+      "name": "enemy rules and artwork owners",
+      "seconds": {
+        "12": 0.283
+      }
+    },
+    {
+      "name": "victory tracks and battle event owners",
+      "seconds": {
+        "12": 0.519
+      }
+    },
+    {
+      "name": "battle event scripts and actors",
+      "seconds": {
+        "12": 0.065
+      }
+    },
+    {
+      "name": "world landmarks and guideposts",
+      "seconds": {
+        "12": 0.008
+      }
+    },
+    {
+      "name": "world terrain, travel and cinematics",
+      "seconds": {
+        "12": 12.377
+      }
+    },
+    {
+      "name": "localized text and artwork",
+      "seconds": {
+        "12": 35.21
+      }
+    },
+    {
+      "name": "model and effect corrections",
+      "seconds": {
+        "12": 0.15
+      }
+    }
+  ]
+}

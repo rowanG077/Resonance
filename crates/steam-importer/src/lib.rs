@@ -88,15 +88,61 @@ mod ui_images;
 mod world;
 mod world_landmarks;
 use anyhow::{Context, Result, ensure};
+use resonance_importer::{ImportProgress, augment::Disc, check_separate_directory};
 pub use source::Language;
 use std::{path::Path, time::Instant};
 
 /// Convert all categories in dependency order, then install the finished library.
 pub fn cook_all(installation: &Path, output: &Path) -> Result<()> {
+    cook_all_with_progress(installation, output, &|_| {})
+}
+
+fn cook_all_with_progress(
+    installation: &Path,
+    output: &Path,
+    progress: &dyn Fn(ImportProgress),
+) -> Result<()> {
     resonance_importer::cook_library(installation, output, |output| {
         let source = source::Source::open(installation)?;
-        cook_source(&source, output)
+        cook_source(&source, output, progress)?;
+        progress(ImportProgress::Publishing);
+        Ok(())
     })
+}
+
+/// Full import shared by the command line and the first-run window. Validate
+/// the optional disc before replacing any installed assets.
+pub fn import(
+    installation: &Path,
+    assets: &Path,
+    mods: &Path,
+    gamecube: Option<&Path>,
+    progress: &dyn Fn(ImportProgress),
+) -> Result<()> {
+    check_separate_directory(mods, &[assets, installation])?;
+    let source = gamecube
+        .map(|disc| {
+            check_separate_directory(assets, &[disc])?;
+            check_separate_directory(mods, &[disc])?;
+            Disc::open(disc)
+        })
+        .transpose()?;
+    cook_all_with_progress(installation, assets, progress)?;
+    if let Some(source) = source {
+        source.install(assets, mods)?;
+    }
+    let example = mods.join("000100-ghost-wolf");
+    if resonance_importer::install_ghost_wolf(assets, &example)? {
+        println!("Installed Ghost Wolf: {}", example.display());
+    } else {
+        println!(
+            "Kept existing Ghost Wolf files in {}. To refresh after an upgrade, move this folder outside {} and rerun the full Steam import.",
+            example.display(),
+            mods.display()
+        );
+    }
+    progress(ImportProgress::Finished);
+    Ok(())
 }
 
 const TABLE_PASSES: usize = 11;
@@ -188,9 +234,13 @@ fn cook_audio(
     Ok(())
 }
 
-fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
+fn cook_source(
+    source: &source::Source,
+    output: &Path,
+    progress: &dyn Fn(ImportProgress),
+) -> Result<()> {
     let start = Instant::now();
-    let mut heading = crate::pass_logger(ALL_PASSES);
+    let mut heading = pass_logger_with_progress(ALL_PASSES, progress);
     let atlas = cook_tables(source, output, &mut heading)?;
     heading("manual, name editor and options");
     menu_settings::cook(source, output).context("Steam menu settings")?;
@@ -315,11 +365,19 @@ impl Drop for PassTiming {
 
 /// Report each conversion pass and its duration, including the final pass on drop.
 fn pass_logger(total: usize) -> impl FnMut(&'static str) {
+    pass_logger_with_progress(total, &|_| {})
+}
+
+fn pass_logger_with_progress(
+    total: usize,
+    progress: &dyn Fn(ImportProgress),
+) -> impl FnMut(&'static str) {
     let mut pass = 0;
     let mut timing = None;
     move |name| {
         drop(timing.take());
         pass += 1;
+        progress(ImportProgress::Cooking { stage: pass, total });
         eprintln!("\n[asset type {pass}/{total}] Cooking {name}");
         timing = Some(PassTiming {
             number: pass,

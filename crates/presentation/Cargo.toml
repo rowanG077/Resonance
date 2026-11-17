@@ -14,7 +14,7 @@ resonance-simulation-memory.workspace = true
 resonance-model-behavior.workspace = true
 resonance-playback.workspace = true
 resonance-audio-device.workspace = true
-bevy = { workspace = true, features = ["bevy_sprite_render"] }
+bevy = { workspace = true, features = ["bevy_ui_render"] }
 # Enable the native graphics backends; discovery uses wgpu directly.
 wgpu = { version = "=30.0.1", default-features = false, features = ["dx12", "metal", "vulkan"] }
 raw-window-handle.workspace = true

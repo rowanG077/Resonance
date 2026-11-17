@@ -1,6 +1,8 @@
 //! Shared Steam import codecs, asset publication and optional GameCube enhancements.
 pub mod augment;
 pub mod authoring;
+mod progress;
+pub use progress::ImportProgress;
 mod diagnostics;
 pub use battle_enemy_projectiles::inspect_enemy_projectiles;
 pub use diagnostics::{bind_fixture_motion, inspect_effect_templates};

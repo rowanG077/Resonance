@@ -31,11 +31,20 @@ you use separately.
 
 ## Import from Steam
 
-Close Resonance. In Steam, choose **Manage → Browse local files** to find
-the folder containing `TOS.exe` and `P12E`. Open a terminal in the extracted
-Resonance folder. Replace the example path with your Steam game folder.
+In Steam, choose **Manage → Browse local files** to find the folder
+containing `TOS.exe` and `P12E`. Launch Resonance from the extracted folder
+and select that Steam game folder. You can also select a
+[GameCube disc image](#optional-gamecube-augmentation). Choose **Begin your
+journey** to start the import.
 
-Run the first command once and the second whenever you want to play.
+Yggdrasil grows as the import progresses. **View import details** shows a
+spoiler warning before revealing file names. When the import finishes,
+choose **Play Resonance**. Later launches go straight to the game unless
+an update requires you to **Re-import assets**.
+
+To import from the command line instead, close Resonance and open a terminal
+in the extracted Resonance folder. Replace the example path with your Steam
+game folder. Run the first command once and the second whenever you want to play.
 
 ### Windows (PowerShell)
 
@@ -89,8 +98,8 @@ arrangements. Allow several minutes and about 3 GiB for the mod, plus up to
 Steam still supplies gameplay, scripts, languages, voices, sound effects,
 movie audio and music that has no GameCube equivalent.
 
-- **During the Steam import**, append `--gamecube "/path/to/Disc1.rvz"` to
-  the import command.
+- **During the Steam import**, select the disc image in setup or append
+  `--gamecube "/path/to/Disc1.rvz"` to the import command.
 - **After importing Steam**, close Resonance and run one of these commands
   from the same folder to install or refresh just the mod.
 

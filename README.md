@@ -81,22 +81,34 @@ without game files.
 cargo check --locked --profile release-fast --bin resonance --bin resonance-import --bin resonance-texture
 ```
 
-From the repository root, import once using your Steam folder, then start the game.
+From the repository root, start Resonance.
 
 ```sh
-cargo run --locked --profile release-fast --bin resonance-import -- steam "/path/to/Tales of Symphonia"
 cargo run --locked --profile release-fast --bin resonance
 ```
 
-The importer writes to `local/steam-assets` and `local/mods`. For subsequent
-launches, run only the last command.
+On first launch, select your Steam game folder. Yggdrasil grows as the
+import progresses. Choose **Play Resonance** when it finishes. Subsequent
+launches skip setup until an update requires a fresh import.
+
+You can also import or rebuild the library from the command line.
+
+```sh
+cargo run --locked --profile release-fast --bin resonance-import -- steam "/path/to/Tales of Symphonia"
+```
+
+The importer writes to `local/steam-assets` and `local/mods`. Set
+`RESONANCE_IMPORT_WORKERS` to a positive integer to limit parallel work.
+See the [setup notes](apps/resonance/assets/setup/README.md) to calibrate
+the progress estimate.
 
 ### Optional GameCube augmentation
 
 See the [installation guide](docs/installation.md#optional-gamecube-augmentation)
 for supported discs and disk space requirements.
 
-Append `--gamecube "/path/to/Disc1.rvz"` to the Steam import command.
+Choose a disc image during setup or append `--gamecube "/path/to/Disc1.rvz"`
+to the Steam import command.
 If you've already imported Steam, close the game and run
 
 ```sh
