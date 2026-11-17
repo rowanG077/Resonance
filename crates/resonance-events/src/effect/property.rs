@@ -30,36 +30,48 @@ pub(crate) enum Property {
 impl Property {
     fn decode(property: i32, value: i32) -> Result<Self, String> {
         let scaled = value as f32 / 100.;
-        Ok(match property {
-            120..=122 => Self::Position((property - 120) as usize, value as f32),
-            123..=124 => Self::Size((property - 123) as usize, value as f32),
-            125..=128 => Self::Color((property - 125) as usize, value as u8),
-            129..=131 => Self::Velocity((property - 129) as usize, scaled),
-            132..=134 => Self::Spin((property - 132) as usize, scaled),
-            135 => Self::Growth(scaled),
-            136 => Self::Speed(scaled),
-            137 => Self::NormalizeVelocity(value & 1 != 0),
-            138..=140 => Self::Velocity((property - 138) as usize, value as f32),
-            141..=143 => Self::Rotation((property - 141) as usize, scaled),
-            144 => Self::Orientation(if value & 1 == 0 {
+        use symphonia_constants::EffectProperty as Key;
+        let index = |first: Key| (property - i32::from(first)) as usize;
+        Ok(match Key::try_from(property) {
+            Ok(Key::PositionX | Key::PositionY | Key::PositionZ) => {
+                Self::Position(index(Key::PositionX), value as f32)
+            }
+            Ok(Key::Width | Key::Height) => Self::Size(index(Key::Width), value as f32),
+            Ok(Key::Red | Key::Green | Key::Blue | Key::Alpha) => {
+                Self::Color(index(Key::Red), value as u8)
+            }
+            Ok(Key::VelocityXPercent | Key::VelocityYPercent | Key::VelocityZPercent) => {
+                Self::Velocity(index(Key::VelocityXPercent), scaled)
+            }
+            Ok(Key::SpinX | Key::SpinY | Key::SpinZ) => Self::Spin(index(Key::SpinX), scaled),
+            Ok(Key::Growth) => Self::Growth(scaled),
+            Ok(Key::Speed) => Self::Speed(scaled),
+            Ok(Key::NormalizeVelocity) => Self::NormalizeVelocity(value & 1 != 0),
+            Ok(Key::VelocityX | Key::VelocityY | Key::VelocityZ) => {
+                Self::Velocity(index(Key::VelocityX), value as f32)
+            }
+            Ok(Key::RotationX | Key::RotationY | Key::RotationZ) => {
+                Self::Rotation(index(Key::RotationX), scaled)
+            }
+            Ok(Key::Orientation) => Self::Orientation(if value & 1 == 0 {
                 SpriteOrientation::World
             } else {
                 SpriteOrientation::Camera
             }),
-            145 => Self::Blend(if value & 3 == 3 {
+            Ok(Key::Blend) => Self::Blend(if value & 3 == 3 {
                 Some(Blend::Previous)
             } else {
                 Some(value.try_into()?)
             }),
-            146 if value == 8 => Self::ProportionalFade,
-            147 => Self::Anchor(match value {
+            Ok(Key::Fade) if value == 8 => Self::ProportionalFade,
+            Ok(Key::Anchor) => Self::Anchor(match value {
                 0 => VerticalAnchor::Center,
                 4 => VerticalAnchor::Bottom,
                 8 => VerticalAnchor::Top,
                 _ => return Err("unsupported particle quad layout".into()),
             }),
-            148 => Self::Fog(value & 1 != 0),
-            149 => Self::RotationOrder(match value {
+            Ok(Key::Fog) => Self::Fog(value & 1 != 0),
+            Ok(Key::RotationOrder) => Self::RotationOrder(match value {
                 0 => RotationOrder::Zyx,
                 1 => RotationOrder::Zxy,
                 2 => RotationOrder::Xyz,

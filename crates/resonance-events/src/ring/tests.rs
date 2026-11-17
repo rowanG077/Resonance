@@ -1,10 +1,50 @@
 use super::SorcerersRing as Ability;
 use super::*;
 use crate::{Actor, Animation, AnimationClip, EventRuntime, ModelResource, ResourceLibrary};
-use resonance_content::field::{FIELD_SERVICE_MOTION_RESOURCE_BASE, ServiceMotion};
+use resonance_content::field::ServiceMotion;
 use resonance_content::test_support::solid_box;
 use std::sync::Arc;
 use symphonia_script::{NativeCall, Program, scenario};
+
+#[path = "../../../game/tests/common/menu_fixture.rs"]
+mod source;
+
+fn data() -> Arc<resonance_content::session::SessionData> {
+    static SOURCE: std::sync::OnceLock<(
+        tempfile::TempDir,
+        Arc<resonance_content::session::SessionData>,
+    )> = std::sync::OnceLock::new();
+    SOURCE
+        .get_or_init(|| {
+            let (root, library) = source::library_with(|root| {
+                source::write(root, "models/field/bomb/model.jsonc", &serde_json::json!({"parts":[]}))?;
+                source::write(root, "models/field/leader/model.jsonc", &serde_json::json!({
+                    "character":source::character(1),"parts":[{"mesh":"models/field/leader/model.glb"}]
+                }))?;
+                source::write(root, "costumes/test-1/costume.jsonc", &serde_json::json!({
+                    "character":source::character(1),"field":"models/field/leader"
+                }))?;
+                let ring = resonance_content::items::Key::new("items/sorcerers-ring")?;
+                source::write(
+                    root,
+                    &ring.entry_path(),
+                    &serde_json::json!({"category":"key_item"}),
+                )?;
+                let mut bindings: std::collections::BTreeMap<_, _> = (1..=7)
+                    .map(|id| (id.to_string(), source::item(id)))
+                    .collect();
+                bindings.insert(ITEM.to_string(), ring);
+                source::write(root, "bindings/items.jsonc", &bindings)
+            })
+            .unwrap();
+            let data =
+                resonance_content::session::SessionData::load(&source::files(&library).unwrap())
+                    .unwrap();
+            (root, Arc::new(data))
+        })
+        .1
+        .clone()
+}
 
 fn field(ability: Ability, callback: Option<(u32, &str)>) -> EventRuntime {
     field_registry(
@@ -41,10 +81,49 @@ fn field_registry(ability: Ability, registry: &[(u32, u32, &str)]) -> EventRunti
         duration_ticks: 30,
         attachments: None,
     };
-    let mut resources = ResourceLibrary::default();
+    let data = data();
+    let namespace = data.namespace.as_ref().unwrap().clone();
+    let owner = namespace
+        .native_key::<resonance_content::characters::Entry>(1)
+        .unwrap();
+    let ring = namespace
+        .native_key::<resonance_content::items::Entry>(u32::from(ITEM))
+        .unwrap();
+    let mut resources = ResourceLibrary {
+        library: Some(namespace),
+        session_data: Some(data.clone()),
+        ..Default::default()
+    };
+    let models = resources
+        .namespace()
+        .unwrap()
+        .catalogue::<resonance_content::field::document::Model>()
+        .unwrap();
+    let leader_key =
+        resonance_content::field::document::ModelKey::new("models/field/leader").unwrap();
+    let leader = u32::try_from(models.resolve(&leader_key).unwrap()).unwrap();
+    let bomb = u32::try_from(
+        models
+            .resolve(
+                &resonance_content::field::document::ModelKey::new("models/field/bomb").unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(leader, 1, "fixture actor helpers use the leader model");
     resources.models.insert(
-        1,
+        leader,
         ModelResource {
+            key: Some(leader_key),
+            character: Some(owner.clone()),
+            service_motions: [(
+                ServiceMotion::CastRing,
+                Animation {
+                    source: crate::animation::AnimationSource::Resource,
+                    ..Animation::new(77, 9, 30, 0)
+                },
+            )]
+            .into(),
             clips: [
                 (crate::animation::slot::IDLE, clip()),
                 (crate::animation::slot::WALK, clip()),
@@ -54,14 +133,12 @@ fn field_registry(ability: Ability, registry: &[(u32, u32, &str)]) -> EventRunti
             ..Default::default()
         },
     );
-    resources.models.insert(
-        resonance_content::field::RING_BOMB_RESOURCE,
-        ModelResource::default(),
+    resources.models.insert(bomb, ModelResource::default());
+    resources.bindings.insert(
+        resonance_content::field::RING_BOMB_RESOURCE as i32,
+        (crate::ResourceKind::Model, bomb),
     );
-    resources.animations.insert(
-        FIELD_SERVICE_MOTION_RESOURCE_BASE + 1,
-        [(ServiceMotion::CastRing as u16, clip())].into(),
-    );
+    resources.animations.insert(77, [(9, clip())].into());
     let mut events = EventRuntime::new(
         Arc::new(Program::decode(&source).unwrap()),
         Arc::new(resources),
@@ -75,11 +152,12 @@ fn field_registry(ability: Ability, registry: &[(u32, u32, &str)]) -> EventRunti
     events.world.controlled_actor = 1;
     events.world.input_enabled = true;
     let mut actor = Actor::new(1, [0.; 3]);
+    actor.character = Some(owner);
+    actor.party_member = true;
     actor.animation = Some(Animation::new(1, crate::animation::slot::IDLE, 30, 0));
     events.world.insert_actor(1, actor);
-    let mut party =
-        crate::party::Party::new(&crate::party::tests::data(), Default::default()).unwrap();
-    party.items.insert(ITEM, 1);
+    let mut party = crate::party::Party::new(&data, Default::default()).unwrap();
+    party.items.insert(ring, 1);
     party.members[0].tp = 100;
     party.travel.sorcerers_ring = ability;
     party.travel.ring_timer = 2000;
@@ -134,7 +212,8 @@ fn enemy(position: [f32; 3]) -> Actor {
     actor
 }
 fn wall(events: &mut EventRuntime, front: f32) {
-    let mut actor = Actor::new(resonance_content::field::SCENERY_RESOURCE_BASE, [0.; 3]);
+    let mut actor = Actor::empty([0.; 3]);
+    actor.native_resource = Some(resonance_content::field::SCENERY_RESOURCE_BASE);
     actor.model_collision = Some(solid_box([-100., front - 1., 0.], [100., front, 300.]));
     events.world.insert_actor(3, actor);
 }
@@ -341,10 +420,8 @@ fn model_barriers_follow_live_transforms_and_the_ring_contact_mask() {
             .world
             .insert_actor(4, Actor::new(1, [-55., -150., 0.]));
         events.activate_ring(true).unwrap();
-        let mut prop = Actor::new(
-            resonance_content::field::SCENERY_RESOURCE_BASE,
-            [offset, -100., 0.],
-        );
+        let mut prop = Actor::empty([offset, -100., 0.]);
+        prop.native_resource = Some(resonance_content::field::SCENERY_RESOURCE_BASE);
         prop.face(90.);
         prop.scale_percent[1] = scale;
         prop.ring_contact_disabled = masked;
@@ -771,8 +848,7 @@ fn bubble_callback_can_keep_the_player_floating_before_release() {
         Ability::Bubble(BubblePhase::Release),
         Some((CALLBACK, &callback)),
     );
-    Arc::get_mut(&mut events.resources).unwrap().session_data =
-        Some(Arc::new(crate::party::tests::data()));
+    assert!(events.resources.session_data.is_some());
     events.activate_ring(true).unwrap();
     steps(&mut events, 200);
     assert!(!events.world.model_particles.is_empty());
@@ -841,13 +917,19 @@ fn bomb_callback_measures_the_placed_bomb_after_it_becomes_hidden() {
             .unwrap(),
         500
     );
-    assert!(
-        events
-            .world
-            .actors
-            .values()
-            .any(|a| a.resource == resonance_content::field::RING_BOMB_RESOURCE && !a.visible)
-    );
+    assert!(events.world.actors.values().any(|a| {
+        a.resource
+            == Some(
+                events
+                    .resources
+                    .resolve(
+                        resonance_content::field::RING_BOMB_RESOURCE as i32,
+                        crate::ResourceKind::Model,
+                    )
+                    .unwrap(),
+            )
+            && !a.visible
+    }));
     steps(&mut events, 100);
     assert_eq!(events.world.actors.len(), 2);
 }
