@@ -2,8 +2,9 @@
 mod controller;
 pub(crate) use controller::Controller;
 use serde::{Deserialize, Serialize};
+use symphonia_constants::{ItemId, SorcerersRingMode as Mode};
 
-pub const ITEM: u16 = 55;
+pub const ITEM: u16 = ItemId::SorcererSRing.raw();
 pub(crate) const SCRIPT_ACTOR: i32 = 99_992;
 
 pub(crate) const CALLBACK: u32 = u32::MAX;
@@ -39,53 +40,78 @@ pub enum ElectricOrbKind {
     Tethealla,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LightningColor {
-    Blue,
-    Yellow,
-    Red,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CallColor {
-    Pink,
-    White,
-    Blue,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BubblePhase {
-    Release,
-    Float,
-}
+pub use symphonia_constants::{
+    RingBubblePhase as BubblePhase, RingCallColor as CallColor,
+    RingLightningColor as LightningColor,
+};
 
 impl SorcerersRing {
-    const MODES: &[(Self, [u8; 2])] = &[
-        (Self::Disabled, [0, 0]),
-        (Self::Fire, [1, 0]),
-        (Self::Fire, [2, 0]),
-        (Self::Shrink, [3, 0]),
-        (Self::Mana, [4, 0]),
-        (Self::ElectricOrb(ElectricOrbKind::Sylvarant), [5, 0]),
-        (Self::Radar, [6, 0]),
-        (Self::Water, [7, 0]),
-        (Self::Wind, [8, 0]),
-        (Self::LongRangeFire, [9, 0]),
-        (Self::Sunlight, [10, 0]),
-        (Self::ElectricOrb(ElectricOrbKind::Tethealla), [11, 0]),
-        (Self::Bomb, [12, 0]),
-        (Self::Lightning(LightningColor::Blue), [13, 0]),
-        (Self::Lightning(LightningColor::Yellow), [13, 1]),
-        (Self::Lightning(LightningColor::Red), [13, 2]),
-        (Self::Ice, [14, 0]),
-        (Self::Earthquake, [15, 0]),
-        (Self::Darkness, [16, 0]),
-        (Self::Sound, [17, 0]),
-        (Self::AnimalCall(CallColor::Pink), [18, 0]),
-        (Self::AnimalCall(CallColor::White), [18, 1]),
-        (Self::AnimalCall(CallColor::Blue), [18, 2]),
-        (Self::Bubble(BubblePhase::Release), [19, 0]),
-        (Self::Bubble(BubblePhase::Float), [19, 1]),
+    const MODES: &[(Self, Mode, u8)] = &[
+        (Self::Disabled, Mode::Disabled, 0),
+        (Self::Fire, Mode::Fire, 0),
+        (Self::Fire, Mode::FireAlternate, 0),
+        (Self::Shrink, Mode::Shrink, 0),
+        (Self::Mana, Mode::Mana, 0),
+        (
+            Self::ElectricOrb(ElectricOrbKind::Sylvarant),
+            Mode::SylvarantElectricOrb,
+            0,
+        ),
+        (Self::Radar, Mode::Radar, 0),
+        (Self::Water, Mode::Water, 0),
+        (Self::Wind, Mode::Wind, 0),
+        (Self::LongRangeFire, Mode::LongRangeFire, 0),
+        (Self::Sunlight, Mode::Sunlight, 0),
+        (
+            Self::ElectricOrb(ElectricOrbKind::Tethealla),
+            Mode::TetheAllaElectricOrb,
+            0,
+        ),
+        (Self::Bomb, Mode::Bomb, 0),
+        (
+            Self::Lightning(LightningColor::Blue),
+            Mode::Lightning,
+            LightningColor::Blue.raw(),
+        ),
+        (
+            Self::Lightning(LightningColor::Yellow),
+            Mode::Lightning,
+            LightningColor::Yellow.raw(),
+        ),
+        (
+            Self::Lightning(LightningColor::Red),
+            Mode::Lightning,
+            LightningColor::Red.raw(),
+        ),
+        (Self::Ice, Mode::Ice, 0),
+        (Self::Earthquake, Mode::Earthquake, 0),
+        (Self::Darkness, Mode::Darkness, 0),
+        (Self::Sound, Mode::Sound, 0),
+        (
+            Self::AnimalCall(CallColor::Pink),
+            Mode::AnimalCall,
+            CallColor::Pink.raw(),
+        ),
+        (
+            Self::AnimalCall(CallColor::White),
+            Mode::AnimalCall,
+            CallColor::White.raw(),
+        ),
+        (
+            Self::AnimalCall(CallColor::Blue),
+            Mode::AnimalCall,
+            CallColor::Blue.raw(),
+        ),
+        (
+            Self::Bubble(BubblePhase::Release),
+            Mode::Bubble,
+            BubblePhase::Release.raw(),
+        ),
+        (
+            Self::Bubble(BubblePhase::Float),
+            Mode::Bubble,
+            BubblePhase::Float.raw(),
+        ),
     ];
 }
 impl TryFrom<[u8; 2]> for SorcerersRing {
@@ -93,8 +119,8 @@ impl TryFrom<[u8; 2]> for SorcerersRing {
     fn try_from(input: [u8; 2]) -> Result<Self, String> {
         Self::MODES
             .iter()
-            .find(|(_, wire)| *wire == input)
-            .map(|(ring, _)| *ring)
+            .find(|(_, mode, variant)| mode.raw() == i32::from(input[0]) && *variant == input[1])
+            .map(|(ring, _, _)| *ring)
             .ok_or_else(|| {
                 format!(
                     "invalid Sorcerer's Ring mode/variant {}/{}",
@@ -105,11 +131,11 @@ impl TryFrom<[u8; 2]> for SorcerersRing {
 }
 impl From<SorcerersRing> for [u8; 2] {
     fn from(ring: SorcerersRing) -> Self {
-        SorcerersRing::MODES
+        let &(_, mode, variant) = SorcerersRing::MODES
             .iter()
-            .find(|(kind, _)| *kind == ring)
-            .unwrap()
-            .1
+            .find(|(kind, _, _)| *kind == ring)
+            .unwrap();
+        [mode.raw() as u8, variant]
     }
 }
 
