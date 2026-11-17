@@ -1,6 +1,7 @@
 //! Ambient actor decisions. Scripted destinations take priority over wandering.
 use crate::Actor;
 use serde::{Deserialize, Serialize};
+use symphonia_constants::ActorBehavior;
 
 mod enemy;
 
@@ -29,15 +30,15 @@ impl Behavior {
 
     pub fn code(self) -> u8 {
         match self {
-            Self::Stationary | Self::Enemy(_) => 0,
-            Self::Wander => 1,
-            Self::WanderNearHome => 2,
-            Self::FollowPath => 3,
-            Self::WatchPlayer => 4,
-            Self::ApproachPlayer => 5,
-            Self::Player => 10,
-            Self::RandomPath => 11,
-            Self::ChasePlayer => 12,
+            Self::Stationary | Self::Enemy(_) => ActorBehavior::Stationary.raw(),
+            Self::Wander => ActorBehavior::Wander.raw(),
+            Self::WanderNearHome => ActorBehavior::WanderNearHome.raw(),
+            Self::FollowPath => ActorBehavior::FollowPath.raw(),
+            Self::WatchPlayer => ActorBehavior::WatchPlayer.raw(),
+            Self::ApproachPlayer => ActorBehavior::ApproachPlayer.raw(),
+            Self::Player => ActorBehavior::Player.raw(),
+            Self::RandomPath => ActorBehavior::RandomPath.raw(),
+            Self::ChasePlayer => ActorBehavior::ChasePlayer.raw(),
             Self::AnchoredToPlayer => resonance_content::field::ANCHORED_PLAYER_BEHAVIOR,
             Self::ScriptOnly(code) => code,
         }
@@ -45,17 +46,17 @@ impl Behavior {
 }
 impl From<u8> for Behavior {
     fn from(value: u8) -> Self {
-        match value {
-            0 => Self::Stationary,
-            1 => Self::Wander,
-            2 => Self::WanderNearHome,
-            3 => Self::FollowPath,
-            11 => Self::RandomPath,
-            4 => Self::WatchPlayer,
-            5 => Self::ApproachPlayer,
-            10 => Self::Player,
-            12 => Self::ChasePlayer,
-            resonance_content::field::ANCHORED_PLAYER_BEHAVIOR => Self::AnchoredToPlayer,
+        match ActorBehavior::try_from(value) {
+            Ok(ActorBehavior::Stationary) => Self::Stationary,
+            Ok(ActorBehavior::Wander) => Self::Wander,
+            Ok(ActorBehavior::WanderNearHome) => Self::WanderNearHome,
+            Ok(ActorBehavior::FollowPath) => Self::FollowPath,
+            Ok(ActorBehavior::RandomPath) => Self::RandomPath,
+            Ok(ActorBehavior::WatchPlayer) => Self::WatchPlayer,
+            Ok(ActorBehavior::ApproachPlayer) => Self::ApproachPlayer,
+            Ok(ActorBehavior::Player) => Self::Player,
+            Ok(ActorBehavior::ChasePlayer) => Self::ChasePlayer,
+            Ok(ActorBehavior::AnchoredToPlayer) => Self::AnchoredToPlayer,
             _ => Self::ScriptOnly(value),
         }
     }

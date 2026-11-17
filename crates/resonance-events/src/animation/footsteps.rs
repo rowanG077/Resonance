@@ -113,7 +113,7 @@ impl EventRuntime {
             }
             let Some(node) = self
                 .resources
-                .model(actor.model_resource())
+                .actor_model(actor)
                 .and_then(|model| model.names.iter().position(|name| name == joint))
             else {
                 continue;

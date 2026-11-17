@@ -10,7 +10,7 @@ pub use shake::Shake;
 
 /// Script-addressable camera target, present for the lifetime of a field.
 pub const ANCHOR_ACTOR: i32 = 90_020;
-pub const ANCHOR_RESOURCE: u32 = 24;
+pub const TEMPLATE_COUNT: usize = 8;
 
 /// Exponential-squared perspective fog (GX type 5).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -53,7 +53,7 @@ pub fn anchor() -> Actor {
             0.,
             position,
         )),
-        ..Actor::new(ANCHOR_RESOURCE, position)
+        ..Actor::empty(position)
     }
 }
 
@@ -75,7 +75,7 @@ pub struct CameraSettings {
     pub target_rate: f32,
 }
 impl CameraSettings {
-    pub fn entry(self, actor: i32) -> Result<EntryCamera, String> {
+    pub fn validate(&self) -> Result<(), String> {
         if !self.fixed_position.iter().all(|v| v.is_finite())
             || self
                 .fog
@@ -100,6 +100,11 @@ impl CameraSettings {
         {
             return Err("invalid saved camera settings".into());
         }
+        Ok(())
+    }
+
+    pub fn entry(self, actor: i32) -> Result<EntryCamera, String> {
+        self.validate()?;
         Ok(EntryCamera {
             camera: FieldCamera {
                 fog: self.fog,
@@ -178,6 +183,8 @@ impl EntryCamera {
                 angles: [322., 0., 42.],
                 distance: 1890.,
                 offset: [0., 0., 87.],
+                position_bounds: [[-10000., 10000.]; 3],
+                target_bounds: [[-10000., 10000.]; 3],
                 ..Default::default()
             },
             position_rate: 8.,
@@ -196,7 +203,7 @@ pub struct CameraRig {
     /// field's view live. This transient handoff is not part of a saved game.
     pub entry: Option<EntryCamera>,
     pub selected: usize,
-    pub cameras: [FieldCamera; 4],
+    pub cameras: [FieldCamera; TEMPLATE_COUNT],
     pub position: [f32; 3],
     pub target: [f32; 3],
     pub up: [f32; 3],
@@ -575,6 +582,8 @@ mod tests {
         let actor = 2;
         let mut actors = [(actor, Actor::new(2, [1000., 2000., 300.]))].into();
         let mut rig = CameraRig::following(actor);
+        assert_eq!(rig.cameras.len(), 8);
+        assert!(anchor().resource.is_none());
         for slot in 0..rig.cameras.len() {
             rig.selected = slot;
             rig.snap_follow_view(&actors);

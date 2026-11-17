@@ -1,7 +1,10 @@
 //! Camera channels used by prepared battle events, in battle world coordinates.
 use super::motion::Tween;
+use symphonia_constants::BattleCameraCommand;
 
 const LOOK_DISTANCE: f32 = 500.;
+// Battle cameras use a slightly different scale than rounded PI / 180.
+const DEGREES_TO_RADIANS: f32 = f32::from_bits(0x3c8e_fa33);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
@@ -13,16 +16,16 @@ pub struct Frame {
 #[derive(Debug, Clone)]
 pub struct Camera {
     eye: Tween<3>,
-    vertical: Tween<1>,
-    heading: Tween<1>,
+    vertical: Angle,
+    heading: Angle,
     frame: Frame,
 }
 
 enum Command {
-    Place([f32; 3]),
+    Place([f32; 3], f32, f32),
     Move([f32; 3], i32),
-    Vertical(f32, i32),
-    Heading(f32, i32),
+    Vertical(f32, i32, bool),
+    Heading(f32, i32, bool),
     Lens(f32),
 }
 
@@ -31,22 +34,67 @@ impl TryFrom<[i32; 7]> for Command {
 
     fn try_from(arguments: [i32; 7]) -> Result<Self, String> {
         let timed = |value, counts: &[i32]| counts.iter().any(|count| value == (i32::MIN | *count));
-        Ok(match arguments {
-            [2, x, y, z, 0, 0, 0] => Self::Place([x as f32, y as f32, z as f32]),
-            [3, x, y, z, timing, 0, 0] if timed(timing, &[40, 60, 120]) => {
-                Self::Move([x as f32, y as f32, z as f32], timing)
-            }
-            [5, angle, timing, 0, 0, 0, 0] if timed(timing, &[1, 60]) => {
-                Self::Vertical(angle as f32, timing)
-            }
-            [7, angle, timing, 0, 0, 0, 0] if timed(timing, &[1, 60]) => {
-                Self::Heading(angle as f32, timing)
-            }
-            [10, lens, timing, 0, 0, 0, 0] if timed(timing, &[1]) && (1..1800).contains(&lens) => {
-                Self::Lens(lens as f32 / 10.)
-            }
-            _ => return Err(format!("unsupported battle camera command {arguments:?}")),
-        })
+        use BattleCameraCommand::*;
+        Ok(
+            match (BattleCameraCommand::try_from(arguments[0]), arguments) {
+                (Ok(SetPose), [_, x, y, z, pitch, heading, _]) => {
+                    Self::Place([x as f32, y as f32, z as f32], pitch as f32, heading as f32)
+                }
+                (Ok(MoveTo), [_, x, y, z, timing, 0, 0]) if timed(timing, &[40, 60, 120]) => {
+                    Self::Move([x as f32, y as f32, z as f32], timing)
+                }
+                (Ok(command @ (PitchTo | PitchBy)), [_, angle, timing, ..]) => {
+                    Self::Vertical(angle as f32, timing, command == PitchBy)
+                }
+                (Ok(command @ (HeadingTo | HeadingBy)), [_, angle, timing, ..]) => {
+                    Self::Heading(angle as f32, timing, command == HeadingBy)
+                }
+                (Ok(SetFovTenths), [_, lens, ..]) if (1..1800).contains(&lens) => {
+                    Self::Lens(lens as f32 * 0.1)
+                }
+                _ => return Err(format!("unsupported battle camera command {arguments:?}")),
+            },
+        )
+    }
+}
+
+/// The original battle camera fixes its angular speed when a command arrives.
+/// Targets are ordinary, unwrapped angles, and another command may replace an
+/// active target using the current angle as its relative origin.
+#[derive(Debug, Clone)]
+struct Angle {
+    value: f32,
+    target: f32,
+    speed: f32,
+}
+
+impl Angle {
+    fn new(value: f32) -> Self {
+        Self {
+            value,
+            target: value,
+            speed: 1.,
+        }
+    }
+
+    fn request(&mut self, angle: f32, timing: i32, relative: bool) {
+        self.target = if relative { self.value + angle } else { angle };
+        self.speed = if timing < 0 {
+            (self.value - self.target).abs() / (timing as u32 & 0x7fff_ffff) as f32
+        } else {
+            timing as f32 * 0.01
+        };
+    }
+
+    fn step(&mut self) {
+        if (self.value - self.target).abs() <= self.speed {
+            self.value = self.target;
+            self.speed = 0.;
+        } else if self.target > self.value {
+            self.value += self.speed;
+        } else {
+            self.value -= self.speed;
+        }
     }
 }
 
@@ -60,8 +108,8 @@ impl Camera {
         }
         Ok(Self {
             eye: Tween::new([0.; 3]),
-            vertical: Tween::new([0.]),
-            heading: Tween::new([0.]),
+            vertical: Angle::new(0.),
+            heading: Angle::new(0.),
             frame: Frame {
                 eye: [0.; 3],
                 target: [0., 0., LOOK_DISTANCE],
@@ -76,16 +124,19 @@ impl Camera {
 
     pub(crate) fn command(&mut self, arguments: [i32; 7]) -> Result<(), String> {
         match Command::try_from(arguments)? {
-            Command::Place(eye) => {
-                if !self.eye.settled() {
-                    return Err("battle camera eye is still moving".into());
-                }
+            Command::Place(eye, pitch, heading) => {
                 self.eye = Tween::new(eye);
+                self.vertical = Angle::new(pitch);
+                self.heading = Angle::new(heading);
             }
             Command::Move(eye, timing) => request(&mut self.eye, eye, timing)?,
-            Command::Vertical(angle, timing) => request(&mut self.vertical, [angle], timing)?,
-            Command::Heading(angle, timing) => request(&mut self.heading, [angle], timing)?,
-            // The selected one-update lens takes effect before the next pose visit.
+            Command::Vertical(angle, timing, relative) => {
+                self.vertical.request(angle, timing, relative);
+            }
+            Command::Heading(angle, timing, relative) => {
+                self.heading.request(angle, timing, relative);
+            }
+            // Lens changes take effect immediately.
             Command::Lens(lens) => self.frame.vertical_fov_degrees = lens,
         }
         Ok(())
@@ -96,8 +147,8 @@ impl Camera {
         self.vertical.step();
         self.heading.step();
         let eye = self.eye.value.map(|value| value as f32);
-        let vertical = self.vertical.value[0].to_radians();
-        let heading = self.heading.value[0].to_radians();
+        let vertical = f64::from(self.vertical.value * DEGREES_TO_RADIANS);
+        let heading = f64::from(self.heading.value * DEGREES_TO_RADIANS);
         // Horizontal aim is independent of vertical aim, rather than spherical pitch.
         let direction = [heading.sin(), vertical.sin(), heading.cos()];
         self.frame.eye = eye;
@@ -151,11 +202,18 @@ mod tests {
         assert_eq!(camera.frame().eye, [0., 390., -1022.]);
         assert!((camera.frame().target[1] - 277.52448).abs() < 0.001);
         assert!(camera.command([4, 0, 0, 0, one, 0, 0]).is_err());
-        assert!(
-            camera
-                .command([10, 270, i32::MIN | 60, 0, 0, 0, 0])
-                .is_err()
-        );
+        camera
+            .command([10, 270, i32::MIN | 60, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(camera.frame().vertical_fov_degrees, 27.);
+        camera
+            .command([3, 100, 200, 300, i32::MIN | 120, 0, 0])
+            .unwrap();
+        camera.command([2, 0, 0, 0, 10, 360, 0]).unwrap();
+        camera.command([6, 10, 1000, 0, 0, 0, 0]).unwrap();
+        camera.command([8, -10, 1000, 0, 0, 0, 0]).unwrap();
+        camera.step();
+        assert_eq!((camera.vertical.value, camera.heading.value), (20., 350.));
         let mut fade = crate::battle_event::Fade::default();
         fade.command([2, 1, 50, 0, 0, 0, 0]).unwrap();
         for _ in 0..5 {

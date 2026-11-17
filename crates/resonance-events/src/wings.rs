@@ -5,6 +5,7 @@ use resonance_content::{
     animation::{Matrix, multiply, transform_point},
     field::COLETTE_WINGS_RESOURCE,
 };
+use symphonia_constants::CharacterId;
 
 pub(crate) const AUTOMATIC_WINGS: i32 = 90021;
 const ECHO_INTERVAL: u32 = 8;
@@ -190,7 +191,8 @@ impl GameWorld {
                 });
             }
         }
-        let parent = self.actors.get(&2).map(|a| a.instance);
+        let colette = i32::from(CharacterId::Colette);
+        let parent = self.actors.get(&colette).map(|a| a.instance);
         if let Some((instance, owner)) = self.automatic_wings {
             let current = self
                 .actors
@@ -207,26 +209,25 @@ impl GameWorld {
             && let Some(parent) = parent
             && !self.actors.contains_key(&AUTOMATIC_WINGS)
         {
+            let resource = resources
+                .resolve(COLETTE_WINGS_RESOURCE as i32, crate::ResourceKind::Model)
+                .map_err(anyhow::Error::msg)?;
             let model = resources
-                .model(COLETTE_WINGS_RESOURCE)
+                .model(resource)
                 .context("Colette flight wings are not cooked")?;
             let clip = model
                 .clips
                 .get(&slot::IDLE)
                 .context("Colette wing motion is missing")?;
-            let mut actor = Actor::new(COLETTE_WINGS_RESOURCE, [0.; 3]);
+            let mut actor = Actor::new(resource, [0.; 3]);
             actor.set_wings(WingStyle::Layered);
             actor.tilt = Wings::FLIGHT_TILT;
             actor.attachment = Some(Attachment {
-                actor: 2,
+                actor: colette,
                 bone: Wings::ATTACHMENT_BONE.into(),
             });
-            let mut animation = Animation::new(
-                COLETTE_WINGS_RESOURCE,
-                slot::IDLE,
-                clip.duration_ticks,
-                self.tick,
-            );
+            let mut animation =
+                Animation::new(resource, slot::IDLE, clip.duration_ticks, self.tick);
             // Flight wings advance at 0.2% of the normal animation speed.
             animation.rate = Wings::FLIGHT_RATE;
             actor.animation = Some(animation);
@@ -282,7 +283,7 @@ impl GameWorld {
                 continue;
             }
             let model = resources
-                .model(actor.model_resource())
+                .actor_model(actor)
                 .context("wing model is missing")?;
             let points: Result<Vec<_>> = model
                 .names

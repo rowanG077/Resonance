@@ -1,117 +1,212 @@
 use crate::CameraTrack;
 use resonance_content::camera_motion::CameraMotion;
+use symphonia_constants::CameraTrackCommand;
 
 impl CameraTrack {
     pub fn new(resource: u32, tick: u32) -> Self {
         Self {
             resource,
             start_tick: tick,
-            start_frame: 0.,
+            frame: 0.,
+            sampled_frames: [0.; 2],
             rate: 0.5,
             playing: true,
-            repeat: false,
+            repeat: 0,
             completed: false,
             target_actor: 0,
             target_offset: [0.; 3],
         }
     }
 
-    fn elapsed(&self, tick: u32) -> f32 {
-        self.start_frame
-            + if self.playing {
-                tick.saturating_sub(self.start_tick) as f32 * self.rate
-            } else {
-                0.
-            }
+    pub fn finished(&self) -> bool {
+        self.completed
     }
 
-    pub fn finished(&self, tick: u32, duration: f32) -> bool {
-        self.completed || self.elapsed(tick) > duration
+    pub fn frame(&self) -> f32 {
+        self.frame
     }
 
-    pub fn frame(&self, tick: u32, duration: f32) -> f32 {
-        let frame = self.elapsed(tick);
-        if duration > 0. && (frame < 0. || self.repeat && frame > duration) {
-            let wrapped = frame.rem_euclid(duration);
-            if wrapped == 0. && frame > 0. {
-                duration
-            } else {
-                wrapped
-            }
+    pub(crate) fn seek(&mut self, frame: f32) {
+        self.frame = frame;
+    }
+
+    /// Scale the offset in double precision and round to f32 only after
+    /// clamping the frame to the track duration.
+    pub(crate) fn map_position(&mut self, position: i32, start: i32, end: i32, duration: f32) {
+        let duration = f64::from(duration);
+        let step = duration / (f64::from(end) - f64::from(start));
+        let frame = (f64::from(position) - f64::from(start)) * step;
+        self.seek(if frame.is_nan() {
+            f32::NAN
         } else {
-            frame.clamp(0., duration)
-        }
+            frame.clamp(0., duration) as f32
+        });
     }
 
-    pub(crate) fn seek(&mut self, frame: f32, tick: u32) {
-        self.start_frame = frame;
-        self.start_tick = tick;
-    }
-
-    pub(crate) fn retime(&mut self, tick: u32, duration: f32) -> f32 {
-        let frame = self.frame(tick, duration);
-        self.completed = self.finished(tick, duration);
-        if !self.repeat && self.elapsed(tick) > duration {
-            self.playing = false;
+    /// Advance once after publishing the sampled camera pose. Each update
+    /// uses single precision and wraps at most once in either direction.
+    pub(crate) fn advance(&mut self, duration: f32) {
+        if !self.playing {
+            return;
         }
-        self.seek(frame, tick);
-        frame
+        self.frame += self.rate;
+        if self.frame < 0. {
+            self.frame += duration;
+        }
+        if self.frame > duration {
+            self.completed = true;
+            if self.repeat == 0 {
+                self.playing = false;
+                self.frame = duration;
+            } else {
+                self.frame -= duration;
+            }
+        }
     }
 
     pub(crate) fn configure(
         &mut self,
         operation: i32,
         value: i32,
-        tick: u32,
         duration: f32,
     ) -> Result<i32, String> {
-        let frame = self.retime(tick, duration);
-        Ok(match operation {
-            0 => {
+        Ok(match CameraTrackCommand::try_from(operation) {
+            Ok(CameraTrackCommand::Resume) => {
                 self.playing = true;
                 0
             }
-            1 | 2 => {
+            Ok(CameraTrackCommand::Pause | CameraTrackCommand::Rewind) => {
                 self.playing = false;
-                if operation == 2 {
-                    self.seek(0., tick);
+                if operation == CameraTrackCommand::Rewind.raw() {
+                    self.seek(0.);
                 }
                 0
             }
-            3 => {
-                self.seek((value as f32).clamp(0., duration), tick);
+            Ok(CameraTrackCommand::SeekFrame) => {
+                self.seek(value as f32);
                 0
             }
-            4 => {
+            Ok(CameraTrackCommand::SetRatePercent) => {
                 self.rate = value as f32 / 200.;
                 0
             }
-            5 => {
-                self.repeat = value != 0;
+            Ok(CameraTrackCommand::SetRepeat) => {
+                self.repeat = value as u8;
                 0
             }
-            6 => frame as i32,
-            7 => duration as i32,
-            8 => self.rate as i32,
-            9 => i32::from(self.repeat),
-            10 => i32::from(self.completed),
-            11 => {
+            // Gekko fctiwz returns MIN for an unordered mapped frame.
+            Ok(CameraTrackCommand::ReadFrame) => {
+                if self.frame.is_nan() {
+                    i32::MIN
+                } else {
+                    self.frame as i32
+                }
+            }
+            Ok(CameraTrackCommand::ReadDuration) => duration as i32,
+            Ok(CameraTrackCommand::ReadFrameStep) => self.rate as i32,
+            Ok(CameraTrackCommand::ReadRepeat) => i32::from(self.repeat),
+            Ok(CameraTrackCommand::ReadCompleted) => i32::from(self.completed),
+            Ok(CameraTrackCommand::SetTargetActor) => {
                 self.target_actor = value;
                 value
             }
-            12..=14 => {
-                self.target_offset[(operation - 12) as usize] = value as f32;
-                value
+            Ok(
+                CameraTrackCommand::SetTargetOffsetX
+                | CameraTrackCommand::SetTargetOffsetY
+                | CameraTrackCommand::SetTargetOffsetZ,
+            ) => {
+                self.target_offset
+                    [(operation - i32::from(CameraTrackCommand::SetTargetOffsetX)) as usize] =
+                    value as f32;
+                self.target_offset
+                    [(operation - i32::from(CameraTrackCommand::SetTargetOffsetX)) as usize]
+                    as i32
             }
-            _ => return Err("unknown camera track operation".into()),
+            _ => 0,
         })
     }
 
-    pub fn sample(
-        &self,
-        tick: u32,
+    pub fn sample(&self, motion: &CameraMotion) -> anyhow::Result<resonance_content::CameraKey> {
+        motion.sample(self.frame)
+    }
+
+    pub(crate) fn visit(
+        &mut self,
         motion: &CameraMotion,
     ) -> anyhow::Result<resonance_content::CameraKey> {
-        motion.sample(self.frame(tick, motion.duration_frames()))
+        let key = self.sample(motion)?;
+        self.sampled_frames = [self.sampled_frames[1], self.frame];
+        Ok(key)
+    }
+
+    /// The title presents the preceding camera visit, including real seeks
+    /// and rate changes, rather than reconstructing it from elapsed time.
+    pub fn sample_previous(
+        &self,
+        motion: &CameraMotion,
+    ) -> anyhow::Result<resonance_content::CameraKey> {
+        motion.sample(self.sampled_frames[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_advancement_keeps_single_precision_wrap_and_completion_semantics() {
+        for (frame, duration, rate, repeat, playing, updates, bits, completed, active) in [
+            (0., 100., 0.005, 0, true, 10000, 0x42480183, false, true),
+            (20., 20., 0.5, 0, true, 1, 0x41a00000, true, false),
+            (20., 20., 0.5, 2, true, 1, 0x3f000000, true, true),
+            (0., 20., -50., 0, true, 1, 0xc1f00000, false, true),
+            (0., 20., 50., 1, true, 1, 0x41f00000, true, true),
+            (90., 20., 0.5, 0, false, 1, 0x42b40000, false, false),
+        ] {
+            let mut track = CameraTrack {
+                frame,
+                rate,
+                repeat,
+                playing,
+                ..CameraTrack::new(22, 0)
+            };
+            for _ in 0..updates {
+                track.advance(duration);
+            }
+            assert_eq!(track.frame().to_bits(), bits);
+            assert_eq!((track.finished(), track.playing), (completed, active));
+        }
+        let mut track = CameraTrack::new(22, 0);
+        track.configure(1, 0, 20.).unwrap();
+        track.configure(3, 90, 20.).unwrap();
+        assert_eq!(track.frame(), 90., "paused seeks remain raw");
+        track.configure(5, 257, 20.).unwrap();
+        assert_eq!(track.configure(9, 0, 20.).unwrap(), 1);
+        assert_eq!(track.configure(99, 0, 20.).unwrap(), 0);
+        track.map_position(5, 5, 5, 20.);
+        assert!(track.frame().is_nan());
+        assert_eq!(track.configure(6, 0, 20.).unwrap(), i32::MIN);
+    }
+
+    #[test]
+    fn title_history_uses_actual_camera_visits_across_native_seeks() {
+        let motion = CameraMotion::from_keys(&[
+            resonance_content::CameraKey::looking_at(0., [0.; 3], [0., 10., 0.]),
+            resonance_content::CameraKey::looking_at(20., [40., 0., 0.], [0., 10., 0.]),
+        ])
+        .unwrap();
+        let mut track = CameraTrack::new(22, 0);
+        for expected in [0., 0.5, 1.] {
+            assert_eq!(track.visit(&motion).unwrap().time, expected);
+            track.advance(20.);
+        }
+        assert_eq!(track.sample_previous(&motion).unwrap().time, 0.5);
+        track.configure(3, 15, 20.).unwrap();
+        track.configure(4, -100, 20.).unwrap();
+        assert_eq!(track.visit(&motion).unwrap().time, 15.);
+        track.advance(20.);
+        assert_eq!(track.sample_previous(&motion).unwrap().time, 1.);
+        assert_eq!(track.visit(&motion).unwrap().time, 14.5);
+        assert_eq!(track.sample_previous(&motion).unwrap().time, 15.);
     }
 }
