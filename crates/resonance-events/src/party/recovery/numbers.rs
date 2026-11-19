@@ -39,10 +39,10 @@ where
     <[Number<T>; N]>::deserialize(deserializer).map(|values| values.map(|value| value.0))
 }
 
-pub(in super::super) fn counts<'de, D: Deserializer<'de>, T: Integer>(
+pub(in super::super) fn counts<'de, D: Deserializer<'de>, T: Integer, K: Ord + Deserialize<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<u16, T>, D::Error> {
-    BTreeMap::<u16, Number<T>>::deserialize(deserializer).map(|values| {
+) -> Result<BTreeMap<K, T>, D::Error> {
+    BTreeMap::<K, Number<T>>::deserialize(deserializer).map(|values| {
         values
             .into_iter()
             .map(|(id, value)| (id, value.0))

@@ -1,5 +1,5 @@
-use super::Member;
-use resonance_content::menu_data::{Element, ExStat, ExStatBonus, MenuData, TpDiscount};
+use super::{ItemKey, Member};
+use resonance_content::menu_data::{Element, ExStat, ExStatBonus, MenuData, MenuItems, TpDiscount};
 
 pub(super) fn recover(current: &mut u16, maximum: u16, percent: u16) -> bool {
     let previous = *current;
@@ -59,21 +59,25 @@ impl Member {
     }
 
     pub fn equipment_traits(&self, data: &MenuData) -> EquipmentTraits {
-        let properties = |slot: usize| &data.items[usize::from(self.equipment[slot])].properties;
+        let properties = |slot: usize| {
+            self.equipment[slot]
+                .as_ref()
+                .map(|key| &data.items[key].properties)
+        };
         let mut traits = EquipmentTraits {
             attack_element: [0, 4, 3]
                 .into_iter()
-                .filter_map(|slot| properties(slot).attack_element)
+                .filter_map(|slot| properties(slot)?.attack_element)
                 .next_back(),
             resistance: [0; 8],
             neutral_resistance: 0,
             critical_chance_bonus: 0,
         };
         for slot in 0..6 {
-            if self.equipment[slot] != 0 {
-                traits.neutral_resistance += i16::from(properties(slot).neutral_resistance);
-                traits.critical_chance_bonus += u16::from(properties(slot).critical_chance_bonus);
-                for (&element, &value) in &properties(slot).resistance {
+            if let Some(properties) = properties(slot) {
+                traits.neutral_resistance += i16::from(properties.neutral_resistance);
+                traits.critical_chance_bonus += u16::from(properties.critical_chance_bonus);
+                for (&element, &value) in &properties.resistance {
                     traits.resistance[element as usize] += i16::from(value);
                 }
             }
@@ -81,18 +85,15 @@ impl Member {
         traits.critical_chance_bonus = traits.critical_chance_bonus.min(100);
         traits
     }
-    pub fn equipment_captions<'a>(&self, data: &'a MenuData) -> anyhow::Result<Vec<&'a str>> {
+    pub fn equipment_captions<'a>(
+        &self,
+        data: &'a MenuData,
+    ) -> anyhow::Result<Vec<&'a resonance_content::items::DescriptionKey>> {
         use anyhow::Context;
         let captions: Vec<_> = [0, 1, 2, 5, 3, 4]
             .into_iter()
-            .filter(|&slot| self.equipment[slot] != 0)
-            .flat_map(|slot| {
-                data.items[usize::from(self.equipment[slot])]
-                    .properties
-                    .descriptions
-                    .iter()
-                    .map(String::as_str)
-            })
+            .filter_map(|slot| self.equipment[slot].as_ref())
+            .flat_map(|key| data.items[key].properties.descriptions.iter())
             .collect();
         let suppressed = captions
             .iter()
@@ -117,74 +118,55 @@ impl Member {
     pub fn tp_discount(&self, data: &MenuData) -> TpDiscount {
         self.equipment
             .iter()
-            .filter(|&&id| id != 0)
-            .map(|&id| data.items[usize::from(id)].properties.tp_discount)
+            .flatten()
+            .map(|key| data.items[key].properties.tp_discount)
             .max()
             .unwrap_or_default()
     }
 
-    pub fn preview_equipment(&self, data: &MenuData, slot: usize, id: u16) -> Stats {
+    pub fn with_equipment(&self, slot: usize, id: Option<&ItemKey>) -> Self {
         let mut preview = self.clone();
-        preview.equipment[slot] = id;
-        preview.stats(data)
+        preview.equipment[slot] = id.cloned();
+        preview
     }
     pub fn maximum_vitals(&self) -> [u16; 2] {
-        self.vitals_with_rules(
-            self.rules.as_ref().map(|r| r.data.as_ref()),
-            self.rules.as_ref().map_or(0, |r| r.character),
-        )
+        self.vitals_with_rules(self.rules.as_deref())
     }
-    pub(super) fn vitals_with_rules(&self, data: Option<&MenuData>, character: usize) -> [u16; 2] {
+    pub(super) fn vitals_with_rules(&self, data: Option<&MenuData>) -> [u16; 2] {
         self.vitals_with_parts(
-            data.map(|data| data.items.as_slice()),
+            data.map(|data| &data.items),
             data.map(|data| &data.ex_skills),
-            character,
         )
     }
-
-    /// Slot previews need only equipment and EX rules, without a live session.
     pub fn maximum_vitals_for(
         &self,
-        items: &[resonance_content::menu_data::Item],
+        items: &MenuItems,
         ex: &resonance_content::menu_data::ExSkillData,
-        character: usize,
     ) -> anyhow::Result<[u16; 2]> {
-        anyhow::ensure!(character < ex.characters.len(), "invalid preview character");
         anyhow::ensure!(
             self.equipment
                 .iter()
-                .all(|&id| usize::from(id) < items.len()),
-            "invalid saved equipment for character {character}"
+                .flatten()
+                .all(|key| items.contains_key(key)),
+            "invalid saved equipment for {}",
+            self.character
         );
-        anyhow::ensure!(
-            self.ex_skills
-                .into_iter()
-                .filter(|&id| id != 0)
-                .chain(
-                    ex.characters[character]
-                        .equipped_compounds(&self.ex_skills)
-                        .map(|(_, recipe)| recipe.skill)
-                )
-                .all(|id| ex.skills.contains_key(&id)),
-            "missing saved EX skill definition for character {character}"
-        );
-        Ok(self.vitals_with_parts(Some(items), Some(ex), character))
+        self.validate_ex(Some(ex))?;
+        Ok(self.vitals_with_parts(Some(items), Some(ex)))
     }
-
     fn vitals_with_parts(
         &self,
-        items: Option<&[resonance_content::menu_data::Item]>,
+        items: Option<&MenuItems>,
         ex: Option<&resonance_content::menu_data::ExSkillData>,
-        character: usize,
     ) -> [u16; 2] {
         let mut vitals = [self.base_stats[0].min(9999), self.base_stats[1].min(999)];
         let gear = items.into_iter().flat_map(|items| {
             self.equipment
                 .iter()
-                .filter(|&&id| id != 0)
-                .flat_map(move |&id| &items[usize::from(id)].properties.stat_bonuses)
+                .flatten()
+                .flat_map(move |key| &items[key].properties.stat_bonuses)
         });
-        for bonus in gear.chain(self.ex_bonuses(ex, character)) {
+        for bonus in gear.chain(self.ex_bonuses(ex)) {
             let index = match bonus.stat {
                 ExStat::MaxHp => 0,
                 ExStat::MaxTp => 1,
@@ -197,14 +179,8 @@ impl Member {
         vitals
     }
     pub fn stats(&self, data: &MenuData) -> Stats {
-        self.stats_for(data, self.rules.as_ref().map_or(0, |r| r.character))
-    }
-
-    /// Derive statistics with an explicit zero-based roster identity. Battle
-    /// preparation can use the loaded rules without rebinding saved members.
-    pub fn stats_for(&self, data: &MenuData, character: usize) -> Stats {
         let [_, _, strength, defense, intelligence, evasion, accuracy] = self.base_stats;
-        let [hp, tp] = self.vitals_with_rules(Some(data), character);
+        let [hp, tp] = self.vitals_with_rules(Some(data));
         let mut stats = Stats {
             hp,
             tp,
@@ -247,7 +223,7 @@ impl Member {
             };
             percent(target, base, bonus.percent.into(), 1000, cap);
         };
-        for &id in self.equipment.iter().filter(|&&id| id != 0) {
+        for id in self.equipment.iter().flatten() {
             let [
                 slash,
                 thrust,
@@ -256,7 +232,7 @@ impl Member {
                 accuracy,
                 evasion,
                 luck,
-            ] = data.items[usize::from(id)].equipment_stats;
+            ] = data.items[id].equipment_stats;
             add(&mut stats.slash, slash.into(), 3000);
             add(&mut stats.thrust, thrust.into(), 3000);
             add(&mut stats.defense, defense_bonus.into(), 3000);
@@ -264,11 +240,11 @@ impl Member {
             add(&mut stats.accuracy, accuracy.into(), 999);
             add(&mut stats.evasion, evasion.into(), 999);
             add(&mut stats.luck, luck.into(), 999);
-            for bonus in &data.items[usize::from(id)].properties.stat_bonuses {
+            for bonus in &data.items[id].properties.stat_bonuses {
                 apply_bonus(&mut stats, bonus);
             }
         }
-        for bonus in self.ex_bonuses(Some(&data.ex_skills), character) {
+        for bonus in self.ex_bonuses(Some(&data.ex_skills)) {
             apply_bonus(&mut stats, bonus);
         }
         stats
