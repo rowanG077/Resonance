@@ -41,12 +41,7 @@ ids! {
 ids! {
     /// Technique effect programs.
     pub enum TechniqueEffect: u16 {
-        SpecialGuard = 1,
-        GenisForceField = 2,
         Hammer = 14,
-        HammerFirst = 15,
-        HammerIce = 16,
-        HammerThird = 17,
         Healing = 20,
         StoneBlast = 21,
         Barrier = 22,
@@ -58,30 +53,10 @@ ids! {
         Sharpness = 41,
         Dispel = 42,
         ElementalSeal = 47,
-        EvasionDown = 59,
-        HammerRainFirst = 64,
-        HammerRainSecond = 65,
-        HammerRainThird = 66,
-        ParaBallRebound = 74,
         LightningBurst = 75,
-        ForceSealTalismans = 85,
         EagleLanding = 92,
-        ImpactBurst = 107,
-        CycloneSealMarker = 115,
-        CycloneSealOpening = 116,
-        CycloneSealFinisher = 117,
-        DefenseDown = 134,
-        AccuracyDown = 135,
+        ImpactBurst = 108,
     }
-}
-
-impl TechniqueEffect {
-    pub const HAMMERS: [Self; 3] = [Self::HammerFirst, Self::HammerIce, Self::HammerThird];
-    pub const HAMMER_RAIN: [Self; 3] = [
-        Self::HammerRainFirst,
-        Self::HammerRainSecond,
-        Self::HammerRainThird,
-    ];
 }
 
 ids! {
@@ -90,16 +65,8 @@ ids! {
         SpellContact = 1,
         FireBall = 3,
         Lightning = 4,
-        TripleRayThrust = 6,
-        Hammer = 7,
         AquaEdge = 8,
         Rock = 9,
-        ParaBall = 10,
-        TripleRaySatellite = 11,
-        Pinion = 12,
-        HammerRainOpening = 13,
         EagleFallLanding = 16,
-        StardustCrossRain = 24,
-        GrandChariotRay = 25,
     }
 }
