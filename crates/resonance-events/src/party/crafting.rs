@@ -19,22 +19,22 @@ impl Party {
         }
         let result_count = u16::from(self.items.get(&recipe.result).copied().unwrap_or(0))
             - required.get(&recipe.result).copied().unwrap_or(0);
-        if result_count >= u16::from(self.item_limit(&data.items[usize::from(recipe.result)])) {
+        if result_count >= u16::from(self.item_limit(&data.items[&recipe.result])) {
             return Err(CraftError::InventoryFull);
         }
         Ok(())
     }
     pub fn craft(&mut self, data: &SessionData, recipe: &Recipe) -> Result<(), CraftError> {
         self.check_recipe(data, recipe)?;
-        for (&id, &count) in &recipe.ingredients {
-            let remaining = u16::from(self.items[&id]) - count;
+        for (id, &count) in &recipe.ingredients {
+            let remaining = u16::from(self.items[id]) - count;
             if remaining == 0 {
-                self.items.remove(&id);
+                self.items.remove(id);
             } else {
-                self.items.insert(id, remaining as u8);
+                self.items.insert(id.clone(), remaining as u8);
             }
         }
-        self.change_item(data, recipe.result, 1)
+        self.change_item(data, &recipe.result, 1)
             .expect("validated crafting result");
         Ok(())
     }
