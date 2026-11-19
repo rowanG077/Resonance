@@ -108,7 +108,7 @@ impl Stage {
                     && scene.texture_animations.is_empty()
                     && layer.attached_to.is_none()
                     && layer.uv_offsets.is_empty()
-                    && scene.secondary_motion.is_empty(),
+                    && !scene.secondary_motion.has_active_chains(),
                 "unsupported animated battle stage layer {slot}"
             );
             ensure!(

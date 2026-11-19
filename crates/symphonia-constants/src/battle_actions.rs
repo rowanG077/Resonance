@@ -1,103 +1,52 @@
 //! Battle action IDs are independent of catalogue row numbers and runtime handles.
-use crate::TechniqueId;
 
 /// The spell action directory starts here. Some spells have no stored sequence.
 pub const FIRST_SPELL_ACTION: u16 = ResidentSpellId::AquaEdge.raw();
 
-// The same physical action can have several character-specific techniques.
-// The first matching technique is the primary technique.
-macro_rules! martial_actions {
-    ($($name:ident = $id:literal => $primary:ident),* $(,)?) => {
-        ids! {
-            /// Common martial actions with special combat behavior.
-            pub enum MartialActionId: u16 { $($name = $id,)* }
-        }
-        impl MartialActionId {
-            pub const fn primary_technique(self) -> TechniqueId {
-                match self { $(Self::$name => TechniqueId::$primary,)* }
-            }
-        }
-    };
-}
-
-martial_actions! {
-    DemonFang = 1 => DemonFangLloyd,
-    DoubleDemonFang = 2 => DoubleDemonFangLloyd,
-    FierceDemonFang = 4 => FierceDemonFangLloyd,
-    TigerBlade = 6 => TigerBlade,
-    SonicThrust = 10 => SonicThrustLloyd,
-    Guardian = 34 => Guardian,
-    PowerSeal = 63 => PowerSeal,
-    PowerSealPinion = 64 => PowerSealPinion,
-    PowerSealAbsolute = 65 => PowerSealAbsolute,
-    SerpentSeal = 66 => SerpentSeal,
-    SerpentSealPinion = 67 => SerpentSealPinion,
-    SSealAbsolute = 68 => SSealAbsolute,
-    MirageSeal = 69 => MirageSeal,
-    MirageSealPinion = 70 => MirageSealPinion,
-    MSealAbsolute = 71 => MSealAbsolute,
-    LightningBlade = 85 => LightningBlade,
-    SLightningBlade = 87 => SLightningBlade,
-    SwallowDance = 119 => SwallowDance,
-    EagleDive = 121 => EagleDive,
-}
-
-impl MartialActionId {
-    pub fn seal(self) -> Option<TechniqueId> {
-        use MartialActionId::*;
-        match self {
-            PowerSeal | PowerSealPinion | PowerSealAbsolute | SerpentSeal | SerpentSealPinion
-            | SSealAbsolute | MirageSeal | MirageSealPinion | MSealAbsolute => {
-                Some(self.primary_technique())
-            }
-            _ => None,
-        }
+ids! {
+    /// Common martial actions with special combat behavior.
+    pub enum MartialActionId: u16 {
+        DemonFang = 1,
+        DoubleDemonFang = 2,
+        FierceDemonFang = 4,
+        TigerBlade = 6,
+        SonicThrust = 10,
+        Guardian = 34,
+        LightningBlade = 85,
+        SLightningBlade = 87,
+        SwallowDance = 119,
+        EagleDive = 121,
     }
 }
 
-// The action determines the spell parameters. Some characters have separate
-// techniques for the same action.
-macro_rules! spell_actions {
-    ($(#[$attr:meta])* $kind:ident { $($name:ident = $slot:literal => $($row:ident)|+),* $(,)? }) => {
-        ids! {
-            $(#[$attr])*
-            pub enum $kind: u16 { $($name = $slot,)* }
-        }
-        impl $kind {
-            pub const fn for_technique(id: TechniqueId) -> Option<Self> {
-                match id {
-                    $($(TechniqueId::$row)|+ => Some(Self::$name),)*
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-spell_actions! {
+ids! {
     /// Resident attacks with their own hit parameters.
-    ResidentSpellId {
-        AquaEdge = 200 => AquaEdge,
-        FireBall = 204 => FireBallGenis | FireBallZelosAndKratos,
-        WindBlade = 208 => WindBladeGenis | WindBladeZelosAndKratos,
-        StoneBlast = 212 => StoneBlastGenis | StoneBlastZelosAndKratos,
-        Lightning = 216 => LightningGenis | LightningZelosAndKratos,
-        Icicle = 220 => Icicle,
+    pub enum ResidentSpellId: u16 {
+        AquaEdge = 200,
+        FireBall = 204,
+        WindBlade = 208,
+        StoneBlast = 212,
+        Lightning = 216,
+        Icicle = 220,
     }
 }
 
-spell_actions! {
+ids! {
     /// Support actions. Purgatory Seal revives immediately without a duration row.
-    SupportSpellId {
-        Recover = 239 => Recover,
-        Dispel = 242 => Dispel,
-        Sharpness = 245 => Sharpness,
-        Barrier = 248 => Barrier,
-        Charge = 254 => Charge,
-        Healer = 273 => Healer,
-        ChiHealer = 274 => ChiHealer,
-        GrandHealer = 275 => GrandHealer,
-        PurgatorySeal = 295 => PurgatorySeal,
+    pub enum SupportSpellId: u16 {
+        FirstAid = 236,
+        Recover = 239,
+        Dispel = 242,
+        Sharpness = 245,
+        Barrier = 248,
+        Charge = 254,
+        Inspect = 264,
+        Healer = 273,
+        ChiHealer = 274,
+        GrandHealer = 275,
+        SSeal = 276,
+        TSeal = 277,
+        PurgatorySeal = 295,
     }
 }
 
