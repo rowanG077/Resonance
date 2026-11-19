@@ -24,20 +24,29 @@ pub struct Travel {
     pub skit_prompts_disabled: bool,
     /// Formation captured by a script, independent of later party changes.
     #[serde(default)]
-    pub saved_formation: Vec<u8>,
-    pub current_location: Option<u16>,
-    pub visited_locations: BTreeSet<u16>,
-    pub visited_shops: BTreeSet<u8>,
+    pub saved_formation: Vec<resonance_content::characters::Key>,
+    pub current_location: Option<resonance_content::overworld::landmarks::Key>,
+    pub visited_locations: BTreeSet<resonance_content::overworld::landmarks::Key>,
+    pub visited_shops: BTreeSet<resonance_content::menu_data::world_map::ShopKey>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub opened_treasures: BTreeSet<u16>,
 }
 
 impl Travel {
-    pub fn enter_field(&mut self, data: &WorldMapData, field: u32) {
-        if let Some(&id) = data.field_locations.get(&field) {
-            self.current_location = Some(id);
-            self.visited_locations
-                .insert(data.locations[&id].visit_alias.unwrap_or(id));
+    pub fn enter_field(
+        &mut self,
+        data: &WorldMapData,
+        field: &resonance_content::field::document::Key,
+    ) {
+        if let Some(location) = data.field_locations.get(field) {
+            self.current_location = Some(location.clone());
+            self.visited_locations.insert(
+                data.locations[location]
+                    .visit_alias
+                    .as_ref()
+                    .unwrap_or(location)
+                    .clone(),
+            );
         }
     }
 
@@ -50,19 +59,10 @@ impl Travel {
             state.validate_shape()?;
         }
         anyhow::ensure!(
-            self.saved_formation.len() <= 8
-                && self.saved_formation.iter().all(|id| (1..=9).contains(id))
+            self.saved_formation.len() <= MAX_FORMATION_SIZE
                 && self.saved_formation.iter().collect::<BTreeSet<_>>().len()
                     == self.saved_formation.len(),
             "invalid saved formation"
-        );
-        anyhow::ensure!(
-            self.visited_locations
-                .iter()
-                .chain(self.current_location.iter())
-                .all(|id| (1..=98).contains(id) || (257..=337).contains(id))
-                && self.visited_shops.iter().all(|&id| id < 52),
-            "invalid saved travel history"
         );
         Ok(())
     }
