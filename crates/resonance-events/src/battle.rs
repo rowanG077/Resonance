@@ -38,30 +38,42 @@ pub enum DefeatPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum Encounter {
-    Formation(u16),
+    Formation(resonance_content::battle_rules::FormationKey),
     /// Resolved formations fought together, including repeated selections.
-    Combined(Vec<u16>),
+    Combined(Vec<resonance_content::battle_rules::FormationKey>),
     /// Weighted BTLusual encounter pool; selection belongs to the combat owner.
-    Pool(u16),
+    Pool(resonance_content::battle_rules::PoolKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
     pub encounter: Encounter,
-    pub arena: u16,
+    pub arena: resonance_content::battle_stage::document::Key,
+    pub native_arena: Option<u16>,
     pub defeat: DefeatPolicy,
     /// An explicit music selection; None uses the current world's battle theme.
-    pub music: Option<u16>,
+    pub music: Option<resonance_content::music::Key>,
     /// Native callback/route overrides retained for the encounter owner.
     pub route: [i32; 5],
 }
 
+impl DefeatPolicy {
+    /// Original scripts can pack other bits into this operand, including 123.
+    pub(crate) fn from_script(value: i32) -> Self {
+        if value & symphonia_constants::BattleDefeatPolicy::ResumeEvent.raw() == 0 {
+            Self::GameOver
+        } else {
+            Self::ResumeEvent
+        }
+    }
+}
+
 impl Setup {
-    pub fn formation(&self) -> anyhow::Result<u16> {
-        Ok(self.formations()?[0])
+    pub fn formation(&self) -> anyhow::Result<&resonance_content::battle_rules::FormationKey> {
+        Ok(&self.formations()?[0])
     }
 
-    pub fn formations(&self) -> anyhow::Result<&[u16]> {
+    pub fn formations(&self) -> anyhow::Result<&[resonance_content::battle_rules::FormationKey]> {
         match &self.encounter {
             Encounter::Formation(id) => Ok(std::slice::from_ref(id)),
             Encounter::Combined(ids) if !ids.is_empty() => Ok(ids),
@@ -73,32 +85,13 @@ impl Setup {
     }
 }
 
-#[repr(i32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Escaped = 1,
-    Victory = 2,
-    Defeat = 3,
-}
-
-impl TryFrom<i32> for Outcome {
-    type Error = String;
-
-    fn try_from(value: i32) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Escaped),
-            2 => Ok(Self::Victory),
-            3 => Ok(Self::Defeat),
-            _ => Err(format!("invalid battle result {value}")),
-        }
-    }
-}
+pub use symphonia_constants::BattleOutcome as Outcome;
 
 #[derive(Debug, Clone)]
 pub struct Request {
     pub setup: Setup,
     pub additional_encounters: Vec<Encounter>,
-    pub hunting_symbol: Option<u32>,
+    pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
     /// Additional field symbols, paired with their instance to avoid retiring replacements.
     joined_symbols: Vec<(i32, u64)>,
     pub rules: Rules,
@@ -127,7 +120,9 @@ impl Request {
     pub fn result(&self) -> Result<Option<Outcome>, String> {
         match self.operation.progress().outcome {
             None => Ok(None),
-            Some(crate::Outcome::Completed(Some(value))) => Outcome::try_from(value).map(Some),
+            Some(crate::Outcome::Completed(Some(value))) => Outcome::try_from(value)
+                .map(Some)
+                .map_err(|_| format!("invalid battle result {value}")),
             Some(crate::Outcome::Completed(None)) => {
                 Err("battle completed without a result".into())
             }
@@ -175,6 +170,7 @@ impl crate::GameWorld {
     /// ownership of scripted victory/escape handling for the contacting symbol.
     pub(crate) fn request_symbol_battle(
         &mut self,
+        resources: &crate::ResourceLibrary,
         symbol: i32,
         setup: Setup,
     ) -> Result<Request, String> {
@@ -198,7 +194,7 @@ impl crate::GameWorld {
                     && actor.enemy.as_ref().is_some_and(|enemy| {
                         enemy.event == event
                             && enemy.pause_ticks == 0
-                            && enemy.event_parameters[1] as u16 == setup.arena
+                            && Some(enemy.event_parameters[1] as u16) == setup.native_arena
                     })
                     && (actor.position[2] - position[2]).abs() <= ACTOR_CONTACT_HEIGHT
                     && actor
@@ -214,11 +210,25 @@ impl crate::GameWorld {
             }
         }
         let mut request = self.request_battle(setup)?;
-        request.hunting_symbol = Some(self.actors[&symbol].resource);
+        request.hunting_symbol = self.actors[&symbol]
+            .resource
+            .map(|resource| {
+                resources
+                    .namespace()?
+                    .catalogue::<resonance_content::field::document::Model>()
+                    .and_then(|c| c.key(resource as usize))
+                    .cloned()
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()?;
         for id in joined.into_iter().skip(1) {
             let actor = &self.actors[&id];
             request.additional_encounters.push(Encounter::Pool(
-                actor.enemy.as_ref().unwrap().event_parameters[0] as u16,
+                resources.key::<resonance_content::battle_rules::FormationPool>(
+                    &symphonia_script_vm::NativeValue::Scalar(i32::from(
+                        actor.enemy.as_ref().unwrap().event_parameters[0],
+                    )),
+                )?,
             ));
             request.joined_symbols.push((id, actor.instance));
         }
@@ -230,7 +240,7 @@ impl crate::GameWorld {
         self.apply_battle_outcome(request, outcome)?;
         // Battle audio retires field voices. Re-admit spatial ambience when
         // this suspended scene resumes, even if its emitters have not moved.
-        self.ambient_voices = [None; 2];
+        self.ambient_voices = [None, None];
         Ok(())
     }
 
@@ -264,40 +274,114 @@ impl crate::GameWorld {
     }
 }
 
-impl crate::GameWorld {
+impl crate::EventRuntime {
     /// Temporary exploration mode: preserve the victory result expected by the
     /// suspended script without constructing a combat scene or awarding loot.
     pub fn skip_battle_as_victory(&mut self) -> Result<bool, String> {
-        let Some(request) = self.battle_request.clone() else {
+        let Some(request) = self.world.battle_request.clone() else {
             return Ok(false);
         };
-        self.apply_battle_outcome(&request, Outcome::Victory)?;
-        if let Some(party) = &mut self.party {
+        let mut candidate = self.world.party.clone();
+        if let Some(party) = &mut candidate {
             let active: Vec<_> = party
                 .formation
                 .iter()
                 .take(4)
-                .map(|&id| (id, party.members[usize::from(id - 1)].technique_balance))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        party
+                            .member(id)
+                            .expect("validated formation")
+                            .technique_balance,
+                    )
+                })
                 .collect();
             party
-                .begin_battle(&active)
+                .begin_battle(&active, self.resources.namespace()?)
                 .map_err(|error| error.to_string())?;
             party.battles.combat_ticks = 0;
             party.battles.formation_count = u32::try_from(request.formation_count())
                 .map_err(|_| "invalid battle formation count")?;
         }
+        self.world
+            .apply_battle_outcome(&request, Outcome::Victory)?;
+        self.world.party = candidate;
         // Restore after the resumed caller has applied its battle-transition
         // fade, so that fade cannot leave the retained field track muted.
-        self.restore_battle_music = true;
-        self.battle_request = None;
+        self.world.restore_battle_music = true;
+        self.world.battle_request = None;
         Ok(true)
     }
 }
 
 #[cfg(test)]
+#[path = "../../game/tests/common/menu_fixture.rs"]
+mod battle_source;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Actor, Enemy, GameWorld, party::Party};
+
+    fn resources() -> &'static crate::ResourceLibrary {
+        static SOURCE: std::sync::OnceLock<(tempfile::TempDir, crate::ResourceLibrary)> =
+            std::sync::OnceLock::new();
+        &SOURCE
+            .get_or_init(|| {
+                let (root, library) = battle_source::library_with(|root| {
+                    use battle_source::write;
+                    use serde_json::json;
+                    write(
+                        root,
+                        "battle/formations/test/formation.jsonc",
+                        &json!({"actors":[]}),
+                    )?;
+                    write(
+                        root,
+                        "battle/arenas/test/arena.jsonc",
+                        &json!({"light_position":[0.,0.,0.],"layers":[]}),
+                    )?;
+                    write(
+                        root,
+                        "bindings/arenas.jsonc",
+                        &json!({"2":"battle/arenas/test"}),
+                    )?;
+                    for name in ["root", "neighbor-a", "neighbor-b"] {
+                        write(
+                            root,
+                            &format!("battle/encounter-pools/{name}/pool.jsonc"),
+                            &json!({"choices":[{"formation":"battle/formations/test","weight":1}]}),
+                        )?;
+                    }
+                    write(
+                        root,
+                        "bindings/encounter-pools.jsonc",
+                        &json!({
+                    "10":"battle/encounter-pools/root", "11":"battle/encounter-pools/neighbor-a",
+                    "12":"battle/encounter-pools/neighbor-b"}),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+                (
+                    root,
+                    crate::ResourceLibrary {
+                        library: Some(library),
+                        ..Default::default()
+                    },
+                )
+            })
+            .1
+    }
+
+    fn pool(original: u16) -> resonance_content::battle_rules::PoolKey {
+        resources()
+            .key::<resonance_content::battle_rules::FormationPool>(
+                &symphonia_script_vm::NativeValue::Scalar(i32::from(original)),
+            )
+            .unwrap()
+    }
 
     fn world(enabled: bool) -> GameWorld {
         let mut world = GameWorld::default();
@@ -305,7 +389,7 @@ mod tests {
         party.settings.preferences.combined_battles = enabled;
         world.party = Some(party);
         world.controlled_actor = 0;
-        world.insert_actor(0, Actor::new(0, [1000., 0., 0.]));
+        world.insert_actor(0, Actor::empty([1000., 0., 0.]));
         for (id, x) in [
             (10, 1100.),
             (11, 500.),
@@ -313,7 +397,7 @@ mod tests {
             (13, 1501.),
             (14, 1010.),
         ] {
-            let mut actor = Actor::new(0, [x, 0., 0.]);
+            let mut actor = Actor::empty([x, 0., 0.]);
             actor.visible = id != 14;
             actor.enemy = Some(Enemy {
                 event: 42,
@@ -339,10 +423,16 @@ mod tests {
     fn request(world: &mut GameWorld) -> Request {
         world
             .request_symbol_battle(
+                resources(),
                 10,
                 Setup {
-                    encounter: Encounter::Pool(10),
-                    arena: 2,
+                    encounter: Encounter::Pool(pool(10)),
+                    arena: resources()
+                        .key::<resonance_content::battle_stage::document::Definition>(
+                            &symphonia_script_vm::NativeValue::Scalar(2),
+                        )
+                        .unwrap(),
+                    native_arena: Some(2),
                     defeat: DefeatPolicy::ResumeEvent,
                     music: None,
                     route: [0; 5],
@@ -362,9 +452,11 @@ mod tests {
             let mut world = world(false);
             // Burning Iselia uses these two persistent spatial fire cues.
             for (actor, sound) in [(500, 383), (501, 384)] {
-                let mut emitter = Actor::new(0, [1000., 0., 0.]);
+                let mut emitter = Actor::empty([1000., 0., 0.]);
                 emitter.ambient_sound = Some(crate::AmbientSound {
-                    id: sound,
+                    sound: resonance_content::sound::Key::new(format!("audio/sounds/test-{sound}"))
+                        .unwrap(),
+                    order: sound,
                     volume: 127,
                     radius: 2500.,
                 });
@@ -375,21 +467,23 @@ mod tests {
                 commands
                     .iter()
                     .map(|command| {
-                        let crate::AudioCommand::RepeatSound {
-                            id,
-                            slot,
+                        let crate::AudioCommand::Named(crate::NamedAudioCommand::Sound {
+                            sound,
+                            repeat: true,
+                            slot: Some(slot),
                             volume,
                             pan,
-                        } = command
+                        }) = command
                         else {
                             panic!("expected ambience admission")
                         };
-                        (*id, *slot, *volume, *pan)
+                        (sound.clone(), *slot, *volume, *pan)
                     })
                     .collect::<Vec<_>>()
             };
             let before = voices(&std::mem::take(&mut world.audio_commands));
             assert_eq!(before.len(), 2);
+            assert_eq!([before[0].1, before[1].1], [5, 6]);
             let request = request(&mut world);
             if let Some(outcome) = outcome {
                 world.complete_battle(&request, outcome).unwrap();
@@ -397,7 +491,9 @@ mod tests {
                 assert_eq!(voices(&world.audio_commands), before);
                 world.audio_commands.clear();
             } else {
-                assert!(world.skip_battle_as_victory().unwrap());
+                world
+                    .apply_battle_outcome(&request, Outcome::Victory)
+                    .unwrap();
             }
             world.step_ambient_sound();
             assert!(
@@ -417,7 +513,7 @@ mod tests {
             assert_eq!(request.formation_count(), 3);
             assert_eq!(
                 request.additional_encounters,
-                [Encounter::Pool(11), Encounter::Pool(12)]
+                [Encounter::Pool(pool(11)), Encounter::Pool(pool(12))]
             );
             world.complete_battle(&request, outcome).unwrap();
             assert_eq!(request.result().unwrap(), Some(outcome));
@@ -438,7 +534,7 @@ mod tests {
         }
         let mut world = world(true);
         let request = request(&mut world);
-        world.insert_actor(11, Actor::new(0, [0.; 3]));
+        world.insert_actor(11, Actor::empty([0.; 3]));
         world.complete_battle(&request, Outcome::Victory).unwrap();
         assert!(
             world.actors.contains_key(&11),
@@ -457,11 +553,17 @@ mod tests {
             let request = request(&mut world);
             let joins = height.abs() <= 150.;
             assert_eq!(
-                request.additional_encounters.contains(&Encounter::Pool(11)),
+                request
+                    .additional_encounters
+                    .contains(&Encounter::Pool(pool(11))),
                 joins,
                 "enemy height relative to player: {height}"
             );
-            assert!(request.additional_encounters.contains(&Encounter::Pool(12)));
+            assert!(
+                request
+                    .additional_encounters
+                    .contains(&Encounter::Pool(pool(12)))
+            );
             world.complete_battle(&request, Outcome::Victory).unwrap();
             assert_eq!(world.actors.contains_key(&11), !joins);
         }

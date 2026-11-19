@@ -1,7 +1,7 @@
 //! Optional relaxation of active-lineup checks in field events.
 use crate::native::NativeHost;
 use symphonia_script::{NativeCall, Op, Program};
-use symphonia_script_vm::{Memory, NativeResult};
+use symphonia_script_vm::{Memory, NativeResult, NativeValue};
 
 // Host extension, outside the field script's native service catalogue.
 pub(crate) const BATTLE_PARTY_CHECK: u8 = 0xf5;
@@ -21,7 +21,7 @@ pub fn prepare_field_program(mut program: Program) -> Program {
 impl NativeHost<'_> {
     pub(crate) fn battle_party_check(
         &mut self,
-        args: &[i32],
+        args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
         let result = self.party(NativeCall::FindPartyMember, args, memory)?;
@@ -30,7 +30,7 @@ impl NativeHost<'_> {
             .party
             .as_ref()
             .is_some_and(|party| party.settings.preferences.flexible_battle_party)
-            && (1..=9).contains(&args[0])
+            && !matches!(&args[0],NativeValue::Scalar(value) if *value & !0xffff != 0)
             && let NativeResult::Continue(Some(position)) = result
         {
             return Ok(NativeResult::Continue(Some(
@@ -46,23 +46,37 @@ mod tests {
     use super::*;
     use crate::{
         EventRuntime, GameWorld, ResourceLibrary,
-        party::{Party, tests::data},
+        party::{Party, tests::native_data},
     };
     use std::sync::Arc;
     use symphonia_script::Width;
+    use symphonia_script_vm::NativeAssetResolver;
 
     #[test]
     fn flexible_battle_party_relaxes_only_reserve_checks() {
-        for character in [1, 2, 4, 5] {
+        for character in [1u8, 2, 4, 5] {
             for flexible in [false, true] {
                 for position in [None, Some(0), Some(3), Some(4), Some(7)] {
-                    let data = data();
+                    let data = native_data();
                     let mut party = Party::new(&data, Default::default()).unwrap();
-                    party.formation = (1..=9).filter(|&id| id != character).collect();
+                    let mut native_formation: Vec<_> =
+                        (1..=9).filter(|&id| id != character).collect();
                     if let Some(position) = position {
-                        party.formation.insert(position, character);
-                        party.formation.truncate(8);
+                        native_formation.insert(position, character);
+                        native_formation.truncate(8);
                     }
+                    party.formation = native_formation
+                        .iter()
+                        .map(|original| {
+                            data.namespace
+                                .as_ref()
+                                .unwrap()
+                                .native_key::<resonance_content::characters::Entry>(u32::from(
+                                    *original,
+                                ))
+                                .unwrap()
+                        })
+                        .collect();
                     party.settings.preferences.flexible_battle_party = flexible;
                     let formation = party.formation.clone();
                     let mut words: Vec<u16> = vec![4, 0, 0, 0];
@@ -93,6 +107,7 @@ mod tests {
                     let events = EventRuntime::with_state(
                         Arc::new(program),
                         Arc::new(ResourceLibrary {
+                            library: data.namespace.clone(),
                             session_data: Some(Arc::new(data)),
                             ..Default::default()
                         }),
@@ -109,7 +124,15 @@ mod tests {
                         read(0x104),
                         i32::from(!flexible && position.is_some_and(|p| p >= 4))
                     );
-                    assert_eq!(read(0x108), i32::from(formation[4]));
+                    let slot = events.memory().read_value(0x108, Width::S32).unwrap();
+                    assert_eq!(slot, ResourceLibrary::asset(&formation[4]));
+                    let NativeValue::Asset(asset) = slot else {
+                        panic!("formation query lost character identity")
+                    };
+                    assert_eq!(
+                        events.resources().project_native(&asset).unwrap(),
+                        i32::from(native_formation[4])
+                    );
                     assert_eq!(events.world.party.unwrap().formation, formation);
                 }
             }
