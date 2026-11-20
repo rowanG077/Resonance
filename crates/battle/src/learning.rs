@@ -75,7 +75,7 @@ impl LearningCatalogue {
                             })
                             .collect::<Result<_>>()?,
                         excludes: rule.excludes.iter().map(id).collect::<Result<_>>()?,
-                        requires_story_unlock: rule.requires_story_unlock,
+                        minimum_angel_progress: rule.minimum_angel_progress,
                     },
                 })
             })
@@ -173,7 +173,7 @@ pub struct LearningEntry {
     pub character: CharacterKey,
     pub level: u8,
     pub balance: i8,
-    pub story_unlocked: bool,
+    pub angel_progress: u32,
     pub current: BTreeSet<TechniqueId>,
     pub counts: BTreeMap<TechniqueId, u16>,
 }
@@ -241,7 +241,7 @@ impl LearningMember {
         let capabilities = row.capabilities;
         self.allowed.contains(&id)
             && !self.entry.current.contains(&id)
-            && (!row.learning.requires_story_unlock || self.entry.story_unlocked)
+            && self.entry.angel_progress >= row.learning.minimum_angel_progress
             && row.required_level != 0
             && u16::from(self.entry.level) >= row.required_level
             && capabilities.spell == (attempt.mode == LearningMode::Casting)

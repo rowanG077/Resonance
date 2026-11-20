@@ -63,7 +63,7 @@ pub struct LearningRules<I = u16> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excludes: Vec<I>,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub requires_story_unlock: bool,
+    pub minimum_angel_progress: u32,
 }
 
 #[derive(
@@ -92,7 +92,7 @@ impl<I> Default for LearningRules<I> {
             parent_uses: 0,
             prerequisites: vec![],
             excludes: vec![],
-            requires_story_unlock: false,
+            minimum_angel_progress: 0,
         }
     }
 }
@@ -250,9 +250,15 @@ pub enum AdmissionFlash {
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
+    /// Native spell selector shared by artes that use the same release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<u16>,
     /// Preserve the authored cast duration despite equipment or Over Limit.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub fixed_timing: bool,
+    /// Allow a shorter chant at its own lead time if the caster is silent.
+    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    pub fallback_when_idle: bool,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub support_target: bool,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
@@ -320,6 +326,16 @@ impl Catalogue {
             .with_context(|| format!("missing arte {key}"))?
             .rules)
     }
+    /// Native sequence to reuse for an elemental alternative.
+    pub fn elemental_base(&self, entry: &document::Entry) -> Option<u16> {
+        u16::try_from(
+            *self
+                .native_priority
+                .get(entry.menu.elemental_base.as_ref()?)?,
+        )
+        .ok()
+    }
+
     /// Override a single combatant's repertoire in an encounter-local catalogue.
     pub fn set_repertoire(
         &mut self,

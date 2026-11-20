@@ -97,7 +97,7 @@ fn martial_use_counts_on_admission_and_tp_is_spent_on_the_first_attack_update() 
         normal: None,
         tp_cost: 7,
         execution: crate::ActionExecution::Attack(crate::PreparedAttack {
-            events: vec![(0, crate::AttackEvent::Sound(Some(crate::Sound::Stream(1))))],
+            events: vec![(0, crate::AttackEvent::sound(Some(crate::Sound::Stream(1))))],
             ..crate::PreparedAttack::new(8)
         }),
     };
