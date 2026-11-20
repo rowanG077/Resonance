@@ -422,7 +422,7 @@ fn dormant_martial() -> Result<PreparedBattle> {
             character: crate::tests::learning_owner(),
             level: 1,
             balance: 0,
-            story_unlocked: true,
+            angel_progress: 1,
             current: Default::default(),
             counts: [(TechniqueId(1), 49)].into_iter().collect(),
         },

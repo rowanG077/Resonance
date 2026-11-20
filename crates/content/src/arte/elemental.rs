@@ -1,8 +1,8 @@
 //! Element-dependent martial variants shared by battle, menus and saved parties.
+#[cfg(feature = "test-support")]
 use crate::menu_data::Element;
 use symphonia_constants::TechniqueId;
 
-pub const ACTIVATION_USES: u16 = 200;
 pub const LEARNING_USES: u16 = 50;
 
 pub const LIGHTNING_THRUST: u16 = TechniqueId::LightningThrust.raw();
@@ -12,7 +12,16 @@ pub const KNIGHT_GRAVE_BLADE: u16 = TechniqueId::GraveBladeZelosAndKratos.raw();
 pub const ICE_HAMMER: u16 = TechniqueId::IceHammer.raw();
 pub const SUPER_SWALLOW_DANCE: u16 = TechniqueId::SuperSwallowDance.raw();
 pub const RISING_PHOENIX: u16 = TechniqueId::RisingPhoenix.raw();
+pub const BLAZING_TEMPEST: u16 = TechniqueId::BlazingTempest.raw();
+pub const DECISIVE_SLICE: u16 = TechniqueId::DecisiveSlice.raw();
+pub const PUNISHING_GALE: u16 = TechniqueId::PunishingGale.raw();
+pub const DECIMATING_STORM: u16 = TechniqueId::DecimatingStorm.raw();
+pub const BLAZING_STRIKE: u16 = TechniqueId::BlazingStrike.raw();
+pub const STORM_DANCE: u16 = TechniqueId::StormDance.raw();
 
+// Retail expectations for encounter fixtures. Production uses the imported
+// arte entries for selection, owner availability, and activation thresholds.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy)]
 pub struct Variant {
     pub id: u16,
@@ -21,51 +30,36 @@ pub struct Variant {
     pub element: Element,
 }
 
-pub const VARIANTS: &[Variant] = &[
+#[cfg(feature = "test-support")]
+const fn variant(id: TechniqueId, base: TechniqueId, element: Element) -> Variant {
     Variant {
-        id: LIGHTNING_THRUST,
-        base: TechniqueId::SonicThrustLloyd.raw(),
-        name: "Lightning Thrust",
-        element: Element::Lightning,
-    },
-    Variant {
-        id: LIGHTNING_TIGER,
-        base: TechniqueId::TigerBlade.raw(),
-        name: "Lightning Tiger",
-        element: Element::Lightning,
-    },
-    Variant {
-        id: GRAVE_BLADE,
-        base: TechniqueId::FierceDemonFangLloyd.raw(),
-        name: "Grave Blade",
-        element: Element::Earth,
-    },
-    Variant {
-        id: KNIGHT_GRAVE_BLADE,
-        base: TechniqueId::FierceDemonFangZelosAndKratos.raw(),
-        name: "Grave Blade",
-        element: Element::Earth,
-    },
-    Variant {
-        id: ICE_HAMMER,
-        base: TechniqueId::PowHammer.raw(),
-        name: "Ice Hammer",
-        element: Element::Ice,
-    },
-    Variant {
-        id: SUPER_SWALLOW_DANCE,
-        base: TechniqueId::SwallowDance.raw(),
-        name: "Super Swallow Dance",
-        element: Element::Wind,
-    },
-    Variant {
-        id: RISING_PHOENIX,
-        base: TechniqueId::RisingFalcon.raw(),
-        name: "Rising Phoenix",
-        element: Element::Fire,
-    },
-];
-
-pub fn find(id: u16) -> Option<&'static Variant> {
-    VARIANTS.iter().find(|variant| variant.id == id)
+        id: id.raw(),
+        base: base.raw(),
+        name: id.name(),
+        element,
+    }
 }
+
+#[cfg(feature = "test-support")]
+pub const VARIANTS: &[Variant] = {
+    use TechniqueId::*;
+    &[
+        variant(LightningThrust, SonicThrustLloyd, Element::Lightning),
+        variant(LightningTiger, TigerBlade, Element::Lightning),
+        variant(GraveBladeLloyd, FierceDemonFangLloyd, Element::Earth),
+        variant(
+            GraveBladeZelosAndKratos,
+            FierceDemonFangZelosAndKratos,
+            Element::Earth,
+        ),
+        variant(IceHammer, PowHammer, Element::Ice),
+        variant(SuperSwallowDance, SwallowDance, Element::Wind),
+        variant(RisingPhoenix, RisingFalcon, Element::Fire),
+        variant(BlazingTempest, Tempest, Element::Fire),
+        variant(DecisiveSlice, LightSpear, Element::Wind),
+        variant(PunishingGale, Punishment, Element::Wind),
+        variant(DecimatingStorm, Devastation, Element::Lightning),
+        variant(BlazingStrike, SpinKick, Element::Fire),
+        variant(StormDance, SwallowDance, Element::Lightning),
+    ]
+};

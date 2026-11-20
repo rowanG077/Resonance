@@ -26,7 +26,7 @@ impl Battle {
         self.technique_counts(actor)?.get(&catalogue).copied()
     }
 
-    fn record_technique_use(
+    pub(crate) fn record_technique_use(
         &mut self,
         actor: ActorId,
         action: crate::ActionKey,
@@ -44,13 +44,23 @@ impl Battle {
             .find(|row| row.actor == actor)?
             .member
             .record_use(catalogue)?;
-        let elements = self
-            .prepared
-            .technique(actor, action)
-            .and_then(|row| row.element);
-        self.ledger.achievements[actor.index()].acted = true;
         self.ledger.achievements[actor.index()].used_arte = true;
-        self.ledger.achievements[actor.index()].technique(catalogue, elements, casting);
+        let theft = |key: crate::ActionKey| {
+            matches!(&self.prepared.actions[key].execution, crate::ActionExecution::Attack(attack)
+                if attack.events.iter().any(|(_, event)| matches!(event, crate::AttackEvent::Steal(_))))
+        };
+        if theft(action) {
+            let uses = self.prepared.actor_setup[actor.index()]
+                .techniques
+                .iter()
+                .filter(|row| theft(row.action))
+                .map(|row| self.technique_uses(actor, row.catalogue).unwrap_or(0))
+                .fold(0u16, u16::saturating_add);
+            self.ledger.achievements[actor.index()].qualify(
+                crate::TitleMilestone::Theft(uses),
+                self.actors[actor.index()].control,
+            );
+        }
         Some(catalogue)
     }
 
@@ -61,11 +71,12 @@ impl Battle {
         action: crate::ActionKey,
     ) -> Result<()> {
         // Elemental variants track ordinary uses for permanent learning.
-        if self
-            .technique_catalogue_for_action(actor, action)
-            .is_some_and(|id| self.prepared.elemental_base(id).is_some())
-        {
-            return Ok(());
+        if let Some(id) = self.technique_catalogue_for_action(actor, action) {
+            if self.prepared.elemental_base(id).is_some() {
+                return Ok(());
+            }
+            self.ledger.achievements[actor.index()]
+                .admit_technique(id, self.actors[actor.index()].control);
         }
         let casting = matches!(
             &self.prepared.actions[action].execution,
@@ -83,10 +94,11 @@ impl Battle {
         actor: ActorId,
         action: crate::ActionKey,
     ) -> Result<()> {
-        ensure!(
-            self.record_technique_use(actor, action, true).is_some(),
-            "immediate spell has no learning member"
-        );
+        let Some(id) = self.record_technique_use(actor, action, true) else {
+            anyhow::bail!("immediate spell has no learning member")
+        };
+        self.ledger.achievements[actor.index()]
+            .admit_technique(id, self.actors[actor.index()].control);
         Ok(())
     }
 
