@@ -10,6 +10,9 @@ pub mod dialogue;
 pub mod field;
 pub mod game_over;
 pub mod menu;
+#[cfg(test)]
+#[path = "../tests/common/menu_fixture.rs"]
+mod menu_fixture;
 pub mod overworld;
 pub mod replay;
 pub mod screen_resources;

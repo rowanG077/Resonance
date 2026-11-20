@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use symphonia_constants::MessageControl;
 
 const OPENING_STEPS: u8 = 5;
 const CLOSE_DELAY: u8 = 3;
@@ -472,10 +473,11 @@ pub(crate) fn publish_field_audio(
         match &command {
             AudioCommand::Voice { resource, .. } => {
                 world.voice = Some(resonance_events::VoicePlayback {
-                    resource: *resource,
+                    resource: symphonia_script_vm::NativeValue::Scalar(*resource as i32),
                     end_tick: world
-                        .tick
-                        .saturating_add(world.voice_durations.get(resource).copied().unwrap_or(0)),
+                        .voice_durations
+                        .get(resource)
+                        .map(|duration| world.tick.saturating_add(*duration)),
                 });
             }
             AudioCommand::StopVoice => world.voice = None,
@@ -517,8 +519,8 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                     }
                 }
             }
-            TextToken::Control { opcode, value } => match opcode {
-                2 => {
+            TextToken::Control { opcode, value } => match MessageControl::try_from(*opcode) {
+                Ok(MessageControl::Delay) => {
                     let speed = *value as i8;
                     delay = if speed == -1 {
                         default_delay
@@ -526,7 +528,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                         speed.max(0) as u16
                     }
                 }
-                3 => {
+                Ok(MessageControl::Color) => {
                     flashing = *value == 7;
                     color = match value {
                         0 => [255; 3],
@@ -539,7 +541,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                         _ => [255; 3],
                     }
                 }
-                9 => {
+                Ok(MessageControl::Voice) => {
                     let page = pages.last_mut().unwrap();
                     let voice = if *value == -1 {
                         VoiceAction::Stop
@@ -548,7 +550,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                     };
                     page.voices.push((page.glyphs.len(), voice));
                 }
-                8 => {
+                Ok(MessageControl::NumberInput) => {
                     ensure!((1..=10).contains(value), "invalid number input width");
                     let page = pages.last_mut().unwrap();
                     ensure!(page.number.is_none(), "multiple number inputs on one page");
@@ -562,7 +564,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
                         followed_by_control: false,
                     }));
                 }
-                7 => {}
+                Ok(MessageControl::Control7) => {}
                 _ => anyhow::bail!("dialogue control {opcode:#x} requires a UI service"),
             },
         }
@@ -573,6 +575,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu_fixture as source;
 
     #[test]
     fn flashing_text_animates_as_a_run_and_respects_color_resets() {
@@ -631,12 +634,38 @@ mod tests {
         }
     }
     fn player(text: &str, flags: u16) -> (DialoguePlayer, resonance_events::EventRuntime) {
+        static SOURCE: std::sync::OnceLock<(
+            tempfile::TempDir,
+            resonance_content::library::Library,
+        )> = std::sync::OnceLock::new();
+        let library = SOURCE
+            .get_or_init(|| {
+                source::library_with(|root| {
+                    source::write(
+                        root,
+                        "movies/dialogue/movie.jsonc",
+                        &serde_json::json!({"file":"movies/dialogue/movie.mkv"}),
+                    )?;
+                    source::write(
+                        root,
+                        "bindings/movies.jsonc",
+                        &serde_json::json!({"1":"movies/dialogue"}),
+                    )
+                })
+                .unwrap()
+            })
+            .1
+            .clone();
         let bytes = [4u16, 0, 0, 0, 1, 0x3000, 0x4000, 0x2054, 0x20ff]
             .into_iter()
             .flat_map(u16::to_be_bytes)
             .collect::<Vec<_>>();
         let resources = resonance_events::ResourceLibrary {
-            movies: [1].into(),
+            movies: [library
+                .native_key::<resonance_content::movie::Definition>(1)
+                .unwrap()]
+            .into(),
+            library: Some(library),
             ..Default::default()
         };
         let events = resonance_events::EventRuntime::new(

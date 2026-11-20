@@ -9,7 +9,9 @@ use resonance_events::SavedProgress;
 pub struct FieldCheckpoint {
     #[serde(default)]
     pub allow_incomplete_scripts: bool,
-    pub map_id: u32,
+    pub field: resonance_content::field::document::Key,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_game_plus: bool,
     pub position: [f32; 3],
     pub heading: f32,
     /// Follow-camera settings, or None when field setup reconstructs a scripted view.
@@ -25,11 +27,17 @@ impl FieldSession {
             "endgame menu requires clear data"
         );
         // The setup script selects its New Game Plus branch with story counter 1.
-        const NEW_GAME_PLUS_STORY: usize = 0x40 / 4;
-        progress.script_globals[NEW_GAME_PLUS_STORY] = 1;
+        let data = self
+            .events
+            .resources()
+            .session_data
+            .as_ref()
+            .context("New Game Plus requires session definitions")?;
+        progress.write_global(data, 0x10, 1)?;
         Ok(FieldCheckpoint {
             allow_incomplete_scripts: self.allow_incomplete_scripts,
-            map_id: 5,
+            field: data.initial.new_game_plus_field.clone(),
+            new_game_plus: true,
             position: [0.; 3],
             heading: 0.,
             camera: None,
@@ -119,7 +127,8 @@ impl FieldSession {
         );
         Ok(FieldCheckpoint {
             allow_incomplete_scripts: self.allow_incomplete_scripts,
-            map_id: self.map_id,
+            field: self.field.clone(),
+            new_game_plus: false,
             position: actor.position,
             heading: actor.heading.rem_euclid(360.),
             // Scripted views are rebuilt by field setup when loading. Keep the
@@ -137,20 +146,41 @@ impl FieldSession {
 }
 impl FieldCheckpoint {
     pub fn starts_new_game_plus(&self) -> bool {
-        self.map_id == 5 && self.progress.party.new_game_plus.cleared
+        self.new_game_plus && self.progress.party.new_game_plus.cleared
+    }
+    pub(crate) fn validate_location(
+        &self,
+        data: &resonance_content::session::SessionData,
+    ) -> Result<()> {
+        data.namespace
+            .as_ref()
+            .context("saved field requires a content namespace")?
+            .catalogue::<resonance_content::field::document::Definition>()?
+            .get(&self.field)?;
+        ensure!(
+            (!self.new_game_plus
+                || self.progress.party.new_game_plus.cleared
+                    && self.field == data.initial.new_game_plus_field)
+                && self.position.iter().all(|v| v.is_finite())
+                && self.heading.is_finite()
+                && (0.0..360.0).contains(&self.heading),
+            "invalid saved field location"
+        );
+        if let Some(camera) = &self.camera {
+            camera.validate().map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
     pub fn entry(
         self,
         assets: &FieldAssets,
         data: Arc<resonance_content::session::SessionData>,
-        available_fields: std::collections::BTreeSet<u32>,
+        available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<FieldEntry> {
+        self.validate_location(&data)?;
         ensure!(
-            self.map_id == assets.map_id
-                && self.position.iter().all(|v| v.is_finite())
-                && self.heading.is_finite()
-                && (0.0..360.0).contains(&self.heading),
-            "invalid saved field location"
+            self.field == assets.key,
+            "saved field differs from prepared field"
         );
         let new_game_plus = self.starts_new_game_plus();
         if !new_game_plus {
@@ -162,14 +192,6 @@ impl FieldCheckpoint {
                 "saved player position is outside the field ground"
             );
         }
-        let persistent = self.progress.into_state(&data)?;
-        let leader = i32::from(
-            persistent
-                .party
-                .as_ref()
-                .context("saved party is missing")?
-                .field_leader,
-        );
         Ok(FieldEntry {
             effect_palette: Default::default(),
             rising_light_destination: None,
@@ -182,7 +204,7 @@ impl FieldCheckpoint {
                 super::EntryKind::Restore
             },
             play_time: crate::clock::PlayTime::resume(self.played_ticks),
-            persistent,
+            persistent: self.progress.into_state(&data)?,
             data: Some(data),
             menu_data: None,
             menu_files: Default::default(),
@@ -193,9 +215,7 @@ impl FieldCheckpoint {
             position: self.position,
             heading: self.heading,
             idle_animation: None,
-            // Saved orbit settings are optional; field setup supplies the camera
-            // when they cannot be reused.
-            camera: self.camera.and_then(|camera| camera.entry(leader).ok()),
+            camera: self.camera.map(super::CameraEntry::Restore),
         })
     }
 }
@@ -214,14 +234,14 @@ mod tests {
         let mut camera = CameraRig::default();
         *camera.current_mut() = EntryCamera::following(1).camera;
         let saved = serde_json::json!({
-            "map_id": 340, "position": [0., 0., 0.], "heading": 0.,
+            "field": "fields/iselia-0340", "position": [0., 0., 0.], "heading": 0.,
             "camera": camera.settings(1).unwrap(), "played_ticks": 1234,
             "progress": {
-                "script_globals": vec![0; 256], "event_flags": [], "event_records": {},
+                "legacy_assets": [], "script_globals": vec![0; 256], "event_flags": [], "event_records": {},
                 "random_state": 7, "gameplay_random": GameplayRandom::new(42), "tick": 12,
                 "party": {
                     "battles": BattleStatistics::default(),
-                    "members": [], "formation": [], "items": {}, "found_items": [],
+                    "field_leader":"characters/test", "cooking":{"known":[],"recipe":null,"chef":"characters/test","full":false}, "members": [], "formation": [], "items": {}, "found_items": [],
                     "recent_items": [], "gald": 0, "spent_gald": 0,
                     "settings": {"battle_controls": [1, 2, 2, 2]}
                 }
