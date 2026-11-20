@@ -1,6 +1,7 @@
 script library;
 use std::items::ItemId;
 use game::world;
+use game::native;
 pub fn count(item: ItemId) -> i32 {
-    return world::item_count(i32(item));
+    return world::item_count(native::world::item(i32(item)));
 }
