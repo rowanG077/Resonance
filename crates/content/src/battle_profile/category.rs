@@ -38,6 +38,8 @@ pub enum Species {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Serialize,
     Deserialize,
     symphonia_script::AssetSchema,
@@ -60,9 +62,6 @@ impl Size {
             Self::Large => 2,
             Self::Huge => 3,
         }
-    }
-    pub fn resists_cyclone(self) -> bool {
-        matches!(self, Self::Large | Self::Huge)
     }
     pub fn wide_camera(self) -> bool {
         self == Self::Huge

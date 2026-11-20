@@ -64,6 +64,21 @@ pub enum Event<
         #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<F>,
     },
+    /// A callback-owned launch normalized to the same projectile recipe as the
+    /// resident table. Bank two refers to this technique's stored skill artwork.
+    EmitProjectile {
+        definition: Box<crate::battle_projectile::Projectile>,
+        hit: H,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<F>,
+    },
+    /// Recover living allies within horizontal range, excluding the action owner.
+    HealOtherAllies {
+        radius: f32,
+        percent: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tint: Option<[u8; 3]>,
+    },
     Throw {
         slot: WeaponSlot,
         flight: WeaponFlight,
@@ -83,6 +98,11 @@ pub enum Event<
     },
     /// Suppress hit reactions for this many updates; zero clears the protection.
     ReactionArmor(u16),
+    TransitionProtection(u16),
+    /// Reserve new action admissions while existing combat work continues.
+    ActionScene {
+        party_protection: u16,
+    },
     /// Restore a percentage of maximum HP on this frame.
     HealSelf(u8),
     DefenseUp(i16),
@@ -103,12 +123,21 @@ pub enum Event<
         slot: WeaponSlot,
         visible: bool,
     },
+    /// Restore the original carried appearance when this action ends or is interrupted.
+    ActionWeaponVisibility {
+        slot: WeaponSlot,
+        visible: bool,
+    },
     Trail {
         slot: WeaponSlot,
         duration: u16,
     },
-    Sound(S),
+    Sound {
+        cue: S,
+        priority: u8,
+    },
     Voice(Option<V>),
+    WeightedVoice(crate::battle_voice::Choice<V>),
     /// Choose a take when the event fires. Repeated entries give a take
     /// more weight. A condition distinguishes an automatic elemental
     /// change from a direct request for the same technique.
@@ -123,6 +152,10 @@ pub enum Event<
 }
 
 impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
+    pub fn sound(cue: S) -> Self {
+        Self::Sound { cue, priority: 1 }
+    }
+
     #[expect(
         clippy::type_complexity,
         reason = "Only the motion type changes across the seven event parameters."
@@ -140,6 +173,7 @@ impl<H> Event<H> {
         match self {
             Self::Contact(contact) => Some(&contact.hit),
             Self::Projectile { hit, .. } => hit.as_ref(),
+            Self::EmitProjectile { hit, .. } => Some(hit),
             Self::Throw { hit, .. } => Some(hit),
             _ => None,
         }
@@ -150,7 +184,7 @@ impl Event {
     /// Timeline audio and explicit contact/projectile feedback share one owner.
     pub fn sounds(&self) -> impl Iterator<Item = Sound> {
         let direct = match self {
-            Self::Sound(id) => Some(Sound::Cue(*id)),
+            Self::Sound { cue: id, .. } => Some(Sound::Cue(*id)),
             Self::Voice(sound) => *sound,
             _ => None,
         };
@@ -159,7 +193,11 @@ impl Event {
             Self::Projectile {
                 feedback: Some(feedback),
                 ..
-            } => Some(Sound::Cue(feedback.sound)),
+            }
+            | Self::EmitProjectile {
+                feedback: Some(feedback),
+                ..
+            } if feedback.sound != 0 => Some(Sound::Cue(feedback.sound)),
             _ => None,
         };
         let (choices, short): (&[Sound], _) = match self {
@@ -170,8 +208,13 @@ impl Event {
             } => (options, *short_if_delayed),
             _ => (&[], None),
         };
+        let weighted = match self {
+            Self::WeightedVoice(choice) => choice.sounds,
+            _ => [None; 2],
+        };
         [direct, contact, projectile]
             .into_iter()
+            .chain(weighted)
             .flatten()
             .chain(choices.iter().copied())
             .chain(short)
