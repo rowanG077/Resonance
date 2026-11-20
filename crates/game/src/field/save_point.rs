@@ -75,7 +75,8 @@ impl SavePoints {
                 .as_ref()
                 .context("memory-circle scripts were not prepared")?
                 .memory_unlock;
-            self.active = Some(service.start_with_arguments(events, &[i32::try_from(point)?])?);
+            self.active =
+                Some(service.start_with_arguments(events, &[i32::try_from(point)?.into()])?);
         }
         Ok(())
     }
@@ -244,16 +245,39 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu_fixture as source;
     use resonance_events::{Actor, Animation, SavePoint, animation::slot};
 
     use resonance_events::{MemoryCircleText, ResourceLibrary};
     use std::sync::Arc;
 
     fn fixture(world: GameWorld) -> (SavePoints, EventRuntime) {
-        struct Resources;
+        let (_source, library) = source::library_with(|root| {
+            source::write(
+                root,
+                "items/memory-gem/item.jsonc",
+                &serde_json::json!({
+                    "category":"article", "characters":"all", "stack_limit":20,
+                    "text":{"name":"Memory Gem","description":"","details":""}
+                }),
+            )?;
+            for name in ["treasure-reward", "treasure-open", "treasure-bag"] {
+                source::write(
+                    root,
+                    &format!("audio/sounds/effects/{name}/sound.jsonc"),
+                    &serde_json::json!({
+                        "kind":"effect", "file":format!("audio/sounds/effects/{name}/recipe.jsonc")
+                    }),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        struct Resources(resonance_content::library::Library);
         impl crate::authored::Resources for Resources {
-            fn asset(&mut self, _: &crate::authored::AssetReference) -> Result<()> {
-                anyhow::bail!("unexpected asset")
+            fn asset(&mut self, reference: &crate::authored::AssetReference) -> Result<()> {
+                self.0.asset_reference(&reference.kind, &reference.path)?;
+                Ok(())
             }
             fn message(&mut self, _: &str) -> Result<()> {
                 Ok(())
@@ -266,13 +290,14 @@ mod tests {
         let services = crate::authored::FieldServices::prepare(
             &mut Default::default(),
             &sources,
-            &mut Resources,
+            &mut Resources(library.clone()),
         )
         .unwrap();
         let program = Arc::new(
             symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap(),
         );
         let resources = ResourceLibrary {
+            library: Some(library),
             memory_circle_text: MemoryCircleText {
                 tutorial: vec![resonance_content::font::TextSpan {
                     text: "A notice".into(),
