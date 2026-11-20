@@ -209,8 +209,13 @@ impl Resource for Definition {
                     "invalid martial timeline"
                 );
                 for (_, event) in &action.events {
-                    if let Event::Pose(value) = event {
-                        pose(value)?;
+                    match event {
+                        Event::Pose(value) => pose(value)?,
+                        Event::WeightedVoice(choice) => choice.validate()?,
+                        Event::EmitProjectile { .. } => anyhow::bail!(
+                            "martial actions require named projectiles instead of native projectile callbacks"
+                        ),
+                        _ => {}
                     }
                 }
                 for step in &action.pose_sequence {
@@ -345,9 +350,9 @@ impl Definition {
         let mut result = Vec::new();
         if let Execution::Martial(action) = &self.execution {
             for (index, (_, event)) in action.events.iter().enumerate() {
-                if let Event::Sound(key) = event {
+                if let Event::Sound { cue: key, .. } = event {
                     result.push((
-                        format!("$[\"execution\"][\"events\"][{index}][1][\"sound\"]"),
+                        format!("$[\"execution\"][\"events\"][{index}][1][\"sound\"][\"cue\"]"),
                         key,
                     ));
                 }
