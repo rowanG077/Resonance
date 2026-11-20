@@ -1,6 +1,6 @@
 script library;
 use std::story::StoryFlag;
-use game::world;
+use game::native::world;
 pub fn enabled(flag: StoryFlag) -> bool {
     return world::flag(i32(flag));
 }

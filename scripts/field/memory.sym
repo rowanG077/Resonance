@@ -3,7 +3,8 @@ use game::memory;
 use game::memory::Message;
 use game::story;
 use std::story::StoryFlag;
-use std::items::ItemId;
+use game::items::Item;
+asset MemoryGem: Item = "items/memory-gem";
 const GreenNotice: i32 = 16;
 // Choice results are one-based message lines; cancellation returns zero.
 const Yes: i32 = 2;
@@ -13,7 +14,7 @@ pub task tutorial() {
 }
 pub task unlock(point: memory::Circle) {
     if await memory::choose(Message::Unlock) == Yes {
-        if !memory::unlock(point, i32(ItemId::MemoryGem)) {
+        if !memory::unlock(point, MemoryGem) {
             await memory::notice(Message::NoGem, 0);
         }
     }

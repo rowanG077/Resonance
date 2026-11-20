@@ -1,6 +1,8 @@
 script library;
 use game::audio;
-use std::effects::EffectId;
-pub fn play(cue: EffectId) {
-    audio::sound(i32(cue));
-}
+asset Reward: audio::Sound = "audio/sounds/effects/treasure-reward";
+asset Chest: audio::Sound = "audio/sounds/effects/treasure-open";
+asset Bag: audio::Sound = "audio/sounds/effects/treasure-bag";
+pub fn reward() { audio::sound(Reward); }
+pub fn chest() { audio::sound(Chest); }
+pub fn bag() { audio::sound(Bag); }
