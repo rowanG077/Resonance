@@ -1,10 +1,16 @@
 mod common;
+#[path = "common/formation.rs"]
+mod formation;
+use formation::native_formation;
+#[path = "../../game/tests/common/menu_fixture.rs"]
+mod menu_source;
 use resonance_events::*;
 use std::sync::Arc;
 use symphonia_script::{
     NativeCall as Call, Program, Width,
     message::{Message, Token},
 };
+use symphonia_script_vm::NativeValue;
 
 fn arg(code: &mut Vec<u16>, n: i32) {
     code.extend([0x0200, n as u16, (n as u32 >> 16) as u16, 0x3000, 0x4000]);
@@ -68,8 +74,10 @@ fn skit_media_ready_clock_audio_and_drain_have_separate_boundaries() {
         events.world.audio_commands.as_slice(),
         [
             AudioCommand::StopVoice,
-            AudioCommand::Voice { resource: 42, .. }
-        ]
+            AudioCommand::Named(NamedAudioCommand::Voice {
+                sound, sample_rate: Some(32000), ..
+            })
+        ] if sound.as_str() == "audio/sounds/test/skit-line"
     ));
     events.step().unwrap();
     let media = events.world.skit.as_ref().unwrap().media.as_ref().unwrap();
@@ -95,25 +103,35 @@ fn skit_media_ready_clock_audio_and_drain_have_separate_boundaries() {
 fn skit_portraits_move_independently_until_the_scripted_actor_arrives() {
     use resonance_content::skit::{PortraitAsset, PortraitImage, SkitCatalog};
 
-    let catalog = SkitCatalog {
-        skits: vec![],
-        preview_order: vec![],
-        resources: Default::default(),
-        portraits: [(
-            1,
-            PortraitAsset {
-                size: [8; 2],
-                scale: [1; 2],
-                images: vec![PortraitImage {
-                    texture: "portrait.png".into(),
-                    size: [8; 2],
-                }],
-            },
-        )]
-        .into(),
-        portrait_recipes: Default::default(),
-        media: Default::default(),
+    let mut catalog = SkitCatalog::default();
+    let key =
+        resonance_content::skit::document::portraits::Key::new("portraits/test/idle").unwrap();
+    let definition = resonance_content::skit::document::portraits::Document::States {
+        size: [8; 2],
+        initial: "idle".into(),
+        states: [("idle".into(), "portrait.png".into())].into(),
+        tracks: Default::default(),
     };
+    catalog.portrait_catalogue =
+        resonance_content::resources::Catalogue::new([(key.clone(), definition)]).unwrap();
+    catalog.native_portraits.portraits =
+        Arc::new(resonance_content::resources::NativeBindings::new([(1, key)]).unwrap());
+    catalog.portraits.insert(
+        catalog.native_portrait(1).unwrap(),
+        PortraitAsset {
+            size: [8; 2],
+            scale: [1; 2],
+            images: vec![PortraitImage {
+                texture: "portrait.png".into(),
+                size: [8; 2],
+            }],
+            initial: Default::default(),
+            states: Default::default(),
+            native_states: Default::default(),
+            tracks: Default::default(),
+            layers: Default::default(),
+        },
+    );
     let calls: &[(Call, &[i32])] = &[
         (
             Call::CreatePortrait,
@@ -163,16 +181,23 @@ fn skit_portraits_move_independently_until_the_scripted_actor_arrives() {
 }
 
 fn preparing_skit_voice() -> EventRuntime {
-    let mut media = resonance_content::skit::SkitCatalog {
-        skits: vec![],
-        preview_order: vec![],
-        resources: Default::default(),
-        portraits: Default::default(),
-        portrait_recipes: Default::default(),
-        media: Default::default(),
+    use resonance_content::{
+        resources::{Catalogue, NativeBindings},
+        skit::document,
     };
-    media.media.insert(
-        42,
+    let key = document::Key::new("skits/test/conversation").unwrap();
+    let sound = resonance_content::sound::Key::new("audio/sounds/test/skit-line").unwrap();
+    let definition: document::Definition = serde_json::from_value(serde_json::json!({
+        "script":"skits/test/conversation/scenario.sym"
+    }))
+    .unwrap();
+    let mut media = resonance_content::skit::SkitCatalog {
+        definitions: Catalogue::new([(key.clone(), definition)]).unwrap(),
+        voice_bindings: NativeBindings::new([(42, sound.clone())]).unwrap(),
+        ..Default::default()
+    };
+    media.voices.insert(
+        sound,
         resonance_content::skit::SkitMedia {
             voice: Some(resonance_content::field_audio::Voice {
                 path: "audio/speech/line.flac".into(),
@@ -186,7 +211,10 @@ fn preparing_skit_voice() -> EventRuntime {
         },
     );
     let mut world = GameWorld::default();
-    world.skit = Some(Default::default());
+    world.skit = Some(resonance_events::skit::Scene {
+        definition: Some(key),
+        ..Default::default()
+    });
     runtime(
         program(&script(&[(Call::PlayVoice, &[42])]), &[0x20ff]),
         ResourceLibrary {
@@ -245,11 +273,16 @@ fn carried_weapon_identity_survives_attach_and_throw_in_one_script_update() {
                     (Call::AttachActorToMember, &[500, owner, -1]),
                 ]);
                 let mut world = GameWorld::default();
-                world.insert_actor(owner, Actor::new(character, [0.; 3]));
-                world.insert_actor(500, Actor::new(model.raw(), [0.; 3]));
+                let body = character + 1000;
+                let mut carrier = Actor::new(body, [0.; 3]);
+                carrier.native_resource = Some(character);
+                let mut prop = Actor::new(2000, [0.; 3]);
+                prop.native_resource = Some(model.raw());
+                world.insert_actor(owner, carrier);
+                world.insert_actor(500, prop);
                 let resources = ResourceLibrary {
                     models: [(
-                        character,
+                        body,
                         ModelResource {
                             names: (0..8).map(|slot| format!("kk{slot:02}")).collect(),
                             ..Default::default()
@@ -264,7 +297,8 @@ fn carried_weapon_identity_survives_attach_and_throw_in_one_script_update() {
                 assert_eq!(
                     prop.field_weapon,
                     Some(FieldWeapon {
-                        character: character as u8,
+                        character: symphonia_constants::PartyCharacterId::try_from(character)
+                            .unwrap(),
                         slot: slot as u8
                     })
                 );
@@ -381,7 +415,8 @@ fn node_position_queries_and_setters_use_local_coordinates_and_preserve_rotation
         ..Default::default()
     };
     let mut world = controlled_world();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     world.insert_actor(1, Actor::new(1, [1000.; 3]));
     let mut events = runtime(program(&code, &[0x20ff]), resources, world);
     events.step().unwrap();
@@ -715,6 +750,7 @@ fn battle_rules_survive_saves_and_are_captured_when_an_encounter_starts() {
     let mut events = runtime(
         program(&setup, &battle),
         ResourceLibrary {
+            library: data.namespace.clone(),
             session_data: Some(data),
             ..Default::default()
         },
@@ -757,17 +793,17 @@ fn short_battle_command_waits_for_and_returns_the_real_outcome() {
             (Call::StartBattleSimple, &[30, 79, flags]),
             (Call::SetEventBit, &[123]),
         ]);
-        let mut events = runtime(program(&code, &[0x20ff]), Default::default(), world);
+        let resources = ResourceLibrary {
+            library: data.namespace.clone(),
+            session_data: Some(Arc::new(data.clone())),
+            ..Default::default()
+        };
+        let library = data.namespace.as_ref().unwrap();
+        let mut events = runtime(program(&code, &[0x20ff]), resources, world);
         let request = events.world.battle_request.clone().unwrap();
         assert_eq!(
             request.setup,
-            battle::Setup {
-                encounter: battle::Encounter::Formation(30),
-                arena: 79,
-                defeat,
-                music: None,
-                route: [0; 5],
-            }
+            native_formation(library, 30, 79, defeat).unwrap()
         );
         steps(&mut events, 3);
         assert!(!events.world.event_flags.contains(&123));
@@ -793,13 +829,37 @@ fn short_battle_command_waits_for_and_returns_the_real_outcome() {
 fn empty_slots_in_party_reunion_do_not_abort_the_event() {
     let session = Arc::new(common::session(&asset_root()));
     let mut party = party::Party::new(&session, Default::default()).unwrap();
-    party.formation = vec![1, 4];
+    party.formation = [1, 4]
+        .map(|id| session.namespace.as_ref().unwrap().native_key(id).unwrap())
+        .into();
     let mut world = GameWorld::default();
     world.party = Some(party);
     let resources = ResourceLibrary {
-        session_data: Some(session),
+        library: session.namespace.clone(),
+        session_data: Some(session.clone()),
         ..Default::default()
     };
+    let lookup = runtime(
+        program(&script(&[(Call::FindPartyMember, &[0x10007])]), &[0x20ff]),
+        resources.clone(),
+        world,
+    );
+    let empty = lookup.memory().read(0x20, Width::S32).unwrap();
+    assert_eq!(empty, 0);
+    let mut world = lookup.world;
+    for (operation, args, expected) in [
+        (Call::SetCharacterCostume, vec![empty, -1], 0),
+        (Call::SetCharacterCostume, vec![empty, 0], 0),
+        (Call::RemovePartyMember, vec![empty], 1),
+    ] {
+        let events = runtime(
+            program(&script(&[(operation, &args)]), &[0x20ff]),
+            resources.clone(),
+            world,
+        );
+        assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), expected);
+        world = events.world;
+    }
     let setup = script(&[
         (Call::AddPartyMember, &[2]),
         (Call::AddPartyMember, &[0]),
@@ -811,8 +871,19 @@ fn empty_slots_in_party_reunion_do_not_abort_the_event() {
     ]);
     let events = runtime(program(&setup, &[0x20ff]), resources, world);
     let party = events.world.party.as_ref().unwrap();
-    assert_eq!(party.formation, [1, 4, 2, 3, 9]);
-    assert_eq!(party.field_leader, 1);
+    assert_eq!(
+        party.formation,
+        [1, 4, 2, 3, 9].map(|id| session
+            .namespace
+            .as_ref()
+            .unwrap()
+            .native_key::<resonance_content::characters::Entry>(id)
+            .unwrap())
+    );
+    assert_eq!(
+        party.field_leader,
+        Some(session.namespace.as_ref().unwrap().native_key(1).unwrap())
+    );
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 1);
     assert!(events.world.event_flags.contains(&123));
 }
@@ -820,19 +891,32 @@ fn empty_slots_in_party_reunion_do_not_abort_the_event() {
 #[test]
 #[ignore = "requires locally cooked party definitions; no devices"]
 fn rebuilding_the_party_restores_its_leader_before_returning_field_control() {
-    let session = Arc::new(common::session(&asset_root()));
-    let mut party = party::Party::new(&session, Default::default()).unwrap();
-    party.formation = vec![1, 4];
-    party.field_leader = 4;
+    let resources = modeled_party_resources();
+    let session = resources.session_data.as_ref().unwrap();
+    let library = resources.library.as_ref().unwrap().clone();
+    let owners: [resonance_content::characters::Key; 2] =
+        [1, 4].map(|id| library.native_key(id).unwrap());
+    let mut party = party::Party::new(session, Default::default()).unwrap();
+    party.formation = owners.to_vec();
+    party.field_leader = Some(owners[1].clone());
     let mut world = GameWorld::default();
     world.party = Some(party);
     world.controlled_actor = 1;
-    world.insert_actor(1, Actor::new(1, [20., 30., 40.]));
-    let resources = ResourceLibrary {
-        session_data: Some(session),
-        models: [(3, model([animation::slot::IDLE], 60))].into(),
-        ..Default::default()
-    };
+    let body = resources
+        .costume_model(
+            &world
+                .party
+                .as_ref()
+                .unwrap()
+                .member(&owners[0])
+                .unwrap()
+                .costume,
+        )
+        .unwrap();
+    let mut actor = Actor::new(body, [20., 30., 40.]);
+    actor.character = Some(owners[0].clone());
+    actor.party_member = true;
+    world.insert_actor(1, actor);
     let setup = script(&[
         (Call::RemovePartyMember, &[1]),
         (Call::RemovePartyMember, &[4]),
@@ -844,8 +928,13 @@ fn rebuilding_the_party_restores_its_leader_before_returning_field_control() {
     ]);
     let events = runtime(program(&setup, &[0x20ff]), resources, world);
     let party = events.world.party.as_ref().unwrap();
-    assert_eq!(party.formation, [3, 1]);
-    assert_eq!(party.field_leader, 3);
+    assert_eq!(
+        party.formation,
+        [3, 1].map(|id| library
+            .native_key::<resonance_content::characters::Entry>(id)
+            .unwrap())
+    );
+    assert_eq!(party.field_leader, Some(library.native_key(3).unwrap()));
     assert_eq!(events.world.controlled_actor, 3);
     assert_eq!(events.world.actors[&3].position, [20., 30., 40.]);
     assert!(events.world.event_flags.contains(&123));
@@ -947,7 +1036,7 @@ fn actor_blend_properties_preserve_all_modes_and_particle_inheritance() {
     ];
     for mode in 0..8 {
         let mut world = GameWorld::default();
-        world.actors.insert(102, Actor::new(0, [0.; 3]));
+        world.actors.insert(102, Actor::empty([0.; 3]));
         let main = script(&[
             (Call::SetActorProperty, &[102, 45, mode + 8]),
             (Call::GetActorProperty, &[102, 45]),
@@ -1101,6 +1190,100 @@ fn enemy_pause_property_retains_negative_values_and_counts_down_positive_values(
 }
 
 #[test]
+fn actor_exists_checks_the_formation_members_live_field_actor() {
+    let resources = modeled_party_resources();
+    let party =
+        party::Party::new(resources.session_data.as_ref().unwrap(), Default::default()).unwrap();
+    let owner = party.formation[0].clone();
+    let mut code = Vec::new();
+    native(&mut code, Call::FindPartyMember, &[0x10000]);
+    code.extend([0x3000, 0x1200, 0x20, 0x3000, 0x4000]);
+    code.push(0x2000 | Call::ActorExists as u16);
+    code.push(0x20ff);
+    let program = program(&code, &[0x20ff]);
+    for (party_member, expected) in [(None, 0), (Some(false), 0), (Some(true), 1)] {
+        let mut world = GameWorld::default();
+        world.party = Some(party.clone());
+        if let Some(party_member) = party_member {
+            let mut actor = Actor::new(1, [0.; 3]);
+            actor.character = Some(owner.clone());
+            actor.party_member = party_member;
+            world.insert_actor(42, actor);
+        }
+        let events = runtime(program.clone(), resources.clone(), world);
+        assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), expected);
+    }
+}
+
+#[test]
+fn affinity_result_can_spawn_a_party_actor_and_a_separate_scene_copy() {
+    let mut resources = modeled_party_resources();
+    let party =
+        party::Party::new(resources.session_data.as_ref().unwrap(), Default::default()).unwrap();
+    let owner = menu_source::character(4);
+    let model = resources
+        .costume_model(&party.member(&owner).unwrap().costume)
+        .unwrap();
+    resources
+        .models
+        .get_mut(&model)
+        .unwrap()
+        .names
+        .push("hand".into());
+    let mut world = GameWorld::default();
+    world.party = Some(party);
+    let mut code = vec![0x1200, 0x100];
+    native(
+        &mut code,
+        Call::RankCharacterAffinity,
+        &[0, 0, 0, 1, 0, 0, 0, 0, 0],
+    );
+    code.extend([0x3010, 0x3000]); // Save the character key for subsequent calls.
+    let ranked = [0x1200, 0x100, 0x3000, 0x4000];
+    for slot in [None, Some(1043)] {
+        if let Some(slot) = slot {
+            arg(&mut code, slot);
+        } else {
+            code.extend(ranked);
+        }
+        for value in [50, -100, 0, 200] {
+            arg(&mut code, value);
+        }
+        code.extend(ranked);
+        arg(&mut code, 0);
+        arg(&mut code, 0);
+        code.push(0x2000 | Call::SpawnActor as u16);
+    }
+    code.extend(ranked);
+    arg(&mut code, 180);
+    code.push(0x2000 | Call::SetActorHeading as u16);
+    native(&mut code, Call::SpawnActor, &[3, 0, 0, 0, 0, 3, 0, 0]);
+    arg(&mut code, 1043);
+    code.extend(ranked);
+    arg(&mut code, 0);
+    code.push(0x2000 | Call::AttachActorToMember as u16);
+    code.push(0x20ff);
+    let events = runtime(program(&code, &[0x20ff]), resources, world);
+    assert_eq!(events.world.party_actor(&owner).unwrap(), Some(4));
+    assert_eq!(
+        events
+            .world
+            .party_actor(&menu_source::character(3))
+            .unwrap(),
+        Some(3)
+    );
+    assert_eq!(events.world.actors[&4].target_heading, 180.);
+    assert!(!events.world.actors[&1043].party_member);
+    let attached = events.world.actors[&1043].attachment.as_ref().unwrap();
+    assert_eq!((attached.actor, attached.bone.as_str()), (4, "hand"));
+    for slot in [4, 1043] {
+        let actor = &events.world.actors[&slot];
+        assert_eq!(actor.character.as_ref(), Some(&owner));
+        assert_eq!(actor.model_resource(), Some(model));
+    }
+}
+
+#[test]
 fn named_nodes_use_the_active_costume_for_visibility_and_attachments() {
     for (name, encoded) in [
         ("sword", b"sword".as_slice()),
@@ -1129,7 +1312,7 @@ fn named_nodes_use_the_active_costume_for_visibility_and_attachments() {
         bytes.push(0);
 
         let mut actor = Actor::new(9, [0.; 3]);
-        actor.appearance.costume = 1;
+        actor.appearance.model = Some(0);
         let resources = ResourceLibrary {
             joint_mappings: std::sync::Arc::new(
                 [("Bone_sebone03".into(), "spine-03".into())].into(),
@@ -1143,7 +1326,7 @@ fn named_nodes_use_the_active_costume_for_visibility_and_attachments() {
                     },
                 ),
                 (
-                    actor.model_resource(),
+                    actor.model_resource().unwrap(),
                     ModelResource {
                         names: vec!["root".into(), name.into()],
                         ..Default::default()
@@ -1192,7 +1375,8 @@ fn named_nodes_warn_once_when_a_mapped_joint_is_missing() {
         ..Default::default()
     };
     let mut world = GameWorld::default();
-    world.current_field = Some(136);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/node-warning").unwrap());
     world.insert_actor(9, Actor::new(7, [0.; 3]));
     let events = runtime(Arc::new(Program::decode(&bytes).unwrap()), resources, world);
     assert_eq!(events.memory().read(0x100, Width::S32).unwrap(), -1);
@@ -1203,48 +1387,337 @@ fn named_nodes_warn_once_when_a_mapped_joint_is_missing() {
         "spine-03",
         "actor 9",
         "model Some(7)",
-        "field Some(136)",
+        "fields/node-warning",
     ] {
         assert!(message.contains(context), "{message}");
     }
 }
 
 #[test]
-#[ignore = "requires locally cooked party definitions; no devices"]
+#[ignore = "requires the retail costume and model catalogues"]
+fn original_costumes_round_trip_each_characters_own_selectors() {
+    use resonance_content::{appearance, characters, field::document, resources::NativeBindings};
+    use symphonia_script_vm::NativeAssetResolver;
+    let library = resonance_content::library::Library::open(&asset_root(), &[]).unwrap();
+    let models = library
+        .document::<NativeBindings<document::Model>>(document::MODELS)
+        .unwrap();
+    let resources = ResourceLibrary {
+        library: Some(library.clone()),
+        ..Default::default()
+    };
+    for character in 1..=9 {
+        let owner = library.native_key::<characters::Entry>(character).unwrap();
+        for selector in 0..if character == 9 { 4 } else { 5 } {
+            let costume = resources
+                .costume(&owner, &NativeValue::Scalar(selector))
+                .unwrap();
+            let asset = ResourceLibrary::asset(&costume);
+            assert_eq!(
+                resources
+                    .project_native(asset.asset_ref().unwrap())
+                    .unwrap(),
+                selector
+            );
+            let model = appearance::costume_resource(character, selector as u8);
+            assert_eq!(
+                &resources.costume_model_key(&costume).unwrap(),
+                models.target(model).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn costume_change_selects_a_body_and_survives_save() {
-    let data = Arc::new(common::session(&asset_root()));
-    let body = resonance_content::appearance::costume_resource(4, 2);
-    let setup = script(&[(Call::SetCharacterCostume, &[4, 2])]);
-    let mut world = GameWorld::default();
-    world.party = Some(party::Party::new(&data, Default::default()).unwrap());
-    world.actors.insert(4, Actor::new(4, [0.; 3]));
-    let events = runtime(
-        program(&setup, &[0x20ff]),
-        ResourceLibrary {
-            session_data: Some(data),
-            models: [
-                (4, model([12], 20)),
-                (
-                    body,
+    use resonance_content::{costumes, field::document, resources::Key, session::SessionData};
+    use symphonia_script_vm::NativeValue;
+    let owner = menu_source::character(4);
+    let original = costumes::Key::new("costumes/test-4").unwrap();
+    let selected = costumes::Key::new("costumes/test-4-variant").unwrap();
+    let base = document::ModelKey::new("models/field/costume-base").unwrap();
+    let variant = document::ModelKey::new("models/field/costume-variant").unwrap();
+    let (_source, library) = menu_source::library_with(|root| {
+        for (costume, body) in [(&original, &base), (&selected, &variant)] {
+            menu_source::write(
+                root,
+                &costume.entry_path(),
+                &serde_json::json!({
+                    "character":owner,"field":body
+                }),
+            )?;
+            menu_source::write(
+                root,
+                &body.entry_path(),
+                &serde_json::json!({
+                    "character":owner,"parts":[{"mesh":"models/field/fixture.glb"}]
+                }),
+            )?;
+        }
+        menu_source::write(
+            root,
+            "bindings/costumes.jsonc",
+            &serde_json::json!({
+                (owner.as_str()): {"0":original,"2":selected}
+            }),
+        )
+    })
+    .unwrap();
+    let data = Arc::new(SessionData::load(&menu_source::files(&library).unwrap()).unwrap());
+    let models = library.catalogue::<document::Model>().unwrap();
+    let base_handle = u32::try_from(models.resolve(&base).unwrap()).unwrap();
+    let variant_handle = u32::try_from(models.resolve(&variant).unwrap()).unwrap();
+    assert_eq!(base_handle, 0, "model zero is a genuine prepared body");
+    let resources = ResourceLibrary {
+        library: Some(library.clone()),
+        session_data: Some(data.clone()),
+        dynamic_resources: true,
+        models: [(
+            base_handle,
+            ModelResource {
+                key: Some(base.clone()),
+                character: Some(owner.clone()),
+                ..model([12], 20)
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let start = |resources: &ResourceLibrary| {
+        let mut world = GameWorld::default();
+        world.party = Some(party::Party::new(&data, Default::default()).unwrap());
+        let mut actor = Actor::new(base_handle, [0.; 3]);
+        actor.character = Some(owner.clone());
+        actor.party_member = true;
+        let mut cameo = actor.clone();
+        cameo.party_member = false;
+        world.insert_actor(40, cameo);
+        world.insert_actor(4, actor);
+        runtime(
+            program(&script(&[(Call::SetCharacterCostume, &[4, 2])]), &[0x20ff]),
+            resources.clone(),
+            world,
+        )
+    };
+    let mut events = start(&resources);
+    let request = events.world.resource_requests.first().unwrap().clone();
+    assert_eq!(request.action, ResourceAction::Prepare);
+    assert_eq!(
+        request.selection,
+        document::ResourceSelection::Model {
+            model: variant.clone(),
+            binding: None
+        }
+    );
+    let tick = events.tick();
+    steps(&mut events, 3);
+    assert_eq!(
+        events.tick(),
+        tick,
+        "cold preparation does not advance the scene"
+    );
+    assert!(!events.main_finished());
+    assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 0);
+    assert_eq!(
+        events
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .member(&owner)
+            .unwrap()
+            .costume,
+        original
+    );
+    assert_eq!(events.world.actors[&4].model_resource(), Some(base_handle));
+    events
+        .install_resource(
+            &request,
+            ResourceLibrary {
+                library: Some(library.clone()),
+                models: [(
+                    variant_handle,
                     ModelResource {
+                        key: Some(variant),
+                        character: Some(owner.clone()),
                         hidden_nodes: [38].into(),
                         ..model([12], 20)
                     },
-                ),
-            ]
-            .into(),
-            ..Default::default()
-        },
+                )]
+                .into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    events.step().unwrap();
+    assert!(events.main_finished());
+    let asset = |key: &Key<costumes::Entry>| {
+        NativeValue::Asset(symphonia_script::authored::AssetReference {
+            family: "costume".into(),
+            key: key.as_str().into(),
+        })
+    };
+    let resident = start(events.resources());
+    assert!(resident.main_finished());
+    assert!(resident.world.resource_requests.is_empty());
+    for events in [&events, &resident] {
+        assert_eq!(
+            events.memory().read_value(0x20, Width::S32).unwrap(),
+            asset(&original)
+        );
+        assert_eq!(events.world.actors[&4].resource, Some(base_handle));
+        assert_eq!(
+            events.world.actors[&4].model_resource(),
+            Some(variant_handle)
+        );
+        assert_eq!(events.world.actors[&4].appearance.hidden_nodes, [38].into());
+        assert_eq!(
+            events.world.actors[&40].model_resource(),
+            Some(base_handle),
+            "a same-owner cameo retains its declared body"
+        );
+        assert!(events.world.actors[&40].appearance.hidden_nodes.is_empty());
+    }
+    let mut spawn = Vec::new();
+    for value in [41, 0, 0, 0, 0] {
+        arg(&mut spawn, value);
+    }
+    spawn.extend([0x1200, 0x100, 0x3000, 0x4000]);
+    arg(&mut spawn, 0);
+    arg(&mut spawn, 0);
+    spawn.extend([0x2000 | Call::SpawnActor as u16, 0x20ff]);
+    let (cameo_world, mut cameo_memory) = saved_world(&events);
+    cameo_memory
+        .write_value(0x100, Width::S32, &ResourceLibrary::asset(&base))
+        .unwrap();
+    let mut cameo = EventRuntime::with_state(
+        program(&spawn, &[0x20ff]),
+        Arc::new(events.resources().clone()),
+        cameo_world,
+        cameo_memory,
+    )
+    .unwrap();
+    cameo.step().unwrap();
+    assert_eq!(cameo.world.actors[&41].model_resource(), Some(base_handle));
+    let (world, memory) = saved_world(&events);
+    let restored = EventRuntime::with_state(
+        program(&script(&[(Call::SetCharacterCostume, &[4, -1])]), &[0x20ff]),
+        Arc::new(events.resources().clone()),
         world,
+        memory,
+    )
+    .unwrap();
+    assert_eq!(
+        restored.memory().read_value(0x20, Width::S32).unwrap(),
+        asset(&selected)
     );
-    assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 0);
-    assert_eq!(events.world.actors[&4].resource, 4);
-    assert_eq!(events.world.actors[&4].model_resource(), body);
-    assert_eq!(events.world.actors[&4].appearance.hidden_nodes, [38].into());
-    let query = script(&[(Call::SetCharacterCostume, &[4, -1])]);
-    let restored = reload(&events, &query, &[0x20ff]);
-    assert_eq!(restored.memory().read(0x20, Width::S32).unwrap(), 2);
-    assert_eq!(restored.world.party.as_ref().unwrap().members[3].costume, 2);
+    assert_eq!(
+        restored
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .member(&owner)
+            .unwrap()
+            .costume,
+        selected
+    );
+    let mut cancelled = start(&resources);
+    let pending = cancelled.world.resource_requests[0].operation.clone();
+    let tick = cancelled.tick();
+    cancelled.cancel();
+    assert_eq!(pending.progress().outcome, Some(Outcome::Cancelled));
+    assert!(cancelled.world.resource_requests.is_empty());
+    cancelled.step().unwrap();
+    assert_eq!(
+        cancelled.tick(),
+        tick + 1,
+        "cancelled preparation releases its clock gate"
+    );
+    assert_eq!(
+        cancelled
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .member(&owner)
+            .unwrap()
+            .costume,
+        original
+    );
+    assert_eq!(
+        cancelled.world.actors[&4].model_resource(),
+        Some(base_handle)
+    );
+    assert!(
+        cancelled.world.actors[&4]
+            .appearance
+            .hidden_nodes
+            .is_empty()
+    );
+}
+
+#[test]
+fn ex_gem_query_returns_the_equipped_skill_and_updates_only_write_the_slot() {
+    use resonance_content::session::SessionData;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let (_root, library) = menu_source::library_with(|root| {
+        let mut bindings = BTreeMap::new();
+        let mut levels = BTreeMap::new();
+        for level in 1..=4 {
+            let mut choices = Vec::new();
+            for id in (level - 1) * 4 + 1..=level * 4 {
+                let key = format!("ex-skills/choice-{id}");
+                menu_source::write(root, &format!("{key}/skill.jsonc"), &json!({}))?;
+                bindings.insert(id, key.clone());
+                choices.push(key);
+            }
+            levels.insert(level, choices);
+        }
+        menu_source::write(root, "bindings/ex-skills.jsonc", &bindings)?;
+        let path = menu_source::character(1).entry_path();
+        let mut owner: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
+        owner["ex"] = json!({"levels": levels, "compounds": []});
+        menu_source::write(root, &path, &owner)
+    })
+    .unwrap();
+    let files = menu_source::files(&library).unwrap();
+    let session = Arc::new(SessionData::load(&files).unwrap());
+    let skill = library
+        .native_key::<resonance_content::ex_skills::Skill>(1)
+        .unwrap();
+    let mut world = GameWorld::default();
+    world.party = Some(party::Party::new(&session, Default::default()).unwrap());
+    let resources = ResourceLibrary {
+        library: Some(library),
+        session_data: Some(session),
+        ..Default::default()
+    };
+    let mut code = Vec::new();
+    native(&mut code, Call::ConfigureExGem, &[1, 0, 1, 1]);
+    native(&mut code, Call::ConfigureExGem, &[1, 0, -1, 2]);
+    native(&mut code, Call::ConfigureExGem, &[1, 1, 1, 2]);
+    native(&mut code, Call::ConfigureExGem, &[1, 1, 0, 3]);
+    code.extend([0x1200, 0x100]);
+    native(&mut code, Call::ReadCoordinateRegister, &[0]);
+    code.extend([0x3010, 0x3000, 0x1200, 0x104]);
+    native(&mut code, Call::ReadCoordinateRegister, &[1]);
+    // Retail scripts compare the returned skill key to its numeric selector.
+    code.extend([0x0200, 1, 0, 0x3020, 0x3010, 0x3000]);
+    native(&mut code, Call::YieldCommand, &[0, 1]);
+    native(&mut code, Call::ConfigureExGem, &[1, 0, 2, 1]);
+    code.push(0x20ff);
+    let mut events = runtime(program(&code, &[0x20ff]), resources, world);
+    assert_eq!(events.memory().read(0x100, Width::S32).unwrap(), 1);
+    assert_eq!(events.memory().read(0x104, Width::S32).unwrap(), 1);
+    let error = format!("{:#}", events.step().unwrap_err());
+    assert!(error.contains("EX skill does not match gem"), "{error}");
+    let member = &events.world.party.as_ref().unwrap().members[0];
+    assert_eq!(member.ex_gems, [1, 0, 0, 0]);
+    assert_eq!(member.ex_skills, [Some(skill), None, None, None]);
 }
 
 #[test]
@@ -1252,13 +1725,46 @@ fn costume_change_selects_a_body_and_survives_save() {
 fn script_collection_and_character_changes_survive_save_without_stale_shortcuts() {
     let files = common::files(&asset_root());
     let data = Arc::new(resonance_content::session::SessionData::load(&files).unwrap());
+    let library = files.library().unwrap().clone();
+    let resources = ResourceLibrary {
+        library: Some(library),
+        session_data: Some(data.clone()),
+        text: Arc::new(resonance_content::session::GameText::load(&files).unwrap()),
+        ..Default::default()
+    };
+    let native = |selector| symphonia_script_vm::NativeValue::Scalar(selector);
+    let owner = resources
+        .key::<resonance_content::characters::Entry>(&native(5))
+        .unwrap();
+    let first = resources
+        .key::<resonance_content::characters::Entry>(&native(1))
+        .unwrap();
+    let second = resources
+        .key::<resonance_content::characters::Entry>(&native(2))
+        .unwrap();
+    let arte = resources
+        .key::<resonance_content::arte::document::Entry>(&native(139))
+        .unwrap();
+    let title = resources
+        .key::<resonance_content::titles::Entry>(&native(262))
+        .unwrap();
+    let recipe = resources
+        .key::<resonance_content::cooking::Recipe>(&native(0))
+        .unwrap();
+    let figurine = resources
+        .key::<resonance_content::figurine::Figurine>(&native(50))
+        .unwrap();
     let mut party = party::Party::new(&data, Default::default()).unwrap();
-    party.members[4].techniques.insert(139);
-    party.members[4].disabled_techniques.insert(139);
-    party.members[4].shortcuts[0] = 139;
-    party.members[0].assist_shortcuts[0] = Some(party::TechniqueShortcut {
-        character: 4,
-        technique: 139,
+    let index = party.member_index(&owner).unwrap();
+    party.members[index].techniques.insert(arte.clone());
+    party.members[index]
+        .disabled_techniques
+        .insert(arte.clone());
+    party.members[index].shortcuts[0] = Some(arte.clone());
+    let first_index = party.member_index(&first).unwrap();
+    party.members[first_index].assist_shortcuts[0] = Some(party::TechniqueShortcut {
+        character: owner.clone(),
+        technique: arte.clone(),
     });
     let setup = script(&[
         (Call::ConfigureFigurine, &[0, 50]),
@@ -1271,16 +1777,14 @@ fn script_collection_and_character_changes_survive_save_without_stale_shortcuts(
     ]);
     let mut world = GameWorld::default();
     world.party = Some(party);
-    let events = runtime(
-        program(&setup, &[0x20ff]),
-        ResourceLibrary {
-            session_data: Some(data),
-            text: Arc::new(resonance_content::session::GameText::load(&files).unwrap()),
-            ..Default::default()
-        },
-        world,
+    let events = runtime(program(&setup, &[0x20ff]), resources, world);
+    assert_eq!(
+        events.memory().read_value(0x20, Width::S32).unwrap(),
+        symphonia_script_vm::NativeValue::Asset(symphonia_script::authored::AssetReference {
+            family: "title".into(),
+            key: title.as_str().into()
+        })
     );
-    assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 262);
     let restored = reload(
         &events,
         &script(&[(Call::HasTechnique, &[5, 139])]),
@@ -1288,36 +1792,61 @@ fn script_collection_and_character_changes_survive_save_without_stale_shortcuts(
     );
     assert_eq!(restored.memory().read(0x20, Width::S32).unwrap(), 0);
     let party = restored.world.party.as_ref().unwrap();
-    assert!(party.figurines.contains(&50));
-    assert_eq!(party.members[0].cooking[0], 8);
-    assert_eq!(party.members[1].title, 6);
-    assert!(!party.members[1].titles.contains(&6));
-    assert_eq!(party.members[4].shortcuts[0], 0);
-    assert!(!party.members[4].disabled_techniques.contains(&139));
-    assert!(party.members[0].assist_shortcuts[0].is_none());
+    assert!(party.figurines.contains(&figurine));
+    assert_eq!(party.member(&first).unwrap().cooking[&recipe], 8);
+    assert_eq!(party.member(&second).unwrap().title, title);
+    assert!(!party.member(&second).unwrap().titles.contains(&title));
+    assert_eq!(party.member(&owner).unwrap().shortcuts[0], None);
+    assert!(
+        !party
+            .member(&owner)
+            .unwrap()
+            .disabled_techniques
+            .contains(&arte)
+    );
+    assert!(party.member(&first).unwrap().assist_shortcuts[0].is_none());
 }
 
 #[test]
 #[ignore = "requires locally cooked party definitions; no devices"]
 fn collection_services_track_discovery_and_preserve_awarded_completion() {
+    use symphonia_script_vm::NativeValue;
     let data = Arc::new(common::session(&asset_root()));
     let menu = data.rules.as_ref().unwrap().clone();
-    let library = resonance_content::library::Library::open(&asset_root(), &[]).unwrap();
+    let library = data.namespace.as_ref().unwrap().clone();
     let skits =
         resonance_content::skit::document::capture(&mut library.snapshot(), &|| false).unwrap();
     skits.validate().unwrap();
-    let group = i32::from(menu.monsters().unwrap().records[29].unseen_count_group);
+    let resources = ResourceLibrary {
+        library: Some(library),
+        session_data: Some(data.clone()),
+        menu_data: Some(menu.clone()),
+        ..Default::default()
+    };
+    let monster = resources
+        .key::<resonance_content::monster::Monster>(&NativeValue::Scalar(29))
+        .unwrap();
+    let figurine = resources
+        .key::<resonance_content::figurine::Figurine>(&NativeValue::Scalar(50))
+        .unwrap();
+    let group = i32::from(menu.monsters().unwrap().records[&monster].unseen_count_group);
     let mut party = party::Party::new(&data, Default::default()).unwrap();
     party.monsters = menu
         .monsters()
         .unwrap()
         .records
         .iter()
-        .filter(|m| m.id != 29)
-        .map(|m| (m.id, party::MonsterKnowledge::default()))
+        .filter(|(key, _)| **key != monster)
+        .map(|(key, _)| (key.clone(), party::MonsterKnowledge::default()))
         .collect();
-    party.figurines = (0..resonance_content::figurine::FIGURINE_COUNT as u16)
-        .filter(|&id| id != 50)
+    party.figurines = resources
+        .namespace()
+        .unwrap()
+        .catalogue::<resonance_content::figurine::Figurine>()
+        .unwrap()
+        .iter()
+        .map(|(key, _)| key.clone())
+        .filter(|key| *key != figurine)
         .collect();
     let calls: &[(Call, &[i32], i32)] = &[
         (Call::FieldSystem, &[2, group], 1),
@@ -1333,9 +1862,15 @@ fn collection_services_track_discovery_and_preserve_awarded_completion() {
         (Call::ConfigureFigurine, &[0, 50], 0),
         (Call::FieldSystem, &[5, 0], 1),
         (Call::FieldSystem, &[8, 0], 1),
+        (Call::FieldSystem, &[9, 1], 0),
+        (Call::FieldSystem, &[6, 0], 1),
+        (Call::FieldSystem, &[9, 0], 1),
+        (Call::FieldSystem, &[6, 0], 0),
+        (Call::FieldSystem, &[10, 1], 1),
+        (Call::FieldSystem, &[11, 1], 1),
         (Call::FieldSystem, &[1, 0], 9876),
         (Call::GetReplaySkit, &[-1], skits.preview_order.len() as i32),
-        (Call::GetReplaySkit, &[0], i32::from(skits.preview_order[0])),
+        (Call::GetReplaySkit, &[0], 0),
         (Call::GetReplaySkit, &[skits.preview_order.len() as i32], -1),
         (Call::GetReplaySkit, &[-2], -1),
     ];
@@ -1356,31 +1891,35 @@ fn collection_services_track_discovery_and_preserve_awarded_completion() {
     let mut world = GameWorld::default();
     world.party = Some(party);
     world.played_ticks = 9876;
+    let first_skit = ResourceLibrary::asset(&skits.preview_order[0]);
     let events = runtime(
         program(&code, &[0x20ff]),
         ResourceLibrary {
-            session_data: Some(data),
-            menu_data: Some(menu),
             skits: Some(Arc::new(skits)),
-            ..Default::default()
+            ..resources
         },
         world,
     );
     for (i, (call, args, expected)) in calls.iter().enumerate() {
+        let expected = if *call == Call::GetReplaySkit && *args == [0] {
+            first_skit.clone()
+        } else {
+            NativeValue::Scalar(*expected)
+        };
         assert_eq!(
             events
                 .memory()
-                .read(0x100 + i as u16 * 4, Width::S32)
+                .read_value(0x100 + i as u16 * 4, Width::S32)
                 .unwrap(),
-            *expected,
+            expected,
             "{call:?} {args:?}"
         );
     }
     let restored = reload(&events, &[0x20ff], &[0x20ff]);
     let party = restored.world.party.as_ref().unwrap();
     assert!(party.monster_book_complete && party.figurine_book_complete);
-    assert!(!party.monsters[&29].seen);
-    assert!(party.monsters[&29].scanned);
+    assert!(!party.monsters[&monster].seen);
+    assert!(party.monsters[&monster].scanned);
 }
 
 #[test]
@@ -2378,9 +2917,9 @@ fn actor_geometry_resolves_attachments_without_changing_script_coordinates() {
         ..Default::default()
     };
     let mut world = GameWorld::default();
-    world.actors.insert(1, Actor::new(0, [0.; 3]));
+    world.actors.insert(1, Actor::empty([0.; 3]));
     world.actors.insert(10, Actor::new(1, [300., 0., 400.]));
-    let mut attached = Actor::new(0, [0.; 3]);
+    let mut attached = Actor::empty([0.; 3]);
     attached.attachment = Some(Attachment {
         actor: 10,
         bone: "root".into(),
@@ -2507,7 +3046,8 @@ fn bone_scale_tweens_from_bind_pose_and_survives_other_controller_commands() {
 #[test]
 fn field_bone_tweens_take_their_first_step_on_the_next_model_update() {
     let mut world = GameWorld::default();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     world.insert_actor(5, Actor::new(5, [0.; 3]));
     let mut resources = blinking_models(&[5]);
     resources.models.get_mut(&5).unwrap().names = vec!["neck".into(), "head".into()];
@@ -2528,7 +3068,7 @@ fn field_bone_tweens_take_their_first_step_on_the_next_model_update() {
     let model = events.world.field_model_actor(5).unwrap();
     assert!(model.appearance.bone_adjustments.is_empty());
     assert_eq!(
-        events.eye_frame(model),
+        events.eye_frame(model).unwrap(),
         events.world.actors[&5].appearance.eyes.unwrap().frame,
         "turning the head must keep the current blink frame"
     );
@@ -2798,16 +3338,24 @@ fn controlled_actor_ambient_sound_starts_and_stops_on_the_current_leader() {
     world.controlled_actor = 5;
     world.input_enabled = true;
     world.insert_actor(5, Actor::new(5, [0.; 3]));
-    let mut events = runtime(program(&setup, &clear), Default::default(), world);
+    let resources = scene_resources();
+    let key = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::sound::Definition>(181)
+        .unwrap();
+    let mut events = runtime(program(&setup, &clear), resources, world);
     steps(&mut events, 2);
     assert!(matches!(
         events.world.audio_commands.as_slice(),
-        [AudioCommand::RepeatSound {
-            id: 181,
+        [AudioCommand::Named(NamedAudioCommand::Sound {
+            sound,
+            repeat: true,
             volume: 72,
-            slot: 5,
+            slot: Some(5),
             ..
-        }]
+        })] if sound == &key
     ));
     events.world.audio_commands.clear();
     assert!(events.trigger(42, true).unwrap());
@@ -2821,6 +3369,13 @@ fn controlled_actor_ambient_sound_starts_and_stops_on_the_current_leader() {
 
 #[test]
 fn actor_sounds_attenuate_pan_and_ignore_removed_emitters() {
+    let resources = scene_resources();
+    let sound_key = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::sound::Definition>(154)
+        .unwrap();
     let code = script(&[
         (Call::PlayActorSound, &[10, 154, 200, 1000]),
         (Call::PlayActorSound, &[11, 154, 200, 1000]),
@@ -2836,32 +3391,43 @@ fn actor_sounds_attenuate_pan_and_ignore_removed_emitters() {
     camera.position = [0., -1000., 0.];
     camera.target = [0.; 3];
     world.field_camera = Some(camera);
-    let events = runtime(program(&code, &[0x20ff]), Default::default(), world);
+    let events = runtime(program(&code, &[0x20ff]), resources, world);
     let commands = &events.world.audio_commands;
     assert_eq!(commands.len(), 3);
     assert!(matches!(
-        commands[0],
-        AudioCommand::Sound {
-            id: 154,
+        &commands[0],
+        AudioCommand::Named(NamedAudioCommand::Sound {
+            sound,
             volume: 100,
             pan: 0..64,
-            slot: None
-        }
+            slot: None,
+            repeat: false,
+        }) if sound == &sound_key
     ));
     assert!(matches!(
-        commands[1],
-        AudioCommand::Sound {
-            id: 154,
+        &commands[1],
+        AudioCommand::Named(NamedAudioCommand::Sound {
+            sound,
             volume: 22,
             pan: 65..=127,
-            slot: None
-        }
+            slot: None,
+            repeat: false,
+        }) if sound == &sound_key
     ));
-    assert!(matches!(commands[2], AudioCommand::Sound { volume: 0, .. }));
+    assert!(
+        matches!(&commands[2], AudioCommand::Named(NamedAudioCommand::Sound { sound, volume: 0, .. }) if sound == &sound_key)
+    );
 }
 
 #[test]
 fn sewer_actor_sound_sentinel_preserves_the_preceding_cue() {
+    let resources = scene_resources();
+    let sound_key = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::sound::Definition>(318)
+        .unwrap();
     // SEW_D00's background event plays cue 318, then immediately issues
     // PlayActorSound(actor, -1, 0, 0). Actor audio uses an unbound voice:
     // the sentinel neither starts a sound nor releases the preceding cue.
@@ -2874,21 +3440,29 @@ fn sewer_actor_sound_sentinel_preserves_the_preceding_cue() {
         world.controlled_actor = 1;
         world.insert_actor(1, Actor::new(1, [0.; 3]));
         world.insert_actor(10, Actor::new(1, [0.; 3]));
-        let events = runtime(program(&code, &[0x20ff]), Default::default(), world);
+        let events = runtime(program(&code, &[0x20ff]), resources.clone(), world);
         assert!(matches!(
             events.world.audio_commands.as_slice(),
-            [AudioCommand::Sound {
-                id: 318,
+            [AudioCommand::Named(NamedAudioCommand::Sound {
+                sound,
                 volume: 127,
                 pan: 64,
                 slot: None,
-            }]
+                repeat: false,
+            })] if sound == &sound_key
         ));
     }
 }
 
 #[test]
 fn sound_slot_controls_ignore_unknown_operations_and_continue() {
+    let resources = scene_resources();
+    let sound_key = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::sound::Definition>(164)
+        .unwrap();
     let code = script(&[
         (Call::ConfigureSound, &[1, 255, 102]),
         (Call::ConfigureSound, &[1, 100, 90]),
@@ -2897,11 +3471,7 @@ fn sound_slot_controls_ignore_unknown_operations_and_continue() {
         (Call::ConfigureSound, &[2, -1, 0]),
         (Call::PlaySoundSimple, &[164, 0]),
     ]);
-    let events = runtime(
-        program(&code, &[0x20ff]),
-        Default::default(),
-        Default::default(),
-    );
+    let events = runtime(program(&code, &[0x20ff]), resources, Default::default());
     assert!(matches!(
         events.world.audio_commands.as_slice(),
         [
@@ -2911,8 +3481,8 @@ fn sound_slot_controls_ignore_unknown_operations_and_continue() {
             },
             AudioCommand::SoundPan { slot: 1, pan: 34 },
             AudioCommand::StopSound(1),
-            AudioCommand::Sound { id: 164, .. },
-        ]
+            AudioCommand::Named(NamedAudioCommand::Sound { sound, .. }),
+        ] if sound == &sound_key
     ));
     assert_eq!(events.active_instances(), 0);
 }
@@ -2926,24 +3496,25 @@ fn scripted_sound_volume_uses_the_low_seven_bits() {
         (Call::ConfigureSound, &[1, 100, -80]),
         (Call::ConfigureSound, &[1, 100, 200]),
     ]);
-    let events = runtime(
-        program(&code, &[0x20ff]),
-        Default::default(),
-        Default::default(),
-    );
+    let resources = scene_resources();
+    let keys = [390, 132].map(|id| {
+        resources
+            .library
+            .as_ref()
+            .unwrap()
+            .native_key::<resonance_content::sound::Definition>(id)
+            .unwrap()
+    });
+    let events = runtime(program(&code, &[0x20ff]), resources, Default::default());
     assert!(matches!(
         events.world.audio_commands.as_slice(),
         [
-            AudioCommand::Sound {
-                id: 390,
-                volume: 48,
-                ..
-            },
-            AudioCommand::Sound {
-                id: 132,
-                volume: 72,
-                ..
-            },
+            AudioCommand::Named(NamedAudioCommand::Sound {
+                sound: first, volume: 48, repeat: false, ..
+            }),
+            AudioCommand::Named(NamedAudioCommand::Sound {
+                sound: second, volume: 72, repeat: false, ..
+            }),
             AudioCommand::SoundVolume {
                 slot: 1,
                 volume: 48
@@ -2952,12 +3523,19 @@ fn scripted_sound_volume_uses_the_low_seven_bits() {
                 slot: 1,
                 volume: 72
             },
-        ]
+        ] if first == &keys[0] && second == &keys[1]
     ));
 }
 
 #[test]
 fn scripted_sound_minus_one_releases_only_an_explicit_slot() {
+    let resources = scene_resources();
+    let sound_key = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::sound::Definition>(164)
+        .unwrap();
     let code = script(&[
         (Call::PlaySound, &[164, 0, 255, 0]),
         (Call::PlaySound, &[-1, 0, 255, 0]),
@@ -2965,33 +3543,24 @@ fn scripted_sound_minus_one_releases_only_an_explicit_slot() {
         (Call::PlaySound, &[-1, 0, 255, 255]),
         (Call::PlaySoundSimple, &[-1, 0]),
     ]);
-    let events = runtime(
-        program(&code, &[0x20ff]),
-        Default::default(),
-        Default::default(),
-    );
+    let events = runtime(program(&code, &[0x20ff]), resources, Default::default());
     let commands = &events.world.audio_commands;
-    assert_eq!(commands.len(), 5);
+    assert_eq!(
+        commands.len(),
+        3,
+        "unbound -1 requests are consumed as no-ops"
+    );
     assert!(matches!(
-        commands[0],
-        AudioCommand::Sound {
-            id: 164,
+        &commands[0],
+        AudioCommand::Named(NamedAudioCommand::Sound {
+            sound,
             slot: Some(0),
             ..
-        }
+        }) if sound == &sound_key
     ));
     assert!(matches!(commands[1], AudioCommand::StopSound(0)));
     assert!(matches!(commands[2], AudioCommand::StopSound(4)));
-    for command in &commands[3..] {
-        assert!(matches!(
-            command,
-            AudioCommand::Sound {
-                id: -1,
-                slot: None,
-                ..
-            }
-        ));
-    }
+    assert!(events.main_finished());
 }
 
 #[test]
@@ -3000,13 +3569,29 @@ fn field_system_leader_commands_read_and_change_the_party_selection() {
     let session = common::session(&asset_root());
     let mut world = GameWorld::default();
     world.party = Some(party::Party::new(&session, Default::default()).unwrap());
-    world.party.as_mut().unwrap().field_leader = 3;
+    let library = session.namespace.as_ref().unwrap().clone();
+    world.party.as_mut().unwrap().field_leader = Some(library.native_key(3).unwrap());
     world.controlled_actor = 1000;
     for (command, expected, leader) in [(13, 3, 3), (14, 3, 2), (13, 2, 2)] {
         let code = script(&[(Call::FieldSystem, &[command, 2])]);
-        let events = runtime(program(&code, &[0x20ff]), Default::default(), world);
-        assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), expected);
-        assert_eq!(events.world.party.as_ref().unwrap().field_leader, leader);
+        let resources = ResourceLibrary {
+            library: Some(library.clone()),
+            session_data: Some(Arc::new(session.clone())),
+            ..Default::default()
+        };
+        let events = runtime(program(&code, &[0x20ff]), resources, world);
+        assert_eq!(
+            events.memory().read_value(0x20, Width::S32).unwrap(),
+            ResourceLibrary::asset(
+                &library
+                    .native_key::<resonance_content::characters::Entry>(expected)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            events.world.party.as_ref().unwrap().field_leader,
+            Some(library.native_key(leader).unwrap())
+        );
         assert_eq!(events.world.controlled_actor, 1000);
         world = events.world;
     }
@@ -3266,9 +3851,15 @@ fn current_field_query_uses_the_owning_scene() {
     let code = script(&[(Call::GetCurrentField, &[])]);
     for map in [96, 219, 3000] {
         let mut world = GameWorld::default();
-        world.current_field = Some(map);
-        let events = runtime(program(&code, &[0x20ff]), Default::default(), world);
-        assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), map as i32);
+        let resources = scene_resources();
+        let key: resonance_content::field::document::Key =
+            resources.library.as_ref().unwrap().native_key(map).unwrap();
+        world.current_field = Some(key.clone());
+        let events = runtime(program(&code, &[0x20ff]), resources, world);
+        assert_eq!(
+            events.memory().read_value(0x20, Width::S32).unwrap(),
+            ResourceLibrary::asset(&key)
+        );
     }
 }
 
@@ -3306,6 +3897,19 @@ fn scenery_can_be_paused_in_its_creation_update_and_resumed_later() {
 
 #[test]
 fn native_music_requests_decode_before_reaching_the_mixer() {
+    let resources = scene_resources();
+    let song = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::music::Definition>(10)
+        .unwrap();
+    let jingle = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::music::Definition>(97)
+        .unwrap();
     let code = script(&[
         (Call::AudioCommand, &[10]),
         (Call::AudioCommand, &[-2]),
@@ -3313,32 +3917,17 @@ fn native_music_requests_decode_before_reaching_the_mixer() {
         (Call::AudioCommand, &[-3]),
         (Call::AudioCommand, &[-1]),
     ]);
-    let events = runtime(
-        program(&code, &[0x20ff]),
-        Default::default(),
-        Default::default(),
-    );
-    let commands: Vec<_> = events
-        .world
-        .audio_commands
-        .iter()
-        .map(|command| {
-            let AudioCommand::Music(command) = command else {
-                panic!("unexpected audio command")
-            };
-            *command
-        })
-        .collect();
-    assert_eq!(
-        commands,
+    let events = runtime(program(&code, &[0x20ff]), resources, Default::default());
+    assert!(matches!(
+        events.world.audio_commands.as_slice(),
         [
-            MusicCommand::Play(10),
-            MusicCommand::Suspend,
-            MusicCommand::PlayJingle(97),
-            MusicCommand::Resume,
-            MusicCommand::Stop
-        ]
-    );
+            AudioCommand::Named(NamedAudioCommand::Music { music, mode: MusicMode::Background }),
+            AudioCommand::Music(MusicCommand::Suspend),
+            AudioCommand::Named(NamedAudioCommand::Music { music: selected_jingle, mode: MusicMode::Jingle }),
+            AudioCommand::Music(MusicCommand::Resume),
+            AudioCommand::Music(MusicCommand::Stop)
+        ] if music == &song && selected_jingle == &jingle
+    ));
     assert!(MusicCommand::try_from(-4).is_err());
 }
 
@@ -3385,6 +3974,7 @@ fn credits_wait_for_playback_then_resume_without_changing_menu_results() {
     let mut events = EventRuntime::with_state(
         program(&code, &[0x20ff]),
         Arc::new(ResourceLibrary {
+            library: data.namespace.clone(),
             session_data: Some(data),
             ..Default::default()
         }),
@@ -3425,14 +4015,13 @@ fn missing_cooked_destination_is_owned_by_the_scene_loader() {
         (Call::PreloadField, &[340]),
         (Call::ChangeField, &[340, 10, 20, 30, 90]),
     ]);
-    let mut events = runtime(
-        program(&code, &[0x20ff]),
-        ResourceLibrary::default(),
-        GameWorld::default(),
-    );
-    assert_eq!(events.world.preload_field, Some(340));
+    let resources = scene_resources();
+    let key: resonance_content::field::document::Key =
+        resources.library.as_ref().unwrap().native_key(340).unwrap();
+    let mut events = runtime(program(&code, &[0x20ff]), resources, GameWorld::default());
+    assert_eq!(events.world.preload_field, Some(key.clone()));
     let request = events.world.field_transition.as_ref().unwrap().clone();
-    assert_eq!(request.map, 340);
+    assert_eq!(request.map, key);
     steps(&mut events, 3);
     assert!(request.operation.is_pending());
     assert!(!events.player_has_control());
@@ -3440,41 +4029,69 @@ fn missing_cooked_destination_is_owned_by_the_scene_loader() {
 
 #[test]
 fn world_exits_decode_landmarks_separately_from_field_positions() {
-    let code = script(&[(Call::ChangeField, &[3000, 257, 999, -888, 6])]);
-    let resources = ResourceLibrary {
-        fields: [3000].into(),
-        ..Default::default()
-    };
-    let mut events = runtime(program(&code, &[0x20ff]), resources, GameWorld::default());
-    assert!(events.world.field_transition.is_none());
-    let request = events.world.world_transition.as_ref().unwrap().clone();
-    assert_eq!((request.location, request.direction), (257, 6));
-    assert!(request.operation.is_pending());
-    assert!(!events.player_has_control());
-    steps(&mut events, 3);
-    assert!(request.operation.is_pending());
-    events.cancel();
-    assert!(!request.operation.is_pending());
-    assert!(events.world.world_transition.is_none());
+    for keyed in [false, true] {
+        let mut code = Vec::new();
+        if keyed {
+            arg(&mut code, 3000);
+            code.extend([0x1200, 0x100, 0x3000, 0x4000]);
+            for value in [999, -888, 6] {
+                arg(&mut code, value)
+            }
+            code.extend([0x2000 | u16::from(Call::ChangeField as u8), 0x20ff]);
+        } else {
+            code = script(&[(Call::ChangeField, &[3000, 257, 999, -888, 6])]);
+        }
+        let resources = scene_resources();
+        let location: resonance_content::overworld::landmarks::Key =
+            resources.library.as_ref().unwrap().native_key(257).unwrap();
+        let mut memory = symphonia_script_vm::Memory::default();
+        if keyed {
+            memory
+                .write_value(0x100, Width::S32, &ResourceLibrary::asset(&location))
+                .unwrap();
+        }
+        let mut events = EventRuntime::with_state(
+            program(&code, &[0x20ff]),
+            Arc::new(resources),
+            GameWorld::default(),
+            memory,
+        )
+        .unwrap();
+        assert!(events.world.field_transition.is_none());
+        let request = events.world.world_transition.as_ref().unwrap().clone();
+        assert_eq!(
+            request.target,
+            WorldTarget::Landmark {
+                key: location,
+                direction: 6
+            }
+        );
+        assert!(request.operation.is_pending());
+        assert!(!events.player_has_control());
+        steps(&mut events, 3);
+        assert!(request.operation.is_pending());
+        events.cancel();
+        assert!(!request.operation.is_pending());
+        assert!(events.world.world_transition.is_none());
+    }
 }
 
 #[test]
 fn landmark_entry_is_exclusive_and_supplies_the_native_direction_word() {
     let child = script(&[(Call::YieldCommand, &[0, 1])]);
     let world = controlled_world();
-    let mut events = runtime(
-        program_kind(&[0x20ff], &child, 1),
-        ResourceLibrary::default(),
-        world,
-    );
-    assert!(events.enter_landmark(42, 6).unwrap());
-    assert!(!events.enter_landmark(42, 2).unwrap());
+    let resources = scene_resources();
+    let location: resonance_content::overworld::landmarks::Key =
+        resources.library.as_ref().unwrap().native_key(42).unwrap();
+    let mut events = runtime(program_kind(&[0x20ff], &child, 1), resources, world);
+    assert!(events.enter_landmark(&location, 6).unwrap());
+    assert!(!events.enter_landmark(&location, 2).unwrap());
     assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 6);
-    assert!(events.enter_landmark(42, 8).is_err());
+    assert!(events.enter_landmark(&location, 8).is_err());
     events.step().unwrap();
     events.step().unwrap();
     assert!(events.player_has_control());
-    assert!(events.enter_landmark(42, 2).unwrap());
+    assert!(events.enter_landmark(&location, 2).unwrap());
     assert_eq!(events.memory().read(0x24, Width::S32).unwrap(), 2);
 }
 
@@ -3495,10 +4112,7 @@ fn world_entrance_preserves_fog_and_fixed_destination_camera_coordinates() {
     ]);
     let events = runtime(
         program(&code, &[0x20ff]),
-        ResourceLibrary {
-            fields: [29].into(),
-            ..Default::default()
-        },
+        scene_resources_for([29]),
         GameWorld::default(),
     );
     let camera = &events
@@ -3558,6 +4172,57 @@ fn program_record(main: &[u16], child: &[u16], kind: u16, key: u32) -> Arc<Progr
 fn runtime(program: Arc<Program>, resources: ResourceLibrary, world: GameWorld) -> EventRuntime {
     EventRuntime::with_state(program, Arc::new(resources), world, Default::default()).unwrap()
 }
+fn scene_resources() -> ResourceLibrary {
+    scene_resources_for([29, 96, 136, 219, 332, 340, 416, 3000])
+}
+fn scene_resources_for(ids: impl IntoIterator<Item = u32>) -> ResourceLibrary {
+    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, resonance_content::library::Library)> =
+        std::sync::OnceLock::new();
+    let (_,library)=SOURCE.get_or_init(||menu_source::library_with(|root| {
+        use menu_source::write;
+        use serde_json::json;
+        let fields=[29,96,136,219,332,340,416,3000];
+        for id in fields {
+            write(root,&format!("fields/scene-{id}/field.jsonc"),&json!({"script":"fields/test/scenario.sym","scene":"fields/test/scene.glb","actors":"fields/test/actors.jsonc"}))?;
+        }
+        write(root,"bindings/fields.jsonc",&fields.into_iter().map(|id|(id.to_string(),format!("fields/scene-{id}"))).collect::<std::collections::BTreeMap<_,_>>())?;
+        for id in [42,257,271] {
+            write(root,&format!("world/locations/scene-{id}/location.jsonc"),&json!({"world":"sylvarant","position":[100.,100.],"radius":10.,"name":format!("Location {id}"),"event":if id==42 {Some(json!({"kind":"native","selector":42}))}else{None}}))?;
+        }
+        write(root,"bindings/world-locations.jsonc",&[42,257,271].into_iter().map(|id|(id.to_string(),format!("world/locations/scene-{id}"))).collect::<std::collections::BTreeMap<_,_>>())?;
+        write(root,"movies/scene/movie.jsonc",&json!({"file":"movies/scene/movie.thp"}))?;
+        write(root,"bindings/movies.jsonc",&json!({"8":"movies/scene"}))?;
+        write(root,"audio/sounds/scene-voice/sound.jsonc",&json!({"kind":"voice","source":{"silence":{"frames":3200,"sample_rate":48000,"channels":1}}}))?;
+        write(root,"bindings/voices.jsonc",&json!({"655361":"audio/sounds/scene-voice"}))?;
+        for id in [132,154,164,181,236,318,390] {
+            write(root,&format!("audio/sounds/scene-{id}/sound.jsonc"),&json!({"kind":"effect","file":format!("audio/sounds/scene-{id}/sound.flac")}))?;
+        }
+        write(root,"bindings/sounds.jsonc",&[132,154,164,181,236,318,390].into_iter().map(|id|(id.to_string(),format!("audio/sounds/scene-{id}"))).collect::<std::collections::BTreeMap<_,_>>())?;
+        for id in [10,97] {
+            write(root,&format!("audio/music/scene-{id}/music.jsonc"),&json!({"file":format!("audio/music/scene-{id}/music.flac")}))?;
+        }
+        write(root,"bindings/music.jsonc",&[10,97].into_iter().map(|id|(id.to_string(),format!("audio/music/scene-{id}"))).collect::<std::collections::BTreeMap<_,_>>())?;
+        write(root,"world/models/scene/model.jsonc",&json!({"parts":[{"mesh":"world/models/scene/model.glb"}]}))?;
+        write(root,"world/world.jsonc",&json!({
+            "script":"world/scenario.sym","movement":"world/movement.jsonc","encounters":"world/encounters.jsonc",
+            "continents":{"sylvarant":"world/sylvarant.jsonc","tethe_alla":"world/tethealla.jsonc"},
+            "dust":["world/dust.ktx2","world/dust.ktx2","world/dust.ktx2","world/dust.ktx2"],"skies":["world/models/scene","world/models/scene"]
+        }))?;
+        for id in [516,518] {
+            write(root,&format!("world/cinematics/scene-{id}/cinematic.jsonc"),&json!({"world":"sylvarant","camera":"world/cinematics/scene.camera","presentation":{"fade":{"end_rate":1}},"actors":{"1":"world/models/scene"}}))?;
+        }
+        write(root,"bindings/world-cinematics.jsonc",&json!({"516":"world/cinematics/scene-516","518":"world/cinematics/scene-518"}))
+    }).unwrap());
+    ResourceLibrary {
+        library: Some(library.clone()),
+        fields: library
+            .catalogue()
+            .unwrap()
+            .select(ids.into_iter().map(|id| library.native_key(id).unwrap()))
+            .unwrap(),
+        ..Default::default()
+    }
+}
 fn asset_root() -> std::path::PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
@@ -3572,26 +4237,85 @@ fn party_runtime(main: &[u16], child: &[u16]) -> EventRuntime {
     runtime(
         program(main, child),
         ResourceLibrary {
+            library: data.namespace.clone(),
             session_data: Some(data),
             ..Default::default()
         },
         world,
     )
 }
-fn reload(events: &EventRuntime, main: &[u16], child: &[u16]) -> EventRuntime {
-    let resources = Arc::new(ResourceLibrary {
-        session_data: events.resources().session_data.clone(),
-        ..Default::default()
-    });
+fn saved_world(events: &EventRuntime) -> (GameWorld, symphonia_script_vm::Memory) {
     let saved: SavedProgress =
         serde_json::from_slice(&serde_json::to_vec(&events.save_progress().unwrap()).unwrap())
             .unwrap();
-    let (world, memory) = saved
-        .into_state(resources.session_data.as_ref().unwrap())
+    saved
+        .into_state(events.resources().session_data.as_ref().unwrap())
         .unwrap()
-        .into_world();
+        .into_world()
+}
+
+fn reload(events: &EventRuntime, main: &[u16], child: &[u16]) -> EventRuntime {
+    let resources = Arc::new(ResourceLibrary {
+        library: events.resources().library.clone(),
+        session_data: events.resources().session_data.clone(),
+        ..Default::default()
+    });
+    let (world, memory) = saved_world(events);
     EventRuntime::with_state(program(main, child), resources, world, memory).unwrap()
 }
+fn world_with_player(resources: &ResourceLibrary, model: u32, position: [f32; 3]) -> GameWorld {
+    let party =
+        party::Party::new(resources.session_data.as_ref().unwrap(), Default::default()).unwrap();
+    let mut actor = resources.actor(model, position, Some(&party)).unwrap();
+    actor.party_member = true;
+    let mut world = GameWorld::default();
+    world.party = Some(party);
+    world.controlled_actor = 1;
+    world.insert_actor(1, actor);
+    world
+}
+
+fn modeled_party_resources() -> ResourceLibrary {
+    use resonance_content::{field::document, resources::NativeBindings, session::SessionData};
+    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, ResourceLibrary)> =
+        std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let (root, library) = menu_source::library_with(|root| {
+            let mut bindings = std::collections::BTreeMap::new();
+            for id in 1..=9 {
+                let character = menu_source::character(id);
+                let body = format!("models/field/member-{id}");
+                let costume = format!("costumes/test-{id}");
+                menu_source::write(root, &format!("{costume}/costume.jsonc"), &serde_json::json!({"character":character,"field":body}))?;
+                menu_source::write(root, &format!("{body}/model.jsonc"), &serde_json::json!({
+                    "character":character,"native_resource":id,"parts":[{"mesh":"models/field/fixture.glb"}]}))?;
+                bindings.insert(id.to_string(), body);
+            }
+            menu_source::write(root, "models/field/scene-player/model.jsonc", &serde_json::json!({
+                "parts":[{"mesh":"models/field/scene-player.glb"}]}))?;
+            bindings.insert("398".into(), "models/field/scene-player".into());
+            menu_source::write(root, document::MODELS, &bindings)?;
+            // Two explicit script selectors deliberately address one source owner.
+            let mut characters: std::collections::BTreeMap<_,_> = (1..=9).map(|id| (id.to_string(),menu_source::character(id))).collect();
+            characters.insert("10".into(),menu_source::character(1));
+            menu_source::write(root,"bindings/characters.jsonc",&characters)
+        }).unwrap();
+        let files = menu_source::files(&library).unwrap();
+        let data = Arc::new(SessionData::load(&files).unwrap());
+        let menu = data.rules.clone();
+        let catalogue = library.catalogue::<document::Model>().unwrap();
+        let bindings = library.document::<NativeBindings<document::Model>>(document::MODELS).unwrap().iter()
+            .map(|(id,key)| (i32::try_from(id).unwrap(), (ResourceKind::Model,u32::try_from(catalogue.resolve(key).unwrap()).unwrap())))
+            .collect();
+        let models = catalogue.iter().map(|(key,entry)| {
+            let handle = u32::try_from(catalogue.resolve(key).unwrap()).unwrap();
+            (handle,ModelResource { key:Some(key.clone()),character:entry.character.clone(),native_resource:entry.native_resource,
+                ..model([animation::slot::IDLE,36], if entry.character.is_some() {60} else {40}) })
+        }).collect();
+        (root, ResourceLibrary {library:Some(library),session_data:Some(data),menu_data:menu,bindings,models,..Default::default()})
+    }).1.clone()
+}
+
 fn model(slots: impl IntoIterator<Item = u16>, duration_ticks: u32) -> ModelResource {
     ModelResource {
         clips: slots
@@ -3866,20 +4590,23 @@ fn sparse_attachments_emit_each_tick_with_affine_parents_fractional_rate_and_pos
 #[test]
 fn explicit_party_selection_recreates_the_actor_but_alias_and_query_preserve_it() {
     for selection in [-1, CONTROLLED_ACTOR, 1, 10] {
-        let mut resources = ResourceLibrary::default();
-        let mut member = model([animation::slot::IDLE], 58);
-        member.hidden_nodes.insert(7);
-        resources.models.insert(1, member);
-        let mut world = GameWorld::default();
-        world.controlled_actor = 1;
-        let mut actor = Actor::new(1, [2., 3., 4.]);
+        let mut resources = modeled_party_resources();
+        let body = resources.resolve(1, ResourceKind::Model).unwrap();
+        resources.models.get_mut(&body).unwrap().clips = model([animation::slot::IDLE], 58).clips;
+        resources
+            .models
+            .get_mut(&body)
+            .unwrap()
+            .hidden_nodes
+            .insert(7);
+        let mut world = world_with_player(&resources, body, [2., 3., 4.]);
+        let actor = world.actors.get_mut(&1).unwrap();
         actor.face(90.);
         actor.target_heading = 140.;
         actor.depth_write = false;
         actor.appearance.expression = 3;
         actor.appearance.eyes = Some(EyeBlink { frame: 2, tick: 10 });
-        world.insert_actor(1, actor);
-        let instance = world.actors[&1].instance;
+        let instance = actor.instance;
         let code = script(&[(Call::SelectPartyMember, &[selection])]);
         let events = runtime(program(&code, &[0x20ff]), resources, world);
         let actor = &events.world.actors[&1];
@@ -3902,17 +4629,19 @@ fn explicit_party_selection_recreates_the_actor_but_alias_and_query_preserve_it(
 #[test]
 fn replacing_the_player_releases_its_script_id_for_scene_spawns() {
     for delay in [0, 1] {
-        let resources = ResourceLibrary {
-            bindings: [(1, (ResourceKind::Model, 1))].into(),
-            models: [(1, model([12, 36], 60)), (3, model([12], 60))].into(),
-            ..Default::default()
-        };
-        let mut world = GameWorld::default();
-        world.current_field = Some(466);
-        world.controlled_actor = 1;
-        world.player_size = PlayerSize::Small;
-        world.insert_actor(1, Actor::new(1, [-500., 0., 0.]));
-        world.insert_actor(3, Actor::new(3, [20., 0., 0.]));
+        let resources = modeled_party_resources();
+        let base = resources.resolve(1, ResourceKind::Model).unwrap();
+        let mut world = world_with_player(&resources, base, [-500., 0., 0.]);
+        world.current_field =
+            Some(resonance_content::field::document::Key::new("fields/scene-466").unwrap());
+        world.player_size = resonance_events::PlayerSize::Small;
+        let other = resources.resolve(3, ResourceKind::Model).unwrap();
+        world.insert_actor(
+            3,
+            resources
+                .actor(other, [20., 0., 0.], world.party.as_ref())
+                .unwrap(),
+        );
         let mut code = Vec::new();
         native(&mut code, Call::YieldCommand, &[0, 1]);
         native(&mut code, Call::SelectPartyMember, &[3]);
@@ -3949,7 +4678,7 @@ fn replacing_the_player_releases_its_script_id_for_scene_spawns() {
                 .world
                 .actors
                 .values()
-                .filter(|a| a.resource == 1)
+                .filter(|a| a.resource == Some(base))
                 .count(),
             1,
         );
@@ -3962,20 +4691,13 @@ fn replacing_the_player_releases_its_script_id_for_scene_spawns() {
 
 #[test]
 fn player_model_swaps_preserve_position_and_restore_the_selected_member() {
-    let resources = ResourceLibrary {
-        bindings: [(398, (ResourceKind::Model, 400))].into(),
-        models: [
-            (1, model([animation::slot::IDLE], 60)),
-            (400, model([animation::slot::IDLE], 40)),
-        ]
-        .into(),
-        ..Default::default()
-    };
-    let mut world = controlled_world();
-    world.controlled_actor = 1;
-    let mut actor = Actor::new(1, [20., 30., 40.]);
+    let resources = modeled_party_resources();
+    let base = resources.resolve(1, ResourceKind::Model).unwrap();
+    let scene = resources.resolve(398, ResourceKind::Model).unwrap();
+    let mut world = world_with_player(&resources, base, [20., 30., 40.]);
+    world.input_enabled = true;
+    let actor = world.actors.get_mut(&1).unwrap();
     actor.face(135.);
-    world.insert_actor(1, actor);
     let code = script(&[
         (Call::SetPlayerModel, &[398]),
         (Call::YieldCommand, &[0, 2]),
@@ -3983,8 +4705,8 @@ fn player_model_swaps_preserve_position_and_restore_the_selected_member() {
     ]);
     let mut events = runtime(program(&code, &[0x20ff]), resources, world);
     let actor = &events.world.actors[&1];
-    assert_eq!(actor.resource, 400);
-    assert_eq!(actor.animation.as_ref().unwrap().resource, 400);
+    assert_eq!(actor.resource, Some(scene));
+    assert_eq!(actor.animation.as_ref().unwrap().resource, scene);
     assert_eq!(actor.position, [20., 30., 40.]);
     assert_eq!(actor.heading, 135.);
     assert_eq!(
@@ -3993,22 +4715,18 @@ fn player_model_swaps_preserve_position_and_restore_the_selected_member() {
     );
     steps(&mut events, 3);
     assert_eq!(events.world.controlled_actor, 1);
-    assert_eq!(events.world.actors[&1].resource, 1);
+    assert_eq!(events.world.actors[&1].resource, Some(base));
     assert_eq!(events.world.actors[&1].position, [20., 30., 40.]);
 }
 
 #[test]
 fn uncovered_exsphere_stays_uncovered_when_lloyd_is_recreated() {
-    let mut body = model([animation::slot::IDLE], 60);
+    let mut resources = modeled_party_resources();
+    let handle = resources.resolve(1, ResourceKind::Model).unwrap();
+    let body = resources.models.get_mut(&handle).unwrap();
     body.names = vec!["body".into(), "obj_nuno01".into(), "accessory".into()];
     body.hidden_nodes.insert(2);
-    let resources = ResourceLibrary {
-        models: [(1, body)].into(),
-        ..Default::default()
-    };
-    let mut world = GameWorld::default();
-    world.controlled_actor = 1;
-    world.insert_actor(1, Actor::new(1, [0.; 3]));
+    let world = world_with_player(&resources, handle, [0.; 3]);
     let main = script(&[
         (Call::SelectPartyMember, &[1]),
         (Call::YieldCommand, &[0, 1]),
@@ -4027,13 +4745,11 @@ fn uncovered_exsphere_stays_uncovered_when_lloyd_is_recreated() {
 #[test]
 fn recreated_player_keeps_the_default_pose_until_its_idle_handler_runs() {
     use animation::slot;
-    let resources = ResourceLibrary {
-        models: [(1, model([slot::IDLE, slot::EVENT_IDLE], 100))].into(),
-        ..Default::default()
-    };
-    let mut world = GameWorld::default();
-    world.controlled_actor = 1;
-    world.insert_actor(1, Actor::new(1, [0.; 3]));
+    let mut resources = modeled_party_resources();
+    let handle = resources.resolve(1, ResourceKind::Model).unwrap();
+    resources.models.get_mut(&handle).unwrap().clips =
+        model([slot::IDLE, slot::EVENT_IDLE], 100).clips;
+    let world = world_with_player(&resources, handle, [0.; 3]);
     let code = script(&[(Call::SelectPartyMember, &[1])]);
     let mut events = runtime(program(&code, &[0x20ff]), resources, world);
     assert_eq!(
@@ -4326,9 +5042,15 @@ fn colette_recovers_her_expression_and_blinking_after_the_story_override() {
     use resonance_content::appearance::ANGEL_PROGRESS;
     for mode in [0, 1, 6] {
         let mut world = GameWorld::default();
-        world.current_field = Some(95);
-        world.insert_actor(2002, Actor::new(2, [0.; 3]));
-        world.insert_actor(2001, Actor::new(1, [0.; 3]));
+        world.current_field =
+            Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
+        let mut colette = Actor::new(70, [0.; 3]);
+        colette.character = Some(menu_source::character(2));
+        colette.native_resource = Some(resonance_content::appearance::costume_resource(2, 3));
+        let mut lloyd = Actor::new(71, [0.; 3]);
+        lloyd.native_resource = Some(1);
+        world.insert_actor(2002, colette);
+        world.insert_actor(2001, lloyd);
         let mut setup = Vec::new();
         native(&mut setup, Call::SetActorFace, &[2002, mode]);
         native(&mut setup, Call::SetActorFace, &[2001, 6]);
@@ -4341,9 +5063,14 @@ fn colette_recovers_her_expression_and_blinking_after_the_story_override() {
             }
         }
         setup.push(0x20ff);
-        let mut resources = blinking_models(&[1, 2]);
+        let blinking = blinking_models(&[71, 70]);
+        let mut resources = ResourceLibrary {
+            models: blinking.models,
+            blink: blinking.blink,
+            ..modeled_party_resources()
+        };
         resources.blink.as_mut().unwrap().frames = vec![1, 2];
-        resources.models.get_mut(&1).unwrap().names = vec!["obj_nuno01".into()];
+        resources.models.get_mut(&71).unwrap().names = vec!["obj_nuno01".into()];
         let mut events = runtime(program(&setup, &[0x20ff]), resources, world);
         let mut seed = events.world.random_state;
         let mut last_frame = 0;
@@ -4354,7 +5081,7 @@ fn colette_recovers_her_expression_and_blinking_after_the_story_override() {
                 progress
             );
             let colette = &events.world.actors[&2002];
-            let frame = events.eye_frame(colette);
+            let frame = events.eye_frame(colette).unwrap();
             let blink = mode == 1 && !(1000..2000).contains(&progress);
             assert_eq!(colette.appearance.eyes.is_some(), blink);
             if mode == 1 && matches!(tick, 0 | 3) {
@@ -4377,7 +5104,7 @@ fn colette_recovers_her_expression_and_blinking_after_the_story_override() {
                 if tick < 2 { 3 } else { 0 }
             );
             let lloyd = events.world.field_model_actor(2001).unwrap();
-            assert_eq!(events.eye_frame(lloyd), 4);
+            assert_eq!(events.eye_frame(lloyd).unwrap(), 4);
             assert_eq!(lloyd.appearance.hidden_nodes.contains(&0), tick >= 2);
             assert_eq!(
                 events.world.actors[&2001]
@@ -4423,7 +5150,8 @@ fn scripted_eye_modes_enable_blinking_or_a_fixed_expression() {
 #[test]
 fn field_model_keeps_its_sampled_pose_through_script_changes() {
     let mut world = GameWorld::default();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     let seed = world.random_state;
     let mut resources = ResourceLibrary {
         bindings: [(5, (ResourceKind::Model, 5))].into(),
@@ -4465,7 +5193,7 @@ fn field_model_keeps_its_sampled_pose_through_script_changes() {
     assert!(pose.visible());
     assert_eq!((pose.opacity, pose.texture_variant), (255, 0));
     assert_eq!(sheena.field_model_animation().unwrap().slot, 12);
-    assert_eq!(events.eye_frame(sheena), 11);
+    assert_eq!(events.eye_frame(sheena).unwrap(), 11);
     assert!(matches!(pose.mouth, Some(Face::Frame(6))));
     events.step().unwrap();
     let sheena = &events.world.actors[&5];
@@ -4478,7 +5206,7 @@ fn field_model_keeps_its_sampled_pose_through_script_changes() {
         (95, 3, 64)
     );
     assert_eq!(sheena.field_model_animation().unwrap().slot, 24);
-    assert_eq!(events.eye_frame(sheena), 6);
+    assert_eq!(events.eye_frame(sheena).unwrap(), 6);
     assert!(matches!(pose.mouth, Some(Face::Disabled)));
     assert!(
         sheena.appearance.eyes.is_some(),
@@ -4489,7 +5217,8 @@ fn field_model_keeps_its_sampled_pose_through_script_changes() {
 #[test]
 fn capture_isolation_preserves_the_field_poses_held_during_a_movie() {
     let mut world = GameWorld::default();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     for id in [1, 2] {
         world.insert_actor(id, Actor::new(1, [0.; 3]));
     }
@@ -4502,8 +5231,8 @@ fn capture_isolation_preserves_the_field_poses_held_during_a_movie() {
             },
         )]
         .into(),
-        movies: [8].into(),
-        ..Default::default()
+        movies: [resonance_content::movie::Key::new("movies/scene").unwrap()].into(),
+        ..scene_resources()
     };
     let main = script(&[
         (Call::YieldCommand, &[0, 1]),
@@ -4937,6 +5666,24 @@ fn walking_faces_its_destination_without_changing_the_path() {
     assert!((actor.heading - desired).abs() < 0.001);
     assert!(actor.position[0].hypot(actor.position[1]) > 0.);
     assert!((actor.position[0] * target[1] - actor.position[1] * target[0]).abs() < 0.001);
+
+    events.world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/test").unwrap());
+    events.world.controlled_actor = 4;
+    events.world.input_enabled = true;
+    for (start, requested, heading, target) in [
+        (1., 39.9, 39., 39.), // Entering the target sector finishes the turn.
+        (1., 359., 359., 359.),
+        (0., 180., -20., 180.),
+    ] {
+        let actor = events.world.actors.get_mut(&4).unwrap();
+        actor.motion = None;
+        actor.face(start);
+        actor.target_heading = requested;
+        events.step().unwrap();
+        let actor = &events.world.actors[&4];
+        assert_eq!((actor.heading, actor.target_heading), (heading, target));
+    }
 }
 
 #[test]
@@ -4949,7 +5696,9 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
         (Call::ConfigureActorAnimation, &[2, -1, 12, 0, 1]),
         (Call::SetActorHeading, &[2, 351]),
         (Call::ConfigureDialogue, &[0, 64, -1, 2, 0, 0, 0, 0]),
-        (Call::YieldCommand, &[2, 0]),
+        (Call::YieldCommand, &[3, 8]),
+        (Call::SetEventBit, &[123]),
+        (Call::YieldCommand, &[2, 20]),
         (Call::SetActorHeading, &[2, 180]),
     ]);
     let mut actor = Actor::new(2, [0.; 3]);
@@ -4971,6 +5720,8 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
     // An already-facing speaker needs no extra update before its window can open.
     assert_eq!(events.world.dialogue[&1].opening_actor, None);
     assert_eq!(events.world.dialogue[&0].opening_actor, Some(2));
+    events.step().unwrap();
+    assert!(!events.world.event_flags.contains(&123));
     for _ in 0..120 {
         events.step().unwrap();
         if events.world.dialogue[&0].opening_actor.is_none() {
@@ -4981,6 +5732,10 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
     assert_eq!(events.world.actors[&2].position, [1., 0., 0.]);
     assert_eq!(events.world.actors[&2].heading, 351.);
     assert_eq!(events.world.dialogue[&0].opening_actor, None);
+    events.world.dialogue[&0].operation.advance(1).unwrap();
+    steps(&mut events, 2);
+    assert!(events.world.event_flags.contains(&123));
+    assert_eq!(events.world.actors[&2].target_heading, 351.);
     events.world.dialogue[&0].operation.complete(None).unwrap();
     for _ in 0..120 {
         events.step().unwrap();
@@ -5095,7 +5850,7 @@ fn duplicate_spawns_keep_the_first_script_binding_until_despawn() {
         ]);
         let mut events = runtime(program(&setup, &replace), resources, controlled_world());
         let first = &events.world.actors[&id];
-        assert_eq!(first.resource, 1);
+        assert_eq!(first.resource, Some(1));
         assert_eq!(first.position, [100., 200., 300.]);
         let instance = first.instance;
         let (&key, duplicate) = events
@@ -5109,7 +5864,7 @@ fn duplicate_spawns_keep_the_first_script_binding_until_despawn() {
             events.world.scene_actor_ids(id).collect::<Vec<_>>(),
             [id, key]
         );
-        assert_eq!(duplicate.resource, 2);
+        assert_eq!(duplicate.resource, Some(2));
         assert_eq!(duplicate.position, [40., 50., 60.]);
         assert_ne!(instance, duplicate.instance);
         assert_eq!(events.world.actors.len(), 2);
@@ -5118,7 +5873,7 @@ fn duplicate_spawns_keep_the_first_script_binding_until_despawn() {
         assert_eq!(events.world.actors.len(), 1);
         assert_eq!(events.world.scene_actor_ids(id).collect::<Vec<_>>(), [id]);
         let replacement = &events.world.actors[&id];
-        assert_eq!(replacement.resource, 2);
+        assert_eq!(replacement.resource, Some(2));
         assert_eq!(replacement.position, [400., 500., 600.]);
         assert_ne!(replacement.instance, instance);
     }
@@ -5146,7 +5901,7 @@ fn zero_id_spawns_keep_independent_models_but_cannot_be_addressed() {
         .iter()
         .map(|id| {
             let actor = &events.world.actors[id];
-            assert_eq!(actor.resource, 1);
+            assert_eq!(actor.resource, Some(1));
             actor.position
         })
         .collect();
@@ -5336,7 +6091,13 @@ fn eraser_rate_preserves_the_scripted_impact_cue() {
         &[0, 180, 80, -635, 140, 0, 0, 0, 0, 10, 75, -1, 0, 0],
     );
     code.extend([0x3000, 0x20ff]);
-    let mut resources = ResourceLibrary::default();
+    let mut resources = scene_resources();
+    let sound_key = resources
+        .library
+        .as_ref()
+        .unwrap()
+        .native_key::<resonance_content::sound::Definition>(236)
+        .unwrap();
     resources.models.insert(68196, model([80], 70));
     let mut world = GameWorld::default();
     world.actors.insert(100, Actor::new(68196, [0.; 3]));
@@ -5353,7 +6114,7 @@ fn eraser_rate_preserves_the_scripted_impact_cue() {
     );
     assert!(matches!(
         events.world.audio_commands.as_slice(),
-        [AudioCommand::Sound { id: 236, .. }]
+        [AudioCommand::Named(NamedAudioCommand::Sound { sound, .. })] if sound == &sound_key
     ));
 }
 #[test]
@@ -5534,7 +6295,8 @@ fn replacing_a_visible_model_has_no_gap_and_still_initializes_its_transform() {
             ..Default::default()
         };
         let mut world = GameWorld::default();
-        world.current_field = Some(95);
+        world.current_field =
+            Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
         let mut events = runtime(program(&main, &[0x20ff]), resources, world);
         assert!(events.world.actors[&7].visible_from > events.world.tick);
         let instance = events.world.actors[&7].instance;
@@ -5580,7 +6342,8 @@ fn scripted_reveals_wait_one_actor_update_on_the_field_and_draw_immediately_in_b
         if battle {
             world.battle_event = Some(battle_event::State::new(45.).unwrap());
         } else {
-            world.current_field = Some(217);
+            world.current_field =
+                Some(resonance_content::field::document::Key::new("fields/scene-217").unwrap());
             world.field_camera = Some(Default::default());
         }
         let mut resources = ResourceLibrary::default();
@@ -5626,7 +6389,8 @@ fn actor_attachments_start_hidden_and_script_toggles_are_instance_local() {
         },
     );
     let mut world = GameWorld::default();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     let mut events = runtime(program(&main, &[0x20ff]), resources, world);
     let presented = |world: &GameWorld| {
         let parent = world.field_model_actor(7).unwrap();
@@ -5838,6 +6602,7 @@ fn depth_property_returns_the_previous_bit_and_changes_presentation_state() {
     code.extend([0x3000, 0x1200, 0x104, 0x1200, 0x20, 0x3010, 0x3000, 0x20ff]);
     let mut resources = ResourceLibrary::default();
     resources.bindings.insert(1234, (ResourceKind::Model, 99));
+    resources.models.insert(99, ModelResource::default());
     let mut events = runtime(program(&code, &[0x20ff]), resources, Default::default());
     assert!(!events.world.actors[&77].depth_write);
     assert_eq!(events.memory().read(0x100, Width::S32).unwrap(), 0);
@@ -6030,8 +6795,8 @@ fn external_media_wait_15_also_waits_for_dialogue_voice() {
             Default::default(),
         );
         events.world.voice = Some(resonance_events::VoicePlayback {
-            resource: 655379,
-            end_tick: 10,
+            resource: NativeValue::Scalar(655379),
+            end_tick: Some(10),
         });
         for _ in 0..if stop_early { 4 } else { 9 } {
             events.step().unwrap();
@@ -6083,16 +6848,19 @@ fn voice_commands_ignore_unqualified_ids_and_honor_playback_waits() {
     ]);
     let mut world = GameWorld::default();
     world.voice_durations = Arc::new([(voice as u32, 4)].into());
-    let mut events = runtime(program(&main, &[0x20ff]), Default::default(), world);
+    let mut events = runtime(program(&main, &[0x20ff]), scene_resources(), world);
     assert!(events.world.movie.is_none());
-    assert_eq!(events.world.voice.as_ref().unwrap().resource, voice as u32);
+    assert_eq!(
+        events.world.voice.as_ref().unwrap().resource,
+        NativeValue::Scalar(voice)
+    );
     steps(&mut events, 2);
     assert!(events.active_instances() > 0);
     steps(&mut events, 4);
     assert_eq!(events.active_instances(), 0);
     assert!(events.world.voice.is_none());
     assert!(matches!(events.world.audio_commands.as_slice(),
-        [resonance_events::AudioCommand::Voice { resource: id, .. }, resonance_events::AudioCommand::StopVoice] if *id == voice as u32));
+        [resonance_events::AudioCommand::Named(NamedAudioCommand::Voice { sound, .. }), resonance_events::AudioCommand::StopVoice] if sound.as_str()=="audio/sounds/scene-voice"));
 }
 
 #[test]
@@ -6102,8 +6870,10 @@ fn cancelling_a_scene_stops_its_scripts_and_invalidates_movie_callbacks() {
         (Call::YieldCommand, &[15, 0]),
         (Call::ConfigureRendering, &[0, 1]),
     ]);
-    let mut resources = ResourceLibrary::default();
-    resources.movies.insert(8);
+    let mut resources = scene_resources();
+    resources
+        .movies
+        .insert(resources.library.as_ref().unwrap().native_key(8).unwrap());
     let mut events = runtime(program(&main, &[0x20ff]), resources, Default::default());
     let callback = events.world.movie.as_ref().unwrap().operation.clone();
     events.cancel();
@@ -6120,10 +6890,17 @@ fn changing_fields_moves_globals_but_retires_locals_actors_and_callbacks() {
         (Call::ChangeField, &[340, -719, -371, 0, 0]),
         (Call::ConfigureRendering, &[0, 99]),
     ]);
-    let resources = ResourceLibrary {
-        fields: [340].into(),
-        ..Default::default()
+    let resources = scene_resources_for([340]);
+    let other = resources.namespace().unwrap().native_key(332).unwrap();
+    let destination = SceneDestination::Field {
+        field: other,
+        position: [0.; 3],
+        heading: 0.,
     };
+    assert_eq!(
+        GameWorld::default().validate_destination(&destination, &resources),
+        Err("field fields/scene-332 is not available".into())
+    );
     let mut memory = Memory::default();
     for offset in [0x3c, 0x40, 0x3fc, 0x400, 0x800] {
         memory.write(offset, Width::S32, 123).unwrap();
@@ -6252,14 +7029,7 @@ fn entry_camera_commands_leave_the_presented_camera_alone() {
         .unwrap()
         .current_mut()
         .position_bounds = [[-50., 50.]; 3];
-    let events = runtime(
-        program(&code, &[0x20ff]),
-        ResourceLibrary {
-            fields: [332].into(),
-            ..Default::default()
-        },
-        world,
-    );
+    let events = runtime(program(&code, &[0x20ff]), scene_resources_for([332]), world);
     let current = events.world.field_camera.as_ref().unwrap();
     assert_eq!(current.current().angles, [0.; 3]);
     assert_eq!(current.current().offset, [0.; 3]);
@@ -6296,14 +7066,7 @@ fn entry_camera_preserves_explicit_actor_targets() {
         world.controlled_actor = 1;
         world.actors.insert(1, Actor::new(1, [0.; 3]));
         world.actors.insert(20, Actor::new(20, [100., 200., 300.]));
-        let events = runtime(
-            program(&code, &[0x20ff]),
-            ResourceLibrary {
-                fields: [332].into(),
-                ..Default::default()
-            },
-            world,
-        );
+        let events = runtime(program(&code, &[0x20ff]), scene_resources_for([332]), world);
         let entry = events
             .world
             .field_transition
@@ -6497,7 +7260,6 @@ fn door_exit_owns_control_and_finishes_its_pose_sound_and_hinge_before_handoff()
     use resonance_events::animation::slot;
     let code = script(&[(Call::ChangeField, &[340, -762, -642, 0, 180])]);
     let mut resources = ResourceLibrary {
-        fields: [340].into(),
         doors: vec![Door {
             bone: 0,
             position: [0.; 3],
@@ -6506,7 +7268,7 @@ fn door_exit_owns_control_and_finishes_its_pose_sound_and_hinge_before_handoff()
             pull: false,
             angle: -30.,
         }],
-        ..Default::default()
+        ..scene_resources_for([340])
     };
     resources.animations.insert(
         FIELD_SERVICE_MOTION_RESOURCE_BASE + 1,
@@ -6516,8 +7278,20 @@ fn door_exit_owns_control_and_finishes_its_pose_sound_and_hinge_before_handoff()
         1,
         model([slot::IDLE, slot::EVENT_IDLE, slot::EVENT_WALK], 60),
     );
+    let mut door_animation = Animation::new(FIELD_SERVICE_MOTION_RESOURCE_BASE + 1, 20, 56, 0);
+    door_animation.source = animation::AnimationSource::Resource;
+    resources
+        .models
+        .get_mut(&1)
+        .unwrap()
+        .service_motions
+        .insert(
+            resonance_content::field::ServiceMotion::OpenDoor,
+            door_animation,
+        );
     let mut world = GameWorld::default();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     world.controlled_actor = 1;
     world.input_enabled = true;
     world.actors.insert(1, Actor::new(1, [0.; 3]));
@@ -6575,7 +7349,15 @@ fn door_exit_owns_control_and_finishes_its_pose_sound_and_hinge_before_handoff()
             }
         }
         if let Some(request) = &events.world.field_transition {
-            assert_eq!(request.map, 340);
+            assert_eq!(
+                request.map,
+                scene_resources()
+                    .library
+                    .as_ref()
+                    .unwrap()
+                    .native_key::<resonance_content::field::document::Definition>(340)
+                    .unwrap()
+            );
             assert_eq!(events.tick() - contact.unwrap(), 33);
             assert_eq!(
                 events.world.fade.as_ref().unwrap().alpha(events.tick()),
@@ -6691,17 +7473,35 @@ fn movement_speed_property_changes_an_active_move_and_survives_arrival() {
 fn actor_luck_commands_reroll_once_and_read_equipment_bonuses_without_a_field_actor() {
     let session = Arc::new(common::session(&asset_root()));
     let data = session.rules.as_ref().unwrap().clone();
+    let library = session.namespace.as_ref().unwrap().clone();
     let mut party = party::Party::new(&session, Default::default()).unwrap();
     party.members[0].luck = 14;
-    party.members[0].equipment = [0; 6];
+    party.members[0].equipment = std::array::from_fn(|_| None);
     party.members[5].luck = 25;
-    party.members[5].equipment = [0; 6];
-    party.members[5].equipment[4] = 420; // Rabbit's Foot adds 30 derived luck.
+    party.members[5].equipment = std::array::from_fn(|_| None);
+    party.members[5].equipment[4] = Some(library.native_key(420).unwrap()); // Rabbit's Foot adds 30 derived luck.
     let mut world = GameWorld::default();
     world.party = Some(party);
     world.controlled_actor = 6;
     world.random_state = 0x12345678;
-    world.insert_actor(6, Actor::new(6, [0.; 3]));
+    let owner = world.party.as_ref().unwrap().members[5].character.clone();
+    let costume = world.party.as_ref().unwrap().members[5].costume.clone();
+    let model_key = library
+        .catalogue::<resonance_content::costumes::Entry>()
+        .unwrap()
+        .get(&costume)
+        .unwrap()
+        .field
+        .clone()
+        .unwrap();
+    let models = library
+        .catalogue::<resonance_content::field::document::Model>()
+        .unwrap();
+    let handle = u32::try_from(models.resolve(&model_key).unwrap()).unwrap();
+    let mut actor = Actor::new(handle, [0.; 3]);
+    actor.character = Some(owner.clone());
+    actor.party_member = true;
+    world.insert_actor(6, actor);
     let gameplay = world.gameplay_random;
     let mut code = Vec::new();
     for (slot, (call, args)) in [
@@ -6723,6 +7523,16 @@ fn actor_luck_commands_reroll_once_and_read_equipment_bonuses_without_a_field_ac
     let events = runtime(
         program(&code, &[0x20ff]),
         ResourceLibrary {
+            library: Some(library),
+            models: [(
+                handle,
+                ModelResource {
+                    key: Some(model_key),
+                    character: Some(owner),
+                    ..Default::default()
+                },
+            )]
+            .into(),
             session_data: Some(session),
             menu_data: Some(data),
             ..Default::default()
@@ -6743,12 +7553,19 @@ fn actor_luck_commands_reroll_once_and_read_equipment_bonuses_without_a_field_ac
 fn dialogue_names_use_cooked_companion_names_and_saved_renames_but_reject_unknown_ids() {
     use resonance_events::dialogue::TextToken;
     let files = common::files(&asset_root());
-    let text = resonance_content::session::GameText::load(&files).unwrap();
+    let mut text = resonance_content::session::GameText::load(&files).unwrap();
     assert_eq!(text.characters.len(), 10);
-    assert_eq!(text.characters[&10], "Noishe");
+    let library = files.library().unwrap().clone();
+    assert_eq!(
+        text.characters[&library
+            .native_key::<resonance_content::characters::Entry>(10)
+            .unwrap()],
+        "Noishe"
+    );
     let session = resonance_content::session::SessionData::load(&files).unwrap();
     let mut party = party::Party::new(&session, Default::default()).unwrap();
     party.members[0].name = Some("Traveler".into());
+    text.characters.remove(&library.native_key(2).unwrap());
     let name = |id| Message {
         tokens: vec![Token::Control {
             opcode: 1,
@@ -6756,9 +7573,9 @@ fn dialogue_names_use_cooked_companion_names_and_saved_renames_but_reject_unknow
         }],
     };
     let resources = Arc::new(ResourceLibrary {
-        actor_names: ResourceLibrary::character_names(),
+        library: Some(library),
         text: Arc::new(text),
-        messages: vec![name(1), name(10), name(11)],
+        messages: vec![name(1), name(10), name(11), name(2)],
         ..Default::default()
     });
     let run = |body| {
@@ -6780,11 +7597,13 @@ fn dialogue_names_use_cooked_companion_names_and_saved_renames_but_reject_unknow
     assert!(
         matches!(dialogue.body.tokens.as_slice(), [TextToken::Text { text }] if text == "Noishe")
     );
-    let error = format!("{:#}", run(2).err().unwrap());
-    assert!(
-        error.contains("message character name 11 is not cooked"),
-        "{error}"
-    );
+    for (body, expected) in [
+        (2, "unbound character resource Scalar(11)"),
+        (3, "message character name is not cooked"),
+    ] {
+        let error = format!("{:#}", run(body).err().unwrap());
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[test]
@@ -6855,7 +7674,8 @@ fn sprite_overlay_handles_and_properties_preserve_independent_draw_state() {
     );
     assert_eq!(overlay.rgba, [44, 255, 64, 0]);
     assert_eq!(overlay.size, [-1, 72]);
-    assert_eq!(events.world.actors[&id].resource, 900);
+    assert_eq!(overlay.resource, 900);
+    assert_eq!(events.world.actors[&id].resource, None);
     events.step().unwrap();
     let actor = &events.world.actors[&id];
     assert_eq!((actor.heading, actor.target_heading), (-45., 180.));
@@ -6912,20 +7732,29 @@ fn numbered_world_cinematics_keep_the_following_scene_and_retire_the_caller() {
             (Call::PlayWorldCinematic, &args),
             (Call::SetEventBit, &[100]),
         ]);
-        let resources = ResourceLibrary {
-            fields: [3000, 416].into(),
-            ..Default::default()
-        };
+        let resources = scene_resources();
+        let library = resources.library.as_ref().unwrap().clone();
         let mut events = runtime(program(&code, &[0x20ff]), resources, GameWorld::default());
         let request = events.world.world_transition.as_ref().unwrap().clone();
-        assert_eq!(request.location, args[0] as u16);
-        assert_eq!(
-            request.following,
-            Some(SceneDestination {
-                map: args[1] as u32,
+        let following = if args[1] >= 3000 {
+            SceneDestination::Landmark {
+                key: library.native_key(args[2] as u32).unwrap(),
+                direction: args[5] as i16,
+            }
+        } else {
+            SceneDestination::Field {
+                field: library.native_key(args[1] as u32).unwrap(),
                 position: [args[2] as f32, args[3] as f32, args[4] as f32],
                 heading: args[5] as f32,
-            })
+            }
+        };
+        assert_eq!(
+            request.target,
+            WorldTarget::Cinematic {
+                key: library.native_key(args[0] as u32).unwrap(),
+                original: Some(args[0] as u16),
+                following
+            }
         );
         steps(&mut events, 120);
         assert!(!events.world.event_flags.contains(&100));
@@ -7028,17 +7857,20 @@ fn camera_tracks_hold_mapped_positions_then_resume_and_loop() {
     );
     assert!(events.trigger(42, true).unwrap());
     steps(&mut events, 31);
+    // The native visit publishes frame 19.5 before advancing to query frame 20.
     assert_eq!(
         events.world.field_camera.as_ref().unwrap().position,
-        [40., 0., 0.]
+        [39., 0., 0.]
     );
     let camera = events.world.camera.as_ref().unwrap();
-    assert!(!camera.finished(events.world.tick, 20.));
+    assert_eq!(camera.frame(), 20.);
+    assert!(!camera.finished());
     steps(&mut events, 30);
     assert_eq!(
         events.world.field_camera.as_ref().unwrap().position,
-        [30., 0., 0.]
+        [29., 0., 0.]
     );
+    assert_eq!(events.world.camera.as_ref().unwrap().frame(), 15.);
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 1);
 }
 
@@ -7094,7 +7926,8 @@ fn scenery_motion_layers_pause_and_clear_independently() {
         (Call::SetSceneryAnimationRate, &[1, 0, 200]),
     ]);
     let mut world = GameWorld::default();
-    world.current_field = Some(95);
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
     world.actors.insert(999996, Actor::new(1, [0.; 3]));
     let resources = ResourceLibrary {
         models: [(1, ModelResource::default())].into(),
@@ -7169,19 +8002,42 @@ fn sheena_personal_delays_contact_without_stunning_or_dispatching_the_enemy() {
     world.insert_actor(1, Actor::new(1, [12., -4., 5.]));
     world.effect_palette.0[0] = [32, 48, 80, 255];
     let mut party = party::Party::new(&data, Default::default()).unwrap();
-    party.formation = vec![1, 5];
-    party.members[4].ex_skills = [ENCOUNTER_EVASION, 0, 0, 0];
-    party.members[4].luck = 151;
+    let library = data.namespace.as_ref().unwrap().clone();
+    let first = library
+        .native_key::<resonance_content::characters::Entry>(1)
+        .unwrap();
+    let owner = library
+        .native_key::<resonance_content::characters::Entry>(5)
+        .unwrap();
+    party.formation = vec![first.clone(), owner.clone()];
+    let rules = &data.rules.as_ref().unwrap().ex_skills;
+    let skill = rules.characters[&owner]
+        .levels
+        .iter()
+        .flatten()
+        .find(|key| rules.skills[*key].effects.contains(&ENCOUNTER_EVASION))
+        .unwrap()
+        .clone();
+    let index = party.member_index(&owner).unwrap();
+    let sheena = &mut party.members[index];
+    sheena.ex_skills = [Some(skill), None, None, None];
+    sheena.ex_gems[0] = 5;
+    sheena.luck = 151;
     world.party = Some(party);
     let mut resources = enemy_resources();
+    resources.movies.insert(
+        library
+            .native_key::<resonance_content::movie::Definition>(8)
+            .unwrap(),
+    );
+    resources.library = Some(library);
     resources.session_data = Some(Arc::new(data));
-    resources.movies.insert(1);
     let main = script(&[
         (
             Call::SpawnEnemyActor,
             &[90, 0, 0, 50, 0, 0, 0, 2, 4, 42, 1, 0, 1, 1, 600, 0],
         ),
-        (Call::PlayMovieBlocking, &[1]),
+        (Call::PlayMovieBlocking, &[8]),
     ]);
     let child = script(&[(Call::SetEventBit, &[123]), (Call::YieldCommand, &[0, 2])]);
     let mut events = runtime(program_kind(&main, &child, 0), resources, world);
@@ -7194,11 +8050,11 @@ fn sheena_personal_delays_contact_without_stunning_or_dispatching_the_enemy() {
     movie.operation.complete(None).unwrap();
     assert!(!events.contact_enemy(90).unwrap());
     assert!(events.player_has_control());
+    events.world.party.as_mut().unwrap().formation = vec![first];
+    assert!(!events.world.event_flags.contains(&123));
     let enemy = events.world.actors[&90].enemy.as_ref().unwrap();
     assert_eq!(enemy.pause_ticks, 0);
     assert!(enemy.stun_effect().is_none());
-    events.world.party.as_mut().unwrap().formation = vec![1];
-
     events.step().unwrap();
     assert_eq!(events.world.billboards.len(), 1);
     let (&id, disc) = events.world.billboards.first_key_value().unwrap();
@@ -7213,7 +8069,10 @@ fn sheena_personal_delays_contact_without_stunning_or_dispatching_the_enemy() {
     assert!(events.world.billboards.is_empty());
 
     // Contact stays suppressed through tick 29 even after Sheena leaves the formation.
-    steps(&mut events, 20);
+    for _ in 0..20 {
+        assert!(!events.contact_enemy(90).unwrap());
+        events.step().unwrap();
+    }
     let actor = &events.world.actors[&90];
     assert_eq!(actor.position, contact_position);
     let walk = actor.animation.as_ref().unwrap();
@@ -7344,7 +8203,11 @@ fn ring_station_runs_its_interaction_and_keeps_glows_bounded() {
 
     let actor = events.world.authored_actor(42).unwrap();
     let task = events
-        .start_authored(station, "field::station::interact", &[actor])
+        .start_authored(
+            station,
+            "field::station::interact",
+            &[NativeValue::Scalar(actor)],
+        )
         .unwrap();
     steps(&mut events, 16);
     assert!(
@@ -7380,7 +8243,11 @@ fn authored_interaction_waits_for_the_scenario_callback_without_releasing_contro
     events.world.insert_actor(102, Actor::new(1, [0.; 3]));
     let actor = events.world.authored_actor(102).unwrap();
     events
-        .start_authored(interaction_task(), "test::main", &[actor])
+        .start_authored(
+            interaction_task(),
+            "test::main",
+            &[NativeValue::Scalar(actor)],
+        )
         .unwrap();
     events.step().unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 102);
@@ -7446,7 +8313,11 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
         events.world.insert_actor(102, Actor::new(1, [0.; 3]));
         let actor = events.world.authored_actor(102).unwrap();
         let root = events
-            .start_authored(authored.clone(), "test::main", &[actor, delay])
+            .start_authored(
+                authored.clone(),
+                "test::main",
+                &[NativeValue::Scalar(actor), NativeValue::Scalar(delay)],
+            )
             .unwrap();
         steps(&mut events, 3);
         if delay == 1 {
@@ -7510,7 +8381,11 @@ fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
     events.world.insert_actor(102, Actor::new(1, [0.; 3]));
     let actor = events.world.authored_actor(102).unwrap();
     let handle = events
-        .start_authored(interaction_task(), "test::main", &[actor])
+        .start_authored(
+            interaction_task(),
+            "test::main",
+            &[NativeValue::Scalar(actor)],
+        )
         .unwrap();
     events.step().unwrap();
     let dialogue = events.world.dialogue[&0].operation.clone();
@@ -7536,7 +8411,11 @@ fn interaction_errors_retire_the_authored_parent() {
     events.world.insert_actor(102, Actor::new(1, [0.; 3]));
     let actor = events.world.authored_actor(102).unwrap();
     events
-        .start_authored(interaction_task(), "test::main", &[actor])
+        .start_authored(
+            interaction_task(),
+            "test::main",
+            &[NativeValue::Scalar(actor)],
+        )
         .unwrap();
     let error = format!("{:#}", events.step().unwrap_err());
     assert!(error.contains("unsupported native 0x76"), "{error}");
