@@ -56,6 +56,7 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
             [900., 0., 0.],
         ][index];
         actor.body.collider = Some(crate::Collider::sphere(10.));
+        actor.guard.recovery_rule.position_bonuses[6] = 13;
         actor.guard.auto_chance = 67;
         actor.guard.pressure = 9;
         actor.guard.recent_hurt_ticks = 11;
@@ -241,10 +242,7 @@ fn strategy_changes_only_policy_and_applies_atomically() -> Result<()> {
         battle.companion_policy(ActorId(2)).unwrap().position,
         PositionStrategy::SkillsAndMagic
     );
-    assert_eq!(
-        battle.actors[2].guard.recovery_bonus,
-        strategy_guard_recovery(6)
-    );
+    assert_eq!(battle.actors[2].guard.recovery_bonus, 13);
     assert_eq!(
         (battle.actors[2].hp, battle.runtime[2].idle_timer),
         (42, 17)
@@ -385,23 +383,30 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
     use crate::Character::{Colette, Raine, Sheena};
     use crate::Element::{Fire, Water};
     use crate::SpellBenefit::{Buff, Haste};
-    use crate::conditions::Buff::{HolySong, Quartz};
+    use crate::conditions::Buff::{Enchant, HolySong};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
     let haste = Haste {
         percent: 20,
         updates: 1800,
     };
+    let water = Buff(Enchant {
+        element: Water,
+        duration: resonance_content::battle_conditions::Duration {
+            ticks: 1200,
+            prolonged: 1800,
+        },
+    });
     for (benefit, party_level, known_water, hasted, should_cast) in [
-        (Buff(Quartz(Water)), 20, false, false, false),
-        (Buff(Quartz(Water)), 20, true, false, true),
-        (Buff(HolySong), 20, false, false, true),
-        (Buff(HolySong), 21, false, false, false),
+        (water, 20, false, false, false),
+        (water, 20, true, false, true),
+        (Buff(HolySong { duration: 1800 }), 20, false, false, true),
+        (Buff(HolySong { duration: 1800 }), 21, false, false, false),
         (haste, 20, false, false, true),
         (haste, 20, false, true, false),
     ] {
         let (caster, scope, targets, cost) = match benefit {
-            Buff(HolySong) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
+            Buff(HolySong { .. }) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
             Haste { .. } => (Raine, Single, crate::RecoveryTargets::Target, 14),
             _ => (Sheena, Single, crate::RecoveryTargets::Target, 14),
         };

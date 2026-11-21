@@ -10,9 +10,6 @@ use resonance_content::{
 };
 use std::sync::Arc;
 
-const STATION_ACTION: EnemyChoiceId = EnemyChoiceId(2);
-const STATION_REARM_TICKS: u64 = 900;
-
 #[derive(Debug, Clone)]
 pub enum EnemyBehavior {
     HealthRecoil {
@@ -25,10 +22,11 @@ pub enum EnemyBehavior {
         hp_percent: u8,
         after_ticks: u32,
     },
-    /// Permanently change choices and release turning, push and Unison restrictions.
+    /// Permanently change choices and clear selected restrictions.
     HealthStage {
         hp_percent: u8,
         motion_aliases: Vec<(u16, Option<u16>)>,
+        release: resonance_content::battle_action::StageRelease,
         initial_station: EnemyStation,
         initial_actions: std::ops::Range<EnemyChoiceId>,
         final_actions: std::ops::Range<EnemyChoiceId>,
@@ -55,6 +53,8 @@ pub enum EnemyBehavior {
         drop_on_hurt: Option<(WeaponDrop, crate::MeleeAnchor)>,
     },
     ThreeStations {
+        action: EnemyChoiceId,
+        rearm_ticks: u64,
         stations: [EnemyStation; 3],
         change_at: u32,
     },
@@ -155,11 +155,14 @@ impl PreparedBattle {
                     "invalid enemy weapon replacement"
                 ),
                 Some(EnemyBehavior::ThreeStations {
+                    action,
+                    rearm_ticks,
                     stations,
                     change_at,
                 }) => {
                     ensure!(
-                        decision.choices.len() > STATION_ACTION.0
+                        action.0 < decision.choices.len()
+                            && *rearm_ticks > 0
                             && *change_at > 0
                             && stations.iter().all(|station| {
                                 station.position.iter().all(|value| value.is_finite())
@@ -402,6 +405,8 @@ impl Battle {
                 }
             }
             EnemyBehavior::ThreeStations {
+                action,
+                rearm_ticks,
                 stations,
                 change_at,
             } => {
@@ -410,14 +415,12 @@ impl Battle {
                     runtime.enemy_behavior.initialized = true;
                     return Ok(());
                 }
-                if !extra && self.update.is_multiple_of(STATION_REARM_TICKS) {
-                    runtime
-                        .used_enemy_choices
-                        .retain(|&row| row != STATION_ACTION);
+                if !extra && self.update.is_multiple_of(*rearm_ticks) {
+                    runtime.used_enemy_choices.retain(|&row| row != *action);
                 }
                 let changing = match runtime.task() {
                     crate::state::ActorTask::Action { sequence, .. } => {
-                        sequence.action == decision.choices[STATION_ACTION.0].action
+                        sequence.action == decision.choices[action.0].action
                             && sequence.activity() == Activity::Action
                             // Common behavior sees the completed action tick, whose
                             // contact-owned transition commits later in this update.
@@ -528,9 +531,8 @@ mod tests {
             20,
         );
         prepared.actors[0].position = [-300., 0., 0.];
-        let second = prepared.resources.actions.insert(crate::tests::action(20));
         let changing = prepared.resources.actions.insert(crate::tests::action(20));
-        for action in [ActionKey(0), second, changing] {
+        for action in [ActionKey(0), changing] {
             crate::tests::assign_action(&mut prepared, owner.index(), action);
         }
         let stations = [100., 200., 300.].map(|x| EnemyStation {
@@ -542,6 +544,8 @@ mod tests {
             .as_mut()
             .unwrap()
             .behavior = Some(EnemyBehavior::ThreeStations {
+            action: EnemyChoiceId(1),
+            rearm_ticks: 900,
             stations,
             change_at: 3,
         });
