@@ -1,6 +1,5 @@
 //! Hit rules and contact records shared by Steam party and enemy actions.
-use crate::le::{float, half, signed, word};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     battle_action::*,
     battle_martial::{PoseStart, PoseStep, animation_rate_tick, pose_tick},
@@ -128,7 +127,7 @@ pub fn damage_kind(value: u8) -> Result<DamageKind> {
         0 => DamageKind::Slash,
         1 => DamageKind::Thrust,
         2 => DamageKind::Magic,
-        other => anyhow::bail!("enemy damage kind {other} needs a decoder"),
+        other => bail!("enemy damage kind {other} needs a decoder"),
     })
 }
 
@@ -231,7 +230,7 @@ pub fn hit_condition(bits: u32) -> Result<Condition> {
         0x40000 => Condition::DefenseDown,
         0x80000 => Condition::AccuracyDown,
         0x400000 => Condition::EvasionDown,
-        other => anyhow::bail!("enemy hit condition {other:#x} needs a decoder"),
+        other => bail!("enemy hit condition {other:#x} needs a decoder"),
     })
 }
 
@@ -246,7 +245,7 @@ pub fn decode_hit(hit: &[u8], kind: DamageKind, recoil: u8) -> Result<ActionHit>
         index @ 1..=8 => {
             HitElement::Element(resonance_content::menu_data::Element::ALL[usize::from(index - 1)])
         }
-        other => anyhow::bail!("enemy hit element {other} needs a decoder"),
+        other => bail!("enemy hit element {other} needs a decoder"),
     };
     let condition = match word(hit, 8)? {
         0 => None,
@@ -262,7 +261,7 @@ pub fn decode_hit(hit: &[u8], kind: DamageKind, recoil: u8) -> Result<ActionHit>
         1 => Power::Percent(half(hit, 14)?),
         3 => Power::Fixed(half(hit, 14)?),
         4 => Power::AdjustAfterContact(signed(hit, 14)?),
-        other => anyhow::bail!("enemy hit condition {other:#x} needs a decoder"),
+        other => bail!("enemy hit condition {other:#x} needs a decoder"),
     };
     let sound = half(hit, 16)?;
     Ok(ActionHit {
@@ -338,7 +337,7 @@ impl HitRules<'_> {
                 width: dimension(28)?,
             },
             4 => HitShape::Sphere,
-            n => anyhow::bail!("unknown contact shape {n}"),
+            n => bail!("unknown contact shape {n}"),
         };
         Ok(MeleeContact {
             duration: duration + 1,

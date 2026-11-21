@@ -177,13 +177,21 @@ fn script_identifier(name: &str) -> bool {
 
 pub type TitleAssets = Vec<startup::Artwork>;
 
-#[symphonia_script::asset(omit_none)]
+#[symphonia_script::asset(
+    omit_none,
+    sparse(
+        resource,
+        textures,
+        translation,
+        autoplay,
+        reset_pose,
+        texture_animations
+    )
+)]
 pub struct ScenePart {
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub resource: u16,
     #[asset_schema(as = "crate::media::links::MeshFile")]
     pub mesh: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[asset_schema(as = "Vec<crate::media::links::Texture>")]
     pub textures: Vec<String>,
     #[serde(
@@ -194,7 +202,6 @@ pub struct ScenePart {
     pub materials: Vec<SceneMaterial>,
     #[serde(default, skip_serializing_if = "AppearanceTextures::is_empty")]
     pub appearance: Option<AppearanceTextures>,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub translation: [f32; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "scene_clips")]
     pub clips: Vec<SceneClip>,
@@ -204,12 +211,9 @@ pub struct ScenePart {
     #[serde(skip)]
     pub prepared_geometry: Option<Arc<field::attachments::Geometry>>,
     /// Play the field's default clip from scene entry, independently of actors.
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub autoplay: bool,
     /// Begin each field pose at rest, then overlay the active clips in slot order.
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub reset_pose: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texture_animations: Vec<TextureAnimation>,
     /// Prepared from the mesh's indexed nodes; the GLB owns joint names.
     #[serde(skip)]
@@ -278,17 +282,18 @@ impl MotionSource {
 pub(crate) struct MotionInput {
     reference: animation::MotionRef,
     bytes: Arc<[u8]>,
+    // Field caches keep only weak links. A live clip owns its decoded source.
+    _source: Option<Arc<animation::NamedMotion>>,
 }
 
-type PreparedClip = (SceneClip, MotionInput, Arc<animation::Motion>);
+type PreparedClip = (SceneClip, Arc<MotionInput>, Arc<animation::Motion>);
 
-type BoundMotion = (MotionInput, Arc<animation::Motion>);
+type BoundMotion = (Arc<MotionInput>, Arc<animation::Motion>);
 
 #[derive(Debug)]
 pub struct PreparedMotions {
     bones: Vec<String>,
     clips: Vec<Option<PreparedClip>>,
-    _sources: Vec<Arc<animation::NamedMotion>>,
 }
 
 /// Captured inputs are the same by identity or, after a fresh read, by content.
@@ -301,11 +306,20 @@ impl ScenePart {
     pub(crate) fn retained_motion(
         &self,
         index: usize,
-    ) -> Option<(&MotionInput, &Arc<animation::Motion>)> {
+    ) -> Option<(&Arc<MotionInput>, &Arc<animation::Motion>)> {
         let prepared = self.prepared_motions.as_ref()?;
         let (clip, input, motion) = prepared.clips.get(index)?.as_ref()?;
         (prepared.bones == self.bone_names && self.clips.get(index) == Some(clip))
             .then_some((input, motion))
+    }
+
+    fn retained_motions(&self) -> Vec<Option<BoundMotion>> {
+        (0..self.clips.len())
+            .map(|i| {
+                self.retained_motion(i)
+                    .map(|(input, motion)| (input.clone(), motion.clone()))
+            })
+            .collect()
     }
 
     pub(crate) fn prepared_motion(
@@ -373,14 +387,6 @@ impl ScenePart {
 
     /// Every supplied curve has been validated against this part's bone names.
     pub(crate) fn retain_motions(&mut self, motions: Vec<Option<BoundMotion>>) {
-        self.retain_motions_with_sources(motions, Vec::new());
-    }
-
-    pub(crate) fn retain_motions_with_sources(
-        &mut self,
-        motions: Vec<Option<BoundMotion>>,
-        sources: Vec<Arc<animation::NamedMotion>>,
-    ) {
         assert_eq!(motions.len(), self.clips.len());
         if motions.is_empty() {
             self.prepared_motions = None;
@@ -388,7 +394,6 @@ impl ScenePart {
         }
         self.prepared_motions = Some(Arc::new(PreparedMotions {
             bones: self.bone_names.clone(),
-            _sources: sources,
             clips: self
                 .clips
                 .iter_mut()
@@ -510,7 +515,7 @@ impl<Texture> TextureAnimation<Texture> {
 /// Joint maps are immutable across aliases; editors copy only when changing one.
 pub type JointMap = Arc<std::collections::BTreeMap<String, Option<String>>>;
 
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(omit_none, sparse(pose_chains, duration_seconds), strict, PartialEq)]
 pub struct SceneClip {
     /// Shared authored curves, independent of the geometry and scene instance.
     #[asset_schema(as = "crate::media::links::Motion")]
@@ -521,23 +526,25 @@ pub struct SceneClip {
     pub joints: JointMap,
     pub resource_slot: u16,
     /// Prepared from the current motion file. Editable bindings omit this value.
-    #[serde(default, skip_serializing_if = "SceneClip::duration_is_derived")]
     pub duration_seconds: f32,
     pub animation_resource: Option<u32>,
     /// Named hair/cloth chains that use their pose-attraction setting for this clip.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pose_chains: Vec<String>,
 }
 impl SceneClip {
-    pub(crate) fn capture(&self, mut read: impl media::Reader) -> anyhow::Result<MotionInput> {
+    pub(crate) fn capture(&self, mut read: impl media::Reader) -> anyhow::Result<Arc<MotionInput>> {
         let reference = read.resolve(&self.motion)?.motion()?;
         let bytes = read.read(&self.motion)?;
-        Ok(MotionInput { reference, bytes })
+        Ok(Arc::new(MotionInput {
+            reference,
+            bytes,
+            _source: None,
+        }))
     }
 
     pub(crate) fn bind_captured(
         &self,
-        input: MotionInput,
+        input: Arc<MotionInput>,
         bones: &[String],
         sources: &mut MotionSources,
     ) -> anyhow::Result<BoundMotion> {
@@ -552,7 +559,7 @@ impl SceneClip {
         read: impl media::Reader,
         skeleton: &animation::Skeleton,
     ) -> anyhow::Result<animation::Motion> {
-        self.decode_for_skeleton(&self.capture(read)?, skeleton)
+        self.decode_for_skeleton(self.capture(read)?.as_ref(), skeleton)
     }
 
     fn decode_for_skeleton(
@@ -570,19 +577,19 @@ impl SceneClip {
             .bind(&bones, &self.joints)
     }
 
-    fn duration_is_derived(duration: &f32) -> bool {
-        *duration == 0.
-    }
-
     pub fn duration_ticks(&self) -> u32 {
         (self.duration_seconds * ANIMATION_HZ).round() as u32
     }
 }
 
 /// Ordinary material recipes. Original GPU command words stay in the importer.
-#[symphonia_script::asset(omit_none, PartialEq, Eq)]
+#[symphonia_script::asset(
+    omit_none,
+    sparse(image, additive_light, blend, additive, cull),
+    PartialEq,
+    Eq
+)]
 pub struct SceneMaterial {
-    #[serde(default, skip_serializing_if = "SceneImage::is_palette")]
     pub image: SceneImage,
     pub color: Option<TextureBinding>,
     pub multiply: Option<TextureBinding>,
@@ -592,12 +599,9 @@ pub struct SceneMaterial {
     )]
     pub vertex_color: bool,
     /// Add ambient light to baked vertex RGB before sampling the texture.
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub additive_light: bool,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub blend: bool,
     /// Add the alpha-weighted source colour without dimming the background.
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub additive: bool,
     /// Discard fragments whose sampled alpha is below this byte value.
     #[serde(
@@ -610,7 +614,6 @@ pub struct SceneMaterial {
         skip_serializing_if = "defaults::is_enabled"
     )]
     pub depth_write: bool,
-    #[serde(default, skip_serializing_if = "is_back_cull")]
     pub cull: CullFace,
     /// Derived from each mesh assignment in the grouped material wire.
     #[serde(skip)]
@@ -637,12 +640,6 @@ pub enum SceneImage {
     Palette,
     Capture,
 }
-impl SceneImage {
-    fn is_palette(&self) -> bool {
-        *self == Self::Palette
-    }
-}
-
 #[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CullFace {
     #[default]
@@ -650,22 +647,17 @@ pub enum CullFace {
     Front,
     None,
 }
-fn is_back_cull(cull: &CullFace) -> bool {
-    *cull == CullFace::Back
-}
-
-#[symphonia_script::asset(PartialEq, Eq)]
+#[symphonia_script::asset(
+    sparse(wrap_u, wrap_v, nearest_min, nearest_mag, mipmapped),
+    PartialEq,
+    Eq
+)]
 pub struct TextureBinding {
     pub texture: usize,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub wrap_u: TextureWrap,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub wrap_v: TextureWrap,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub nearest_min: bool,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub nearest_mag: bool,
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub mipmapped: bool,
     /// The fraction (numerator, denominator) per axis by which mesh coordinates
     /// were multiplied when the texture was stored at another size. The console

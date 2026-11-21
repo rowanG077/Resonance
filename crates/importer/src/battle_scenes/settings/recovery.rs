@@ -1,15 +1,17 @@
 //! Stored support actions set a lifetime and apply their benefit
 //! either at scene setup or on a later update.
-use super::{Definition, Result, pe};
-use crate::battle_projectiles::{call, stat, stat_duration};
-use anyhow::{Context, bail, ensure};
+use super::Definition;
+use crate::{
+    battle_projectiles::{call, stat, stat_duration},
+    prelude::*,
+};
 use resonance_content::battle_scene::{
     RecipientEffect, Recovery, RecoveryBenefit, RecoveryEffectPlacement, RecoveryOrigin,
     RecoveryRing, RecoveryTargets,
 };
 
 /// Lucky healing uses a one-byte percentage and ordinary healing uses four bytes.
-fn hp(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
+fn hp(image: &PeImage, at: u32) -> Result<RecoveryBenefit> {
     let (percent, lucky) = match call(image, at)? {
         0x43ff60 => (image.byte(at - 1)?, true),
         0x440030 => (image.word(at - 4)?.try_into()?, false),
@@ -18,7 +20,7 @@ fn hp(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
     Ok(RecoveryBenefit::Hp { percent, lucky })
 }
 
-fn cure(image: &pe::Image, at: u32, barrier: Option<u32>) -> Result<Vec<RecoveryBenefit>> {
+fn cure(image: &PeImage, at: u32, barrier: Option<u32>) -> Result<Vec<RecoveryBenefit>> {
     ensure!(
         call(image, at)? == 0x440110,
         "missing Steam cure application"
@@ -39,7 +41,7 @@ fn cure(image: &pe::Image, at: u32, barrier: Option<u32>) -> Result<Vec<Recovery
     Ok(benefits)
 }
 
-pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Result<()> {
+pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result<()> {
     use RecoveryEffectPlacement::{
         RecipientCenter, RecipientFacingCenter, RecipientFacingCenterUnscaled,
     };
@@ -68,7 +70,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
     };
     let area = |operand| -> Result<_> {
         Ok(Area {
-            radius: image.double_as_float(image.word(init + operand)?)?,
+            radius: image.load_double(init + operand)?,
             inclusive: true,
         })
     };
@@ -82,8 +84,8 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             startup = Some(member(0x7c)?);
             ring = Some(RecoveryRing {
                 first_member: member(0xe9)?,
-                first_heading: image.double_as_float(image.word(init + 0xa4)?)?,
-                heading_step: image.double_as_float(image.word(init + 0x124)?)?,
+                first_heading: image.load_double(init + 0xa4)?,
+                heading_step: image.load_double(init + 0x124)?,
             });
             placement = RecipientCenter;
             aid = Some(0x2b8);
@@ -218,7 +220,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
                     amount: i16::from(byte(0x14a)?),
                     // This path passes the successful roll's zero result as the override.
                     duration: stat_duration(image, byte(0x146)?, 0, 0x43d892)?,
-                    tint: image.slice(init + 0x15c, 3)?.try_into()?,
+                    tint: *image.bytes::<3>(init + 0x15c)?,
                 }],
                 None,
                 None,
@@ -281,7 +283,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         ring,
         aid_response: aid.map(|at| call(image, init + at)).transpose()? == Some(0x442010),
         flash: flash
-            .map(|offset| -> Result<_> { Ok(image.slice(init + offset, 3)?.try_into()?) })
+            .map(|offset| -> Result<_> { Ok(*image.bytes::<3>(init + offset)?) })
             .transpose()?,
     });
     Ok(())

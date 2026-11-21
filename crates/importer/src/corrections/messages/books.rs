@@ -1,6 +1,5 @@
 //! Restore page breaks and missing pages from the cooked Steam messages.
-use crate::source::Language;
-use anyhow::{Context, Result, ensure};
+use crate::{prelude::*, source::Language};
 
 const END: &str = "\\0\";";
 
@@ -27,7 +26,7 @@ pub(super) fn reflow(body: &str, language: Language, slot: usize) -> Result<Stri
             &[41, 42],
         ],
         (Language::French, 35) => &[&[36, 39], &[57, 58], &[51, 53], &[36, 48], &[44]],
-        _ => anyhow::bail!("unexpected Asgard book passage {slot}"),
+        _ => bail!("unexpected Asgard book passage {slot}"),
     };
     let text = body
         .strip_prefix("u\"")

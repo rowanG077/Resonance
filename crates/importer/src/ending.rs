@@ -1,7 +1,7 @@
 //! Ending overlays, staff roll, background movie and FLAC soundtrack.
-use crate::{audio_streams, movies, output, pe, source::Source, text::Bank, ui_images};
-use crate::{authoring, field_overlays};
-use anyhow::{Context, Result, ensure};
+use crate::field_overlays;
+use crate::prelude::*;
+use crate::{audio_streams, movies, text::Bank, ui_images};
 use resonance_content::{
     credits::{
         self, Scroll, Style,
@@ -9,9 +9,8 @@ use resonance_content::{
     },
     font::UiTexture,
     music,
-    resources::NativeBindings,
 };
-use std::{fs, path::Path};
+use std::fs;
 
 // Glyph size and line spacing share one value. A page break
 // advances by the movie height, including the top margin.
@@ -89,7 +88,7 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
                                 .context("invalid credits picture index")?,
                         );
                     }
-                    other => anyhow::bail!("unsupported credits control {other:?}"),
+                    other => bail!("unsupported credits control {other:?}"),
                 },
                 '\t' => literal.extend(std::iter::repeat_n('\t', 96)),
                 c => {
@@ -101,9 +100,7 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
         if let Some(pixels) = spacing {
             gap(&mut blocks, &mut height, pixels)?;
         } else if let Some(index) = picture {
-            let image = pictures
-                .get(index)
-                .context("credits picture exceeds bank")?;
+            let image = lookup!(pictures[index] => "credits picture exceeds bank")?;
             let offset_x = if centered {
                 (640. - image.width as f32) / 2.
             } else {
@@ -140,15 +137,15 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
     Ok((blocks, height))
 }
 
-fn legacy_music(source: &Source, library: &Path, image: &pe::Image) -> Result<bool> {
+fn legacy_music(source: &Source, library: &Path, image: &PeImage) -> Result<bool> {
     let row = image
-        .slice(0x8ad188, 114 * 8)?
-        .chunks_exact(8)
-        .find(|row| pe::half(row, 0).ok() == Some(42156))
+        .rows::<8>(0x8ad188, 114)?
+        .iter()
+        .find(|&row| half(row, 0).ok() == Some(42156))
         .context("missing legacy ending music declaration")?;
-    let name = image.text(pe::word(row, 4)?)?;
+    let name = image.text(word(row, 4)?)?;
     ensure!(
-        pe::half(row, 2)? == 4 && name.eq_ignore_ascii_case("tos_ending.adx"),
+        half(row, 2)? == 4 && name.eq_ignore_ascii_case("tos_ending.adx"),
         "ending music declaration changed"
     );
     let raw = source.root.join(audio_streams::RAW).join(name);
@@ -162,11 +159,11 @@ fn legacy_music(source: &Source, library: &Path, image: &pe::Image) -> Result<bo
     let Some(bytes) = bytes else { return Ok(false) };
     let key = music::Key::new("audio/music/tos-ending")?;
     let path = resonance_content::field_audio::document::MUSIC;
-    let existing: NativeBindings<music::Definition> = authoring::read_json(library, path)?;
+    let existing: NativeBindings<music::Definition> = library.load(path)?;
     let mut mappings = existing
         .iter()
         .map(|(id, key)| (id, key.clone()))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect::<BTreeMap<_, _>>();
     ensure!(
         mappings
             .insert(42156, key.clone())
@@ -174,7 +171,7 @@ fn legacy_music(source: &Source, library: &Path, image: &pe::Image) -> Result<bo
         "ending music already has a different owner"
     );
     audio_streams::music(library, &key, &bytes)?;
-    output::json(&library.join(path), &NativeBindings::new(mappings)?)?;
+    library.save(path, &NativeBindings::new(mappings)?)?;
     Ok(true)
 }
 
@@ -192,7 +189,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     )?;
     // The party picture and FIN letters use the script's 1280 × 720 canvas.
     // Their texture dimensions are already in the units of the sprite anchors.
-    let artwork = |id: u32| image.text(image.word(0x8adb10 + id * 4)?);
+    let artwork = |id: u32| image.pointer(0x8adb10 + id * 4);
     for (id, member) in [(49, "kratos"), (50, "zelos")] {
         let path = format!("ui/ending/party-with-{member}");
         let texture = ui_images::cook(
@@ -227,7 +224,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             [texture.width, texture.height],
         ));
     }
-    output::json(&library.join("ui/ending/fin.jsonc"), &letters)?;
+    library.save("ui/ending/fin.jsonc", &letters)?;
     let bytes = source.require(image.text(0x87417c)?)?;
     let text = Bank::parse(&bytes)?.plain(1, encoding_rs::SHIFT_JIS)?;
     let artwork = source.package(image.text(0x874110)?)?;
@@ -286,7 +283,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         background: Some(background.into()),
         final_hold_ticks,
     };
-    output::json(&library.join(credits::document::PATH), &definition)?;
+    library.save(credits::document::PATH, &definition)?;
     // This declared legacy ADX is not in the installed sound bank. The USM's
     // recording above is owned by credits, not an invented alias for this ID.
     let legacy = legacy_music(source, library, image)?;

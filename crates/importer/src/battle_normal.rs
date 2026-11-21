@@ -1,16 +1,9 @@
 //! Decode the seven directional attacks for each party member from Steam tables.
 use crate::{
-    battle_martial::track_sounds,
-    battle_voices::sound,
-    pe::{half, word},
-    source::Source,
-};
-use crate::{
+    battle_martial::{CommandSet, track_sounds},
     battle_party_native as native,
-    le::{float, signed},
-    output,
+    prelude::*,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     action,
     battle_action::{ActionPose, WeaponSlot},
@@ -21,7 +14,6 @@ use resonance_content::{
     },
     battle_rules::Normal,
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::PartyCharacterId;
 
 /// Profiles keep the input policy while the action owns the timeline.
@@ -30,7 +22,7 @@ pub(crate) type Normals = BTreeMap<PartyCharacterId, BTreeMap<Role, Normal>>;
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
     let image = source.executable.as_ref();
     let flights = weapon_flights(image.slice(0x8e78fc, 48)?)?;
-    let directory = image.slice(0x8e9778, 9 * 12)?;
+    let directory = image.rows::<12>(0x8e9778, PartyCharacterId::ALL.len())?;
     let data = |address| -> Result<&[u8]> {
         ensure!(
             (0x8e7084..0x8e9778).contains(&address),
@@ -38,70 +30,33 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
         );
         image.slice(address, (0x8e9778 - address) as usize)
     };
-    let mut characters = Normals::new();
-    for (character, row) in PartyCharacterId::ALL
-        .into_iter()
-        .zip(directory.as_chunks::<12>().0)
-    {
-        let pointers = image.slice(word(row, 0)?, 7 * 16)?;
-        let rules = native::HitRules::local(data(word(row, 4)?)?);
-        let selectors = image.slice(word(row, 8)?, 7 * 4)?;
-        let attacks = Role::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(variant, role)| -> Result<_> {
-                let pointer = |member: usize| data(word(pointers, variant * 16 + member * 4)?);
+    read_table(
+        PartyCharacterId::ALL.into_iter().zip(directory),
+        |(character, row)| {
+            let pointers = image.rows::<16>(word(row, 0)?, Role::ALL.len())?;
+            let rules = native::HitRules::local(data(word(row, 4)?)?);
+            let selectors = image.slice(word(row, 8)?, Role::ALL.len() * 4)?;
+            let variants = Role::ALL.into_iter().zip(pointers).enumerate();
+            let attacks = read_table(variants, |(variant, (role, pointers))| {
+                let pointer = |offset| data(word(pointers, offset)?);
                 let attack = decode(
                     library,
                     (character, role),
-                    [pointer(0)?, pointer(1)?, pointer(2)?, pointer(3)?],
+                    [pointer(0)?, pointer(4)?, pointer(8)?, pointer(12)?],
                     rules,
                     continuation(selectors, variant)?,
                     &flights,
                 )?;
                 Ok((role, attack))
             })
-            .collect::<Result<_>>()
             .with_context(|| format!("{character:?} normal attacks"))?;
-        characters.insert(character, attacks);
-    }
-    Ok(characters)
-}
-
-pub(crate) fn weapon_visibility(operand: u16) -> Result<Event> {
-    // Slot and visibility are consecutive byte fields.
-    let [slot, visible] = operand.to_le_bytes();
-    ensure!(visible <= 1, "invalid weapon visibility");
-    Ok(Event::WeaponVisibility {
-        slot: WeaponSlot(slot),
-        visible: visible != 0,
-    })
-}
-
-pub(crate) fn voice(bytes: &[u8]) -> Result<(Event, usize)> {
-    if half(bytes, 2)? == 42 {
-        ensure!(
-            (2..=3).contains(&half(bytes, 4)?),
-            "invalid voice-choice priority"
-        );
-        let choice = resonance_content::battle_voice::Choice {
-            first_chance: half(bytes, 6)?.try_into()?,
-            sounds: [sound(word(bytes, 8)?)?, sound(word(bytes, 12)?)?],
-        };
-        choice.validate()?;
-        return Ok((Event::WeightedVoice(choice), 16));
-    }
-    ensure!(
-        half(bytes, 2)? == 27 && (2..=3).contains(&word(bytes, 4)?),
-        "invalid voice priority"
-    );
-    Ok((Event::Voice(sound(word(bytes, 8)?)?), 12))
+            Ok((character, attacks))
+        },
+    )
 }
 
 fn continuation(bytes: &[u8], index: usize) -> Result<Choices> {
-    let row = bytes
-        .get(index * 4..index * 4 + 4)
-        .context("truncated normal selector")?;
+    let row = le::row::<4>(bytes, index).context("truncated normal selector")?;
     ensure!(
         row[0] as usize == index && row[1] & 0x80 == 0 && row[3] == 0,
         "unsupported normal selector"
@@ -117,11 +72,8 @@ fn continuation(bytes: &[u8], index: usize) -> Result<Choices> {
 }
 
 fn weapon_flights(bytes: &[u8]) -> Result<[WeaponFlight; 3]> {
-    let mut profiles = Vec::with_capacity(3);
-    for index in 0..3 {
-        let row = bytes
-            .get(index * 16..index * 16 + 16)
-            .context("truncated weapon flight profile")?;
+    let read = |index: usize| -> Result<_> {
+        let row = le::row::<16>(bytes, index).context("truncated weapon flight profile")?;
         ensure!(
             half(row, 2)? == 0,
             "unsupported weapon flight profile flags"
@@ -137,9 +89,9 @@ fn weapon_flights(bytes: &[u8]) -> Result<[WeaponFlight; 3]> {
             profile.outbound_ticks > 0 && profile.speed > 0. && profile.return_speed > 0.,
             "invalid weapon flight profile"
         );
-        profiles.push(profile);
-    }
-    Ok(profiles.try_into().unwrap())
+        Ok(profile)
+    };
+    Ok([read(0)?, read(1)?, read(2)?])
 }
 
 fn decode(
@@ -151,7 +103,7 @@ fn decode(
     flights: &[WeaponFlight; 3],
 ) -> Result<Normal> {
     let config = config
-        .get(..24)
+        .first_chunk::<24>()
         .context("truncated normal attack configuration")?;
     let mut events = Vec::new();
     let mut holds = Vec::new();
@@ -207,7 +159,7 @@ fn decode(
                     -3 => 0,
                     -4 => 1,
                     -5 => 2,
-                    emission => anyhow::bail!("unsupported normal contact emission {emission}"),
+                    emission => bail!("unsupported normal contact emission {emission}"),
                 }],
                 radius,
                 hit: rules.hit(row)?,
@@ -216,32 +168,7 @@ fn decode(
         events.push((at, event));
         Ok(())
     })?;
-    let mut cursor = 0;
-    loop {
-        let at = signed(commands, cursor)?;
-        if at == -1 {
-            break;
-        }
-        let at = u16::try_from(at).context("unsupported normal command loop")?;
-        let opcode = half(commands, cursor + 2)?;
-        let operand = half(commands, cursor + 4)?;
-        let (event, width) = match opcode {
-            0 => (Event::Forward(f32::from(operand as i16) / 10.), 6),
-            1 => (Event::Vertical(f32::from(operand as i16) / 10.), 6),
-            7 => (weapon_visibility(operand)?, 6),
-            27 => voice(&commands[cursor..])?,
-            28 => {
-                ensure!(
-                    half(commands, cursor + 6)? == 1,
-                    "unsupported normal sound mode"
-                );
-                (Event::sound(operand), 8)
-            }
-            other => anyhow::bail!("unsupported normal command {other}"),
-        };
-        events.push((at, event));
-        cursor += width;
-    }
+    CommandSet::Normal.read(commands, 0, &mut events, Ok)?;
     let elapsed = |at| pose_tick(at, &holds).context("normal attack timeline overflow");
     let opening_hold = holds
         .first()
@@ -336,7 +263,7 @@ fn stream(
                 .context("truncated normal stream")?,
         )?;
     }
-    anyhow::bail!("unterminated normal stream")
+    bail!("unterminated normal stream")
 }
 
 #[cfg(test)]

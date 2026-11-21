@@ -1,20 +1,15 @@
 //! Localized training manual, name editor and customization documents.
-use crate::{
-    Language, menu_labels, output,
-    source::Source,
-    text::{self, Menu},
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{menu_labels, text};
 use resonance_content::{menu_data::*, options};
-use std::{collections::BTreeMap, path::Path};
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let menu = source.menu()?;
-    output::json(&library.join(MANUAL_PATH), &manual(&menu)?)?;
-    output::json(&library.join(RENAME_PATH), &rename(&menu)?)?;
+    library.save(MANUAL_PATH, &manual(&menu)?)?;
+    library.save(RENAME_PATH, &rename(&menu)?)?;
     let options = customize(&menu, source)?;
     options.validated_defaults()?;
-    output::json(&library.join(options::PATH), &options)
+    library.save(options::PATH, &options)
 }
 
 fn manual(source: &Menu<'_>) -> Result<TrainingManual> {
@@ -72,14 +67,12 @@ fn rename(source: &Menu<'_>) -> Result<RenameData> {
     let names = source.directory(0x8bfcd8)?;
     let keyboard = source.directory(0x8bfcc0)?;
     let data = RenameData {
-        defaults: (0..9)
-            .map(|i| {
-                Ok((
-                    crate::characters::source_key(i + 1)?,
-                    source.caption(names, i)?,
-                ))
-            })
-            .collect::<Result<_>>()?,
+        defaults: read_table(0..9, |i| {
+            Ok((
+                crate::characters::source_key(i + 1)?,
+                source.caption(names, i)?,
+            ))
+        })?,
         keyboard: source.caption(keyboard, 0)?,
         heading: label(0)?,
         delete: label(1)?,
@@ -107,11 +100,11 @@ fn colors(row: &[u8]) -> WindowColors {
     }
 }
 
-pub(super) fn window_themes(image: &crate::pe::Image) -> Result<([WindowColors; 3], u8)> {
-    let rows = image.slice(0x7838d4, 3 * 28)?;
+pub(super) fn window_themes(image: &PeImage) -> Result<([WindowColors; 3], u8)> {
+    let rows = image.rows::<28>(0x7838d4, 3)?;
     let window = (image.byte(0x8c5b0c + 0xaa)? >> 2) & 3;
     ensure!(window < 3, "invalid default window");
-    Ok((std::array::from_fn(|i| colors(&rows[i * 28..])), window))
+    Ok((std::array::from_fn(|i| colors(&rows[i])), window))
 }
 
 fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
@@ -223,9 +216,7 @@ fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
         actions: named(&options::ACTIONS, actions),
         color_groups: named(
             &options::COLOR_GROUPS,
-            (1..=7)
-                .map(|i| source.caption(labels, i))
-                .collect::<Result<Vec<_>>>()?,
+            read_rows(1..=7, |i| source.caption(labels, i))?,
         ),
         volume_channels: named(&options::VOLUME_CHANNELS, volumes),
         defaults: options::Defaults::from_settings(&defaults, &themes, controls)?,

@@ -1,18 +1,16 @@
 //! Steam weapon packages and inventory bindings.
-use crate::{actor_model, package::Package, pe, preview_model, source::Source};
+use crate::prelude::*;
+use crate::{actor_model, preview_model};
 use crate::{
     battle_equipment,
     battle_trails::{Palette, Sample},
-    output,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     CullFace,
     animation::Skeleton,
     battle_model::document::{EquipmentKey, Model, TrailStyle, WeaponDefinition},
     model_preview::PreviewPart,
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::ItemId;
 
 fn inline_metadata(bytes: &[u8]) -> bool {
@@ -68,10 +66,8 @@ pub(crate) fn package(
     }
     ensure!(directory.len() <= 4, "too many equipment parts");
     let mut seen = BTreeMap::new();
-    for slot in 0..directory.len() {
-        let Some(name) = directory.reference(slot)? else {
-            continue;
-        };
+    for entry in directory.references(0) {
+        let (slot, name) = entry?;
         let slot = slot as u8;
         if let Some(previous) = seen.insert(name, slot) {
             weapon.parts.insert(slot, weapon.parts[&previous].clone());
@@ -133,7 +129,7 @@ fn add_part(
     }
     let mut layers = Vec::new();
     let mut primary_rig = None;
-    let mut independent_layers = std::collections::BTreeSet::new();
+    let mut independent_layers = BTreeSet::new();
     for (member, motion_member, outline, additive) in [
         (1, 3, false, false),
         (2, 3, true, false),
@@ -250,10 +246,7 @@ fn packages(source: &Source) -> Result<Vec<NativeEquipment<'_>>> {
     )?;
     let mut packages = Vec::new();
     for slot in 0..155u16 {
-        let filename = image.text(pe::word(
-            image.slice(0x8e3800 + u32::from(slot) * 4, 4)?,
-            0,
-        )?)?;
+        let filename = image.pointer(0x8e3800 + u32::from(slot) * 4)?;
         if !source.contains(filename)? {
             // Slot 151 is an unused prop between the costume overrides.
             ensure!(
@@ -281,25 +274,14 @@ pub(crate) fn source_bindings(source: &Source) -> Result<BTreeMap<u32, Option<Eq
     let image = source.executable.as_ref();
     let mut mappings = BTreeMap::new();
     for package in packages(source)? {
-        ensure!(
-            mappings
-                .insert(u32::from(package.item), Some(package.key))
-                .is_none(),
-            "duplicate equipment item"
-        );
+        declare!(mappings, u32::from(package.item) => Some(package.key),
+            "duplicate equipment item");
     }
     // Blue Shield also has a distinct, battle-only prop role.
     mappings.insert(531, Some(source_key(531)?));
-    for (item, row) in image
-        .slice(0x8d00c8, 531 * 60)?
-        .chunks_exact(60)
-        .enumerate()
-    {
+    for (item, row) in image.rows::<60>(0x8d00c8, 531)?.iter().enumerate() {
         if matches!(row[0x1a], 32..=34) {
-            ensure!(
-                mappings.insert(item as u32, None).is_none(),
-                "nonvisual equipment has a model"
-            );
+            declare!(mappings, item as u32 => None, "nonvisual equipment has a model");
         }
     }
     Ok(mappings)
@@ -337,13 +319,13 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     let palette = Palette::publish(library, |sample| match sample {
         Sample::Equipment(id, part) => {
-            let (_, weapon) = weapons.get(&id).context("missing equipment")?;
+            let (_, weapon) = lookup!(weapons[&id] => "missing equipment")?;
             let trail = weapon
                 .trails
                 .get(&part)
                 .context("missing equipment trail")?;
             let TrailStyle::Inline(material) = trail.material else {
-                anyhow::bail!("expected a native equipment trail");
+                bail!("expected a native equipment trail");
             };
             Ok(material)
         }
@@ -354,9 +336,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     })?;
     for (item, (key, mut definition)) in weapons {
         palette.assign(definition.trails.values_mut());
-        output::resource(library, &key, &definition)?;
+        library.publish(&key, &definition)?;
         if item == ItemId::BlueShield.raw() {
-            output::resource(library, &source_key(531)?, &definition)?;
+            library.publish(&source_key(531)?, &definition)?;
         }
     }
     eprintln!("  Equipment: {count} source packages");

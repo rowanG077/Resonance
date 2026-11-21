@@ -53,13 +53,12 @@ pub struct Shop {
     pub options: Vec<Purchase>,
     pub labels: BTreeMap<String, String>,
 }
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(sparse(excludes), PartialEq)]
 pub struct Purchase {
     pub benefit: Benefit,
     pub price: u32,
     pub name: String,
     pub description: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excludes: Vec<Benefit>,
 }
 #[cfg(any(test, feature = "test-support"))]

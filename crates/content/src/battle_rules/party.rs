@@ -9,7 +9,7 @@ use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 
 pub type ProfileKey = Key<Character>;
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(weapon_contact_sounds), omit_none, strict)]
 pub struct Party {
     pub technique_strategies: BTreeMap<TechniqueStrategy, Limits>,
     pub target_strategies: BTreeMap<TargetPolicy, TargetPolicy>,
@@ -20,7 +20,6 @@ pub struct Party {
     pub affinity_voice: Option<AffinityVoice>,
     pub elemental_contact_sounds: ContactSounds<sound::Key>,
     /// Equipped weapon overrides for neutral, non-projectile hits.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub weapon_contact_sounds: BTreeMap<crate::items::Key, sound::Key>,
     pub lethal_rescue_names: RescueNames,
 }
@@ -91,8 +90,7 @@ impl Finisher {
     }
 }
 
-#[symphonia_script::asset(omit_none)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, omit_none)]
 pub enum FinisherTrigger {
     ChanceCast {
         input: crate::arte::document::Key,
@@ -125,13 +123,11 @@ pub enum FinisherCondition {
     GroundAntiAirAerialCombo,
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(continuation, buffer_aerial_input), omit_none, strict)]
 pub struct Normal {
     pub action: crate::action::Key,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub continuation: crate::battle_normal::document::Choices,
     /// Read follow-up inputs as aerial directions even before this attack lifts off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub buffer_aerial_input: bool,
     pub reach: [u16; 2],
     /// A second combo decision on the same attack timeline.

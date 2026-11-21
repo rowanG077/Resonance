@@ -1,18 +1,13 @@
 //! Publish shared and standalone field actors using their distinct native selectors.
-use crate::{
-    actor_model, output,
-    resources::Resources,
-    source::{Source, validate_name},
-};
-use crate::{
-    authoring::read_json, field_npc_models, field_resource_models, mesh_mappings, output::resource,
-};
-use anyhow::{Context, Result};
-use resonance_content::field::document::{self, Model, ModelKey, ModelMappings};
-use std::{collections::BTreeMap, path::Path};
+use crate::prelude::*;
+use crate::{actor_model, resources::Resources, source::validate_name};
+use crate::{field_npc_models, field_resource_models, mesh_mappings};
+use resonance_content::field::document::{self, ModelKey, ModelMappings};
 use symphonia_constants::FIRST_SHARED_FIELD_RESOURCE;
 
-pub(crate) struct Models {
+pub(crate) struct Models<'a> {
+    source: &'a Source,
+    library: &'a Path,
     pub resources: Resources,
     pub mappings: ModelMappings,
     pub standalone: ModelMappings,
@@ -21,32 +16,33 @@ pub(crate) struct Models {
     owners: BTreeMap<String, ModelKey>,
 }
 
-impl Models {
+impl Models<'_> {
     pub fn publish(
         &mut self,
-        source: &Source,
-        library: &Path,
         name: &str,
         id: u32,
         key: &ModelKey,
         origin: actor_model::Origin,
     ) -> Result<()> {
-        let mut model: Model = if let Some(owner) = self.owners.get(&name.to_ascii_lowercase()) {
-            read_json(library, &owner.entry_path())?
-        } else {
-            let (model, _, _) = actor_model::cook(source, library, name, key.as_str(), origin)?;
-            self.owners.insert(name.to_ascii_lowercase(), key.clone());
-            model
-        };
+        let mut model =
+            self.library
+                .shared_entry(&mut self.owners, name.to_ascii_lowercase(), key, || {
+                    Ok(actor_model::cook(self.source, self.library, name, key.as_str(), origin)?.0)
+                })?;
         model.native_resource = Some(id);
-        resource(library, key, &model)
+        self.library.publish(key, &model)
     }
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, party: ModelMappings) -> Result<Models> {
-    let resources = Resources::read(source)?;
+pub(crate) fn cook<'a>(
+    source: &'a Source,
+    library: &'a Path,
+    party: ModelMappings,
+) -> Result<Models<'a>> {
     let mut models = Models {
-        resources,
+        source,
+        library,
+        resources: Resources::read(source)?,
         mappings: party,
         standalone: ModelMappings::default(),
         names: mesh_mappings::source_bindings()?,
@@ -108,14 +104,7 @@ pub(crate) fn cook(source: &Source, library: &Path, party: ModelMappings) -> Res
         let name = name.to_owned();
         if field_npc_models::uses_standalone_model(id) {
             let key = models.names.target(id)?.clone();
-            models.publish(
-                source,
-                library,
-                &name,
-                id,
-                &key,
-                actor_model::Origin::Shared,
-            )?;
+            models.publish(&name, id, &key, actor_model::Origin::Shared)?;
             shared.push((id, key));
         }
         let key = if id < FIRST_SHARED_FIELD_RESOURCE {
@@ -133,14 +122,7 @@ pub(crate) fn cook(source: &Source, library: &Path, party: ModelMappings) -> Res
         };
         eprintln!("  Field model: {key}");
         models
-            .publish(
-                source,
-                library,
-                &name,
-                id,
-                &key,
-                actor_model::Origin::Shared,
-            )
+            .publish(&name, id, &key, actor_model::Origin::Shared)
             .with_context(|| format!("global actor {id:#x}: {name}"))?;
         if id < FIRST_SHARED_FIELD_RESOURCE {
             standalone.push((id, key));
@@ -148,22 +130,10 @@ pub(crate) fn cook(source: &Source, library: &Path, party: ModelMappings) -> Res
             shared.push((id, key));
         }
     }
-    models.mappings = ModelMappings::new(
-        models
-            .mappings
-            .iter()
-            .map(|(id, key)| (id, key.clone()))
-            .chain(shared),
-    )?;
+    authoring::extend(&mut models.mappings, shared)?;
     models.standalone = ModelMappings::new(standalone)?;
-    output::json(
-        &library.join(document::STANDALONE_MODELS),
-        &models.standalone,
-    )?;
-    output::json(
-        &library.join(document::JOINT_MAPPINGS),
-        &*crate::catalogue::JOINTS,
-    )?;
+    library.save(document::STANDALONE_MODELS, &models.standalone)?;
+    library.save(document::JOINT_MAPPINGS, &*crate::catalogue::JOINTS)?;
     if missing_tile_collisions > 0 {
         eprintln!(
             "  Field tiles: {missing_tile_collisions} collision files absent from source archives"

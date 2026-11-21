@@ -1,8 +1,8 @@
 //! Pack native artwork into the menu's named drawing roles.
 mod casino;
 mod sheet;
-use crate::{menu_labels, menu_settings, output, pe, source::Source, ui_images};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{menu_labels, menu_settings, ui_images};
 use image::{
     RgbaImage,
     imageops::{self, FilterType},
@@ -17,7 +17,6 @@ use resonance_content::{
     },
 };
 use sheet::Sheet;
-use std::{collections::BTreeMap, path::Path};
 
 /// Native BUTTONTEX frame for each shared menu glyph.
 pub(super) const BUTTON_FRAMES: [usize; 32] = [
@@ -128,10 +127,7 @@ pub(crate) fn sprites(source: &Source) -> Result<Atlas> {
     ensure!(recipes.len() == 24, "incomplete recipe icon bank");
     icons.insert(
         Sprite::Recipes,
-        recipes
-            .iter()
-            .map(|image| sheet.add(image))
-            .collect::<Result<_>>()?,
+        read_table(&recipes, |image| sheet.add(image))?,
     );
 
     let mut named = |role, images: &[RgbaImage]| -> Result<()> {
@@ -164,7 +160,7 @@ pub(crate) fn sprites(source: &Source) -> Result<Atlas> {
     named(Sprite::EquipmentMarkers, &equipment)?;
 
     let mut strategy = bank("MINIFACETEX.PAC")?;
-    let cell = strategy.get_mut(6).context("missing strategy portrait")?;
+    let cell = lookup!(mut strategy[6] => "missing strategy portrait")?;
     *cell = centered(cell, 80, 64)?;
     named(Sprite::StrategyCharacters, &strategy)?;
     named(Sprite::Technique, &doubled("TSGAGETEX.PAC")?)?;
@@ -175,7 +171,7 @@ pub(crate) fn sprites(source: &Source) -> Result<Atlas> {
         Rectangles::Single(sheet.add(&double_cell(&symbols[13]))?),
     );
     let mut hud = bank("NAVITEX.PAC")?;
-    let compass = hud.get_mut(1).context("missing map compass")?;
+    let compass = lookup!(mut hud[1] => "missing map compass")?;
     *compass = centered(compass, 112, 112)?;
     rects.insert(Sprite::WorldHud, sheet.named(Sprite::WorldHud, hud.iter())?);
     Ok(Atlas {
@@ -208,7 +204,7 @@ fn scale(pixels: u8) -> u8 {
     ((2 * u16::from(pixels) + 1) / 3) as u8
 }
 
-fn cursor_motion(exe: &pe::Image) -> Result<[f32; 2]> {
+fn cursor_motion(exe: &PeImage) -> Result<[f32; 2]> {
     Ok([
         exe.double_as_float(0x882e18)? * 2. / 3.,
         exe.word(0x535a72)? as f32
@@ -217,7 +213,7 @@ fn cursor_motion(exe: &pe::Image) -> Result<[f32; 2]> {
     ])
 }
 
-pub(super) fn selection(exe: &pe::Image) -> Result<SelectionArt> {
+pub(super) fn selection(exe: &PeImage) -> Result<SelectionArt> {
     // The highlight expands at both ends of each row. Steam initializes
     // the nine offsets with two four-byte writes and one final byte.
     let mut rows = [0; 9];
@@ -354,13 +350,13 @@ fn rgba(channels: [u8; 4]) -> [u8; 4] {
 
 /// Digit and gauge colors are stored as four RGBA bytes after
 /// a prefix of either three or six bytes.
-fn stack_colors(image: &pe::Image, mut address: u32) -> impl FnMut() -> Result<[u8; 4]> {
+fn stack_colors(image: &PeImage, mut address: u32) -> impl FnMut() -> Result<[u8; 4]> {
     move || {
         let instruction = image.slice(address, 10)?;
         let offset = match instruction[..2] {
             [0xc7, 0x45] => 3,
             [0xc7, 0x85] => 6,
-            _ => anyhow::bail!("unexpected menu color initializer at {address:#x}"),
+            _ => bail!("unexpected menu color initializer at {address:#x}"),
         };
         address += offset as u32 + 4;
         Ok(rgba(instruction[offset..offset + 4].try_into().unwrap()))
@@ -374,7 +370,7 @@ fn labels(source: &Source) -> Result<BTreeMap<String, String>> {
 }
 
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path, atlas: Atlas) -> Result<()> {
-    let mut art: Definition = crate::authoring::read_json(english, "ui/menu.jsonc")?;
+    let mut art: Definition = english.load("ui/menu.jsonc")?;
     art.labels = labels(source)?;
     // The technique gauges are the only translated cells in the packed atlas.
     // German shares the English images.
@@ -387,7 +383,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path, atlas: At
         art.sprites.rects.extend(atlas.rects);
     }
     casino::localized(source, stage, &mut art)?;
-    output::json(&stage.join("ui/menu.jsonc"), &art)
+    stage.save("ui/menu.jsonc", &art)
 }
 
 pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
@@ -465,10 +461,9 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
         rects: atlas.rects,
         item_category_size: Some([24, 24]),
         number_colors,
-        bar_colors: BARS
-            .iter()
-            .map(|&name| Ok((name.to_owned(), [bars()?, bars()?, bars()?, bars()?])))
-            .collect::<Result<_>>()?,
+        bar_colors: read_table(BARS, |&name| {
+            Ok((name.to_owned(), [bars()?, bars()?, bars()?, bars()?]))
+        })?,
         ..Default::default()
     };
     let mut art = Definition {
@@ -484,5 +479,5 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
         sprites,
     };
     casino::cook(source, output, &mut art)?;
-    output::json(&output.join("ui/menu.jsonc"), &art)
+    output.save("ui/menu.jsonc", &art)
 }

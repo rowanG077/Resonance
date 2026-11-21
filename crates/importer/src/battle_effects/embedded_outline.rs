@@ -192,7 +192,7 @@ pub(super) fn present_with_clips(
         let bank = match banks.entry(selected.source) {
             Entry::Occupied(slot) => slot.into_mut(),
             Entry::Vacant(slot) => {
-                let bytes = crate::authoring::read_document(library, slot.key().as_str())?;
+                let bytes = authoring::read_document(library, slot.key().as_str())?;
                 slot.insert(Bank::parse(&bytes)?)
             }
         };

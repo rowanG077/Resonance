@@ -83,32 +83,28 @@ pub fn elapse_events<S, V>(
     Ok(())
 }
 
-#[symphonia_script::asset(symphonia_script::TryMap)]
+#[symphonia_script::asset(sparse, symphonia_script::TryMap)]
 #[serde(
     bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"),
     deny_unknown_fields
 )]
 pub struct Attack<E = Event, V = Sound> {
+    #[required]
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
     /// The extra time before a less experienced user can chain the attack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_delay: Option<ChainDelay>,
     /// Skip the automatic ribbon on contact when the track owns its trails.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub manual_trails: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rearm_on_blend: bool,
+    #[required]
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
     /// Resolve startup and melee contact effects from the selected stored skill.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub skill_effects: bool,
     /// Explicit callback choreography shares the attack's source clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<Vec<(u16, Presentation)>>,
+    #[required]
     pub events: Vec<(u16, E)>,
     #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
     #[serde(
@@ -118,37 +114,24 @@ pub struct Attack<E = Event, V = Sound> {
     )]
     pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
     /// Elapsed releases of projectiles constructed by the action callback.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launches: Vec<Launch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shots: Option<Shots>,
     /// Only unconverted source clocks count blend holds against gameplay.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub blend_timing: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pose_sequence: Vec<PoseStep>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// This pose waits for the floor at the end of the track. Gravity changes live in events.
     pub finish_pose: Option<ActionPose>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lucky_alternate: Option<LuckyAlternate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hammer: Option<Hammer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steal: Option<Steal<E, V>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shockwaves: Vec<Shockwave>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_burst: Option<ContactBurst>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<Seal>,
 }
 
 /// Follow-ups on the same action clock as the martial attack's launches.
-#[symphonia_script::asset(omit_none, Copy)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, omit_none, Copy)]
 pub enum Seal {
     Stat {
         condition: crate::battle_conditions::Condition,
@@ -206,8 +189,12 @@ pub struct CycloneCapture {
     pub resisted_from: crate::battle_profile::Size,
 }
 
-#[symphonia_script::asset(PartialEq)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(
+    sparse(image, costume_images, hold_ticks),
+    snake_case,
+    strict,
+    PartialEq
+)]
 pub enum Presentation {
     /// A localized callback caption replaces the usual opening arte notice.
     Notice {
@@ -228,12 +215,9 @@ pub enum Presentation {
         duration: u16,
     },
     Cutin {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         image: u8,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         costume_images: BTreeMap<crate::costumes::Key, u8>,
         duration: u16,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         hold_ticks: u16,
     },
     EquipSkillWeapon,
@@ -368,8 +352,7 @@ pub struct Landing {
     pub kind: LandingKind,
 }
 
-#[symphonia_script::asset(omit_none, Copy)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, omit_none, Copy)]
 pub enum LandingKind {
     /// Finish all strikes before waiting for the ground.
     AfterStrikes,
@@ -382,17 +365,14 @@ pub enum LandingKind {
     },
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(offset, heading, secondary), strict)]
 pub struct Launch {
     pub at: u16,
     /// Local placement for volleys and secondary rain shots.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
     /// Heading adjustment for volleys and secondary rain shots.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub heading: f32,
     /// Select a timed volley burst or a scattered rain shot.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub secondary: bool,
 }
 
@@ -464,8 +444,7 @@ pub(crate) fn validate_launches(
 
 /// Resident projectiles for a timed launch track. Hit zero belongs to the
 /// primary shot and hit one to its burst or the scattered rain.
-#[symphonia_script::asset(omit_none, Copy)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, omit_none, Copy)]
 pub enum Shots {
     Volley {
         member: u16,
@@ -503,13 +482,12 @@ pub struct LuckyAlternate {
 }
 
 /// Repeated hammer contacts share one template. Each pattern owns its motion.
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(variants), strict)]
 pub struct Hammer {
     pub pattern: HammerPattern,
     pub member: u16,
     pub fallback: HammerShot,
     /// Try in order for each projectile, stopping at the first successful roll.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ProjectileVariant>,
     pub impact_effect: u16,
     pub impact_sound: u16,
@@ -527,8 +505,7 @@ pub struct ProjectileVariant<P = HammerShot> {
     pub projectile: P,
 }
 
-#[symphonia_script::asset(Copy)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy)]
 pub enum ProjectileCondition {
     Luck {
         minimum_uses: u16,
@@ -541,8 +518,7 @@ pub enum ProjectileCondition {
     },
 }
 
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum HammerPattern {
     Volley {
         offset: [f32; 3],
@@ -565,12 +541,11 @@ pub enum HammerPattern {
 }
 
 /// Item Thief changes only its remaining track after a successful transaction.
-#[symphonia_script::asset(omit_none, symphonia_script::TryMap)]
+#[symphonia_script::asset(sparse(gald), omit_none, symphonia_script::TryMap)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"))]
 pub struct Steal<E = Event, V = Sound> {
     pub success_voice: Option<V>,
     pub failure_voice: Option<V>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gald: bool,
     pub attempt_at: u16,
     /// Subtract luck divided by this value from the roll against the monster's steal chance.

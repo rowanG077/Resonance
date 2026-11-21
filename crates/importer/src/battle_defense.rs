@@ -1,11 +1,9 @@
 //! Native Defense System controller values in the existing named definition.
-use crate::{audio_effects, output, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::{audio_effects, prelude::*};
 use resonance_content::{
     battle_defense_system::{self as defense, Definition, FixedMember},
     battle_voice::Sound,
 };
-use std::path::Path;
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     publish(source, library, library)
@@ -66,5 +64,5 @@ pub(crate) fn publish(source: &Source, library: &Path, output: &Path) -> Result<
     definition
         .validate_rules()
         .context("Defense System definition")?;
-    output::json(&output.join(defense::PATH), &definition)
+    output.save(defense::PATH, &definition)
 }

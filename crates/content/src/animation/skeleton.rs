@@ -2,6 +2,7 @@
 //! sampling and rendering therefore use the same rest transforms and hierarchy.
 use super::*;
 use resonance_formats::gltf::glb_json;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Read gameplay-indexed node labels without decoding mesh buffers or building
@@ -12,7 +13,7 @@ pub fn joint_names_from_glb(bytes: &[u8]) -> Result<Vec<String>> {
     joint_names(nodes, &indexed_nodes(nodes)?)
 }
 
-fn joint_names(nodes: &[serde_json::Value], indices: &BTreeMap<u16, usize>) -> Result<Vec<String>> {
+fn joint_names(nodes: &[Value], indices: &BTreeMap<u16, usize>) -> Result<Vec<String>> {
     indices
         .values()
         .map(|&node| {
@@ -33,10 +34,6 @@ pub(crate) fn scene_nodes_from_glb(bytes: &[u8]) -> Result<(Vec<String>, Vec<Vec
     let indices = indexed_nodes(nodes)?;
     let names = joint_names(nodes, &indices)?;
     let parents = node_parents(nodes)?;
-    let mut joints = vec![None; nodes.len()];
-    for (joint, node) in indices {
-        joints[node] = Some(joint);
-    }
     let mut bindings = vec![Vec::new(); json["meshes"].as_array().map_or(0, Vec::len)];
     for (index, node) in nodes.iter().enumerate() {
         let Some(mesh) = node.get("mesh") else {
@@ -44,24 +41,16 @@ pub(crate) fn scene_nodes_from_glb(bytes: &[u8]) -> Result<(Vec<String>, Vec<Vec
         };
         let mesh = usize::try_from(mesh.as_u64().context("invalid GLB mesh")?)?;
         let binding = bindings.get_mut(mesh).context("GLB mesh is missing")?;
-        let mut cursor = Some(index);
-        let mut depth = 0;
-        while let Some(node) = cursor {
-            ensure!(depth < nodes.len(), "cyclic GLB hierarchy");
-            if let Some(joint) = joints[node] {
-                if !binding.contains(&joint) {
-                    binding.push(joint);
-                }
-                break;
-            }
-            cursor = parents[node];
-            depth += 1;
+        if let Some(joint) = nearest_joint(nodes, &parents, Some(index), |_| Ok(()))?
+            && !binding.contains(&joint)
+        {
+            binding.push(joint);
         }
     }
     Ok((names, bindings))
 }
 
-pub(crate) fn node_parents(nodes: &[serde_json::Value]) -> Result<Vec<Option<usize>>> {
+pub(crate) fn node_parents(nodes: &[Value]) -> Result<Vec<Option<usize>>> {
     let mut parents = vec![None; nodes.len()];
     for (parent, node) in nodes.iter().enumerate() {
         if let Some(children) = node["children"].as_array() {
@@ -78,7 +67,7 @@ pub(crate) fn node_parents(nodes: &[serde_json::Value]) -> Result<Vec<Option<usi
     Ok(parents)
 }
 
-fn indexed_nodes(nodes: &[serde_json::Value]) -> Result<BTreeMap<u16, usize>> {
+fn indexed_nodes(nodes: &[Value]) -> Result<BTreeMap<u16, usize>> {
     let mut indices = BTreeMap::new();
     for (node, value) in nodes.iter().enumerate() {
         if let Some(index) = value["extras"]["resonance_bone"].as_u64() {
@@ -93,6 +82,27 @@ fn indexed_nodes(nodes: &[serde_json::Value]) -> Result<BTreeMap<u16, usize>> {
         "cooked bone indices are not contiguous"
     );
     Ok(indices)
+}
+
+/// Both draws and bones attach at the first indexed ancestor. Only bones
+/// compose the intervening editor nodes into their parent transform.
+fn nearest_joint(
+    nodes: &[Value],
+    parents: &[Option<usize>],
+    mut cursor: Option<usize>,
+    mut visit: impl FnMut(&Value) -> Result<()>,
+) -> Result<Option<u16>> {
+    let mut depth = 0;
+    while let Some(node) = cursor {
+        ensure!(depth < nodes.len(), "cyclic GLB hierarchy");
+        if let Some(joint) = nodes[node]["extras"]["resonance_bone"].as_u64() {
+            return Ok(Some(u16::try_from(joint)?));
+        }
+        visit(&nodes[node])?;
+        cursor = parents[node];
+        depth += 1;
+    }
+    Ok(None)
 }
 
 impl Skeleton {
@@ -142,17 +152,10 @@ impl Skeleton {
                             && low[axis] <= high[axis]),
                         "invalid rigid mesh bounds"
                     );
-                    for corner in 0..8 {
-                        let point = transform_point(
-                            matrix,
-                            std::array::from_fn(|axis| {
-                                if corner & (1 << axis) == 0 {
-                                    low[axis]
-                                } else {
-                                    high[axis]
-                                }
-                            }),
-                        );
+                    for corner in 0usize..8 {
+                        let corner =
+                            std::array::from_fn(|axis| [low, high][(corner >> axis) & 1][axis]);
+                        let point = transform_point(matrix, corner);
                         let bounds = bounds.get_or_insert([point; 2]);
                         for axis in 0..3 {
                             bounds[0][axis] = bounds[0][axis].min(point[axis]);
@@ -165,13 +168,12 @@ impl Skeleton {
         Ok((skeleton, bounds))
     }
 
-    pub fn from_gltf_nodes(nodes: &[serde_json::Value]) -> Result<Self> {
+    pub fn from_gltf_nodes(nodes: &[Value]) -> Result<Self> {
         let parents = node_parents(nodes)?;
-        let mut indices = BTreeMap::new();
-        let mut bones = BTreeMap::new();
-        for (index, node_index) in indexed_nodes(nodes)? {
-            let node = &nodes[node_index];
-            indices.insert(node_index, index);
+        let indices = indexed_nodes(nodes)?;
+        let mut bones = Vec::with_capacity(indices.len());
+        for &node in indices.values() {
+            let node = &nodes[node];
             let bone = Bone {
                 name: node["name"].as_str().context("unnamed cooked bone")?.into(),
                 shadow_bounds: node["extras"]
@@ -183,35 +185,29 @@ impl Skeleton {
                 parent_transform: None,
                 bind: rest_transform(node)?,
             };
-            bones.insert(index, bone);
+            bones.push(bone);
         }
-        for (&node, index) in &indices {
-            let bone = bones.get_mut(index).unwrap();
-            let mut cursor = parents[node];
-            let identity = Transform::default().matrix();
+        let identity = Transform::default().matrix();
+        // Keep hierarchy diagnostics in GLB node order even when cook indices differ.
+        for (index, node) in nodes.iter().enumerate() {
+            let Some(joint) = node["extras"]["resonance_bone"].as_u64() else {
+                continue;
+            };
+            let bone = &mut bones[joint as usize];
             let mut transform = identity;
-            let mut depth = 0;
-            while let Some(parent) = cursor {
-                ensure!(depth < nodes.len(), "cyclic GLB hierarchy");
-                if let Some(&index) = indices.get(&parent) {
-                    bone.parent = Some(index);
-                    break;
-                }
-                transform = multiply(rest_transform(&nodes[parent])?.matrix(), transform);
-                cursor = parents[parent];
-                depth += 1;
-            }
+            bone.parent = nearest_joint(nodes, &parents, parents[index], |node| {
+                transform = multiply(rest_transform(node)?.matrix(), transform);
+                Ok(())
+            })?;
             bone.parent_transform = (transform != identity).then_some(transform);
         }
-        let skeleton = Self {
-            bones: bones.into_values().collect(),
-        };
+        let skeleton = Self { bones };
         skeleton.validate()?;
         Ok(skeleton)
     }
 }
 
-pub(crate) fn rest_transform(node: &serde_json::Value) -> Result<Transform> {
+pub(crate) fn rest_transform(node: &Value) -> Result<Transform> {
     let Some(matrix) = node.get("matrix") else {
         // glTF omits identity TRS fields routinely, including on imported rigs.
         let transform: Transform = serde_json::from_value(node.clone())?;
@@ -234,12 +230,7 @@ pub(crate) fn rest_transform(node: &serde_json::Value) -> Result<Transform> {
     };
     transform.validate()?;
     ensure!(
-        transform
-            .matrix()
-            .iter()
-            .flatten()
-            .zip(columns)
-            .all(|(value, original)| (*value - original).abs() <= 0.0001 * (1. + original.abs())),
+        transform.represents(matrix.to_cols_array_2d()),
         "GLB gameplay node matrix is not a TRS transform"
     );
     Ok(transform)

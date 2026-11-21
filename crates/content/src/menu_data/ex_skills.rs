@@ -180,12 +180,11 @@ pub struct ExStatBonus {
     pub percent: u8,
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(save_point_tp_cost))]
 pub struct ExSkill {
     #[serde(default)]
     pub effects: BTreeSet<ExEffect>,
     pub stat_bonuses: Vec<ExStatBonus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_point_tp_cost: Option<u8>,
     pub tendency: Option<ExTendency>,
     pub activation: ExActivation,

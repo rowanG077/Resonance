@@ -1,22 +1,12 @@
 //! Steam enemy packages contain a halfword section directory and absolute member pointers.
-use crate::le::signed;
 use crate::{
-    audio_effects,
-    battle_martial::Catalogue,
-    battle_profiles, battle_voices,
-    monsters::section,
-    pe::{self, half, word},
+    audio_effects, battle_martial::Catalogue, battle_profiles, battle_voices, monsters::section,
+    prelude::*,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     action, arte,
     battle_action::{ActionPose, EnemyActions, EnemyEvent, EnemyExecution},
     battle_voice::Sound,
-    resources::NativeBindings,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 
 mod carried;
@@ -47,7 +37,7 @@ fn byte(data: &[u8], at: usize) -> Result<u8> {
     data.get(at).copied().context("truncated enemy byte")
 }
 fn float(data: &[u8], at: usize) -> Result<f32> {
-    crate::le::Floats(data, "native enemy number").get(at)
+    le::Floats(data, "native enemy number").get(at)
 }
 
 fn recovery_pose(clip: u8, rate: f32, blend: u8, repeat: bool) -> ActionPose {
@@ -79,7 +69,7 @@ fn elapsed(at: u16, holds: &[(u16, u8)]) -> u16 {
 }
 
 fn physical_effect(bytes: &[u8], effect: u16) -> Result<u16> {
-    let start = pe::word(bytes, 0x1cc)? as usize;
+    let start = word(bytes, 0x1cc)? as usize;
     ensure!(start >= 0x1f8, "physical contact has no enemy effect bank");
     // Aliases may address the original bounded package tail beyond the bank's
     // declared roots. Do not bound this read by the next member.
@@ -93,13 +83,13 @@ fn physical_effect(bytes: &[u8], effect: u16) -> Result<u16> {
     if effect < u16::from(bank[4]) {
         return Ok(effect);
     }
-    let table = pe::word(bank, 24)? as usize;
-    let offset = pe::half(bank, table + usize::from(effect) * 2)? as i16;
+    let table = word(bank, 24)? as usize;
+    let offset = half(bank, table + usize::from(effect) * 2)? as i16;
     ensure!(
-        offset == pe::half(bank, table)? as i16,
+        offset == half(bank, table)? as i16,
         "physical contact effect {effect} is not an empty alias"
     );
-    let program = (pe::word(bank, 12)? as usize)
+    let program = (word(bank, 12)? as usize)
         .checked_add_signed(isize::from(offset))
         .context("physical contact alias exceeds bank")?;
     ensure!(

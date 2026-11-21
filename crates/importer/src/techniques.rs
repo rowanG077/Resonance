@@ -1,12 +1,9 @@
 //! Native technique rows and learning lists directly into named rules.
-use crate::{authoring, output};
+use crate::prelude::*;
 use crate::{
     battle_martial, battle_projectiles, battle_scenes, battle_unison,
     pe::{Image, half, word},
-    source::Source,
-    text::Menu,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     action,
     arte::{
@@ -17,11 +14,6 @@ use resonance_content::{
     },
     battle_scene::document as scene,
     menu_data::{Element, NamedText, TechniqueUse},
-    resources::NativeBindings,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::{FIRST_SPELL_ACTION, PartyCharacterId, TechniqueId};
 
@@ -108,7 +100,7 @@ fn captions(
                 ensure!(
                     half(row, 0)? == 51
                         && menu.word(descriptor)? == 0x4092a0
-                        && menu.image.slice(0x4092b0, 5)? == [0xe8, 0x2b, 0xeb, 1, 0]
+                        && menu.image.matches(0x4092b0, &[0xe8, 0x2b, 0xeb, 1, 0])?
                         && menu.word(0x4092bb)? == 0x4092d0,
                     "Grand Fall ordinary caption producer changed"
                 );
@@ -157,21 +149,21 @@ fn captions(
 
 pub(crate) fn technique_rows(image: &Image) -> Result<impl Iterator<Item = (u16, &[u8])>> {
     Ok(image
-        .slice(TECHNIQUES, NATIVE_COUNT * STRIDE)?
-        .chunks_exact(STRIDE)
+        .rows::<STRIDE>(TECHNIQUES, NATIVE_COUNT)?
+        .iter()
         .enumerate()
         .skip(1)
-        .map(|(index, row)| (index as u16, row)))
+        .map(|(index, row)| (index as u16, row.as_slice())))
 }
 
 pub(crate) fn learning_lists(
     image: &Image,
 ) -> Result<impl Iterator<Item = Result<(PartyCharacterId, &[u8])>>> {
     const LENGTH: usize = 41;
-    let rows = image.slice(LEARNING, PartyCharacterId::ALL.len() * LENGTH)?;
+    let rows = image.rows::<LENGTH>(LEARNING, PartyCharacterId::ALL.len())?;
     Ok(PartyCharacterId::ALL
         .into_iter()
-        .zip(rows.chunks_exact(LENGTH))
+        .zip(rows.iter())
         .map(|(owner, row)| {
             let entries = row
                 .get(1..1 + usize::from(row[0]))
@@ -309,7 +301,7 @@ fn field_use(image: &Image, id: u16) -> Result<Option<TechniqueUse>> {
         return Ok(None);
     }
     let case = image.byte(0x5209e0 + index)?;
-    let handler = word(image.slice(0x5209a4, 14 * 4)?, usize::from(case) * 4)?;
+    let handler = image.case(0x5209a4, 14, usize::from(case))?;
     // Read the HP recovery percentage. Revivals clear the knockout
     // and ailment flags before applying the percentage.
     let push = match target {
@@ -321,7 +313,7 @@ fn field_use(image: &Image, id: u16) -> Result<Option<TechniqueUse>> {
             .context("missing party healing loop")?,
         2 | 3 => return Ok(Some(TechniqueUse::Cure { party: target == 3 })),
         4 => image.slice(handler + 0x1e, 2)?,
-        _ => anyhow::bail!("unknown field technique target"),
+        _ => bail!("unknown field technique target"),
     };
     ensure!(push[0] == 0x6a, "missing field healing percentage");
     let hp = push[1];
@@ -436,7 +428,7 @@ fn rules(
                 0 | 1 => AiTargetScope::Single,
                 2 => AiTargetScope::Either,
                 3 => AiTargetScope::Group,
-                _ => anyhow::bail!("unsupported technique AI target scope"),
+                _ => bail!("unsupported technique AI target scope"),
             },
         ),
         admission_flash: if flags & 0x80 != 0 {
@@ -565,11 +557,7 @@ fn entries(
     variants: &[elemental::Variant],
     mut publish: impl FnMut(u32, &action::Key) -> Result<()>,
 ) -> Result<Learning> {
-    let rows = menu
-        .image
-        .slice(TECHNIQUES, NATIVE_COUNT * STRIDE)?
-        .as_chunks::<STRIDE>()
-        .0;
+    let rows = menu.image.rows::<STRIDE>(TECHNIQUES, NATIVE_COUNT)?;
     let indices = menu
         .image
         .slice(menu.directory(0x8b88b4)?, NATIVE_COUNT * 3 * 4)?;
@@ -590,18 +578,12 @@ fn entries(
             menu: options,
             text: serde_json::to_value(text)?,
         };
-        ensure!(
-            techniques.insert(key.clone(), entry).is_none(),
-            "duplicate technique key {key}"
-        );
+        declare!(techniques, key.clone() => entry, "duplicate technique key {key}");
     }
     for variant in variants {
         let base = bindings.target(variant.base.into())?;
         let key = bindings.target(variant.id.into())?;
-        let mut entry = techniques
-            .get(base)
-            .context("missing elemental base technique")?
-            .clone();
+        let mut entry = lookup!(techniques[base] => "missing elemental base technique")?.clone();
         entry.rules.element = Some(variant.element);
         entry.rules.required_level = 0;
         entry.rules.learn_on_level_up = false;
@@ -616,10 +598,7 @@ fn entries(
         entry.text["name"] = menu
             .handler_caption(descriptor, variant.title.into())?
             .into();
-        ensure!(
-            techniques.insert(key.clone(), entry).is_none(),
-            "duplicate elemental technique key {key}"
-        );
+        declare!(techniques, key.clone() => entry, "duplicate elemental technique key {key}");
     }
     let skills = battle_scenes::skills(menu.image)?;
     for (id, key) in bindings.iter() {
@@ -631,13 +610,11 @@ fn entries(
             !owner.contains('/'),
             "native arte must occupy one owner directory"
         );
-        let entry = techniques
-            .get_mut(key)
-            .with_context(|| format!("missing native arte {key}"))?;
+        let entry = lookup!(mut techniques[key] => "missing native arte {key}")?;
         entry.skill = skills.by_arte.get(&id).cloned();
-        output::resource(library, key, entry)?;
+        library.publish(key, entry)?;
         publish(id, &entry.action)?;
     }
-    output::json(&library.join(arte::document::BINDINGS), &bindings)?;
+    library.save(arte::document::BINDINGS, &bindings)?;
     Ok(learning)
 }

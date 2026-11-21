@@ -1,16 +1,48 @@
 //! Read the little-endian member directory of a Steam PAC.
 use super::{archive::u32, pe};
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 /// Resident packages own the decoded file. Nested directories borrow a member.
 pub type Resident = Package<'static>;
 
 pub struct Package<'a> {
     bytes: Cow<'a, [u8]>,
-    count: usize,
-    // A PAC can contain absent, aliased or out-of-order members.
-    boundaries: Vec<usize>,
+    members: Vec<Range<usize>>,
+}
+
+/// PAC members and TXB strings can be aliased or out of order. Resolve
+/// each slot against the next distinct pointer once, retaining native order.
+/// PAC reserves zero for an absent member. TXB requires every slot to exist.
+pub(crate) fn spans<'a>(
+    table: &'a [u8],
+    payload: Range<usize>,
+    nullable: bool,
+    invalid: &'static str,
+) -> Result<impl ExactSizeIterator<Item = Range<usize>> + 'a> {
+    let offsets = table
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&raw| u32::from_le_bytes(raw) as usize);
+    let mut bounds = offsets
+        .clone()
+        .filter(|&offset| !nullable || offset != 0)
+        .collect::<Vec<_>>();
+    ensure!(
+        bounds.iter().all(|offset| payload.contains(offset)),
+        invalid
+    );
+    bounds.push(payload.end);
+    bounds.sort_unstable();
+    bounds.dedup();
+    Ok(offsets.map(move |start| {
+        if start == 0 {
+            return 0..0;
+        }
+        start..bounds[bounds.partition_point(|&offset| offset <= start)]
+    }))
 }
 
 impl<'a> Package<'a> {
@@ -23,33 +55,22 @@ impl<'a> Package<'a> {
             "invalid Steam package member count"
         );
         let end = 4 + count * 4;
-        let table = bytes
-            .get(4..end)
-            .context("truncated Steam package directory")?;
-        let offsets = table.as_chunks::<4>().0;
-        let mut boundaries = Vec::with_capacity(count + 1);
-        for &raw in offsets {
-            let offset = u32::from_le_bytes(raw) as usize;
-            if offset != 0 {
-                ensure!(
-                    (end..bytes.len()).contains(&offset),
-                    "Steam package member overlaps directory or exceeds file"
-                );
-                boundaries.push(offset);
-            }
-        }
-        boundaries.push(bytes.len());
-        boundaries.sort_unstable();
-        boundaries.dedup();
+        let table = lookup!(bytes[4..end] => "truncated Steam package directory")?;
+        let members = spans(
+            table,
+            end..bytes.len(),
+            true,
+            "Steam package member overlaps directory or exceeds file",
+        )?
+        .collect();
         Ok(Self {
             bytes: data,
-            count,
-            boundaries,
+            members,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.count
+        self.members.len()
     }
 
     pub fn reference(&self, index: usize) -> Result<Option<&str>> {
@@ -70,6 +91,24 @@ impl<'a> Package<'a> {
             .transpose()
     }
 
+    /// Null slots retain their native indices. Failures are yielded in order
+    /// so callers can stop before unrelated later members are inspected.
+    pub fn references(&self, first: usize) -> impl Iterator<Item = Result<(usize, &str)>> {
+        (first..self.members.len()).filter_map(|slot| {
+            self.reference(slot)
+                .transpose()
+                .map(|name| name.map(|name| (slot, name)))
+        })
+    }
+
+    /// Actor motion IDs are the byte addresses of the corresponding pointers.
+    pub fn motions(&self) -> impl Iterator<Item = Result<(u16, &str)>> {
+        self.references(2).map(|row| {
+            let (slot, name) = row?;
+            Ok((u16::try_from(4 + slot * 4)?, name))
+        })
+    }
+
     pub fn data(&self, index: usize, missing: &'static str) -> Result<&[u8]> {
         self.member(index)?.context(missing)
     }
@@ -83,17 +122,8 @@ impl<'a> Package<'a> {
     }
 
     pub fn member(&self, index: usize) -> Result<Option<&[u8]>> {
-        ensure!(
-            index < self.count,
-            "Steam package member index exceeds directory"
-        );
-        let bytes = self.bytes.as_ref();
-        let start = u32(bytes, 4 + index * 4)? as usize;
-        if start == 0 {
-            return Ok(None);
-        }
-        let end = self.boundaries[self.boundaries.partition_point(|&at| at <= start)];
-        Ok(Some(&bytes[start..end]))
+        let range = lookup!(self.members[index] => "Steam package member index exceeds directory")?;
+        Ok((!range.is_empty()).then(|| &self.bytes[range.clone()]))
     }
 }
 
@@ -120,9 +150,7 @@ pub(crate) fn scene_member(bytes: &[u8], field: usize) -> Result<Option<&[u8]>> 
         .min()
         .unwrap_or(bytes.len());
     Ok(Some(
-        bytes
-            .get(start..end)
-            .context("scene member exceeds package")?,
+        lookup!(bytes[start..end] => "scene member exceeds package")?,
     ))
 }
 
@@ -149,9 +177,7 @@ pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<String>> {
     let end = table
         .checked_add(count * 4)
         .context("dependency directory overflow")?;
-    bytes
-        .get(table..end)
-        .context("truncated dependency directory")?
+    lookup!(bytes[table..end] => "truncated dependency directory")?
         .as_chunks::<4>()
         .0
         .iter()

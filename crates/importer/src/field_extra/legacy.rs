@@ -1,6 +1,7 @@
 //! The installed port retains a few original actor and motion payloads.
 use super::*;
 use crate::animation::Clips;
+use crate::output::Stage;
 use resonance_content::{
     ScenePart,
     field::document::{AnimationBinding, ModelKey, Scene},
@@ -46,22 +47,10 @@ pub(super) fn actors(
             added += 1;
         }
         if !additions.is_empty() {
-            actors.native_models = ModelMappings::new(
-                actors
-                    .native_models
-                    .iter()
-                    .map(|(id, key)| (id, key.clone()))
-                    .chain(additions),
-            )?;
+            authoring::extend(&mut actors.native_models, additions)?;
         }
     }
-    models.mappings = ModelMappings::new(
-        models
-            .mappings
-            .iter()
-            .map(|(id, key)| (id, key.clone()))
-            .chain(shared),
-    )?;
+    authoring::extend(&mut models.mappings, shared)?;
     eprintln!("  Retained field resources: {added} actor packages");
     Ok(())
 }
@@ -74,9 +63,8 @@ pub(super) fn motions(
     scene: &mut Scene,
 ) -> Result<usize> {
     let ids = bank.data(0, "retained field bank has no IDs")?;
-    let groups: BTreeMap<String, document::ModelGroup> =
-        read_json(library, document::MODEL_GROUPS)?;
-    let party = groups.get("party").context("missing model group")?;
+    let groups: BTreeMap<String, document::ModelGroup> = library.load(document::MODEL_GROUPS)?;
+    let party = lookup!(groups["party"] => "missing model group")?;
     let targets = actors
         .native_models
         .iter()
@@ -96,7 +84,7 @@ pub(super) fn motions(
         let name = format!("resource-{resource:08x}");
         let mut bindings = Vec::new();
         for (&actor, &id) in &targets {
-            let model: Model = read_json(library, &actor.entry_path())?;
+            let model: Model = library.entry(actor)?;
             for (part, spec) in model.parts.iter().enumerate() {
                 let bank = clips
                     .entry(format!("actor-{id:08x}-part-{part}"))

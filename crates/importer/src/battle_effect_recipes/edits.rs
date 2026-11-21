@@ -1,7 +1,6 @@
 //! Translate native constructor and delayed commands into ordinary particle edits.
 use super::{NativeBank, Row};
-use crate::dol;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::battle_effect::{
     BirthField, BirthSum, ModelAnimation, MotionChange, ParticleBirth, PolarSpread, ValueRange,
 };
@@ -84,10 +83,8 @@ impl EditState {
     }
 
     /// Opcodes 26 and 27 form a single held-frame command.
-    fn held_frame(&self, data: &[u8], at: usize, actor: &Row<'_>) -> Result<ModelAnimation> {
-        let pair = Row(data
-            .get(at..at + 24)
-            .context("truncated executable halfword")?);
+    fn held_frame(&self, data: &[u8], actor: &Row<'_>) -> Result<ModelAnimation> {
+        let pair = Row(data.get(..24).context("truncated executable halfword")?);
         let source = pair.short(8) as u16;
         ensure!(
             pair.shorts(0) == [26, 0x40, 0, 0]
@@ -113,10 +110,8 @@ impl EditState {
         })
     }
 
-    fn polar(&self, data: &[u8], at: usize, birth: &mut ParticleBirth) -> Result<PolarSpread> {
-        let polar = Row(data
-            .get(at..at + 24)
-            .context("truncated effect polar modifier")?);
+    fn polar(&self, data: &[u8], birth: &mut ParticleBirth) -> Result<PolarSpread> {
+        let polar = Row(data.get(..24).context("truncated effect polar modifier")?);
         let angles = polar.vector(4);
         let radius = polar.float(16);
         ensure!(
@@ -135,15 +130,9 @@ impl EditState {
         })
     }
 
-    fn operand(
-        &self,
-        data: &[u8],
-        at: usize,
-        opcode: u16,
-        birth: &mut ParticleBirth,
-    ) -> Result<ValueRange> {
+    fn operand(&self, data: &[u8], opcode: u16, birth: &mut ParticleBirth) -> Result<ValueRange> {
         if opcode == 11 {
-            let range = dol::signed(data, at + 4)?;
+            let range = dol::signed(data, 4)?;
             let (min, max) = if range == 0 {
                 (f32::from(i16::MIN) * 0.1, f32::from(i16::MAX) * 0.1)
             } else {
@@ -158,15 +147,15 @@ impl EditState {
                 reverse: false,
             });
         }
-        if let source @ 0x7ff8..=0x7ffb = dol::u16(data, at + 8)? {
+        if let source @ 0x7ff8..=0x7ffb = dol::u16(data, 8)? {
             return self.scratch[usize::from(source - 0x7ff8)]
                 .context("effect modifier reads empty scalar scratch");
         }
         ensure!(
-            dol::u32(data, at + 8)? == 0,
+            dol::u32(data, 8)? == 0,
             "dynamic effect modifier needs decoding"
         );
-        let value = f32::from_bits(dol::u32(data, at + 4)?);
+        let value = f32::from_bits(dol::u32(data, 4)?);
         ensure!(value.is_finite(), "non-finite effect modifier");
         Ok(ValueRange::fixed(value))
     }
@@ -202,19 +191,17 @@ impl EditState {
                     0x70 => (&mut birth.segment_offset, None),
                     0x98 => (&mut birth.orbit, None),
                     0xa4 => (&mut birth.orbit_velocity, None),
-                    0xb0..0xe0 if actor[0] == 15 => {
-                        let corner = ((base - 0xb0) / 12) as u8;
-                        (
-                            &mut birth.vertices[usize::from(corner)],
-                            Some(BirthField::QuadVertex { corner, axis }),
-                        )
-                    }
-                    0xe0.. if actor[0] == 15 => {
-                        let corner = ((base - 0xe0) / 12) as u8;
-                        (
-                            &mut birth.vertex_velocity[usize::from(corner)],
-                            Some(BirthField::QuadVertexVelocity { corner, axis }),
-                        )
+                    0xb0.. if actor[0] == 15 => {
+                        let corner = (((base - 0xb0) / 12) % 4) as u8;
+                        let (vectors, field) = if base < 0xe0 {
+                            (&mut birth.vertices, BirthField::QuadVertex { corner, axis })
+                        } else {
+                            (
+                                &mut birth.vertex_velocity,
+                                BirthField::QuadVertexVelocity { corner, axis },
+                            )
+                        };
+                        (&mut vectors[usize::from(corner)], Some(field))
                     }
                     0xb0 => (&mut birth.size, Some(BirthField::Size(axis))),
                     0xbc => (&mut birth.size_velocity, None),
@@ -229,40 +216,43 @@ impl EditState {
             *slot = Some(value);
             return Ok(());
         }
-        let initial = slot.or_else(|| {
-            (!matches!(opcode, 7 | 11) && target < 0x7ff8)
-                .then(|| ValueRange::fixed(row.float(usize::from(target))))
-        });
-        if matches!(opcode, 8 | 13)
-            && let Some(field) = field
-            && accumulate(
-                &mut birth.sums,
-                field,
-                initial.context("effect has no initial scalar")?,
-                value,
-                opcode == 13,
-            )
-        {
-            *slot = None;
-            return Ok(());
-        }
-        let mut result = if opcode == 7 || opcode == 11 {
-            value
-        } else if opcode == 8 || opcode == 13 {
-            let initial = initial.context("effect scratch arithmetic before initialization")?;
-            add_scalar(initial, value, opcode == 13, at, target)?
-        } else {
-            let initial = initial.context("effect scratch multiply before initialization")?;
-            ensure!(
-                value.min == value.max && (opcode != 15 || value.min != 0.),
-                "nonlinear effect variation needs decoding"
-            );
-            let factor = if opcode == 15 {
-                1. / value.min
-            } else {
-                value.min
-            };
-            scaled(initial, factor)
+        let initial = || {
+            slot.or_else(|| {
+                (target < 0x7ff8).then(|| ValueRange::fixed(row.float(usize::from(target))))
+            })
+        };
+        let mut result = match opcode {
+            7 | 11 => value,
+            8 | 13 => {
+                let initial = initial();
+                if let Some(field) = field
+                    && accumulate(
+                        &mut birth.sums,
+                        field,
+                        initial.context("effect has no initial scalar")?,
+                        value,
+                        opcode == 13,
+                    )
+                {
+                    *slot = None;
+                    return Ok(());
+                }
+                let initial = initial.context("effect scratch arithmetic before initialization")?;
+                add_scalar(initial, value, opcode == 13, at, target)?
+            }
+            _ => {
+                let initial = initial().context("effect scratch multiply before initialization")?;
+                ensure!(
+                    value.min == value.max && (opcode != 15 || value.min != 0.),
+                    "nonlinear effect variation needs decoding"
+                );
+                let factor = if opcode == 15 {
+                    1. / value.min
+                } else {
+                    value.min
+                };
+                scaled(initial, factor)
+            }
         };
         // The native draw still advances `random_draws`, but a collapsed
         // range carries no randomness into the authored birth value.
@@ -379,7 +369,7 @@ impl EditState {
             0x31 => (&mut birth.fade_from, i16::from(actor[index])),
             0x8d => (&mut birth.uv[1], 0),
             0xd4 => (&mut birth.model, i16::from(actor[index])),
-            _ => anyhow::bail!("unsupported effect integer destination {target:#x}"),
+            _ => bail!("unsupported effect integer destination {target:#x}"),
         };
         let initial = slot.unwrap_or_else(|| ValueRange::fixed(f32::from(default)));
         if inherited && matches!(opcode, 3 | 4) && (8..=14).contains(&target) {
@@ -480,8 +470,30 @@ fn add_scalar(
 }
 
 impl NativeBank<'_> {
-    fn model_animation(&self, at: usize) -> Result<ModelAnimation> {
-        let half = |offset| dol::u16(&self.modifiers, at + offset);
+    /// Only read an operand when its opcode and destination admit it. A
+    /// short command therefore reports the same field error in either phase.
+    fn edits(
+        &self,
+        mut at: usize,
+        mut visit: impl FnMut(usize, u16, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let code = dol::u16(&self.modifiers, at)?;
+            if code == u16::MAX {
+                return Ok(());
+            }
+            visit(at, code, &self.modifiers[at..])?;
+            // The held-frame command consumes both opcode 26 and its partner 27.
+            at += if code == 26 {
+                24
+            } else {
+                super::modifier_layout(code)?.0
+            };
+        }
+    }
+
+    fn model_animation(data: &[u8]) -> Result<ModelAnimation> {
+        let half = |offset| dol::u16(data, offset);
         ensure!(half(2)? == 0x5c, "unsupported effect animation destination");
         let model = u8::try_from(half(4)?)?;
         let clip = half(6)?;
@@ -536,12 +548,10 @@ impl NativeBank<'_> {
             at += 8;
         }
         u16::try_from(at)?;
-        loop {
-            let half = |offset| dol::u16(&self.modifiers, at + offset);
-            let word = |offset| dol::u32(&self.modifiers, at + offset);
-            let opcode = half(0)?;
-            at += match opcode {
-                u16::MAX => break,
+        self.edits(at, |at, opcode, data| {
+            let half = |offset| dol::u16(data, offset);
+            let word = |offset| dol::u32(data, offset);
+            match opcode {
                 0 | 2..=5 | 10 | 12 | 23 | 25 => {
                     let target = half(2)?;
                     ensure!(
@@ -549,7 +559,6 @@ impl NativeBank<'_> {
                         "unsupported effect integer division destination"
                     );
                     state.integer(&row, birth, opcode, target, half(4)?, inherited)?;
-                    8
                 }
                 1 => {
                     let target = half(2)?;
@@ -559,7 +568,6 @@ impl NativeBank<'_> {
                         ensure!(value.is_finite(), "non-finite effect vector modifier");
                         state.scalar(&row, birth, at, opcode, offset, ValueRange::fixed(value))?;
                     }
-                    16
                 }
                 7 | 8 | 11 | 13..=15 => {
                     let target = half(2)?;
@@ -572,35 +580,32 @@ impl NativeBank<'_> {
                             "unsupported owner-bone auxiliary scalar"
                         );
                     } else {
-                        let value = state.operand(&self.modifiers, at, opcode, birth)?;
+                        let value = state.operand(data, opcode, birth)?;
                         state.scalar(&row, birth, at, opcode, target, value)?;
                     }
-                    if opcode == 11 { 8 } else { 12 }
                 }
                 9 => {
                     let target = half(2)?;
-                    let spread = state.polar(&self.modifiers, at, birth)?;
+                    let spread = state.polar(data, birth)?;
                     let (slot, vector) = match target {
                         0x34 => (&mut birth.offset_spread, &mut birth.offset),
                         0x40 => (&mut birth.velocity_spread, &mut birth.velocity),
-                        _ => anyhow::bail!("unsupported effect polar destination {target:#x}"),
+                        _ => bail!("unsupported effect polar destination {target:#x}"),
                     };
                     *slot = Some(spread);
                     *vector = [None; 3];
-                    24
                 }
                 18 => {
                     let channels = match half(2)? {
                         0x18 => &mut birth.color,
                         0x20 => &mut birth.end_color,
-                        _ => anyhow::bail!("unsupported packed effect color destination"),
+                        _ => bail!("unsupported packed effect color destination"),
                     };
                     for (channel, value) in channels.iter_mut().enumerate() {
                         let raw = half(4 + channel * 2)?;
                         ensure!(raw < 0x7ff8, "dynamic packed effect color is unsupported");
                         *value = Some(ValueRange::fixed(f32::from(raw as i16)));
                     }
-                    12
                 }
                 21 => {
                     let flags = word(4)?;
@@ -614,7 +619,6 @@ impl NativeBank<'_> {
                     }
                     birth.cull_back |= flags & 0x10000000 != 0;
                     birth.element_tint |= flags & 0x400000 != 0;
-                    8
                 }
                 22 => {
                     ensure!(
@@ -622,18 +626,20 @@ impl NativeBank<'_> {
                         "effect animation requires program-owned model playback"
                     );
                     ensure!(
-                        birth.animation.replace(self.model_animation(at)?).is_none(),
+                        birth
+                            .animation
+                            .replace(Self::model_animation(data)?)
+                            .is_none(),
                         "duplicate effect animation start"
                     );
-                    16
                 }
                 26 => {
-                    birth.animation = Some(state.held_frame(&self.modifiers, at, &row)?);
-                    24
+                    birth.animation = Some(state.held_frame(data, &row)?);
                 }
-                _ => anyhow::bail!("unsupported effect modifier opcode {opcode}"),
-            };
-        }
+                _ => bail!("unsupported effect modifier opcode {opcode}"),
+            }
+            Ok(())
+        })?;
         if let Some(animation) = birth.animation {
             let model = birth
                 .model
@@ -652,32 +658,25 @@ impl NativeBank<'_> {
         pointer: u16,
         state: &mut EditState,
     ) -> Result<MotionChange> {
-        let mut at = usize::from(pointer);
         let mut motion = MotionChange::default();
-        loop {
-            let opcode = dol::u16(&self.modifiers, at)?;
-            if opcode == 65535 {
-                return Ok(motion);
-            }
+        self.edits(usize::from(pointer), |_, opcode, data| {
             if opcode == 22 {
                 ensure!(
                     motion
                         .animation
-                        .replace(self.model_animation(at)?)
+                        .replace(Self::model_animation(data)?)
                         .is_none(),
                     "duplicate delayed effect animation"
                 );
-                at += 16;
-                continue;
+                return Ok(());
             }
             ensure!(
-                matches!(opcode, 7 | 8 | 14 | 30) && dol::u32(&self.modifiers, at + 8)? == 0,
+                matches!(opcode, 7 | 8 | 14 | 30) && dol::u32(data, 8)? == 0,
                 "unsupported delayed effect motion edit"
             );
-            let target = dol::u16(&self.modifiers, at + 2)?;
-            let value = f32::from_bits(dol::u32(&self.modifiers, at + 4)?);
+            let target = dol::u16(data, 2)?;
+            let value = f32::from_bits(dol::u32(data, 4)?);
             ensure!(value.is_finite(), "non-finite delayed effect motion");
-            at += 12;
             if (0x7ff8..=0x7ffb).contains(&target) {
                 ensure!(
                     matches!(opcode, 7 | 8 | 14),
@@ -698,16 +697,16 @@ impl NativeBank<'_> {
                 };
                 result.validate()?;
                 *slot = Some(result);
-                continue;
+                return Ok(());
             }
             if opcode == 30 {
                 let forward = motion.forward_motion.get_or_insert_default();
                 match target {
                     0x40 => forward.velocity = Some(value),
                     0x4c => forward.acceleration = Some(value),
-                    _ => anyhow::bail!("unsupported delayed forward target {target:#x}"),
+                    _ => bail!("unsupported delayed forward target {target:#x}"),
                 }
-                continue;
+                return Ok(());
             }
             let invalid = || {
                 if opcode == 7 {
@@ -754,6 +753,8 @@ impl NativeBank<'_> {
                 }
                 _ => return Err(invalid()),
             }
-        }
+            Ok(())
+        })?;
+        Ok(motion)
     }
 }

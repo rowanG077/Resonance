@@ -3,19 +3,16 @@ mod controllers;
 pub(crate) mod environment;
 mod timelines;
 
-use crate::output;
+use crate::prelude::*;
 use crate::{
-    animation::Animation, field_core::Field, field_directory, field_overlays, model,
-    package::Package, source::Source, texture,
+    animation::Animation, field_core::Field, field_directory, field_overlays, model, texture,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     ScenePart,
     field::{DrawStage, LOCAL_MODEL_RESOURCES, UnboundGeometry, document::Scene, settings},
     physical_scene::{self, Draw, MaterialRecipe, TextureSource},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
 
 const LAYERS: [usize; 4] = [0, 10, 12, 2];
 
@@ -98,7 +95,7 @@ fn unbound_geometry(
     };
     scene.validate()?;
     let path = format!("{owner}/physical.jsonc");
-    output::json(&library.join(&path), &scene)?;
+    library.save(&path, &scene)?;
     Ok(UnboundGeometry {
         resource: LOCAL_MODEL_RESOURCES.start,
         scenes: vec![path],
@@ -138,7 +135,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
                         .encode(&skeleton)
                         .with_context(|| format!("field {id} scenery motion {name}"))?;
                     let path = format!("{root}/animations/{label}-motion-0.glb");
-                    output::write(&library.join(&path), &bytes)?;
+                    library.save_bytes(&path, &bytes)?;
                     part.clips.push(output::clip(path, 0, None));
                     part.autoplay = true;
                 }
@@ -161,7 +158,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
                     let descriptor = texture::Descriptor::read(&bytes)?;
                     let image = descriptor.decode(&source.require(&descriptor.payload)?)?;
                     let path = format!("{root}/textures/panorama.ktx2");
-                    output::write(&library.join(&path), &image.ktx2()?)?;
+                    library.save_bytes(&path, &image.ktx2()?)?;
                     Some(path)
                 }
                 None => {
@@ -171,15 +168,13 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
             },
             None => None,
         };
-        let cameras = (16..package.len())
-            .filter_map(|slot| match package.reference(slot) {
-                Ok(Some(name)) if name.to_ascii_lowercase().ends_with(".cam") => {
-                    Some(Ok((slot, name)))
-                }
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut cameras = Vec::new();
+        for entry in package.references(16) {
+            let (slot, name) = entry?;
+            if name.to_ascii_lowercase().ends_with(".cam") {
+                cameras.push((slot, name));
+            }
+        }
         let mut camera_tracks = BTreeMap::new();
         for (ordinal, &(slot, name)) in cameras.iter().enumerate() {
             let Some(bytes) = source.read(name)? else {
@@ -192,7 +187,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<
             } else {
                 format!("{root}/camera-{}.glb", ordinal + 1)
             };
-            output::write(&library.join(&path), &bytes)?;
+            library.save_bytes(&path, &bytes)?;
             camera_tracks.insert(LOCAL_MODEL_RESOURCES.start + (slot - 16) as u32, path);
         }
         let mut unbound = Vec::new();

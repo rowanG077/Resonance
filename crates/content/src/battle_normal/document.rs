@@ -45,9 +45,8 @@ impl Role {
     }
 }
 
-#[symphonia_script::asset(omit_none, strict, Default, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, strict, Default, PartialEq, Eq)]
 pub struct Choices {
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub directions: BTreeSet<Role>,
     pub fallback: Option<Role>,
 }

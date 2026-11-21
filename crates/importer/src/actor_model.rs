@@ -1,21 +1,16 @@
 //! One actor package writes its ordinary model, clips, textures and collision.
+use crate::prelude::*;
 use crate::{
     animation::{ActorRig, Clips},
     corrections::actors,
-    field_core, model, output,
-    package::Package,
-    source::Source,
+    field_core, model,
 };
-use anyhow::{Context, Result};
 use resonance_content::{
     CullFace, SceneClip, ScenePart,
     animation::Skeleton,
     field::{ModelCollision, collision_mesh, document::Model},
 };
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    path::Path,
-};
+use std::collections::btree_map::Entry;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
@@ -104,10 +99,7 @@ pub(crate) fn cook(
         .any(|g| !g.triangles.is_empty())
     {
         let path = format!("{owner}/collision.glb");
-        output::write(
-            &library.join(&path),
-            &collision_mesh::encode_model(&collision)?,
-        )?;
+        library.save_bytes(&path, &collision_mesh::encode_model(&collision)?)?;
         Some(path)
     } else {
         None
@@ -156,7 +148,7 @@ pub(crate) fn synthesize_outline(
     let geometry = native.outline_geometry(outlined)?;
     part.prepare_bones(&geometry)?;
     part.mesh = format!("{owner}/meshes/outline.glb");
-    output::write(&library.join(&part.mesh), &geometry)?;
+    library.save_bytes(&part.mesh, &geometry)?;
     Ok(Some(part))
 }
 
@@ -212,10 +204,8 @@ fn cook_clips(
     // A PAC can give identical motions different names. Share only within
     // this rig and decoder, keeping every native slot selectable.
     let mut motions = BTreeMap::<_, SceneClip>::new();
-    for slot in 2..package.len() {
-        let Some(name) = package.reference(slot)? else {
-            continue;
-        };
+    for entry in package.references(2) {
+        let (slot, name) = entry?;
         let extension = name
             .rsplit_once('.')
             .with_context(|| format!("unknown actor member {name}"))?
@@ -238,7 +228,7 @@ fn cook_clips(
             Entry::Vacant(entry) => {
                 let (extension, bytes) = entry.key();
                 if !matches!(extension.as_str(), "bin" | "toanmb") {
-                    anyhow::bail!("unknown actor member {name}");
+                    bail!("unknown actor member {name}");
                 }
                 let clip = rig.member(
                     &mut clips,
@@ -394,7 +384,9 @@ mod tests {
             ("faa_d01_b000_b000.pac", false),
             ("hol_d03_b000.pac", true),
         ] {
-            let (document, native, _) = cook(source, output.path(), name, name, Origin::Field)?;
+            // The archive extension is not part of the published motion bank.
+            let owner = name.strip_suffix(".pac").unwrap();
+            let (document, native, _) = cook(source, output.path(), name, owner, Origin::Field)?;
             assert!(native.meshes.iter().all(|mesh| mesh.joints.is_none()));
             assert_eq!(
                 document

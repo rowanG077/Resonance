@@ -1,12 +1,8 @@
 //! Native skit declarations and localized scenarios into independent conversations.
-use crate::{authoring::read_json, output, skit_assets};
-use crate::{pe, script, source::Source, text::Menu};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::script;
+use crate::skit_assets;
 use resonance_content::skit::{SkitTrigger, document};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
 use symphonia_script::{NativeCall, scenario};
 
 mod conditions;
@@ -23,14 +19,13 @@ const TABLES: [(u16, u32, usize, u32, usize); 5] = [
 ];
 
 fn title(menu: &Menu<'_>, row: &[u8]) -> Result<String> {
-    menu.caption(menu.directory(0x8af05c)?, pe::word(row, 20)?)
+    menu.caption(menu.directory(0x8af05c)?, word(row, 20)?)
 }
 
 /// Preserve the final portrait and sound selections when translating titles.
 pub(crate) fn titles(source: &Source, library: &Path, stage: &Path) -> Result<()> {
     let menu = source.menu()?;
-    let bindings: resonance_content::resources::NativeBindings<document::Definition> =
-        read_json(library, document::BINDINGS)?;
+    let bindings: NativeBindings<document::Definition> = library.load(document::BINDINGS)?;
     for (id, key) in bindings.iter() {
         let &(first, rows, _, _, _) = TABLES
             .iter()
@@ -39,9 +34,9 @@ pub(crate) fn titles(source: &Source, library: &Path, stage: &Path) -> Result<()
             })
             .context("skit outside declaration tables")?;
         let row = menu.image.slice(rows + (id - u32::from(first)) * 24, 24)?;
-        let mut definition: document::Definition = read_json(library, &key.entry_path())?;
+        let mut definition: document::Definition = library.entry(key)?;
         definition.title = title(&menu, row)?;
-        output::resource(stage, key, &definition)?;
+        stage.publish(key, &definition)?;
     }
     Ok(())
 }
@@ -55,15 +50,15 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     for (first, rows, count, filenames, slots) in TABLES {
         for index in 0..count {
             let row = image.slice(rows + index as u32 * 24, 24)?;
-            let id = pe::half(row, 0)?;
+            let id = half(row, 0)?;
             ensure!(
-                id == first + index as u16 && pe::half(row, 2)? == 0 && row[17..20] == [0; 3],
+                id == first + index as u16 && half(row, 2)? == 0 && row[17..20] == [0; 3],
                 "invalid skit declaration {id}"
             );
-            let range = [pe::word(row, 4)? as i32, pe::word(row, 8)? as i32];
+            let range = [word(row, 4)? as i32, word(row, 8)? as i32];
             let enabled = range != [-1; 2];
             ensure!(
-                pe::half(row, 12)? & !0x3fe == 0 && matches!(row[16], 0 | 255),
+                half(row, 12)? & !0x3fe == 0 && matches!(row[16], 0 | 255),
                 "invalid skit selector {id}"
             );
             let required = enabled || preview_order.contains(&id);
@@ -71,7 +66,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 ensure!(!required, "required skit {id} has no filename");
                 continue;
             }
-            let filename = image.text(image.word(filenames + index as u32 * 4)?)?;
+            let filename = image.pointer(filenames + index as u32 * 4)?;
             ensure!(
                 filename.to_ascii_lowercase().ends_with(".skp"),
                 "invalid skit filename {filename}"
@@ -85,12 +80,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 600 if enabled => Some(SkitTrigger::Exploration),
                 _ => None,
             };
-            ensure!(
-                packages
-                    .insert(id, (filename, row, range, trigger))
-                    .is_none(),
-                "duplicate skit ID {id}"
-            );
+            declare!(packages, id => (filename, row, range, trigger), "duplicate skit ID {id}");
         }
     }
 
@@ -115,8 +105,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     .availability(
                         trigger,
                         range,
-                        pe::half(row, 14)? as i16,
-                        pe::half(row, 12)?,
+                        half(row, 14)? as i16,
+                        half(row, 12)?,
                         condition,
                     )
                     .with_context(|| format!("skit {id} notification"))?,
@@ -136,8 +126,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             ensure!(voice.is_some(), "dynamic skit voice {id}");
         }
         script.effects(&mut effects)?;
-        output::resource(
-            library,
+        library.publish(
             key,
             &document::Definition {
                 title,
@@ -155,7 +144,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     // Skits play effects on demand, but out-of-bank selectors still need named bindings.
     crate::audio_effects::bind_unused(source, library, effects)?;
-    output::json(&library.join(document::BINDINGS), &bindings)
+    library.save(document::BINDINGS, &bindings)
 }
 
 fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::TextEncoding)> {
@@ -184,29 +173,29 @@ fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::Te
 
 fn member(bytes: &[u8]) -> Result<&[u8]> {
     ensure!(
-        pe::word(bytes, 0)? == 2 && pe::word(bytes, 4)? == 64,
+        word(bytes, 0)? == 2 && word(bytes, 4)? == 64,
         "unsupported skit package directory"
     );
-    let end = pe::word(bytes, 8)? as usize;
+    let end = word(bytes, 8)? as usize;
     ensure!(
         end >= 64 && end.is_multiple_of(64),
         "invalid skit member boundary"
     );
-    let tail = bytes.get(end..).context("skit member exceeds package")?;
+    let tail = lookup!(bytes[end..] => "skit member exceeds package")?;
     ensure!(
         tail.len() == 64
             && tail[..8] == [1, 0, 0, 0, 0, 0, 0, 0]
             && tail[8..].iter().all(|byte| *byte == 0xfe),
         "invalid skit resource directory"
     );
-    bytes.get(64..end).context("truncated skit program")
+    lookup!(bytes[64..end] => "truncated skit program")
 }
 
-fn preview_order(image: &pe::Image) -> Result<Vec<u16>> {
+fn preview_order(image: &PeImage) -> Result<Vec<u16>> {
     let mut order = Vec::new();
     let mut seen = BTreeSet::new();
-    for row in image.slice(0x8b4478, 860 * 2)?.as_chunks::<2>().0 {
-        let id = pe::half(row, 0)?;
+    for row in image.rows::<2>(0x8b4478, 860)? {
+        let id = half(row, 0)?;
         if id == u16::MAX {
             return Ok(order);
         }
@@ -216,10 +205,10 @@ fn preview_order(image: &pe::Image) -> Result<Vec<u16>> {
         );
         order.push(id);
     }
-    anyhow::bail!("unterminated skit preview order")
+    bail!("unterminated skit preview order")
 }
 
-fn skip_disabled(image: &pe::Image) -> Result<BTreeSet<u16>> {
+fn skip_disabled(image: &PeImage) -> Result<BTreeSet<u16>> {
     let bytes = image.slice(0x55a02b, 84)?;
     let mut ids = BTreeSet::new();
     for at in (0..72).step_by(8) {
@@ -233,7 +222,7 @@ fn skip_disabled(image: &pe::Image) -> Result<BTreeSet<u16>> {
             [0x74, (64 - at) as u8]
         };
         ensure!(bytes[at + 6..at + 8] == branch, "changed skit skip branch");
-        ids.insert(u16::try_from(pe::word(bytes, at + 2)?)?);
+        ids.insert(u16::try_from(word(bytes, at + 2)?)?);
     }
     Ok(ids)
 }

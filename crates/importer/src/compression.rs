@@ -1,4 +1,5 @@
 //! Extract one native CAB member when a world resource is compressed.
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
 use std::io::{Cursor, Read};
 
@@ -24,16 +25,14 @@ pub(crate) fn cabinet(bytes: &[u8]) -> Result<Vec<u8>> {
 
 /// Expand the small native LZ resource wrapper used by motion members.
 pub fn decode(data: &[u8]) -> Result<Vec<u8>> {
-    let header = data.get(..9).context("truncated compressed resource")?;
+    let header = lookup!(data[..9] => "truncated compressed resource")?;
     let packed = u32::from_le_bytes(header[1..5].try_into()?) as usize;
     let size = u32::from_le_bytes(header[5..9].try_into()?) as usize;
     ensure!(
         (1..=16 * 1024 * 1024).contains(&size),
         "invalid expanded resource size"
     );
-    let input = data
-        .get(9..9 + packed)
-        .context("compressed resource exceeds container")?;
+    let input = lookup!(data[9..9 + packed] => "compressed resource exceeds container")?;
     if header[0] == 0 {
         ensure!(packed == size, "stored resource size mismatch");
         return Ok(input.to_vec());

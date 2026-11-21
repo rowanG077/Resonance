@@ -1,5 +1,6 @@
 //! World landmark models, skies and footstep artwork.
 use super::*;
+use crate::output::Stage;
 
 mod dust;
 
@@ -49,8 +50,7 @@ fn model(
             material.depth_write = false;
         }
     }
-    crate::output::resource(
-        library,
+    library.publish(
         key,
         &document::Model {
             parts: vec![part],
@@ -69,10 +69,8 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
     for (world, address) in [0x86ff6c, 0x86ff74].into_iter().enumerate() {
         let directory = source.package(image.text(address)?)?;
         ensure!(directory.len() == 17, "world marker directory changed");
-        for slot in 0..directory.len() {
-            let Some(resource) = directory.reference(slot)? else {
-                continue;
-            };
+        for entry in directory.references(0) {
+            let (slot, resource) = entry?;
             let id = slot as u8 + 1;
             let target = marker_key(world, id)?;
             if !mappings.values().any(|owner| owner == &target) {
@@ -81,10 +79,7 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
             mappings.insert(world as u32 * 256 + u32::from(id), target);
         }
     }
-    output::json(
-        &library.join(document::MARKERS),
-        &NativeBindings::new(mappings)?,
-    )?;
+    library.save(document::MARKERS, &NativeBindings::new(mappings)?)?;
     for (name, address) in [("normal", 0x86fee4), ("late", 0x86fed8)] {
         model(
             source,

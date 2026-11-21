@@ -2,16 +2,16 @@
 //! gameplay IDs are translated to named owners during preparation.
 use crate::{
     battle_defense_system as defense, battle_profile as profile, battle_projectile as projectile,
-    battle_recoil as recoil, battle_unison as unison_runtime, library::Snapshot,
-    preparation::JSON_LIMIT, prepared::Files,
+    battle_recoil as recoil, battle_unison as unison_runtime,
+    library::{Library, Snapshot},
+    preparation::JSON_LIMIT,
+    prepared::Files,
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub const PARTY: &str = "battle/party/rules.jsonc";
 pub const ENEMY_AI: &str = "battle/enemy-ai.jsonc";
-
-type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
 
 mod formations;
 pub use formations::{
@@ -26,11 +26,10 @@ pub use party::{
 };
 
 fn read_party(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
+    namespace: &Library,
+    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
 ) -> Result<profile::Table> {
-    read(PARTY)?;
-    let common = namespace.document::<Party>(PARTY)?.clone();
+    let common = rule(namespace, &mut read, PARTY)?;
     let mut members = BTreeMap::new();
     for (owner, character) in namespace.catalogue::<crate::characters::Entry>()?.iter() {
         if let Some(key) = &character.battle {
@@ -47,49 +46,12 @@ fn read_party(
 #[path = "battle_rules/defense.rs"]
 mod defense_document;
 pub use defense_document::DefenseSystem;
-fn read_defense(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<DefenseSystem> {
-    read(defense::PATH)?;
-    Ok(namespace.document::<DefenseSystem>(defense::PATH)?.clone())
-}
-
 pub mod unison;
 pub use unison::{MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeMatching, Unison};
-
-fn read_unison(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<unison_runtime::Catalogue> {
-    read(unison_runtime::PATH)?;
-    Ok(namespace.document::<Unison>(unison_runtime::PATH)?.clone())
-}
-
-fn read_projectiles(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<projectile::Table> {
-    read(projectile::PATH)?;
-    // Full projectile admission needs the selected actor/rig and remains in
-    // encounter preparation. Preserve unused unsupported templates verbatim.
-    Ok(namespace
-        .document::<projectile::Table>(projectile::PATH)?
-        .clone())
-}
 
 #[path = "battle_rules/recoil.rs"]
 mod recoil_document;
 pub use recoil_document::{Impulse as RecoilImpulse, Recoil};
-fn read_recoil(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-) -> Result<recoil::Table> {
-    read(recoil::PATH)?;
-    let value = namespace.document::<Recoil>(recoil::PATH)?.clone();
-    value.prepare()
-}
-
 #[derive(Clone)]
 pub struct Captured {
     pub party: profile::Table,
@@ -98,6 +60,18 @@ pub struct Captured {
     pub projectiles: projectile::Table,
     pub recoil: recoil::Table,
     pub techniques: crate::arte::Catalogue,
+}
+
+/// A rule read records the source bytes for replay, but always returns the
+/// already admitted document. Unused projectile templates stay cold until a
+/// particular actor and rig request them.
+fn rule<T: Clone + Send + Sync + 'static>(
+    namespace: &Library,
+    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    path: &str,
+) -> Result<T> {
+    read(path)?;
+    namespace.document(path).cloned()
 }
 
 pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<Captured> {
@@ -110,46 +84,38 @@ pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result
     read(ENEMY_AI)?;
     let result = Captured {
         party: read_party(&namespace, &mut read)?,
-        defense: read_defense(&namespace, &mut read)?,
-        unison: read_unison(&namespace, &mut read)?,
-        projectiles: read_projectiles(&namespace, &mut read)?,
-        recoil: read_recoil(&namespace, &mut read)?,
+        defense: rule(&namespace, &mut read, defense::PATH)?,
+        unison: rule(&namespace, &mut read, unison_runtime::PATH)?,
+        projectiles: rule(&namespace, &mut read, projectile::PATH)?,
+        recoil: rule::<Recoil>(&namespace, read, recoil::PATH)?.prepare()?,
         techniques,
     };
     ensure!(!cancelled(), "battle rules preparation cancelled");
     Ok(result)
 }
 
-pub fn party(files: &Files) -> Result<profile::Table> {
-    read_party(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
-}
-pub fn defense(files: &Files) -> Result<DefenseSystem> {
-    read_defense(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
-}
-pub fn unison(files: &Files) -> Result<unison_runtime::Catalogue> {
-    read_unison(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
+fn library(files: &Files) -> Result<&Library> {
+    files.library().context("battle namespace is unavailable")
 }
 
-pub fn projectiles(files: &Files) -> Result<projectile::Table> {
-    read_projectiles(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
+pub fn party(files: &Files) -> Result<profile::Table> {
+    read_party(library(files)?, |path| files.read(path))
+}
+pub fn defense(files: &Files) -> Result<DefenseSystem> {
+    rule(library(files)?, |path| files.read(path), defense::PATH)
+}
+pub fn unison(files: &Files) -> Result<unison_runtime::Catalogue> {
+    rule(
+        library(files)?,
+        |path| files.read(path),
+        unison_runtime::PATH,
     )
 }
+pub fn projectiles(files: &Files) -> Result<projectile::Table> {
+    rule(library(files)?, |path| files.read(path), projectile::PATH)
+}
 pub fn recoil(files: &Files) -> Result<recoil::Table> {
-    read_recoil(
-        files.library().context("battle namespace is unavailable")?,
-        &mut |path| files.read(path),
-    )
+    rule::<Recoil>(library(files)?, |path| files.read(path), recoil::PATH)?.prepare()
 }
 
 #[cfg(test)]

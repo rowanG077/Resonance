@@ -1,4 +1,5 @@
 //! The library's small game and layout-version marker.
+use crate::output::Stage;
 use anyhow::Result;
 use resonance_content::library::{self, Descriptor};
 use std::path::Path;
@@ -8,6 +9,6 @@ pub fn cook(library: &Path) -> Result<()> {
         game: library::GAME.into(),
         version: library::VERSION,
     };
-    crate::output::json(&library.join(library::DESCRIPTOR), &descriptor)?;
+    library.save(library::DESCRIPTOR, &descriptor)?;
     Ok(())
 }

@@ -2,9 +2,12 @@
 //! snapshot; readers reuse captured bytes instead of reopening mutable inputs.
 use crate::localization::{self, Language, TextLanguage};
 use crate::media::StorageKey;
+use crate::preparation::JSON_LIMIT;
+use crate::resources::{Catalogue, Erased, Key, NativeBindings, Registry, Resource};
 use anyhow::{Context, Result, ensure};
 use resonance_formats::PackageInventory;
 use serde::{Deserialize, Serialize, de};
+use std::any::TypeId;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
@@ -13,11 +16,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+use symphonia_script::authored::AssetReference;
 
 mod opened;
 use opened::Opened;
 mod source;
 pub use resonance_audio::stream::StreamReader;
+pub(crate) use source::ordered;
 pub use source::{Source, SourceOrigin, reject_links};
 mod capture;
 #[cfg(feature = "media-export")]
@@ -40,6 +45,7 @@ pub fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 pub const VERSION: u32 = 160;
+const ENGLISH: (&str, &str) = ("english", "english");
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
 pub const DESCRIPTOR: &str = "content.jsonc";
@@ -157,7 +163,8 @@ pub struct Mod {
 struct Layer {
     manifest: Option<Manifest>,
     members: HashMap<String, crate::media::Binding>,
-    translations: selection::Selection,
+    media: BTreeMap<String, String>,
+    translations: BTreeMap<String, String>,
     /// Logical document to physical collection, including localized rows.
     collections: HashMap<String, Arc<str>>,
     name: String,
@@ -170,21 +177,25 @@ impl Layer {
             source,
             manifest: None,
             members: Default::default(),
+            media: Default::default(),
             translations: Default::default(),
             collections: Default::default(),
         }
     }
 
+    fn physical<'a>(&'a self, path: &'a str) -> &'a str {
+        self.media.get(path).map_or(path, String::as_str)
+    }
+
     fn source_path<'a>(&'a self, path: &'a str) -> &'a str {
-        let path = self.translations.physical_path(path);
-        self.collections.get(path).map_or_else(
-            || {
-                self.members
-                    .get(path)
-                    .map_or(path, |entry| entry.source.as_str())
-            },
-            Arc::as_ref,
-        )
+        let path = self.physical(path);
+        if let Some(file) = self.collections.get(path) {
+            file
+        } else {
+            self.members
+                .get(path)
+                .map_or(path, |entry| entry.source.as_str())
+        }
     }
 
     fn describe(&self, path: &str) -> String {
@@ -202,7 +213,7 @@ impl Layer {
         }
     }
     fn open(&self, path: &str) -> Result<Option<Opened>> {
-        let path = self.translations.physical_path(path);
+        let path = self.physical(path);
         self.source
             .open(path)
             .with_context(|| format!("{} ({}): {path}", self.name, self.source.origin()))
@@ -253,6 +264,18 @@ impl IndexedFile {
         }
     }
 
+    fn select(&mut self, path: &str, ordinal: usize, layers: &[Layer]) {
+        if let Some(previous) = self.layer.replace(ordinal) {
+            // A full script replaces the patched source, including its last edit.
+            let previous = self
+                .edits()
+                .and_then(|e| e.patches.last())
+                .map_or(previous, |p| p.0);
+            self.resolved = None;
+            self.record_override(path, &layers[previous], &layers[ordinal]);
+        }
+    }
+
     fn record_override(&mut self, path: &str, previous: &Layer, replacement: &Layer) {
         Arc::make_mut(self.overrides.get_or_insert_with(Default::default)).push(Override {
             path: path.into(),
@@ -287,7 +310,6 @@ impl TextEdits {
     }
 }
 
-#[derive(Debug)]
 struct Index {
     descriptor: Descriptor,
     language: String,
@@ -297,30 +319,14 @@ struct Index {
     layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
     directories: HashSet<String>,
-    metadata: metadata::Metadata,
+    registry: &'static Registry,
+    catalogues: BTreeMap<TypeId, Erased>,
+    writers: BTreeMap<String, metadata::Writers>,
 }
 
 impl Index {
     fn document(&self, path: &str) -> Option<&metadata::Document> {
         self.files.get(path)?.document()
-    }
-
-    fn select(&mut self, path: &str, ordinal: usize, layers: &[Layer]) {
-        let selected = self.files.entry(path.to_owned()).or_default();
-        // Composition records replacement documents and patches in their actual layer order.
-        if path != DESCRIPTOR && path.ends_with(".jsonc") {
-            return;
-        }
-        if let Some(previous) = selected.layer {
-            // A full script replaces the patched source, including its last edit.
-            let previous = selected
-                .edits()
-                .and_then(|edits| edits.patches.last())
-                .map_or(previous, |&(ordinal, _)| ordinal);
-            selected.resolved = None;
-            selected.record_override(path, &layers[previous], &layers[ordinal]);
-        }
-        selected.layer = Some(ordinal);
     }
 
     /// Both script joins and a language's first table patch can inherit English.
@@ -339,7 +345,8 @@ impl Index {
             .with_context(|| format!("missing message table {english}"))
     }
 
-    fn patch(&mut self, target: &str, ordinal: usize, layers: &[Layer]) -> Result<()> {
+    fn patch(&mut self, target: &str, ordinal: usize) -> Result<()> {
+        let layers = &self.layers;
         let layer = &layers[ordinal];
         ensure!(
             target != "overlay.sym" && !target.ends_with(".patch.sym"),
@@ -388,7 +395,6 @@ impl Index {
     fn select_layer(
         &mut self,
         ordinal: usize,
-        layers: &[Layer],
         entries: Vec<(String, selection::Kind)>,
         namespace: &mut PackageInventory,
     ) -> Result<Vec<String>> {
@@ -406,9 +412,13 @@ impl Index {
                 Kind::ScriptPatch => paths.push(path),
                 Kind::Resource => {
                     if ordinal != 0 && path.contains('#') {
-                        self.check_member_kind(&path, &layers[ordinal], layers)?;
+                        self.check_member_kind(&path, &self.layers[ordinal])?;
                     }
-                    self.select(&path, ordinal, layers);
+                    // Metadata is selected only when its layer is composed.
+                    let file = self.files.entry(path.clone()).or_default();
+                    if path == DESCRIPTOR || !path.ends_with(".jsonc") {
+                        file.select(&path, ordinal, &self.layers);
+                    }
                     if path.ends_with(".sym") || path.ends_with(".jsonc") {
                         paths.push(path);
                     }
@@ -425,22 +435,25 @@ impl Index {
         targets.sort_by_key(|path| !path.starts_with("localization/english/"));
         for target in targets {
             namespace.overlay(target, false)?;
-            self.patch(target, ordinal, layers)?;
+            self.patch(target, ordinal)?;
         }
         // A language-only mod can supply an alternate image or recording
         // for a logical resource defined in a lower layer.
-        let layer = &layers[ordinal];
-        for path in layer.translations.media() {
+        let layer = &self.layers[ordinal];
+        for path in layer.media.keys() {
             let inherited = self
                 .files
                 .get(path)
                 .and_then(|f| f.layer)
                 .with_context(|| format!("{}: missing media owner {path}", layer.name))?;
             if path.contains('#') {
-                self.check_member_kind(path, layer, layers)?;
+                self.check_member_kind(path, layer)?;
             }
             if inherited != ordinal {
-                self.select(path, ordinal, layers);
+                self.files
+                    .get_mut(path)
+                    .unwrap()
+                    .select(path, ordinal, &self.layers);
             }
         }
         Ok(paths)
@@ -452,6 +465,16 @@ impl Index {
 #[derive(Debug, Clone)]
 pub struct Library {
     index: Arc<Index>,
+}
+
+impl fmt::Debug for Index {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Index")
+            .field("layers", &self.layers)
+            .field("files", &self.files)
+            .field("families", &self.catalogues.len())
+            .finish_non_exhaustive()
+    }
 }
 
 // Listing can use the scanned declarations of every language before
@@ -521,47 +544,32 @@ impl Inputs {
         })
     }
 
-    fn select(self, languages: Option<(&str, &str)>) -> Result<Library> {
-        let Self {
-            descriptor,
-            mut layers,
-            mut choices,
-            inventories,
-        } = self;
+    fn select(mut self, languages: Option<(&str, &str)>) -> Result<Library> {
         let (registry, root) = crate::resources::registry()?;
-        use selection::Kind;
-        let english = Language::English.name();
-        let (text, audio) = languages.unwrap_or((english, english));
-        let (language, audio_language) = choices.select(text, audio);
-        let mut index = Index {
-            descriptor,
-            language,
-            languages: Vec::new(),
-            audio_language,
-            audio_languages: Vec::new(),
-            layers: Vec::new(),
-            files: BTreeMap::new(),
-            directories: HashSet::new(),
-            metadata: metadata::Metadata::new(registry),
-        };
+        let (language, audio_language) = self.choices.select(languages.unwrap_or(ENGLISH));
         if languages.is_some() {
-            for (layer, inventory) in layers.iter_mut().zip(&inventories) {
-                let translations = &mut layer.translations;
-                for (path, kind) in &inventory.entries {
-                    match kind {
-                        Kind::Text => translations.insert(&index.language, path)?,
-                        Kind::Audio => translations.insert(&index.audio_language, path)?,
-                        _ => {}
-                    }
-                }
+            for (layer, inventory) in self.layers.iter_mut().zip(&self.inventories) {
+                inventory.localize(layer, &language, &audio_language)?;
             }
         }
-        let checks = metadata::compose(&mut index, &layers, inventories, root)?;
+        let mut index = Index {
+            descriptor: self.descriptor,
+            language,
+            audio_language,
+            layers: self.layers,
+            registry,
+            languages: Vec::new(),
+            audio_languages: Vec::new(),
+            files: BTreeMap::new(),
+            directories: HashSet::new(),
+            catalogues: BTreeMap::new(),
+            writers: BTreeMap::new(),
+        };
+        let checks = index.compose(self.inventories, root)?;
         let options = index
             .typed(crate::options::PATH)
             .and_then(|v| v.downcast_ref());
-        (index.languages, index.audio_languages) = choices.finish(options)?;
-        index.layers = layers;
+        (index.languages, index.audio_languages) = self.choices.finish(options)?;
         let library = Library {
             index: Arc::new(index),
         };
@@ -594,7 +602,7 @@ impl Library {
             .iter()
             .enumerate()
             .flat_map(move |(ordinal, layer)| {
-                layer.translations.media().filter(move |path| {
+                layer.media.keys().map(String::as_str).filter(move |path| {
                     self.index
                         .files
                         .get(*path)
@@ -636,10 +644,17 @@ impl Library {
                 && serde_json::to_vec_pretty(self.descriptor())
                     .is_ok_and(|selected| selected.as_slice() == bytes.as_ref())
     }
-    pub fn catalogue<T: crate::resources::Resource>(
+    pub fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
+        self.index.catalogue()
+    }
+
+    pub(crate) fn optional_document<T: Send + Sync + 'static>(
         &self,
-    ) -> Result<&crate::resources::Catalogue<T>> {
-        self.index.metadata.catalogue()
+        path: &str,
+    ) -> Result<Option<&T>> {
+        self.contains_key(path)
+            .then(|| self.document(path))
+            .transpose()
     }
 
     pub fn document<T: Send + Sync + 'static>(&self, path: &str) -> Result<&T> {
@@ -657,31 +672,20 @@ impl Library {
             .with_context(|| format!("missing or incorrectly typed metadata {path}"))
     }
 
-    pub fn asset_reference(
-        &self,
-        kind: &str,
-        key: &str,
-    ) -> Result<symphonia_script::authored::AssetReference> {
-        Ok(symphonia_script::authored::AssetReference {
+    pub fn asset_reference(&self, kind: &str, key: &str) -> Result<AssetReference> {
+        Ok(AssetReference {
             family: self.checked_kind(kind, key, None)?.into(),
             key: key.into(),
         })
     }
 
-    pub fn validate_asset_type(
-        &self,
-        expected: &str,
-        reference: &symphonia_script::authored::AssetReference,
-    ) -> Result<()> {
+    pub fn validate_asset_type(&self, expected: &str, reference: &AssetReference) -> Result<()> {
         self.checked_kind(expected, &reference.key, Some(&reference.family))
             .map(drop)
     }
 
     /// Direct typed dependencies from the final admitted Rust-schema reference index.
-    pub fn referenced_resources<T: crate::resources::Resource>(
-        &self,
-        document: &str,
-    ) -> Result<BTreeSet<crate::resources::Key<T>>> {
+    pub fn referenced_resources<T: Resource>(&self, document: &str) -> Result<BTreeSet<Key<T>>> {
         let selected = self
             .index
             .document(document)
@@ -692,15 +696,15 @@ impl Library {
             .get(T::FAMILY)
             .into_iter()
             .flat_map(|keys| keys.keys())
-            .map(|key| crate::resources::Key::new(key.clone()))
+            .map(|key| Key::new(key.clone()))
             .collect()
     }
 
     /// Exact Rust-schema reference locations retain source array order for diagnostics.
-    pub fn reference_properties<T: crate::resources::Resource>(
+    pub fn reference_properties<T: Resource>(
         &self,
         document: &str,
-        key: &crate::resources::Key<T>,
+        key: &Key<T>,
         prefix: &str,
     ) -> Vec<&str> {
         self.index
@@ -714,7 +718,7 @@ impl Library {
     }
 
     pub fn provenance(&self, path: &str, property: &str) -> Option<Contribution> {
-        self.index.provenance(path, property, &self.index.layers)
+        self.index.provenance(path, property)
     }
 
     pub(crate) fn attribute(&self, document: &str, error: anyhow::Error) -> anyhow::Error {
@@ -728,39 +732,23 @@ impl Library {
         error.context(context)
     }
 
-    pub fn validate_asset(
-        &self,
-        reference: &symphonia_script::authored::AssetReference,
-    ) -> Result<()> {
+    pub fn validate_asset(&self, reference: &AssetReference) -> Result<()> {
         self.validate_asset_type(&reference.family, reference)
     }
-    pub fn native_asset(
-        &self,
-        domain: &str,
-        original: u32,
-    ) -> Result<symphonia_script::authored::AssetReference> {
+    pub fn native_asset(&self, domain: &str, original: u32) -> Result<AssetReference> {
         self.native_asset_if_bound(domain, original)?
             .with_context(|| format!("unbound original {domain} selector {original}"))
     }
 
-    pub fn native_key<T: crate::resources::Resource>(
-        &self,
-        id: u32,
-    ) -> Result<crate::resources::Key<T>> {
-        crate::resources::Key::new(self.native_asset(T::FAMILY, id)?.key)
+    pub fn native_key<T: Resource>(&self, id: u32) -> Result<Key<T>> {
+        Key::new(self.native_asset(T::FAMILY, id)?.key)
     }
 
     /// First position of each resource in a native scan, including aliased selectors.
-    pub fn native_priorities<T: crate::resources::Resource>(
-        &self,
-        path: &str,
-    ) -> Result<BTreeMap<crate::resources::Key<T>, u32>> {
+    pub fn native_priorities<T: Resource>(&self, path: &str) -> Result<BTreeMap<Key<T>, u32>> {
         let mut priorities = BTreeMap::new();
-        if self.contains_key(path) {
-            for (id, key) in self
-                .document::<crate::resources::NativeBindings<T>>(path)?
-                .iter()
-            {
+        if let Some(bindings) = self.optional_document::<NativeBindings<T>>(path)? {
+            for (id, key) in bindings.iter() {
                 priorities.entry(key.clone()).or_insert(id);
             }
         }
@@ -770,8 +758,7 @@ impl Library {
     /// Command-line layer order is explicit; the last directory has priority.
     /// Each directory names its package and compatible engine versions in mod.jsonc.
     pub fn open_paths(root: &Path, mods: &[PathBuf]) -> Result<Self> {
-        let english = Language::English.name();
-        Self::open_paths_with_languages(root, mods, english, english)
+        Inputs::paths(root, mods)?.select(Some(ENGLISH))
     }
 
     pub fn open_paths_with_languages(
@@ -793,8 +780,7 @@ impl Library {
 
     /// Build explicitly named layers for tools and synthetic inputs.
     pub fn open(root: &Path, mods: &[Mod]) -> Result<Self> {
-        let english = Language::English.name();
-        Self::open_with_languages(root, mods, english, english)
+        Inputs::directories(root, mods)?.select(Some(ENGLISH))
     }
 
     pub fn open_with_languages(root: &Path, mods: &[Mod], text: &str, audio: &str) -> Result<Self> {
@@ -803,8 +789,7 @@ impl Library {
 
     /// All storage types share one ordered namespace, admission and capture path.
     pub fn from_sources(base: Source, mods: &[(String, Source)]) -> Result<Self> {
-        let english = Language::English.name();
-        Self::from_sources_with_languages(base, mods, english, english)
+        Self::from_sources_with_languages(base, mods, ENGLISH.0, ENGLISH.1)
     }
 
     pub fn from_sources_with_languages(
@@ -832,7 +817,7 @@ impl Library {
 
     /// The final property writers left by patches after the last full replacement.
     pub fn property_sources(&self, path: &str) -> impl Iterator<Item = (&str, &Contribution)> {
-        self.index.metadata.property_sources(path)
+        self.index.property_sources(path)
     }
 
     /// Capture all admitted documents for a metadata-only inspection. This
@@ -840,7 +825,7 @@ impl Library {
     pub fn metadata_snapshot(&self) -> Result<Snapshot> {
         let mut snapshot = self.snapshot();
         for path in self.document_paths() {
-            snapshot.read(path, crate::preparation::JSON_LIMIT)?;
+            snapshot.read(path, JSON_LIMIT)?;
         }
         Ok(snapshot)
     }
@@ -927,49 +912,55 @@ pub struct Snapshot {
     missing: BTreeSet<StorageKey>,
 }
 
+#[derive(Clone, Copy)]
+enum Request {
+    Bytes { limit: usize, optional: bool },
+    Stream,
+    Pin,
+}
+
 impl Snapshot {
     pub fn library(&self) -> &Library {
         &self.library
     }
-    pub fn catalogue<T: crate::resources::Resource>(
-        &self,
-    ) -> Result<&crate::resources::Catalogue<T>> {
+    pub fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
         self.library.catalogue()
     }
 
     pub fn document<T: Send + Sync + 'static>(&mut self, path: &str) -> Result<&T> {
-        self.read(path, crate::preparation::JSON_LIMIT)?;
+        self.read(path, JSON_LIMIT)?;
         self.library.document(path)
     }
 
     pub fn document_arc<T: Send + Sync + 'static>(&mut self, path: &str) -> Result<Arc<T>> {
-        self.read(path, crate::preparation::JSON_LIMIT)?;
+        self.read(path, JSON_LIMIT)?;
         self.library.document_arc(path)
     }
 
-    pub fn capture_catalogue<T: crate::resources::Resource>(
+    pub(crate) fn capture_document<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        path: &str,
+    ) -> Result<T> {
+        self.document(path).cloned()
+    }
+
+    pub fn capture_catalogue<T: Resource>(
         &mut self,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<crate::resources::Catalogue<T>> {
+    ) -> Result<Catalogue<T>> {
         let catalogue = self.catalogue::<T>()?.clone();
         for (key, _) in catalogue.iter() {
             ensure!(!cancelled(), "{} preparation cancelled", T::FAMILY);
-            self.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+            self.read(&key.entry_path(), JSON_LIMIT)?;
         }
         Ok(catalogue)
     }
-    pub fn resource<T: crate::resources::Resource>(
-        &mut self,
-        key: &crate::resources::Key<T>,
-    ) -> Result<&T> {
-        self.read(&key.entry_path(), crate::preparation::JSON_LIMIT)?;
+    pub fn resource<T: Resource>(&mut self, key: &Key<T>) -> Result<&T> {
+        self.read(&key.entry_path(), JSON_LIMIT)?;
         self.catalogue::<T>()?.get(key)
     }
 
-    pub fn capture_resource<T: crate::resources::Resource + Clone>(
-        &mut self,
-        key: &crate::resources::Key<T>,
-    ) -> Result<T> {
+    pub fn capture_resource<T: Resource + Clone>(&mut self, key: &Key<T>) -> Result<T> {
         self.resource(key).cloned()
     }
 
@@ -1071,7 +1062,7 @@ impl Snapshot {
             return Ok(None);
         }
         let key = self.storage_key(path)?;
-        let bytes = self.read_key(&key, limit, optional)?;
+        let bytes = self.acquire(&key, Request::Bytes { limit, optional })?;
         if bytes.is_some() {
             self.record_resident(path, &key);
         }
@@ -1088,67 +1079,94 @@ impl Snapshot {
         }
     }
 
-    fn read_key(
-        &mut self,
-        path: &StorageKey,
-        limit: usize,
-        optional: bool,
-    ) -> Result<Option<Arc<[u8]>>> {
-        if self.missing.contains(path) {
-            ensure!(
-                optional,
-                "missing content resource {path} in this preparation"
-            );
-            return Ok(None);
-        }
-        if self.source.is_some() && !self.captured.bytes.contains_key(path) {
-            return self.with_shared_reader(path, |reader| {
-                let bytes = reader.read_key(path, limit, optional)?;
-                if let Some(bytes) = &bytes {
-                    reader.captured.record(path, bytes.clone());
+    // Requests for media aliases share a storage key. Both byte readers
+    // and streams observe the first selected file across path replacements.
+    // Only byte requests return data. Stream requests retain the handle on
+    // this snapshot, and pinned handles also survive publication to Files.
+    fn acquire(&mut self, path: &StorageKey, request: Request) -> Result<Option<Arc<[u8]>>> {
+        if self.source.is_some() {
+            let local = match request {
+                Request::Bytes { .. } => {
+                    self.captured.bytes.contains_key(path) || self.missing.contains(path)
                 }
-                Ok(bytes)
-            });
+                Request::Stream => self.streams.contains_key(path),
+                Request::Pin => false,
+            };
+            if !local {
+                return self.with_shared_reader(path, request);
+            }
         }
-        let checked = |bytes: Arc<[u8]>| -> Result<_> {
-            ensure!(
-                bytes.len() <= limit,
-                "content resource exceeds {limit} bytes: {path}"
-            );
-            Ok(Some(bytes))
-        };
-        if let Some(bytes) = self.captured.get_key(path) {
-            return checked(bytes.clone());
-        }
-        let captured = if let Some(selection) = self.selected_bytes(path) {
-            Some(selection)
-        } else if path.as_str() == DESCRIPTOR {
-            Some(serde_json::to_vec_pretty(self.library.descriptor())?.into())
-        } else if let Some(stream) = self.streams.get(path) {
-            let bytes = Opened::read_bounded(stream.clone(), stream.len()?, limit)
-                .with_context(|| format!("read captured stream {path}"))?;
-            self.captured.disk_bytes += bytes.len() as u64;
-            Some(bytes)
-        } else {
-            self.open_optional(path, limit)?
-                .map(|file| -> Result<_> {
-                    let bytes = file
-                        .read(limit)
-                        .with_context(|| format!("read content {path}"))?;
+        match request {
+            Request::Bytes { limit, optional } => {
+                if self.missing.contains(path) {
+                    ensure!(
+                        optional,
+                        "missing content resource {path} in this preparation"
+                    );
+                    return Ok(None);
+                }
+                let check = |bytes: &Arc<[u8]>| -> Result<_> {
+                    ensure!(
+                        bytes.len() <= limit,
+                        "content resource exceeds {limit} bytes: {path}"
+                    );
+                    Ok(Some(bytes.clone()))
+                };
+                if let Some(bytes) = self.captured.get_key(path) {
+                    return check(bytes);
+                }
+                let bytes = if let Some(bytes) = self.selected_bytes(path) {
+                    bytes
+                } else if path.as_str() == DESCRIPTOR {
+                    serde_json::to_vec_pretty(self.library.descriptor())?.into()
+                } else {
+                    let bytes = if let Some(stream) = self.streams.get(path) {
+                        Opened::read_bounded(stream.clone(), stream.len()?, limit)
+                            .with_context(|| format!("read captured stream {path}"))?
+                    } else if let Some(file) = self.open_optional(path, limit)? {
+                        file.read(limit)
+                            .with_context(|| format!("read content {path}"))?
+                    } else {
+                        ensure!(optional, "missing content resource {path}");
+                        self.missing.insert(path.clone());
+                        return Ok(None);
+                    };
                     self.captured.disk_bytes += bytes.len() as u64;
-                    Ok(bytes)
-                })
-                .transpose()?
-        };
-        let Some(bytes) = captured else {
-            ensure!(optional, "missing content resource {path}");
-            self.missing.insert(path.clone());
-            return Ok(None);
-        };
-        let result = checked(bytes.clone())?;
-        self.captured.record(path, bytes);
-        self.record_overrides(path.as_str());
-        Ok(result)
+                    bytes
+                };
+                let selected = check(&bytes)?;
+                self.captured.record(path, bytes);
+                self.record_overrides(path.as_str());
+                Ok(selected)
+            }
+            Request::Stream | Request::Pin => {
+                if !self.streams.contains_key(path) {
+                    ensure!(
+                        self.library.index.document(path.as_str()).is_none(),
+                        "resolved metadata is not a media stream: {path}"
+                    );
+                    let resident = self.captured.get_key(path).cloned();
+                    let new = resident.is_none();
+                    let stream = if let Some(bytes) = resident.or_else(|| self.selected_bytes(path))
+                    {
+                        self.captured.record(path, bytes.clone());
+                        StreamReader::from_bytes(bytes)
+                    } else {
+                        self.open_optional(path, usize::MAX)?
+                            .with_context(|| format!("missing content stream {path}"))?
+                            .into_stream()?
+                    };
+                    if new {
+                        self.record_overrides(path.as_str());
+                    }
+                    self.streams.insert(path.clone(), stream);
+                }
+                if matches!(request, Request::Pin) {
+                    self.keep_stream(path);
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// Explicit metadata references can also point to ordinary files.
@@ -1182,7 +1200,7 @@ impl Snapshot {
             .library
             .native_key::<crate::field::document::Definition>(id)?;
         self.library.resource_entry(
-            <crate::field::document::Definition as crate::resources::Resource>::FAMILY,
+            <crate::field::document::Definition as Resource>::FAMILY,
             key.as_str(),
         )
     }
@@ -1192,61 +1210,25 @@ impl Snapshot {
         Ok(self.capture_resource(&key)?.file)
     }
 
+    fn keep_stream(&mut self, path: &StorageKey) {
+        self.captured
+            .pinned
+            .insert(path.clone(), self.streams[path].clone());
+    }
+
     /// Pin media needed after preparation, without putting it in the byte cache.
     pub(crate) fn pin_stream(&mut self, name: &str) -> Result<()> {
         let path = self.storage_key(name)?;
-        if self.source.is_some() {
-            return self.with_shared_reader(&path, |reader| reader.pin_key(&path));
-        }
-        self.pin_key(&path)
-    }
-
-    fn pin_key(&mut self, path: &StorageKey) -> Result<()> {
-        let stream = self.stream_key(path)?;
-        self.captured.pinned.insert(path.clone(), stream);
-        Ok(())
+        self.acquire(&path, Request::Pin).map(drop)
     }
 
     /// Keep a stream on its originally selected file across replacements.
     pub fn open_stream(&mut self, name: &str) -> Result<StreamReader> {
         let path = self.storage_key(name)?;
         ensure!(name != DESCRIPTOR, "metadata is not a stream: {name}");
-        self.stream_key(&path)
-    }
-
-    fn stream_key(&mut self, path: &StorageKey) -> Result<StreamReader> {
-        if !self.streams.contains_key(path) && self.source.is_some() {
-            return self.with_shared_reader(path, |reader| reader.stream_key(path));
-        }
-        if !self.streams.contains_key(path) {
-            ensure!(
-                self.library.index.document(path.as_str()).is_none(),
-                "resolved metadata is not a media stream: {path}"
-            );
-            let already_captured = self.captured.get_key(path).is_some();
-            let captured = self
-                .captured
-                .get_key(path)
-                .cloned()
-                .or_else(|| self.selected_bytes(path));
-            let stream = if let Some(bytes) = captured {
-                self.captured.record(path, bytes.clone());
-                StreamReader::from_bytes(bytes)
-            } else {
-                let file = self
-                    .open_optional(path, usize::MAX)?
-                    .with_context(|| format!("missing content stream {path}"))?;
-                file.into_stream()?
-            };
-            if !already_captured {
-                self.record_overrides(path.as_str());
-            }
-            self.streams.insert(path.clone(), stream);
-        }
-        // A repeated capture retains the same selected file even after atomic
-        // path replacement. Media readers use positional I/O: duplicated OS
-        // handles are not independent seek cursors on every platform.
-        Ok(self.streams[path].clone())
+        self.acquire(&path, Request::Stream)?;
+        // Positional I/O: duplicated OS handles are not independent seek cursors on every platform.
+        Ok(self.streams[&path].clone())
     }
 
     fn open_optional(&mut self, key: &StorageKey, limit: usize) -> Result<Option<Opened>> {
@@ -1262,8 +1244,7 @@ impl Snapshot {
         if !index.files.contains_key(path) {
             return Ok(None);
         }
-        let (file, table) =
-            index.open_selected(&index.layers, &self.message_tables, path, limit)?;
+        let (file, table) = index.open_selected(&self.message_tables, path, limit)?;
         // Preparation views merge overrides by captured path. Keep the table's
         // edits on the script so a language change rereads just the script.
         if let Some(table) = table {
@@ -1287,14 +1268,13 @@ impl Index {
     /// the selected, patched message table before applying script diffs.
     fn read_script(
         &self,
-        layers: &[Layer],
         tables: &MessageTables,
         path: &str,
         language: &str,
         limit: usize,
     ) -> Result<Script<'_>> {
         let selected = &self.files[path];
-        let mut bytes = selected.open(layers, path)?.read(limit)?;
+        let mut bytes = selected.open(&self.layers, path)?.read(limit)?;
         let mut messages = None;
         if let Some(stem) = path.strip_suffix(".sym")
             && let Some(separator) = symphonia_script_compiler::message_separator(&bytes)
@@ -1303,7 +1283,7 @@ impl Index {
             let remaining = limit
                 .checked_sub(bytes.len() + separator.len())
                 .with_context(|| format!("content resource exceeds {limit} bytes: {path}"))?;
-            let (table, _) = self.open_selected(layers, tables, name, remaining)?;
+            let (table, _) = self.open_selected(tables, name, remaining)?;
             let table = table.read(remaining)?;
             bytes = [bytes.as_ref(), separator.as_bytes(), table.as_ref()]
                 .concat()
@@ -1312,7 +1292,7 @@ impl Index {
         }
         if let Some(edits) = selected.edits() {
             for (ordinal, target) in &edits.patches {
-                bytes = apply_text_patch(&layers[*ordinal], target, &bytes, limit)?;
+                bytes = apply_text_patch(&self.layers[*ordinal], target, &bytes, limit)?;
             }
         }
         Ok(Script { bytes, messages })
@@ -1320,13 +1300,12 @@ impl Index {
 
     fn open_selected(
         &self,
-        layers: &[Layer],
         tables: &MessageTables,
         path: &str,
         limit: usize,
     ) -> Result<(Opened, Option<&OverrideChain>)> {
         if !script_input(path) {
-            return Ok((self.files[path].open(layers, path)?, None));
+            return Ok((self.files[path].open(&self.layers, path)?, None));
         }
         // Release the map before waiting for a single table or doing I/O.
         // Only a script can request another file here, never a table.
@@ -1342,8 +1321,7 @@ impl Index {
         if let Some(Some(bytes)) = slot.as_deref() {
             return Ok((Opened::Bytes(bytes.clone()), None));
         }
-        let Script { bytes, messages } =
-            self.read_script(layers, tables, path, &self.language, limit)?;
+        let Script { bytes, messages } = self.read_script(tables, path, &self.language, limit)?;
         // Validate after the last table patch, whether a script is joining
         // the table or a mod author is checking it directly.
         if let Some(mut slot) = slot {
@@ -1373,7 +1351,6 @@ impl Library {
 
     /// A replacement must still select the player's message table at load time.
     pub(crate) fn script_source(&self, path: &str) -> Result<Arc<[u8]>> {
-        use crate::preparation::JSON_LIMIT;
         use symphonia_script_compiler::message_separator;
 
         let index = &self.index;
@@ -1381,13 +1358,8 @@ impl Library {
         if selected.edits().is_none() {
             return selected.open(&index.layers, path)?.read(JSON_LIMIT);
         }
-        let Script { bytes, messages } = index.read_script(
-            &index.layers,
-            &Default::default(),
-            path,
-            &index.language,
-            JSON_LIMIT,
-        )?;
+        let Script { bytes, messages } =
+            index.read_script(&Default::default(), path, &index.language, JSON_LIMIT)?;
         let Some((name, table)) = messages else {
             ensure!(
                 message_separator(&bytes).is_none(),

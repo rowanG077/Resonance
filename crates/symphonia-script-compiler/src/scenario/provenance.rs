@@ -14,20 +14,20 @@ enum Fact {
     Snapshot(Origin),
     Literal { pc: u32, number: i32 },
 }
-impl Fact {
-    fn number(self) -> Option<i32> {
-        match self {
-            Self::Literal { number, .. } => Some(number),
-            Self::Snapshot(_) => None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Default)]
 struct Value {
     reference: Option<(u16, Width)>,
     fact: Option<Fact>,
     copied: bool,
+}
+
+impl Value {
+    fn immediate(self) -> Option<i32> {
+        match (self.reference, self.fact) {
+            (None, Some(Fact::Literal { number, .. })) => Some(number),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -48,13 +48,9 @@ pub(super) struct CopyUse {
     pub domain: &'static str,
 }
 
-#[derive(Clone, Copy)]
-enum Tracking<'a> {
-    Snapshots {
-        globals: &'a BTreeMap<i32, &'static str>,
-        roles: &'a BTreeMap<u32, &'static str>,
-    },
-    Copies,
+struct Snapshots<'a> {
+    globals: &'a BTreeMap<i32, &'static str>,
+    roles: &'a BTreeMap<u32, &'static str>,
 }
 
 impl State {
@@ -77,149 +73,148 @@ impl State {
     fn step(
         &mut self,
         i: &scenario::Instruction,
-        track: Tracking,
+        snapshots: Option<&Snapshots>,
         copies: &mut Vec<CopyUse>,
     ) -> Option<Origin> {
-        match i.operation().ok() {
-            Some(Op::Push(number)) => self.values.push(Value {
-                fact: matches!(track, Tracking::Copies)
-                    .then_some(Fact::Literal { pc: i.pc, number }),
+        let literal = |number| Fact::Literal { pc: i.pc, number };
+        let value = match i.operation().ok() {
+            Some(Op::Push(number)) => Value {
+                fact: snapshots.is_none().then(|| literal(number)),
                 ..Value::default()
-            }),
+            },
             Some(Op::Load(address, width)) => {
-                let mut fact = self.memory.get(&address).copied();
-                let mut copied = fact.is_some();
-                if let Tracking::Snapshots { globals, roles } = track {
-                    if roles.contains_key(&i.pc) {
-                        fact = None;
-                    } else if globals.contains_key(&i32::from(address)) {
-                        fact = Some(Fact::Snapshot(Origin::Global(i32::from(address))));
-                        copied = false;
+                let mut value = Value {
+                    reference: Some((address, width)),
+                    ..Value::default()
+                };
+                if width == Width::S32 {
+                    let global = i32::from(address);
+                    match snapshots {
+                        Some(s) if s.roles.contains_key(&i.pc) => {}
+                        Some(s) if s.globals.contains_key(&global) => {
+                            value.fact = Some(Fact::Snapshot(Origin::Global(global)))
+                        }
+                        _ => {
+                            value.fact = self.memory.get(&address).copied();
+                            value.copied = value.fact.is_some();
+                        }
                     }
                 }
-                if width != Width::S32 {
-                    fact = None;
-                }
-                self.values.push(Value {
-                    reference: Some((address, width)),
-                    fact,
-                    copied,
-                });
-                if copied && let Some(Fact::Snapshot(origin)) = fact {
+                self.values.push(value);
+                if value.copied
+                    && let Some(Fact::Snapshot(origin)) = value.fact
+                {
                     return Some(origin);
                 }
+                return None;
             }
             Some(Op::Calculate(op)) => {
                 let spec = semantics::calculator(op).unwrap();
                 // Missing stack operands at a block entry are unknown for a
                 // snapshot. A literal copy requires every operand to be proven.
-                if matches!(track, Tracking::Copies) && self.values.len() < usize::from(spec.inputs)
-                {
+                if snapshots.is_none() && self.values.len() < usize::from(spec.inputs) {
                     *self = Self::default();
                     return None;
                 }
-                let mut right = self.values.pop().unwrap_or_default();
+                let right = self.values.pop().unwrap_or_default();
                 if op == 0 {
                     self.expression = right;
-                } else if spec.inputs == 1 {
-                    right.fact = right
-                        .fact
-                        .and_then(Fact::number)
-                        .filter(|_| right.reference.is_none())
-                        .and_then(|n| super::constant::unary(op, n))
-                        .map(|number| Fact::Literal { pc: i.pc, number });
-                    if spec.writes_reference {
-                        self.store(right.reference, right.fact);
-                    }
-                    self.values.push(right);
-                } else if spec.inputs == 2 {
-                    let mut left = self.values.pop().unwrap_or_default();
-                    if op == 0x10 {
-                        left.fact = right.fact;
-                        left.copied = right.copied;
-                    } else {
-                        left.fact = left
-                            .fact
-                            .and_then(Fact::number)
-                            .zip(right.fact.and_then(Fact::number))
-                            .filter(|_| left.reference.is_none() && right.reference.is_none())
-                            .and_then(|(a, b)| super::constant::binary(op, a, b))
-                            .map(|number| Fact::Literal { pc: i.pc, number });
-                    }
-                    if spec.writes_reference {
-                        self.store(left.reference, left.fact);
-                    }
-                    if op == 0x0f {
-                        left.reference = None;
-                    }
-                    self.values.push(left);
-                } else {
-                    *self = Self::default();
+                    return None;
                 }
+                let mut result = if spec.inputs == 1 {
+                    right
+                } else {
+                    self.values.pop().unwrap_or_default()
+                };
+                if op == 0x10 {
+                    result.fact = right.fact;
+                    result.copied = right.copied;
+                } else {
+                    result.fact = result
+                        .immediate()
+                        .and_then(|a| {
+                            if spec.inputs == 1 {
+                                super::constant::unary(op, a)
+                            } else {
+                                super::constant::binary(op, a, right.immediate()?)
+                            }
+                        })
+                        .map(literal);
+                }
+                if spec.writes_reference {
+                    self.store(result.reference, result.fact);
+                }
+                if op == 0x0f {
+                    result.reference = None;
+                }
+                result
             }
             Some(Op::Argument) => {
-                if matches!(track, Tracking::Copies) {
+                if snapshots.is_none() {
                     self.arguments.push(self.expression);
                 }
+                return None;
             }
-            Some(Op::Native(op)) => match track {
-                Tracking::Snapshots { .. } => {
+            Some(Op::Native(op)) if snapshots.is_some() => {
+                *self = Self::default();
+                // Battle waits return the outcome and update the shared result slot.
+                if semantics::NativeProcedure::get(op)?.result_type != Some("battle::BattleOutcome")
+                {
+                    return None;
+                }
+                let fact = Fact::Snapshot(Origin::BattleOutcome);
+                self.memory.insert(0x24, fact);
+                Value {
+                    fact: Some(fact),
+                    ..Value::default()
+                }
+            }
+            Some(Op::Native(op)) => {
+                if self.copy_call(i.pc, op, copies).is_none() {
                     *self = Self::default();
-                    // Battle waits return the outcome and update the shared result slot.
-                    if semantics::NativeProcedure::get(op).and_then(|native| native.result_type)
-                        == Some("battle::BattleOutcome")
-                    {
-                        let fact = Fact::Snapshot(Origin::BattleOutcome);
-                        self.memory.insert(0x24, fact);
-                        self.values.push(Value {
-                            fact: Some(fact),
-                            ..Value::default()
-                        });
-                    }
                 }
-                Tracking::Copies => {
-                    let Some(native) = semantics::NativeProcedure::get(op) else {
-                        *self = Self::default();
-                        return None;
-                    };
-                    let Some(start) = self.arguments.len().checked_sub(native.arguments.len())
-                    else {
-                        *self = Self::default();
-                        return None;
-                    };
-                    for (index, v) in self.arguments.drain(start..).enumerate() {
-                        if let (
-                            true,
-                            Some(Fact::Literal { pc, number }),
-                            Some((address, Width::S32)),
-                        ) = (v.copied, v.fact, v.reference)
-                            && let Some(&domain) = native.argument_types.get(index)
-                            && matches!(domain, "items::ItemId" | "story::StoryFlag")
-                        {
-                            copies.push(CopyUse {
-                                constant_pc: pc,
-                                value: number,
-                                use_pc: i.pc,
-                                address: i32::from(address),
-                                native: native.name,
-                                parameter: native.arguments[index],
-                                domain,
-                            });
-                        }
-                    }
-                    self.memory.clear();
-                    self.expression = Value::default();
-                    if native.returns_value.is_none() || native.yields || native.control_flow {
-                        *self = Self::default();
-                    } else if native.returns_value == Some(true) {
-                        self.values.push(Value::default());
-                    }
-                }
-            },
-            Some(Op::Jump(_) | Op::BranchFalse(_) | Op::Return | Op::End) => {}
-            _ => *self = Self::default(),
-        }
+                return None;
+            }
+            Some(Op::Jump(_) | Op::BranchFalse(_) | Op::Return | Op::End) => return None,
+            _ => {
+                *self = Self::default();
+                return None;
+            }
+        };
+        self.values.push(value);
         None
+    }
+
+    fn copy_call(&mut self, use_pc: u32, op: u8, copies: &mut Vec<CopyUse>) -> Option<()> {
+        let native = semantics::NativeProcedure::get(op)?;
+        let start = self.arguments.len().checked_sub(native.arguments.len())?;
+        for (index, v) in self.arguments.drain(start..).enumerate() {
+            if v.copied
+                && let Some(Fact::Literal { pc, number }) = v.fact
+                && let Some((address, Width::S32)) = v.reference
+                && let Some(&domain @ ("items::ItemId" | "story::StoryFlag")) =
+                    native.argument_types.get(index)
+            {
+                copies.push(CopyUse {
+                    constant_pc: pc,
+                    value: number,
+                    use_pc,
+                    address: i32::from(address),
+                    native: native.name,
+                    parameter: native.arguments[index],
+                    domain,
+                });
+            }
+        }
+        self.memory.clear();
+        self.expression = Value::default();
+        if native.yields || native.control_flow {
+            return None;
+        }
+        if native.returns_value? {
+            self.values.push(Value::default());
+        }
+        Some(())
     }
 }
 
@@ -238,52 +233,29 @@ pub(super) fn analyze(
         next = (i.encoding.control == scenario::Control::Fallthrough).then(|| i.end_pc());
         start.then_some(i.pc)
     });
-    let blocks: BTreeMap<_, _> = analysis
-        .basic_blocks_with_starts(starts)
-        .into_iter()
-        .map(|b| (b.start_pc, b))
-        .collect();
+    let blocks = analysis.basic_blocks_with_starts(starts);
     let incoming: BTreeSet<_> = blocks
-        .values()
+        .iter()
         .flat_map(|b| b.successors.iter().copied())
         .collect();
-    let roots: BTreeSet<_> = blocks
-        .keys()
-        .copied()
+    let roots = blocks
+        .iter()
+        .map(|b| b.start_pc)
         .filter(|pc| !incoming.contains(pc) || tasks.contains(&analysis.instructions[pc].offset))
         .collect();
-    let snapshots = Tracking::Snapshots { globals, roles };
-    let mut entries = BTreeMap::<u32, BTreeMap<u16, Fact>>::new();
-    for &root in &roots {
-        entries.insert(root, BTreeMap::new());
-    }
+    let blocks: BTreeMap<_, _> = blocks.iter().map(|b| (b.start_pc, b)).collect();
+    let snapshots = Some(&Snapshots { globals, roles });
     let mut copies = Vec::new();
-    let mut pending = roots.clone();
-    while let Some(pc) = pending.pop_first() {
-        let block = &blocks[&pc];
+    let mut entries = scenario::BasicBlock::memory_entries(&blocks, &roots, |block, memory| {
         let mut state = State {
-            memory: entries[&pc].clone(),
+            memory,
             ..State::default()
         };
         for pc in &block.instruction_pcs {
             state.step(&analysis.instructions[pc], snapshots, &mut copies);
         }
-        for &next in &block.successors {
-            if roots.contains(&next) || !blocks.contains_key(&next) {
-                continue;
-            }
-            if let Some(old) = entries.get_mut(&next) {
-                let before = old.len();
-                old.retain(|address, fact| state.memory.get(address) == Some(fact));
-                if before == old.len() {
-                    continue;
-                }
-            } else {
-                entries.insert(next, state.memory.clone());
-            }
-            pending.insert(next);
-        }
-    }
+        state.memory
+    });
 
     // Attribute uses only after the intersection of all paths stabilizes.
     // Literal stacks and copies never cross a branch, join or task entry.
@@ -294,12 +266,12 @@ pub(super) fn analyze(
             ..State::default()
         };
         let mut literals = State::default();
-        for pc in block.instruction_pcs {
+        for &pc in &block.instruction_pcs {
             let instruction = &analysis.instructions[&pc];
             if let Some(origin) = state.step(instruction, snapshots, &mut copies) {
                 origins.insert(pc, origin);
             }
-            literals.step(instruction, Tracking::Copies, &mut copies);
+            literals.step(instruction, None, &mut copies);
         }
     }
     // A literal copied to unrelated parameter domains must remain numeric.

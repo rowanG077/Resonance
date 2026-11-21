@@ -1,19 +1,12 @@
 //! Decode native EX choices and compound recipes into named skills.
-use crate::{authoring, output, text::decode};
-use crate::{
-    pe::{half, word},
-    text::Menu,
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::text::decode;
 use resonance_content::{
     characters::CharacterBound,
     ex_skills::{self, Character, Combination, Skill},
     menu_data::{ExActivation, ExCaption, ExStat, ExStatBonus, ExTendency},
     overworld::PartyCharacter,
-    resources::NativeBindings,
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use symphonia_constants::{ExSkillId, ItemId};
 
 pub(crate) fn source_key(id: u32) -> Result<ex_skills::Key> {
@@ -30,7 +23,7 @@ fn stat(id: u8) -> Result<ExStat> {
         6 => ExStat::MaxTp,
         7 => ExStat::Luck,
         8 => ExStat::Intelligence,
-        _ => anyhow::bail!("unsupported EX stat selector {id}"),
+        _ => bail!("unsupported EX stat selector {id}"),
     })
 }
 
@@ -44,7 +37,7 @@ fn caption(menu: &Menu<'_>, directory: u32, index: u32) -> Result<String> {
             Ok(match id {
                 8 => 6,
                 23 => 23,
-                _ => anyhow::bail!("unknown EX action button {id}"),
+                _ => bail!("unknown EX action button {id}"),
             })
         })
 }
@@ -59,30 +52,17 @@ fn configuration(menu: &Menu<'_>) -> Result<ex_skills::Configuration> {
             authoring::source_key(ItemId::EXGemLv4)?,
             authoring::source_key(ItemId::EXGemMax)?,
         ],
-        labels: serde_json::json!({
-            "accuracy": label(5)?,
-            "attack": label(9)?,
-            "defense": label(4)?,
-            "evasion": label(6)?,
-            "gem_empty": label(21)?,
-            "gem_level": label(20)?,
-            "gem_max": label(19)?,
-            "hp": label(0)?,
-            "intelligence": label(7)?,
-            "luck": label(8)?,
-            "no": label(25)?,
-            "replace_gem": label(23)?,
-            "set_gem": label(22)?,
-            "slash": label(2)?,
-            "thrust": label(3)?,
-            "title": label(17)?,
-            "tp": label(1)?,
-            "yes": label(24)?,
-        }),
-        activation_labels: serde_json::json!({
-            "constant": label(11)?, "chance": label(12)?,
-            "battle_end": label(13)?, "other": label(14)?,
-        }),
+        labels: serde_json::to_value(captions! {
+            label;
+            5 => [accuracy], 9 => [attack], 4 => [defense], 6 => [evasion],
+            21 => [gem_empty], 20 => [gem_level], 19 => [gem_max], 0 => [hp],
+            7 => [intelligence, luck], 25 => [no], 23 => [replace_gem], 22 => [set_gem],
+            2 => [slash, thrust], 17 => [title], 1 => [tp], 24 => [yes],
+        }?)?,
+        activation_labels: serde_json::to_value(captions! {
+            label;
+            11 => [constant, chance, battle_end, other],
+        }?)?,
     })
 }
 
@@ -91,18 +71,16 @@ fn definitions(
     bindings: &NativeBindings<Skill>,
     save_point: u16,
 ) -> Result<BTreeMap<ex_skills::Key, Skill>> {
-    let definitions = menu.image.slice(0x8e1208, 166 * 20)?;
+    let definitions = menu.image.rows::<20>(0x8e1208, 166)?;
     let text = |id| caption(menu, 0x8cb8a4, id);
 
     ensure!(
-        half(definitions, 16)? == 0,
+        half(&definitions[0], 16)? == 0,
         "empty EX slot contributes technique drift"
     );
     let mut skills = BTreeMap::new();
     for (id, key) in bindings.iter() {
-        let row = definitions
-            .get(id as usize * 20..id as usize * 20 + 20)
-            .context("EX skill outside native definitions")?;
+        let row = lookup!(definitions[id as usize] => "EX skill outside native definitions")?;
         ensure!(
             id > 0 && word(row, 0)? == id,
             "unsupported EX definition {id}"
@@ -121,14 +99,14 @@ fn definitions(
             -1 => Some(ExTendency::Technical),
             0 => None,
             1 => Some(ExTendency::Strike),
-            other => anyhow::bail!("unsupported EX tendency {other} in skill {id}"),
+            other => bail!("unsupported EX tendency {other} in skill {id}"),
         };
         let activation = match row[19] {
             0 => ExActivation::Constant,
             1 => ExActivation::Chance,
             2 => ExActivation::BattleEnd,
             3 => ExActivation::Other,
-            other => anyhow::bail!("unsupported EX activation {other} in skill {id}"),
+            other => bail!("unsupported EX activation {other} in skill {id}"),
         };
         let skill = Skill {
             effects: resonance_content::menu_data::ExEffect::try_from(u8::try_from(id)?)
@@ -145,10 +123,7 @@ fn definitions(
             activation,
             combinations: Vec::new(),
         };
-        ensure!(
-            skills.insert(key.clone(), skill).is_none(),
-            "duplicate EX key {key}"
-        );
+        declare!(skills, key.clone() => skill, "duplicate EX key {key}");
     }
 
     Ok(skills)
@@ -158,26 +133,16 @@ pub(crate) type NativeSkills = BTreeMap<PartyCharacter, Character>;
 
 pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
     let image = menu.image;
-    let personal = image.slice(0x48e1ab, 7)?;
-    ensure!(
-        personal[..3] == [0xc7, 0x45, 0xec],
-        "Steam personal EX initializer changed"
-    );
-    let save_point = half(personal, 5)?;
-    let choices = image.slice(0x8e0a70, 9 * 16)?;
-    let recipes = image.slice(0x8e0b00, 9 * 196)?;
+    instruction!(image, 0x48e1ab, "Steam personal EX initializer changed";
+        [0xc7, 0x45, 0xec] => _: u16, [] => save_point: u16);
+    let choices = image.rows::<16>(0x8e0a70, 9)?;
+    let recipes = image.rows::<196>(0x8e0b00, 9)?;
     let bindings = authoring::native_bindings::<Skill, ExSkillId>()?;
     let mut skills = definitions(menu, &bindings, save_point)?;
     let mut characters = BTreeMap::new();
     let mut native_compounds = BTreeMap::new();
     let mut referenced = BTreeSet::new();
-    for (index, (choice, recipe)) in choices
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(recipes.as_chunks::<196>().0)
-        .enumerate()
-    {
+    for (index, (choice, recipe)) in choices.iter().zip(recipes).enumerate() {
         let character = PartyCharacter::try_from(index as u8 + 1)?;
         let owner = crate::characters::source_key(character as u32)?;
         ensure!(word(recipe, 0)? == 24, "invalid compound EX skill count");
@@ -190,18 +155,15 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
         );
         let mut levels = BTreeMap::new();
         for (level, row) in choice.as_chunks::<4>().0.iter().enumerate() {
-            let names = row
-                .iter()
-                .map(|&id| {
-                    referenced.insert(u32::from(id));
-                    let key = bindings.target(u32::from(id))?;
-                    ensure!(
-                        skills[key].tendency.is_some(),
-                        "EX choice {id} has no tendency"
-                    );
-                    Ok(key.clone())
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let names = read_rows(row, |&id| {
+                referenced.insert(u32::from(id));
+                let key = bindings.target(u32::from(id))?;
+                ensure!(
+                    skills[key].tendency.is_some(),
+                    "EX choice {id} has no tendency"
+                );
+                Ok(key.clone())
+            })?;
             levels.insert(level as u8 + 1, names.try_into().unwrap());
         }
         let mut compounds = Vec::new();
@@ -219,13 +181,10 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
                     && selected.iter().collect::<BTreeSet<_>>().len() == count,
                 "invalid compound EX requirements for {character:?}"
             );
-            let requires = selected
-                .iter()
-                .map(|&id| bindings.target(u32::from(id)).cloned())
-                .collect::<Result<Vec<_>>>()?;
-            let skill = skills
-                .get_mut(key)
-                .context("missing named compound EX skill")?;
+            let requires = read_rows(selected.iter(), |&id| {
+                bindings.target(u32::from(id)).cloned()
+            })?;
+            let skill = lookup!(mut skills[key] => "missing named compound EX skill")?;
             ensure!(
                 skill.tendency.is_none(),
                 "compound EX skill {id} has a tendency"
@@ -257,8 +216,8 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
     );
 
     output::family(library, skills)?;
-    output::json(&library.join("bindings/ex-skills.jsonc"), &bindings)?;
-    output::json(&library.join(Skill::BINDINGS), &native_compounds)?;
-    output::json(&library.join(ex_skills::PATH), &configuration(menu)?)?;
+    library.save("bindings/ex-skills.jsonc", &bindings)?;
+    library.save(Skill::BINDINGS, &native_compounds)?;
+    library.save(ex_skills::PATH, &configuration(menu)?)?;
     Ok(characters)
 }

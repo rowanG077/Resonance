@@ -30,21 +30,36 @@ impl Pixels {
     /// any existing pixel. The padding is transparent and continues the edge
     /// colors, so filtering at the original edge meets no unrelated color.
     pub fn pad_to_blocks(&mut self) {
-        let (width, height) = (self.width, self.height);
-        let padded = (width.next_multiple_of(4), height.next_multiple_of(4));
-        let mut rgba = Vec::with_capacity((padded.0 * padded.1 * 4) as usize);
-        for y in 0..padded.1 {
-            for x in 0..padded.0 {
-                let at = ((y.min(height - 1) * width + x.min(width - 1)) * 4) as usize;
+        let [w, h] = [self.width, self.height];
+        *self = self.remap(w.next_multiple_of(4), h.next_multiple_of(4), |x, y| {
+            (x.min(w - 1), y.min(h - 1), x >= w || y >= h)
+        });
+    }
+
+    fn remap(
+        &self,
+        width: u32,
+        height: u32,
+        source: impl Fn(u32, u32) -> (u32, u32, bool),
+    ) -> Self {
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (sx, sy, transparent) = source(x, y);
+                let at = ((sy * self.width + sx) * 4) as usize;
                 rgba.extend_from_slice(&self.rgba[at..at + 4]);
-                if x >= width || y >= height {
+                if transparent {
                     *rgba.last_mut().unwrap() = 0;
                 }
             }
         }
-        (self.width, self.height) = padded;
-        self.rgba = rgba;
+        Self {
+            width,
+            height,
+            rgba,
+        }
     }
+
     pub fn png(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let mut bytes = Vec::new();
@@ -73,32 +88,15 @@ pub fn console_wrapped(levels: &[Pixels], axes: [bool; 2]) -> Vec<Pixels> {
         .enumerate()
         .map(|(level, source)| {
             let size = [source.width, source.height];
-            let [width, height] = [0, 1].map(|axis| {
-                if axes[axis] {
-                    (period[axis] >> level).max(1)
+            let [width, height] = [0, 1].map(|i| {
+                if axes[i] {
+                    (period[i] >> level).max(1)
                 } else {
-                    size[axis]
+                    size[i]
                 }
             });
-            let lookup = |axis: usize, coordinate: u32| {
-                if axes[axis] {
-                    coordinate & (size[axis] - 1)
-                } else {
-                    coordinate
-                }
-            };
-            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-            for y in 0..height {
-                for x in 0..width {
-                    let at = ((lookup(1, y) * size[0] + lookup(0, x)) * 4) as usize;
-                    rgba.extend_from_slice(&source.rgba[at..at + 4]);
-                }
-            }
-            Pixels {
-                width,
-                height,
-                rgba,
-            }
+            let [mx, my] = [0, 1].map(|i| if axes[i] { size[i] - 1 } else { u32::MAX });
+            source.remap(width, height, |x, y| (x & mx, y & my, false))
         })
         .collect()
 }
@@ -115,6 +113,10 @@ pub fn fingerprint(levels: &[Pixels]) -> [u8; 32] {
     }
     hash.finalize().into()
 }
+pub(crate) fn mip(width: u32, height: u32, level: usize) -> [u32; 2] {
+    [width, height].map(|side| (side >> level).max(1))
+}
+
 fn byte_count(width: u32, height: u32) -> Result<usize> {
     ensure!(
         (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height),
@@ -164,7 +166,13 @@ pub fn validate_mip_layout(width: u32, height: u32, count: usize) -> Result<()> 
         "invalid texture mip level count"
     );
     let total: u64 = (0..count)
-        .map(|mip| u64::from((width >> mip).max(1)) * u64::from((height >> mip).max(1)) * 4)
+        .map(|i| {
+            mip(width, height, i)
+                .map(u64::from)
+                .into_iter()
+                .product::<u64>()
+                * 4
+        })
         .sum();
     ensure!(
         total <= MAX_BYTES as u64,
@@ -178,15 +186,10 @@ pub fn validate_levels(levels: &[Pixels]) -> Result<()> {
     validate_mip_layout(first.width, first.height, levels.len())?;
     for (index, level) in levels.iter().enumerate() {
         level.validate()?;
+        let [w, h] = mip(first.width, first.height, index);
         ensure!(
-            (level.width, level.height)
-                == (
-                    (first.width >> index).max(1),
-                    (first.height >> index).max(1)
-                ),
-            "mip {index} dimensions must be {}×{}",
-            (first.width >> index).max(1),
-            (first.height >> index).max(1)
+            [level.width, level.height] == [w, h],
+            "mip {index} dimensions must be {w}×{h}"
         );
     }
     Ok(())
@@ -194,12 +197,7 @@ pub fn validate_levels(levels: &[Pixels]) -> Result<()> {
 
 /// Read dimensions from the KTX2 header without decoding its image payload.
 pub fn dimensions(bytes: &[u8]) -> Result<[u32; 2]> {
-    let header = ktx2::Header::from_bytes(
-        bytes
-            .get(..ktx2::Header::LENGTH)
-            .context("truncated KTX2 header")?
-            .try_into()?,
-    )?;
+    let header = ktx2::Header::from_bytes(bytes.first_chunk().context("truncated KTX2 header")?)?;
     ensure!(
         header.pixel_depth == 0 && header.layer_count == 0 && header.face_count == 1,
         "UI images require a two-dimensional KTX2 image"
@@ -309,8 +307,7 @@ pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
     let mut total = 0;
     let mut levels = Vec::new();
     for (index, level) in reader.levels().enumerate() {
-        let width = (header.pixel_width >> index).max(1);
-        let height = (header.pixel_height >> index).max(1);
+        let [width, height] = mip(header.pixel_width, header.pixel_height, index);
         let size = byte_count(width, height)?;
         let stored_size = if bc7 {
             (width.div_ceil(4) * height.div_ceil(4)) as usize * crate::gpu::BLOCK_BYTES
@@ -324,7 +321,7 @@ pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
         );
         let rgba = level_bytes(level.data, header.supercompression_scheme, stored_size)?;
         let rgba = if bc7 {
-            crate::gpu::decode_level(width, height, &rgba)?
+            decode_blocks(width, height, &rgba, crate::gpu::BLOCK_BYTES, bcdec_rs::bc7)?
         } else {
             rgba
         };
@@ -361,4 +358,34 @@ fn level_bytes(
     };
     ensure!(bytes.len() == size, "truncated converter mip");
     Ok(bytes)
+}
+
+// All supported block codecs decode into one RGBA 4×4 tile. Only the
+// in-bounds portion of an edge tile belongs to the authored mip.
+fn decode_blocks(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    stride: usize,
+    decode: fn(&[u8], &mut [u8], usize),
+) -> Result<Vec<u8>> {
+    let columns = width.div_ceil(4);
+    ensure!(
+        bytes.len() == (columns * height.div_ceil(4)) as usize * stride,
+        "invalid GPU block payload"
+    );
+    let mut pixels = vec![0; (width * height * 4) as usize];
+    for (index, block) in bytes.chunks_exact(stride).enumerate() {
+        let (bx, by) = (index as u32 % columns * 4, index as u32 / columns * 4);
+        let mut decoded = [0; 64];
+        decode(block, &mut decoded, 16);
+        // Mips below one block keep only their own pixels.
+        let length = 4.min(width - bx) as usize * 4;
+        for y in 0..4.min(height - by) {
+            let to = (((by + y) * width + bx) * 4) as usize;
+            let from = y as usize * 16;
+            pixels[to..to + length].copy_from_slice(&decoded[from..from + length]);
+        }
+    }
+    Ok(pixels)
 }

@@ -43,8 +43,7 @@ pub struct MotionReference {
     pub file: String,
     pub frame: f32,
 }
-#[symphonia_script::asset(omit_none)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(variants), kind, strict, omit_none)]
 pub enum Execution {
     Cast {
         release: Box<Release>,
@@ -52,7 +51,6 @@ pub enum Execution {
     /// A complete model-slot track, with an optional replacement per battle profile.
     Technique {
         track: Box<TechniqueTrack>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         variants: BTreeMap<crate::battle_rules::ProfileKey, TechniqueTrack>,
         #[asset_schema(as = "BTreeMap<u8, TechniqueTrack>")]
         #[serde(
@@ -131,8 +129,7 @@ pub enum WeaponModel {
     Skill(u8),
 }
 
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum Release {
     /// An independent timeline supplies its own cast timing, poses and named resources.
     Timeline(Spell),
@@ -147,11 +144,10 @@ pub enum Release {
     },
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(rearm_on_blend), strict)]
 pub struct Martial {
     pub duration: u16,
     pub recovery: u16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rearm_on_blend: bool,
     #[serde(default)]
     pub chain_at: Option<u16>,
@@ -190,8 +186,7 @@ pub struct Spell {
     #[serde(default)]
     pub voice: Option<sound::Key>,
 }
-#[symphonia_script::asset(Copy)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy)]
 pub enum Origin {
     Caster,
     CasterRoot,

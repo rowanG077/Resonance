@@ -25,11 +25,18 @@ fn enumeration<T: KnownId>(source: &mut String, members: Option<&EnumMembers>) {
     source.push_str("}\n");
 }
 
-struct SceneDefinitions<'a>(&'a mut String);
-
-impl SceneFlagVisitor for SceneDefinitions<'_> {
+struct Definitions<'a> {
+    source: String,
+    overrides: &'a BTreeMap<&'a str, EnumMembers>,
+}
+impl SceneFlagVisitor for Definitions<'_> {
     fn visit<T: KnownId>(&mut self) {
-        enumeration::<T>(self.0, None);
+        enumeration::<T>(&mut self.source, None);
+    }
+}
+impl ScriptVisitor for Definitions<'_> {
+    fn declaration<T: KnownId>(&mut self) {
+        enumeration::<T>(&mut self.source, self.overrides.get(T::TYPE_NAME));
     }
 }
 
@@ -51,187 +58,14 @@ pub fn definitions() -> BTreeMap<String, String> {
 
 fn definitions_with(overrides: &BTreeMap<&str, EnumMembers>) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
-    macro_rules! module {
-        (@emit $source:ident, [$group:ident]) => { $group(&mut SceneDefinitions(&mut $source)) };
-        (@emit $source:ident, $id:ident) => {
-            enumeration::<$id>(&mut $source, overrides.get($id::TYPE_NAME))
+    for &module in SCRIPT_MODULES {
+        let mut definitions = Definitions {
+            source: String::from("script library;\n"),
+            overrides,
         };
-        ($path:literal, $($id:tt),+ $(,)?) => {{
-            let mut source = String::from("script library;\n");
-            $(module!(@emit source, $id);)+
-            files.insert(concat!("std/", $path, ".sym").into(), source);
-        }};
+        visit_script_module(module, &mut definitions);
+        files.insert(format!("std/{module}.sym"), definitions.source);
     }
-    module!(
-        "characters",
-        CharacterId,
-        PartyCharacterId,
-        TitleId,
-        ExSkillId
-    );
-    module!("techniques", TechniqueId);
-    module!("recipes", RecipeId);
-    module!(
-        "resources",
-        BuiltinFieldModelId,
-        FieldModelId,
-        Field0519ModelId,
-        Field0520ModelId,
-        Field0521ModelId,
-        FieldAnimationId,
-        FieldOverlayId,
-        VoiceArchiveReference
-    );
-    module!("skits", SkitId, PortraitId, PortraitTalkMode);
-    module!(
-        "scenario",
-        WaitCondition,
-        ActorProperty,
-        CameraProperty,
-        CameraSelector,
-        CameraTrackStart,
-        CameraTrackRepeat,
-        CameraTrackCommand,
-        WorldTransferId,
-        CameraPathCommand,
-        TransitionMode,
-        HeadingOperation,
-        MovementFacing,
-        AnimationProperty,
-        AnimationSlot,
-        AnimationFlag,
-        AnimationControl,
-        AnimationSource,
-        TitleSelection,
-        TitleLookup,
-        PartySelection,
-        PartySnapshotOperation,
-        FormationSlotSelector,
-        SorcerersRingMode,
-        RingLightningColor,
-        RingCallColor,
-        RingBubblePhase,
-        ExGemUpdate,
-        MusicControl,
-        SoundControl,
-        AmbientSoundControl,
-        SoundVolume,
-        SoundBinding,
-        SpatialSoundVolume,
-        SoundSlotOperation,
-        DialogueFlag,
-        DialogueAnchor,
-        DialogueSlot,
-        MessageControl,
-        DialogueGrid,
-        DialogueFlagOperation,
-        DialogueStatus,
-        ActorBehavior,
-        SceneryLayer,
-        SceneryAnimationChannel,
-        PartyVitalsMode,
-        MenuCommand,
-        SessionCommand,
-        BattleRule,
-        RenderingCommand,
-        RenderingToggle,
-        ScreenCopyCommand,
-        SessionToggle,
-        VoiceBankSlot,
-        VoiceControl,
-        EmoteId,
-        GeometryQuery,
-        ResultRegister,
-        EventKind,
-        TriggerKind,
-        EventControl,
-        ActorSelector,
-        OverlayActorId,
-        BoneControllerSlot,
-        BodyPartId,
-        EmitterRecipe,
-        ParticleRecipe,
-        EffectProperty,
-        ModelParticleProperty
-    );
-    module!("items", ItemId, EquipmentSlot);
-    module!("monsters", MonsterId);
-    module!("figurines", FigurineId, FigurineOperation);
-    module!("fields", FieldId, FieldSystemCommand);
-    module!("music", MusicId);
-    module!(
-        "battle",
-        BattleEventId,
-        FormationId,
-        BattleOutcome,
-        BattleDefeatPolicy,
-        BattleMusicSelection,
-        ArenaId,
-        BattleSequenceId,
-        BattleSkillId,
-        BattleCameraCommand,
-        BattleControlSlot,
-        BattleControlMode
-    );
-    module!("locations", WorldLocationId);
-    module!("effects", EffectId);
-    module!(
-        "treasure",
-        TreasureKind,
-        TreasureFlag,
-        TreasureRewardEncoding
-    );
-    module!(
-        "story",
-        StoryFlag,
-        ManaLeafHerbStage,
-        ShadowPactStage,
-        CelsiusPactStage,
-        GnomePactStage,
-        KateRescueStage,
-        SideEventState,
-        StoryFlagBase,
-        [visit_scene_flag_bases],
-        DebugActorSlotFlag,
-        DebugLightningFlag,
-        [visit_scene_flags],
-        GlobalId,
-        PalmacostaGlobalId,
-        ByteOffset,
-        HalfwordOffset,
-        StoryStage,
-        Field0006StoryStage,
-        Field0221StoryStage,
-        Field0351StoryStage,
-        Field0370StoryStage,
-        Field0371StoryStage,
-        ColetteAngelStage,
-        FireSealStage,
-        WaterSealStage,
-        WindSealStage,
-        LightSealStage,
-        BoltzmanTowerKeyStage,
-        PietroInfiltrationStage,
-        AsgardRanchEarlyRouteStage,
-        AsgardRanchLaterRouteStage,
-        BookOfRegenerationStage,
-        LinkiteTreeStage,
-        LuinRebuildingStage,
-        PalmacostaRanchAssaultStage,
-        PalmacostaRanchDorrStage,
-        AsgardRanchStage
-    );
-    module!(
-        "world",
-        WorldId,
-        WorldActorId,
-        MountId,
-        MusicBankId,
-        WorldInteraction,
-        SylvarantMarkerId,
-        TetheAllaMarkerId,
-        CaravanStopId
-    );
     let mut nodes = String::from("script library;\n");
     for &(symbol, name) in MODEL_NODES {
         writeln!(nodes, "pub const {symbol}: string = {name:?};").unwrap();

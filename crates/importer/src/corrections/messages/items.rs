@@ -1,6 +1,5 @@
 //! Use the same items in the messages as in the field's inventory operations.
-use crate::source::Language;
-use anyhow::{Context, Result, ensure};
+use crate::{prelude::*, source::Language};
 use symphonia_constants::ItemId;
 
 const EIGHT: &str = "message_control(scenario::MessageControl::Number, 8)";
@@ -68,7 +67,7 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
         // Keep the alignment byte before the color reset.
         (91, 220, French | Spanish) => {
             let [_, color, label, ..] = &parts[..] else {
-                anyhow::bail!("missing reward highlight")
+                bail!("missing reward highlight")
             };
             ensure!(
                 color == "message_control(scenario::MessageControl::Color, 5)"
@@ -97,7 +96,7 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
                 .context("missing ingredient placeholder")?;
             *part = name(ItemId::Pasta);
         }
-        _ => anyhow::bail!("unexpected item message in field {id}, slot {slot}"),
+        _ => bail!("unexpected item message in field {id}, slot {slot}"),
     }
 
     Ok(super::render(parts.iter().map(String::as_str)))

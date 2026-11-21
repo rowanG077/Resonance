@@ -13,11 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MATCHING: &str = "bindings/unison-artes.jsonc";
 pub type NativeMatching = NativeBindings<arte::document::Entry>;
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(placements), strict)]
 pub struct Unison {
     pub host: Host,
     pub members: BTreeMap<characters::Key, Member>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placements: BTreeMap<Key, Placement>,
     pub combinations: Vec<Combination>,
 }
@@ -28,25 +27,22 @@ pub struct Member {
     pub contact_ticks: u16,
     pub voice: Option<sound::Key>,
 }
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(altitude, draw_resolved_start), omit_none, strict)]
 pub struct Placement {
     /// Only aliases need to name a different recipe ingredient.
     pub matches: Option<Key>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub altitude: u32,
     pub distance: u16,
     pub duration: u16,
     /// Draw both partners at their adjusted spacing on the first frame of a combination.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_resolved_start: bool,
 }
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(camera_pitch), strict)]
 pub struct Combination {
     pub name: String,
     pub scene: crate::battle_scene::document::Key,
     pub recipes: Vec<[Key; 2]>,
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub camera_pitch: f32,
     pub execution: Execution<sound::Key>,
 }

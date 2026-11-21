@@ -9,19 +9,14 @@ impl crate::resources::Resource for ModelPreview {
     }
 }
 
-#[symphonia_script::asset(omit_none)]
+#[symphonia_script::asset(sparse)]
 pub struct ModelPreview {
-    #[serde(
-        default = "crate::defaults::unit",
-        skip_serializing_if = "crate::defaults::is_unit"
-    )]
+    #[initial(1.0)]
     pub scale: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub elevation: f32,
     #[serde(flatten, with = "crate::model_parts")]
     pub parts: Vec<PreviewPart>,
     /// Hide geometry on attachment anchors without hiding their children.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_geometry: Vec<String>,
     pub behavior: Option<crate::model_behavior::ModelBehaviorBinding>,
 }
@@ -30,7 +25,7 @@ pub mod document;
 #[cfg(test)]
 mod metadata_tests;
 
-#[symphonia_script::asset(omit_none)]
+#[symphonia_script::asset(sparse)]
 pub struct PreviewPart {
     #[serde(flatten)]
     pub scene: ScenePart,
@@ -38,7 +33,6 @@ pub struct PreviewPart {
     pub animation: Option<u16>,
     /// None shares the root transform; otherwise follows this primary-model bone.
     pub attached_to: Option<String>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub additive: bool,
     /// Per-material offsets for the color and multiply texture coordinates.
     #[serde(default, skip_serializing_if = "zero_uv_offsets")]

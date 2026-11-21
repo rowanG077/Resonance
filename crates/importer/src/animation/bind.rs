@@ -110,7 +110,7 @@ impl Animation {
                 .get(&target.binding)
                 .context("declared animation channel has no skeleton node")?;
             let rest = coordinates::transform(source.nodes[bone].rest);
-            let node = tracks.get_mut(bone).context("missing bound Steam node")?;
+            let node = lookup!(mut tracks[bone] => "missing bound Steam node")?;
             let curve = &self.curves[target.curve];
             let channel = |values| Channel {
                 interpolation: curve.interpolation,
@@ -142,20 +142,16 @@ impl Animation {
                     ))
                 }
                 0x10014 => {
-                    let values = curve
-                        .values
-                        .iter()
-                        .map(|&value| {
-                            let delta = glam::Quat::from_array(coordinates::rotation(value));
-                            ensure!(
-                                delta.length_squared() > 1e-12,
-                                "zero Steam animation quaternion"
-                            );
-                            Ok((glam::Quat::from_array(rest.rotation) * delta.normalize())
-                                .normalize()
-                                .to_array())
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let values = read_rows(&curve.values, |&value| {
+                        let delta = glam::Quat::from_array(coordinates::rotation(value));
+                        ensure!(
+                            delta.length_squared() > 1e-12,
+                            "zero Steam animation quaternion"
+                        );
+                        Ok((glam::Quat::from_array(rest.rotation) * delta.normalize())
+                            .normalize()
+                            .to_array())
+                    })?;
                     node.rotation = Some(Channel {
                         interpolation: curve.interpolation,
                         times: curve.times.iter().map(|t| t / SOURCE_HZ).collect(),

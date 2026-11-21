@@ -13,37 +13,29 @@ use resonance_content::{
 
 pub(super) fn bind(
     source: &Source,
-    image: &pe::Image,
-    id: u16,
+    Spell { id, entry, init }: Spell,
     rules: &mut Definition,
     voice: &Voice<'_>,
     audio: &dyn Fn(Sound) -> Result<Key>,
 ) -> Result<()> {
-    if !(284..=293).contains(&id) {
-        return Ok(());
-    }
-    let short = |at| -> Result<u16> { Ok(image.word(at)?.try_into()?) };
-    let byte = |at| -> Result<u16> { Ok(image.byte(at)?.into()) };
-    let tick = |at| -> Result<u16> { Ok(byte(at)? + 1) };
-    // Each projectile occupies 400 bytes in the scene's projectile table.
-    let row = |at| -> Result<u16> { Ok(short(at)? / 400) };
+    use SummonBlessing::*;
+    let image = source.executable.as_ref();
+    let tick = |at| -> Result<u16> { Ok(image.small(at)? + 1) };
     let cue = |at| {
         audio(Sound::Cue(crate::audio_effects::id(
             crate::audio_effects::selector(image, at)?,
         )?))
     };
-    let entry = crate::techniques::spell_handler(image, id)?;
-    let init = image.word(entry)?;
 
     let direction = |at| -> Result<_> {
         Ok(SummonOrigin::TargetDirection {
             height: 0.,
-            distance: image.double_as_float(image.word(at)?)?,
+            distance: image.load_double(at)?,
         })
     };
     // Move the ground target one unit toward the caster when the two
     // points are far enough apart to determine a direction.
-    let direction_threshold = image.float(image.word(0x468175)?)?;
+    let direction_threshold = image.load_float(0x468175)?;
     let ground = |height| SummonOrigin::TargetGround {
         height,
         nudge: 1.,
@@ -64,7 +56,7 @@ pub(super) fn bind(
     let mut effect = |tick, at, point, heading| -> Result<()> {
         effects.push(SummonEmission {
             tick,
-            member: byte(at)?,
+            member: image.small(at)?,
             point,
             heading,
         });
@@ -75,7 +67,8 @@ pub(super) fn bind(
     let mut contact = |tick, at, advance: Option<u32>, point, heading| -> Result<()> {
         contacts.push(SummonStrike {
             tick,
-            projectile: row(at)?,
+            // Each projectile occupies 400 bytes in the scene's projectile table.
+            projectile: image.narrow(at)? / 400,
             hit_variant: advance
                 .map(|address| image.byte(address).map(|offset| offset / 28))
                 .transpose()?,
@@ -84,9 +77,9 @@ pub(super) fn bind(
         });
         Ok(())
     };
-    // The last three addresses are the camera's distance load, focus duration
-    // and first age comparison in the party blessing loop.
-    let (origin, blessing, distance, focus, first) = match init {
+    // Each callback returns the camera distance load, focus duration
+    // and first age comparison in its party blessing loop.
+    let (origin, blessing, [distance, focus, first]) = match init {
         // Efreet
         0x41ad20 => {
             effect(0, 0x41ae25, world, captured)?;
@@ -95,10 +88,8 @@ pub(super) fn bind(
             contact(tick(0x41b0fb)?, 0x41b14e, None, arrival, caster)?;
             (
                 direction(0x41adb1)?,
-                SummonBlessing::Attack(image.byte(0x41b07e)?),
-                0x41af02,
-                0x41af4e,
-                0x41afe2,
+                Attack(image.byte(0x41b07e)?),
+                [0x41af02, 0x41af4e, 0x41afe2],
             )
         }
         // Undine
@@ -115,13 +106,13 @@ pub(super) fn bind(
             for (i, offset) in (0u16..).zip(waves) {
                 let point = SummonPoint::Arrival(offset);
                 effect(
-                    tick(0x41b5e7)? + i * short(0x41b602)?,
+                    tick(0x41b5e7)? + i * image.narrow(0x41b602)?,
                     0x41b6e5,
                     point,
                     caster,
                 )?;
                 contact(
-                    tick(0x41b70d)? + i * short(0x41b728)?,
+                    tick(0x41b70d)? + i * image.narrow(0x41b728)?,
                     0x41b81f,
                     None,
                     point,
@@ -130,13 +121,11 @@ pub(super) fn bind(
             }
             (
                 ground(0.),
-                SummonBlessing::Heal {
+                Heal {
                     percent: image.byte(0x41b54c)?,
-                    effect: byte(0x41b52e)?,
+                    effect: image.small(0x41b52e)?,
                 },
-                0x41b31b,
-                0x41b366,
-                0x41b450,
+                [0x41b31b, 0x41b366, 0x41b450],
             )
         }
         // Sylph
@@ -148,17 +137,11 @@ pub(super) fn bind(
             announce(0x41bbf6, 0x41bc0b)?;
             contact(tick(0x41bd3e)?, 0x41bd8a, None, arrival, captured)?;
             let period = usize::from(image.byte(0x41bddf)?) + 1;
-            for age in (short(0x41bdb9)?..short(0x41bdc7)?).step_by(period) {
+            for age in (image.narrow(0x41bdb9)?..image.narrow(0x41bdc7)?).step_by(period) {
                 contact(age + 1, 0x41be32, Some(0x41be48), arrival, captured)?;
             }
             contact(tick(0x41be60)?, 0x41beb0, Some(0x41bec6), arrival, captured)?;
-            (
-                direction(0x41b9b1)?,
-                SummonBlessing::Speed,
-                0x41bb02,
-                0x41bb4e,
-                0x41bc1e,
-            )
+            (direction(0x41b9b1)?, Speed, [0x41bb02, 0x41bb4e, 0x41bc1e])
         }
         // Gnome
         0x41bf70 => {
@@ -169,10 +152,8 @@ pub(super) fn bind(
             contact(tick(0x41c34d)?, 0x41c393, Some(0x41c3ad), arrival, caster)?;
             (
                 ground(0.),
-                SummonBlessing::Defense(image.byte(0x41c245)?),
-                0x41c0d5,
-                0x41c115,
-                0x41c1aa,
+                Defense(image.byte(0x41c245)?),
+                [0x41c0d5, 0x41c115, 0x41c1aa],
             )
         }
         // Celsius
@@ -181,7 +162,7 @@ pub(super) fn bind(
             announce(0x41c5fc, 0x41c619)?;
             let ice = cue(0x41c778)?;
             let period = usize::from(image.byte(0x41c763)?) + 1;
-            for age in (short(0x41c74c)?..short(0x41c756)?).step_by(period) {
+            for age in (image.narrow(0x41c74c)?..image.narrow(0x41c756)?).step_by(period) {
                 sounds.push((age + 1, ice.clone()));
             }
             // Celsius rotates a second group half a lane after the first.
@@ -218,10 +199,8 @@ pub(super) fn bind(
             }
             (
                 SummonOrigin::World,
-                SummonBlessing::Accuracy(image.byte(0x41c6c8)?),
-                0x41c56b,
-                0x41c5b7,
-                0x41c62c,
+                Accuracy(image.byte(0x41c6c8)?),
+                [0x41c56b, 0x41c5b7, 0x41c62c],
             )
         }
         // Volt
@@ -230,11 +209,9 @@ pub(super) fn bind(
             effect(0, 0x41ccbc, world, captured)?;
             contact(tick(0x41cf33)?, 0x41cf83, None, arrival, caster)?;
             (
-                ground(image.float(image.word(0x41cc31)?)?),
-                SummonBlessing::PhysicalProtection,
-                0x41cd49,
-                0x41cd89,
-                0x41ce00,
+                ground(image.load_float(0x41cc31)?),
+                PhysicalProtection,
+                [0x41cd49, 0x41cd89, 0x41ce00],
             )
         }
         // Luna and Maxwell rotate the same way, but only Maxwell keeps
@@ -243,84 +220,62 @@ pub(super) fn bind(
             let angle = image.double_as_float(0x8829a8)?;
             let heading = SummonHeading::Captured(angle);
             let (sin, cos) = angle.to_radians().sin_cos();
-            let mut pattern = |initial, start, period, visual, projectile, facing| -> Result<()> {
-                effect(0, initial, world, heading)?;
-                for (i, [x, y, z]) in (0u16..).zip(strike_points(image, id)?) {
-                    let at = start + i * period;
-                    let point = SummonPoint::Arrival([cos * x + sin * z, y, -sin * x + cos * z]);
-                    effect(at, visual, point, heading)?;
-                    contact(at, projectile, None, point, facing)?;
-                }
-                Ok(())
-            };
-            if init == 0x41d050 {
+            let (initial, start, period, visual, projectile, facing, camera) = if init == 0x41d050 {
                 announce(0x41d391, 0x41d3a6)?;
-                pattern(
+                (
                     0x41d0dd,
                     tick(0x41d4e9)?,
-                    short(0x41d510)?,
+                    image.narrow(0x41d510)?,
                     0x41d5f8,
                     0x41d659,
                     caster,
-                )?;
-                (
-                    SummonOrigin::World,
-                    SummonBlessing::Magic(MAGIC_ATTACK_UP_PERCENT),
-                    0x41d169,
-                    0x41d1b6,
-                    0x41d3b9,
+                    [0x41d169, 0x41d1b6, 0x41d3b9],
                 )
             } else {
                 announce(0x41ddd8, 0x41defd)?;
-                pattern(
+                (
                     0x41dcad,
                     tick(0x41e049)?,
-                    byte(0x41e072)? + 1,
+                    tick(0x41e072)?,
                     0x41e168,
                     0x41e1c3,
                     heading,
-                )?;
-                (
-                    SummonOrigin::World,
-                    SummonBlessing::Magic(MAGIC_ATTACK_UP_PERCENT),
-                    0x41dd39,
-                    0x41dd86,
-                    0x41df10,
+                    [0x41dd39, 0x41dd86, 0x41df10],
                 )
+            };
+            effect(0, initial, world, heading)?;
+            for (i, [x, y, z]) in (0u16..).zip(strike_points(image, id)?) {
+                let at = start + i * period;
+                let point = SummonPoint::Arrival([cos * x + sin * z, y, -sin * x + cos * z]);
+                effect(at, visual, point, heading)?;
+                contact(at, projectile, None, point, facing)?;
             }
+            (SummonOrigin::World, Magic(MAGIC_ATTACK_UP_PERCENT), camera)
         }
-        // Shadow
-        0x41d720 => {
-            effect(0, 0x41d822, arrival, captured)?;
-            effect(0, 0x41d875, world, captured)?;
-            announce(0x41d9a9, 0x41d9cb)?;
-            contact(tick(0x41db08)?, 0x41db56, None, arrival, caster)?;
-            (
-                direction(0x41d7b1)?,
-                SummonBlessing::MagicalProtection,
-                0x41d902,
-                0x41d94e,
-                0x41d9e2,
-            )
-        }
-        // Origin
-        0x41e280 => {
-            effect(0, 0x41e382, arrival, captured)?;
-            effect(0, 0x41e3d5, world, captured)?;
-            announce(0x41e509, 0x41e52b)?;
-            contact(tick(0x41e675)?, 0x41e6c3, None, arrival, caster)?;
-            (
-                direction(0x41e311)?,
-                SummonBlessing::AttackDefense {
+        // Shadow and Origin share arrival, announcement and contact timing.
+        0x41d720 | 0x41e280 => {
+            let shadow = init == 0x41d720;
+            let [when, line, attack, projectile, first] = if shadow {
+                [0x41d9a9, 0x41d9cb, 0x41db08, 0x41db56, 0x41d9e2]
+            } else {
+                [0x41e509, 0x41e52b, 0x41e675, 0x41e6c3, 0x41e542]
+            };
+            effect(0, init + 0x102, arrival, captured)?;
+            effect(0, init + 0x155, world, captured)?;
+            announce(when, line)?;
+            contact(tick(attack)?, projectile, None, arrival, caster)?;
+            let origin = direction(init + 0x91)?;
+            let blessing = if shadow {
+                MagicalProtection
+            } else {
+                AttackDefense {
                     attack: image.byte(0x41e5e2)?,
                     defense: image.byte(0x41e5f8)?,
-                },
-                0x41e462,
-                0x41e4ae,
-                0x41e542,
-            )
+                }
+            };
+            (origin, blessing, [init + 0x1e2, init + 0x22e, first])
         }
-        _ => anyhow::bail!("unknown summon initializer {init:#x}"),
+        _ => bail!("unknown summon initializer {init:#x}"),
     };
     // Birth and trail references use the active scene bank for summons.
     for row in &mut rules.projectiles {
@@ -335,16 +290,14 @@ pub(super) fn bind(
         voices,
         sounds,
         blessing,
-        entry_effect: byte(0x479890)?,
+        entry_effect: image.small(0x479890)?,
         entry_sound: cue(0x426de4)?,
-        focus_distance: image.float(image.word(distance)?)?,
-        focus_ticks: short(focus)?,
+        focus_distance: image.load_float(distance)?,
+        focus_ticks: image.narrow(focus)?,
         focus_world: origin == SummonOrigin::World || init == 0x41b210,
         blessing_ticks: [tick(first)?, tick(first + 10)?],
         blessing_radius: image.float(0x8831d4)?,
-        blessing_flash: image
-            .slice(if init == 0x41b210 { 0x41b59d } else { 0x41b0bb }, 3)?
-            .try_into()?,
+        blessing_flash: *image.bytes::<3>(if init == 0x41b210 { 0x41b59d } else { 0x41b0bb })?,
     }));
     Ok(())
 }

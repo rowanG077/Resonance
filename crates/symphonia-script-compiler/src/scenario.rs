@@ -111,12 +111,7 @@ impl Context {
 }
 
 fn error(message: impl Into<String>) -> Diagnostic {
-    Location {
-        file: "scenario".into(),
-        line: 1,
-        column: 1,
-    }
-    .error(message)
+    Location::start("scenario").error(message)
 }
 
 fn literal_width(value: i32) -> &'static str {

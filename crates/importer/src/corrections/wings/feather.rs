@@ -1,10 +1,7 @@
 //! Restore Lloyd's scrolling sparkle layer over the stationary Steam feathers.
-use crate::{authoring::read_json, output};
-use crate::{model, source::Source, ui_images};
-use anyhow::{Context, Result, ensure};
+use crate::{model, prelude::*, ui_images};
 use resonance_content::field::{LOCAL_MODEL_RESOURCES, document};
 use resonance_formats::ktx2;
-use std::path::Path;
 use symphonia_constants::{FieldId, FieldModelId};
 
 pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappings) -> Result<()> {
@@ -24,10 +21,10 @@ pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappi
     ] {
         let mut model: document::Model = read_json(output, &key.entry_path())?;
         let [part] = model.parts.as_mut_slice() else {
-            anyhow::bail!("unexpected feather parts in {key}");
+            bail!("unexpected feather parts in {key}");
         };
         let [material] = part.materials.as_mut_slice() else {
-            anyhow::bail!("unexpected feather materials in {key}");
+            bail!("unexpected feather materials in {key}");
         };
         ensure!(
             part.textures.len() == 1 && material.multiply.is_none(),
@@ -39,9 +36,9 @@ pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappi
         material.multiply = Some(binding);
         material.depth_write = true;
         let path = format!("{key}/textures/body-texture-1.ktx2");
-        output::write(&output.join(&path), &mask)?;
+        output.save_bytes(&path, &mask)?;
         part.textures.push(path);
-        output::write(&output.join(&part.mesh), &feather_mesh(source, descriptor)?)?;
+        output.save_bytes(&part.mesh, &feather_mesh(source, descriptor)?)?;
         output::resource(output, key, &model)?;
     }
     Ok(())
@@ -65,10 +62,10 @@ fn sparkle_mask(source: &Source) -> Result<Vec<u8>> {
 fn feather_mesh(source: &Source, descriptor: &str) -> Result<Vec<u8>> {
     let mut native = model::Model::read(source, descriptor)?;
     let [mesh] = native.meshes.as_mut_slice() else {
-        anyhow::bail!("unexpected feather mesh in {descriptor}");
+        bail!("unexpected feather mesh in {descriptor}");
     };
     let [uvs] = mesh.texcoords.as_slice() else {
-        anyhow::bail!("unexpected feather UVs in {descriptor}");
+        bail!("unexpected feather UVs in {descriptor}");
     };
     // Steam shifts whole triangles by integer repeats. Removing those shifts
     // before fitting UV1 puts every corner within 0.028 texel of the original.

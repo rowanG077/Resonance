@@ -1,23 +1,14 @@
 //! Link field-local event banks to shared animation targets once the full
 //! set of shared model selectors is known.
-use crate::{
-    authoring::read_json,
-    output::{clip, read},
-};
-use crate::{
-    field_models::Models, output, package::Package, pe, resources::Resources, source::Source,
-};
-use anyhow::{Context, Result};
+use crate::output::{clip, read};
+use crate::prelude::*;
+use crate::{field_models::Models, resources::Resources};
 use resonance_content::{
     animation::Skeleton,
     field::{
         COLETTE_WINGS_RESOURCE,
         document::{self, Actor, Actors, Model, ModelBinding, ModelMappings},
     },
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 
 mod catalogue;
@@ -42,6 +33,6 @@ pub(crate) fn cook(
     pending: &mut BTreeSet<String>,
 ) -> Result<()> {
     legacy::actors(source, library, models, &mut fields, pending)?;
-    output::json(&library.join(document::MODELS), &models.mappings)?;
+    library.save(document::MODELS, &models.mappings)?;
     catalogue::cook(source, library, models, fields)
 }

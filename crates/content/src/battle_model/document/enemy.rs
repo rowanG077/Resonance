@@ -2,22 +2,17 @@
 use super::*;
 use crate::model_preview::ModelPreview;
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Definition {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
+    #[required]
     pub model: crate::model_preview::Key,
     pub secondary_body: Option<Secondary>,
     pub body_variant: Option<crate::AtlasChannel>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_models: Vec<AttachedModel>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachments: BTreeMap<u8, Model>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub weapon_variants: BTreeMap<u8, Variant>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trails: BTreeMap<u8, TrailDefinition>,
 }
 
@@ -52,22 +47,17 @@ pub fn capture(
     ensure!(!cancelled(), "enemy model preparation cancelled");
     let mut preview: ModelPreview = snapshot.capture_resource(&definition.model)?;
     let model_path = definition.model.entry_path();
+    let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
     for part in &mut preview.parts {
         // A failed preview mesh can be omitted. Once decoded, the declared
         // rig and its attachment nodes must agree with the actual model.
         let mesh = diagnostics.preload(&model_path, cancelled, || {
-            prepare_scene_mesh(snapshot, &model_path, &mut part.scene, cancelled)
+            loader.mesh(&model_path, &mut part.scene)
         })?;
         if mesh.is_none() {
             return Ok(None);
         }
-        capture_scene_assets(
-            snapshot,
-            &model_path,
-            &mut part.scene,
-            diagnostics,
-            cancelled,
-        )?;
+        loader.assets(&model_path, &mut part.scene)?;
     }
     preview.validate()?;
     let primary = &preview.parts[0].scene;
@@ -94,8 +84,9 @@ pub fn capture(
     }
     let model = |mut document: Model, snapshot: &mut Snapshot| -> Result<ModelPart> {
         ensure!(!cancelled(), "enemy model preparation cancelled");
+        let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
         for layer in &mut document.layers {
-            capture_scene(snapshot, path, &mut layer.scene, diagnostics, cancelled)?;
+            loader.scene(path, &mut layer.scene)?;
             layer.selected_clip()?;
         }
         let model = document

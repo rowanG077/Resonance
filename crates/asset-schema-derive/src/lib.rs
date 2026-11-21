@@ -351,10 +351,14 @@ mod asset;
 
 /// Declare one editable asset type for both Serde and the script schema.
 ///
-/// The argument list accepts extra derives alongside three wire policies.
-/// `strict` rejects unknown fields, `snake_case` names enum variants, and
-/// `omit_none` defaults missing Option fields and omits absent values.
-/// Field-specific Serde annotations take precedence over `omit_none`.
+/// Alongside extra derives, `strict` rejects unknown fields, `snake_case`
+/// names enum variants, and `kind` tags snake-case variants by kind.
+/// `omit_none` omits absent Option fields. `sparse(a, b)` omits empty or
+/// default values and supplies defaults on input. Bare `sparse` applies
+/// that rule to all named fields except `#[required]` and fields with explicit
+/// Serde annotations. For settings structs, `overrides` uses each field's
+/// value in the default struct for both missing input and output omission.
+/// Use `#[initial(value)]` to give an individual field a nonzero default.
 #[proc_macro_attribute]
 pub fn asset(attr: TokenStream, input: TokenStream) -> TokenStream {
     asset::expand(attr.into(), input.into())
@@ -387,6 +391,28 @@ mod known_id;
 #[proc_macro_derive(KnownId, attributes(resource, index_base, index_lookup))]
 pub fn known_id(input: TokenStream) -> TokenStream {
     known_id::expand(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+mod catalogue;
+
+/// Define anchored runs of game IDs with a shared resource naming rule.
+/// A star expands the base name once per ID with a four-digit suffix.
+/// Individual publication names can override the rule with `= "path"`.
+#[proc_macro]
+pub fn catalogue(input: TokenStream) -> TokenStream {
+    catalogue::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Publish per-field flag enums and the script visitor from shared declarations.
+#[proc_macro]
+pub fn scene_flags(input: TokenStream) -> TokenStream {
+    use syn::parse::Parser;
+    catalogue::scenes
+        .parse(input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

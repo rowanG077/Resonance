@@ -1,17 +1,20 @@
 //! Enemy choices, timing and contact rules read directly from the Steam tables.
 use super::*;
-use crate::battle_martial::Binding;
-use crate::{battle_callbacks, monsters::member, source::Source};
 use crate::{
+    battle_callbacks,
     battle_enemy_projectiles::{projectile, with_model_effect},
+    battle_martial::Binding,
     battle_party_native::{HitRules, damage_kind, hit_condition},
+    monsters::member,
 };
-use resonance_content::battle_action::{
-    ActionHit, AffinityNormalization, Condition, EnemyAction, EnemyActionVoices, EnemyApproach,
-    EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyPolicy, EnemyPredicate, EnemyRequirements,
-    EnemyStation, EnemyWalkOverride, WeaponDrop, WeaponSlot,
+use resonance_content::{
+    battle_action::{
+        ActionHit, AffinityNormalization, Condition, EnemyAction, EnemyActionVoices, EnemyApproach,
+        EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyPolicy, EnemyPredicate, EnemyRequirements,
+        EnemyStation, EnemyWalkOverride, WeaponDrop, WeaponSlot,
+    },
+    battle_enemy::{Physical, WeaponVisibility, document, rules::Execution},
 };
-use resonance_content::battle_enemy::{Physical, WeaponVisibility, document, rules::Execution};
 use symphonia_constants::FIRST_SPELL_ACTION;
 
 type Choice = [u8; 72];
@@ -22,9 +25,7 @@ pub(super) const ABYSSION: u32 = 0x406080;
 const SELES: u32 = 0x404270;
 const PLANTIX: u32 = 0x403f80;
 
-pub(super) fn engagement(
-    image: &pe::Image,
-) -> Result<resonance_content::battle_action::Engagement> {
+pub(super) fn engagement(image: &PeImage) -> Result<resonance_content::battle_action::Engagement> {
     let code = Callback(image);
     Ok(resonance_content::battle_action::Engagement {
         nearby: code.load(0x4342c5)?,
@@ -45,7 +46,7 @@ pub(super) struct Callbacks {
     pub update: u32,
 }
 
-pub(super) fn callbacks(image: &pe::Image, package: &[u8]) -> Result<Callbacks> {
+pub(super) fn callbacks(image: &PeImage, package: &[u8]) -> Result<Callbacks> {
     let code = Callback(image);
     let selector = byte(section(package, 12)?, 8)?;
     let table = code.word(0x484e42, &[0x8b, 0x14, 0x8d])?;
@@ -291,22 +292,6 @@ impl Timing {
     }
 }
 
-/// A stream can refer to an empty terminal slot in the native voice bank.
-/// Omit these events instead of inventing a silent asset.
-fn silent_voice(source: &Source, banks: &mut BTreeMap<u16, Vec<u8>>, stream: u16) -> Result<bool> {
-    if stream < 0x8000 {
-        return Ok(false);
-    }
-    let bank = (stream - 0x8000) / 256 + 1;
-    if bank < 10 {
-        return Ok(false);
-    }
-    if let std::collections::btree_map::Entry::Vacant(entry) = banks.entry(bank) {
-        entry.insert(source.require(&format!("{bank:02}e.abn"))?);
-    }
-    battle_voices::empty_terminal(&banks[&bank], bank, usize::from(stream & 255))
-}
-
 pub(super) struct Decoded {
     pub actions: EnemyActions<Execution, resonance_content::sound::Key, document::Key>,
     pub weapon_visibility: BTreeMap<u8, WeaponVisibility>,
@@ -346,7 +331,7 @@ fn physical_callbacks(
 /// follow the named arte. Each other row owns an editable track.
 pub(super) fn decode(
     data: &[u8],
-    common: &crate::package::Package<'_>,
+    common: &Package<'_>,
     enemy_id: u16,
     installation: &Source,
     bindings: &ActionBindings<'_>,
@@ -404,7 +389,7 @@ pub(super) fn decode(
         );
     }
     let modifiers = member(data, 0x1dc)?;
-    let mut banks = BTreeMap::new();
+    let mut banks = battle_voices::EnemyBanks::default();
     let rows = &mut decoded.actions.rows;
     for (index, row) in source.iter().enumerate() {
         let flags = word(row, 8)?;
@@ -462,21 +447,19 @@ pub(super) fn decode(
             timing.opening_hold,
             &bindings.keys,
         )?;
+        // Filter inaudible terminal selectors while consuming the command list.
         let mut events = Vec::with_capacity(raw_events.len() + poses.len());
+        let delay = u16::from(timing.delayed);
         for (at, mut event) in raw_events {
             match &mut event {
                 EnemyEvent::Sound(sound) => *sound = audio_effects::id(*sound)?,
                 EnemyEvent::Voice {
                     sound: Some(Sound::Stream(stream)),
                     ..
-                } => {
-                    if silent_voice(installation, &mut banks, *stream)? {
-                        continue;
-                    }
-                }
+                } if banks.silent(installation, *stream)? => continue,
                 _ => {}
             }
-            events.push((at.max(u16::from(timing.delayed)), event));
+            events.push((at.max(delay), event));
         }
         match &mut policy.behavior {
             Some(EnemyBehavior::ReplaceWeapon {
@@ -500,10 +483,7 @@ pub(super) fn decode(
             .checked_sub(u16::from(physical))
             .context("empty physical enemy arte duration")?;
         if row[34] != 0 {
-            events.push((
-                u16::from(timing.delayed),
-                EnemyEvent::Effect(row[34].into()),
-            ));
+            events.push((delay, EnemyEvent::Effect(row[34].into())));
         }
         for (at, event, _) in poses {
             let tick = if timing.partial {
@@ -531,9 +511,8 @@ pub(super) fn decode(
         let mut next_contact_at = 0;
         let mut contact_delay = 0;
         while signed(contact_source, cursor)? != -1 {
-            let contact = contact_source
-                .get(cursor..cursor + 32)
-                .context("truncated enemy contact")?;
+            let contact =
+                le::chunk::<32>(contact_source, cursor).context("truncated enemy contact")?;
             cursor += 32;
             let authored_at = u16::try_from(signed(contact, 0)?)?;
             let contact_at = authored_at.max(next_contact_at);
@@ -593,32 +572,26 @@ pub(super) fn decode(
             ensure!(start > 0 && start <= end, "invalid Seles effect interval");
             // The positive action clock is tested with a signed remainder mask.
             let step = u16::from(code.byte(mask, &[0x25])?) + 1;
-            events.extend(
-                (start.next_multiple_of(step)..=end)
-                    .step_by(usize::from(step))
-                    .map(|at| {
-                        (
-                            timing.elapsed(at) - 1,
-                            EnemyEvent::CarriedEffect {
-                                slot: WeaponSlot(0),
-                                bone: 0,
-                                member,
-                            },
-                        )
-                    }),
-            );
+            for at in (start.next_multiple_of(step)..=end).step_by(usize::from(step)) {
+                let event = EnemyEvent::CarriedEffect {
+                    slot: WeaponSlot(0),
+                    bone: 0,
+                    member,
+                };
+                events.push((timing.elapsed(at) - 1, event));
+            }
         }
         if callbacks.update == PLANTIX
             && index == usize::from(code.byte(0x403fdc, &[0x80, 0xbb, 0xc4, 0x17, 0, 0])?)
         {
             let offset = code.word(0x404108, &[0x8d, 0x81])? as usize;
-            let template = crate::le::chunk::<400>(templates, offset)
-                .context("missing ground eruption template")?;
+            let template =
+                le::chunk::<400>(templates, offset).context("missing ground eruption template")?;
             let mut hit = hit.decode(0, damage_kind(template[0x11])?, template[0x13])?;
             hit.sound = hit.sound.map(audio_effects::id).transpose()?;
             let member = code.byte(0x404129, &[0x80, 0xc2])?;
-            let first = with_model_effect(template, member, bindings.inputs, &name)?;
-            let second = with_model_effect(template, member + 1, bindings.inputs, &name)?;
+            let shot = |id| with_model_effect(template, id, bindings.inputs, &name);
+            let definitions = Box::new([shot(member)?, shot(member + 1)?]);
             let at = timing
                 .elapsed(code.age(0x403fe9, 0xbb)?)
                 .checked_sub(1)
@@ -627,7 +600,7 @@ pub(super) fn decode(
             events.push((
                 at,
                 EnemyEvent::GroundProjectiles {
-                    definitions: Box::new([first, second]),
+                    definitions,
                     hit,
                     retreat: code.double(0x4040a7, &[0xdc, 0x05])?,
                 },
@@ -723,7 +696,7 @@ pub(super) fn decode(
 // Read only the operands of the known Steam callback instructions. Reject
 // other encodings before interpreting an immediate as an offset or pointer.
 #[derive(Clone, Copy)]
-struct Callback<'a>(&'a pe::Image);
+struct Callback<'a>(&'a PeImage);
 
 impl<'a> Callback<'a> {
     fn operand(self, at: u32, opcode: &[u8], size: usize) -> Result<&'a [u8]> {
@@ -781,6 +754,13 @@ impl<'a> Callback<'a> {
         Ok((270. - self.load(at)?).rem_euclid(360.) - 180.)
     }
 
+    fn station(self, x: f32, z: f32, heading: u32) -> Result<EnemyStation> {
+        Ok(EnemyStation {
+            position: [x, 0., z],
+            heading: self.heading(heading)?,
+        })
+    }
+
     fn hp_percent(self, at: u32) -> Result<u8> {
         let value = self.byte(at, &[0x83, 0xf8])?;
         ensure!(value <= 100, "invalid enemy HP threshold at {at:#x}");
@@ -793,12 +773,10 @@ impl<'a> Callback<'a> {
     fn afflictions(self, table: u32, roll: u32) -> Result<Vec<Condition>> {
         let count = self.word(roll, &[0xb9])?;
         ensure!((1..=4).contains(&count), "invalid affliction group size");
-        (0..count)
-            .map(|index| {
-                let store = self.operand(table + index * 12, &[0xc7, 0x44, 0x24], 5)?;
-                hit_condition(word(store, 1)?)
-            })
-            .collect()
+        read_table(0..count, |index| {
+            let store = self.operand(table + index * 12, &[0xc7, 0x44, 0x24], 5)?;
+            hit_condition(word(store, 1)?)
+        })
     }
 
     // Copied motions use byte offsets into a table of 76-byte rows.
@@ -920,7 +898,7 @@ fn decision(
             } else if u32::from(id) == code.word(0x40327a, &[0xb9])? {
                 &[0x403290, 0x4032b8, 0x4032e2, 0x40330c, 0x403336]
             } else {
-                anyhow::bail!("unknown guardian model-parts owner");
+                bail!("unknown guardian model-parts owner");
             };
             let wing_scale = code.load(0x403116)?;
             let mut bone_scales = Vec::new();
@@ -1017,9 +995,9 @@ fn behavior(
                 let table = code.word(0x4021d0, &[0x8b, 0x04, 0xb5])?;
                 let count = usize::from(code.byte(0x4021fc, &[0x83, 0xfe])?);
                 let bones = code.0.slice(table, count * 4)?;
-                let revealed_bones = (0..count)
-                    .map(|i| Ok(code.0.text(word(bones, i * 4)?)?.to_owned()))
-                    .collect::<Result<_>>()?;
+                let revealed_bones = read_table(0..count, |i| {
+                    Ok(code.0.text(word(bones, i * 4)?)?.to_owned())
+                })?;
                 EnemyBehavior::Transformation {
                     reveal_hp_percent: code.hp_percent(0x4022f4)?,
                     reveal_armor: Some(code.byte(0x402360, &[0xc6, 0x81, 0x27, 1, 0, 0])?),
@@ -1050,10 +1028,7 @@ fn behavior(
                         pushing: removed.push_immovable,
                         unison: removed.immune_to_unison,
                     },
-                    initial_station: EnemyStation {
-                        position: [code.load(0x403fb0)?, 0., 0.],
-                        heading: code.heading(0x403fca)?,
-                    },
+                    initial_station: code.station(code.load(0x403fb0)?, 0., 0x403fca)?,
                     initial_actions,
                     final_actions,
                 }
@@ -1066,18 +1041,9 @@ fn behavior(
                 rearm_ticks: code.word(0x402b4c, &[0xbe])?,
                 change_at: code.age(0x402bb8, 0xb9)?,
                 stations: [
-                    EnemyStation {
-                        position: [code.load(0x402b35)?, 0., 0.],
-                        heading: code.heading(0x402b7e)?,
-                    },
-                    EnemyStation {
-                        position: [side, 0., code.load(0x402b64)?],
-                        heading: code.heading(0x402b87)?,
-                    },
-                    EnemyStation {
-                        position: [side, 0., code.load(0x402b75)?],
-                        heading: code.heading(0x402b93)?,
-                    },
+                    code.station(code.load(0x402b35)?, 0., 0x402b7e)?,
+                    code.station(side, code.load(0x402b64)?, 0x402b87)?,
+                    code.station(side, code.load(0x402b75)?, 0x402b93)?,
                 ],
             }
         }
@@ -1094,7 +1060,7 @@ fn behavior(
                 let model = match code.0.slice(at + 2, 2)? {
                     [0xb0, model] => *model,
                     [0x32, 0xc0] => 0, // Implicit model zero.
-                    _ => anyhow::bail!("unknown weapon selection at {at:#x}"),
+                    _ => bail!("unknown weapon selection at {at:#x}"),
                 };
                 Ok((model, slot))
             };

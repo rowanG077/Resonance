@@ -1,18 +1,10 @@
 //! Restore the wings' second UV set and multiply stage. Where only texture
 //! resolution or coverage changed, keep the Steam rig and replace individual pages.
 use super::sprites;
-use crate::{
-    authoring::read_json, battle_effect_media, compression, dol, native_archive, output, world_gpl,
-    world_motion,
-};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    battle_effect::document::Definition, battle_enemy::document as enemy, resources::NativeBindings,
-};
-use std::{
-    io::{Read, Seek, SeekFrom},
-    path::Path,
-};
+use crate::prelude::*;
+use crate::{battle_effect_media, compression, native_archive, world_gpl, world_motion};
+use resonance_content::{battle_effect::document::Definition, battle_enemy::document as enemy};
+use std::io::{Read, Seek, SeekFrom};
 use symphonia_constants::MonsterId;
 
 const WINGS: &[MonsterId] = &[
@@ -51,19 +43,19 @@ pub(super) fn install(
     let directory = native_archive::member(&usual, 10, dol::u32(&usual, 0)? as usize)?
         .context("missing enemy directory")?;
     let mut archive = source.file("BTL/BTLenemy.dat")?;
-    let enemies: NativeBindings<enemy::Entry> = read_json(assets, enemy::MAPPINGS)?;
+    let enemies: NativeBindings<enemy::Entry> = assets.load(enemy::MAPPINGS)?;
     let mut count = sprites::resident(assets, output, &usual)?;
     let ids = WINGS
         .iter()
         .chain(TEXTURES)
         .chain(sprites::ENEMIES.iter().map(|(id, _)| id))
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     for id in ids {
         let key = enemies.target(id.raw().into())?;
-        let mut entry: enemy::Entry = read_json(assets, &key.entry_path())?;
+        let mut entry: enemy::Entry = assets.entry(key)?;
         let effects = entry.effects.as_ref().context("missing enemy effects")?;
         let path = effects.entry_path();
-        let mut bank: Definition = read_json(assets, &path)?;
+        let mut bank: Definition = assets.load(&path)?;
         let slot = usize::from(id.raw()) * 4;
         let start = dol::u32(directory, slot)?;
         let end = dol::u32(directory, slot + 4)?;
@@ -121,15 +113,15 @@ pub(super) fn install(
                 crate::augment::wings::accessory(output, &stem, body, &mut layer.scene)?;
                 count += 1;
             }
-            output::resource(output, key, &entry)?;
+            output.publish(key, &entry)?;
         }
-        let wing = art.models.get_mut(&0).context("missing enemy wing model")?;
+        let wing = lookup!(mut art.models[&0] => "missing enemy wing model")?;
         let body = member(&package, 0x180)?;
         let stem = format!("{}/models/wings", effects.as_str());
         let mut files = Vec::new();
         let (glb, mut scene) = battle_effect_media::static_model(body, &stem, &[], &mut files)?;
         output::write_files(output, files)?;
-        output::write(&output.join(&scene.mesh), &glb)?;
+        output.save_bytes(&scene.mesh, &glb)?;
         let bindings = world_gpl::animation_bindings(body)?;
         let primary = wing.layers.first().context("missing wing layer")?;
         for clip in &primary.scene.clips {
@@ -143,7 +135,7 @@ pub(super) fn install(
             };
             let motion = world_motion::encode_bound(member(&package, field)?, &glb, &bindings)?;
             let path = format!("{stem}-{slot}.glb");
-            output::write(&output.join(&path), &motion)?;
+            output.save_bytes(&path, &motion)?;
             scene.clips.push(output::clip(path, slot, None));
         }
         *wing = battle_effect_media::effect_model([scene]);

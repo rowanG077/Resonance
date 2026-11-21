@@ -25,10 +25,7 @@ impl Callback<'_> {
             ));
         }
         // Zelos's voice load is followed by two alternate enemy branches.
-        let line = Some(pe::word(
-            self.code,
-            call - if member == 151 { 45 } else { 4 },
-        )?);
+        let line = Some(word(self.code, call - if member == 151 { 45 } else { 4 })?);
         let Some(id) = enemy.filter(|_| matches!(member, 148 | 151)) else {
             return Ok((age, u8::from(member == 148), line));
         };
@@ -37,8 +34,8 @@ impl Callback<'_> {
             .windows(7)
             .position(|w| w == [0x0f, 0xb7, 0x86, 0xf0, 0x17, 0, 0])
             .context("missing enemy portrait selector")?;
-        let first = pe::word(self.initializer, test + 8)?;
-        let second = pe::word(self.initializer, test + 18)?;
+        let first = word(self.initializer, test + 8)?;
+        let second = word(self.initializer, test + 18)?;
         let id = u32::from(id);
         if member == 148 {
             return Ok((age, u8::from(id == first || id == second), line));
@@ -50,12 +47,12 @@ impl Callback<'_> {
         } else {
             2
         };
-        let line = if id == pe::word(self.code, call - 31)? {
+        let line = if id == word(self.code, call - 31)? {
             None
-        } else if id == pe::word(self.code, call - 21)? {
-            Some(pe::word(self.code, call - 16)?)
+        } else if id == word(self.code, call - 21)? {
+            Some(word(self.code, call - 16)?)
         } else {
-            Some(pe::word(self.code, call - 6)?)
+            Some(word(self.code, call - 6)?)
         };
         Ok((age, picture, line))
     }
@@ -73,7 +70,7 @@ fn effect(code: &[u8], call: usize) -> Result<u16> {
 
 pub(super) fn attach(
     source: &Source,
-    image: &pe::Image,
+    image: &PeImage,
     member: u16,
     bytes: &[u8],
     attack: &mut Attack,
@@ -81,7 +78,7 @@ pub(super) fn attach(
     let script = Callback::read(image, member)?;
     let package = skill_package(source, image, member)?;
     let projectiles = scene_member(&package, 0x18c)?.context("missing finisher projectiles")?;
-    let rules = crate::le::section(bytes, 0, "missing finisher hits")?;
+    let rules = le::section(bytes, 0, "missing finisher hits")?;
     for launch in script.launches()? {
         let row = crate::le::chunk::<400>(projectiles, launch.offset)
             .context("missing finisher projectile")?;
@@ -119,11 +116,7 @@ pub(super) fn attach(
 }
 
 impl Callback<'_> {
-    fn initialize(
-        &self,
-        image: &pe::Image,
-        attack: &mut Attack,
-    ) -> Result<Vec<(u16, Presentation)>> {
+    fn initialize(&self, image: &PeImage, attack: &mut Attack) -> Result<Vec<(u16, Presentation)>> {
         let init = self.initializer;
         let start = self.address - init.len() as u32;
         let initial_call = |target| {
@@ -143,15 +136,15 @@ impl Callback<'_> {
             .context("missing stage color")?
             + 6;
         let bounds = resonance_content::battle_scene::CameraBounds {
-            minimum_distance: image.float(pe::word(tint, 0x71)?)?,
-            minimum_elevation: image.float(pe::word(tint, 0x5d)?)?,
+            minimum_distance: image.float(word(tint, 0x71)?)?,
+            minimum_elevation: image.float(word(tint, 0x5d)?)?,
         };
-        let party_protection = pe::word(init, initial_call(0x463310)? - 6)?.try_into()?;
+        let party_protection = word(init, initial_call(0x463310)? - 6)?.try_into()?;
         attack.chain_at = None;
         attack.events.extend([
             (
                 0,
-                Event::TransitionProtection(pe::word(tint, 0xbd)?.try_into()?),
+                Event::TransitionProtection(word(tint, 0xbd)?.try_into()?),
             ),
             (0, Event::ActionScene { party_protection }),
         ]);
@@ -160,14 +153,14 @@ impl Callback<'_> {
                 0,
                 Presentation::StageTint {
                     color: [tint[red], tint[red + 16], tint[red + 32]],
-                    duration: pe::word(tint, 1)?.try_into()?,
+                    duration: word(tint, 1)?.try_into()?,
                 },
             ),
             (
                 0,
                 Presentation::Camera {
                     bounds,
-                    duration: pe::word(tint, 0x7d)?.try_into()?,
+                    duration: word(tint, 0x7d)?.try_into()?,
                 },
             ),
         ];
@@ -203,7 +196,7 @@ impl Callback<'_> {
 
     fn weapons(
         &self,
-        image: &pe::Image,
+        image: &PeImage,
         track: &mut Vec<(u16, Presentation)>,
         events: &mut Vec<(u16, Event)>,
     ) -> Result<()> {
@@ -226,7 +219,7 @@ impl Callback<'_> {
                 // the bone. Both swords get an effect on the restoration frame.
                 let sound = positional_sound(image.slice(0x40cd17, 13)?)?;
                 for call in swords {
-                    let bone = image.text(pe::word(code, call - 4)?)?.to_ascii_lowercase();
+                    let bone = image.text(word(code, call - 4)?)?.to_ascii_lowercase();
                     let at = self.age(call)?;
                     events.push((at, sound.clone()));
                     track.push((
@@ -260,7 +253,7 @@ impl Callback<'_> {
 
     fn cutins(
         &self,
-        image: &pe::Image,
+        image: &PeImage,
         track: &mut Vec<(u16, Presentation)>,
         events: &mut Vec<(u16, Event)>,
     ) -> Result<()> {
@@ -304,7 +297,7 @@ impl Callback<'_> {
                     image: 1,
                     costume_images: Default::default(),
                     duration: u16::from(image.byte(0x451583)?) + 2,
-                    hold_ticks: pe::word(code, call - 4)?.try_into()?,
+                    hold_ticks: word(code, call - 4)?.try_into()?,
                 },
             ));
         }

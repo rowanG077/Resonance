@@ -1,7 +1,7 @@
 //! Compile source UV states into an ordinary image, checking shared texels.
 //! The resulting declaration still uses the shared UV frames, birth ranges,
 //! palette sets and GameCube geometry. There is no runtime atlas remapper.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::battle_effect::{
     BirthField, EffectOperation, ParticleBirth, ParticleTemplate, UvAnimation, UvChange, UvFrame,
     ValueRange,
@@ -9,7 +9,6 @@ use resonance_content::battle_effect::{
     document::Definition,
     visual::{ParticleShape, ParticleVisual, UvLayout},
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 mod pixels;
 pub(crate) type Rect = [i16; 4];
@@ -35,9 +34,7 @@ pub(crate) fn plans(bank: &mut Definition) -> Result<BTreeMap<u8, Vec<Plan>>> {
             particle, birth, ..
         } = &mut event.operation
         {
-            births
-                .get_mut(usize::from(*particle))
-                .context("missing sprite declaration")?
+            lookup!(mut births[usize::from(*particle)] => "missing sprite declaration")?
                 .push(birth.as_mut());
         }
     }
@@ -83,9 +80,9 @@ impl Plan {
                             .any(|sum| matches!(sum.field, BirthField::Uv(_)))),
                 "scroll origin depends on sprite birth"
             );
-            let values = (0..4)
-                .map(|axis| birth_choices(birth, axis, template.state.uv[axis]))
-                .collect::<Result<Vec<_>>>()?;
+            let values = read_rows(0..4, |axis| {
+                birth_choices(birth, axis, template.state.uv[axis])
+            })?;
             ensure!(
                 values
                     .iter()
@@ -417,7 +414,7 @@ fn panels(shape: &ParticleShape, rect: Rect, count: u8) -> Result<Vec<[i32; 4]>>
         | ParticleShape::Hemisphere { .. }
         | ParticleShape::TriangleBand
         | ParticleShape::SquareBand => return Ok(vec![rect]),
-        _ => anyhow::bail!("sprite geometry needs frame normalization"),
+        _ => bail!("sprite geometry needs frame normalization"),
     };
     (0..u16::from(segments))
         .map(|index| {

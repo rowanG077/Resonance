@@ -1,13 +1,10 @@
 //! Named Steam movies with the original MPEG-1 video and separate FLAC tracks.
-use crate::output;
-use crate::{audio_streams, dialogue, pe, source::Source};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{font::BitmapFont, movie, resources::NativeBindings};
+use crate::prelude::*;
+use crate::{audio_streams, dialogue};
+use resonance_content::{font::BitmapFont, movie};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Write},
-    path::Path,
 };
 
 /// Only the story selectors have subtitles. Their gallery counterparts
@@ -21,10 +18,10 @@ pub(crate) fn localized(
     font: &BitmapFont,
 ) -> Result<()> {
     for id in CAPTIONED {
-        let key: movie::Key = crate::authoring::native_key(english, movie::BINDINGS, id)?;
-        let mut movie: movie::Definition = crate::authoring::read_json(english, &key.entry_path())?;
+        let key: movie::Key = authoring::native_key(english, movie::BINDINGS, id)?;
+        let mut movie: movie::Definition = english.entry(&key)?;
         movie.subtitles = Some(dialogue::subtitles(source, font, id)?);
-        output::resource(stage, &key, &movie)?;
+        stage.publish(&key, &movie)?;
     }
     Ok(())
 }
@@ -35,14 +32,8 @@ pub(crate) fn cook(source: &Source, library: &Path, font: &BitmapFont) -> Result
     let mut recordings = BTreeSet::new();
     let mut published = BTreeSet::new();
     let mut mappings = BTreeMap::new();
-    for (id, row) in image
-        .slice(0x8b4780, 26 * 4)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-    {
-        let path = image.text(pe::word(row, 0)?)?;
+    for (id, row) in image.rows::<4>(0x8b4780, 26)?.iter().enumerate() {
+        let path = image.text(word(row, 0)?)?;
         let filename = path
             .strip_prefix("/MOVIE/")
             .context("movie outside native directory")?;
@@ -71,8 +62,7 @@ pub(crate) fn cook(source: &Source, library: &Path, font: &BitmapFont) -> Result
                 .contains(&id)
                 .then(|| dialogue::subtitles(source, font, id))
                 .transpose()?;
-            output::resource(
-                library,
+            library.publish(
                 &key,
                 &movie::Definition {
                     file,
@@ -84,10 +74,7 @@ pub(crate) fn cook(source: &Source, library: &Path, font: &BitmapFont) -> Result
         mappings.insert(id, key);
     }
     ensure!(!mappings.is_empty(), "no installed movies found");
-    output::json(
-        &library.join(movie::BINDINGS),
-        &NativeBindings::new(mappings)?,
-    )
+    library.save(movie::BINDINGS, &NativeBindings::new(mappings)?)
 }
 
 fn name(source: &str) -> Result<&'static str> {
@@ -105,7 +92,7 @@ fn name(source: &str) -> Result<&'static str> {
         "TOS_GC_S10_720P.USM" => "derris-kharlan-revealed",
         "TOS_PS2_AS01_720P.USM" => "colette-angel-transformation",
         "TOS_PS2_AS02_720P.USM" => "rheairds-first-flight",
-        other => anyhow::bail!("unnamed movie {other}"),
+        other => bail!("unnamed movie {other}"),
     })
 }
 
@@ -180,7 +167,7 @@ fn split(mut input: impl BufRead, mut video: impl Write) -> Result<Tracks> {
                 let track = match header[12] {
                     0 => &mut tracks.audio,
                     1 => &mut tracks.japanese,
-                    channel => anyhow::bail!("unknown USM soundtrack {channel}"),
+                    channel => bail!("unknown USM soundtrack {channel}"),
                 };
                 ensure!(
                     track.len() + payload.len() <= 64 * 1024 * 1024,

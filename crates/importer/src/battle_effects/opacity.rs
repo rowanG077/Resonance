@@ -1,5 +1,5 @@
 //! Scene sampling consumes an explicit opacity binding in the shared format.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::battle_effect::{
     declaration::Declaration, document::Definition, visual::ParticleTexture,
 };
@@ -13,7 +13,7 @@ pub(crate) fn bind(bank: &mut Definition) -> Result<()> {
             continue;
         }
         let ParticleTexture::Atlas { slot, dual, .. } = &mut visual.texture else {
-            anyhow::bail!("scene sampler has no opacity atlas");
+            bail!("scene sampler has no opacity atlas");
         };
         let textures = bank
             .artwork

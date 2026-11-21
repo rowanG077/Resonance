@@ -1,11 +1,10 @@
 //! The executable's four costume-owned cosmetic weapon substitutions.
-use crate::pe;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::battle_model::document::{EquipmentKey, WeaponProp};
-use std::{collections::BTreeMap, num::NonZeroU16};
+use std::num::NonZeroU16;
 
 pub(super) fn read(
-    image: &pe::Image,
+    image: &PeImage,
     equipment: &BTreeMap<u32, Option<EquipmentKey>>,
 ) -> Result<BTreeMap<(u8, u8), WeaponProp>> {
     // The same clear-count byte is incremented and capped at 100 by the
@@ -27,23 +26,16 @@ pub(super) fn read(
                 && row[9..12] == [0x75, 5, 0xb9],
             "costume prop selector changed"
         );
-        ensure!(
-            rules
-                .insert(
-                    (row[2], row[8]),
-                    WeaponProp {
-                        equipment: equipment
-                            .get(&pe::word(row, 12)?)
-                            .and_then(Option::as_ref)
-                            .context("costume prop has no equipment model")?
-                            .clone(),
-                        minimum_game_clears: 1,
-                        one_in: NonZeroU16::new(16).unwrap(),
-                    }
-                )
-                .is_none(),
-            "duplicate costume prop"
-        );
+        let prop = WeaponProp {
+            equipment: equipment
+                .get(&word(row, 12)?)
+                .and_then(Option::as_ref)
+                .context("costume prop has no equipment model")?
+                .clone(),
+            minimum_game_clears: 1,
+            one_in: NonZeroU16::new(16).unwrap(),
+        };
+        declare!(rules, (row[2], row[8]) => prop, "duplicate costume prop");
     }
     Ok(rules)
 }

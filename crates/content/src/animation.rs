@@ -68,6 +68,13 @@ impl TransformChannels {
         self.0 & 1 != 0
     }
 
+    fn rotation(self) -> bool {
+        self.0 & 4 != 0
+    }
+    fn translation(self) -> bool {
+        self.0 & 8 != 0
+    }
+
     pub fn any(self) -> bool {
         self.0 != 0
     }
@@ -101,7 +108,60 @@ pub struct Pose {
     pub global: Vec<Matrix>,
 }
 
+// Walk a forest once in parent-first order, even when node IDs are unsorted.
+// Check each starting node in file order before inspecting its ancestors.
+// The reusable path avoids recursion on deep editor hierarchies.
+fn walk_forest(
+    count: usize,
+    cycle: &str,
+    parent: impl Fn(usize) -> Option<usize>,
+    check: impl Fn(usize) -> Result<()>,
+    mut visit: impl FnMut(usize, Option<usize>),
+) -> Result<()> {
+    let mut state = vec![0_u8; count];
+    let mut path = Vec::new();
+    for start in 0..count {
+        check(start)?;
+        let mut cursor = Some(start);
+        while let Some(node) = cursor {
+            let mark = state.get_mut(node).context("invalid bone parent")?;
+            if *mark == 2 {
+                break;
+            }
+            ensure!(*mark == 0, "{cycle}");
+            *mark = 1;
+            path.push(node);
+            cursor = parent(node);
+        }
+        while let Some(node) = path.pop() {
+            visit(node, parent(node));
+            state[node] = 2;
+        }
+    }
+    Ok(())
+}
+
+impl Bone {
+    fn local_matrix(&self, local: Matrix) -> Matrix {
+        self.parent_transform.map_or(local, |m| multiply(m, local))
+    }
+}
+
 impl Skeleton {
+    fn walk(
+        &self,
+        check: impl Fn(usize) -> Result<()>,
+        visit: impl FnMut(usize, Option<usize>),
+    ) -> Result<()> {
+        walk_forest(
+            self.bones.len(),
+            "cyclic bone hierarchy",
+            |i| self.bones[i].parent.map(usize::from),
+            check,
+            visit,
+        )
+    }
+
     pub fn single(name: impl Into<String>) -> Self {
         Self {
             bones: vec![Bone {
@@ -119,31 +179,21 @@ impl Skeleton {
             !self.bones.is_empty() && self.bones.len() <= u16::MAX as usize,
             "invalid bone count"
         );
-        for (index, bone) in self.bones.iter().enumerate() {
-            ensure!(!bone.name.is_empty(), "empty name for bone {index}");
-            bone.bind.validate()?;
-            if let Some(matrix) = bone.parent_transform {
-                ensure!(
-                    matrix.iter().flatten().all(|value| value.is_finite()),
-                    "invalid parent transform for bone {index}"
-                );
-            }
-            let mut cursor = bone.parent;
-            let mut depth = 0;
-            while let Some(parent) = cursor {
-                ensure!(
-                    usize::from(parent) != index && depth < self.bones.len(),
-                    "cyclic bone hierarchy"
-                );
-                cursor = self
-                    .bones
-                    .get(usize::from(parent))
-                    .context("invalid bone parent")?
-                    .parent;
-                depth += 1;
-            }
-        }
-        Ok(())
+        self.walk(
+            |index| {
+                let bone = &self.bones[index];
+                ensure!(!bone.name.is_empty(), "empty name for bone {index}");
+                bone.bind.validate()?;
+                if let Some(matrix) = bone.parent_transform {
+                    ensure!(
+                        matrix.iter().flatten().all(|value| value.is_finite()),
+                        "invalid parent transform for bone {index}"
+                    );
+                }
+                Ok(())
+            },
+            |_, _| {},
+        )
     }
 
     pub fn bone(&self, name: &str) -> Option<u16> {
@@ -158,10 +208,7 @@ impl Skeleton {
     }
 
     pub fn sample(&self, motion: &Motion, frame: f32) -> Result<Pose> {
-        ensure!(
-            frame.is_finite() && frame >= 0. && frame <= motion.duration_frames,
-            "motion frame outside clip"
-        );
+        motion.check_frame(frame)?;
         let mut local = self.bones.iter().map(|bone| bone.bind).collect::<Vec<_>>();
         for track in &motion.tracks {
             let bind = local
@@ -207,57 +254,44 @@ impl Skeleton {
         adjust: &impl Fn(u16, &Bone, pose::LocalPose) -> pose::LocalPose,
     ) -> Result<Matrix> {
         for &(motion, frame) in layers {
-            ensure!(
-                frame.is_finite() && frame >= 0. && frame <= motion.duration_frames,
-                "motion frame outside clip"
-            );
+            motion.check_frame(frame)?;
         }
-        self.sampled_global(layers, bone, 0, compose_channels, adjust)
-    }
-
-    fn sampled_global(
-        &self,
-        layers: &[(&Motion, f32)],
-        index: u16,
-        depth: usize,
-        compose_channels: bool,
-        adjust: &impl Fn(u16, &Bone, pose::LocalPose) -> pose::LocalPose,
-    ) -> Result<Matrix> {
-        ensure!(depth < self.bones.len(), "cyclic attachment hierarchy");
-        let bone = self
-            .bones
-            .get(usize::from(index))
-            .context("missing attachment bone")?;
-        let mut tracks = layers.iter().filter_map(|&(motion, frame)| {
-            motion
-                .tracks
-                .iter()
-                .find(|track| track.bone == index)
-                .map(|track| (track, frame))
-        });
-        let mut local = pose::LocalPose::Trs(bone.bind);
-        if compose_channels {
-            for (track, frame) in tracks {
-                let bind = match local {
-                    pose::LocalPose::Trs(previous) => previous,
-                    pose::LocalPose::Affine(_) => bone.bind,
-                };
-                local = pose::sample_bone(bind, Some(track), frame)?.value();
+        // Evaluate adjustments from the requested joint upwards, then compose
+        // parent first to retain the authored floating-point multiplication order.
+        let mut path = Vec::new();
+        let mut cursor = Some(bone);
+        while let Some(index) = cursor {
+            ensure!(path.len() < self.bones.len(), "cyclic attachment hierarchy");
+            let bone = self
+                .bones
+                .get(usize::from(index))
+                .context("missing attachment bone")?;
+            let mut tracks = layers.iter().filter_map(|&(motion, frame)| {
+                motion
+                    .tracks
+                    .iter()
+                    .find(|track| track.bone == index)
+                    .map(|track| (track, frame))
+            });
+            let mut local = pose::LocalPose::Trs(bone.bind);
+            if compose_channels {
+                for (track, frame) in tracks {
+                    let bind = match local {
+                        pose::LocalPose::Trs(previous) => previous,
+                        pose::LocalPose::Affine(_) => bone.bind,
+                    };
+                    local = pose::sample_bone(bind, Some(track), frame)?.value();
+                }
+            } else if let Some((track, frame)) = tracks.next_back() {
+                local = pose::sample_bone(bone.bind, Some(track), frame)?.value();
             }
-        } else if let Some((track, frame)) = tracks.next_back() {
-            local = pose::sample_bone(bone.bind, Some(track), frame)?.value();
+            path.push(bone.local_matrix(adjust(index, bone, local).matrix()));
+            cursor = bone.parent;
         }
-        let local = pose::BonePose::complete(adjust(index, bone, local)).matrix();
-        let local = bone
-            .parent_transform
-            .map_or(local, |parent| multiply(parent, local));
-        match bone.parent {
-            Some(parent) => Ok(multiply(
-                self.sampled_global(layers, parent, depth + 1, compose_channels, adjust)?,
-                local,
-            )),
-            None => Ok(local),
-        }
+        path.into_iter()
+            .rev()
+            .reduce(multiply)
+            .context("missing attachment bone")
     }
 
     /// Blend local transforms, then compose the hierarchy. The combat clock
@@ -280,17 +314,14 @@ impl Skeleton {
     }
 
     pub fn pose(&self, local: Vec<Transform>) -> Result<Pose> {
-        let matrices = local
-            .iter()
-            .map(|transform| transform.matrix())
-            .collect::<Vec<_>>();
-        self.pose_with_matrices(local, &matrices)
+        let global = self.compose(local.iter().map(|t| t.matrix()))?;
+        Ok(Pose { local, global })
     }
 
     /// Explicit local matrices retain model-controller products that contain shear.
     pub fn pose_with_matrices(&self, local: Vec<Transform>, matrices: &[Matrix]) -> Result<Pose> {
         ensure!(
-            local.len() == self.bones.len() && matrices.len() == local.len(),
+            local.len() == matrices.len(),
             "pose bone count differs from skeleton"
         );
         Ok(Pose {
@@ -300,41 +331,23 @@ impl Skeleton {
     }
 
     pub fn global_matrices(&self, matrices: &[Matrix]) -> Result<Vec<Matrix>> {
-        ensure!(
-            matrices.len() == self.bones.len(),
-            "pose bone count differs from skeleton"
-        );
-        let mut global = vec![None; matrices.len()];
-        for index in 0..matrices.len() {
-            self.compose(index, matrices, &mut global, 0)?;
-        }
-        Ok(global.into_iter().map(Option::unwrap).collect())
+        self.compose(matrices.iter().copied())
     }
 
-    fn compose(
-        &self,
-        index: usize,
-        local: &[Matrix],
-        global: &mut [Option<Matrix>],
-        depth: usize,
-    ) -> Result<Matrix> {
-        ensure!(depth < self.bones.len(), "cyclic bone hierarchy");
-        if let Some(matrix) = *global.get(index).context("invalid bone parent")? {
-            return Ok(matrix);
-        }
-        let matrix = self.bones[index]
-            .parent_transform
-            .map_or(local[index], |parent| multiply(parent, local[index]));
-        let matrix = if let Some(parent) = self.bones[index].parent {
-            multiply(
-                self.compose(usize::from(parent), local, global, depth + 1)?,
-                matrix,
-            )
-        } else {
-            matrix
-        };
-        global[index] = Some(matrix);
-        Ok(matrix)
+    fn compose(&self, local: impl ExactSizeIterator<Item = Matrix>) -> Result<Vec<Matrix>> {
+        ensure!(
+            local.len() == self.bones.len(),
+            "pose bone count differs from skeleton"
+        );
+        let mut global: Vec<_> = local.collect();
+        self.walk(
+            |_| Ok(()),
+            |i, parent| {
+                let local = self.bones[i].local_matrix(global[i]);
+                global[i] = parent.map_or(local, |p| multiply(global[p], local));
+            },
+        )?;
+        Ok(global)
     }
 }
 
@@ -389,35 +402,29 @@ impl Transform {
         Ok(())
     }
 
+    fn represents(self, matrix: Matrix) -> bool {
+        self.matrix()
+            .into_iter()
+            .flatten()
+            .zip(matrix.into_iter().flatten())
+            .all(|(value, original)| (value - original).abs() <= 0.0001 * (1. + original.abs()))
+    }
+
     pub fn matrix(self) -> Matrix {
-        let [x, y, z, w] = normalize(self.rotation);
-        let [sx, sy, sz] = self.scale;
-        [
-            [
-                (1. - 2. * (y * y + z * z)) * sx,
-                2. * (x * y + z * w) * sx,
-                2. * (x * z - y * w) * sx,
-                0.,
-            ],
-            [
-                2. * (x * y - z * w) * sy,
-                (1. - 2. * (x * x + z * z)) * sy,
-                2. * (y * z + x * w) * sy,
-                0.,
-            ],
-            [
-                2. * (x * z + y * w) * sz,
-                2. * (y * z - x * w) * sz,
-                (1. - 2. * (x * x + y * y)) * sz,
-                0.,
-            ],
-            [
-                self.translation[0],
-                self.translation[1],
-                self.translation[2],
-                1.,
-            ],
-        ]
+        // Cyclic coordinate order keeps the quaternion expansion and multiplication
+        // order identical for all three scaled basis columns.
+        let q = normalize(self.rotation);
+        let mut matrix = [[0.; 4]; 4];
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            let scale = self.scale[i];
+            matrix[i][i] = (1. - 2. * (q[j] * q[j] + q[k] * q[k])) * scale;
+            matrix[i][j] = 2. * (q[i] * q[j] + q[k] * q[3]) * scale;
+            matrix[i][k] = 2. * (q[i] * q[k] - q[j] * q[3]) * scale;
+        }
+        matrix[3][..3].copy_from_slice(&self.translation);
+        matrix[3][3] = 1.;
+        matrix
     }
 }
 

@@ -1,10 +1,9 @@
 //! The overworld entry point references the final owners and their native audio IDs.
-use anyhow::Result;
+use crate::prelude::*;
 use resonance_content::{
     field_audio::document as audio,
     overworld::{CinematicAudio, document as world},
 };
-use std::{collections::BTreeSet, path::Path};
 use symphonia_constants::MusicId;
 
 /// Merge scenario, travel and cinematic audio in the same named world entry.
@@ -13,7 +12,7 @@ pub fn publish(
     mut music: BTreeSet<u32>,
     mut effects: BTreeSet<u32>,
     mut voices: BTreeSet<u32>,
-    scenes: &std::collections::BTreeMap<u16, crate::world_cinematics::SceneRule>,
+    scenes: &BTreeMap<u16, crate::world_cinematics::SceneRule>,
     sky_fog_colors: [[u8; 3]; 2],
 ) -> Result<()> {
     music.extend(
@@ -38,11 +37,11 @@ pub fn publish(
     let definition = world::Definition {
         script: "world/scenario.sym".into(),
         audio: audio::Definition {
-            music: crate::authoring::native_keys(library, audio::MUSIC, music)?,
-            effects: crate::authoring::native_keys(library, audio::EFFECTS, effects)?,
+            music: authoring::native_keys(library, audio::MUSIC, music)?,
+            effects: authoring::native_keys(library, audio::EFFECTS, effects)?,
             speech: (!voices.is_empty())
                 .then_some(audio::Speech {
-                    ids: crate::authoring::native_keys(library, audio::SPEECH, voices)?,
+                    ids: authoring::native_keys(library, audio::SPEECH, voices)?,
                     sample_rate: None,
                 })
                 .into_iter()
@@ -71,5 +70,5 @@ pub fn publish(
         sky_fog_colors,
     };
     definition.validate()?;
-    crate::output::json(&library.join(world::PATH), &definition)
+    library.save(world::PATH, &definition)
 }

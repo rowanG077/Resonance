@@ -1,13 +1,9 @@
 //! Symbols follow the same selectors as the cooked bindings. The bytecode keeps
 //! its native operands, including the owner byte of packed title IDs.
+use crate::prelude::*;
 use crate::{audio_effects, figurines, techniques, titles};
-use anyhow::{Context, Result};
 use resonance_script_content::EnumMembers;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::LazyLock,
-};
+use std::sync::LazyLock;
 use symphonia_constants::{
     EffectId, FigurineId, FormationId, ItemId, KnownId, MonsterId, PartyCharacterId, ServiceCue,
     TechniqueId, TitleId,
@@ -181,11 +177,11 @@ impl Scripts {
         for (path, _) in &files {
             resonance_content::validate_asset_path(path)?;
         }
-        let destination = crate::output::Destination::new(library, &[])?;
-        crate::output::check_layout(destination.path())?;
-        crate::output::Destination::new(&destination.path().join("scripts"), &[])?.clear()?;
+        let destination = output::Destination::new(library, &[])?;
+        output::check_layout(destination.path())?;
+        output::Destination::new(&destination.path().join("scripts"), &[])?.clear()?;
         for (path, bytes) in files {
-            crate::output::write(&library.join(path), bytes)?;
+            library.save_bytes(path, bytes)?;
         }
         Ok(())
     }
@@ -195,7 +191,7 @@ impl Scripts {
     pub fn check_definitions(&self, library: &Path) -> Result<()> {
         for path in resonance_script_content::definitions().into_keys() {
             let source = &self.files[&path];
-            let current = crate::output::read(&library.join("scripts").join(&path))?;
+            let current = output::read(&library.join("scripts").join(&path))?;
             anyhow::ensure!(
                 current == source.as_bytes(),
                 "incompatible script definitions in {path}"

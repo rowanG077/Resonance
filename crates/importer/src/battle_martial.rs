@@ -2,12 +2,9 @@
 use crate::{
     audio_effects,
     battle_party_native::{HitRules, Streams},
-    package::Package,
-    pe,
-    source::Source,
+    prelude::*,
     techniques,
 };
-use anyhow::{Context, Result};
 use resonance_content::{
     action::{Execution, TechniqueTrack, WeaponModel},
     arte::elemental,
@@ -16,7 +13,6 @@ use resonance_content::{
     battle_normal::Event,
     battle_voice::Sound,
 };
-use std::collections::BTreeMap;
 use symphonia_constants::{FIRST_SPELL_ACTION, MartialActionId, PartyCharacterId, TechniqueId};
 mod actions;
 mod commands;
@@ -79,14 +75,14 @@ impl Catalogue {
 
 pub(crate) fn publish(
     source: &Source,
-    library: &std::path::Path,
+    library: &Path,
     key: &resonance_content::action::Key,
     catalogue: &Catalogue,
     id: u16,
     audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<()> {
     let Some(owners) = catalogue.bindings.get(&id) else {
-        return crate::output::action(library, key, Execution::Unavailable);
+        return output::action(library, key, Execution::Unavailable);
     };
     // The first owner supplies the default. The two knights sometimes use
     // different choreography, while all owners of Guardian share one track.
@@ -101,7 +97,7 @@ pub(crate) fn publish(
     let mut variants = BTreeMap::new();
     for (&owner, &other) in owners {
         if other != binding {
-            variants.insert(crate::authoring::source_key(owner)?, publish(other)?);
+            variants.insert(authoring::source_key(owner)?, publish(other)?);
         }
     }
 
@@ -178,7 +174,7 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
                 .transpose()?
         };
         for (variant, row) in tracks.streams.variants.iter().enumerate() {
-            if pe::half(row, 0)? == 0 {
+            if half(row, 0)? == 0 {
                 continue;
             }
             let mut attack = actions::prepare(technique, variant, &tracks, &input)
@@ -197,9 +193,10 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             prepared.insert(binding, bind_sounds(attack)?);
         }
     }
-    let selectors = techniques::technique_rows(image)?
-        .map(|(native, row)| Ok((native, pe::half(row, 0)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let selectors =
+        read_table::<_, _, BTreeMap<_, _>>(techniques::technique_rows(image)?, |(native, row)| {
+            Ok((native, half(row, 0)?))
+        })?;
     let mut bindings = BTreeMap::<u16, BTreeMap<PartyCharacterId, Binding>>::new();
     for list in techniques::learning_lists(image)? {
         let (owner, rows) = list?;
@@ -257,7 +254,7 @@ pub(crate) fn enemy_rules<'a>(
         .variants
         .get(variant)
         .context("missing physical enemy variant")?;
-    let recovery = u8::try_from(pe::half(row, 2)?)?;
+    let recovery = u8::try_from(half(row, 2)?)?;
     Ok((tracks.rules, recovery))
 }
 

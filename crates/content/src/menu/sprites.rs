@@ -169,16 +169,13 @@ pub enum Rectangles {
     Named(BTreeMap<String, [u32; 4]>),
 }
 
-#[symphonia_script::asset(Default)]
+#[symphonia_script::asset(sparse(item_category_size, bar_colors, names), Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpriteDocument {
     pub rects: BTreeMap<Sprite, Rectangles>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub item_category_size: Option<[u32; 2]>,
     pub number_colors: BTreeMap<String, Gradient>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bar_colors: BTreeMap<String, [[u8; 4]; 4]>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub names: BTreeMap<String, String>,
 }
 

@@ -15,14 +15,13 @@ pub struct Host {
     pub prelude: Prelude,
 }
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(mirrored_scenes), strict, PartialEq)]
 pub struct Prelude {
     pub duration: u16,
     pub first_x: f32,
     /// Signed offset from the first performer to the second.
     pub spacing: f32,
     /// Reflect only the prelude positions, preserving the two attack roles.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrored_scenes: Vec<crate::battle_scene::document::Key>,
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],

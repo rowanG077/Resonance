@@ -24,8 +24,7 @@ pub struct TextureAnimation {
     pub motion: TextureMotion,
 }
 
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind)]
 pub enum TextureMotion {
     Scroll { velocity: [f32; 2] },
     Atlas { frames: u8 },

@@ -97,6 +97,12 @@ pub enum Instruction {
     VariantTag(TypeId),
     Builtin(Builtin),
 }
+impl From<Instruction> for crate::Op {
+    fn from(op: Instruction) -> Self {
+        Self::Managed(op)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
     pub graph: Arc<Graph>,

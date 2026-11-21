@@ -1,13 +1,11 @@
 //! Steam stores wrapping but drops the sampling choice. Each scenery layer
 //! and each actor body numbers its textures independently.
-use crate::{authoring::read_json, output};
+use crate::prelude::*;
 use Filter::*;
-use anyhow::Result;
 use resonance_content::{
     ScenePart,
     field::document::{Model, Scene},
 };
-use std::path::Path;
 
 enum Filter {
     Nearest(&'static [usize]),
@@ -37,56 +35,40 @@ pub(crate) fn scene(field: u32, scene: &mut Scene) {
         // Layers 0 and 10 are backgrounds, 2 translucent scenery and 12 foreground.
         // In Ymir the reflection shares the main slots but stays smooth in 520.
         let filter = match (field, part.resource) {
-            (17, 2) => Nearest(&[0, 1, 2]),
-            (130, 2) => Nearest(&[0, 1]),
-            (131, 0) => Nearest(&[2]),
-            (131, 2) => Nearest(&[0]),
-            (132, 0) => Nearest(&[2]),
-            (132, 2) => Nearest(&[0]),
-            (188, 2) => Mipmaps(&[0]),
+            (131 | 132 | 193, 0) => Nearest(&[2]),
             (192, 0) => Nearest(&[0, 1]),
-            (193, 0) => Nearest(&[2]),
-            (197, 0) => Nearest(&[0]),
-            (209, 0) => Nearest(&[0, 1, 4]),
-            (218, 0) => Nearest(&[0]),
-            (220, 2) => Nearest(&[2, 3, 4]),
-            (221, 2) => Nearest(&[0]),
-            (224, 0) => Mipmaps(&[0, 1, 2, 3]),
+            (197 | 218, 0) => Nearest(&[0]),
+            (209 | 238, 0) => Nearest(&[0, 1, 4]),
+            (224 | 242 | 244, 0) => Mipmaps(&[0, 1, 2, 3]),
             (233, 0) => Nearest(&[3]),
-            (238, 0) => Nearest(&[0, 1, 4]),
             (239, 0) => Nearest(&[0, 2, 4]),
-            (240, 0) => Nearest(&[0, 1, 2]),
+            (240 | 522, 0) => Nearest(&[0, 1, 2]),
             (241, 0) => Nearest(&[0, 1, 3]),
-            (242, 0) => Mipmaps(&[0, 1, 2, 3]),
-            (244, 0) => Mipmaps(&[0, 1, 2, 3]),
             (352, 0) => Mipmaps(&[0, 1]),
             (359, 0) => Nearest(&[2, 15]),
             (361, 0) => Nearest(&[0, 2]),
-            (362, 2) => Nearest(&[0]),
-            (369, 2) => Nearest(&[0]),
             (479, 0) => Nearest(&[11, 12, 15, 16]),
             (480, 0) => Nearest(&[0, 13]),
             (481, 0) => Nearest(&[1, 7]),
-            (481, 12) => Nearest(&[0]),
             (482, 0) => Nearest(&[7, 8, 12, 14]),
             (483, 0) => Nearest(&[0, 6, 11]),
             (484, 0) => Nearest(&[0, 5, 14]),
-            (511, 2) => Nearest(&[0]),
             (512, 0) => Nearest(&[2, 3, 5, 6]),
             (513, 0) => Nearest(&[2, 3, 6]),
-            (513, 2) => Nearest(&[0]),
             (514, 0) => Nearest(&[2, 3, 6, 7]),
-            (514, 2) => Nearest(&[0]),
-            (517, 2) => Nearest(&[0]),
             (519, 0) => Nearest(&[4, 8]),
-            (519, 10) => Nearest(&[1]),
-            (519, 12) => Nearest(&[4, 8]),
             (520, 0) => Nearest(&[4, 5]),
-            (520, 10) => Nearest(&[1]),
             (521, 0) => Nearest(&[3, 5]),
+            (17, 2) => Nearest(&[0, 1, 2]),
+            (130, 2) => Nearest(&[0, 1]),
+            (131 | 132 | 221 | 362 | 369 | 511 | 513 | 514 | 517, 2) => Nearest(&[0]),
+            (188, 2) => Mipmaps(&[0]),
+            (220, 2) => Nearest(&[2, 3, 4]),
+            (519 | 520, 10) => Nearest(&[1]),
             (521, 10) => Nearest(&[0]),
+            (481, 12) => Nearest(&[0]),
+            (519, 12) => Nearest(&[4, 8]),
             (521, 12) => Nearest(&[3, 5]),
-            (522, 0) => Nearest(&[0, 1, 2]),
             _ => continue,
         };
         apply(part, filter);
@@ -100,7 +82,7 @@ pub(super) fn actors(output: &Path) -> Result<()> {
         let path = format!("models/field/{name}/model.jsonc");
         let mut actor: Model = read_json(output, &path)?;
         apply(&mut actor.parts[0], filter);
-        output::json(&output.join(path), &actor)
+        output.save(path, &actor)
     };
     let prop = |field: &str, slot: u32, textures| {
         model(

@@ -3,12 +3,10 @@ use crate::{
     battle_enemy_media,
     battle_party_native::{HitRules, damage_kind},
     battle_projectiles::{self, Template},
-    le::{half, word},
+    prelude::*,
     world_gpl, world_motion,
 };
-use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use resonance_content::media::{self, Reader};
 use resonance_content::{
     animation::{Motion, Skeleton},
     battle_effect::{
@@ -18,8 +16,9 @@ use resonance_content::{
     battle_enemy::rules::Shot,
     battle_martial::ProjectileFeedback,
     battle_projectile::{Projectile, ProjectileBoneDirection, ProjectileMotion, ProjectileOrigin},
+    media::{self, Reader},
 };
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 /// GameCube observations use curves from the package. Steam reads the
 /// motion already bound to the contact model when importing its artwork.
@@ -35,25 +34,20 @@ pub fn inspect_enemy_projectiles(
     let rows =
         battle_enemy_media::member(data, 0x1c8)?.context("missing enemy projectile table")?;
     ensure!(rows.len() % 400 == 0, "truncated enemy projectile table");
-    rows.as_chunks::<400>()
-        .0
-        .iter()
-        .copied()
-        .map(|mut row| {
-            // Diagnostics may still inspect original big-endian disc fixtures.
-            for at in [0xc, 0x84, 0x86, 0x90] {
-                row[at..at + 2].reverse();
-            }
-            for at in [8, 0x94]
-                .into_iter()
-                .chain((0x24..0x58).step_by(4))
-                .chain((0x60..0x84).step_by(4))
-            {
-                row[at..at + 4].reverse();
-            }
-            record(&row, model_missile(&row)?, Some(data), &mut read, name)
-        })
-        .collect()
+    read_rows(rows.as_chunks::<400>().0.iter().copied(), |mut row| {
+        // Diagnostics may still inspect original big-endian disc fixtures.
+        for at in [0xc, 0x84, 0x86, 0x90] {
+            row[at..at + 2].reverse();
+        }
+        for at in [8, 0x94]
+            .into_iter()
+            .chain((0x24..0x58).step_by(4))
+            .chain((0x60..0x84).step_by(4))
+        {
+            row[at..at + 4].reverse();
+        }
+        record(&row, model_missile(&row)?, Some(data), &mut read, name)
+    })
 }
 
 /// Bake the same bound animation that the shared model player will draw.
@@ -64,21 +58,16 @@ fn contact_points(
     lifetime: u32,
 ) -> Result<Vec<Vec<[f32; 3]>>> {
     let end = lifetime.min((motion.duration_frames * 2.).ceil() as u32);
-    (0..=end)
-        .map(|age| {
-            bones
-                .iter()
-                .map(|&bone| {
-                    skeleton.sample_point(
-                        motion,
-                        (age as f32 * 0.5).min(motion.duration_frames),
-                        bone,
-                        [0.; 3],
-                    )
-                })
-                .collect()
+    read_rows(0..=end, |age| {
+        read_rows(bones.iter(), |&bone| {
+            skeleton.sample_point(
+                motion,
+                (age as f32 * 0.5).min(motion.duration_frames),
+                bone,
+                [0.; 3],
+            )
         })
-        .collect()
+    })
 }
 
 fn plain_layout(row: &Template) -> bool {
@@ -144,10 +133,9 @@ fn modified(
         let target = usize::from(half(source, cursor + 2)?);
         match (operation, target) {
             (1, 0x24 | 0x30 | 0x60 | 0x6c) => {
-                let bytes = source
-                    .get(cursor + 4..cursor + 16)
+                let bytes = le::chunk::<12>(source, cursor + 4)
                     .context("truncated enemy projectile vector edit")?;
-                crate::le::Floats(bytes, "enemy projectile").vector::<3>(0)?;
+                le::Floats(bytes, "enemy projectile").vector::<3>(0)?;
                 row[target..target + 12].copy_from_slice(bytes);
                 cursor += 16;
             }
@@ -157,7 +145,7 @@ fn modified(
                 cursor += 8;
             }
             (4, 0x24 | 0x2c | 0x30 | 0x60 | 0x68) => {
-                let value = crate::le::Floats(source, "enemy projectile").get(cursor + 4)?;
+                let value = le::Floats(source, "enemy projectile").get(cursor + 4)?;
                 row[target..target + 4].copy_from_slice(&value.to_le_bytes());
                 cursor += 8;
             }
@@ -166,10 +154,10 @@ fn modified(
                     .context("projectile effect member exceeds byte")?;
                 cursor += 8;
             }
-            _ => anyhow::bail!("unsupported projectile modifier {operation} at {target:#x}"),
+            _ => bail!("unsupported projectile modifier {operation} at {target:#x}"),
         }
     }
-    anyhow::bail!("unterminated enemy projectile modifiers")
+    bail!("unterminated enemy projectile modifiers")
 }
 
 fn record(
@@ -336,7 +324,7 @@ fn model_contact_path(
         acceleration,
     } = &template.state.geometry
     else {
-        anyhow::bail!("model contact needs a fixed size")
+        bail!("model contact needs a fixed size")
     };
     ensure!(
         template.follow_origin
@@ -465,7 +453,7 @@ pub fn with_model_effect(
         &row,
         model_missile(&row)?,
         None,
-        &mut crate::authoring::reader(library),
+        &mut authoring::reader(library),
         name,
     )
 }
@@ -480,13 +468,7 @@ pub fn projectile(
     name: &str,
 ) -> Result<Shot> {
     let (row, recoil, missile) = modified(table, modifiers, contact)?;
-    let mut definition = record(
-        &row,
-        missile,
-        None,
-        &mut crate::authoring::reader(library),
-        name,
-    )?;
+    let mut definition = record(&row, missile, None, &mut authoring::reader(library), name)?;
     if definition.motion.origin != ProjectileOrigin::TargetFloor {
         definition.motion.origin = if contact[5] == 0 {
             ProjectileOrigin::Actor

@@ -1,7 +1,6 @@
 //! Bind and publish the actions, presentation and artwork of each enemy.
 use super::*;
-use crate::{authoring, output};
-use crate::{monsters, source::Source};
+use crate::monsters;
 use resonance_content::{
     AtlasChannel,
     animation::{Skeleton, Transform, euler_rotation},
@@ -50,10 +49,7 @@ fn artwork(
     for name in nodes {
         if let Some(slot) = attachment_slot(name) {
             ensure!(slot < 8, "enemy carried anchor exceeds directory");
-            ensure!(
-                attachment_nodes.insert(slot, name.clone()).is_none(),
-                "duplicate enemy carried anchor"
-            );
+            declare!(attachment_nodes, slot => name.clone(), "duplicate enemy carried anchor");
         }
     }
     let mut secondary_layers = Vec::new();
@@ -96,7 +92,7 @@ fn artwork(
         })
     };
     let mut attached_models = Vec::new();
-    let model_scale = f32::from_bits(pe::word(metadata, 0x84)?);
+    let model_scale = f32::from_bits(word(metadata, 0x84)?);
     for row in monsters::attachments(bytes, metadata)? {
         ensure!(
             matches!(row[3], 0 | 0x10 | 0x70 | 0x80) && row[0] < 6 && row[1] < 80,
@@ -104,9 +100,9 @@ fn artwork(
         );
         let vector = |at| -> Result<[f32; 3]> {
             Ok([
-                f32::from_bits(pe::word(row, at)?),
-                f32::from_bits(pe::word(row, at + 4)?),
-                f32::from_bits(pe::word(row, at + 8)?),
+                f32::from_bits(word(row, at)?),
+                f32::from_bits(word(row, at + 4)?),
+                f32::from_bits(word(row, at + 8)?),
             ])
         };
         let mut transform = Transform {
@@ -170,7 +166,7 @@ fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<Strin
             continue;
         }
         // An authored replacement may still use the generated key.
-        let old: action::Definition = authoring::read_json(inputs, &path)?;
+        let old: action::Definition = inputs.load(&path)?;
         if old.enemy().is_some() {
             retired.push(path);
         }
@@ -208,8 +204,8 @@ pub(crate) fn cook(
     let enemy_roles = &voice_roles[..10];
     let defeat_role = battle_voices::requested_role(image, enemy_roles, 0x401049)?;
     if selected.is_none() {
-        crate::output::json(
-            &library.join(resonance_content::battle_rules::ENEMY_AI),
+        library.save(
+            resonance_content::battle_rules::ENEMY_AI,
             &rules::engagement(image)?,
         )?;
     }
@@ -223,7 +219,7 @@ pub(crate) fn cook(
     let failures = selection.visit("owner", |id, bytes| {
         let name = monsters::symbol(id);
         let model = monsters::preview_key(id)?;
-        let preview: ModelPreview = authoring::read_json(inputs, &model.entry_path())?;
+        let preview: ModelPreview = inputs.entry(&model)?;
         let metadata = monsters::metadata(bytes)?;
         let nodes = body_nodes(inputs, &preview)?;
         let mut profile = battle_profiles::enemy(metadata, &nodes, enemy_roles)?;
@@ -253,14 +249,14 @@ pub(crate) fn cook(
             1 => EntryRow::Front,
             2 => EntryRow::Middle,
             3 => EntryRow::Back,
-            other => anyhow::bail!("enemy entry strategy {other} is not decoded"),
+            other => bail!("enemy entry strategy {other} is not decoded"),
         };
         let position = if strategy[2] == 0 {
             defaults[19]
         } else {
             strategy[2]
         };
-        let count = pe::word(bytes, 0x14)?.max(31) as usize;
+        let count = word(bytes, 0x14)?.max(31) as usize;
         ensure!(count <= 80, "enemy motion count exceeds directory");
         let null_motions = bytes[0x20..0x20 + count * 4]
             .chunks_exact(4)
@@ -355,7 +351,7 @@ pub(crate) fn cook(
             artwork: Some(artwork),
             effects: Some(bank),
         };
-        output::resource(library, &monsters::enemy_key(id)?, &entry)?;
+        library.publish(&monsters::enemy_key(id)?, &entry)?;
         if inputs != library {
             retired_actions(inputs, library, id, &mut retired)?;
         }

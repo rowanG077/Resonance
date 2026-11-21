@@ -2,7 +2,7 @@ use super::{
     Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, Source, catalog::number, literal_width,
 };
 use crate::{
-    Diagnostic, Location,
+    Checked, Location,
     syntax::{Cursor, Kind, Token},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,13 +16,13 @@ use symphonia_script::{
 
 /// Compile readable original-VM source into a self-contained scenario resource.
 /// Labels relocate branches, event PCs and auxiliary offsets after source edits.
-pub fn compile(file: &str, source: &str, definitions: &Definitions) -> Result<Vec<u8>, Diagnostic> {
+pub fn compile(file: &str, source: &str, definitions: &Definitions) -> Checked<Vec<u8>> {
     Source::single(file, source)?.compile(definitions)
 }
 
 impl Source {
     /// Assemble an original scenario binary, including all referenced parts.
-    pub fn compile(&self, definitions: &Definitions) -> Result<Vec<u8>, Diagnostic> {
+    pub fn compile(&self, definitions: &Definitions) -> Checked<Vec<u8>> {
         self.compile_with_encoding(definitions)
             .map(|(bytes, _)| bytes)
     }
@@ -32,7 +32,7 @@ impl Source {
     pub fn compile_with_encoding(
         &self,
         definitions: &Definitions,
-    ) -> Result<(Vec<u8>, TextEncoding), Diagnostic> {
+    ) -> Checked<(Vec<u8>, TextEncoding)> {
         let (bytes, at, encoding) = self.assemble(definitions)?;
         scenario::Analysis::decode(&bytes).map_err(|e| at.error(e.to_string()))?;
         Ok((bytes, encoding))
@@ -41,39 +41,43 @@ impl Source {
     pub(super) fn assemble(
         &self,
         definitions: &Definitions,
-    ) -> Result<(Vec<u8>, Location, TextEncoding), Diagnostic> {
+    ) -> Checked<(Vec<u8>, Location, TextEncoding)> {
         let output = Parser::new(scenario_body(&self.0)?, definitions, false).module()?;
         if !output.assets.is_empty() {
-            return Err(output
-                .at
-                .error("original scenario binaries cannot encode named assets"));
+            return output
+                .at()
+                .reject("original scenario binaries cannot encode named assets");
         }
-        Ok((output.bytes, output.at, output.encoding))
+        let encoding = output.encoding();
+        let at = output.at().clone();
+        Ok((output.bytes, at, encoding))
     }
 
     /// Link the executable and discover dependencies from the same graph.
     pub fn compile_program(
         &self,
         definitions: &Definitions,
-    ) -> Result<(Program, scenario::Analysis), Diagnostic> {
+    ) -> Checked<(Program, scenario::Analysis)> {
         let output = Parser::new(scenario_body(&self.0)?, definitions, false).module()?;
+        let at = output.at();
+        let encoding = output.encoding();
         Program::link_scenario_with_encoding(
             &output.bytes,
             output.assets,
             &output.offsets,
-            output.encoding,
+            encoding,
         )
-        .map_err(|e| output.at.error(e.to_string()))
+        .map_err(|e| at.error(e.to_string()))
     }
 
-    pub(crate) fn validate_syntax(&self) -> Result<(), Diagnostic> {
+    pub(crate) fn validate_syntax(&self) -> Checked {
         Parser::new(scenario_body(&self.0)?, &Definitions::default(), true)
             .module()
             .map(|_| ())
     }
 }
 
-pub(super) fn scenario_body(tokens: &[Token]) -> Result<Cursor<'_>, Diagnostic> {
+pub(super) fn scenario_body(tokens: &[Token]) -> Checked<Cursor<'_>> {
     let mut input = Cursor::new(tokens);
     input.expect("script")?;
     input.expect("scenario")?;
@@ -86,16 +90,8 @@ pub fn compile_program(
     file: &str,
     source: &str,
     definitions: &Definitions,
-) -> Result<(Program, scenario::Analysis), Diagnostic> {
+) -> Checked<(Program, scenario::Analysis)> {
     Source::single(file, source)?.compile_program(definitions)
-}
-
-struct Assembly {
-    encoding: TextEncoding,
-    bytes: Vec<u8>,
-    at: Location,
-    assets: Vec<AssetDeclaration>,
-    offsets: Vec<usize>,
 }
 
 struct Parser<'a> {
@@ -127,13 +123,32 @@ enum Fixup {
     Relative32(String),
 }
 
+fn patch(output: &mut [u8], value: usize, subject: &str, at: &Location) -> Checked {
+    if output.len() == 2 {
+        let n = u16::try_from(value).map_err(|_| at.error(format!("{subject} exceeds u16")))?;
+        output.copy_from_slice(&n.to_be_bytes());
+    } else {
+        let n = u32::try_from(value).map_err(|_| at.error(format!("{subject} exceeds u32")))?;
+        output.copy_from_slice(&n.to_be_bytes());
+    }
+    Ok(())
+}
+impl Fixup {
+    fn width(&self) -> usize {
+        if matches!(self, Self::Relative32(_) | Self::Pc32) {
+            4
+        } else {
+            2
+        }
+    }
+}
 fn is_message_table(input: &Cursor<'_>) -> bool {
     (input.token().is("messages16") || input.token().is("messages32")) && input.ahead_is(1, "{")
 }
 
 /// A translation supplies one table and optional alignment. The complete
 /// scenario resolves its constants against the shared imports during linking.
-pub(crate) fn validate_messages(input: Cursor<'_>) -> Result<(), Diagnostic> {
+pub(crate) fn validate_messages(input: Cursor<'_>) -> Checked {
     assemble_messages(input, &Definitions::default(), None).map(drop)
 }
 
@@ -141,7 +156,7 @@ pub(super) fn assemble_messages(
     input: Cursor<'_>,
     definitions: &Definitions,
     imports: Option<&BTreeSet<String>>,
-) -> Result<Vec<u8>, Diagnostic> {
+) -> Checked<Vec<u8>> {
     let mut parser = Parser::new(input.clone(), definitions, imports.is_none());
     parser.imports = imports.cloned();
     parser.message_indices = message_indices(input)?;
@@ -150,17 +165,17 @@ pub(super) fn assemble_messages(
         parser.data(true)?;
     }
     if !matches!(parser.input.token().kind, Kind::End) {
-        return Err(parser
+        return parser
             .input
             .at()
-            .error("unexpected data after message table"));
+            .reject("unexpected data after message table");
     }
     Ok(parser.bytes)
 }
 
 /// Calls usually precede the auxiliary section. Resolve the names first so
 /// even an implicit-width push can be emitted in a single assembly pass.
-fn message_indices(mut input: Cursor<'_>) -> Result<BTreeMap<String, u16>, Diagnostic> {
+fn message_indices(mut input: Cursor<'_>) -> Checked<BTreeMap<String, u16>> {
     let mut indices = BTreeMap::new();
     while !matches!(input.token().kind, Kind::End) {
         if !is_message_table(&input) {
@@ -168,7 +183,7 @@ fn message_indices(mut input: Cursor<'_>) -> Result<BTreeMap<String, u16>, Diagn
             continue;
         }
         if !indices.is_empty() {
-            return Err(input.at().error("duplicate message table"));
+            return input.at().reject("duplicate message table");
         }
         input.advance();
         input.expect("{")?;
@@ -177,31 +192,31 @@ fn message_indices(mut input: Cursor<'_>) -> Result<BTreeMap<String, u16>, Diagn
                 let at = input.at().clone();
                 let name = input.name()?;
                 input.expect("=")?;
-                if matches!(
-                    name.as_str(),
-                    "true"
-                        | "false"
-                        | "result"
-                        | "stack_depth"
-                        | "encoded"
-                        | "globals"
-                        | "memory"
-                        | "native"
-                        | "s8"
-                        | "s16"
-                        | "s32"
-                        | "u16"
-                        | "flags"
-                        | "bound_before"
-                        | "voice_archive"
-                        | "flag_slot"
-                ) {
-                    return Err(at.error(format!("reserved message name '{name}'")));
+                const RESERVED: &[&str] = &[
+                    "true",
+                    "false",
+                    "result",
+                    "stack_depth",
+                    "encoded",
+                    "globals",
+                    "memory",
+                    "native",
+                    "s8",
+                    "s16",
+                    "s32",
+                    "u16",
+                    "flags",
+                    "bound_before",
+                    "voice_archive",
+                    "flag_slot",
+                ];
+                if RESERVED.contains(&name.as_str()) {
+                    return at.reject(format!("reserved message name '{name}'"));
                 }
                 let index =
                     u16::try_from(indices.len()).map_err(|_| at.error("too many messages"))?;
                 if indices.insert(name.clone(), index).is_some() {
-                    return Err(at.error(format!("duplicate message '{name}'")));
+                    return at.reject(format!("duplicate message '{name}'"));
                 }
                 if !input.ahead_is(1, "=") {
                     break;
@@ -209,13 +224,13 @@ fn message_indices(mut input: Cursor<'_>) -> Result<BTreeMap<String, u16>, Diagn
             }
             while !input.take(";") {
                 if matches!(input.token().kind, Kind::End) || input.token().is("}") {
-                    return Err(input.at().error("expected ';' after message"));
+                    return input.at().reject("expected ';' after message");
                 }
                 input.advance();
             }
         }
         if indices.is_empty() {
-            return Err(input.at().error("expected at least one message"));
+            return input.at().reject("expected at least one message");
         }
     }
     Ok(indices)
@@ -243,9 +258,12 @@ impl<'a> Parser<'a> {
             message_expressions: Vec::new(),
         }
     }
-    fn integer(&mut self) -> Result<i64, Diagnostic> {
+    fn at(&self) -> &'a Location {
+        self.input.at()
+    }
+    fn integer(&mut self) -> Checked<i64> {
         let negative = self.input.take("-");
-        let at = self.input.at().clone();
+        let at = self.at().clone();
         let value = if self.input.take("flags") {
             self.input.expect("(")?;
             let mut value = self.integer()?;
@@ -271,10 +289,10 @@ impl<'a> Parser<'a> {
             let member = self.integer()?;
             self.input.expect(")")?;
             if !(0..=i64::from(u32::MAX)).contains(&base) || base & 0xffff != 0 {
-                return Err(at.error("voice_archive requires an aligned u32 archive base"));
+                return at.reject("voice_archive requires an aligned u32 archive base");
             }
             if !(0..=65535).contains(&member) {
-                return Err(at.error("voice_archive member must fit u16"));
+                return at.reject("voice_archive member must fit u16");
             }
             i64::from((base as u32 | member as u32) as i32)
         } else if self.input.take("flag_slot") {
@@ -287,7 +305,7 @@ impl<'a> Parser<'a> {
                 .checked_add(slot)
                 .ok_or_else(|| at.error("flag_slot result exceeds i32"))?;
             if base < 0 || slot < 0 || value > i64::from(i32::MAX) {
-                return Err(at.error("flag_slot requires nonnegative constants whose sum fits i32"));
+                return at.reject("flag_slot requires nonnegative constants whose sum fits i32");
             }
             value
         } else if let Kind::Number(n) = self.input.token().kind.clone() {
@@ -312,7 +330,7 @@ impl<'a> Parser<'a> {
                 .as_ref()
                 .is_some_and(|modules| !modules.contains(domain))
             {
-                return Err(at.error(format!("constant '{path}' requires 'use std::{domain};'")));
+                return at.reject(format!("constant '{path}' requires 'use std::{domain};'"));
             }
             i64::from(
                 self.definitions
@@ -329,37 +347,32 @@ impl<'a> Parser<'a> {
             Ok(value)
         }
     }
-    fn emit(&mut self, mnemonic: &str, operand: impl Into<i64>) -> Result<(), Diagnostic> {
+    fn emit(&mut self, mnemonic: &str, operand: impl Into<i64>) -> Checked {
         let encoding = scenario::Encoding::named(mnemonic).expect("canonical emitted instruction");
         encoding
-            .write(
-                operand.into(),
-                self.input.at().line as usize,
-                &mut self.bytes,
-            )
+            .write(operand.into(), self.at().line as usize, &mut self.bytes)
             .map_err(|error| {
-                self.input.at().error(match error {
+                self.at().error(match error {
                     scenario::Error::Source { message, .. } => message,
                     other => other.to_string(),
                 })
             })
     }
-    fn label(&mut self, name: String) -> Result<(), Diagnostic> {
+    fn label(&mut self, name: String) -> Checked {
         if self.labels.insert(name.clone(), self.bytes.len()).is_some() {
-            return Err(self.input.at().error(format!("duplicate label '{name}'")));
+            return self.at().reject(format!("duplicate label '{name}'"));
         }
         Ok(())
     }
     fn reference(&mut self, label: String, kind: Fixup, at: &'a Location) {
-        let wide = matches!(kind, Fixup::Pc32 | Fixup::Relative32(_));
-        self.fixups.push((self.bytes.len(), label, kind, at));
-        self.bytes
-            .resize(self.bytes.len() + if wide { 4 } else { 2 }, 0);
+        let pos = self.bytes.len();
+        self.bytes.resize(pos + kind.width(), 0);
+        self.fixups.push((pos, label, kind, at));
     }
-    fn branch(&mut self, mnemonic: &str, label: String) -> Result<(), Diagnostic> {
+    fn branch(&mut self, mnemonic: &str, label: String) -> Checked {
         self.emit(mnemonic, 0)?;
         self.fixups
-            .push((self.bytes.len() - 2, label, Fixup::Pc16, self.input.at()));
+            .push((self.bytes.len() - 2, label, Fixup::Pc16, self.at()));
         Ok(())
     }
     fn temporary(&mut self) -> String {
@@ -369,40 +382,38 @@ impl<'a> Parser<'a> {
     fn dword(&mut self, value: u32) {
         self.bytes.extend(value.to_be_bytes());
     }
-    fn events(&mut self) -> Result<(), Diagnostic> {
-        let at = self.input.at().clone();
+    fn events(&mut self) -> Checked {
+        let at = self.at().clone();
         if !self.bytes.is_empty() || self.code_base.is_some() || !self.labels.is_empty() {
-            return Err(at.error("events must precede resource data and replace code_base"));
+            return at.reject("events must precede resource data and replace code_base");
         }
         self.input.expect("{")?;
         let mut entry = None;
         let mut auxiliary = None;
         let mut records = Vec::new();
         while !self.input.take("}") {
-            if self.input.take("entry") {
-                if entry
+            if let Some(key) = self.input.one_of(&["entry", "auxiliary"]) {
+                let (slot, error) = if key == "entry" {
+                    (&mut entry, "duplicate event entry")
+                } else {
+                    (&mut auxiliary, "duplicate auxiliary table")
+                };
+                if slot
                     .replace((self.input.at(), self.input.name()?))
                     .is_some()
                 {
-                    return Err(at.error("duplicate event entry"));
-                }
-            } else if self.input.take("auxiliary") {
-                if auxiliary
-                    .replace((self.input.at(), self.input.name()?))
-                    .is_some()
-                {
-                    return Err(at.error("duplicate auxiliary table"));
+                    return at.reject(error);
                 }
             } else {
                 self.input.expect("on")?;
                 let kind = u32::try_from(self.integer()?)
-                    .map_err(|_| self.input.at().error("event kind must fit u32"))?;
+                    .map_err(|_| self.at().error("event kind must fit u32"))?;
                 self.input.expect("(")?;
                 let key = u32::try_from(self.integer()?)
-                    .map_err(|_| self.input.at().error("event key must fit u32"))?;
+                    .map_err(|_| self.at().error("event key must fit u32"))?;
                 self.input.expect(")")?;
                 self.input.expect("=>")?;
-                records.push((kind, key, self.input.at(), self.input.name()?));
+                records.push((kind, key, self.at(), self.input.name()?));
             }
             self.input.expect(";")?;
         }
@@ -427,18 +438,15 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    fn asset(&mut self, kind: String) -> Result<u32, Diagnostic> {
+    fn asset(&mut self, kind: String) -> Checked<u32> {
         let Kind::Text(path) = self.input.token().kind.clone() else {
-            return Err(self.input.at().error("expected resource path"));
+            return self.at().reject("expected resource path");
         };
         if path.contains(['\\', ':']) || path.split('/').any(|p| matches!(p, "" | "." | "..")) {
-            return Err(self
-                .input
-                .at()
-                .error(format!("invalid resource path '{path}'")));
+            return self.at().reject(format!("invalid resource path '{path}'"));
         }
-        let index = u16::try_from(self.assets.len())
-            .map_err(|_| self.input.at().error("too many assets"))?;
+        let index =
+            u16::try_from(self.assets.len()).map_err(|_| self.at().error("too many assets"))?;
         self.assets.push(AssetDeclaration {
             index: index.into(),
             kind,
@@ -448,16 +456,12 @@ impl<'a> Parser<'a> {
         Ok(index.into())
     }
 
-    fn emit_asset(&mut self, index: u32) -> Result<(), Diagnostic> {
+    fn emit_asset(&mut self, index: u32) -> Checked {
         self.offsets.push(self.bytes.len());
         self.emit("push.u16", index)
     }
 
-    fn argument(
-        &mut self,
-        native: &semantics::NativeProcedure,
-        i: usize,
-    ) -> Result<(), Diagnostic> {
+    fn argument(&mut self, native: &semantics::NativeProcedure, i: usize) -> Checked {
         let kinds = native.asset_families.get(i).copied().unwrap_or_default();
         let index = match &self.input.token().kind {
             Kind::Text(path) => {
@@ -474,7 +478,7 @@ impl<'a> Parser<'a> {
                     .map(|(_, kind)| kind)
                     .or_else(|| kinds.first())
                     .ok_or_else(|| {
-                        self.input.at().error(format!(
+                        self.at().error(format!(
                             "{} argument {} requires a scalar",
                             native.name,
                             i + 1
@@ -486,11 +490,11 @@ impl<'a> Parser<'a> {
                 let index = self.named[name];
                 let kind = &self.assets[index as usize].kind;
                 if !kinds.contains(&kind.as_str()) {
-                    return Err(self.input.at().error(format!(
+                    return self.at().reject(format!(
                         "{} argument {} does not accept {kind}",
                         native.name,
                         i + 1
-                    )));
+                    ));
                 }
                 self.input.advance();
                 index
@@ -501,26 +505,22 @@ impl<'a> Parser<'a> {
         self.emit("calc", 0)
     }
 
-    fn module(mut self) -> Result<Assembly, Diagnostic> {
+    fn module(mut self) -> Checked<Self> {
         self.message_indices = message_indices(self.input.clone())?;
         while !matches!(self.input.token().kind, Kind::End) {
             if self.input.take("use") {
                 let path = self.input.path()?;
                 let Some(module) = path.strip_prefix("std::").filter(|m| !m.contains("::")) else {
-                    return Err(self
-                        .input
+                    return self
                         .at()
-                        .error("scenario imports must name a generated std module"));
+                        .reject("scenario imports must name a generated std module");
                 };
                 self.imports.get_or_insert_default().insert(module.into());
                 self.input.expect(";")?;
             } else if self.input.take("asset") {
                 let name = self.input.name()?;
                 if self.message_indices.contains_key(&name) {
-                    return Err(self
-                        .input
-                        .at()
-                        .error(format!("'{name}' is already a message")));
+                    return self.at().reject(format!("'{name}' is already a message"));
                 }
                 self.input.expect(":")?;
                 let ty = self.input.name()?;
@@ -530,14 +530,13 @@ impl<'a> Parser<'a> {
                         **kind == ty || kind.replace(['_', '-'], "").eq_ignore_ascii_case(&ty)
                     })
                     .ok_or_else(|| {
-                        self.input
-                            .at()
+                        self.at()
                             .error(format!("unknown scenario resource type '{ty}'"))
                     })?;
                 self.input.expect("=")?;
                 let index = self.asset((*kind).to_owned())?;
                 if self.named.insert(name, index).is_some() {
-                    return Err(self.input.at().error("duplicate asset declaration"));
+                    return self.at().reject("duplicate asset declaration");
                 }
                 self.input.expect(";")?;
             } else if self.input.take("events") {
@@ -545,10 +544,10 @@ impl<'a> Parser<'a> {
             } else if self.input.take("code_base") {
                 self.input.expect("=")?;
                 let n = self.integer()?;
-                let base = u16::try_from(n)
-                    .map_err(|_| self.input.at().error("code_base must fit u16"))?;
+                let base =
+                    u16::try_from(n).map_err(|_| self.at().error("code_base must fit u16"))?;
                 if self.code_base.replace(base).is_some() {
-                    return Err(self.input.at().error("duplicate code_base"));
+                    return self.at().reject("duplicate code_base");
                 }
                 self.input.expect(";")?;
             } else if self.input.take("data") {
@@ -568,23 +567,22 @@ impl<'a> Parser<'a> {
                     self.input.expect(":")?;
                     self.label(label)?;
                 } else {
-                    return Err(self.input.at().error("expected task"));
+                    return self.at().reject("expected task");
                 }
             }
         }
         let base = self
             .code_base
-            .ok_or_else(|| self.input.at().error("missing code_base"))?;
-        scenario::check_code_base(&self.bytes, base)
-            .map_err(|e| self.input.at().error(e.to_string()))?;
-        let at = self.input.at();
+            .ok_or_else(|| self.at().error("missing code_base"))?;
+        scenario::check_code_base(&self.bytes, base).map_err(|e| self.at().error(e.to_string()))?;
+        let at = self.at();
         let label = |name: &str, at: &Location| {
             self.labels
                 .get(name)
                 .copied()
                 .ok_or_else(|| at.error(format!("undefined label '{name}'")))
         };
-        for (patch, name, kind, at) in &self.fixups {
+        for (pos, name, kind, at) in &self.fixups {
             let target = label(name, at)?;
             let (value, subject) = match kind {
                 Fixup::Relative16(origin) | Fixup::Relative32(origin) => {
@@ -603,7 +601,7 @@ impl<'a> Parser<'a> {
                         .checked_sub(origin)
                         .ok_or_else(|| at.error(format!("label '{name}' precedes code base")))?;
                     if !bytes.is_multiple_of(2) {
-                        return Err(at.error(format!("label '{name}' is not word aligned")));
+                        return at.reject(format!("label '{name}' is not word aligned"));
                     }
                     (
                         bytes / 2,
@@ -615,45 +613,35 @@ impl<'a> Parser<'a> {
                     )
                 }
             };
-            let output = &mut self.bytes[*patch..];
-            if matches!(kind, Fixup::Relative32(_) | Fixup::Pc32) {
-                let n =
-                    u32::try_from(value).map_err(|_| at.error(format!("{subject} exceeds u32")))?;
-                output[..4].copy_from_slice(&n.to_be_bytes());
-            } else {
-                let n =
-                    u16::try_from(value).map_err(|_| at.error(format!("{subject} exceeds u16")))?;
-                output[..2].copy_from_slice(&n.to_be_bytes());
-            }
+            patch(
+                &mut self.bytes[*pos..*pos + kind.width()],
+                value,
+                subject,
+                at,
+            )?;
         }
         if !self.syntax_only {
             if let Some(offset) = self.message_offset {
                 let header =
                     scenario::parse_header(&self.bytes).map_err(|e| at.error(e.to_string()))?;
                 if offset == 0 || header.auxiliary_offset() != offset {
-                    return Err(
-                        at.error("message table must start at the scenario auxiliary label")
-                    );
+                    return at.reject("message table must start at the scenario auxiliary label");
                 }
             }
             for &(start, end) in &self.message_expressions {
                 symphonia_script::message::Expression::from_native(&self.bytes[start..end])
                     .map_err(|e| {
-                        self.input
-                            .at()
+                        self.at()
                             .error(format!("invalid message control expression: {e}"))
                     })?;
             }
         }
-        Ok(Assembly {
-            encoding: self.message_encoding.unwrap_or(TextEncoding::ShiftJis),
-            bytes: self.bytes,
-            at: at.clone(),
-            assets: self.assets,
-            offsets: self.offsets,
-        })
+        Ok(self)
     }
-    fn message_table(&mut self) -> Result<(), Diagnostic> {
+    fn encoding(&self) -> TextEncoding {
+        self.message_encoding.unwrap_or(TextEncoding::ShiftJis)
+    }
+    fn message_table(&mut self) -> Checked {
         let width = if self.input.take("messages16") {
             2
         } else {
@@ -672,17 +660,14 @@ impl<'a> Parser<'a> {
             loop {
                 let name = self.input.name()?;
                 self.input.expect("=")?;
-                let patch = origin + usize::from(self.message_indices[&name]) * width;
-                let target = &mut self.bytes[patch..patch + width];
-                if width == 2 {
-                    let value = u16::try_from(offset)
-                        .map_err(|_| self.input.at().error("relative byte offset exceeds u16"))?;
-                    target.copy_from_slice(&value.to_be_bytes());
-                } else {
-                    let value = u32::try_from(offset)
-                        .map_err(|_| self.input.at().error("relative byte offset exceeds u32"))?;
-                    target.copy_from_slice(&value.to_be_bytes());
-                }
+                let pos = origin + usize::from(self.message_indices[&name]) * width;
+                let at = self.input.at();
+                patch(
+                    &mut self.bytes[pos..pos + width],
+                    offset,
+                    "relative byte offset",
+                    at,
+                )?;
                 if !self.input.ahead_is(1, "=") {
                     break;
                 }
@@ -692,23 +677,19 @@ impl<'a> Parser<'a> {
                 self.message_part(true)?;
             }
             if self.bytes.len() == start {
-                return Err(self
-                    .input
-                    .at()
-                    .error("empty message body requires a terminator"));
+                return self.at().reject("empty message body requires a terminator");
             }
             self.input.expect(";")?;
         }
         Ok(())
     }
 
-    fn message_part(&mut self, in_table: bool) -> Result<(), Diagnostic> {
+    fn message_part(&mut self, in_table: bool) -> Checked {
         if let Kind::Bytes(bytes, encoding) = &self.input.token().kind {
             if in_table && self.message_encoding.get_or_insert(*encoding) != encoding {
-                return Err(self
-                    .input
+                return self
                     .at()
-                    .error("cannot mix UTF-8 and Shift-JIS literals in a message table"));
+                    .reject("cannot mix UTF-8 and Shift-JIS literals in a message table");
             }
             self.bytes.extend_from_slice(bytes);
             self.input.advance();
@@ -717,9 +698,9 @@ impl<'a> Parser<'a> {
         self.input.expect("message_control")?;
         self.input.expect("(")?;
         let opcode = u8::try_from(self.integer()?)
-            .map_err(|_| self.input.at().error("message control must fit u8"))?;
+            .map_err(|_| self.at().error("message control must fit u8"))?;
         if !self.syntax_only && symphonia_constants::MessageControl::try_from(opcode).is_err() {
-            return Err(self.input.at().error("unrecognized message control"));
+            return self.at().reject("unrecognized message control");
         }
         self.input.expect(",")?;
         self.bytes.push(opcode);
@@ -727,10 +708,9 @@ impl<'a> Parser<'a> {
         let assets = self.offsets.len();
         self.expression(0)?;
         if self.offsets.len() != assets {
-            return Err(self
-                .input
+            return self
                 .at()
-                .error("message controls cannot reference named assets"));
+                .reject("message controls cannot reference named assets");
         }
         self.emit("calc", 0)?;
         self.emit("end", 0)?;
@@ -738,14 +718,13 @@ impl<'a> Parser<'a> {
         self.input.expect(")")
     }
 
-    fn data(&mut self, padding_only: bool) -> Result<(), Diagnostic> {
+    fn data(&mut self, padding_only: bool) -> Checked {
         self.input.expect("{")?;
         while !self.input.take("}") {
             if padding_only && !self.input.token().is("zeros") {
-                return Err(self
-                    .input
+                return self
                     .at()
-                    .error("only zero padding may follow localized messages"));
+                    .reject("only zero padding may follow localized messages");
             }
             if matches!(self.input.token().kind, Kind::Bytes(..))
                 || self.input.token().is("message_control")
@@ -756,33 +735,25 @@ impl<'a> Parser<'a> {
             }
             let kind = self.input.name()?;
             self.input.expect("(")?;
-            let at = self.input.at();
+            let at = self.at();
             match kind.as_str() {
-                "pc" | "pc32" | "offset" => {
+                "pc" | "pc32" | "offset" | "relative16" | "relative32" => {
                     let label = self.input.name()?;
-                    self.reference(
-                        label,
-                        match kind.as_str() {
-                            "pc" => Fixup::Pc16,
-                            "pc32" => Fixup::Pc32,
-                            _ => Fixup::Offset,
-                        },
-                        at,
-                    );
-                }
-                "relative16" | "relative32" => {
-                    let label = self.input.name()?;
-                    self.input.expect(",")?;
-                    let base = self.input.name()?;
-                    self.reference(
-                        label,
-                        if kind == "relative16" {
-                            Fixup::Relative16(base)
-                        } else {
-                            Fixup::Relative32(base)
-                        },
-                        at,
-                    );
+                    let fixup = match kind.as_str() {
+                        "pc" => Fixup::Pc16,
+                        "pc32" => Fixup::Pc32,
+                        "offset" => Fixup::Offset,
+                        _ => {
+                            self.input.expect(",")?;
+                            let base = self.input.name()?;
+                            if kind == "relative16" {
+                                Fixup::Relative16(base)
+                            } else {
+                                Fixup::Relative32(base)
+                            }
+                        }
+                    };
+                    self.reference(label, fixup, at);
                 }
                 "word" | "byte" => {
                     let n = self.integer()?;
@@ -793,35 +764,31 @@ impl<'a> Parser<'a> {
                         .ok()
                         .and_then(|n| self.bytes.len().checked_add(n))
                         .filter(|&n| n <= scenario::BINARY_LIMIT)
-                        .ok_or_else(|| self.input.at().error("invalid zero padding size"))?;
+                        .ok_or_else(|| self.at().error("invalid zero padding size"))?;
                     self.bytes.resize(size, 0);
                 }
                 "dword" => {
                     let n = u32::try_from(self.integer()?)
-                        .map_err(|_| self.input.at().error("dword must fit u32"))?;
+                        .map_err(|_| self.at().error("dword must fit u32"))?;
                     self.dword(n);
                 }
                 "hex" => {
                     let Kind::Text(text) = self.input.token().kind.clone() else {
-                        return Err(self.input.at().error("expected hex string"));
+                        return self.at().reject("expected hex string");
                     };
                     self.input.advance();
                     let text: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
                     if !text.len().is_multiple_of(2) || !text.is_ascii() {
-                        return Err(self
-                            .input
-                            .at()
-                            .error("hex data requires pairs of ASCII digits"));
+                        return self.at().reject("hex data requires pairs of ASCII digits");
                     }
                     for pair in text.as_bytes().chunks(2) {
                         let n = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16)
-                            .map_err(|_| self.input.at().error("invalid hex byte"))?;
+                            .map_err(|_| self.at().error("invalid hex byte"))?;
                         self.bytes.push(n);
                     }
                 }
                 _ => {
-                    return Err(self.input.at()
-                        .error("expected word, dword, byte, pc, pc32, offset, relative16, relative32, Shift-JIS literal, message_control, zeros or hex"));
+                    return self.at().reject("expected word, dword, byte, pc, pc32, offset, relative16, relative32, Shift-JIS literal, message_control, zeros or hex");
                 }
             }
             self.input.expect(")")?;
@@ -829,17 +796,23 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    fn block(&mut self) -> Result<(), Diagnostic> {
+    fn block(&mut self) -> Checked {
         self.input.expect("{")?;
         while !self.input.take("}") {
             if matches!(self.input.token().kind, Kind::End) {
-                return Err(self.input.at().error("unclosed block"));
+                return self.at().reject("unclosed block");
             }
             self.statement()?;
         }
         Ok(())
     }
-    fn evaluate(&mut self) -> Result<(), Diagnostic> {
+    fn condition(&mut self) -> Checked {
+        self.input.expect("(")?;
+        self.evaluate()?;
+        self.input.expect(")")
+    }
+
+    fn evaluate(&mut self) -> Checked {
         // Branches and argument instructions can reuse the previous calculation
         // directly. There is no instruction to push it as part of an expression.
         if !self.input.take("result") {
@@ -848,16 +821,14 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    fn switch_body(&mut self) -> Result<(), Diagnostic> {
+    fn switch_body(&mut self) -> Checked {
         self.input.expect("{")?;
         let mut fallthrough = None;
         loop {
             self.input.expect("case")?;
             let next = self.temporary();
             loop {
-                self.input.expect("(")?;
-                self.evaluate()?;
-                self.input.expect(")")?;
+                self.condition()?;
                 self.branch("branch_false", next.clone())?;
                 if !self.input.take("when") {
                     break;
@@ -883,23 +854,19 @@ impl<'a> Parser<'a> {
         }
         self.input.expect("}")
     }
-    fn statement(&mut self) -> Result<(), Diagnostic> {
+    fn statement(&mut self) -> Checked {
         if self.input.ahead_is(1, ":") {
             let name = self.input.name()?;
             self.input.expect(":")?;
             return self.label(name);
         }
         if self.input.take("if_false") {
-            self.input.expect("(")?;
-            self.evaluate()?;
-            self.input.expect(")")?;
+            self.condition()?;
             self.input.expect("goto")?;
             let label = self.input.name()?;
             self.branch("branch_false", label)?;
         } else if self.input.take("if") {
-            self.input.expect("(")?;
-            self.evaluate()?;
-            self.input.expect(")")?;
+            self.condition()?;
             let otherwise = self.temporary();
             self.branch("branch_false", otherwise.clone())?;
             self.block()?;
@@ -929,17 +896,11 @@ impl<'a> Parser<'a> {
                 .and_then(|levels| self.exits.len().checked_sub(levels))
                 .and_then(|index| self.exits.get(index))
                 .ok_or_else(|| {
-                    self.input
-                        .at()
+                    self.at()
                         .error("break must name an enclosing loop or block")
                 })?;
             self.branch("jump", exit.clone())?;
-        } else if self.input.token().is("block")
-            || self.input.token().is("loop")
-            || self.input.token().is("switch")
-            || self.input.token().is("for")
-        {
-            let kind = self.input.name()?;
+        } else if let Some(kind) = self.input.one_of(&["block", "loop", "switch", "for"]) {
             let start = self.temporary();
             let exit = self.temporary();
             let body = self.temporary();
@@ -952,9 +913,7 @@ impl<'a> Parser<'a> {
             } else if kind == "loop" {
                 self.label(start.clone())?;
                 if self.input.take("while") {
-                    self.input.expect("(")?;
-                    self.evaluate()?;
-                    self.input.expect(")")?;
+                    self.condition()?;
                 } else {
                     self.emit("push.s8", 1)?;
                     self.emit("calc", 0)?;
@@ -965,7 +924,7 @@ impl<'a> Parser<'a> {
             self.label(exit.clone())?;
             self.branch("jump", end.clone())?;
             self.label(body)?;
-            let repeat = match kind.as_str() {
+            let repeat = match kind {
                 "loop" => {
                     self.branch("branch_false", exit.clone())?;
                     Some(start)
@@ -1002,9 +961,7 @@ impl<'a> Parser<'a> {
             let start = self.temporary();
             let end = self.temporary();
             self.label(start.clone())?;
-            self.input.expect("(")?;
-            self.evaluate()?;
-            self.input.expect(")")?;
+            self.condition()?;
             self.branch("branch_false", end.clone())?;
             self.exits.push(end.clone());
             self.block()?;
@@ -1012,16 +969,11 @@ impl<'a> Parser<'a> {
             self.branch("jump", start)?;
             self.label(end)?;
             return Ok(());
-        } else if self.input.take("goto") {
-            let name = self.input.name()?;
-            self.branch("jump", name)?;
-        } else if self.input.take("call") {
-            let name = self.input.name()?;
-            self.branch("call", name)?;
-        } else if self.input.take("return") {
-            self.emit("ret", 0)?;
-        } else if self.input.take("end") {
-            self.emit("end", 0)?;
+        } else if let Some(keyword) = self.input.one_of(&["goto", "call"]) {
+            let label = self.input.name()?;
+            self.branch(if keyword == "goto" { "jump" } else { "call" }, label)?;
+        } else if let Some(keyword) = self.input.one_of(&["return", "end"]) {
+            self.emit(if keyword == "return" { "ret" } else { "end" }, 0)?;
         } else if self.input.take("push") {
             self.expression(0)?;
         } else if self.input.take("argument") {
@@ -1034,38 +986,27 @@ impl<'a> Parser<'a> {
             self.input.expect("::")?;
             let op = self.input.name()?;
             self.input.expect("(")?;
-            match op.as_str() {
-                "calculate" => {
-                    let n = if matches!(self.input.token().kind, Kind::Word(_)) {
-                        let name = self.input.name()?;
-                        i64::from(
-                            semantics::calculator_by_name(&name)
-                                .ok_or_else(|| {
-                                    self.input.at().error("unknown calculator operation")
-                                })?
-                                .opcode,
-                        )
-                    } else {
-                        self.integer()?
+            let (instruction, operand) = match (op.as_str(), &self.input.token().kind) {
+                ("argument", _) => ("arg", 0),
+                ("calculate", Kind::Word(_)) => {
+                    let name = self.input.name()?;
+                    let Some(calc) = semantics::calculator_by_name(&name) else {
+                        return self.at().reject("unknown calculator operation");
                     };
-                    self.emit("calc", n)?;
+                    ("calc", i64::from(calc.opcode))
                 }
-                "argument" => self.emit("arg", 0)?,
-                "native" => {
-                    let opcode = if matches!(self.input.token().kind, Kind::Number(_)) {
-                        self.integer()?
-                    } else {
-                        let name = self.input.name()?;
-                        i64::from(
-                            NativeProcedure::get_by_name(&name)
-                                .ok_or_else(|| self.input.at().error("unknown native"))?
-                                .opcode,
-                        )
+                ("calculate", _) => ("calc", self.integer()?),
+                ("native", Kind::Number(_)) => ("proc", self.integer()?),
+                ("native", _) => {
+                    let name = self.input.name()?;
+                    let Some(native) = NativeProcedure::get_by_name(&name) else {
+                        return self.at().reject("unknown native");
                     };
-                    self.emit("proc", opcode)?;
+                    ("proc", i64::from(native.opcode))
                 }
-                _ => return Err(self.input.at().error("unknown VM intrinsic")),
-            }
+                _ => return self.at().reject("unknown VM intrinsic"),
+            };
+            self.emit(instruction, operand)?;
             self.input.expect(")")?;
         } else {
             // A native statement leaves its VM result on the operand stack. An
@@ -1078,57 +1019,46 @@ impl<'a> Parser<'a> {
         }
         self.input.expect(";")
     }
-    fn expression(&mut self, minimum: u8) -> Result<Option<i32>, Diagnostic> {
+    fn push_literal(&mut self) -> Checked<Option<i32>> {
+        let n = if let Some(boolean) = self.input.one_of(&["true", "false"]) {
+            i32::from(boolean == "true")
+        } else {
+            i32::try_from(self.integer()?).map_err(|_| self.at().error("literal exceeds i32"))?
+        };
+        self.emit(&format!("push.{}", literal_width(n)), n)?;
+        Ok(Some(n))
+    }
+    fn expression(&mut self, minimum: u8) -> Checked<Option<i32>> {
         self.parse_expression(minimum, false)
     }
-    fn parse_expression(
-        &mut self,
-        minimum: u8,
-        statement: bool,
-    ) -> Result<Option<i32>, Diagnostic> {
+    fn parse_expression(&mut self, minimum: u8, statement: bool) -> Checked<Option<i32>> {
         // Track a proven constant alongside the bytes for encoded(name, expression).
         let mut value = if self.input.take("(") {
             let inner = self.expression(0)?;
             self.input.expect(")")?;
             inner
-        } else if ["++", "--", "-", "+", "~", "!"]
-            .iter()
-            .any(|s| self.input.token().is(s))
-        {
-            let op = self.input.token().kind.clone();
-            self.input.advance();
+        } else if self.input.token().is("-") && self.input.ahead_number() {
             // Negative literals are single pushes, unlike -(expression).
-            if matches!(&op, Kind::Symbol(s) if s == "-")
-                && matches!(self.input.token().kind, Kind::Number(_))
-            {
-                let n = self
-                    .integer()?
-                    .checked_neg()
-                    .and_then(|n| i32::try_from(n).ok())
-                    .ok_or_else(|| self.input.at().error("literal exceeds i32"))?;
-                self.emit(&format!("push.{}", literal_width(n)), n)?;
-                Some(n)
-            } else {
-                let inner = self.expression(PREFIX_PRECEDENCE)?;
-                let Kind::Symbol(op) = op else { unreachable!() };
-                let opcode = match op.as_str() {
-                    "++" => 3,
-                    "--" => 4,
-                    "-" => 5,
-                    "+" => 6,
-                    "~" => 7,
-                    _ => 8,
-                };
-                self.emit("calc", opcode)?;
-                inner.and_then(|n| super::constant::unary(opcode, n))
-            }
+            self.push_literal()?
+        } else if let Some(op) = self.input.one_of(&["++", "--", "-", "+", "~", "!"]) {
+            let inner = self.expression(PREFIX_PRECEDENCE)?;
+            let opcode = match op {
+                "++" => 3,
+                "--" => 4,
+                "-" => 5,
+                "+" => 6,
+                "~" => 7,
+                _ => 8,
+            };
+            self.emit("calc", opcode)?;
+            inner.and_then(|n| super::constant::unary(opcode, n))
         } else if self.input.take("stack_depth") {
             // Omit the push so the next expression reads the stack depth.
             self.input.expect("(")?;
             self.input.expect(")")?;
             None
         } else if self.input.take("encoded") {
-            let at = self.input.at().clone();
+            let at = self.at().clone();
             self.input.expect("(")?;
             let expected = i32::try_from(self.integer()?)
                 .map_err(|_| at.error("encoded identity exceeds i32"))?;
@@ -1138,9 +1068,9 @@ impl<'a> Parser<'a> {
             let actual = actual
                 .ok_or_else(|| at.error("encoded identity requires a constant expression without calls or memory accesses"))?;
             if !self.syntax_only && expected != actual {
-                return Err(at.error(format!(
+                return at.reject(format!(
                     "encoded identity is {expected}, but its expression evaluates to {actual}"
-                )));
+                ));
             }
             Some(actual)
         } else if let Kind::Word(name) = &self.input.token().kind
@@ -1154,7 +1084,7 @@ impl<'a> Parser<'a> {
             let index = self.integer()?;
             self.input.expect("]")?;
             let offset = scenario::global_address(index).ok_or_else(|| {
-                self.input.at().error(format!(
+                self.at().error(format!(
                     "global index must be in 0..{}",
                     scenario::STORY_GLOBAL_COUNT
                 ))
@@ -1165,7 +1095,7 @@ impl<'a> Parser<'a> {
             self.input.expect("::")?;
             let width = self.input.name()?;
             if !matches!(width.as_str(), "i8" | "i16" | "i32") {
-                return Err(self.input.at().error("memory width must be i8, i16 or i32"));
+                return self.at().reject("memory width must be i8, i16 or i32");
             }
             self.input.expect("[")?;
             let offset = self.integer()?;
@@ -1174,15 +1104,12 @@ impl<'a> Parser<'a> {
             None
         } else if self.input.take("native") {
             self.input.expect("::")?;
-            let at = self.input.at();
+            let at = self.at();
             let name = self.input.name()?;
             let native = NativeProcedure::get_by_name(&name)
-                .ok_or_else(|| self.input.at().error(format!("unknown native '{name}'")))?;
+                .ok_or_else(|| self.at().error(format!("unknown native '{name}'")))?;
             if native.control_flow {
-                return Err(self
-                    .input
-                    .at()
-                    .error("control-flow opcode is not a native call"));
+                return self.at().reject("control-flow opcode is not a native call");
             }
             self.input.expect("(")?;
             let mut count = 0;
@@ -1191,15 +1118,10 @@ impl<'a> Parser<'a> {
                     if self.input.ahead_is(1, ":") {
                         let parameter = self.input.name()?;
                         self.input.expect(":")?;
-                        if !native
-                            .arguments
-                            .get(count)
-                            .is_some_and(|name| name == &parameter)
-                        {
-                            return Err(self
-                                .input
+                        if native.arguments.get(count).copied() != Some(parameter.as_str()) {
+                            return self
                                 .at()
-                                .error(format!("unexpected parameter '{parameter}' in '{name}'")));
+                                .reject(format!("unexpected parameter '{parameter}' in '{name}'"));
                         }
                     }
                     self.argument(native, count)?;
@@ -1212,37 +1134,24 @@ impl<'a> Parser<'a> {
                 }
             }
             if count != native.arguments.len() {
-                return Err(self.input.at().error(format!(
+                return self.at().reject(format!(
                     "'{name}' expects {} arguments, received {count}",
                     native.arguments.len()
-                )));
+                ));
             }
             if native.returns_value == Some(false) && !(statement && self.input.token().is(";")) {
-                return Err(at.error(format!("native::{name} does not return a value")));
+                return at.reject(format!("native::{name} does not return a value"));
             }
             self.emit("proc", native.opcode)?;
             None
-        } else if ["s8", "s16", "s32", "u16"]
-            .iter()
-            .any(|s| self.input.token().is(s))
-        {
-            let width = self.input.name()?;
+        } else if let Some(width) = self.input.one_of(&["s8", "s16", "s32", "u16"]) {
             self.input.expect("(")?;
             let n = self.integer()?;
             self.input.expect(")")?;
             self.emit(&format!("push.{width}"), n)?;
             i32::try_from(n).ok()
         } else {
-            let n = if self.input.take("true") {
-                1
-            } else if self.input.take("false") {
-                0
-            } else {
-                i32::try_from(self.integer()?)
-                    .map_err(|_| self.input.at().error("literal exceeds i32"))?
-            };
-            self.emit(&format!("push.{}", literal_width(n)), n)?;
-            Some(n)
+            self.push_literal()?
         };
         loop {
             if minimum <= POSTFIX_PRECEDENCE && self.input.take("[") {
@@ -1253,13 +1162,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if minimum <= POSTFIX_PRECEDENCE
-                && (self.input.token().is("++") || self.input.token().is("--"))
+                && let Some(op) = self.input.one_of(&["++", "--"])
             {
-                let increment = self.input.take("++");
-                if !increment {
-                    self.input.expect("--")?;
-                }
-                self.emit("calc", if increment { 1 } else { 2 })?;
+                self.emit("calc", if op == "++" { 1 } else { 2 })?;
                 value = None;
                 continue;
             }
@@ -1270,11 +1175,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.input.advance();
-            let right = self.expression(if precedence == 1 {
-                precedence
-            } else {
-                precedence + 1
-            })?;
+            let right = self.expression(precedence + u8::from(precedence != 1))?;
             self.emit("calc", opcode)?;
             value = value
                 .zip(right)

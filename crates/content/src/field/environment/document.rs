@@ -47,9 +47,8 @@ impl EnvironmentDefaults {
     }
 }
 
-#[symphonia_script::asset(strict, Default)]
+#[symphonia_script::asset(sparse, strict, Default)]
 pub struct EnvironmentDocument {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     particles: Vec<ParticleDocument>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wind: Option<WindOverrides>,

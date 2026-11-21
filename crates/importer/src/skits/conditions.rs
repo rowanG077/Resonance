@@ -1,18 +1,14 @@
 //! Lower the Steam skit selector's branches to editable resource conditions.
 use super::selector::{self, Input, Rule, Test};
-use crate::authoring::read_json;
-use crate::pe;
-use anyhow::{Context, Result, bail, ensure};
+use crate::prelude::*;
 use resonance_content::{
     characters::CharacterBound,
     overworld::Terrain,
-    resources::NativeBindings,
     skit::{
         SkitTrigger,
         document::{self, Condition, Value},
     },
 };
-use std::{collections::BTreeMap, path::Path};
 
 const FIELD: Input = Input::Memory(0x1180);
 const CHARACTER_STRIDE: u32 = 0x118;
@@ -31,10 +27,10 @@ pub(super) struct Notifications {
 impl Notifications {
     pub fn read(library: &Path, skits: NativeBindings<document::Definition>) -> Result<Self> {
         Ok(Self {
-            characters: read_json(library, "bindings/characters.jsonc")?,
-            fields: read_json(library, "bindings/fields.jsonc")?,
-            items: read_json(library, "bindings/items.jsonc")?,
-            titles: read_json(library, resonance_content::titles::Entry::BINDINGS)?,
+            characters: library.load("bindings/characters.jsonc")?,
+            fields: library.load("bindings/fields.jsonc")?,
+            items: library.load("bindings/items.jsonc")?,
+            titles: library.load(resonance_content::titles::Entry::BINDINGS)?,
             skits,
         })
     }
@@ -55,13 +51,13 @@ impl Notifications {
             -3 => document::Location::TetheAlla,
             -4 => document::Location::Field,
             at if at >= 0 => document::Location::Map(self.fields.target(at as u32)?.clone()),
-            at => anyhow::bail!("unknown skit location {at}"),
+            at => bail!("unknown skit location {at}"),
         };
         ensure!(mask & !0x3fe == 0, "invalid skit party mask");
-        let party = (1..=9)
-            .filter(|member| mask & (1 << member) != 0)
-            .map(|member| self.characters.target(member).cloned())
-            .collect::<Result<_>>()?;
+        let party = read_table(
+            (1..=9).filter(|member| mask & (1 << member) != 0),
+            |member| self.characters.target(member).cloned(),
+        )?;
         Ok(document::Availability {
             trigger,
             story: (range != [-999_999_999; 2]).then_some(range),
@@ -71,7 +67,7 @@ impl Notifications {
         })
     }
 
-    pub(super) fn condition(&self, image: &pe::Image, id: u16) -> Result<Condition> {
+    pub(super) fn condition(&self, image: &PeImage, id: u16) -> Result<Condition> {
         self.lower(selector::read(image, id)?)
     }
 

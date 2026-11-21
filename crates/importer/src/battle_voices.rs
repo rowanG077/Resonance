@@ -1,20 +1,12 @@
 //! Character ABNF banks publish named speech alongside the streamed voices.
-use crate::authoring;
-use crate::{audio_streams, pe, source::Source};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    arte, battle_voice::Sound, field_audio::document::SPEECH, resources::NativeBindings, sound,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-    path::Path,
-};
+use crate::{audio_streams, prelude::*};
+use resonance_content::{arte, battle_voice::Sound, field_audio::document::SPEECH, sound};
+use std::ops::Range;
 use symphonia_constants::{BattleStream, PartyCharacterId};
 
 /// Read BTLSTR selectors where the game requests them. Shared battle IDs
 /// name the requests, so their numeric order need not match Steam's bank.
-pub(crate) fn native_stream(image: &pe::Image, voice: BattleStream) -> Result<u16> {
+pub(crate) fn native_stream(image: &PeImage, voice: BattleStream) -> Result<u16> {
     use BattleStream::*;
     let address = match voice {
         ColetteStealSuccess => 0x408e0d,
@@ -27,7 +19,7 @@ pub(crate) fn native_stream(image: &pe::Image, voice: BattleStream) -> Result<u1
                 code[0] == 0xb9 && code[10..12] == [0x8d, 0x71],
                 "changed Holy Song voice"
             );
-            let id = pe::word(code, 1)?.wrapping_add_signed(i32::from(code[12] as i8));
+            let id = word(code, 1)?.wrapping_add_signed(i32::from(code[12] as i8));
             return Ok(id.try_into()?);
         }
         PreseaCharge => 0x485181,
@@ -87,9 +79,9 @@ pub(crate) fn native_stream(image: &pe::Image, voice: BattleStream) -> Result<u1
     let offset = match code {
         [0xc7, 0x80 | 0x83 | 0x86, 0x94, 0x3a, 1, 0, ..] => 6,
         [0x68 | 0xba | 0xbe | 0xbf, ..] => 1,
-        _ => anyhow::bail!("changed {voice:?} voice selector at {address:#x}"),
+        _ => bail!("changed {voice:?} voice selector at {address:#x}"),
     };
-    Ok(pe::word(code, offset)?.try_into()?)
+    Ok(word(code, offset)?.try_into()?)
 }
 
 /// Only overlapping battle rows need a new selector. Full script selectors
@@ -104,7 +96,7 @@ pub(crate) fn stream_id(native: u16) -> Result<u16> {
 }
 
 pub(crate) fn bind_shared_streams(
-    image: &pe::Image,
+    image: &PeImage,
     bindings: &mut audio_streams::SoundBindings,
 ) -> Result<()> {
     for voice in BattleStream::ALL {
@@ -113,17 +105,14 @@ pub(crate) fn bind_shared_streams(
             .get(&u32::from(id))
             .with_context(|| format!("missing {voice:?}"))?
             .clone();
-        ensure!(
-            bindings.insert(voice.into(), key).is_none(),
-            "conflicting battle selector {voice:?}"
-        );
+        declare!(bindings, voice.into() => key, "conflicting battle selector {voice:?}");
     }
     Ok(())
 }
 
 /// Steam keeps overlapping native and shared selectors in separate ranges.
 pub(crate) fn check_stream_bindings(library: &Path) -> Result<()> {
-    let bindings: NativeBindings<sound::Definition> = authoring::read_json(library, SPEECH)?;
+    let bindings: NativeBindings<sound::Definition> = library.load(SPEECH)?;
     for voice in BattleStream::ALL {
         ensure!(
             bindings.find(voice.into()).is_some()
@@ -143,7 +132,7 @@ pub(crate) struct Durations<'a> {
 }
 
 impl<'a> Durations<'a> {
-    pub(crate) fn read(image: &pe::Image, rows: &'a [u8]) -> Result<Self> {
+    pub(crate) fn read(image: &PeImage, rows: &'a [u8]) -> Result<Self> {
         let first_stream = image.word(0x4632c3)?;
         ensure!(
             image.byte(0x4632c2)? == 0x05
@@ -199,29 +188,37 @@ pub(crate) fn sound(id: u32) -> Result<Option<Sound>> {
     Ok(Some(Sound::Stream(selector)))
 }
 
-fn actor_line(
+/// Publish the two takes of a native slot together. Empty party slots
+/// have no selector. Enemy callbacks can select silence explicitly.
+fn actor_bank(
     library: &Path,
     bindings: &mut audio_streams::SoundBindings,
     media: &mut audio_streams::Recordings,
-    owner: &str,
     bank: u16,
-    index: usize,
-    takes: [&[u8]; 2],
-) -> Result<()> {
-    let id = u32::from(actor_selector(bank, index)?);
-    let key = sound::Key::new(format!("audio/sounds/speech/{owner}/line-{index:03}"))?;
-    for (prefix, recording) in ["", audio_streams::JAPANESE].into_iter().zip(takes) {
-        let data = (!recording.is_empty()).then_some(recording);
-        media.clock(
-            prefix,
-            &key,
-            audio_streams::voice(library, prefix, &key, data, false)?,
-        )?;
+    owner: &str,
+    [english, japanese]: [&[u8]; 2],
+    [slots, paired]: [Vec<Range<usize>>; 2],
+) -> Result<(usize, usize)> {
+    let mut recordings = 0;
+    let mut empty = 0;
+    for (index, (en, jp)) in slots.into_iter().zip(paired).enumerate() {
+        if bank < 10 && en.is_empty() && jp.is_empty() {
+            continue;
+        }
+        let id = u32::from(actor_selector(bank, index)?);
+        let key = sound::Key::new(format!("audio/sounds/speech/{owner}/line-{index:03}"))?;
+        for (prefix, recording) in [("", &english[en]), (audio_streams::JAPANESE, &japanese[jp])] {
+            let data = (!recording.is_empty()).then_some(recording);
+            recordings += usize::from(data.is_some());
+            empty += usize::from(data.is_none());
+            let ticks = audio_streams::voice(library, prefix, &key, data, false)?;
+            media.clock(prefix, &key, ticks)?;
+        }
+        if let Some(previous) = bindings.insert(id, key.clone()) {
+            ensure!(previous == key, "actor voice collides with speech ID {id}");
+        }
     }
-    if let Some(previous) = bindings.insert(id, key.clone()) {
-        ensure!(previous == key, "actor voice collides with speech ID {id}");
-    }
-    Ok(())
+    Ok((recordings, empty))
 }
 
 pub(crate) fn cook(
@@ -242,7 +239,7 @@ pub(crate) fn cook(
             .resource_name()
             .context("unnamed voice character")?;
         let read = |table| -> Result<_> {
-            let filename = image.text(image.word(table + u32::from(bank) * 4)?)?;
+            let filename = image.pointer(table + u32::from(bank) * 4)?;
             let bytes = source.require(filename)?;
             let slots = ranges(&bytes, bank)?;
             Ok((bytes, slots))
@@ -255,19 +252,15 @@ pub(crate) fn cook(
         );
         eprintln!("  Party voices: {name} ({} slots)", slots.len());
         let owner = format!("party/{name}");
-        for (index, (en, jp)) in slots.into_iter().zip(paired).enumerate() {
-            if !en.is_empty() || !jp.is_empty() {
-                actor_line(
-                    library,
-                    voices,
-                    &mut media,
-                    &owner,
-                    bank,
-                    index,
-                    [&english[en], &japanese[jp]],
-                )?;
-            }
-        }
+        actor_bank(
+            library,
+            voices,
+            &mut media,
+            bank,
+            &owner,
+            [&english, &japanese],
+            [slots, paired],
+        )?;
     }
     media.write(library)
 }
@@ -275,14 +268,14 @@ pub(crate) fn cook(
 /// The English files override the ABNF member embedded in each enemy package.
 /// The player registers the bank number in the selected ABNF header. It can
 /// differ from the override filename (e.g. Gatekeeper uses bank 66 in Japanese).
-fn embedded_enemy_banks(source: &Source, image: &pe::Image) -> Result<BTreeMap<u16, Vec<u8>>> {
+fn embedded_enemy_banks(source: &Source, image: &PeImage) -> Result<BTreeMap<u16, Vec<u8>>> {
     let mut banks = BTreeMap::new();
     for id in 0..u16::try_from(crate::monsters::count(image)?)? {
         let package = source.enemy(id)?;
         let Some(bytes) = crate::monsters::member(&package, 0x1e4)? else {
             continue;
         };
-        let bank = pe::half(bytes, 4)?;
+        let bank = half(bytes, 4)?;
         if let Some(previous) = banks.insert(bank, bytes.to_vec()) {
             ensure!(previous == bytes, "conflicting embedded enemy bank {bank}");
         }
@@ -329,17 +322,17 @@ pub(crate) fn enemies(
             "enemy bank {bank} slot mismatch"
         );
         let owner = format!("enemy-{bank:02}");
-        for (index, (en, jp)) in slots.into_iter().zip(paired).enumerate() {
-            let takes = [&english[en], &japanese[jp]];
-            for take in takes {
-                if take.is_empty() {
-                    empty += 1;
-                } else {
-                    recordings += 1;
-                }
-            }
-            actor_line(library, voices, &mut media, &owner, bank, index, takes)?;
-        }
+        let (takes, silent) = actor_bank(
+            library,
+            voices,
+            &mut media,
+            bank,
+            &owner,
+            [&english, &japanese],
+            [slots, paired],
+        )?;
+        recordings += takes;
+        empty += silent;
     }
     ensure!(embedded.is_empty(), "unpaired embedded enemy voice banks");
     for id in 0..crate::monsters::count(image)? {
@@ -359,17 +352,17 @@ pub(crate) fn enemies(
 fn ranges(bytes: &[u8], character: u16) -> Result<Vec<Range<usize>>> {
     ensure!(
         bytes.get(..4) == Some(b"ABNF")
-            && pe::half(bytes, 4)? == character
+            && half(bytes, 4)? == character
             && bytes.get(6..16) == Some(&[0; 10]),
         "invalid actor voice bank"
     );
-    let count = pe::word(bytes, 16)? as usize;
+    let count = word(bytes, 16)? as usize;
     ensure!((1..=256).contains(&count), "invalid voice slot count");
     let header = 20 + count * 8;
     let mut ranges = Vec::<Range<usize>>::new();
     for index in 0..count {
-        let offset = pe::word(bytes, 20 + index * 8)? as usize;
-        let size = pe::word(bytes, 24 + index * 8)? as usize;
+        let offset = word(bytes, 20 + index * 8)? as usize;
+        let size = word(bytes, 24 + index * 8)? as usize;
         if offset == 0 && size == 0 {
             ranges.push(0..0);
             continue;
@@ -394,29 +387,42 @@ fn ranges(bytes: &[u8], character: u16) -> Result<Vec<Range<usize>>> {
 
 /// The player accepts row == count and reads one more offset/size pair.
 /// A zero-filled terminal pair has no recording to prepare. Keep this
-/// exception limited to the slot immediately after the last row.
-pub(crate) fn empty_terminal(bytes: &[u8], character: u16, row: usize) -> Result<bool> {
-    let ranges = ranges(bytes, character)?;
-    if row < ranges.len() {
-        return Ok(false);
+/// exception limited to the slot immediately after the last row. Cache
+/// only the checked directory boundary instead of every voice payload.
+#[derive(Default)]
+pub(crate) struct EnemyBanks(BTreeMap<u16, (usize, bool)>);
+impl EnemyBanks {
+    pub fn silent(&mut self, source: &Source, stream: u16) -> Result<bool> {
+        if stream < 0x8900 {
+            return Ok(false);
+        }
+        let bank = (stream - 0x8000) / 256 + 1;
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.0.entry(bank) {
+            let data = source.require(&format!("{bank:02}e.abn"))?;
+            let slots = ranges(&data, bank)?;
+            let end = 20 + slots.len() * 8;
+            let spare = slots.iter().all(|r| r.is_empty() || r.start >= end + 8);
+            slot.insert((
+                slots.len(),
+                spare && data.get(end..end + 8) == Some(&[0; 8]),
+            ));
+        }
+        let (count, empty) = self.0[&bank];
+        let row = usize::from(stream & 255);
+        if row < count {
+            return Ok(false);
+        }
+        ensure!(row == count, "actor voice exceeds native bank count");
+        ensure!(
+            empty,
+            "actor voice terminal has no proven empty source entry"
+        );
+        Ok(true)
     }
-    ensure!(row == ranges.len(), "actor voice exceeds native bank count");
-    let terminal = 20 + row * 8;
-    let first_payload = ranges
-        .iter()
-        .filter(|range| !range.is_empty())
-        .map(|range| range.start)
-        .min()
-        .unwrap_or(bytes.len());
-    ensure!(
-        terminal + 8 <= first_payload && bytes.get(terminal..terminal + 8) == Some(&[0; 8]),
-        "actor voice terminal has no proven empty source entry"
-    );
-    Ok(true)
 }
 
 /// Native role indices are common; only their source sound storage differs.
-pub(crate) fn selectors(image: &pe::Image) -> Result<Vec<u32>> {
+pub(crate) fn selectors(image: &PeImage) -> Result<Vec<u32>> {
     let mut address = 0x442027;
     let mut roles = Vec::new();
     for slot in 0..58_i32 {
@@ -424,12 +430,12 @@ pub(crate) fn selectors(image: &pe::Image) -> Result<Vec<u32>> {
         let width = if displacement < -128 { 10 } else { 7 };
         let code = image.slice(address, width)?;
         let valid = if width == 10 {
-            code[..2] == [0xc7, 0x85] && pe::word(code, 2)? as i32 == displacement
+            code[..2] == [0xc7, 0x85] && word(code, 2)? as i32 == displacement
         } else {
             code[..2] == [0xc7, 0x45] && i32::from(code[2] as i8) == displacement
         };
         ensure!(valid, "voice role initializer changed");
-        roles.push(pe::word(code, width - 4)?);
+        roles.push(word(code, width - 4)?);
         address += width as u32;
     }
     ensure!(address == 0x44220e, "voice role count changed");
@@ -437,12 +443,12 @@ pub(crate) fn selectors(image: &pe::Image) -> Result<Vec<u32>> {
 }
 
 /// A push immediately before the role lookup selects a row of the actor table.
-pub(crate) fn requested_role(image: &pe::Image, selectors: &[u32], address: u32) -> Result<u32> {
+pub(crate) fn requested_role(image: &PeImage, selectors: &[u32], address: u32) -> Result<u32> {
     let code = image.slice(address, 7)?;
     ensure!(
         code[0] == 0x6a
             && code[2] == 0xe8
-            && (address + 7).wrapping_add(pe::word(code, 3)?) == 0x442010,
+            && (address + 7).wrapping_add(word(code, 3)?) == 0x442010,
         "changed voice role request at {address:#x}"
     );
     selectors
@@ -454,10 +460,10 @@ pub(crate) fn requested_role(image: &pe::Image, selectors: &[u32], address: u32)
 pub(crate) fn role_id(selector: u32, row: &[u8]) -> Result<u32> {
     if selector & 0x10000000 != 0 {
         ensure!(selector & 0xefff0000 == 0, "unknown stream voice role");
-        pe::word(row, 0x110)?.checked_add(selector & 0xffff)
+        word(row, 0x110)?.checked_add(selector & 0xffff)
     } else {
         ensure!(selector < 256, "unknown actor voice role");
-        pe::word(row, 0x10c)?.checked_add(selector)
+        word(row, 0x10c)?.checked_add(selector)
     }
     .context("actor voice role overflow")
 }
@@ -470,28 +476,25 @@ pub(crate) fn actor(
     selectors: &[u32],
     row: &[u8],
 ) -> Result<Option<resonance_content::battle_voice::Voices>> {
-    if pe::word(row, 0x10c)? == 0 {
+    if word(row, 0x10c)? == 0 {
         return Ok(None);
     }
-    let lines = selectors
-        .iter()
-        .map(|&selector| role(selector, row))
-        .collect::<Result<Vec<_>>>()?;
+    let lines = read_rows(selectors.iter(), |&selector| role(selector, row))?;
     let mut voices = crate::battle_enemy_profile::voices_from_lines(&lines);
-    if pe::word(row, 0x5c)? & 0x10 != 0 {
+    if word(row, 0x5c)? & 0x10 != 0 {
         voices.half_hp = lines.get(5).copied();
     }
     Ok(Some(voices))
 }
 
 pub(crate) fn party_extras(
-    image: &pe::Image,
+    image: &PeImage,
     profiles: &mut [resonance_content::battle_profile::Profile],
 ) -> Result<()> {
     let selector = |address| -> Result<Sound> {
         let code = image.slice(address, 5)?;
         ensure!(code[0] == 0xbe, "character voice selector changed");
-        sound(pe::word(code, 1)?)?.context("character voice is silent")
+        sound(word(code, 1)?)?.context("character voice is silent")
     };
     ensure!(
         image.slice(0x485158, 5)? == [0x68, 0x92, 0, 0, 0],
@@ -526,7 +529,7 @@ pub(crate) fn party_extras(
             code[..6] == [0xc7, 0x86, 0x98, 0x3a, 1, 0],
             "queued character voice selector changed"
         );
-        sound(pe::word(code, 6)?)?.context("queued character voice is silent")
+        sound(word(code, 6)?)?.context("queued character voice is silent")
     };
     colette.alternate_enemy_defeated = Some([queued(0x465ab6)?, queued(0x465ad7)?]);
     // Role 15 also supplies Raine's discovery line.
@@ -539,7 +542,7 @@ pub(crate) fn party_extras(
 }
 
 pub(crate) fn casting_policies(
-    image: &pe::Image,
+    image: &PeImage,
     durations: &[u8],
     elemental: &[crate::techniques::elemental::Variant],
     mut audio: &crate::battle_audio::Audio<'_>,
@@ -549,7 +552,7 @@ pub(crate) fn casting_policies(
     // distinct named artes for the same magic, including all three Judgments.
     let mut variants = BTreeMap::<u16, Vec<arte::document::Key>>::new();
     for (native, row) in crate::techniques::technique_rows(image)? {
-        let keys = variants.entry(pe::half(row, 0)?).or_default();
+        let keys = variants.entry(half(row, 0)?).or_default();
         let id = crate::techniques::logical_id(native.into());
         keys.push(crate::techniques::logical_key(id)?);
         for variant in elemental.iter().filter(|v| u32::from(v.base) == id) {
@@ -580,89 +583,82 @@ pub(crate) fn casting_policies(
         chant_role == requested_role(image, &selectors, 0x42683d)?,
         "casting roles disagree"
     );
-    (0..9)
-        .map(|index| {
-            let row = image.slice(0x8e1f18 + index * 512, 512)?;
-            let id = role_id(chant_role, row)?;
-            let chant_ticks = lead(id)?;
-            let chant = sound(id)?.context("missing default chant")?;
-            let default = VoiceSequence {
-                chant: Some(chant),
-                chant_ticks,
-                self_chant: Some(chant),
-                release: None,
-                fallback: Some(chant),
-                fallback_ticks: chant_ticks,
-            };
-            let mut policy = VoicePolicy {
-                default,
-                techniques: Default::default(),
-            };
-            let owner = index + 1;
-            let colette = owner == u32::from(PartyCharacterId::Colette);
-            let pointer = image.word(0x91902c + owner * 4)?;
-            if pointer != 0 {
-                let mut terminated = false;
-                for entry in 0..128 {
-                    let row = image.slice(pointer + entry * 12, 12)?;
-                    let technique = pe::word(row, 0)?;
-                    if technique == 0 {
-                        terminated = true;
-                        break;
-                    }
-                    let technique = u16::try_from(technique)?;
-                    let chant_id = pe::word(row, 4)?;
-                    let chant = sound(chant_id)?;
-                    let release = sound(pe::word(row, 8)?)?;
-                    // Three retained release calls have no technique in this
-                    // edition. Check their selectors and keep the recordings,
-                    // without assigning those lines to unrelated artes.
-                    if !variants.contains_key(&technique) {
-                        ensure!(
-                            chant.is_none()
-                                && matches!(
-                                    (owner, technique, release),
-                                    (3, 234, Some(Sound::Stream(254)))
-                                        | (3, 235, Some(Sound::Stream(255)))
-                                        | (4, 262, Some(Sound::Stream(348)))
-                                ),
-                            "unknown casting selector {owner}/{technique}"
-                        );
-                        let key = audio(release.unwrap())?;
-                        eprintln!("  Unused casting selector {owner}/{technique} retains {key}");
-                        continue;
-                    }
-                    let mut line = VoiceSequence { release, ..default };
-                    if chant.is_some() {
-                        line.chant = chant;
-                        line.chant_ticks = lead(chant_id)?;
-                        if colette {
-                            line.self_chant = chant;
-                        }
-                    }
-                    ensure!(
-                        policy.techniques.insert(technique, line).is_none(),
-                        "duplicate casting voice policy"
-                    );
+    read_rows(0..9, |index| {
+        let row = image.slice(0x8e1f18 + index * 512, 512)?;
+        let id = role_id(chant_role, row)?;
+        let chant_ticks = lead(id)?;
+        let chant = sound(id)?.context("missing default chant")?;
+        let default = VoiceSequence {
+            chant: Some(chant),
+            chant_ticks,
+            self_chant: Some(chant),
+            release: None,
+            fallback: Some(chant),
+            fallback_ticks: chant_ticks,
+        };
+        let mut policy = VoicePolicy {
+            default,
+            techniques: Default::default(),
+        };
+        let owner = index + 1;
+        let colette = owner == u32::from(PartyCharacterId::Colette);
+        let pointer = image.word(0x91902c + owner * 4)?;
+        if pointer != 0 {
+            let mut terminated = false;
+            for entry in 0..128 {
+                let [technique, chant_id, release_id] = image.words(pointer + entry * 12)?;
+                if technique == 0 {
+                    terminated = true;
+                    break;
                 }
-                ensure!(terminated, "unterminated casting voice policy");
+                let technique = u16::try_from(technique)?;
+                let chant = sound(chant_id)?;
+                let release = sound(release_id)?;
+                // Three retained release calls have no technique in this
+                // edition. Check their selectors and keep the recordings,
+                // without assigning those lines to unrelated artes.
+                if !variants.contains_key(&technique) {
+                    ensure!(
+                        chant.is_none()
+                            && matches!(
+                                (owner, technique, release),
+                                (3, 234, Some(Sound::Stream(254)))
+                                    | (3, 235, Some(Sound::Stream(255)))
+                                    | (4, 262, Some(Sound::Stream(348)))
+                            ),
+                        "unknown casting selector {owner}/{technique}"
+                    );
+                    let key = audio(release.unwrap())?;
+                    eprintln!("  Unused casting selector {owner}/{technique} retains {key}");
+                    continue;
+                }
+                let mut line = VoiceSequence { release, ..default };
+                if chant.is_some() {
+                    line.chant = chant;
+                    line.chant_ticks = lead(chant_id)?;
+                    if colette {
+                        line.self_chant = chant;
+                    }
+                }
+                declare!(policy.techniques, technique => line, "duplicate casting voice policy");
             }
-            if colette {
-                crate::battle_party_rules::colette_fallbacks(&mut policy, |stream| {
-                    lead(u32::from(native_stream(image, stream)?))
-                })?;
-            }
-            policy.map_native(owner, &mut audio, &mut |magic| {
-                variants
-                    .get(&magic)
-                    .cloned()
-                    .context("missing casting magic")
-            })
+            ensure!(terminated, "unterminated casting voice policy");
+        }
+        if colette {
+            crate::battle_party_rules::colette_fallbacks(&mut policy, |stream| {
+                lead(u32::from(native_stream(image, stream)?))
+            })?;
+        }
+        policy.map_native(owner, &mut audio, &mut |magic| {
+            variants
+                .get(&magic)
+                .cloned()
+                .context("missing casting magic")
         })
-        .collect()
+    })
 }
 
-pub(crate) fn overlimit(image: &pe::Image) -> Result<[Option<Sound>; 9]> {
+pub(crate) fn overlimit(image: &PeImage) -> Result<[Option<Sound>; 9]> {
     ensure!(
         image.slice(0x439438, 4)? == [0x8b, 0x74, 0x8c, 0x38],
         "Over Limit voice consumer changed"
@@ -674,7 +670,7 @@ pub(crate) fn overlimit(image: &pe::Image) -> Result<[Option<Sound>; 9]> {
             code[..4] == [0xc7, 0x44, 0x24, 0x3c + index as u8 * 4],
             "Over Limit voice initializer changed"
         );
-        *slot = sound(pe::word(code, 4)?)?;
+        *slot = sound(word(code, 4)?)?;
     }
     Ok(sounds)
 }

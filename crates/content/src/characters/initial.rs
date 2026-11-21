@@ -1,52 +1,32 @@
 use super::*;
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Initial {
+    #[required]
     pub costume: crate::costumes::Key,
+    #[required]
     pub title: crate::titles::Key,
     #[serde(default)]
     pub titles: std::collections::BTreeSet<crate::titles::Key>,
+    #[required]
     pub stats: BTreeMap<Statistic, f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub equipment: BTreeMap<Slot, crate::items::Key>,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub level: u8,
-    #[serde(default = "luck", skip_serializing_if = "default_luck")]
+    #[initial(50)]
     pub luck: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub experience: u32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub affinity: i32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub overlimit: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub technique_balance: i8,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub techniques: Vec<crate::arte::document::Key>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<Direction, crate::arte::document::Key>,
     /// Named recipes from game/cooking.json; only nonzero mastery is stored.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cooking: BTreeMap<crate::cooking::Key, u8>,
     /// Physical gem slots 1 through 4.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ex_gems: BTreeMap<u8, Gem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compound_ex_skills: Vec<crate::ex_skills::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_compound_ex_skills: Vec<crate::ex_skills::Key>,
-}
-fn one() -> u8 {
-    1
-}
-fn is_one(v: &u8) -> bool {
-    *v == 1
-}
-fn luck() -> u8 {
-    50
-}
-fn default_luck(v: &u8) -> bool {
-    *v == 50
 }
 
 asset_choices! {

@@ -31,24 +31,20 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
     // All installed streams use native frame units. Reject a new clock profile
     // until its interpretation is verified, rather than dropping its multiplier.
     ensure!(source.float()? == 1., "unsupported Steam curve time factor");
-    let times = (0..count)
-        .map(|i| match clock {
-            1 => source.float(),
-            2 => Ok(f32::from(source.half()?)),
-            3 => Ok(f32::from(source.byte()?)),
-            4 => Ok(i as f32),
-            _ => unreachable!(),
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let times = read_rows(0..count, |i| match clock {
+        1 => source.float(),
+        2 => Ok(f32::from(source.half()?)),
+        3 => Ok(f32::from(source.byte()?)),
+        4 => Ok(i as f32),
+        _ => unreachable!(),
+    })?;
     ensure!(
         times[0] == 0. && times.windows(2).all(|t| t[0] < t[1]),
         "invalid Steam key timeline"
     );
     source.align()?;
     let values = if mode < 3 {
-        (0..count)
-            .map(|_| source.vector(dimensions, normalized))
-            .collect::<Result<Vec<_>>>()?
+        read_rows(0..count, |_| source.vector(dimensions, normalized))?
     } else {
         dct::read(&mut source, mode == 9, count, dimensions, normalized)?
     };

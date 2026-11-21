@@ -1,4 +1,5 @@
 //! Field-owned actor selections and baked motion bindings in the shared format.
+use crate::prelude::*;
 use crate::{
     actor_model,
     animation::{Animation, Clips},
@@ -6,11 +7,7 @@ use crate::{
     field_extra::{self, FieldActors, Scenery},
     field_models::Models,
     model,
-    package::Package,
-    pe,
-    source::Source,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     animation::Skeleton,
     appearance::costume_resource,
@@ -18,10 +15,6 @@ use resonance_content::{
         LOCAL_MODEL_RESOURCES, STANDALONE_MODEL_RESOURCE_BASE,
         document::{self, Actor, Actors, AnimationBinding, ModelBinding, ModelKey, ModelMappings},
     },
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::FieldAnimationId;
 use symphonia_constants::{FIRST_SHARED_FIELD_RESOURCE, FieldModelId};
@@ -73,10 +66,9 @@ pub(crate) fn cook(
             .filter(|(_, name)| name.to_ascii_lowercase().ends_with(".bin"))
             .map(|(&id, name)| (id, name.clone()))
             .collect();
-        for slot in 16..package.len() {
-            if let Some(name) = package.reference(slot)?
-                && !name.to_ascii_lowercase().ends_with(".cam")
-            {
+        for member in package.references(16) {
+            let (slot, name) = member?;
+            if !name.to_ascii_lowercase().ends_with(".cam") {
                 local.insert(
                     LOCAL_MODEL_RESOURCES.start + (slot - 16) as u32,
                     name.to_owned(),
@@ -181,7 +173,7 @@ pub(crate) fn cook(
                 actor_model::Origin::Shared
             };
             models
-                .publish(source, library, &source_name, resource, &key, origin)
+                .publish(&source_name, resource, &key, origin)
                 .with_context(|| format!("field {id} actor {resource:#x}: {source_name}"))?;
             selections.insert(resource, (key, source_name));
         }
@@ -247,14 +239,11 @@ pub(crate) fn cook(
         documents.push(document);
     }
     scenery.report();
-    models.mappings = ModelMappings::new(
-        models
-            .mappings
-            .iter()
-            .map(|(id, key)| (id, key.clone()))
-            .chain(shared.into_iter().map(|(id, (key, _))| (id, key)))
-            .chain(services),
-    )?;
+    let additions = shared
+        .into_iter()
+        .map(|(id, (key, _))| (id, key))
+        .chain(services);
+    authoring::extend(&mut models.mappings, additions)?;
     field_extra::cook(source, library, models, documents, &mut pending)?;
     let mut unavailable = Vec::new();
     let mut unconverted = Vec::new();
@@ -265,22 +254,21 @@ pub(crate) fn cook(
             unconverted.push(resource);
         }
     }
-    if !unavailable.is_empty() {
-        eprintln!(
-            "  {} field resource references are absent from source archives",
-            unavailable.len()
-        );
-        for resource in unavailable {
-            eprintln!("    {resource}");
-        }
-    }
-    if !unconverted.is_empty() {
-        eprintln!(
-            "  {} available field resource references are not converted yet",
-            unconverted.len()
-        );
-        for resource in unconverted {
-            eprintln!("    {resource}");
+    for (resources, message) in [
+        (
+            unavailable,
+            "field resource references are absent from source archives",
+        ),
+        (
+            unconverted,
+            "available field resource references are not converted yet",
+        ),
+    ] {
+        if !resources.is_empty() {
+            eprintln!("  {} {message}", resources.len());
+            for resource in resources {
+                eprintln!("    {resource}");
+            }
         }
     }
     Ok(())
@@ -307,11 +295,31 @@ pub(crate) fn costumes(
 
 type Part = (String, resonance_content::secondary_motion::Definition);
 
+/// Reuse the native and cooked side of a rig as a pair within one cache.
+#[derive(Default)]
+pub(crate) struct RigCache(BTreeMap<String, (model::Rig, Skeleton)>);
+impl RigCache {
+    pub fn load(
+        &mut self,
+        source: &Source,
+        library: &Path,
+        descriptor: &str,
+        mesh: &str,
+    ) -> Result<&(model::Rig, Skeleton)> {
+        if !self.0.contains_key(descriptor) {
+            let rig = model::Rig::read(&source.require(descriptor)?)?;
+            let skeleton = Skeleton::from_glb(&output::read(&library.join(mesh))?)?;
+            self.0.insert(descriptor.to_owned(), (rig, skeleton));
+        }
+        Ok(&self.0[descriptor])
+    }
+}
+
 /// Field-local and dedicated party banks share the same body/outline rules.
 pub(crate) struct EventRigs<'a> {
     source: &'a Source,
     library: &'a Path,
-    rigs: BTreeMap<String, (model::Rig, Skeleton)>,
+    rigs: RigCache,
     parts: BTreeMap<(ModelKey, String), Vec<Part>>,
     clips: BTreeMap<(u32, usize), Clips>,
 }
@@ -321,7 +329,7 @@ impl<'a> EventRigs<'a> {
         Self {
             source,
             library,
-            rigs: BTreeMap::new(),
+            rigs: RigCache::default(),
             parts: BTreeMap::new(),
             clips: BTreeMap::new(),
         }
@@ -358,7 +366,7 @@ impl<'a> EventRigs<'a> {
                 self.parts.insert(selection.clone(), parts);
             }
             for (part, (descriptor, dynamics)) in self.parts[selection].iter().enumerate() {
-                let (rig, skeleton) = &self.rigs[descriptor];
+                let (rig, skeleton) = &self.rigs.0[descriptor];
                 match animation.binding(rig) {
                     crate::animation::Binding::Unmatched => continue,
                     crate::animation::Binding::Reset if field.is_some() => continue,
@@ -369,25 +377,21 @@ impl<'a> EventRigs<'a> {
                 } else {
                     descriptor.clone()
                 };
-                let motion = if let Some(path) = paths.get(&key) {
-                    path.clone()
-                } else {
+                let motion = output::shared_path(paths, key, |_| {
                     let clips = self.clips.entry((actor, part)).or_insert_with(|| {
+                        let group = format!("{actor:08x}-part-{part}");
                         Clips::new(match field {
-                            Some(field) => {
-                                format!("{}/motions/actor-{actor:08x}-part-{part}", field.key)
-                            }
-                            None => format!("motions/party/model-{actor:08x}-part-{part}"),
+                            Some(field) => format!("{}/motions/actor-{group}", field.key),
+                            None => format!("motions/party/model-{group}"),
                         })
                     });
-                    let name = match field {
-                        Some(_) => format!("resource-{resource:08x}"),
-                        None => format!("event-{resource:08x}"),
-                    };
-                    let path = clips.push(&name, &animation.bind(rig, skeleton)?, skeleton)?;
-                    paths.insert(key, path.clone());
-                    path
-                };
+                    let role = if field.is_some() { "resource" } else { "event" };
+                    clips.push(
+                        &format!("{role}-{resource:08x}"),
+                        &animation.bind(rig, skeleton)?,
+                        skeleton,
+                    )
+                })?;
                 rows.push(AnimationBinding {
                     actors: vec![selection.0.clone()],
                     parts: vec![part as u16],
@@ -402,8 +406,7 @@ impl<'a> EventRigs<'a> {
     }
 
     fn read_parts(&mut self, key: &ModelKey, member: &str) -> Result<Vec<Part>> {
-        let document: document::Model =
-            crate::authoring::read_json(self.library, &key.entry_path())?;
+        let document: document::Model = self.library.entry(key)?;
         let bytes = (!member.to_ascii_lowercase().ends_with(".tomdlb_d"))
             .then(|| self.source.require(member))
             .transpose()?;
@@ -417,12 +420,8 @@ impl<'a> EventRigs<'a> {
                     .context("actor has no body")?,
                 None => member,
             };
-            if !self.rigs.contains_key(descriptor) {
-                let rig = model::Rig::read(&self.source.require(descriptor)?)?;
-                let skeleton =
-                    Skeleton::from_glb(&crate::output::read(&self.library.join(spec.mesh))?)?;
-                self.rigs.insert(descriptor.to_owned(), (rig, skeleton));
-            }
+            self.rigs
+                .load(self.source, self.library, descriptor, &spec.mesh)?;
             parts.push((descriptor.to_owned(), spec.secondary_motion));
         }
         Ok(parts)
@@ -449,9 +448,7 @@ pub(crate) fn bank_entries(source: &Source, name: &str) -> Result<BTreeMap<u32, 
 fn ids_table(bytes: &[u8], count: usize) -> Result<Vec<u32>> {
     let size = (count - 1) * 2;
     ensure!(
-        bytes
-            .get(size..)
-            .context("truncated field actor IDs")?
+        lookup!(bytes[size..] => "truncated field actor IDs")?
             .iter()
             .all(|b| matches!(b, 0 | 0xfe)),
         "invalid field actor ID padding"
@@ -459,7 +456,7 @@ fn ids_table(bytes: &[u8], count: usize) -> Result<Vec<u32>> {
     let mut seen = BTreeSet::new();
     (0..count - 1)
         .map(|i| {
-            let id = u32::from(pe::half(bytes, i * 2)?);
+            let id = u32::from(half(bytes, i * 2)?);
             ensure!(
                 id > 9 && id != 24 && seen.insert(id),
                 "duplicate or reserved field actor ID {id}"

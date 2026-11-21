@@ -1,10 +1,10 @@
 //! Converters write independent documents. Publication groups them by owner.
 //! Full and focused imports use the same path for each generated document.
-use crate::{media, output};
-use anyhow::{Context, Result};
+use crate::media;
+use crate::prelude::*;
 use resonance_content::library;
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::fs;
 
 pub(crate) fn destination(path: &str) -> Option<String> {
     if !path.ends_with(".jsonc") {
@@ -102,7 +102,7 @@ pub(crate) fn group(
                 .iter()
                 .chain(&changes.removals)
                 .filter_map(|path| path.strip_suffix(media::SUFFIX))
-                .collect::<std::collections::BTreeSet<_>>();
+                .collect::<BTreeSet<_>>();
             if !banks.is_empty() {
                 rows.retain(|name, _| {
                     name.split_once('#')
@@ -133,8 +133,8 @@ pub(crate) fn group(
         if rows.is_empty() {
             retired.push(file);
         } else {
-            output::write(
-                &stage.join(file),
+            stage.save_bytes(
+                file,
                 &resonance_formats::json::to_vec(&Value::Object(rows))?,
             )?;
         }

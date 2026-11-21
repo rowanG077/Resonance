@@ -45,7 +45,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 .context("missing stun bird")?;
             let Declaration::Particle { template, visual } = &mut definition.templates[index]
             else {
-                anyhow::bail!("stun actor is not a particle")
+                bail!("stun actor is not a particle")
             };
             ensure!(
                 visual.texture.slot() == Some(0) && template.state.palettes[0] == 52,
@@ -83,7 +83,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .sum::<usize>();
         definition.artwork = Some(Artwork::from_models(textures, models.clone())?);
         super::bind_scene_opacity(&mut definition)?;
-        output::json(&library.join(document), &definition)?;
+        library.save(document, &definition)?;
         eprintln!(
             "  Resident {name} effects: {} programs, {} templates, {images} images",
             definition.programs.len(),
@@ -99,11 +99,11 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .all(|&member| member < common[4]),
         "contact feedback selects an absent common program"
     );
-    output::json(&library.join(battle_effect::TINTS_PATH), &tints)?;
+    library.save(battle_effect::TINTS_PATH, &tints)?;
     Ok(())
 }
 
-fn feedback_tints(image: &pe::Image) -> Result<Tints> {
+fn feedback_tints(image: &PeImage) -> Result<Tints> {
     let operand = |at, opcode: &[u8], size| {
         image
             .slice(at, opcode.len() + size)?
@@ -136,12 +136,12 @@ fn feedback_tints(image: &pe::Image) -> Result<Tints> {
         at += if slot < 0x80 { 8 } else { 11 };
     }
 
-    let effects = pe::word(operand(0x465647, &[0x8a, 0x82], 4)?, 0)?;
+    let effects = word(operand(0x465647, &[0x8a, 0x82], 4)?, 0)?;
     ensure!(
-        effects == pe::word(operand(0x465748, &[0x8a, 0x80], 4)?, 0)?,
+        effects == word(operand(0x465748, &[0x8a, 0x80], 4)?, 0)?,
         "contact feedback callbacks select different tables"
     );
-    let flashes = pe::word(operand(0x4657ff, &[0x8b, 0x04, 0x95], 4)?, 0)?;
+    let flashes = word(operand(0x4657ff, &[0x8b, 0x04, 0x95], 4)?, 0)?;
     // Technique admission writes only RGB to the actor. Keep the unused
     // alpha channel opaque in the editable document.
     let admission = |at| -> Result<_> {
@@ -158,7 +158,7 @@ fn feedback_tints(image: &pe::Image) -> Result<Tints> {
             scan: stack_word(0x466ba0, 0x48)?,     // Magic Lens
             debuff: stack_word(0x40998e, 0x4c)?,   // Power Seal
         },
-        contact_effects: image.slice(effects, 10)?.try_into()?,
+        contact_effects: *image.bytes::<10>(effects)?,
         contact_colors: image.slice(flashes, 40)?.as_chunks::<4>().0.try_into()?,
         admission_colors: AdmissionColors {
             basic: admission(0x43f873)?,

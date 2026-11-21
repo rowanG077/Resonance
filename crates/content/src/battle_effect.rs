@@ -112,8 +112,7 @@ impl EffectTexture {
     }
 }
 
-#[symphonia_script::asset(omit_none, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(sparse(origin, step), kind, omit_none, PartialEq, Eq)]
 pub enum UvAnimation {
     Frames {
         frames: Vec<UvFrame>,
@@ -121,9 +120,7 @@ pub enum UvAnimation {
         loop_start: Option<usize>,
     },
     Scroll {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         origin: [i16; 2],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         step: [i16; 2],
         interval: u32,
     },
@@ -135,8 +132,7 @@ pub struct UvFrame {
     pub change: UvChange,
 }
 
-#[symphonia_script::asset(Copy, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, Copy, PartialEq, Eq)]
 pub enum UvChange {
     Rectangle { rect: [i16; 4] },
     Palette { index: u8 },
@@ -224,7 +220,7 @@ pub enum ParticleGeometry {
     },
 }
 
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(sparse, PartialEq)]
 pub struct ParticleState {
     /// Birth overrides for the authored per-segment displacement.
     #[serde(default, skip_serializing_if = "segment_offset_unset")]
@@ -233,36 +229,24 @@ pub struct ParticleState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(with = "labels::blend::optional")]
     pub blend: Option<u8>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub cull_back: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ribbon_depth: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub velocity: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angles: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angular_velocity: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub orbit: [f32; 3],
+    #[required]
     pub geometry: ParticleGeometry,
+    #[required]
     pub colors: [[i16; 4]; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub brighten: [u8; 4],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brighten_until: Option<u32>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub uv: [i16; 4],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub palettes: [u8; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub geometry_count: u8,
     /// Repeat this billboard at the current positions of the owner's tagged bones.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_group: Option<u8>,
 }
 
@@ -278,10 +262,9 @@ pub struct PeriodicEffect<Child = u16> {
 }
 
 /// Particle motion parameters; rendering resources are bound at loading.
-#[symphonia_script::asset(omit_none, PartialEq, symphonia_script::TryMap)]
+#[symphonia_script::asset(sparse, PartialEq, symphonia_script::TryMap)]
 pub struct ParticleTemplate<Child = u16> {
     /// Advance while a cinematic holds ordinary battle effects.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub during_pause: bool,
     pub lifetime: Option<u32>,
     /// Integrate and draw in the current pose of this owner bone.
@@ -289,30 +272,23 @@ pub struct ParticleTemplate<Child = u16> {
     /// Follow this bone's world position while retaining independent particle motion.
     pub follow_bone: Option<u8>,
     /// Refresh the origin from the effect's attachment on each particle visit.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub follow_origin: bool,
     /// Face successive followed positions instead of integrating angular motion.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub follow_orientation: bool,
     /// Preserve authored angles and orbit instead of advancing their motion.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_orientation: bool,
     /// Move the emission origin; local displacement remains independent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub origin_motion: bool,
     /// Add this declaration value to the model's world Y coordinate.
     pub model_elevation: Option<f32>,
     /// Model height is local to the ground rather than the emission origin.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model_ground_relative: bool,
     /// Submit this particle in its selected actor's ordered drawing lists.
     /// The visual recipe selects the side of the actor drawing pass.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_after_target: bool,
     /// Reflect vertical velocity at the floor after integration.
     pub ground_restitution: Option<f32>,
     /// Keep the particle above the floor without changing its downward motion.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ground_clamp: bool,
     /// Emit this member from the same bank at each floor bounce.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,27 +299,20 @@ pub struct ParticleTemplate<Child = u16> {
     /// Emit a detached member on the first particle visit and each interval thereafter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub periodic_effect: Option<PeriodicEffect<Child>>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub element_tint: bool,
+    #[required]
     pub state: ParticleState,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub jerk: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub orbit_velocity: [f32; 3],
     /// Integrate the local offset as XYZ rather than advancing its angle.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub linear_orbit: bool,
     /// None keeps geometry acceleration active for the full lifetime.
     pub geometry_acceleration_until: Option<u32>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub gradient: bool,
     /// Brightening advances the primary color while retaining the secondary
     /// gradient endpoint. Ordinary fading still advances both colors.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub brighten_primary_only: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub fade: [u8; 4],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub fade_from: u32,
     pub uv_animation: Option<UvAnimation>,
 }

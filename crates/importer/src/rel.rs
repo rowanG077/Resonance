@@ -1,7 +1,5 @@
 //! Stored REL sections and local data relocations needed by world tables.
-use crate::dol;
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 
 pub(crate) struct Rel {
     bytes: Vec<u8>,
@@ -14,15 +12,13 @@ impl Rel {
         let count = dol::u32(&bytes, 12)? as usize;
         ensure!(count <= 32, "invalid REL section count");
         let table = dol::u32(&bytes, 16)? as usize;
-        let sections = (0..count)
-            .map(|id| {
-                let row = table + id * 8;
-                Ok((
-                    (dol::u32(&bytes, row)? & !3) as usize,
-                    dol::u32(&bytes, row + 4)? as usize,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let sections = read_rows(0..count, |id| {
+            let row = table + id * 8;
+            Ok((
+                (dol::u32(&bytes, row)? & !3) as usize,
+                dol::u32(&bytes, row + 4)? as usize,
+            ))
+        })?;
         let mut pointers = BTreeMap::new();
         let module_id = dol::u32(&bytes, 0)?;
         let start = dol::u32(&bytes, 40)? as usize;
@@ -36,9 +32,7 @@ impl Rel {
             let mut cursor = dol::u32(&bytes, entry + 4)? as usize;
             let (mut section, mut offset) = (0usize, 0usize);
             loop {
-                let row = bytes
-                    .get(cursor..cursor + 8)
-                    .context("truncated REL relocation")?;
+                let row = lookup!(bytes[cursor..cursor + 8] => "truncated REL relocation")?;
                 let delta = dol::u16(row, 0)? as usize;
                 let kind = row[2];
                 let target = row[3] as usize;
@@ -55,12 +49,8 @@ impl Rel {
                             .checked_add(delta)
                             .context("REL relocation overflow")?;
                         if kind == 1 && module == module_id {
-                            ensure!(
-                                pointers
-                                    .insert((section, offset), (target, addend))
-                                    .is_none(),
-                                "duplicate REL data pointer"
-                            );
+                            declare!(pointers, (section, offset) => (target, addend),
+                                "duplicate REL data pointer");
                         }
                     }
                 }
@@ -74,18 +64,16 @@ impl Rel {
     }
 
     pub fn slice(&self, section: usize, offset: usize, size: usize) -> Result<&[u8]> {
-        let &(base, extent) = self.sections.get(section).context("missing REL section")?;
+        let &(base, extent) = lookup!(self.sections[section] => "missing REL section")?;
         ensure!(
             base > 0 && offset.checked_add(size).is_some_and(|end| end <= extent),
             "REL read outside stored section {section}:{offset:#x}"
         );
-        self.bytes
-            .get(base + offset..base + offset + size)
-            .context("truncated REL section")
+        lookup!(self.bytes[base + offset..base + offset + size] => "truncated REL section")
     }
 
     pub fn tail(&self, section: usize, offset: usize) -> Result<&[u8]> {
-        let &(_, extent) = self.sections.get(section).context("missing REL section")?;
+        let &(_, extent) = lookup!(self.sections[section] => "missing REL section")?;
         ensure!(offset < extent, "REL offset exceeds stored section");
         self.slice(section, offset, extent - offset)
     }

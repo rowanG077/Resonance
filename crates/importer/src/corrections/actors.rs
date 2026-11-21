@@ -1,9 +1,7 @@
 //! Correct the field model before the importer binds local and shared animations.
 //! Generated shells then follow the body rig without separate clip overrides.
-use crate::{battle_effects, model};
-use anyhow::{Context, Result};
+use crate::{battle_effects, model, prelude::*};
 use resonance_content::ScenePart;
-use std::path::Path;
 
 pub(crate) fn outline(owner: &str) -> Option<bool> {
     match owner {
@@ -43,7 +41,7 @@ pub(crate) fn effect(
                 .context("save circle has no light column")?;
             material.draw_order = last;
             let [uvs] = column.texcoords.as_mut_slice() else {
-                anyhow::bail!("save circle needs one light-column UV channel");
+                bail!("save circle needs one light-column UV channel");
             };
             for uv in uvs {
                 uv[1] -= 1.;

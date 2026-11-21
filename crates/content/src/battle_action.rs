@@ -43,10 +43,9 @@ pub struct Engagement {
 }
 
 /// Enemy choices and their resolved contact resources.
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, A: Deserialize<'de>, I: Deserialize<'de>"))]
 pub struct EnemyActions<E = EnemyExecution, A = crate::battle_voice::Sound, I = u16> {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rows: Vec<EnemyAction<E, A, I>>,
     #[serde(default, skip_serializing_if = "EnemyPolicy::is_empty")]
     pub policy: EnemyPolicy,
@@ -61,20 +60,17 @@ impl<E, A, I> Default for EnemyActions<E, A, I> {
     }
 }
 
-#[symphonia_script::asset(omit_none, Default)]
+#[symphonia_script::asset(sparse, Default)]
 pub struct EnemyPolicy {
     /// Set current and maximum health after ordinary difficulty scaling.
     pub fixed_hp: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub normalize_affinities: Vec<AffinityNormalization>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub back_row: Vec<EnemyBackRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walk_override: Option<EnemyWalkOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cast_override: Option<EnemyCastOverride>,
     pub behavior: Option<EnemyBehavior>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub items_forbidden: bool,
     /// Requires an encounter event to release the enemy's health hold.
     pub event_hp_hold: Option<EventHpHold>,
@@ -106,16 +102,14 @@ pub struct EventHpHold {
 }
 
 /// Return these damage responses to normal when every event flag is set.
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(elements, neutral))]
 pub struct AffinityNormalization {
     pub flags: Vec<u16>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Element>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub neutral: bool,
 }
 
-#[symphonia_script::asset(omit_none, snake_case)]
+#[symphonia_script::asset(sparse(airborne_recover_in_air), omit_none, snake_case)]
 pub enum EnemyBehavior {
     /// Adopt recoil traits permanently after crossing the health threshold.
     HealthRecoil {
@@ -178,7 +172,6 @@ pub enum EnemyBehavior {
         revealed_bones: Vec<String>,
         reveal_armor: Option<u8>,
         airborne_hp_percent: u8,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         airborne_recover_in_air: bool,
         airborne_walk_speed: f32,
         #[serde(with = "crate::battle_motion::pairs")]
@@ -236,37 +229,24 @@ pub struct EnemyBackRow {
     pub weight: u8,
 }
 
-#[symphonia_script::asset(PartialEq, Eq)]
+#[symphonia_script::asset(sparse, PartialEq, Eq)]
 #[serde(bound(deserialize = "I: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct EnemyRequirements<I = u16> {
+    #[required]
     pub difficulty: std::ops::RangeInclusive<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hp_percent: Option<u8>,
     /// Maximum available enemies, including the actor choosing this action.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_enemies: Option<u8>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub priority: bool,
     /// Starting the action consumes its eligibility for the rest of this battle.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub once_per_battle: bool,
     /// Requires active Over Limit and spends it when the finisher starts.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overlimit_finisher: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub target_guarding: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub followup_only: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub followup_requires_hit: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub predicates: Vec<EnemyPredicate<I>>,
 }
 
@@ -344,8 +324,7 @@ impl TryFrom<u8> for TargetPolicy {
 }
 
 /// Decoded action data, independent of an enemy's catalogue identity.
-#[symphonia_script::asset]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict)]
 pub enum EnemyExecution<A = EnemyAttack> {
     Attack(A),
     Physical {
@@ -362,24 +341,19 @@ pub enum SpellSlot {
     Secondary,
 }
 
-#[symphonia_script::asset(omit_none, PartialEq)]
+#[symphonia_script::asset(sparse(chain_at, armor, vulnerable, events), omit_none, PartialEq)]
 #[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
 pub struct EnemyAttack<E = EnemyEvent> {
     /// Elapsed gameplay ticks, including animation blend holds.
     pub duration: u16,
     /// One follow-up attempt on the same elapsed clock as the attack events.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
     pub recovery_ticks: u8,
     pub recovery_pose: ActionPose,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub armor: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub vulnerable: [u16; 2],
     pub contact_recovery: Option<EnemyContactRecovery>,
     /// Event times use the same elapsed clock as duration.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<(u16, E)>,
 }
 
@@ -397,22 +371,24 @@ pub struct EnemyContactRecovery {
     pub expressions: [u8; 4],
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
+// Enemy phase changes use the same playback defaults as attack poses.
+pub(crate) const POSE_RATE: f32 = 0.5;
+pub(crate) const POSE_BLEND: u8 = 4;
+
+#[symphonia_script::asset(sparse, Copy, PartialEq)]
 #[serde(bound = "M: crate::battle_motion::Label")]
 #[derive(symphonia_script::TryMap)]
 pub struct ActionPose<M = u16> {
     #[serde(with = "crate::battle_motion")]
     pub clip: M,
     /// Positions in the decoded clip's frame units.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub start: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<f32>,
-    #[serde(default = "pose_rate", skip_serializing_if = "ordinary_pose_rate")]
+    #[initial(POSE_RATE)]
     pub rate: f32,
-    #[serde(default = "pose_blend", skip_serializing_if = "ordinary_pose_blend")]
+    #[initial(POSE_BLEND)]
     pub blend: u8,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repeat: bool,
 }
 
@@ -436,19 +412,17 @@ pub struct MeleeContact<H = ActionHit> {
     pub hit: H,
 }
 
-#[symphonia_script::asset(snake_case, PartialEq)]
+#[symphonia_script::asset(sparse(skill, feedback), snake_case, PartialEq)]
 pub enum EnemyEvent {
     /// A callback command uses the ordinary authored action contract.
     AuthoredCallback {
         /// Override the physical arte's artwork for this projectile only.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         skill: Option<crate::arte::document::Key>,
         event: Box<crate::battle_normal::Event>,
     },
     /// A stored skill presentation command on this enemy's own action clock.
     SkillPresentation {
         /// Override the physical arte's artwork for this command only.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         skill: Option<crate::arte::document::Key>,
         event: crate::battle_martial::Presentation,
     },
@@ -503,7 +477,6 @@ pub enum EnemyEvent {
     Projectile {
         definition: Box<crate::battle_projectile::Projectile>,
         hit: ActionHit,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         feedback: Option<crate::battle_martial::ProjectileFeedback>,
     },
     /// Emit at up to two distinct living opponents, retreating from their ground positions.
@@ -719,118 +692,65 @@ impl EnemyExecution {
     }
 }
 
-#[symphonia_script::asset(omit_none, Copy, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, Copy, PartialEq, Eq)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, S: Deserialize<'de>"))]
 pub struct ActionHit<E = u16, S = u16> {
+    #[required]
     pub kind: crate::battle_projectile::DamageKind,
     /// Additional contact program in the attacking enemy's effect bank.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<E>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub effect_on_guard: bool,
     /// Omit the default blocking sound while retaining the authored contact cue.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress_guard_sound: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capture: bool,
     pub sound: Option<S>,
+    #[required]
     pub power: Power,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub element: HitElement,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub arte: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prevents_defeat: bool,
     /// Award the finisher grade bonus when this contact defeats an enemy.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub finisher_grade: bool,
     /// Restore nominal contact damage to the attacker on an unguarded, unsuppressed hit.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hp_drain: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suppress_reaction: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_reaction: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alternate_motion: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub knock_down: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hits_down: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub breaks_guard: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unbreakable_guard: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lift_guard: bool,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub guard_pressure: u8,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bypass_guard: bool,
-    #[serde(default = "hitstun", skip_serializing_if = "ordinary_hitstun")]
+    #[initial(20)]
     pub hitstun: u8,
-    #[serde(default = "cooldown", skip_serializing_if = "ordinary_cooldown")]
+    #[initial(30)]
     pub cooldown: u8,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub stun_chance: u8,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub stagger: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub armor_damage: u8,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub recoil: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub recoil_delay: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<HitCondition>,
 }
 
-pub(crate) fn pose_rate() -> f32 {
-    0.5
-}
-pub(crate) fn ordinary_pose_rate(value: &f32) -> bool {
-    *value == pose_rate()
-}
-pub(crate) fn pose_blend() -> u8 {
-    4
-}
-pub(crate) fn ordinary_pose_blend(value: &u8) -> bool {
-    *value == pose_blend()
-}
-fn one() -> u8 {
-    1
-}
-fn is_one(value: &u8) -> bool {
-    *value == one()
-}
-fn hitstun() -> u8 {
-    20
-}
-fn ordinary_hitstun(value: &u8) -> bool {
-    *value == hitstun()
-}
-fn cooldown() -> u8 {
-    30
-}
-fn ordinary_cooldown(value: &u8) -> bool {
-    *value == cooldown()
-}
-
-#[symphonia_script::asset(omit_none)]
+#[symphonia_script::asset(sparse)]
 #[serde(bound(deserialize = "E: Deserialize<'de>, A: Deserialize<'de>, I: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct EnemyAction<E = EnemyExecution, A = crate::battle_voice::Sound, I = u16> {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub physical_arte: bool,
+    #[required]
     pub weight: u8,
     /// Saved story flag required when the encounter begins.
     pub required_flag: Option<u16>,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cast_ticks: Option<u16>,
     /// Hit armor installed when this spell begins chanting, including zero.
     pub cast_armor: Option<u8>,
@@ -838,34 +758,27 @@ pub struct EnemyAction<E = EnemyExecution, A = crate::battle_voice::Sound, I = u
     #[serde(skip_serializing_if = "EnemyActionVoices::is_empty")]
     pub voices: EnemyActionVoices<A>,
     /// A follow-up selects from the next numbered group.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub chain_group: u8,
     /// Percentage chance; zero disables follow-ups.
-    #[serde(default)]
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub followup_chance: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_policy: Option<TargetPolicy>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub target_allies: bool,
+    #[required]
     pub requirements: EnemyRequirements<I>,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub return_to_formation: bool,
     /// Use running motion and speed while returning to formation.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub run_return: bool,
     #[serde(default)]
     pub approach: EnemyApproach,
+    #[required]
     pub range: [i16; 2],
+    #[required]
     pub approach_range: i16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub approach_minimum: i16,
+    #[required]
     pub guard_chance: i8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub tp: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<E>,

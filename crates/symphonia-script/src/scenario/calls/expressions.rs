@@ -80,8 +80,8 @@ impl Expressions {
         }
     }
 
-    pub(super) fn memory(&self) -> &Memory {
-        &self.memory
+    pub(super) fn into_memory(self) -> Memory {
+        self.memory
     }
 
     fn load(&self, reference: Reference) -> Option<Value> {

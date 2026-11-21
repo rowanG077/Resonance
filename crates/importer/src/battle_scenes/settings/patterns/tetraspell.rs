@@ -1,8 +1,7 @@
 //! Indignation Judgment and Tetraspell share five contacts and retain their own artwork.
 use super::*;
-use battle_scene::PatternAim;
 
-pub(super) fn read(image: &pe::Image, voice: &Voice<'_>) -> Result<SpellRecipe> {
+pub(super) fn read(image: &PeImage, voice: &Voice<'_>) -> Result<SpellRecipe> {
     let descriptor = image.word(0x8e9b08 + 298 * 4)?;
     ensure!(
         image.word(descriptor)? == 0x41a310
@@ -38,13 +37,13 @@ pub(super) fn read(image: &pe::Image, voice: &Voice<'_>) -> Result<SpellRecipe> 
         ],
     )?;
     let ticks = [
-        u16::from(image.byte(0x41a5fb)?),
-        u16::from(image.byte(0x41a66d)?),
-        image.word(0x41a6df)?.try_into()?,
-        image.word(0x41a758)?.try_into()?,
-        image.word(0x41a7ce)?.try_into()?,
+        image.small(0x41a5fb)?,
+        image.small(0x41a66d)?,
+        image.narrow(0x41a6df)?,
+        image.narrow(0x41a758)?,
+        image.narrow(0x41a7ce)?,
     ];
-    let tick: u16 = image.word(0x41a58e)?.try_into()?;
+    let tick: u16 = image.narrow(0x41a58e)?;
     // The callback adds a displacement to the live tick register for its voice.
     let line = u32::from(tick) + u32::from(image.byte(0x41a5a5)?);
     let recipe = PatternSpell {
@@ -67,7 +66,7 @@ pub(super) fn read(image: &pe::Image, voice: &Voice<'_>) -> Result<SpellRecipe> 
             enemy_portrait: Some(battle_scene::EnemyPortrait::Shared),
             enemy_speaker: None,
         }),
-        ..PatternSpell::new(PatternOrigin::SceneGround { toward_caster: 1. })
+        ..PatternSpell::new(GROUND)
     };
     Ok(SpellRecipe::FixedPattern(recipe))
 }

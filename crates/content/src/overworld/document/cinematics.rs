@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type Key = ResourceKey<Presentation>;
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(dialogue), omit_none, strict)]
 pub struct Presentation {
     pub world: World,
     pub return_state: Option<crate::overworld::TravelState>,
@@ -20,7 +20,6 @@ pub struct Presentation {
     #[asset_schema(as = "crate::media::links::CameraFile")]
     pub camera: String,
     pub actors: BTreeMap<u8, ModelKey>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogue: Vec<CinematicDialogue>,
     #[serde(default = "visible_sky")]
     pub sky: bool,
@@ -33,14 +32,12 @@ fn visible_sky() -> bool {
     true
 }
 
-#[symphonia_script::asset(omit_none, strict, Default)]
+#[symphonia_script::asset(sparse, strict, Default)]
 pub struct Completion {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<CompletionEffect>,
     pub next: Option<Key>,
 }
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum CompletionEffect {
     SetGlobal { index: u16, value: i32 },
     SetReturnMount { mount: Mount },

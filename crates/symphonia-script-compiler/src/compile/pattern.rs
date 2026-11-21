@@ -30,30 +30,13 @@ impl Space {
     }
 }
 
-enum Test {
-    Word(i32),
-    Managed {
-        value: serde_json::Value,
-        ty: TypeId,
-        tag: Option<ManagedOp>,
-    },
-}
-
-struct Arm<'a> {
-    key: Key<'a>,
-    test: Test,
-    bindings: Vec<Ty>,
-    /// A managed constructor can expose its payload before binding it.
-    project: Option<TypeId>,
-}
-
 impl<'source> Body<'_, 'source> {
     pub(super) fn match_value(
         &mut self,
         value: &Expr,
         arms: &'source [(Pattern, Vec<Statement>)],
         at: &Location,
-    ) -> Result<bool, Diagnostic> {
+    ) -> Checked<bool> {
         let ty = self.expr(value, None)?;
         let temporary = self.reserve(&ty, at)?;
         self.store(temporary, &ty, at)?;
@@ -63,8 +46,8 @@ impl<'source> Body<'_, 'source> {
             Ty::Option(inner) => Space::Option(inner.as_ref().clone()),
             Ty::Enum(name) => Space::Enum(self.compiler.enums[name].len()),
             Ty::Managed(id) => {
-                let graph = self.compiler.metadata_graph();
-                match &graph.get(graph.resolve_alias(*id)).shape {
+                let graph = self.compiler.graph();
+                match graph.shape(*id) {
                     Shape::Option(inner) => Space::Option(Ty::Managed(*inner)),
                     Shape::Bool => Space::Bool,
                     Shape::Enum { variants, .. } => Space::Enum(variants.len()),
@@ -74,7 +57,7 @@ impl<'source> Body<'_, 'source> {
                         .map_or(Space::Open, |cases| Space::Enum(cases.len())),
                 }
             }
-            _ => return Err(at.error("match expects an enum, optional value, bool or i32")),
+            _ => return at.reject("match expects an enum, optional value, bool or i32"),
         };
         let mut covered = BTreeSet::new();
         let mut wildcard = false;
@@ -82,15 +65,38 @@ impl<'source> Body<'_, 'source> {
         let mut returns = !arms.is_empty();
         for (pattern, statements) in arms {
             if wildcard {
-                return Err(at.error("match arm after wildcard is unreachable"));
+                return at.reject("match arm after wildcard is unreachable");
             }
             self.scopes.push(Scope::default());
             let branch = if matches!(pattern, Pattern::Wildcard) {
                 wildcard = true;
                 None
             } else {
-                let arm = self.pattern_arm(&ty, &space, pattern, at)?;
-                Some(self.enter_arm(arm, pattern, temporary, &mut covered, at)?)
+                self.emit(Op::LoadLocal(temporary), at);
+                let mut payload = None;
+                let key = if let Pattern::Variant(name, names) = pattern {
+                    let (case, bindings, project) =
+                        self.variant_test(&ty, &space, name, names.len(), at)?;
+                    payload = Some((names, bindings, project));
+                    Key::Case(case)
+                } else {
+                    self.literal_test(&ty, &space, pattern, at)?
+                };
+                if !covered.insert(key) {
+                    return at.reject("duplicate match arm");
+                }
+                let skip = self.emit(Op::BranchFalseStack(0), at);
+                if let Some((names, bindings, project)) = payload {
+                    self.bind_payload(
+                        temporary,
+                        matches!(ty, Ty::Managed(_)),
+                        names,
+                        bindings,
+                        project,
+                        at,
+                    )?;
+                }
+                Some(skip)
             };
             returns &= self.block(statements)?;
             endings.push(self.emit(Op::Jump(0), at));
@@ -104,7 +110,7 @@ impl<'source> Body<'_, 'source> {
                 .size()
                 .is_some_and(|n| (0..n).all(|i| covered.contains(&Key::Case(i))))
         {
-            return Err(at.error("match is not exhaustive"));
+            return at.reject("match is not exhaustive");
         }
         for jump in endings {
             self.patch(jump, self.pc());
@@ -112,81 +118,70 @@ impl<'source> Body<'_, 'source> {
         Ok(returns)
     }
 
-    fn enter_arm<'p>(
+    fn bind_payload(
         &mut self,
-        arm: Arm<'p>,
-        pattern: &Pattern,
         temporary: u16,
-        covered: &mut BTreeSet<Key<'p>>,
+        managed: bool,
+        names: &[String],
+        bindings: Vec<Ty>,
+        project: Option<TypeId>,
         at: &Location,
-    ) -> Result<usize, Diagnostic> {
-        self.emit(Op::LoadLocal(temporary), at);
-        let managed = matches!(arm.test, Test::Managed { .. });
-        match arm.test {
-            Test::Word(word) => {
-                self.emit(Op::Push(word), at);
-                self.emit(Op::Binary(B::Eq), at);
-            }
-            Test::Managed { value, ty, tag } => {
-                if let Some(tag) = tag {
-                    self.metadata_emit(tag, at);
-                }
-                self.metadata_literal(value, ty, at)?;
-                self.metadata_emit(ManagedOp::NumericBinary { op: B::Eq, ty }, at);
-            }
-        }
-        if !covered.insert(arm.key) {
-            return Err(at.error("duplicate match arm"));
-        }
-        let skip = self.emit(Op::BranchFalseStack(0), at);
-        if let Pattern::Variant(_, names) = pattern {
-            let mut offset = 1;
-            let tuple = arm.bindings.len() > 1;
-            for (index, (name, binding)) in names.iter().zip(arm.bindings).enumerate() {
-                if name != "_" {
-                    let local = self.local(name, binding.clone(), false, at)?;
-                    if managed {
-                        self.emit(Op::LoadLocal(temporary), at);
-                        if let Some(id) = arm.project {
-                            self.metadata_emit(ManagedOp::Project(id), at);
-                        }
-                        if tuple {
-                            self.integer_literal(index as i32, at)?;
-                            self.metadata_emit(ManagedOp::Index, at);
-                        }
-                    } else {
-                        self.load(temporary + offset, &binding, at)?;
+    ) -> Checked {
+        let mut offset = 1;
+        let tuple = bindings.len() > 1;
+        for (index, (name, binding)) in names.iter().zip(bindings).enumerate() {
+            if name != "_" {
+                let local = self.local(name, binding.clone(), false, at)?;
+                if managed {
+                    self.emit(Op::LoadLocal(temporary), at);
+                    if let Some(id) = project {
+                        self.emit(ManagedOp::Project(id), at);
                     }
-                    self.store(local.base, &binding, at)?;
+                    if tuple {
+                        self.integer_literal(index as i32, at)?;
+                        self.emit(ManagedOp::Index, at);
+                    }
+                } else {
+                    self.load(temporary + offset, &binding, at)?;
                 }
-                offset += self.compiler.width(&binding, at)?;
+                self.store(local.base, &binding, at)?;
             }
+            offset += self.compiler.width(&binding, at)?;
         }
-        Ok(skip)
+        Ok(())
     }
 
-    fn pattern_arm<'p>(
-        &self,
+    fn word_test(&mut self, word: i32, at: &Location) {
+        self.emit(Op::Push(word), at);
+        self.emit(Op::Binary(B::Eq), at);
+    }
+
+    fn managed_test(&mut self, ty: TypeId, value: serde_json::Value, at: &Location) -> Checked {
+        self.metadata_literal(value, ty, at)?;
+        self.emit(ManagedOp::NumericBinary { op: B::Eq, ty }, at);
+        Ok(())
+    }
+
+    fn literal_test<'p>(
+        &mut self,
         ty: &Ty,
         space: &Space,
         pattern: &'p Pattern,
         at: &Location,
-    ) -> Result<Arm<'p>, Diagnostic> {
-        if let Pattern::Variant(name, names) = pattern {
-            return self.variant_arm(ty, space, name, names.len(), at);
-        }
-        let (key, test) = match (ty, pattern) {
-            (&BOOL, Pattern::Bool(value)) => (
-                Key::Case(usize::from(*value)),
-                Test::Word(i32::from(*value)),
-            ),
+    ) -> Checked<Key<'p>> {
+        Ok(match (ty, pattern) {
+            (&BOOL, Pattern::Bool(value)) => {
+                self.word_test(i32::from(*value), at);
+                Key::Case(usize::from(*value))
+            }
             (&INT, Pattern::Integer(text)) => {
                 let (literal_type, word) = number_value(text, at)?;
                 self.compiler.same(&INT, &literal_type, at)?;
-                (Key::Integer(i128::from(word)), Test::Word(word))
+                self.word_test(word, at);
+                Key::Integer(i128::from(word))
             }
             (Ty::Managed(id), _) => {
-                let graph = self.compiler.metadata_graph();
+                let graph = self.compiler.graph();
                 let (key, value) = match pattern {
                     Pattern::Bool(value) => {
                         let key = if matches!(space, Space::Bool) {
@@ -199,11 +194,7 @@ impl<'source> Body<'_, 'source> {
                     Pattern::Text(text) => {
                         let case = graph.variants(*id).and_then(|cases| {
                             cases.iter().position(|v| {
-                                v.wire == *text
-                                    && matches!(
-                                        graph.get(graph.resolve_alias(v.ty)).shape,
-                                        Shape::Unit
-                                    )
+                                v.wire == *text && matches!(*graph.shape(v.ty), Shape::Unit)
                             })
                         });
                         (case.map_or(Key::Text(text), Key::Case), text.clone().into())
@@ -220,67 +211,51 @@ impl<'source> Body<'_, 'source> {
                     }
                     Pattern::Variant(..) | Pattern::Wildcard => unreachable!(),
                 };
-                (
-                    key,
-                    Test::Managed {
-                        value,
-                        ty: *id,
-                        tag: None,
-                    },
-                )
+                self.managed_test(*id, value, at)?;
+                key
             }
-            _ => return Err(at.error("pattern does not match the value type")),
-        };
-        Ok(Arm {
-            key,
-            test,
-            bindings: vec![],
-            project: None,
+            _ => return at.reject("pattern does not match the value type"),
         })
     }
 
-    fn variant_arm(
-        &self,
+    fn variant_test(
+        &mut self,
         ty: &Ty,
         space: &Space,
         name: &str,
         arity: usize,
         at: &Location,
-    ) -> Result<Arm<'static>, Diagnostic> {
+    ) -> Checked<(usize, Vec<Ty>, Option<TypeId>)> {
         let (prefix, short) = name
             .rsplit_once("::")
             .map_or((None, name), |(prefix, short)| (Some(prefix), short));
         let mut project = None;
-        let (index, test, bindings) = match ty {
+        let (index, bindings) = match ty {
             _ if let Space::Option(inner) = space => {
                 let managed = matches!(ty, Ty::Managed(_));
                 if !managed && prefix.is_some_and(|prefix| prefix != "Option") {
-                    return Err(at.error("optional pattern must use Some or None"));
+                    return at.reject("optional pattern must use Some or None");
                 }
                 let (index, bindings) = match short {
                     "None" => (0, vec![]),
                     "Some" => (1, vec![inner.clone()]),
                     _ if managed => {
-                        return Err(at.error("optional pattern requires None or Some(value)"));
+                        return at.reject("optional pattern requires None or Some(value)");
                     }
-                    _ => return Err(at.error(format!("unknown variant '{name}'"))),
+                    _ => return at.reject(format!("unknown variant '{name}'")),
                 };
-                let test = if managed {
+                if managed {
                     if arity != bindings.len() {
-                        return Err(at.error("optional pattern requires None or Some(value)"));
+                        return at.reject("optional pattern requires None or Some(value)");
                     }
-                    Test::Managed {
-                        value: index.into(),
-                        ty: self.compiler.metadata_named("i64"),
-                        tag: Some(ManagedOp::OptionTag),
-                    }
+                    self.emit(ManagedOp::OptionTag, at);
                 } else {
-                    Test::Word(index as i32)
-                };
-                (index, test, bindings)
+                    self.word_test(index as i32, at);
+                }
+                (index, bindings)
             }
             Ty::Managed(id) => {
-                let graph = self.compiler.metadata_graph();
+                let graph = self.compiler.graph();
                 let cases = graph
                     .variants(*id)
                     .ok_or_else(|| at.error("variant pattern requires an enum"))?;
@@ -292,10 +267,10 @@ impl<'source> Body<'_, 'source> {
                 let Some(Ty::Managed(ctor)) =
                     self.compiler.named_type(self.source_module, name, at)?
                 else {
-                    return Err(at.error("variant pattern must use its declared type"));
+                    return at.reject("variant pattern must use its declared type");
                 };
                 self.compiler.same(ty, &Ty::Managed(ctor), at)?;
-                let bindings = match (&graph.get(graph.resolve_alias(case.ty)).shape, arity) {
+                let bindings = match (graph.shape(case.ty), arity) {
                     (Shape::Unit, 0) => vec![],
                     (Shape::Record(_), 1) => vec![Ty::Managed(ctor)],
                     (Shape::Tuple(fields), n) if n > 1 && n == fields.len() => {
@@ -306,17 +281,10 @@ impl<'source> Body<'_, 'source> {
                         project = Some(ctor);
                         vec![Ty::Managed(case.ty)]
                     }
-                    _ => return Err(at.error("variant pattern has the wrong payload shape")),
+                    _ => return at.reject("variant pattern has the wrong payload shape"),
                 };
-                (
-                    index,
-                    Test::Managed {
-                        value: index.into(),
-                        ty: graph.exports()["i64"],
-                        tag: Some(ManagedOp::VariantTag(*id)),
-                    },
-                    bindings,
-                )
+                self.emit(ManagedOp::VariantTag(*id), at);
+                (index, bindings)
             }
             Ty::Enum(owner) => {
                 let prefix =
@@ -333,26 +301,27 @@ impl<'source> Body<'_, 'source> {
                     .enumerate()
                     .find(|(_, case)| case.name == short)
                     .ok_or_else(|| at.error(format!("unknown variant '{name}'")))?;
-                (index, Test::Word(case.tag), case.payload.clone())
+                let bindings = case.payload.clone();
+                self.word_test(case.tag, at);
+                (index, bindings)
             }
             &BOOL => {
                 let value = match short {
                     "false" => false,
                     "true" => true,
-                    _ => return Err(at.error(format!("unknown variant '{name}'"))),
+                    _ => return at.reject(format!("unknown variant '{name}'")),
                 };
-                (usize::from(value), Test::Word(i32::from(value)), vec![])
+                self.word_test(i32::from(value), at);
+                (usize::from(value), vec![])
             }
-            _ => return Err(at.error("variant pattern requires an enum")),
+            _ => return at.reject("variant pattern requires an enum"),
         };
         if bindings.len() != arity {
-            return Err(at.error("variant pattern has the wrong number of bindings"));
+            return at.reject("variant pattern has the wrong number of bindings");
         }
-        Ok(Arm {
-            key: Key::Case(index),
-            test,
-            bindings,
-            project,
-        })
+        if matches!(ty, Ty::Managed(_)) {
+            self.managed_test(self.compiler.named_id("i64"), index.into(), at)?;
+        }
+        Ok((index, bindings, project))
     }
 }

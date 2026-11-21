@@ -7,12 +7,10 @@ use crate::{
     resources::{Key, Resource},
 };
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Animation {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bindings: Vec<AnimationBinding>,
     /// Scenery tracks always use the idle slot on the selected scene section.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scenery: BTreeMap<ScenerySection, SceneryMotion>,
 }
 

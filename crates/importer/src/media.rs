@@ -1,13 +1,12 @@
 //! Each converter owns a complete bank. Its staging file is a usable mod
 //! collection. Library publication folds these banks into owner collections.
-use crate::{collections, output};
-use anyhow::{Context, Result};
+use crate::collections;
+use crate::prelude::*;
 use resonance_content::{
     library,
     media::{Binding, split_language, validate_name},
 };
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, path::Path};
 
 pub(crate) const SUFFIX: &str = ".media.collection.jsonc";
 
@@ -20,7 +19,7 @@ pub fn write(library: &Path, bank: &str, members: &BTreeMap<String, Binding>) ->
         entry.validate().with_context(|| name.clone())?;
         rows.insert(name, entry);
     }
-    output::json(&library.join(format!("{bank}{SUFFIX}")), &rows)
+    library.save(format!("{bank}{SUFFIX}"), &rows)
 }
 
 fn rows(library: &Path, bank: &str) -> Result<Map<String, Value>> {

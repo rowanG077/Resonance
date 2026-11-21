@@ -1,17 +1,16 @@
 //! Executable-owned launch callbacks normalized to ordinary martial events.
-use crate::{package::scene_member, pe, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::{package::scene_member, prelude::*};
 use resonance_content::{
     battle_action::ActionHit,
     battle_martial::{Attack, Presentation, gameplay_tick},
     battle_normal::Event,
     battle_projectile::{DamageKind, Projectile, ProjectileOrigin},
 };
+use schedule::Callback;
 mod finishers;
 mod guardian_field;
 mod schedule;
 mod seals;
-use schedule::Callback;
 
 /// Steam takes the upper 32 bits of the product before the final right shift.
 pub(crate) fn luck_divisor(multiplier: u32, shift: u8) -> Result<u16> {
@@ -30,12 +29,11 @@ pub(crate) fn toss_hammer(menu: &crate::text::Menu<'_>) -> Result<String> {
 /// keeps enemy blend holds, filtered callbacks and alternate tracks intact.
 pub(crate) fn publish_action(
     source: &Source,
-    library: &std::path::Path,
+    library: &Path,
     key: &resonance_content::action::Key,
     member: u16,
     execution: resonance_content::action::Execution,
 ) -> Result<()> {
-    use crate::output;
     use resonance_content::{
         action::{Definition, Execution},
         battle_action::{EnemyEvent, EnemyExecution},
@@ -77,7 +75,7 @@ pub(crate) fn publish_action(
         motions: Default::default(),
         execution,
     };
-    output::resource(library, key, &action)?;
+    library.publish(key, &action)?;
     let count = notices(&mut action.execution).len();
     if count == 0 {
         return Ok(());
@@ -123,7 +121,7 @@ pub(crate) fn publish_action(
 /// The same callbacks run on enemies with their own pose tracks. Keep raw
 /// callback ages here so the enemy compiler applies those blend holds once.
 pub(crate) fn enemy_finisher(
-    image: &pe::Image,
+    image: &PeImage,
     catalogue: &crate::battle_martial::Catalogue,
     member: u16,
     enemy: u16,
@@ -235,19 +233,19 @@ pub(crate) fn attach(
 /// Both specify the sound priority before the cue ID.
 fn positional_sound(args: &[u8]) -> Result<Event> {
     Ok(Event::Sound {
-        cue: pe::word(args, 9)?.try_into()?,
+        cue: word(args, 9)?.try_into()?,
         priority: args[1],
     })
 }
 
-fn skill_package(source: &Source, image: &pe::Image, member: u16) -> Result<Vec<u8>> {
+fn skill_package(source: &Source, image: &PeImage, member: u16) -> Result<Vec<u8>> {
     let (_, row) = crate::techniques::technique_rows(image)?
         .find(|(_, row)| row.starts_with(&member.to_le_bytes()))
         .context("missing stored skill")?;
-    let slot = pe::word(row, 0x58)?
+    let slot = word(row, 0x58)?
         .checked_add(1)
         .context("invalid skill slot")?;
-    let name = image.text(image.word(0x8e98a8 + slot * 4)?)?;
+    let name = image.pointer(0x8e98a8 + slot * 4)?;
     source.require(name)
 }
 
@@ -285,12 +283,12 @@ pub(crate) fn stationary_pulse(lifetime: u32, radius: f32, height: f32, y: f32) 
     }
 }
 
-fn projectile(image: &pe::Image, row: &crate::battle_projectiles::Template) -> Result<Projectile> {
+fn projectile(image: &PeImage, row: &crate::battle_projectiles::Template) -> Result<Projectile> {
     let reset_scale = image.double_as_float(0x882b38)?;
     ensure!(reset_scale.is_finite(), "invalid projectile reset scale");
     let mut definition = crate::battle_projectiles::scene_record(row, reset_scale)?;
     if let Some(reason) = &definition.bindings.unsupported_reason {
-        anyhow::bail!("unsupported callback projectile: {reason}");
+        bail!("unsupported callback projectile: {reason}");
     }
     // The callback resolves both effects from the stored skill's bank.
     definition.bindings.birth_effect.bank = 2;
@@ -304,10 +302,10 @@ fn projectile_hit(rules: &[u8], index: u8, row: &[u8]) -> Result<ActionHit> {
 }
 
 fn pose_holds(bytes: &[u8]) -> Result<Vec<(u16, u8)>> {
-    let poses = crate::le::section(bytes, 8, "missing callback poses")?;
+    let poses = le::section(bytes, 8, "missing callback poses")?;
     let mut holds = Vec::new();
     for row in poses.chunks_exact(12) {
-        let at = pe::half(row, 0)? as i16;
+        let at = half(row, 0)? as i16;
         if at == -2 {
             break;
         }
@@ -318,7 +316,7 @@ fn pose_holds(bytes: &[u8]) -> Result<Vec<(u16, u8)>> {
     Ok(holds)
 }
 
-fn grand_fall(source: &Source, image: &pe::Image, bytes: &[u8], attack: &mut Attack) -> Result<()> {
+fn grand_fall(source: &Source, image: &PeImage, bytes: &[u8], attack: &mut Attack) -> Result<()> {
     let callback = Callback::read(image, 51)?;
     let code = callback.code;
     let call = callback
@@ -332,7 +330,7 @@ fn grand_fall(source: &Source, image: &pe::Image, bytes: &[u8], attack: &mut Att
         .windows(6)
         .rfind(|w| w[..2] == [0x8d, 0x83])
         .context("missing Grand Fall projectile selector")?;
-    let offset = pe::word(op, 2)? as usize;
+    let offset = word(op, 2)? as usize;
     let height = code[..call]
         .windows(6)
         .find(|w| w[..2] == [0xd9, 0x05])
@@ -343,7 +341,7 @@ fn grand_fall(source: &Source, image: &pe::Image, bytes: &[u8], attack: &mut Att
         crate::le::chunk::<400>(projectiles, offset).context("missing Grand Fall projectile")?;
     let mut definition = projectile(image, row).context("Grand Fall projectile")?;
     definition.motion.origin = ProjectileOrigin::TargetFloor;
-    definition.bindings.spawn_offset[1] += image.float(pe::word(height, 2)?)?;
+    definition.bindings.spawn_offset[1] += image.float(word(height, 2)?)?;
     let hit = grand_fall_hit(bytes, row)?;
     attack.events.push((
         age,
@@ -359,6 +357,6 @@ fn grand_fall(source: &Source, image: &pe::Image, bytes: &[u8], attack: &mut Att
 /// The callback selects the first martial rule for projectile one. The skill
 /// bank also contains a separate contact for projectile zero.
 pub(crate) fn grand_fall_hit(bytes: &[u8], row: &[u8]) -> Result<ActionHit> {
-    let rules = crate::le::section(bytes, 0, "missing Grand Fall hit rules")?;
+    let rules = le::section(bytes, 0, "missing Grand Fall hit rules")?;
     projectile_hit(rules, 0, row)
 }

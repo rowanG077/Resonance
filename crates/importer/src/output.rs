@@ -1,20 +1,61 @@
 //! Checked writes into a staged asset library.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     action,
     animation::{BankWriter, Motion, Skeleton},
     localization::{self, Language},
     media::Binding,
-    resources::{Key, Resource},
+    resources::Key,
 };
 use std::{
-    collections::BTreeMap,
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Component, PathBuf},
 };
 
 pub(crate) type AssetFile = (String, Vec<u8>);
 pub(crate) type AssetFiles = Vec<AssetFile>;
+
+/// Address all staged assets relative to their library root. A read may
+/// resolve to a packed member, while every write produces a checked, loose file.
+pub(crate) trait Stage: AsRef<Path> {
+    fn save_bytes(&self, path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+        write(&self.as_ref().join(path), data)
+    }
+
+    fn save(&self, path: impl AsRef<Path>, data: &impl serde::Serialize) -> Result<()> {
+        json(&self.as_ref().join(path), data)
+    }
+
+    fn load<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        authoring::read_json(self.as_ref(), path)
+    }
+
+    fn publish<T: Resource>(&self, key: &Key<T>, data: &T) -> Result<()> {
+        resource(self.as_ref(), key, data)
+    }
+
+    /// Resolve aliases inside the supplied owner scope. Reuse the published
+    /// media but let the caller set selector-specific properties on its copy.
+    fn shared_entry<K: Ord, T: Resource>(
+        &self,
+        owners: &mut BTreeMap<K, Key<T>>,
+        source: K,
+        target: &Key<T>,
+        cook: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if let Some(owner) = owners.get(&source) {
+            return self.entry(owner);
+        }
+        let value = cook()?;
+        owners.insert(source, target.clone());
+        Ok(value)
+    }
+
+    fn entry<T: Resource>(&self, key: &Key<T>) -> Result<T> {
+        self.load(&key.entry_path())
+    }
+}
+impl Stage for Path {}
 
 /// Preserve source order and reject duplicate keys before a map can hide them.
 pub fn ordered<T: Resource>(
@@ -22,10 +63,7 @@ pub fn ordered<T: Resource>(
 ) -> Result<BTreeMap<Key<T>, i32>> {
     let mut order = BTreeMap::new();
     for (index, key) in keys.into_iter().enumerate() {
-        ensure!(
-            order.insert(key.clone(), i32::try_from(index)?).is_none(),
-            "duplicate entry {key}"
-        );
+        declare!(order, key.clone() => i32::try_from(index)?, "duplicate entry {key}");
     }
     Ok(order)
 }
@@ -93,7 +131,7 @@ pub fn copy_localizations(assets: &Path, stage: &Path, path: &str) -> Result<()>
     resonance_content::library::validate_path(path)?;
     for language in Language::ALL {
         let localized = localization::path(language, path);
-        if let Some(bytes) = crate::authoring::optional_document(assets, &localized)? {
+        if let Some(bytes) = authoring::optional_document(assets, &localized)? {
             write(&stage.join(localized), &bytes)?;
         }
     }
@@ -145,10 +183,7 @@ impl Clips {
 
     fn member(&mut self, name: &str, entry: Binding) -> Result<String> {
         let key = format!("{}#{name}", self.bank);
-        ensure!(
-            self.members.insert(name.into(), entry).is_none(),
-            "duplicate motion {key}"
-        );
+        declare!(self.members, name.into() => entry, "duplicate motion {key}");
         Ok(key)
     }
 

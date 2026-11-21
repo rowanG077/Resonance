@@ -1,6 +1,6 @@
 //! Decode a native actor directly into a shared model or sprite declaration.
 use super::Row;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::battle_effect::{
     ModelAttachment, ModelBinding, ParticleGeometry, ParticleState, ParticleTemplate,
     PeriodicEffect, UvAnimation, UvChange, UvFrame,
@@ -42,7 +42,7 @@ fn uv_animation(rows: &[u8], index: usize) -> Result<UvAnimation> {
             }
             254 if last => 1,
             ticks @ 1..=127 => u32::from(ticks),
-            _ => anyhow::bail!("unsupported UV frame-to-scroll transition"),
+            _ => bail!("unsupported UV frame-to-scroll transition"),
         };
         let change = match rect {
             [-32000, index, ..] => UvChange::Palette {
@@ -157,7 +157,7 @@ fn geometry(row: &Row<'_>) -> Result<(ParticleGeometry, Option<ParticleShape>)> 
         }
         19 => ParticleShape::TriangleBand,
         20 => ParticleShape::SquareBand,
-        _ => anyhow::bail!("effect actor needs a specialized controller"),
+        _ => bail!("effect actor needs a specialized controller"),
     };
     Ok((motion, Some(shape)))
 }
@@ -262,7 +262,7 @@ fn template(row: &Row<'_>, uv: &[u8], geometry: ParticleGeometry) -> Result<Part
             )
         }
         (5 | 15, [4, 0, 0, 0, member]) => (None, Some(u16::from(*member))),
-        _ => anyhow::bail!("particle needs child controller"),
+        _ => bail!("particle needs child controller"),
     };
     let (rectangle, uv_animation) = coordinates(
         row,

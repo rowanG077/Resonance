@@ -1,10 +1,8 @@
 //! Bind native skeletal curves to a model and bake them into glTF motion.
-use crate::dol;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::animation::{
     Bone, Channel, FRAME_HZ, Interpolation, Motion, NodeTrack, Skeleton, Track, Transform,
 };
-use std::collections::BTreeSet;
 
 /// Native actor packages may store a motion directly or in a compressed entry.
 pub(crate) fn expand(native: &[u8]) -> Result<Vec<u8>> {
@@ -20,16 +18,16 @@ fn float(bytes: &[u8], at: usize) -> Result<f32> {
 }
 
 fn values<const N: usize>(bytes: &[u8], at: usize, width: usize, scale: f32) -> Result<[f32; N]> {
-    let mut output = [0.; N];
-    for (index, value) in output.iter_mut().enumerate() {
-        *value = if width == 4 {
-            float(bytes, at + index * width)?
+    read_array(|index| {
+        let offset = at + index * width;
+        let value = if width == 4 {
+            float(bytes, offset)?
         } else {
-            f32::from(dol::signed(bytes, at + index * width)?)
+            f32::from(dol::signed(bytes, offset)?)
         } * scale;
         ensure!(value.is_finite(), "nonfinite motion value");
-    }
-    Ok(output)
+        Ok(value)
+    })
 }
 
 struct Curve<const N: usize> {
@@ -140,9 +138,7 @@ impl Decoded {
                 && dol::u16(bytes, 34)? == 0,
             "unsupported animation descriptor"
         );
-        let rows = bytes
-            .get(36..36 + track_count * 16)
-            .context("truncated animation track table")?;
+        let rows = lookup!(bytes[36..36 + track_count * 16] => "truncated animation track table")?;
         // Some banks advertise truncated or unrelated labels. In that case
         // the receiver falls back to numeric IDs for the entire motion.
         let mut names = source_names(bytes).unwrap_or_default();
@@ -188,10 +184,7 @@ impl Decoded {
                 2_f32.powi(-i32::from(format & 15))
             };
             let keys = (0..count).map(|key| table + key * 12).collect::<Vec<_>>();
-            let times = keys
-                .iter()
-                .map(|&key| float(bytes, key))
-                .collect::<Result<Vec<_>>>()?;
+            let times = read_rows(&keys, |&key| float(bytes, key))?;
             ensure!(
                 times.first() == Some(&0.)
                     && times.last().is_some_and(|&last| last <= period)
@@ -574,9 +567,7 @@ pub(crate) fn track_names(
     let mut cursor = dol::u32(bytes, 20)? as usize;
     if cursor != 0 && dol::u32(bytes, 16)? != 0 {
         for _ in 0..count {
-            let tail = bytes
-                .get(cursor..)
-                .context("animation name table exceeds source")?;
+            let tail = lookup!(bytes[cursor..] => "animation name table exceeds source")?;
             let end = tail
                 .iter()
                 .position(|&byte| byte == 0)

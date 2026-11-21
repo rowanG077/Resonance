@@ -1,5 +1,6 @@
 //! A GLB's curves are loaded once. Each model selects joints independently;
 //! neither model node order nor a second instance can change the shared asset.
+use super::codec::{Boundary, Nodes};
 use super::*;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -10,17 +11,10 @@ type Binding = (Vec<String>, crate::JointMap);
 
 #[derive(Debug)]
 pub struct NamedMotion {
-    source: Source,
+    nodes: Nodes,
+    boundary: Boundary,
     pub joints: Vec<String>,
     bound: Mutex<VecDeque<(Binding, Weak<Motion>)>>,
-}
-
-#[derive(Debug)]
-enum Source {
-    Skin(Motion),
-    // Scene-only exports have no explicit joint boundary. Select their model
-    // joints before folding editor-added parent transforms into each track.
-    Scene(super::codec::Nodes),
 }
 
 impl NamedMotion {
@@ -28,7 +22,7 @@ impl NamedMotion {
         Bank::parse(bytes)?.named(None)
     }
 
-    pub(super) fn from_nodes(glb: &gltf::Gltf, decoded: super::codec::Nodes) -> Result<Self> {
+    pub(super) fn from_nodes(glb: &gltf::Gltf, decoded: Nodes) -> Result<Self> {
         let skin = glb.skins().next();
         let nodes: Vec<_> = match skin.as_ref() {
             Some(skin) => skin.joints().collect(),
@@ -46,13 +40,16 @@ impl NamedMotion {
             joints.len() <= usize::from(u16::MAX),
             "too many animation joints"
         );
-        let source = if skin.is_none() {
-            Source::Scene(decoded)
+        // Skins declare the joint boundaries. Scene-only exports fold
+        // editor-added parents down to the joints selected by each model.
+        let boundary = if skin.is_some() {
+            Boundary::Skin
         } else {
-            Source::Skin(decoded.select(None, false)?)
+            Boundary::Selected
         };
         Ok(Self {
-            source,
+            nodes: decoded,
+            boundary,
             joints,
             bound: Default::default(),
         })
@@ -95,19 +92,12 @@ impl NamedMotion {
             bones.len() <= usize::from(u16::MAX),
             "too many model joints"
         );
-        ensure!(
-            bones
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                == bones.len(),
-            "duplicate model joint name"
-        );
+        let model: std::collections::BTreeSet<_> = bones.iter().collect();
+        ensure!(model.len() == bones.len(), "duplicate model joint name");
         let indices: BTreeMap<_, _> = self
             .joints
             .iter()
-            .enumerate()
-            .map(|(i, name)| (name.as_str(), i as u16))
+            .zip(&self.nodes.rig.default_selection)
             .collect();
         ensure!(
             indices.len() == self.joints.len(),
@@ -115,61 +105,29 @@ impl NamedMotion {
         );
         for (target, source) in selection {
             ensure!(
-                bones.contains(target),
+                model.contains(target),
                 "animation targets missing model joint {target}"
             );
             if let Some(source) = source {
                 ensure!(
-                    indices.contains_key(source.as_str()),
+                    indices.contains_key(source),
                     "animation lacks joint {source}"
                 );
             }
         }
-        let mut tracks = Vec::new();
-        let scene_motion;
-        let (motion, scene_names) = match &self.source {
-            Source::Skin(motion) => (motion, None),
-            Source::Scene(nodes) => {
-                let names = bones
-                    .iter()
-                    .filter_map(|name| match selection.get(name) {
-                        Some(Some(source)) => Some(source.clone()),
-                        Some(None) => None,
-                        None => indices.contains_key(name.as_str()).then(|| name.clone()),
-                    })
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                scene_motion = nodes.select(Some(&names), false)?;
-                (&scene_motion, Some(names))
-            }
-        };
-        for (bone, name) in bones.iter().enumerate() {
-            let source = match selection.get(name) {
-                Some(Some(source)) => source,
-                Some(None) => continue,
-                None => name,
-            };
-            let Some(&index) = indices.get(source.as_str()) else {
-                continue;
-            };
-            let index = match &scene_names {
-                Some(names) => names.iter().position(|n| n == source).unwrap() as u16,
-                None => index,
-            };
-            if let Some(track) = motion.tracks.iter().find(|track| track.bone == index) {
-                let mut track = track.clone();
-                track.bone = u16::try_from(bone)?;
-                tracks.push(track);
-            }
-        }
-        let motion = Motion {
-            duration_frames: motion.duration_frames,
-            tracks,
-        };
-        // Each track keeps its validated immutable nodes. Binding changes only
-        // its unique target index, checked above, not the underlying curves.
-        Ok(motion)
+        // A missing model channel or an explicit null leaves a joint at
+        // rest. Aliases select the same immutable nodes at multiple targets.
+        let selected = bones
+            .iter()
+            .map(|name| {
+                let source = match selection.get(name) {
+                    Some(override_name) => override_name.as_ref()?,
+                    None => name,
+                };
+                indices.get(source).map(|&&node| node)
+            })
+            .collect::<Vec<_>>();
+        self.nodes.project(&selected, self.boundary)
     }
 }
 

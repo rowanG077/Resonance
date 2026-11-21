@@ -1,22 +1,15 @@
 //! Steam's result selector returns the index of an eight-byte speech record.
-use crate::{authoring, battle_audio, output};
-use crate::{battle_voices, characters, pe};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{battle_audio, battle_voices, characters, prelude::*};
 use resonance_content::{
     battle_rules::Formation,
     battle_victory::{
         Availability, Condition, GROUP_COUNT, RandomGate, Requirements,
         document::{GROUPS, NamedGroup, NamedSelection},
     },
-    resources::NativeBindings,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 
 fn call(code: &[u8], address: u32, at: usize) -> Result<u32> {
-    Ok((address + at as u32 + 5).wrapping_add(pe::word(code, at + 1)?))
+    Ok((address + at as u32 + 5).wrapping_add(word(code, at + 1)?))
 }
 
 /// A character ID pushed before a helper call can identify either an actor
@@ -69,7 +62,7 @@ fn member(code: &[u8], address: u32, jump: u8, rules: &mut Requirements) -> Resu
 }
 
 fn requirements(
-    image: &pe::Image,
+    image: &PeImage,
     code: &[u8],
     checks: &[u8],
     address: u32,
@@ -121,7 +114,7 @@ fn requirements(
             ([0xb8, _, _, _, _, 0xe8, _, _, _, _, 0x85, 0xc0], 0x74 | 0x75)
                 if call(test, at, 5)? == 0x4c2e00 =>
             {
-                match StoryFlag::try_from(u16::try_from(pe::word(test, 1)?)?)? {
+                match StoryFlag::try_from(u16::try_from(word(test, 1)?)?)? {
                     StoryFlag::RegalFullNameRevealed => RegalRecovered(jump == 0x74),
                     StoryFlag::PreseaDefaultCostumeEnabled => PreseaRecovered(jump == 0x74),
                     _ => bail!("unknown victory story flag at {at:#x}"),
@@ -141,7 +134,7 @@ fn requirements(
             ([0x66, 0x83, 0xbf, _, _, _, _, count], 0x72) => {
                 // Each battle increments a 16-bit participation count per character.
                 let base = image.word(0x45b23c)?;
-                let offset = pe::word(test, 3)?
+                let offset = word(test, 3)?
                     .checked_sub(base)
                     .context("invalid victory participation counter")?;
                 ParticipationAtLeast {
@@ -150,7 +143,7 @@ fn requirements(
                 }
             }
             ([0x81, 0x7f, 0x40, ..], 0x7d) => {
-                rules.before_story = Some(pe::word(test, 3)?);
+                rules.before_story = Some(word(test, 3)?);
                 continue;
             }
             // Colette's ordinary exchanges check whether she can speak. The
@@ -161,7 +154,7 @@ fn requirements(
             // reuse the byte at group / 8 with different bit masks.
             ([0x8a, 0x87, _, _, _, _, 0xa8, mask] | [0xa8, mask], 0x74) => {
                 if test[0] == 0x8a {
-                    let byte = pe::word(test, 2)?;
+                    let byte = word(test, 2)?;
                     ensure!(
                         (0x1bf8..0x1c00).contains(&byte),
                         "invalid victory history offset"
@@ -183,7 +176,7 @@ fn requirements(
 }
 
 fn ordinary(
-    image: &pe::Image,
+    image: &PeImage,
     id: u8,
     code: &[u8],
     end: u32,
@@ -227,7 +220,7 @@ fn ordinary(
     let draw = &body[call..];
     let next = end - u32::try_from(draw.len())? + 5;
     ensure!(
-        next.wrapping_add(pe::word(draw, 1)?) == 0x467eb0 && usize::from(draw[8]) + 9 == draw.len(),
+        next.wrapping_add(word(draw, 1)?) == 0x467eb0 && usize::from(draw[8]) + 9 == draw.len(),
         "victory draw changed for group {id}"
     );
     let mask = u16::from(match draw[5..7] {
@@ -280,17 +273,16 @@ fn correct_requirements(id: u8, rules: &mut Requirements) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn cook(image: &pe::Image, library: &Path) -> Result<()> {
+pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
     let load = image.slice(0x482229, 7)?;
     ensure!(
         load[..3] == [0x8d, 0x0c, 0xcd],
         "victory speech table consumer changed"
     );
-    let rows = image.slice(pe::word(load, 3)?, (usize::from(GROUP_COUNT) + 1) * 8)?;
+    let rows = image.slice(word(load, 3)?, (usize::from(GROUP_COUNT) + 1) * 8)?;
     let rows = rows.as_chunks::<8>().0;
     let sound = battle_audio::sound_keys(library)?;
-    let formations: NativeBindings<Formation> =
-        authoring::read_json(library, "bindings/formations.jsonc")?;
+    let formations: NativeBindings<Formation> = library.load("bindings/formations.jsonc")?;
     let name = |n: u8| characters::source_key(u32::from(n));
     let mut groups = BTreeMap::new();
     let mut seen = BTreeSet::new();
@@ -357,31 +349,21 @@ pub(super) fn cook(image: &pe::Image, library: &Path) -> Result<()> {
             let group = NamedGroup {
                 id,
                 character: name(row[4])?,
-                voice: battle_voices::sound(u32::from(pe::half(row, 0)?))?
+                voice: battle_voices::sound(u32::from(half(row, 0)?))?
                     .map(&sound)
                     .transpose()?,
-                participants: row[4..4 + count]
-                    .iter()
-                    .copied()
-                    .map(name)
-                    .collect::<Result<_>>()?,
+                participants: read_table(row[4..4 + count].iter().copied(), name)?,
                 required_leader: leader.map(name).transpose()?,
                 requirements,
                 selection,
             };
             group.clone().prepare()?;
-            ensure!(
-                groups.insert(id, group).is_none(),
-                "duplicate victory group {id}"
-            );
+            declare!(groups, id => group, "duplicate victory group {id}");
         }
     }
     ensure!(
         groups.len() == usize::from(GROUP_COUNT),
         "incomplete victory selection"
     );
-    output::json(
-        &library.join(GROUPS),
-        &groups.into_values().collect::<Vec<_>>(),
-    )
+    library.save(GROUPS, &groups.into_values().collect::<Vec<_>>())
 }

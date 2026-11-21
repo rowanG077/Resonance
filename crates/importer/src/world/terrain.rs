@@ -1,5 +1,6 @@
 //! Named terrain tiles, collision and Steam water animation.
 use super::*;
+use crate::output::Stage;
 use resonance_content::{TextureAnimation, TextureInterpolation, media::Binding};
 
 pub(super) fn filename(template: &str, row: u8, column: u8) -> Result<String> {
@@ -49,16 +50,13 @@ impl Animations {
                 name.bytes().all(|b| b.is_ascii_alphanumeric()),
                 "invalid world terrain stem"
             );
-            ensure!(
-                slots.insert(name, record[8..14].try_into()?).is_none(),
-                "duplicate world terrain stem"
-            );
+            declare!(slots, name => record[8..14].try_into()?, "duplicate world terrain stem");
         }
         // The fieldanm.bin channels use two diagonal scroll matrices or a
         // shared vertical atlas. Both animation types advance together.
         let mut channels = [TextureInterpolation::Step; 6];
         for (index, channel) in channels.iter_mut().enumerate() {
-            *channel = match pe::word(image.slice(0x4b7108, 24)?, index * 4)? {
+            *channel = match image.case(0x4b7108, 6, index)? {
                 0x4b6f70 | 0x4b6fd3 => TextureInterpolation::Scroll,
                 0x4b7036 => TextureInterpolation::Step,
                 _ => anyhow::bail!("unknown terrain animation channel"),
@@ -101,9 +99,7 @@ impl Animations {
             let Some(channel) = slot.checked_sub(1) else {
                 continue;
             };
-            let targets = images
-                .get(&channel)
-                .context("terrain animated UV channel has no image")?;
+            let targets = lookup!(images[&channel] => "terrain animated UV channel has no image")?;
             for &texture in targets {
                 let interpolation = self.channels[index];
                 let track = TextureAnimation {
@@ -167,10 +163,7 @@ fn tile(
     let (terrain, cell) = owner.rsplit_once('/').context("missing terrain owner")?;
     let prefix = if alternate { "alternate-" } else { "" };
     let path = format!("{owner}/{prefix}collision.glb");
-    output::write(
-        &library.join(&path),
-        &world::collision_mesh::encode(&groups)?,
-    )?;
+    library.save_bytes(&path, &world::collision_mesh::encode(&groups)?)?;
     let mut parts = Vec::new();
     for slot in [0, 2] {
         let Some(body) = package.reference(slot)? else {
@@ -193,14 +186,12 @@ fn tile(
                 let page = textures.files.len();
                 let source = crate::output::shared_path(&mut textures.files, bytes, |bytes| {
                     let path = format!("_packed/{terrain}/texture-{page}.ktx2");
-                    output::write(&library.join(&path), bytes)?;
+                    library.save_bytes(&path, bytes)?;
                     Ok(path)
                 })?;
                 let entry = Binding::file(source);
-                ensure!(
-                    textures.members.insert(member.clone(), entry).is_none(),
-                    "duplicate terrain texture {terrain}#{member}"
-                );
+                declare!(textures.members, member.clone() => entry,
+                    "duplicate terrain texture {terrain}#{member}");
                 Ok(format!("{terrain}#{member}"))
             },
         )?;
@@ -302,7 +293,7 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
         let continent = document::Continent { terrain };
         let path = format!("world/{name}/continent.jsonc");
         continent.validate(&path)?;
-        output::json(&library.join(path), &continent)?;
+        library.save(path, &continent)?;
     }
     eprintln!(
         "  World terrain: {} base tiles and {} story variants",

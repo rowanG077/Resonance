@@ -1,12 +1,10 @@
 //! Address only the executable sections used by a converter.
+use crate::prelude::lookup;
 use anyhow::{Context, Result, bail};
 
 pub(crate) fn u16(bytes: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_be_bytes(
-        bytes
-            .get(at..at + 2)
-            .context("truncated executable halfword")?
-            .try_into()?,
+        lookup!(bytes[at..at + 2] => "truncated executable halfword")?.try_into()?,
     ))
 }
 
@@ -16,10 +14,7 @@ pub(crate) fn signed(bytes: &[u8], at: usize) -> Result<i16> {
 
 pub(crate) fn u32(bytes: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_be_bytes(
-        bytes
-            .get(at..at + 4)
-            .context("truncated executable word")?
-            .try_into()?,
+        lookup!(bytes[at..at + 4] => "truncated executable word")?.try_into()?,
     ))
 }
 

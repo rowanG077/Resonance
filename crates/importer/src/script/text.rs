@@ -1,4 +1,5 @@
 //! Original scenario text becomes UTF-8 at import; executable words stay intact.
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
 use symphonia_script::{
     message::{self, TextEncoding},
@@ -17,9 +18,7 @@ pub fn normalize_scenario_text(bytes: &[u8], encoding: TextEncoding) -> Result<V
         return Ok(bytes.to_vec());
     }
     let start = header.auxiliary_offset();
-    let auxiliary = bytes
-        .get(start..)
-        .context("scenario auxiliary offset exceeds input")?;
+    let auxiliary = lookup!(bytes[start..] => "scenario auxiliary offset exceeds input")?;
     let Some(table) =
         message::offset_table(auxiliary).context("invalid scenario auxiliary offset table")?
     else {

@@ -1,6 +1,7 @@
 //! Direct model/image writers. Rendering uses the common GameCube material pass.
 use super::*;
-use crate::{output, texture};
+use crate::output::Stage;
+use crate::texture;
 use resonance_content::animation::{Skeleton, Transform};
 use resonance_content::{CullFace, SceneMaterial, ScenePart, TextureBinding};
 use std::path::Path;
@@ -27,7 +28,7 @@ pub(crate) fn cook_on_rig(
 ) -> Result<(ScenePart, Model, Skeleton)> {
     cook_with_textures(source, library, name, owner, label, rig, |index, bytes| {
         let path = format!("{owner}/textures/{label}-texture-{index}.ktx2");
-        output::write(&library.join(&path), &bytes)?;
+        library.save_bytes(&path, &bytes)?;
         Ok(path)
     })
 }
@@ -60,7 +61,7 @@ pub(crate) fn cook_with_textures(
         switch.name = "switch".into();
     }
     if let Some(rig) = rig {
-        let original = Skeleton::from_gltf_nodes(&model.gltf_nodes()?.0)?;
+        let original = Skeleton::from_gltf_nodes(&model.gltf_nodes()?.nodes)?;
         ensure!(
             original.bones.len() == rig.bones.len(),
             "outline rig node count differs"
@@ -167,7 +168,7 @@ pub(crate) fn cook_with_textures(
     let bytes = model.glb(&model.materials.tints())?;
     let skeleton = Skeleton::from_glb(&bytes)?;
     skeleton.bind_pose()?;
-    output::write(&library.join(&path), &bytes)?;
+    library.save_bytes(&path, &bytes)?;
     let mut part = ScenePart {
         resource: 0,
         mesh: path,

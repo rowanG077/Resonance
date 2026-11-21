@@ -1,9 +1,7 @@
 //! Effect model layers shared by the Steam importer and disc augmentation.
-use crate::{dol, output, world_gpl, world_texture};
-use anyhow::Result;
+use crate::{prelude::*, world_gpl, world_texture};
 use resonance_content::{battle_effect::EffectTexture, battle_model::document::Model};
 use resonance_formats::texture::Pixels;
-use std::collections::BTreeMap;
 
 /// Lossless pages keep the coverage and color layers in a particle's mask intact.
 pub(crate) fn texture(levels: &[Pixels]) -> Result<Vec<u8>> {

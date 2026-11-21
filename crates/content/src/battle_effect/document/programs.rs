@@ -4,12 +4,6 @@ use crate::battle_effect::{EffectOperation, ScheduledEvent};
 use anyhow::{Context, Result, ensure};
 
 const MAX_EVENTS: usize = 65_536;
-fn one() -> u32 {
-    1
-}
-fn is_one(value: &u32) -> bool {
-    *value == 1
-}
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -37,7 +31,7 @@ pub(super) struct Group<P = u8> {
 pub(super) struct Event<P = u8> {
     #[serde(default, skip_serializing_if = "is_zero")]
     at: u32,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     repeat: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     every: u32,

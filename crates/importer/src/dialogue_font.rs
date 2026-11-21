@@ -1,16 +1,15 @@
 //! Source glyph pages packed into the common editable bitmap font.
-use crate::{pe, source::Source, ui_images};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::ui_images;
 use image::{RgbaImage, imageops};
 use resonance_content::font::{BitmapFont, Glyph, Key, uses_proportional_advance};
-use std::{collections::BTreeMap, path::Path};
 
 pub(crate) const PATH: &str = "fonts/dialogue/font.jsonc";
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<BitmapFont> {
     let (font, pixels) = atlas(source)?;
     ui_images::write(output, &font.texture, &pixels)?;
-    crate::output::resource(output, &Key::from_entry_path(PATH)?, &font)?;
+    output.publish(&Key::from_entry_path(PATH)?, &font)?;
     Ok(font)
 }
 
@@ -29,10 +28,10 @@ pub(crate) fn latin(source: &Source) -> Result<(RgbaImage, BTreeMap<char, u32>)>
     Ok((latin, slots))
 }
 
-fn western_slots(executable: &pe::Image) -> Result<BTreeMap<char, u32>> {
+fn western_slots(executable: &PeImage) -> Result<BTreeMap<char, u32>> {
     let mut slots = BTreeMap::new();
     // This executable table stores Shift-JIS byte pairs, even on the LE port.
-    let ascii = executable.slice(0x8ad8a8, 96 * 2)?.as_chunks::<2>().0;
+    let ascii = executable.rows::<2>(0x8ad8a8, 96)?;
     for (byte, &pair) in (32_u8..127).zip(ascii) {
         let code = u16::from_be_bytes(pair);
         ensure!(
@@ -55,14 +54,12 @@ fn western_slots(executable: &pe::Image) -> Result<BTreeMap<char, u32>> {
 
 /// Measure and crop dialogue in the original 48-texel cells.
 /// Menu text continues to use the shared bitmap font's 24-unit advances.
-pub(crate) fn glyph_widths(executable: &pe::Image) -> Result<BTreeMap<char, u16>> {
+pub(crate) fn glyph_widths(executable: &PeImage) -> Result<BTreeMap<char, u16>> {
     let widths = executable.slice(0x8ad970, 416)?;
     western_slots(executable)?
         .into_iter()
         .map(|(character, slot)| {
-            let &width = widths
-                .get(slot as usize)
-                .context("missing Steam dialogue glyph width")?;
+            let &width = lookup!(widths[slot as usize] => "missing Steam dialogue glyph width")?;
             ensure!(
                 width <= 48,
                 "invalid Steam dialogue width for {character:?}"
@@ -108,7 +105,7 @@ pub(crate) fn atlas(source: &Source) -> Result<(BitmapFont, RgbaImage)> {
     }
     // The final page has three more runs of kanji starting at cell 64.
     // Other entries in the executable table point to placeholder dots.
-    let extra = executable.slice(0x8ad6c8, 95 * 2)?.as_chunks::<2>().0;
+    let extra = executable.rows::<2>(0x8ad6c8, 95)?;
     for index in (0..30).chain(48..62).chain(80..95) {
         let ch = shift_jis(&extra[index]).context("invalid supplemental kanji mapping")?;
         tiles.entry(ch).or_insert((&pages[19], 64 + index as u32));
@@ -155,13 +152,13 @@ pub(crate) fn atlas(source: &Source) -> Result<(BitmapFont, RgbaImage)> {
         );
     }
     // The full-width mapping for bytes A1–DF starts at table entry one.
-    let kana = executable.slice(0x8ad820, 66 * 2)?.as_chunks::<2>().0;
+    let kana = executable.rows::<2>(0x8ad820, 66)?;
     for (half, pair) in ('\u{ff61}'..='\u{ff9f}').zip(&kana[1..]) {
         let full = shift_jis(pair).context("invalid kana font mapping")?;
-        let glyph = glyphs.get(&full).context("missing kana glyph")?.clone();
+        let glyph = lookup!(glyphs[&full] => "missing kana glyph")?.clone();
         glyphs.insert(half, glyph);
     }
-    let fallback = glyphs.get(&'□').context("missing fallback glyph")?.clone();
+    let fallback = lookup!(glyphs[&'□'] => "missing fallback glyph")?.clone();
     glyphs.insert(char::REPLACEMENT_CHARACTER, fallback.clone());
     for code in 0x8440u16..=0xfcfc {
         if let Some(ch) = shift_jis(&code.to_be_bytes()) {

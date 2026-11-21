@@ -1,7 +1,6 @@
 //! Convert the native battle draw parameters into the shared 640 × 480 layout.
 use super::atlas::Atlas;
-use crate::pe::{self, Image};
-use anyhow::{Result, ensure};
+use crate::{pe::Image, prelude::*};
 use resonance_content::{
     WIDTH,
     battle_ui::{
@@ -11,7 +10,6 @@ use resonance_content::{
     font::UiTexture,
     input_prompts,
 };
-use std::path::Path;
 
 type Color = [u8; 4];
 
@@ -26,7 +24,7 @@ fn stack<const N: usize>(image: &Image, mut address: u32) -> Result<[[u8; 4]; N]
             [0xc7, 0x85, _] => 6,
             [0xc7, 0x44, 0x24] => 4,
             [0xc7, 0x84, 0x24] => 7,
-            _ => anyhow::bail!("unexpected HUD initializer at {address:#x}"),
+            _ => bail!("unexpected HUD initializer at {address:#x}"),
         };
         word.copy_from_slice(&instruction[offset..offset + 4]);
         address += offset as u32 + 4;
@@ -84,7 +82,7 @@ fn motion(image: &Image) -> Result<CommandMotion> {
             matches!(op[..2], [0xdc, 0x05 | 0x0d]),
             "unexpected HUD motion at {at:#x}"
         );
-        image.double_as_float(pe::word(op, 2)?)
+        image.double_as_float(word(op, 2)?)
     };
     let offset = |at| -> Result<f32> { Ok((coefficient(at)? / 1.5).round()) };
     Ok(CommandMotion {

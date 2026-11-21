@@ -2,8 +2,7 @@
 //! Geometry and animation already reflect Steam's model Z axis. Ordinary
 //! actor tilts use that model basis too. World position and heading do not.
 use super::{Script, arguments};
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 use symphonia_script::{NativeCall, Op};
 
 const RESULT: u16 = 0x20;
@@ -84,10 +83,7 @@ pub(super) fn normalize(script: &mut Script) -> Result<()> {
         if setter {
             code.extend_from_slice(&factor);
         }
-        ensure!(
-            replacements.insert(argument, code).is_none(),
-            "actor property argument has conflicting owners"
-        );
+        declare!(replacements, argument => code, "actor property argument has conflicting owners");
         if setter {
             let value_arg = arguments[2].pc;
             let value_origin = &arguments[2].expression;
@@ -109,19 +105,14 @@ pub(super) fn normalize(script: &mut Script) -> Result<()> {
                 program.instruction(end) == Some((Op::Calculate(0), value_arg)),
                 "actor tilt value is not adjacent to its argument"
             );
-            ensure!(
-                replacements.insert(end, vec![0x3033, 0x3000]).is_none(),
-                "actor tilt expression has conflicting owners"
-            );
+            declare!(replacements, end => vec![0x3033, 0x3000],
+                "actor tilt expression has conflicting owners");
             let mut code = vec![0x4000];
             if let Some(original) = original {
                 code.extend_from_slice(original);
                 code.push(0x3000);
             }
-            ensure!(
-                replacements.insert(value_arg, code).is_none(),
-                "actor tilt argument has conflicting owners"
-            );
+            declare!(replacements, value_arg => code, "actor tilt argument has conflicting owners");
         }
         // Return the source-basis previous value both on the
         // value stack and in the VM's implicit return cell.

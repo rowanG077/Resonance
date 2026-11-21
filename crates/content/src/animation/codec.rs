@@ -140,16 +140,25 @@ impl Bank {
 }
 
 #[derive(Debug)]
-struct Hierarchy {
+pub(super) struct Hierarchy {
     parents: Vec<Option<usize>>,
     by_name: BTreeMap<String, usize>,
-    default_selection: Vec<usize>,
+    pub(super) default_selection: Vec<usize>,
+}
+
+/// A skin fixes the joint boundary even for a sparse model. Ordinary
+/// scene nodes use the actual selection and camera paths go up to the root.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Boundary {
+    Skin,
+    Selected,
+    World,
 }
 
 /// Validated node curves; selecting another joint boundary never rereads channels.
 #[derive(Debug, Clone)]
 pub(super) struct Nodes {
-    rig: Arc<Hierarchy>,
+    pub(super) rig: Arc<Hierarchy>,
     transforms: Vec<Arc<NodeTrack>>,
     duration_frames: f32,
 }
@@ -182,14 +191,8 @@ impl Nodes {
             bind.validate()?;
             // glTF matrices are required to be decomposable; reject malformed shear
             // instead of letting the reader's decomposition silently discard it.
-            let expected = node.transform().matrix();
-            let rebuilt = bind.matrix();
             ensure!(
-                expected
-                    .iter()
-                    .flatten()
-                    .zip(rebuilt.iter().flatten())
-                    .all(|(a, b)| (a - b).abs() <= 0.0001 * (1. + a.abs())),
+                bind.represents(node.transform().matrix()),
                 "animation node matrix cannot be represented by glTF TRS"
             );
             let mut transform = NodeTrack::new(bind);
@@ -206,23 +209,13 @@ impl Nodes {
         }
 
         // Validate the complete graph once, including unselected editor nodes.
-        let mut visited = vec![0_u8; parents.len()];
-        for node in 0..parents.len() {
-            let mut path = Vec::new();
-            let mut cursor = Some(node);
-            while let Some(index) = cursor {
-                ensure!(visited[index] != 1, "cyclic animation node hierarchy");
-                if visited[index] == 2 {
-                    break;
-                }
-                visited[index] = 1;
-                path.push(index);
-                cursor = parents[index];
-            }
-            for index in path {
-                visited[index] = 2;
-            }
-        }
+        walk_forest(
+            parents.len(),
+            "cyclic animation node hierarchy",
+            |i| parents[i],
+            |_| Ok(()),
+            |_, _| {},
+        )?;
         let default_selection = match glb.skins().next() {
             Some(skin) => skin.joints().map(|node| node.index()).collect(),
             None => glb.nodes().map(|node| node.index()).collect(),
@@ -265,37 +258,25 @@ impl Nodes {
                 gltf::animation::Interpolation::CubicSpline => Interpolation::CubicSpline,
             };
             let node = Arc::make_mut(&mut self.transforms[target.node().index()]);
+            macro_rules! keyframes {
+                ($property:ident, $values:expr) => {{
+                    ensure!(
+                        node.$property.is_none(),
+                        concat!("duplicate ", stringify!($property), " channel")
+                    );
+                    let curve = Channel {
+                        interpolation,
+                        times,
+                        values: $values.collect(),
+                    };
+                    curve.validate(stringify!($property) == "rotation")?;
+                    node.$property = Some(curve);
+                }};
+            }
             match reader.read_outputs().context("missing animation output")? {
-                ReadOutputs::Translations(values) => {
-                    ensure!(node.translation.is_none(), "duplicate translation channel");
-                    let value = Channel {
-                        interpolation,
-                        times,
-                        values: values.collect(),
-                    };
-                    value.validate(false)?;
-                    node.translation = Some(value);
-                }
-                ReadOutputs::Scales(values) => {
-                    ensure!(node.scale.is_none(), "duplicate scale channel");
-                    let value = Channel {
-                        interpolation,
-                        times,
-                        values: values.collect(),
-                    };
-                    value.validate(false)?;
-                    node.scale = Some(value);
-                }
-                ReadOutputs::Rotations(values) => {
-                    ensure!(node.rotation.is_none(), "duplicate rotation channel");
-                    let value = Channel {
-                        interpolation,
-                        times,
-                        values: values.into_f32().collect(),
-                    };
-                    value.validate(true)?;
-                    node.rotation = Some(value);
-                }
+                ReadOutputs::Translations(values) => keyframes!(translation, values),
+                ReadOutputs::Scales(values) => keyframes!(scale, values),
+                ReadOutputs::Rotations(values) => keyframes!(rotation, values.into_f32()),
                 ReadOutputs::MorphTargetWeights(_) => {
                     bail!("skeletal clip cannot contain morph-weight channels")
                 }
@@ -309,10 +290,8 @@ impl Nodes {
         Ok(())
     }
 
-    pub(super) fn select(&self, names: Option<&[String]>, world_space: bool) -> Result<Motion> {
-        let parents = &self.rig.parents;
-        let transforms = &self.transforms;
-        let selected: Vec<usize> = if let Some(names) = names {
+    fn select(&self, names: Option<&[String]>, world_space: bool) -> Result<Motion> {
+        let selected = if let Some(names) = names {
             ensure!(
                 names.iter().collect::<BTreeSet<_>>().len() == names.len(),
                 "model has duplicate joint names"
@@ -322,64 +301,75 @@ impl Nodes {
                 .map(|name| {
                     self.rig
                         .by_name
-                        .get(name.as_str())
+                        .get(name)
                         .copied()
+                        .map(Some)
                         .with_context(|| format!("animation lacks model joint {name}"))
                 })
-                .collect::<Result<_>>()?
+                .collect::<Result<Vec<_>>>()?
         } else {
-            self.rig.default_selection.clone()
+            self.rig
+                .default_selection
+                .iter()
+                .copied()
+                .map(Some)
+                .collect()
         };
+        self.project(
+            &selected,
+            if world_space {
+                Boundary::World
+            } else {
+                Boundary::Selected
+            },
+        )
+    }
+
+    /// Build tracks directly at their model indices. Curves and the complete
+    /// hierarchy were validated at decode, so only shared handles move here.
+    pub(super) fn project(&self, selected: &[Option<usize>], boundary: Boundary) -> Result<Motion> {
         ensure!(
             selected.len() <= usize::from(u16::MAX),
             "too many animation joints"
         );
-        let selected_set: BTreeSet<_> = selected.iter().copied().collect();
+        let mut stops = vec![false; self.transforms.len()];
+        match boundary {
+            Boundary::Skin => self
+                .rig
+                .default_selection
+                .iter()
+                .for_each(|&i| stops[i] = true),
+            Boundary::Selected => selected.iter().flatten().for_each(|&i| stops[i] = true),
+            Boundary::World => {}
+        }
         let mut tracks = Vec::new();
-        for (bone, &index) in selected.iter().enumerate() {
-            let mut path = vec![index];
-            let mut cursor = parents[index];
-            while let Some(parent) = cursor {
-                // Decode has already validated the complete hierarchy.
-                debug_assert!(
-                    path.len() <= parents.len(),
-                    "cyclic animation node hierarchy"
-                );
-                if !world_space && selected_set.contains(&parent) {
-                    break;
+        for (bone, &target) in selected.iter().enumerate() {
+            let Some(target) = target else { continue };
+            // A skin track normally contains only the joint itself.
+            let mut nodes = Vec::with_capacity(1);
+            let mut animated = boundary == Boundary::World;
+            let mut cursor = Some(target);
+            while let Some(index) = cursor {
+                let node = &self.transforms[index];
+                let keyed = node.channels().any() || node.visibility.is_some();
+                animated |= keyed;
+                if index == target || keyed || node.bind != Transform::default() {
+                    nodes.push(node.clone());
                 }
-                path.push(parent);
-                cursor = parents[parent];
+                cursor = self.rig.parents[index].filter(|&parent| !stops[parent]);
             }
-            path.reverse();
-            if world_space
-                || path.iter().any(|&index| {
-                    transforms[index].channels().any() || transforms[index].visibility.is_some()
-                })
-            {
-                let nodes = path
-                    .into_iter()
-                    .filter(|&index| {
-                        index == selected[bone]
-                            || (transforms[index].channels().any()
-                                || transforms[index].visibility.is_some())
-                            || transforms[index].bind != Transform::default()
-                    })
-                    .map(|index| transforms[index].clone())
-                    .collect();
+            if animated {
+                nodes.reverse();
                 tracks.push(Track {
                     bone: bone as u16,
                     nodes,
                 });
             }
         }
-        let motion = Motion {
+        Ok(Motion {
             duration_frames: self.duration_frames,
             tracks,
-        };
-        // Node curves and the complete hierarchy were validated during decode.
-        // Selection only shares those curves under unique, checked bone indices.
-        Ok(motion)
+        })
     }
 }
 

@@ -1,8 +1,7 @@
 //! Restore the missing scenery masks while keeping Steam geometry and materials.
-use crate::{compression, field_core, output, world_texture};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{compression, field_core, world_texture};
 use resonance_formats::{ktx2, texture};
-use std::path::Path;
 
 pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {
     let mut count = 0;
@@ -23,7 +22,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
             let path = format!("fields/{name}/textures/part-{part}-texture-{slot}.ktx2");
             let steam = texture::ktx2(&output::read(&assets.join(&path))?)?;
             if steam[0].rgba.iter().all(|&byte| byte == 255) {
-                output::write(&output.join(path), &bytes)?;
+                output.save_bytes(path, &bytes)?;
                 count += 1;
             }
         }
@@ -56,5 +55,5 @@ fn restore_bridge_alpha(source: &mut super::Disc, assets: &Path, output: &Path) 
         .map(|level| level.rgba.as_slice())
         .collect::<Vec<_>>();
     let bytes = ktx2::encode_levels(levels[0].width, levels[0].height, &pixels)?;
-    output::write(&output.join(path), &bytes)
+    output.save_bytes(path, &bytes)
 }

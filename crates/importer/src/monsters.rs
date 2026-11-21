@@ -1,25 +1,21 @@
 //! Native Monster Book records and model owners in the shared catalogue format.
-use crate::{battle_enemy_media, le::signed, output};
-use crate::{package::Package, pe, preview_model, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::preview_model;
+use crate::{battle_enemy_media, le::signed};
 use resonance_content::{
     battle_enemy::document as enemy,
     menu_data::{Element, MONSTER_BOOK_PATH},
     model_preview, monster,
-    resources::{Key, NativeBindings, Resource},
+    resources::Key,
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::MonsterId;
 
 pub(crate) const CATEGORY_NAMES: u32 = 0x8b93c4;
 
-pub(crate) fn count(image: &pe::Image) -> Result<usize> {
-    let bound = image.slice(0x514405, 7)?;
-    ensure!(
-        bound[0] == 0x3d && bound[5] == 0x7c,
-        "unsupported enemy catalogue bound"
-    );
-    let count = pe::word(bound, 1)? as usize;
+pub(crate) fn count(image: &PeImage) -> Result<usize> {
+    instruction!(image, 0x514405, "unsupported enemy catalogue bound";
+        [0x3d] => count: u32, [0x7c] => _: u8);
+    let count = count as usize;
     ensure!((1..=4096).contains(&count), "invalid enemy catalogue count");
     ensure!(
         image.word(0x8e5b50 + count as u32 * 4)? == 0,
@@ -58,15 +54,13 @@ pub(crate) fn bindings<T: Resource>(
     count: usize,
     key: fn(u16) -> Result<Key<T>>,
 ) -> Result<NativeBindings<T>> {
-    NativeBindings::new(
-        (0..u16::try_from(count)?)
-            .map(|id| Ok((u32::from(id), key(id)?)))
-            .collect::<Result<Vec<_>>>()?,
-    )
+    NativeBindings::new(read_rows(0..u16::try_from(count)?, |id| {
+        Ok((u32::from(id), key(id)?))
+    })?)
 }
 
-pub(crate) fn package(image: &pe::Image, id: u16) -> Result<&str> {
-    image.text(image.word(0x8e5b50 + u32::from(id) * 4)?)
+pub(crate) fn package(image: &PeImage, id: u16) -> Result<&str> {
+    image.pointer(0x8e5b50 + u32::from(id) * 4)
 }
 
 /// All three development cooks use the catalogue's order and ignore duplicate IDs.
@@ -109,9 +103,9 @@ impl<'a> Selection<'a> {
 // record stores rewards separately, in the enemy metadata.
 fn stats(vitals: &[u8], combat: &[u8], rewards: &[u8], level: u8) -> Result<monster::MonsterStats> {
     Ok(monster::MonsterStats {
-        hp: pe::word(vitals, 0)?,
+        hp: word(vitals, 0)?,
         tp: u16::try_from(signed(vitals, 8)?)?,
-        initial_hp: pe::word(vitals, 4)?,
+        initial_hp: word(vitals, 4)?,
         initial_tp: u16::try_from(signed(vitals, 10)?)?,
         attack: u16::try_from(signed(combat, 0)?)?,
         thrust: signed(combat, 2)?,
@@ -121,8 +115,8 @@ fn stats(vitals: &[u8], combat: &[u8], rewards: &[u8], level: u8) -> Result<mons
         evasion: signed(combat, 10)?,
         luck: combat[12],
         level,
-        experience: pe::word(rewards, 0)?,
-        gald: pe::word(rewards, 4)?,
+        experience: word(rewards, 0)?,
+        gald: word(rewards, 4)?,
     })
 }
 
@@ -137,10 +131,8 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         let row = menu.image.slice(0x8e4020 + index * 12, 12)?;
         let bytes = source.enemy(id)?;
         let metadata = metadata(&bytes)?;
-        let stats_at = usize::from(pe::half(&bytes, 6)?);
-        let base = bytes
-            .get(stats_at..stats_at + 57)
-            .context("enemy statistics exceed package")?;
+        let stats_at = usize::from(half(&bytes, 6)?);
+        let base = lookup!(bytes[stats_at..stats_at + 57] => "enemy statistics exceed package")?;
         let mut statistics = vec![stats(
             &base[32..],
             &base[44..],
@@ -150,18 +142,16 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         let variants = usize::from(metadata[0x1f3]);
         ensure!(variants < 16, "too many enemy variants");
         if variants != 0 {
-            let start = pe::word(&bytes, 0x1e0)? as usize;
+            let start = word(&bytes, 0x1e0)? as usize;
             ensure!(start >= 0x1f8, "enemy variants overlap header");
-            for row in bytes
-                .get(start..start + variants * 36)
-                .context("truncated enemy variants")?
+            for row in lookup!(bytes[start..start + variants * 36] => "truncated enemy variants")?
                 .as_chunks::<36>()
                 .0
             {
                 statistics.push(stats(row, &row[20..], &row[12..], row[33])?);
             }
         }
-        let family = pe::half(metadata, 0x2a)?;
+        let family = half(metadata, 0x2a)?;
         ensure!(family < 13 && row[9] < 54, "invalid enemy family/location");
         let attack = metadata[0];
         ensure!(attack <= 8, "invalid attack element");
@@ -174,7 +164,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
                 .collect::<Vec<_>>()
         };
         let item = |at| {
-            let id = pe::half(metadata, at)?;
+            let id = half(metadata, at)?;
             (id != 0)
                 .then(|| crate::items::source_key(u32::from(id)))
                 .transpose()
@@ -182,7 +172,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         let record = monster::Monster {
             data: monster::Data {
                 number: id + 1,
-                name: menu.caption(names, pe::word(row, 0)?)?,
+                name: menu.caption(names, word(row, 0)?)?,
                 location: menu.caption(locations, u32::from(row[9]))?,
                 category: menu.caption(categories, u32::from(family))?,
                 unseen_count_group: row[8],
@@ -190,7 +180,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
                 drops: [item(0x48)?, item(0x4a)?],
                 drop_chances: [metadata[0x4e], metadata[0x4f]],
                 bonus_drops: Default::default(),
-                grade: pe::half(metadata, 0x1f6)? as i16,
+                grade: half(metadata, 0x1f6)? as i16,
                 steal: item(0x4c)?,
                 steal_chance: metadata[0x50],
                 attack_element: attack.checked_sub(1).map(|i| Element::ALL[usize::from(i)]),
@@ -200,51 +190,29 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
             },
             preview: preview_key(id)?,
         };
-        output::resource(library, key, &record)?;
+        library.publish(key, &record)?;
     }
     let captions = menu.directory(0x8b943c)?;
     let ranks = menu.directory(0x8b93dc)?;
-    let mut labels = BTreeMap::new();
-    for (key, index) in [
-        ("unknown_stat", 0),
-        ("number", 6),
-        ("unknown_item", 9),
-        ("title", 10),
-        ("hp", 11),
-        ("tp", 12),
-        ("attack", 13),
-        ("experience", 14),
-        ("gald", 15),
-        ("defense", 16),
-        ("drops", 17),
-        ("steal", 18),
-        ("location", 19),
-        ("attack_element", 20),
-        ("weak", 21),
-        ("strong", 22),
-        ("battle_rank", 26),
-    ] {
-        labels.insert(key.to_owned(), menu.caption(captions, index)?);
-    }
-    for (index, key) in ["normal", "hard", "mania"].into_iter().enumerate() {
-        labels.insert(key.to_owned(), menu.caption(ranks, index as u32)?);
-    }
-    output::json(&library.join(monster::BINDINGS), &bindings)?;
-    output::json(
-        &library.join(MONSTER_BOOK_PATH),
-        &monster::Labels { labels },
-    )
+    let mut labels = captions! {
+        |i| menu.caption(captions, i);
+        0 => [unknown_stat], 6 => [number],
+        9 => [unknown_item, title, hp, tp, attack, experience, gald, defense, drops, steal,
+              location, attack_element, weak, strong],
+        26 => [battle_rank],
+    }?;
+    labels.extend(captions!(|i| menu.caption(ranks, i); 0 => [normal, hard, mania])?);
+    library.save(monster::BINDINGS, &bindings)?;
+    library.save(MONSTER_BOOK_PATH, &monster::Labels { labels })
 }
 
 /// Enemy package resources use absolute little-endian offsets to filenames.
 pub(crate) fn reference(bytes: &[u8], at: usize) -> Result<Option<&str>> {
-    let offset = pe::word(bytes, at)? as usize;
+    let offset = word(bytes, at)? as usize;
     if offset == 0 {
         return Ok(None);
     }
-    let name = bytes
-        .get(offset..)
-        .context("enemy resource exceeds package")?;
+    let name = lookup!(bytes[offset..] => "enemy resource exceeds package")?;
     let end = name
         .iter()
         .take(260)
@@ -260,7 +228,7 @@ pub(crate) fn reference(bytes: &[u8], at: usize) -> Result<Option<&str>> {
 // Embedded members are bounded by the metadata and statistics sections.
 // For section payloads all eight halfword entries are boundaries.
 fn span(bytes: &[u8], start: usize, half_end: usize) -> Result<&[u8]> {
-    let header = bytes.get(..0x1f8).context("truncated Steam word")?;
+    let header = lookup!(bytes[..0x1f8] => "truncated Steam word")?;
     let halves = header[4..half_end]
         .as_chunks::<2>()
         .0
@@ -275,19 +243,17 @@ fn span(bytes: &[u8], start: usize, half_end: usize) -> Result<&[u8]> {
         .chain(words)
         .filter(|&offset| offset > start)
         .fold(bytes.len(), usize::min);
-    bytes
-        .get(start..end)
-        .context("enemy section exceeds package")
+    lookup!(bytes[start..end] => "enemy section exceeds package")
 }
 
 pub(crate) fn section(bytes: &[u8], field: usize) -> Result<&[u8]> {
-    let start = usize::from(pe::half(bytes, field)?);
+    let start = usize::from(half(bytes, field)?);
     ensure!(start >= 0x1f8, "enemy section overlaps header");
     span(bytes, start, 20)
 }
 
 pub(crate) fn member(bytes: &[u8], field: usize) -> Result<Option<&[u8]>> {
-    let start = pe::word(bytes, field)? as usize;
+    let start = word(bytes, field)? as usize;
     if start == 0 {
         return Ok(None);
     }
@@ -313,11 +279,9 @@ pub(crate) fn attachments<'a>(bytes: &'a [u8], metadata: &[u8]) -> Result<&'a [[
 
 pub(crate) fn metadata(bytes: &[u8]) -> Result<&[u8]> {
     ensure!(bytes.starts_with(b"em8\0"), "invalid enemy package");
-    let at = usize::from(pe::half(bytes, 4)?);
+    let at = usize::from(half(bytes, 4)?);
     ensure!(at >= 0x1f8, "enemy metadata overlaps header");
-    bytes
-        .get(at..at + 0x200)
-        .context("truncated enemy metadata")
+    lookup!(bytes[at..at + 0x200] => "truncated enemy metadata")
 }
 
 pub(crate) fn models(source: &Source, library: &Path) -> Result<()> {
@@ -356,8 +320,8 @@ pub(crate) fn models_selected(
             &motions,
             &mut preview,
         )?;
-        preview.scale = f32::from_bits(pe::word(metadata, 0x128)?);
-        preview.elevation = f32::from_bits(pe::word(metadata, 0x12c)?);
+        preview.scale = f32::from_bits(word(metadata, 0x128)?);
+        preview.elevation = f32::from_bits(word(metadata, 0x12c)?);
         preview.hidden_geometry.extend(
             preview.parts[0]
                 .scene
@@ -375,14 +339,14 @@ pub(crate) fn models_selected(
         if let Some(monster) = known(id) {
             preview.behavior = battle_enemy_media::preview_behavior(monster)?;
         }
-        output::resource(library, &preview_key(id)?, &preview)?;
+        library.publish(&preview_key(id)?, &preview)?;
     }
     Ok(())
 }
 
 /// The source count excludes some standard reaction slots retained by the table.
 fn battle_motions(bytes: &[u8]) -> Result<Vec<(u16, &str)>> {
-    let count = (pe::word(bytes, 0x14)? as usize).max(31);
+    let count = (word(bytes, 0x14)? as usize).max(31);
     ensure!(count <= 80, "enemy motion count exceeds directory");
     preview_model::motions(count, |slot| reference(bytes, 0x20 + slot * 4))
 }
@@ -423,7 +387,7 @@ fn components(
     let count = usize::from(metadata[0x1f0]);
     ensure!(count <= 8, "too many carried monster bodies");
     let before_body = metadata[0x130] & 1 != 0;
-    let flags = pe::half(metadata, 0xb8)?;
+    let flags = half(metadata, 0xb8)?;
     // Carried and secondary effects use half-range RGB and only an explicit
     // second resource adds an outline. Extra shells darken translucent water.
     let component = |bodies: [&str; 2],
@@ -550,21 +514,19 @@ fn carried_pose_motions<'a>(
     slot: usize,
     body: &[(u16, &'a str)],
 ) -> Result<BTreeMap<u16, &'a str>> {
-    let start = usize::from(pe::half(bytes, 14)?);
-    let end = usize::from(pe::half(bytes, 16)?);
-    let commands = bytes
-        .get(start..end)
-        .context("enemy commands exceed package")?;
+    let start = usize::from(half(bytes, 14)?);
+    let end = usize::from(half(bytes, 16)?);
+    let commands = lookup!(bytes[start..end] => "enemy commands exceed package")?;
     let mut motions = BTreeMap::new();
     for at in (0..commands.len().saturating_sub(15)).step_by(2) {
-        if pe::half(commands, at + 2)? != 25 || usize::from(pe::half(commands, at + 4)?) != slot {
+        if half(commands, at + 2)? != 25 || usize::from(half(commands, at + 4)?) != slot {
             continue;
         }
-        let clip = pe::half(commands, at + 6)?;
-        let rate = f32::from_bits(pe::word(commands, at + 8)?);
+        let clip = half(commands, at + 6)?;
+        let rate = f32::from_bits(word(commands, at + 8)?);
         if rate.is_finite()
             && rate > 0.
-            && pe::half(commands, at + 14)? <= 1
+            && half(commands, at + 14)? <= 1
             && let Some((_, name)) = body.iter().find(|(id, _)| *id == clip)
         {
             motions.insert(clip, *name);

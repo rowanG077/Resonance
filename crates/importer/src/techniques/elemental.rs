@@ -1,6 +1,7 @@
 //! Steam implements elemental moves as branches of martial handlers. The
 //! native title number identifies the extra arte even when it shares a track.
 use super::{Image, MARTIAL_HANDLERS, primary_actions, word};
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
 use resonance_content::menu_data::Element;
 use symphonia_constants::{FIRST_SPELL_ACTION, PartyCharacterId, TechniqueId};
@@ -66,9 +67,7 @@ fn check(code: &[u8], address: u32) -> Result<Option<Branch<'_>>> {
             [0x0f, 0x8c, ..] => (at + 19, word(op, 15)? as usize),
             _ => continue,
         };
-        let body = code
-            .get(start..start + len)
-            .context("invalid elemental branch")?;
+        let body = lookup!(code[start..start + len] => "invalid elemental branch")?;
         return Ok(Some(Branch {
             before: &code[..at],
             uses: u16::try_from(word(op, 6)?)?,

@@ -2,16 +2,13 @@
 use super::ProfileBody;
 use anyhow::{Context, Result, ensure};
 
-#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse(idle, active, rescue), omit_none, strict, PartialEq, Eq)]
 pub struct Expression {
     pub texture: ExpressionTexture,
     /// Number of vertically stacked frames in the texture.
     pub frames: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub idle: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub active: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub rescue: u8,
     /// Half-closed and closed frames; omission disables blinking on this channel.
     pub blink: Option<[u8; 2]>,

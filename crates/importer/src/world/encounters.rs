@@ -8,7 +8,7 @@ pub(super) fn read(image: &pe::Image) -> Result<world::EncounterTables> {
     for index in 0..3 {
         let directory = image.word(0x8e5a3c + index as u32 * 4)?;
         let mut areas = Vec::new();
-        for pointer in image.slice(directory, 21 * 4)?.chunks_exact(4) {
+        for pointer in image.rows::<4>(directory, 21)?.iter() {
             let address = pe::word(pointer, 0)?;
             areas.push(if address == 0 {
                 None
@@ -16,7 +16,7 @@ pub(super) fn read(image: &pe::Image) -> Result<world::EncounterTables> {
                 let mut groups = [[0; 2]; world::TERRAINS];
                 for (group, pair) in groups
                     .iter_mut()
-                    .zip(image.slice(address, world::TERRAINS * 4)?.chunks_exact(4))
+                    .zip(image.rows::<4>(address, world::TERRAINS)?.iter())
                 {
                     *group = [pe::half(pair, 0)?, pe::half(pair, 2)?];
                 }
@@ -48,8 +48,8 @@ pub(super) fn read(image: &pe::Image) -> Result<world::EncounterTables> {
         })
     };
     let docks = image
-        .slice(0x7a35b8, 8 * 32)?
-        .chunks_exact(32)
+        .rows::<32>(0x7a35b8, 8)?
+        .iter()
         .map(|row| {
             Ok(Dock {
                 land: endpoint(&row[..16])?,

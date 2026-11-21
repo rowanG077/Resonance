@@ -1,7 +1,8 @@
 //! Steam's length-prefixed DDS images become the shared RGBA8 KTX2 profile.
 //! Authored mip levels, BC1 transparency and BC2/BC3 straight alpha survive.
 use super::archive::u32 as word;
-use anyhow::{Context, Result, bail, ensure};
+use crate::prelude::lookup;
+use anyhow::{Result, bail, ensure};
 use resonance_formats::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
 
 mod descriptor;
@@ -100,27 +101,23 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
     let mut decoded_bytes = 0;
     let mut levels = Vec::new();
     // Validate every source extent before allocating decoded pixels.
-    let ranges = (0..count)
-        .map(|level| {
-            let width = (width >> level).max(1) as usize;
-            let height = (height >> level).max(1) as usize;
-            decoded_bytes += width * height * 4;
-            ensure!(
-                decoded_bytes <= MAX_BYTES,
-                "DDS mip levels exceed pixel budget"
-            );
-            let size = width.div_ceil(4) * height.div_ceil(4) * compression.block_size();
-            let start = offset;
-            offset += size;
-            Ok((
-                width,
-                height,
-                bytes
-                    .get(start..offset)
-                    .context("truncated DDS mip level")?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let ranges = crate::prelude::read_rows(0..count, |level| {
+        let width = (width >> level).max(1) as usize;
+        let height = (height >> level).max(1) as usize;
+        decoded_bytes += width * height * 4;
+        ensure!(
+            decoded_bytes <= MAX_BYTES,
+            "DDS mip levels exceed pixel budget"
+        );
+        let size = width.div_ceil(4) * height.div_ceil(4) * compression.block_size();
+        let start = offset;
+        offset += size;
+        Ok((
+            width,
+            height,
+            lookup!(bytes[start..offset] => "truncated DDS mip level")?,
+        ))
+    })?;
     ensure!(
         offset == bytes.len(),
         "unexpected bytes after DDS mip levels"

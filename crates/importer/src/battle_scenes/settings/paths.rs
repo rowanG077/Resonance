@@ -2,7 +2,7 @@
 use super::*;
 use resonance_content::battle_scene::EffectPath;
 
-pub(super) fn read(image: &pe::Image, id: u16, duration: u16) -> Result<Vec<EffectPath>> {
+pub(super) fn read(image: &PeImage, id: u16, duration: u16) -> Result<Vec<EffectPath>> {
     if id != 279 {
         return Ok(Vec::new());
     }
@@ -17,13 +17,13 @@ pub(super) fn read(image: &pe::Image, id: u16, duration: u16) -> Result<Vec<Effe
         ],
     )?;
     let scalar = |address| -> Result<f64> {
-        let value = f64::from_le_bytes(image.slice(address, 8)?.try_into()?);
+        let value = f64::from_le_bytes(*image.bytes::<8>(address)?);
         ensure!(value.is_finite(), "non-finite scene anchor scalar");
         Ok(value)
     };
     let spacing = scalar(0x882e90)?;
     let initial = scalar(0x8829a8)?;
-    let radius = f32::from_le_bytes(image.slice(0x7d9220, 4)?.try_into()?);
+    let radius = f32::from_le_bytes(*image.bytes::<4>(0x7d9220)?);
     let radians = scalar(0x882fe8)?;
     let rise_speed = scalar(0x882e18)?;
     let rise_height = scalar(0x882d60)?;
@@ -31,33 +31,31 @@ pub(super) fn read(image: &pe::Image, id: u16, duration: u16) -> Result<Vec<Effe
     let first_turn = scalar(0x882dc0)?;
     let expand = scalar(0x883158)?;
     let later_turn = scalar(0x882fb0)?;
-    (0..4)
-        .map(|slot| {
-            let mut angle = (initial + f64::from(slot) * spacing) as f32;
-            let mut radius = radius;
-            let mut height = 0.;
-            let mut positions = vec![[0.; 3]];
-            for age in 0..duration {
-                // Native vectors are Z/Y/X. Retain f32 stores at callback boundaries.
-                let phase = (f64::from(angle) * radians) as f32;
-                let x = phase.sin() * radius;
-                let z = phase.cos() * radius;
-                if age < 40 {
-                    let phase = (f64::from(age) * rise_speed * radians) as f32;
-                    height = (f64::from(phase.sin()) * rise_height + base_height) as f32;
-                    angle = (f64::from(angle) + first_turn) as f32;
-                } else {
-                    radius = (f64::from(radius) + expand) as f32;
-                    angle = (f64::from(angle) + later_turn) as f32;
-                }
-                positions.push([x, height, z]);
+    read_rows(0..4, |slot| {
+        let mut angle = (initial + f64::from(slot) * spacing) as f32;
+        let mut radius = radius;
+        let mut height = 0.;
+        let mut positions = vec![[0.; 3]];
+        for age in 0..duration {
+            // Native vectors are Z/Y/X. Retain f32 stores at callback boundaries.
+            let phase = (f64::from(angle) * radians) as f32;
+            let x = phase.sin() * radius;
+            let z = phase.cos() * radius;
+            if age < 40 {
+                let phase = (f64::from(age) * rise_speed * radians) as f32;
+                height = (f64::from(phase.sin()) * rise_height + base_height) as f32;
+                angle = (f64::from(angle) + first_turn) as f32;
+            } else {
+                radius = (f64::from(radius) + expand) as f32;
+                angle = (f64::from(angle) + later_turn) as f32;
             }
-            let path = EffectPath {
-                member: 3 + slot,
-                positions,
-            };
-            path.validate(duration)?;
-            Ok(path)
-        })
-        .collect()
+            positions.push([x, height, z]);
+        }
+        let path = EffectPath {
+            member: 3 + slot,
+            positions,
+        };
+        path.validate(duration)?;
+        Ok(path)
+    })
 }

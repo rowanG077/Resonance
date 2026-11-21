@@ -1,10 +1,10 @@
 //! Render the disc arrangements into the Steam recordings' public paths. The
 //! Steam music catalogue, cue bindings and live mixer settings stay in place.
-use crate::{authoring, dol, output, parallel, text};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{parallel, text};
 use resonance_audio::cook::{bank::Bank, compile, parameters::Sustains, song::Song};
 use resonance_audio::{SOURCE_RATE, music_voice, package::Loaded, sequence::recording};
-use std::{collections::BTreeSet, fs, io::BufWriter, path::Path};
+use std::{fs, io::BufWriter};
 use symphonia_constants::MusicId;
 
 const SONGS: usize = 112;
@@ -128,7 +128,7 @@ fn reverbs(exe: &[u8], preset: u8) -> Result<[[f32; 5]; 2]> {
             0x8035_c478,
             0x8035_c488,
         ],
-        _ => anyhow::bail!("invalid music reverb preset {preset}"),
+        _ => bail!("invalid music reverb preset {preset}"),
     };
     let auxiliary = [
         0x8035_c490,

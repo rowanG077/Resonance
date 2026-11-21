@@ -1,7 +1,7 @@
 //! Readable auxiliary text and the byte-offset tables that reference it.
 use super::{Context, Definitions, MessageIdentityUse};
 use crate::{
-    Diagnostic,
+    Checked,
     format::quote_bytes,
     syntax::{self, Cursor},
 };
@@ -47,7 +47,7 @@ pub(super) fn prepare(
     labels: &BTreeMap<usize, String>,
     data: &Data,
     source: (&Definitions, Context),
-) -> Result<Plan, Diagnostic> {
+) -> Checked<Plan> {
     let Some(region) = bytes.get(auxiliary..) else {
         return Ok(Plan::default());
     };
@@ -68,7 +68,7 @@ pub fn decompile_utf8_messages(
     region: &[u8],
     definitions: &Definitions,
     context: Context,
-) -> Result<(String, BTreeSet<String>), Diagnostic> {
+) -> Checked<(String, BTreeSet<String>)> {
     let plan = render(
         region,
         0,
@@ -105,7 +105,7 @@ fn render(
     encoding: message::TextEncoding,
     source: (&Definitions, Context),
     allowed: impl FnOnce(usize) -> bool,
-) -> Result<Plan, Diagnostic> {
+) -> Checked<Plan> {
     let (definitions, context) = source;
     let mut plan = Plan::default();
     let Ok(Some(table)) = message::offset_table(region) else {
@@ -175,18 +175,14 @@ fn render(
     plan.count = table.offsets.len();
     plan.end = absolute_end;
     writeln!(plan.table, "messages{} {{", table.entry_bytes * 8).unwrap();
-    for (index, &start) in table.offsets.iter().enumerate() {
-        let stop = table.offsets.get(index + 1).copied().unwrap_or(end);
-        if index == 0 || table.offsets[index - 1] != start {
-            plan.table.push_str("    ");
+    for (slots, span) in table.bodies(end) {
+        plan.table.push_str("    ");
+        for index in slots {
+            write!(plan.table, "{} = ", line_name(index)).unwrap();
         }
-        write!(plan.table, "{} = ", line_name(index)).unwrap();
-        if start == stop {
-            continue; // An alias shares the next entry's body.
-        }
-        let mut cursor = start;
+        let (mut cursor, stop) = (span.start, span.end);
         let mut parts = Vec::new();
-        for (&at, (next, control)) in controls.range(start..stop) {
+        for (&at, (next, control)) in controls.range(span) {
             append_text(&mut parts, &region[cursor..at], encoding);
             parts.push(control.clone());
             cursor = *next;

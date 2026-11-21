@@ -1,6 +1,5 @@
 //! Decode GameCube TPL images, palette windows and mip levels for the mod.
-use crate::dol;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     TextureWrap,
     texture::{Filter, Sampler, TextureLod},
@@ -48,7 +47,7 @@ fn color16(kind: u32, value: u16) -> Result<[u8; 4]> {
         0 => [value as u8, value as u8, value as u8, (value >> 8) as u8],
         1 => rgb565(value),
         2 => rgb5a3(value),
-        _ => anyhow::bail!("unsupported indexed texture palette {kind}"),
+        _ => bail!("unsupported indexed texture palette {kind}"),
     })
 }
 
@@ -81,12 +80,12 @@ fn image(
         1 | 2 | 9 => (8, 4, 32),
         3..=5 | 10 => (4, 4, 32),
         6 => (4, 4, 64),
-        _ => anyhow::bail!("unsupported texture format {format}"),
+        _ => bail!("unsupported texture format {format}"),
     };
     let columns = width.div_ceil(block_width);
     let rows = height.div_ceil(block_height);
     let size = columns * rows * block_bytes;
-    let bytes = tpl.get(start..start + size).context("truncated texture")?;
+    let bytes = lookup!(tpl[start..start + size] => "truncated texture")?;
     let mut rgba = vec![0; width * height * 4];
     for (index, block) in bytes.chunks_exact(block_bytes).enumerate() {
         let left = index % columns * block_width;
@@ -149,9 +148,7 @@ fn image(
 pub(crate) fn model_palette(model: &[u8]) -> Result<&[u8]> {
     let start = dol::u32(model, 0)? as usize;
     let end = dol::u32(model, 4)? as usize;
-    let tpl = model
-        .get(start..end)
-        .context("model palette exceeds source")?;
+    let tpl = lookup!(model[start..end] => "model palette exceeds source")?;
     ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "missing model TPL");
     Ok(tpl)
 }
@@ -219,9 +216,9 @@ pub(crate) fn tpl_pixels(
         } else {
             capacity.min(entries - palette_offset)
         };
-        (palette_offset..palette_offset + count)
-            .map(|index| color16(kind, dol::u16(tpl, start + index * 2)?))
-            .collect::<Result<Vec<_>>>()?
+        read_rows(palette_offset..palette_offset + count, |index| {
+            color16(kind, dol::u16(tpl, start + index * 2)?)
+        })?
     } else {
         ensure!(
             palette_offset == 0,
@@ -230,8 +227,8 @@ pub(crate) fn tpl_pixels(
         Vec::new()
     };
     let mut offset = dol::u32(tpl, descriptor + 8)? as usize;
-    let min_lod = *tpl.get(descriptor + 33).context("missing texture LOD")?;
-    let max_lod = *tpl.get(descriptor + 34).context("missing texture LOD")?;
+    let min_lod = *lookup!(tpl[descriptor + 33] => "missing texture LOD")?;
+    let max_lod = *lookup!(tpl[descriptor + 34] => "missing texture LOD")?;
     let last = if !all_levels || min_lod == max_lod {
         0
     } else {
@@ -276,7 +273,7 @@ pub(crate) fn sampler(tpl: &[u8], descriptor: usize) -> Result<Sampler> {
             0 => TextureWrap::Clamp,
             1 => TextureWrap::Repeat,
             2 => TextureWrap::Mirror,
-            _ => anyhow::bail!("invalid texture wrap {value}"),
+            _ => bail!("invalid texture wrap {value}"),
         })
     };
     let filter = |offset: usize| -> Result<Filter> {
@@ -288,7 +285,7 @@ pub(crate) fn sampler(tpl: &[u8], descriptor: usize) -> Result<Sampler> {
             3 => Filter::LinearMipmapNearest,
             4 => Filter::NearestMipmapLinear,
             5 => Filter::LinearMipmapLinear,
-            _ => anyhow::bail!("invalid texture filter {value}"),
+            _ => bail!("invalid texture filter {value}"),
         })
     };
     let lod = |offset: usize| {

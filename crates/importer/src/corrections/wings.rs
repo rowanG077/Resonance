@@ -1,15 +1,13 @@
 //! Steam keeps the masked pink and orange wings in alternate field models.
 //! Borrow only their surfaces. The original owner still drives every pose.
-use crate::source::Source;
 use crate::{
-    authoring::{native_key, read_document, read_json},
-    output,
+    authoring::{native_key, read_document},
+    prelude::*,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     ScenePart, animation::Skeleton, battle_effect::document::Definition, field::document,
 };
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use symphonia_constants::{FieldModelId, MonsterId};
 
 mod feather;
@@ -53,7 +51,7 @@ pub(crate) fn enemy(
     wing.layers
         .retain(|layer| layer.scene.outline_color.is_none());
     let [layer] = wing.layers.as_mut_slice() else {
-        anyhow::bail!("expected one wing body for {id}");
+        bail!("expected one wing body for {id}");
     };
     replace(
         inputs,
@@ -73,7 +71,7 @@ fn replace(
 ) -> Result<()> {
     // A focused enemy cook takes its field model from the installed library
     // and its original battle mesh from the newly cooked staging directory.
-    let donor: document::Model = read_json(inputs, &donor.entry_path())?;
+    let donor: document::Model = inputs.entry(&donor)?;
     let body = donor.parts.first().context("missing masked wings")?;
     // The final mesh node carries the package name in both the rig and
     // the clips. All other joints and all rest transforms must match.

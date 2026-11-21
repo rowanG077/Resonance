@@ -1,12 +1,11 @@
 //! Ordered title awards over the same key-based party and item rules.
 
-#[symphonia_script::asset(strict, Default)]
+#[symphonia_script::asset(sparse(battle), strict, Default)]
 pub struct TitleAwardRules {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub priorities: std::collections::BTreeMap<crate::titles::Key, i32>,
     pub levels: Vec<LevelTitleAward>,
     pub combos: Vec<ComboTitleAward>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub battle: Vec<BattleTitleAward>,
     pub equipment: Vec<EquipmentTitleAward>,
 }
@@ -32,13 +31,12 @@ pub struct ComboTitleAward {
     pub title: crate::titles::Key,
     pub minimum: u16,
 }
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(check_leader))]
 pub struct EquipmentTitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
     #[serde(default)]
     pub order: i32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_leader: bool,
     pub requirements: Vec<EquipmentRequirement>,
 }

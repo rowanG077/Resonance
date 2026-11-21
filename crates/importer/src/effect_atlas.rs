@@ -3,13 +3,12 @@
 //! The source rectangle is in the original effect's pixel coordinates. These
 //! tables locate its pixels in a packed RGBA image; they do not define the
 //! rendering style or replace the shared GameCube material contract.
-use super::{pe, source::Source, texture};
-use anyhow::{Context, Result, ensure};
+use super::{source::Source, texture};
+use crate::prelude::*;
 use resonance_content::{
     battle_effect::{EffectImage, EffectTexture, declaration::Declaration, document::Definition},
     font::UiTexture,
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod frames;
 mod sheets;
@@ -59,7 +58,7 @@ fn decode(source: &Source, name: &str) -> Result<texture::Decoded> {
 
 /// Native loader bindings. These slot numbers never reach the renderer as
 /// edition-specific behavior; they select ordinary cooked artwork.
-pub(crate) fn residents(source: &Source, image: &pe::Image) -> Result<BTreeMap<u8, String>> {
+pub(crate) fn residents(source: &Source, image: &PeImage) -> Result<BTreeMap<u8, String>> {
     image.verify(
         "Steam resident artwork consumer",
         &[
@@ -262,18 +261,20 @@ pub(crate) struct Table {
 pub(crate) struct Directory(BTreeMap<String, Table>);
 
 impl Directory {
-    pub(crate) fn read(image: &pe::Image) -> Result<Self> {
+    pub(crate) fn read(image: &PeImage) -> Result<Self> {
         // The constructor installs 113 name/table pairs. Check every call and
         // destination as well as the terminator; a scan for plausible floats
         // would also admit unrelated tables in this part of the executable.
         const START: u32 = 0x6fb458;
         const END: u32 = 0x6fbd2c;
         ensure!(
-            image.slice(END, 17)?
-                == [
+            image.matches(
+                END,
+                &[
                     0x33, 0xc0, 0xa3, 0x78, 0x16, 0xd9, 1, 0xa3, 0x7c, 0x16, 0xd9, 1, 0x5f, 0x8b,
                     0xe5, 0x5d, 0xc3
-                ],
+                ]
+            )?,
             "Steam atlas directory terminator changed"
         );
         image.verify(
@@ -291,23 +292,22 @@ impl Directory {
         );
         let mut directory = BTreeMap::new();
         for (index, address) in (START..END).step_by(20).enumerate() {
-            let instruction = image.slice(address, 20)?;
+            instruction!(image, address, "Steam atlas initializer changed at {address:#x}";
+                [0x68] => table: u32, [0xb9] => name: u32,
+                [0xbf] => slot: u32, [0xe8] => offset: u32);
             ensure!(
-                [0, 5, 10, 15].map(|i| instruction[i]) == [0x68, 0xb9, 0xbf, 0xe8]
-                    && pe::word(instruction, 11)? == 0x1d912f0 + index as u32 * 8
-                    && (address + 20).wrapping_add(pe::word(instruction, 16)?) == 0x594560,
+                slot == 0x1d912f0 + index as u32 * 8
+                    && (address + 20).wrapping_add(offset) == 0x594560,
                 "Steam atlas initializer changed at {address:#x}"
             );
-            let name = image.text(pe::word(instruction, 6)?)?;
+            let name = image.text(name)?;
             ensure!(
                 name.ends_with(".TOTEXB_D"),
                 "unexpected atlas resource {name}"
             );
-            let table = Table::read(image, pe::word(instruction, 1)?)?;
-            ensure!(
-                directory.insert(name.to_ascii_uppercase(), table).is_none(),
-                "duplicate atlas resource {name}"
-            );
+            let table = Table::read(image, table)?;
+            declare!(directory, name.to_ascii_uppercase() => table,
+                "duplicate atlas resource {name}");
         }
         Ok(Self(directory))
     }
@@ -334,28 +334,30 @@ impl Table {
         Ok(palettes)
     }
 
-    fn read(image: &pe::Image, address: u32) -> Result<Self> {
+    fn read(image: &PeImage, address: u32) -> Result<Self> {
         let mut rows = Vec::new();
         // Largest installed table has 991 rows. Bound malformed input even
         // when a caller uses the PE reader without the installed-build guard.
         for index in 0..4096 {
             let bytes = image.slice(address + index * 36, 36)?;
-            let palette = pe::word(bytes, 0)? as i32;
+            let palette = word(bytes, 0)? as i32;
             if palette < 0 {
                 return Ok(Self { rows });
             }
-            let mut coordinates = [0.; 8];
-            for (i, value) in coordinates.iter_mut().enumerate() {
-                *value = f32::from_bits(pe::word(bytes, (i + 1) * 4)?);
-                ensure!(value.is_finite(), "nonfinite atlas rectangle");
-            }
+            let [source, packed] = read_array(|i| {
+                read_array(|j| {
+                    let value = float(bytes, 4 + i * 16 + j * 4)?;
+                    ensure!(value.is_finite(), "nonfinite atlas rectangle");
+                    Ok(value)
+                })
+            })?;
             rows.push(Remap {
                 palette: palette.try_into()?,
-                source: coordinates[..4].try_into()?,
-                packed: coordinates[4..].try_into()?,
+                source,
+                packed,
             });
         }
-        anyhow::bail!("unterminated Steam atlas table at {address:#x}")
+        bail!("unterminated Steam atlas table at {address:#x}")
     }
 
     /// Reference evaluator for cook-time normalization. Each row

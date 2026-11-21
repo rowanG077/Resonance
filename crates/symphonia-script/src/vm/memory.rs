@@ -1,4 +1,4 @@
-use super::{Fault, NativeValue};
+use super::{Execution, Fault, NativeValue};
 use crate::{Width, authored::AssetReference};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -33,16 +33,16 @@ impl Default for Memory {
 }
 impl Memory {
     /// Retire importer-owned transient state at a nested scene boundary.
-    pub fn reset_compiler_transient(&mut self) -> Result<(), Fault> {
+    pub fn reset_compiler_transient(&mut self) -> Execution {
         self.write(crate::COMPILER_TRANSIENT_BYTE, Width::S8, 0)
     }
 
-    fn range(&self, offset: u16, width: Width) -> Result<Range<usize>, Fault> {
+    fn range(&self, offset: u16, width: Width) -> Execution<Range<usize>> {
         let range = usize::from(offset)..usize::from(offset) + width.bytes();
         self.bytes.get(range.clone()).ok_or(Fault::Memory(offset))?;
         Ok(range)
     }
-    fn whole_cells(&self, range: &Range<usize>) -> Result<(), Fault> {
+    fn whole_cells(&self, range: &Range<usize>) -> Execution {
         // Cells never overlap. Only the last cell starting before a boundary can cross it.
         let cuts_cell = |at| {
             self.assets
@@ -62,7 +62,7 @@ impl Memory {
         }
         self.assets.extract_if(range, |_, _| true).for_each(drop);
     }
-    pub fn defer_asset(&mut self, offset: u16, width: Width) -> Result<(), Fault> {
+    pub fn defer_asset(&mut self, offset: u16, width: Width) -> Execution {
         self.deferred.push(self.range(offset, width)?);
         Ok(())
     }
@@ -71,18 +71,15 @@ impl Memory {
             .iter()
             .any(|cell| cell.start == usize::from(offset))
     }
-    pub fn validate_write(&self, offset: u16, width: Width) -> Result<(), Fault> {
+    pub fn validate_write(&self, offset: u16, width: Width) -> Execution {
         self.whole_cells(&self.range(offset, width)?)
     }
-    pub fn scalar_bytes(&self, range: Range<u16>) -> Result<&[u8], Fault> {
+    pub fn scalar_bytes(&self, range: Range<u16>) -> Execution<&[u8]> {
         self.bytes
             .get(usize::from(range.start)..usize::from(range.end))
             .ok_or(Fault::Memory(range.start))
     }
-    pub fn asset_cells(
-        &self,
-        range: Range<u16>,
-    ) -> Result<impl Iterator<Item = &AssetCell>, Fault> {
+    pub fn asset_cells(&self, range: Range<u16>) -> Execution<impl Iterator<Item = &AssetCell>> {
         let range = usize::from(range.start)..usize::from(range.end);
         self.bytes
             .get(range.clone())
@@ -90,7 +87,7 @@ impl Memory {
         self.whole_cells(&range)?;
         Ok(self.assets.range(range).map(|(_, cell)| cell))
     }
-    pub fn copy_from(&mut self, source: &Self, range: Range<u16>) -> Result<(), Fault> {
+    pub fn copy_from(&mut self, source: &Self, range: Range<u16>) -> Execution {
         let bytes = source.scalar_bytes(range.clone())?;
         let cells = source.asset_cells(range.clone())?;
         let bounds = usize::from(range.start)..usize::from(range.end);
@@ -108,7 +105,7 @@ impl Memory {
             .extend(cells.map(|cell| (usize::from(cell.offset), cell.clone())));
         Ok(())
     }
-    pub fn read_value(&self, offset: u16, width: Width) -> Result<NativeValue, Fault> {
+    pub fn read_value(&self, offset: u16, width: Width) -> Execution<NativeValue> {
         let range = self.range(offset, width)?;
         if let Some((_, cell)) = self.assets.range(..range.end).next_back()
             && cell.end() > range.start
@@ -125,17 +122,12 @@ impl Memory {
             Width::S32 => i32::from_be_bytes(bytes.try_into().unwrap()),
         }))
     }
-    pub fn read(&self, offset: u16, width: Width) -> Result<i32, Fault> {
+    pub fn read(&self, offset: u16, width: Width) -> Execution<i32> {
         self.read_value(offset, width)?
             .as_scalar()
             .map_err(Fault::ResourceValue)
     }
-    pub fn write_value(
-        &mut self,
-        offset: u16,
-        width: Width,
-        value: &NativeValue,
-    ) -> Result<(), Fault> {
+    pub fn write_value(&mut self, offset: u16, width: Width, value: &NativeValue) -> Execution {
         let range = self.range(offset, width)?;
         self.whole_cells(&range)?;
         self.remove_cells(range.clone());
@@ -157,7 +149,7 @@ impl Memory {
         }
         Ok(())
     }
-    pub fn write(&mut self, offset: u16, width: Width, value: i32) -> Result<(), Fault> {
+    pub fn write(&mut self, offset: u16, width: Width, value: i32) -> Execution {
         self.write_value(offset, width, &NativeValue::Scalar(value))
     }
 }

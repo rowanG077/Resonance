@@ -1,8 +1,7 @@
 //! Dialogue drawing roles and authored story subtitles in the shared UI format.
-use crate::{menu_art, output, pe, source::Source, ui_images};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::{menu_art, ui_images};
 use resonance_content::font::{BitmapFont, DialogueArt, MovieSubtitles, SubtitleCue, SubtitleLine};
-use std::path::Path;
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     let package = source.system()?;
@@ -49,7 +48,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         selection: menu_art::selection(&source.executable)?,
     };
     art.validate()?;
-    output::json(&output.join(DialogueArt::PATH), &art)
+    output.save(DialogueArt::PATH, &art)
 }
 
 pub(crate) fn subtitles(source: &Source, font: &BitmapFont, id: u32) -> Result<MovieSubtitles> {
@@ -68,12 +67,12 @@ pub(crate) fn subtitles(source: &Source, font: &BitmapFont, id: u32) -> Result<M
             27.,
             33,
         ),
-        _ => anyhow::bail!("no subtitle track for movie {id}"),
+        _ => bail!("no subtitle track for movie {id}"),
     };
     let mut cues = Vec::new();
     for index in 0.. {
         let row = menu.image.slice(table + index * 16, 16)?;
-        let frame = pe::word(row, 0)?;
+        let frame = word(row, 0)?;
         if frame == u32::MAX {
             break;
         }
@@ -83,7 +82,7 @@ pub(crate) fn subtitles(source: &Source, font: &BitmapFont, id: u32) -> Result<M
         };
         let mut lines = Vec::new();
         for line in 0..3 {
-            let reference = pe::word(row, 4 + line * 4)?;
+            let reference = word(row, 4 + line * 4)?;
             let text = menu.caption(text, reference)?;
             if text.is_empty() {
                 continue;

@@ -24,7 +24,7 @@ pub struct Channel<const N: usize> {
     pub values: Vec<[f32; N]>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeTrack {
     /// Discrete draw state, independent of TRS and skeletal attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,10 +39,7 @@ impl NodeTrack {
     pub fn new(bind: Transform) -> Self {
         Self {
             bind,
-            visibility: None,
-            translation: None,
-            rotation: None,
-            scale: None,
+            ..Default::default()
         }
     }
 
@@ -162,19 +159,14 @@ impl Motion {
         frame: f32,
     ) -> Result<Self> {
         skeleton.validate()?;
-        self.validate(skeleton)?;
+        let tracks = self.indexed(skeleton.bones.len())?;
         reference.validate(skeleton)?;
         let pose = skeleton.sample(reference, frame)?.local;
-        let tracks: std::collections::BTreeMap<_, _> = self
-            .tracks
-            .iter()
-            .map(|track| (track.bone, track))
-            .collect();
         let tracks = pose
             .into_iter()
             .enumerate()
             .map(|(bone, reference)| {
-                let mut node = if let Some(track) = tracks.get(&(bone as u16)) {
+                let mut node = if let Some(track) = tracks[bone] {
                     ensure!(
                         track.nodes.len() == 1 && track.nodes[0].bind == Transform::default(),
                         "relative motion must use flat identity nodes"
@@ -211,14 +203,28 @@ impl Motion {
     }
 
     pub fn validate_bones(&self, count: usize) -> Result<()> {
+        self.indexed(count).map(drop)
+    }
+
+    pub(super) fn check_frame(&self, frame: f32) -> Result<()> {
+        ensure!(
+            frame.is_finite() && frame >= 0. && frame <= self.duration_frames,
+            "motion frame outside clip"
+        );
+        Ok(())
+    }
+
+    // Validation yields the actual joint lookup used for writing or rebasing.
+    pub(super) fn indexed(&self, count: usize) -> Result<Vec<Option<&Track>>> {
         ensure!(
             self.duration_frames.is_finite() && self.duration_frames >= 0.,
             "invalid animation duration"
         );
-        let mut bones = std::collections::BTreeSet::new();
+        let mut bones = vec![None; count.min(u16::MAX as usize + 1)];
         for track in &self.tracks {
             ensure!(
-                usize::from(track.bone) < count && bones.insert(track.bone),
+                usize::from(track.bone) < count
+                    && bones[usize::from(track.bone)].replace(track).is_none(),
                 "duplicate or missing animation joint"
             );
             ensure!(!track.nodes.is_empty(), "empty animation transform chain");
@@ -226,7 +232,7 @@ impl Motion {
                 node.validate()?;
             }
         }
-        Ok(())
+        Ok(bones)
     }
 }
 
@@ -254,6 +260,14 @@ fn reference_channel<const N: usize>(
 }
 
 impl<const N: usize> Channel<N> {
+    fn stride(&self) -> usize {
+        if self.interpolation == Interpolation::CubicSpline {
+            3
+        } else {
+            1
+        }
+    }
+
     pub fn validate(&self, rotation: bool) -> Result<()> {
         ensure!(
             !self.times.is_empty()
@@ -261,11 +275,7 @@ impl<const N: usize> Channel<N> {
                 && self.times.windows(2).all(|t| t[0] < t[1]),
             "invalid glTF animation times"
         );
-        let stride = if self.interpolation == Interpolation::CubicSpline {
-            3
-        } else {
-            1
-        };
+        let stride = self.stride();
         ensure!(
             self.values.len() == self.times.len() * stride
                 && self.values.iter().flatten().all(|v| v.is_finite()),
@@ -300,11 +310,7 @@ impl<const N: usize> Channel<N> {
             .partition_point(|&t| t <= seconds)
             .saturating_sub(1);
         let b = (a + 1).min(last);
-        let stride = if self.interpolation == Interpolation::CubicSpline {
-            3
-        } else {
-            1
-        };
+        let stride = self.stride();
         let av = *self
             .values
             .get(a * stride + stride / 2)

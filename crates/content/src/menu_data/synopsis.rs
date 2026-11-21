@@ -26,14 +26,12 @@ pub struct SynopsisData {
     pub entries: BTreeMap<String, SynopsisEntry>,
     pub months: BTreeMap<String, String>,
 }
-#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse(text, updates), omit_none, strict, PartialEq, Eq)]
 pub struct SynopsisEntry {
     pub heading: String,
     pub title: String,
     pub location: Option<SynopsisLocation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text: Vec<SynopsisLine>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub updates: BTreeMap<u8, Vec<SynopsisLine>>,
 }
 #[symphonia_script::asset(omit_none, PartialEq, Eq)]

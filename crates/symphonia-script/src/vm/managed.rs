@@ -1,4 +1,4 @@
-use super::{Fault, Payload, Value as Slot, Vm, VmError};
+use super::{Execution, Fault, Value as Slot, Vm, VmError};
 use crate::{
     Program,
     authored::ValueLayout,
@@ -35,27 +35,34 @@ impl Vm {
             program,
             entry,
             Some(0),
-            std::iter::once(Slot::managed(argument.clone())),
+            std::iter::once(Slot::Managed(argument.clone())),
         )
     }
     /// For hosts which normalize and validate changed documents individually.
     /// The raw result must be checked before being published or used as input.
-    pub fn into_managed_value(mut self) -> Result<Value, Fault> {
+    pub fn into_managed_value(mut self) -> Execution<Value> {
         if !matches!(self.status, super::Status::Halted) || self.values.len() != 1 {
             return Err(Fault::CallShape);
         }
-        let Payload::Managed(value) = self.values.pop().unwrap().payload else {
+        let Slot::Managed(value) = self.values.pop().unwrap() else {
             return Err(Fault::CallShape);
         };
         Ok(value)
     }
-    pub(super) fn managed_pop(&mut self) -> Result<Value, Fault> {
-        match self.pop()?.payload {
-            Payload::Managed(value) => Ok(value),
+    pub(super) fn managed_pop(&mut self) -> Execution<Value> {
+        match self.pop()? {
+            Slot::Managed(value) => Ok(value),
             _ => Err(Fault::Managed("expected metadata value".into())),
         }
     }
-    fn managed_path(&self, managed: &Module, index: u32) -> Result<Vec<PathStep<Value>>, Fault> {
+    fn managed_values(&mut self, count: usize) -> Execution<Vec<Value>> {
+        let mut values = (0..count)
+            .map(|_| self.managed_pop())
+            .collect::<Execution<Vec<_>>>()?;
+        values.reverse();
+        Ok(values)
+    }
+    fn managed_path(&self, managed: &Module, index: u32) -> Execution<Vec<PathStep<Value>>> {
         managed
             .paths
             .get(index as usize)
@@ -67,8 +74,8 @@ impl Vm {
                     Ok(PathStep::Member(Value::String(name.clone())))
                 }
                 PathStep::Member(Selector::Index(slot)) => {
-                    match &self.locals[self.local(*slot)?].payload {
-                        Payload::Managed(value) => Ok(PathStep::Member(value.clone())),
+                    match &self.locals[self.local(*slot)?] {
+                        Slot::Managed(value) => Ok(PathStep::Member(value.clone())),
                         _ => Err(Fault::Managed(
                             "metadata index requires a metadata value".into(),
                         )),
@@ -77,7 +84,7 @@ impl Vm {
             })
             .collect()
     }
-    pub(super) fn managed_op(&mut self, op: Op) -> Result<(), Fault> {
+    pub(super) fn managed_op(&mut self, op: Op) -> Execution {
         let program = self.program.clone();
         let managed = program.managed_module().ok_or(Fault::Pc)?;
         let graph = &managed.graph;
@@ -92,8 +99,7 @@ impl Vm {
                 let value = self.managed_pop()?;
                 let value = normalize(ty, value)?;
                 let value = if op == crate::authored::UnaryOp::BitNot {
-                    let crate::schema::Shape::Integer { signed, bits, .. } =
-                        graph.get(graph.resolve_alias(ty)).shape
+                    let crate::schema::Shape::Integer { signed, bits, .. } = *graph.shape(ty)
                     else {
                         return Err(Fault::CallShape);
                     };
@@ -121,14 +127,7 @@ impl Vm {
                 .get(index as usize)
                 .cloned()
                 .ok_or(Fault::Pc)?,
-            Op::List(count) => {
-                let mut values = Vec::new();
-                for _ in 0..count {
-                    values.push(self.managed_pop()?);
-                }
-                values.reverse();
-                Value::List(Arc::new(values))
-            }
+            Op::List(count) => Value::List(Arc::new(self.managed_values(count.into())?)),
             Op::Record(index) => {
                 let names = managed.records.get(index as usize).ok_or(Fault::Pc)?;
                 let mut fields = BTreeMap::new();
@@ -146,7 +145,7 @@ impl Vm {
             }
             Op::ReadPath { local, path } => {
                 let path = self.managed_path(managed, path)?;
-                let Payload::Managed(value) = &self.locals[self.local(local)?].payload else {
+                let Slot::Managed(value) = &self.locals[self.local(local)?] else {
                     return Err(Fault::CallShape);
                 };
                 value.get_path(&path, graph).map_err(Fault::Managed)?
@@ -155,7 +154,7 @@ impl Vm {
                 let value = self.managed_pop()?;
                 let path = self.managed_path(managed, path)?;
                 let local = self.local(local)?;
-                let Payload::Managed(root) = &mut self.locals[local].payload else {
+                let Slot::Managed(root) = &mut self.locals[local] else {
                     return Err(Fault::CallShape);
                 };
                 root.set_path(&path, value, graph).map_err(Fault::Managed)?;
@@ -199,14 +198,10 @@ impl Vm {
                 Value::from_integer(index as i128).map_err(Fault::Managed)?
             }
             Op::Builtin(builtin) => {
-                let mut args = Vec::new();
-                for _ in 0..builtin.arguments() {
-                    args.push(self.managed_pop()?);
-                }
-                args.reverse();
+                let args = self.managed_values(builtin.arguments())?;
                 Value::builtin(builtin, args).map_err(Fault::Managed)?
             }
         };
-        self.push(Slot::managed(result))
+        self.push(Slot::Managed(result))
     }
 }

@@ -2,8 +2,7 @@
 //! Pure expressions are replayed with ordinary calculator operations; no VM
 //! instructions, scratch globals or edition-dependent native handlers are needed.
 use super::arguments;
-use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::prelude::*;
 use symphonia_script::{NativeCall, Op, Program, scenario};
 
 /// Decode once while collecting a scene's audio dependencies.
@@ -151,10 +150,7 @@ pub(crate) fn normalize(script: &mut Script) -> Result<()> {
                 && let Some(next) = arguments[position + 1].literal_pc(program)
                 && program.instruction(argument) == Some((Op::Argument, next))
             {
-                ensure!(
-                    replacements.insert(producer, code).is_none(),
-                    "sound literal has conflicting owners"
-                );
+                declare!(replacements, producer => code, "sound literal has conflicting owners");
                 continue;
             }
             literal(value)

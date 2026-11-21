@@ -1,6 +1,6 @@
 //! Field atlases, sprite recipes and localized notices from Steam.
-use crate::{output, pe, source::Source, texture};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::texture;
 use resonance_content::{
     effect::{
         self, BlinkCycle, FieldEffects, FlutterRecipe, RefractionRecipe, SpriteFrame, SpriteRecipe,
@@ -11,9 +11,8 @@ use resonance_content::{
     },
     font::{SystemText, TextSpan},
 };
-use std::{collections::BTreeMap, path::Path};
 
-fn sprite(image: &pe::Image, id: u16) -> Result<SpriteRecipe> {
+fn sprite(image: &PeImage, id: u16) -> Result<SpriteRecipe> {
     decode_sprite(image.slice(0x8e060c, 0x3f8)?, id)
 }
 
@@ -25,7 +24,7 @@ fn atlas(source: &Source, library: &Path, role: &str, name: &str) -> Result<[f32
             restore(role, pixel);
         }
     }
-    output::write(&library.join(path(role)), &image.ktx2()?)?;
+    library.save_bytes(path(role), &image.ktx2()?)?;
     Ok([descriptor.width as f32, descriptor.height as f32])
 }
 
@@ -77,8 +76,8 @@ fn toon_ramp(library: &Path) -> Result<()> {
     let mut row = [[0, 255, 0, 255]; 256];
     row[..84].fill([255, 0, 0, 255]);
     let pixels = row.as_flattened().repeat(32);
-    output::write(
-        &library.join(path("toon-ramp")),
+    library.save_bytes(
+        path("toon-ramp"),
         &resonance_formats::ktx2::encode_rgba8(256, 32, &pixels)?,
     )
 }
@@ -109,7 +108,7 @@ fn face_cycle(bytes: &[u8], limit: u8) -> Result<Vec<u8>> {
     Ok(frames)
 }
 
-fn save_point(source: &Source, image: &pe::Image) -> Result<SavePointText> {
+fn save_point(source: &Source, image: &PeImage) -> Result<SavePointText> {
     let bank = source.text()?;
     let slot = source.language.slot();
     let text = |table| -> Result<SystemText> {
@@ -145,9 +144,9 @@ fn save_point(source: &Source, image: &pe::Image) -> Result<SavePointText> {
 
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
     let path = resonance_content::field::settings::PATH;
-    let mut settings: Settings = crate::authoring::read_json(english, path)?;
+    let mut settings: Settings = english.load(path)?;
     settings.save_point = save_point(source, &source.executable)?;
-    output::json(&stage.join(path), &settings)
+    stage.save(path, &settings)
 }
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
@@ -167,12 +166,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     toon_ramp(library)?;
     let palette = image
-        .slice(0x8e0438, effect::FIELD_PALETTE_COLORS * 4)?
-        .chunks_exact(4)
-        .map(|row| row.try_into().unwrap())
-        .collect::<Vec<[u8; 4]>>();
+        .rows::<4>(0x8e0438, effect::FIELD_PALETTE_COLORS)?
+        .to_vec();
     let double = |at| -> Result<f32> {
-        let value = f64::from_le_bytes(image.slice(at, 8)?.try_into()?) as f32;
+        let value = image.double_as_float(at)?;
         ensure!(value.is_finite(), "invalid field effect constant");
         Ok(value)
     };
@@ -188,9 +185,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         status_texture: path("status"),
         flashback_mask: path("flashback-mask"),
         palette,
-        sprites: effect::sprite::all()
-            .map(|id| Ok((id, sprite(image, id)?)))
-            .collect::<Result<_>>()?,
+        sprites: read_table(effect::sprite::all(), |id| Ok((id, sprite(image, id)?)))?,
         refraction: RefractionRecipe {
             sprite: sprite(image, 27)?,
             // Each unit of displacement in the restored indirect maps moves
@@ -249,10 +244,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     for recipe in settings.resolve_particles(None).values() {
         recipe.validate()?;
     }
-    output::json(
-        &library.join(resonance_content::field::settings::PATH),
-        &settings,
-    )
+    library.save(resonance_content::field::settings::PATH, &settings)
 }
 
 const IMAGE_ROOT: &str = "effects/field/textures";
@@ -281,44 +273,31 @@ fn sprite_offset(id: u16) -> Result<(usize, bool)> {
         5 | 6 | 41 => (0x0b8, true),
         7 | 8 => (0x0c4, true),
         9 => (0x358, false),
-        10 => (0x0d0, true),
-        11 => (0x0dc, true),
-        12 => (0x0e8, true),
-        13 => (0x0f4, true),
-        14 => (0x100, true),
+        10..=14 => (0x0d0 + usize::from(id - 10) * 12, true),
         18 => (0x118, true),
-        21 => (0x14c, true),
-        22 => (0x158, true),
-        23 => (0x164, true),
+        21..=23 => (0x14c + usize::from(id - 21) * 12, true),
         25 => (0x170, false),
         27 => (0x364, false),
         42 => (0x1dc, true),
         44 => (0x220, true),
-        52 => (0x04c, false),
-        53 => (0x058, false),
-        54 => (0x064, false),
+        52..=54 => (0x04c + usize::from(id - 52) * 12, false),
         68 => (0x214, true),
         69 => (0x244, true),
         70 => (0x1ac, true),
         74 => (0x28c, true),
-        75 => (0x250, true),
-        76 => (0x25c, true),
-        77 => (0x268, true),
-        78 => (0x274, true),
+        75..=78 => (0x250 + usize::from(id - 75) * 12, true),
         80 => (0x298, true),
         82 => (0x2b0, true),
         95 => (0x34c, true),
-        _ => anyhow::bail!("unknown field sprite {id}"),
+        _ => bail!("unknown field sprite {id}"),
     })
 }
 
 /// The sprite table stores the last tick of each frame, including tick zero.
 pub fn decode_sprite(table: &[u8], id: u16) -> Result<SpriteRecipe> {
     let (offset, additive) = sprite_offset(id)?;
-    let rows = table
-        .get(offset..)
-        .context("field sprite offset exceeds table")?;
-    let header = rows.get(..4).context("field sprite lacks header")?;
+    let rows = lookup!(table[offset..] => "field sprite offset exceeds table")?;
+    let header = lookup!(rows[..4] => "field sprite lacks header")?;
     let texture = match i16::from_le_bytes([header[2], header[3]]) {
         0 => 0,
         1 => 2,
@@ -327,7 +306,7 @@ pub fn decode_sprite(table: &[u8], id: u16) -> Result<SpriteRecipe> {
         5 => 5,
         6 => 6,
         15 => 7,
-        _ => anyhow::bail!("unsupported field sprite atlas"),
+        _ => bail!("unsupported field sprite atlas"),
     };
     let mut frames = Vec::new();
     let mut repeat = false;

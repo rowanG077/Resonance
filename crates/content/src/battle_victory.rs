@@ -56,17 +56,14 @@ pub struct Ordinary {
     pub unsupported_reason: Option<String>,
 }
 
-#[symphonia_script::asset(omit_none, snake_case, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(start, blend, repeat), omit_none, snake_case, Copy, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub enum Event<Voice = crate::battle_voice::Sound, Effect = crate::battle_voice::Sound> {
     Pose {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         start: f32,
         end: Option<f32>,
         rate: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         blend: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         repeat: bool,
     },
     Expression([u8; 4]),
@@ -81,7 +78,6 @@ pub enum Event<Voice = crate::battle_voice::Sound, Effect = crate::battle_voice:
     Sound(Effect),
     /// Resume the actor's ordinary idle after a completed celebration.
     Idle {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         blend: u8,
     },
 }
@@ -95,7 +91,7 @@ impl Event {
     }
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(requirements))]
 pub struct Group {
     pub id: u8,
     /// Playback anchor for the group's recording, which can include several speakers.
@@ -104,7 +100,6 @@ pub struct Group {
     pub participants: Vec<crate::characters::Key>,
     /// Restrict selection to this battle leader, independently of the speaker.
     pub required_leader: Option<crate::characters::Key>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub requirements: Requirements,
     pub selection: SelectionRule,
 }
@@ -119,25 +114,19 @@ pub enum Availability {
 }
 
 /// Eligibility and timing of ordinary dialogue exchanges.
-#[symphonia_script::asset(omit_none, strict, Default, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, strict, Default, PartialEq, Eq)]
 pub struct Requirements {
     /// All of these tests must pass before the exchange can be drawn.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<u8>,
     pub before_story: Option<u32>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub availability: Availability,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub draw_before_speech: bool,
     /// Use the order produced by exchange sort instead of resolving ties by ID.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub exchange_sort: bool,
 }
 
-#[symphonia_script::asset(PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, PartialEq, Eq)]
 pub enum SelectionRule {
     Encounter {
         priority: u8,
@@ -270,8 +259,7 @@ mod selection_tests {
 
 /// Independent victory checks. Affection ranks are zero-based, with Lloyd's
 /// closest companion at rank zero.
-#[symphonia_script::asset(PartialEq, Eq)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, PartialEq, Eq)]
 pub enum Condition {
     Flawless,
     EnemyScanned,

@@ -1,10 +1,6 @@
 //! Enemy action and on-contact scripts share a halfword-indexed command stream.
-use super::{ArteKeys, byte, elapsed, float, section, signed};
-use crate::{
-    battle_voices,
-    pe::{half, word},
-};
-use anyhow::{Context, Result, ensure};
+use super::{ArteKeys, byte, elapsed, section};
+use crate::{battle_voices, prelude::*};
 use resonance_content::{
     battle_action::{
         ActionPose, Condition, EnemyContactRecovery, EnemyEvent, SpellSlot, WeaponSlot,
@@ -30,7 +26,7 @@ fn next<'a>(source: &mut &'a [u8]) -> Result<Option<(i16, i16, &'a [u8])>> {
         5 | 12 | 13 | 17..=19 | 23 | 26 | 28 | 38 | 39 | 43 | 44 => 8,
         27 | 29 | 45..=47 => 12,
         14 | 25 => 16,
-        _ => anyhow::bail!("enemy command {opcode} needs a decoder"),
+        _ => bail!("enemy command {opcode} needs a decoder"),
     };
     let (row, tail) = source
         .split_at_checked(width)
@@ -145,7 +141,7 @@ pub(super) fn commands(
                         },
                         amount,
                     },
-                    _ => anyhow::bail!("enemy condition command needs a decoder"),
+                    _ => bail!("enemy condition command needs a decoder"),
                 }
             }
             18 => {
@@ -319,7 +315,7 @@ pub(super) fn contact_recovery(
                     );
                     recovery.voice = sound;
                 }
-                _ => anyhow::bail!("enemy contact recovery command {opcode} needs a decoder"),
+                _ => bail!("enemy contact recovery command {opcode} needs a decoder"),
             }
         }
     }

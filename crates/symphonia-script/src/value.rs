@@ -137,29 +137,15 @@ impl Value {
             if let Some(value) = operation.compare(a, b) {
                 return Ok(Self::Bool(value));
             }
-            let value = match operation {
-                AddI32 | AddF32 => a.checked_add(b),
-                SubI32 | SubF32 => a.checked_sub(b),
-                MulI32 | MulF32 => a.checked_mul(b),
-                DivI32 | DivF32 => a.checked_div(b),
-                RemI32 | RemF32 => a.checked_rem(b),
-                Shl | Shr => {
-                    let shift = u32::try_from(b)
-                        .ok()
-                        .filter(|value| *value < 64)
-                        .ok_or("shift count must be between 0 and 63")?;
-                    Some(if operation == Shl {
-                        a << shift
-                    } else {
-                        a >> shift
-                    })
-                }
-                BitAnd => Some(a & b),
-                BitOr => Some(a | b),
-                BitXor => Some(a ^ b),
-                _ => return Err("invalid integer operation".into()),
+            if matches!(operation, Shl | Shr) && !(0..64).contains(&b) {
+                return Err("shift count must be between 0 and 63".into());
             }
-            .ok_or("integer overflow or division by zero")?;
+            if matches!(operation, EqText | NeText) {
+                return Err("invalid integer operation".into());
+            }
+            let value = operation
+                .checked_integer(a, b)
+                .ok_or("integer overflow or division by zero")?;
             return Self::from_integer(value);
         }
         if matches!((&left, &right), (Self::Number(_), Self::Number(_))) {
@@ -167,17 +153,12 @@ impl Value {
             if let Some(value) = operation.compare(a, b) {
                 return Ok(Self::Bool(value));
             }
-            let value = match operation {
-                AddI32 | AddF32 => a + b,
-                SubI32 | SubF32 => a - b,
-                MulI32 | MulF32 => a * b,
-                DivI32 | DivF32 | RemI32 | RemF32 if b == 0.0 => {
-                    return Err("division by zero".into());
-                }
-                DivI32 | DivF32 => a / b,
-                RemI32 | RemF32 => a % b,
-                _ => return Err("invalid floating-point operation".into()),
-            };
+            if matches!(operation, DivI32 | DivF32 | RemI32 | RemF32) && b == 0.0 {
+                return Err("division by zero".into());
+            }
+            let value = operation
+                .double(a, b)
+                .ok_or("invalid floating-point operation")?;
             return Self::float(value);
         }
         match operation {

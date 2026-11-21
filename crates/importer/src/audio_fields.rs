@@ -1,19 +1,16 @@
 //! Bind a field's editable scenario to named music, effects, speech and movies.
-use crate::{authoring::read_json, output};
+use crate::prelude::*;
 use crate::{
     field_core::Field,
     script::{Script, select},
-    source::Source,
 };
-use anyhow::{Context, Result};
 use resonance_content::{
     field::document::Definition,
     field_audio::{FOOTSTEP_EFFECTS, ServiceCue, document as audio},
     movie, music,
-    resources::{Key, NativeBindings, Resource},
+    resources::Key,
     sound, startup,
 };
-use std::{collections::BTreeSet, path::Path};
 use symphonia_constants::{CasinoCue, SessionCommand};
 use symphonia_script::{NativeCall, scenario};
 
@@ -71,10 +68,10 @@ fn resolve<T: Resource>(
 }
 
 pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Result<()> {
-    let music: NativeBindings<music::Definition> = read_json(library, audio::MUSIC)?;
-    let speech: NativeBindings<sound::Definition> = read_json(library, audio::SPEECH)?;
-    let movies: NativeBindings<movie::Definition> = read_json(library, movie::BINDINGS)?;
-    let title: startup::Definition = read_json(library, startup::PATH)?;
+    let music: NativeBindings<music::Definition> = library.load(audio::MUSIC)?;
+    let speech: NativeBindings<sound::Definition> = library.load(audio::SPEECH)?;
+    let movies: NativeBindings<movie::Definition> = library.load(movie::BINDINGS)?;
+    let title: startup::Definition = library.load(startup::PATH)?;
     let songs = music.iter().map(|(id, _)| id).collect();
     let voices = speech.iter().map(|(id, _)| id).collect();
     let movie_ids = movies.iter().map(|(id, _)| id).collect();
@@ -95,7 +92,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Resul
         id, key, mut media, ..
     } in fields
     {
-        let mut field: Definition = read_json(library, &key.entry_path())?;
+        let mut field: Definition = library.entry(&key)?;
         let mut selected =
             select(media.movies, &movie_ids).with_context(|| format!("field {id} movies"))?;
         if selected.contains(&0) {
@@ -126,7 +123,7 @@ pub(crate) fn cook(source: &Source, library: &Path, fields: Vec<Field>) -> Resul
             &media.effects
         };
         field.audio.effects = resolve(&sounds, ids)?;
-        output::resource(library, &key, &field)?;
+        library.publish(&key, &field)?;
     }
     Ok(())
 }

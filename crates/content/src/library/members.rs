@@ -6,7 +6,7 @@ use crate::media::{self, Binding};
 
 impl Layer {
     pub(super) fn member(&self, name: &str) -> Option<&Binding> {
-        self.members.get(self.translations.physical_path(name))
+        self.members.get(self.physical(name))
     }
 }
 
@@ -16,18 +16,9 @@ impl Index {
         Some((ordinal, self.layers[ordinal].member(name)?))
     }
 
-    pub(super) fn check_member_kind(
-        &self,
-        name: &str,
-        layer: &Layer,
-        layers: &[Layer],
-    ) -> Result<()> {
+    pub(super) fn check_member_kind(&self, name: &str, layer: &Layer) -> Result<()> {
         let local = layer.members.get(name);
-        let previous = self
-            .files
-            .get(name)
-            .and_then(|f| f.layer)
-            .and_then(|ordinal| layers[ordinal].member(name));
+        let previous = self.member(name).map(|(_, entry)| entry);
         let current = layer.member(name).context("missing media member")?;
         for entry in previous.into_iter().chain(local) {
             ensure!(

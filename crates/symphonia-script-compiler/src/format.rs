@@ -1,5 +1,5 @@
 use crate::{
-    Diagnostic, Location, SourceResolver,
+    Checked, Location, SourceResolver,
     scenario::Source,
     syntax::{Cursor, Kind, Token, lex},
 };
@@ -11,7 +11,7 @@ use symphonia_script::message::TextEncoding;
 
 /// Normalize indentation and spacing while preserving every comment and text
 /// literal. The formatter first parses, so invalid input is never rewritten.
-pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
+pub fn format(file: &str, source: &str) -> Checked<String> {
     let tokens = lex(file, source)?;
     let scenario = Cursor::new(&tokens).authored_entry()?.is_none();
     if scenario {
@@ -27,7 +27,7 @@ pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
 pub fn format_modules(
     modules: &[String],
     sources: &impl SourceResolver,
-) -> Result<BTreeMap<String, String>, Diagnostic> {
+) -> Checked<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     let mut scenarios = BTreeSet::new();
     let mut fragments = Vec::new();
@@ -35,14 +35,9 @@ pub fn format_modules(
         if scenarios.contains(module) {
             continue;
         }
-        let source = sources.original_source(module).ok_or_else(|| {
-            Location {
-                file: module.clone(),
-                line: 1,
-                column: 1,
-            }
-            .error("module not found")
-        })?;
+        let source = sources
+            .original_source(module)
+            .ok_or_else(|| Location::start(module).error("module not found"))?;
         let tokens = lex(module, source)?;
         let mut input = Cursor::new(&tokens);
         if !input.token().is("script") {
@@ -68,9 +63,7 @@ pub fn format_modules(
     }
     for at in fragments {
         if !scenarios.contains(&at.file) {
-            return Err(
-                at.error("expected a script header or a part included by a selected scenario")
-            );
+            return at.reject("expected a script header or a part included by a selected scenario");
         }
     }
     // Render the original files, preserving directives and comments.

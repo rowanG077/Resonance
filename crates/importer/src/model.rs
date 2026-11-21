@@ -1,11 +1,10 @@
 //! Decode Steam model geometry directly into the common GLB/scene representation.
 use crate::character_models::unique_joint_names;
-use crate::{package, pe, source::Source};
-use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::package;
+use crate::prelude::*;
 mod appearance;
 mod bindings;
-mod glb;
+pub(crate) mod glb;
 mod material;
 mod mesh;
 mod outline;
@@ -248,15 +247,14 @@ fn sections(source: &Reader<'_>) -> Result<[usize; 12]> {
         source.0.get(12..16) == Some(b"BLDM") && source.word(16)? == 210,
         "unsupported Steam model descriptor"
     );
-    let mut sections = [0; 12];
-    for (i, section) in sections.iter_mut().enumerate() {
-        *section = source.relative(20 + i * 4)?;
+    read_array(|i| {
+        let section = source.relative(20 + i * 4)?;
         ensure!(
-            (68..source.0.len()).contains(section),
+            (68..source.0.len()).contains(&section),
             "model section exceeds descriptor"
         );
-    }
-    Ok(sections)
+        Ok(section)
+    })
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -299,11 +297,7 @@ impl<'a> Reader<'a> {
         })
     }
     fn words<const N: usize>(&self, at: usize) -> Result<[u32; N]> {
-        let mut values = [0; N];
-        for (i, value) in values.iter_mut().enumerate() {
-            *value = self.word(at + i * 4)?;
-        }
-        Ok(values)
+        read_array(|i| self.word(at + i * 4))
     }
     fn floats<const N: usize>(&self, at: usize) -> Result<[f32; N]> {
         let values = self.words(at)?.map(f32::from_bits);

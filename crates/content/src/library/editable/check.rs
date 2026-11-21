@@ -41,13 +41,13 @@ fn check_scripts(index: &Index) -> Result<()> {
     for path in supplied {
         if path.ends_with(".messages") {
             index
-                .open_selected(&index.layers, &tables, path, JSON_LIMIT)
+                .open_selected(&tables, path, JSON_LIMIT)
                 .with_context(|| format!("check message table {path}"))?;
             continue;
         }
         for language in &index.languages {
             let script = index
-                .read_script(&index.layers, &tables, path, &language.id, JSON_LIMIT)
+                .read_script(&tables, path, &language.id, JSON_LIMIT)
                 .with_context(|| format!("check script {path} in {}", language.id))?;
             if script.messages.is_none() {
                 break;

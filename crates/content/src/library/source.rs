@@ -7,33 +7,47 @@ pub(super) fn read_paths<P: Send + Default, T: Send>(
     paths: impl Iterator<Item = P>,
     read: impl Fn(P) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    ordered(paths, (128, 8, 32), "content reader panicked", read)
+}
+
+/// Each worker takes a batch and fills its slots. Keep both error precedence
+/// and publication order independent of the order in which the jobs complete.
+pub(crate) fn ordered<P: Send + Default, T: Send>(
+    paths: impl Iterator<Item = P>,
+    (threshold, max_workers, batch_size): (usize, usize, usize),
+    panic: &'static str,
+    read: impl Fn(P) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
     let mut jobs: Vec<_> = paths.map(|path| (path, None)).collect();
-    if jobs.len() < 128 {
-        return jobs.into_iter().map(|(path, _)| read(path)).collect();
-    }
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(8)
-        .min(jobs.len().div_ceil(32));
-    // Work back from the larger catalogues before the many small audio files.
-    let batches = Mutex::new(jobs.rchunks_mut(32));
+        .min(max_workers)
+        .min(jobs.len().div_ceil(batch_size));
+    if jobs.len() < threshold || workers < 2 {
+        return jobs.into_iter().map(|(path, _)| read(path)).collect();
+    }
+    // Claim a prefix in input order. On failure, finish earlier batches
+    // so the first reported error is deterministic and abandon the tail.
+    let pending = Mutex::new(Some(jobs.chunks_mut(batch_size)));
     let worker = || loop {
-        let Some(batch) = batches.lock().unwrap().next() else {
+        let Some(batch) = pending.lock().unwrap().as_mut().and_then(Iterator::next) else {
             break;
         };
         for (path, result) in batch {
-            *result = Some(read(std::mem::take(path)));
+            if result.insert(read(std::mem::take(path))).is_err() {
+                pending.lock().unwrap().take();
+                return;
+            }
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(worker);
-        }
-        worker();
-    });
-    jobs.into_iter()
-        .map(|(_, result)| result.unwrap())
-        .collect()
+    std::thread::scope(|scope| -> Result<()> {
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
+        // Always join every worker before returning or mutating any target.
+        let failures = handles.into_iter().filter_map(|h| h.join().err()).count();
+        ensure!(failures == 0, "{panic}");
+        Ok(())
+    })?;
+    jobs.into_iter().filter_map(|(_, result)| result).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

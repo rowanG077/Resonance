@@ -11,7 +11,7 @@ pub struct FieldTextureAnimation {
     pub motion: TextureMotion,
     pub control: Option<TextureControl>,
 }
-#[symphonia_script::asset(snake_case)]
+#[symphonia_script::asset(sparse(unconditional), snake_case)]
 pub enum TextureClock {
     Field,
     Effect,
@@ -21,7 +21,6 @@ pub enum TextureClock {
     EffectPulse {
         interval: u32,
         phase: u32,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unconditional: bool,
     },
     /// Advance only while the target actor exists.
@@ -33,15 +32,13 @@ pub enum TextureClock {
         actors: Vec<RenderValue>,
     },
 }
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind)]
 pub enum TextureControl {
     ResetUnless { setting: u8 },
     FinishWhen { setting: u8, tick: u32 },
     ClearWhenDisabled,
 }
-#[symphonia_script::asset(omit_none)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, omit_none)]
 pub enum TextureMotion {
     /// Explicit frames support pauses, held endings and irregular atlas layouts.
     #[serde(rename = "timeline")]
@@ -60,11 +57,10 @@ pub enum TextureMotion {
         step: [f32; 2],
     },
 }
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(horizontal))]
 pub struct FieldTextureWave {
     pub degrees_per_tick: f32,
     pub amplitude: f32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub horizontal: bool,
 }
 impl FieldTextureAnimation {

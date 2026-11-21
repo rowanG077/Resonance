@@ -1,6 +1,5 @@
 //! Names, presentation rules and camera tracks for the fourteen world cutscenes.
-use crate::dol;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     CameraKey,
     camera_motion::CameraMotion,
@@ -12,11 +11,9 @@ use resonance_content::{
             cinematics::{Completion, Key},
         },
     },
-    resources::NativeBindings,
     sound,
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path};
 
 #[derive(Deserialize)]
 pub struct Names {
@@ -52,21 +49,14 @@ impl Catalogue {
             names.keys().copied().eq(513..=526),
             "incomplete cinematic names"
         );
-        let sound_bindings: NativeBindings<sound::Definition> =
-            crate::authoring::read_json(library, EFFECTS)?;
-        let voice_bindings: NativeBindings<sound::Definition> =
-            crate::authoring::read_json(library, SPEECH)?;
-        let bindings = NativeBindings::<Presentation>::new(
-            names
-                .iter()
-                .map(|(&id, scene)| {
-                    Ok((
-                        u32::from(id),
-                        Key::new(format!("world/cinematics/{}", scene.name))?,
-                    ))
-                })
-                .collect::<Result<Vec<_>>>()?,
-        )?;
+        let sound_bindings: NativeBindings<sound::Definition> = library.load(EFFECTS)?;
+        let voice_bindings: NativeBindings<sound::Definition> = library.load(SPEECH)?;
+        let bindings = NativeBindings::<Presentation>::new(read_rows(&names, |(&id, scene)| {
+            Ok((
+                u32::from(id),
+                Key::new(format!("world/cinematics/{}", scene.name))?,
+            ))
+        })?)?;
         Ok((
             names,
             Self {
@@ -92,19 +82,15 @@ impl Catalogue {
             })?,
             camera: camera_path,
             actors,
-            dialogue: rule
-                .dialogue
-                .iter()
-                .map(|line| {
-                    Ok(CinematicDialogue {
-                        tick: line.tick,
-                        duration: line.duration,
-                        speaker: crate::characters::source_key(u32::from(line.speaker))?,
-                        text: line.text.clone(),
-                        voice: self.voice_bindings.target(line.voice)?.clone(),
-                    })
+            dialogue: read_table(&rule.dialogue, |line| {
+                Ok(CinematicDialogue {
+                    tick: line.tick,
+                    duration: line.duration,
+                    speaker: crate::characters::source_key(u32::from(line.speaker))?,
+                    text: line.text.clone(),
+                    voice: self.voice_bindings.target(line.voice)?.clone(),
                 })
-                .collect::<Result<_>>()?,
+            })?,
             sky: controls.sky,
             camera_shake: controls.camera_shake,
             completion: controls.completion,

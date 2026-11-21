@@ -1,22 +1,18 @@
 //! Native collection entries reuse converted NPC bodies and shared preview parts.
-use crate::{figurine_media, output};
-use crate::{model, pe, preview_model, resources::Resources, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::figurine_media;
+use crate::prelude::*;
+use crate::{model, preview_model, resources::Resources};
 use resonance_content::{
     figurine::{self, Figurine},
     menu_data::FIGURINES_PATH,
     model_preview::{self, ModelPreview},
-    resources::NativeBindings,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    path::Path,
-};
+use std::collections::btree_map::Entry;
 use symphonia_constants::FigurineId;
 
-fn count(image: &pe::Image) -> Result<usize> {
+fn count(image: &PeImage) -> Result<usize> {
     ensure!(
-        image.slice(0x56d3b1, 2)? == [0x81, 0xfe],
+        image.matches(0x56d3b1, &[0x81, 0xfe])?,
         "unsupported figurine bound"
     );
     let count = image.word(0x56d3b3)? as usize;
@@ -71,18 +67,15 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         let key = figurine::Key::new(format!("figurines/{symbol}"))?;
         let record = Figurine {
             number: id + 1,
-            name: menu.caption(captions, pe::word(row, 0)?)?,
+            name: menu.caption(captions, word(row, 0)?)?,
             preview: preview_key(symbol)?,
         };
-        output::resource(library, &key, &record)?;
+        library.publish(&key, &record)?;
         bindings.push((u32::from(id), key));
     }
     let title = menu.caption(menu.directory(0x8b943c)?, 4)?;
-    output::json(
-        &library.join(figurine::BINDINGS),
-        &NativeBindings::new(bindings)?,
-    )?;
-    output::json(&library.join(FIGURINES_PATH), &figurine::Labels { title })
+    library.save(figurine::BINDINGS, &NativeBindings::new(bindings)?)?;
+    library.save(FIGURINES_PATH, &figurine::Labels { title })
 }
 
 struct Converted {
@@ -93,7 +86,7 @@ struct Converted {
 pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> Result<()> {
     let image = source.executable.as_ref();
     // The preview hides this family before applying each figurine's overrides.
-    let accessory_prefix = image.text(image.word(0x511997)?)?;
+    let accessory_prefix = image.pointer(0x511997)?;
     ensure!(
         accessory_prefix == "kk",
         "unknown figurine accessory prefix"
@@ -104,7 +97,7 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
         let (symbol, original) = identity(id as u16)?;
         let owner = format!("meshes/figurines/{symbol}");
         eprintln!("  Figurine model: {owner} ({id})");
-        let resource = pe::word(row, 8)?;
+        let resource = word(row, 8)?;
         ensure!((resource as i32) >= 0, "figurine {id} has no model");
         let name = resources
             .loaded(resource)
@@ -116,9 +109,7 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
                 ensure!(package.len() >= 3, "figurine model has no idle directory");
                 let body = package.name(0, "figurine has no body")?;
                 let outline = package.reference(1)?.unwrap_or("");
-                let idle = (2..package.len() - 1)
-                    .map(|slot| package.reference(slot))
-                    .collect::<Result<Vec<_>>>()?
+                let idle = read_rows(2..package.len() - 1, |slot| package.reference(slot))?
                     .into_iter()
                     .flatten()
                     .next();
@@ -139,7 +130,7 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
             }
         };
         let mut preview = base.preview.clone();
-        let appearance = pe::word(row, 12)?;
+        let appearance = word(row, 12)?;
         if appearance != 0 {
             if base.appearance.is_none() {
                 base.appearance = Some(appearance_offsets(&base.materials, &base.preview)?);
@@ -155,7 +146,7 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
         }
         let mut hidden: BTreeSet<_> = preview.hidden_geometry.into_iter().collect();
         for pointer in row[16..].chunks_exact(4) {
-            let pointer = pe::word(pointer, 0)?;
+            let pointer = word(pointer, 0)?;
             if pointer == 0 {
                 continue;
             }
@@ -176,7 +167,7 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
         }
         preview.hidden_geometry = hidden.into_iter().collect();
         preview.behavior = original.and_then(figurine_media::preview_behavior);
-        output::resource(library, &preview_key(symbol)?, &preview)?;
+        library.publish(&preview_key(symbol)?, &preview)?;
     }
     Ok(())
 }

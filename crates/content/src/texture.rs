@@ -1,27 +1,19 @@
 //! Sampling metadata shared by physical textures and prepared artwork.
 use anyhow::{Result, ensure};
 
-#[symphonia_script::asset(Copy, Default, PartialEq)]
+#[symphonia_script::asset(sparse, Copy, Default, PartialEq)]
 pub struct TextureLod {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub bias: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub min: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub max: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub edge: bool,
 }
 
-#[symphonia_script::asset(Default, PartialEq)]
+#[symphonia_script::asset(sparse, Default, PartialEq)]
 pub struct Sampler {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub wrap: [crate::TextureWrap; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub min_filter: Filter,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub mag_filter: Filter,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub lod: TextureLod,
 }
 

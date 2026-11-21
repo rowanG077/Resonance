@@ -95,6 +95,7 @@ pub mod output;
 mod package;
 mod parallel;
 mod pe;
+mod prelude;
 mod preview_model;
 mod publication;
 mod recoil;
@@ -125,6 +126,7 @@ mod world_motion;
 mod world_terrain_collision;
 mod world_texture;
 
+use crate::prelude::{NativeBindings, Stage};
 use anyhow::{Context, Result, ensure};
 pub use battle_enemy_projectiles::inspect_enemy_projectiles;
 pub use category::{Category, cook_category};
@@ -146,6 +148,20 @@ pub fn cook_all(installation: &Path, output: &Path) -> Result<()> {
 const TABLE_PASSES: usize = 11;
 const ALL_PASSES: usize = TABLE_PASSES + 51;
 
+/// Keep progress, error context, and the converter that owns each pass
+/// together. Extra inputs follow the common source and staging directory.
+/// Pass results bind in this scope for later converters.
+macro_rules! passes {
+    ($report:ident($source:ident, $output:ident);
+        $($module:ident::$pass:ident($($arg:expr),*) $(-> $result:pat)? =>
+            $name:literal, $context:literal;)+
+    ) => {$(
+        $report($name);
+        $(let $result =)? $module::$pass($source, $output, $($arg),*)
+            .context(concat!("Steam ", $context))?;
+    )+};
+}
+
 fn cook_tables(
     source: &source::Source,
     output: &Path,
@@ -159,16 +175,16 @@ fn cook_tables(
         .cook(output)
         .context("Steam script definitions")?;
     script::treasure(source, output).context("Steam treasure notices")?;
-    heading("field directory and foraging");
-    field_directory::cook(source, output).context("Steam field directory")?;
-    heading("techniques and battle actions");
-    let (learning, martial) =
-        techniques::cook(source, output, audio).context("Steam techniques")?;
+    passes! { heading(source, output);
+        field_directory::cook() => "field directory and foraging", "field directory";
+        techniques::cook(audio) -> (learning, martial) =>
+            "techniques and battle actions", "techniques";
+    }
     let atlas = cook_table_text(source, output, learning, heading)?;
-    heading("battle formations");
-    formations::cook(source, output).context("Steam battle formations")?;
-    heading("recoil");
-    recoil::cook(source, output).context("Steam battle recoil")?;
+    passes! { heading(source, output);
+        formations::cook() => "battle formations", "battle formations";
+        recoil::cook() => "recoil", "battle recoil";
+    }
     Ok((atlas, martial))
 }
 
@@ -199,16 +215,14 @@ fn cook_menu_text(
     font: &resonance_content::font::BitmapFont,
     heading: &mut impl FnMut(&'static str),
 ) -> Result<()> {
-    heading("strategy rules and presets");
-    strategy::cook(source, output).context("Steam strategy")?;
-    heading("Grade Shop and crafting");
-    menu_catalogues::cook(source, output).context("Steam menu catalogues")?;
-    heading("journal entries");
-    menu_synopsis::cook(source, output, font).context("Steam journal")?;
-    heading("world-map shops and destinations");
-    menu_world_map::cook(source, output).context("Steam world-map menu")?;
-    heading("shared menu page captions");
-    menu_presentation::cook(source, output).context("Steam menu presentation")
+    passes! { heading(source, output);
+        strategy::cook() => "strategy rules and presets", "strategy";
+        menu_catalogues::cook() => "Grade Shop and crafting", "menu catalogues";
+        menu_synopsis::cook(font) => "journal entries", "journal";
+        menu_world_map::cook() => "world-map shops and destinations", "world-map menu";
+        menu_presentation::cook() => "shared menu page captions", "menu presentation";
+    }
+    Ok(())
 }
 
 fn cook_audio(
@@ -216,18 +230,18 @@ fn cook_audio(
     output: &Path,
     heading: &mut impl FnMut(&'static str),
 ) -> Result<()> {
-    heading("music and speech recordings");
-    let (stream_effects, mut voices) =
-        audio_streams::cook(source, output).context("Steam stream audio")?;
-    heading("party battle speech");
-    battle_voices::cook(source, output, &mut voices).context("Steam party speech")?;
-    heading("enemy battle speech");
-    battle_voices::enemies(source, output, &mut voices).context("Steam enemy speech")?;
-    output::json(
-        &output.join(resonance_content::field_audio::document::SPEECH),
-        &resonance_content::resources::NativeBindings::new(voices)?,
-    )
-    .context("Steam speech bindings")?;
+    passes! { heading(source, output);
+        audio_streams::cook() -> (stream_effects, mut voices) =>
+            "music and speech recordings", "stream audio";
+        battle_voices::cook(&mut voices) => "party battle speech", "party speech";
+        battle_voices::enemies(&mut voices) => "enemy battle speech", "enemy speech";
+    }
+    output
+        .save(
+            resonance_content::field_audio::document::SPEECH,
+            &NativeBindings::new(voices)?,
+        )
+        .context("Steam speech bindings")?;
     heading("effect recordings and mappings");
     audio_effects::cook(source, output, stream_effects).context("Steam effect audio")?;
     heading("menu audio and mix settings");
@@ -242,92 +256,63 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     cook_audio(source, output, &mut heading)?;
     let audio = battle_audio::sound_keys(output)?;
     let (atlas, martial) = cook_tables(source, output, &audio, &mut heading)?;
-    heading("manual, name editor and options");
-    menu_settings::cook(source, output).context("Steam menu settings")?;
-    heading("dialogue font and artwork");
-    let font = dialogue_font::cook(source, output).context("Steam dialogue font")?;
+    passes! { heading(source, output);
+        menu_settings::cook() => "manual, name editor and options", "menu settings";
+        dialogue_font::cook() -> font => "dialogue font and artwork", "dialogue font";
+    }
     dialogue::cook(source, output).context("Steam dialogue artwork")?;
-    heading("menu artwork and captions");
-    menu_art::cook(source, output, atlas).context("Steam menu artwork")?;
-    heading("defeat artwork and captions");
-    game_over::cook(source, output).context("Steam defeat artwork")?;
+    passes! { heading(source, output);
+        menu_art::cook(atlas) => "menu artwork and captions", "menu artwork";
+        game_over::cook() => "defeat artwork and captions", "defeat artwork";
+    }
     cook_menu_text(source, output, &font, &mut heading)?;
-    heading("Monster Book records");
-    monsters::catalogue(source, output).context("Steam Monster Book")?;
-    heading("figurine records");
-    figurines::catalogue(source, output).context("Steam figurine catalogue")?;
-    heading("party models and field motions");
-    let party =
-        character_models::cook(source, output).context("Steam party models and field motions")?;
-    heading("shared field models");
-    let mut models =
-        field_models::cook(source, output, party).context("Steam shared field models")?;
-    heading("shared field settings");
-    field_settings::cook(source, output).context("Steam field settings")?;
-    heading("field scripts and collision");
-    let (fields, _) = field_core::cook(source, output, output, None)
-        .context("Steam field scripts and collision")?;
-    heading("field scenery and cameras");
-    field_scene::cook(source, output, &fields).context("Steam field scenery and cameras")?;
-    heading("field actors and animation bindings");
-    field_actors::cook(source, output, &mut models, &fields).context("Steam field actors")?;
-    heading("figurine previews");
-    figurines::models(source, output, &models.resources).context("Steam figurine previews")?;
-    heading("boot logos and title artwork");
-    startup::cook(source, output).context("Steam startup artwork")?;
-    heading("skit catalogue and scenarios");
-    skits::cook(source, output).context("Steam skit catalogue")?;
-    heading("skit portrait images and tracks");
-    skit_portraits::cook(source, output).context("Steam skit portraits")?;
-    heading("movies and subtitles");
-    movies::cook(source, output, &font).context("Steam movies")?;
-    heading("ending artwork and credits");
-    ending::cook(source, output).context("Steam ending and credits")?;
-    heading("battle audio settings and common cues");
-    battle_audio::cook(source, output).context("Steam battle audio")?;
-    heading("field audio and movie selections");
-    audio_fields::cook(source, output, fields).context("Steam field audio")?;
-    heading("Defense System rules");
-    battle_defense::cook(source, output).context("Steam Defense System")?;
-    heading("Unison rules and scene mappings");
-    battle_unison::cook(source, output, &audio).context("Steam Unison rules")?;
-    heading("resident projectiles");
-    battle_projectiles::cook(source, output).context("Steam resident projectiles")?;
-    heading("resident battle effect banks");
-    battle_effects::cook_resident(source, output).context("Steam resident effects")?;
-    heading("battle party costume mappings");
-    battle_party_mappings::cook(source, output).context("Steam battle party mappings")?;
-    heading("battle party models and motions");
-    battle_party_model::cook(source, output, output).context("Steam battle party models")?;
-    heading("party normal attacks");
-    let normals = battle_normal::cook(source, output).context("Steam normal attacks")?;
-    heading("party battle profiles and policies");
-    battle_party_rules::cook(source, output, normals, &martial, &audio)
-        .context("Steam party battle rules")?;
-    heading("equipment models and controls");
-    equipment::cook(source, output).context("Steam equipment")?;
-    heading("battle environments and local effects");
-    battle_environments::cook(source, output).context("Steam battle environments")?;
-    heading("battle HUD, fonts and portraits");
-    battle_ui::cook(source, output).context("Steam battle UI")?;
-    heading("stored battle scenes and skill artwork");
-    battle_scenes::cook(source, output, &audio).context("Steam stored battle scenes")?;
-    heading("enemy models and battle motions");
-    monsters::models(source, output).context("Steam enemy model media")?;
-    heading("enemy effect programs, textures and models");
-    battle_effects::cook_enemies(source, output, output, None)
-        .context("Steam enemy effect programs, textures and models")?;
-    heading("enemy rules and artwork owners");
-    battle_enemies::cook(source, output, output, None, martial, &audio)
-        .context("Steam enemy owners")?;
-    heading("victory tracks and battle event owners");
-    battle_rules_extra::cook(source, output).context("Steam battle presentation rules")?;
-    heading("battle event scripts and actors");
-    battle_rules_extra::cook_events(source, output).context("Steam battle events")?;
-    heading("world landmarks and guideposts");
-    world_landmarks::cook(source, output).context("Steam world landmarks")?;
-    heading("world terrain, travel and cinematics");
-    world::cook(source, output).context("Steam world owners")?;
+    passes! { heading(source, output);
+        monsters::catalogue() => "Monster Book records", "Monster Book";
+        figurines::catalogue() => "figurine records", "figurine catalogue";
+        character_models::cook() -> party =>
+            "party models and field motions", "party models and field motions";
+        field_models::cook(party) -> mut models => "shared field models", "shared field models";
+        field_settings::cook() => "shared field settings", "field settings";
+        field_core::cook(output, None) -> (fields, _) =>
+            "field scripts and collision", "field scripts and collision";
+        field_scene::cook(&fields) => "field scenery and cameras", "field scenery and cameras";
+        field_actors::cook(&mut models, &fields) =>
+            "field actors and animation bindings", "field actors";
+        figurines::models(&models.resources) => "figurine previews", "figurine previews";
+        startup::cook() => "boot logos and title artwork", "startup artwork";
+        skits::cook() => "skit catalogue and scenarios", "skit catalogue";
+        skit_portraits::cook() => "skit portrait images and tracks", "skit portraits";
+        movies::cook(&font) => "movies and subtitles", "movies";
+        ending::cook() => "ending artwork and credits", "ending and credits";
+        battle_audio::cook() => "battle audio settings and common cues", "battle audio";
+        audio_fields::cook(fields) => "field audio and movie selections", "field audio";
+        battle_defense::cook() => "Defense System rules", "Defense System";
+        battle_unison::cook(&audio) => "Unison rules and scene mappings", "Unison rules";
+        battle_projectiles::cook() => "resident projectiles", "resident projectiles";
+        battle_effects::cook_resident() => "resident battle effect banks", "resident effects";
+        battle_party_mappings::cook() => "battle party costume mappings", "battle party mappings";
+        battle_party_model::cook(output) =>
+            "battle party models and motions", "battle party models";
+        battle_normal::cook() -> normals => "party normal attacks", "normal attacks";
+        battle_party_rules::cook(normals, &martial, &audio) =>
+            "party battle profiles and policies", "party battle rules";
+        equipment::cook() => "equipment models and controls", "equipment";
+        battle_environments::cook() =>
+            "battle environments and local effects", "battle environments";
+        battle_ui::cook() => "battle HUD, fonts and portraits", "battle UI";
+        battle_scenes::cook(&audio) =>
+            "stored battle scenes and skill artwork", "stored battle scenes";
+        monsters::models() => "enemy models and battle motions", "enemy model media";
+        battle_effects::cook_enemies(output, None) =>
+            "enemy effect programs, textures and models", "enemy effect programs, textures and models";
+        battle_enemies::cook(output, None, martial, &audio) =>
+            "enemy rules and artwork owners", "enemy owners";
+        battle_rules_extra::cook() =>
+            "victory tracks and battle event owners", "battle presentation rules";
+        battle_rules_extra::cook_events() => "battle event scripts and actors", "battle events";
+        world_landmarks::cook() => "world landmarks and guideposts", "world landmarks";
+        world::cook() => "world terrain, travel and cinematics", "world owners";
+    }
     heading("localized text and artwork");
     localization::cook(source, output, &font)?;
     heading("model and effect corrections");

@@ -17,11 +17,10 @@ pub struct Recipe {
     pub required: Vec<Ingredient>,
     pub cooks: BTreeMap<crate::characters::Key, Cook>,
 }
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(extras), strict)]
 pub struct Cook {
     pub stars: u8,
     pub recovery: [u8; 3],
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extras: Vec<Ingredient>,
 }
 #[symphonia_script::asset]
@@ -36,17 +35,11 @@ pub struct Selection {
     pub any: Option<GroupKey>,
     #[serde(default, skip_serializing_if = "zero")]
     pub from_mastery: u8,
-    #[serde(default = "eight", skip_serializing_if = "is_eight")]
+    #[initial(8)]
     pub through_mastery: u8,
 }
 fn zero(value: &u8) -> bool {
     *value == 0
-}
-fn eight() -> u8 {
-    8
-}
-fn is_eight(value: &u8) -> bool {
-    *value == 8
 }
 #[symphonia_script::asset(strict)]
 pub struct Group {
@@ -55,11 +48,9 @@ pub struct Group {
     pub icon: Icon,
     pub items: Vec<crate::items::Key>,
 }
-#[symphonia_script::asset(strict, Default)]
+#[symphonia_script::asset(sparse, strict, Default)]
 pub struct Preferences {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub likes: Vec<crate::items::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dislikes: Vec<crate::items::Key>,
 }
 #[symphonia_script::asset(strict)]

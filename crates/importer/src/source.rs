@@ -1,10 +1,9 @@
 //! Read named resources directly from the installed Steam archive.
-use crate::{archive::Directory, package::Resident, pe, text};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{archive::Directory, package::Resident, text};
 use std::{
-    collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
 use symphonia_script::message::TextEncoding;
@@ -78,7 +77,7 @@ struct SharedResources {
 #[derive(Clone)]
 pub(crate) struct Source {
     pub root: PathBuf,
-    pub executable: Arc<pe::Image>,
+    pub executable: Arc<PeImage>,
     pub language: Language,
     archives: Arc<[Archive]>,
     shared: Arc<Mutex<SharedResources>>,
@@ -87,20 +86,17 @@ pub(crate) struct Source {
 impl Source {
     pub fn open(root: &Path) -> Result<Self> {
         let executable = fs::read(root.join("TOS.exe")).context("Steam input needs TOS.exe")?;
-        let executable = pe::Image::parse(executable).context("read Steam executable")?;
+        let executable = PeImage::parse(executable).context("read Steam executable")?;
         if root.join("steam_appid.txt").try_exists()? {
             ensure!(
                 fs::read_to_string(root.join("steam_appid.txt"))?.trim() == "372360",
                 "expected Steam app 372360"
             );
         }
-        let archives = Language::ALL
-            .into_iter()
-            .map(|language| {
-                Archive::open(root, &format!("R{:02}", language.slot()))
-                    .with_context(|| format!("open Steam {} archive", language.name()))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let archives = read_rows(Language::ALL, |language| {
+            Archive::open(root, &format!("R{:02}", language.slot()))
+                .with_context(|| format!("open Steam {} archive", language.name()))
+        })?;
         Ok(Self {
             root: root.to_owned(),
             executable: Arc::new(executable),

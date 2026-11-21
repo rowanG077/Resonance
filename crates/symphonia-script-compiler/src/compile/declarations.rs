@@ -52,7 +52,7 @@ impl<'source> Compiler<'source> {
         qualified: &str,
         public: bool,
         at: &Location,
-    ) -> Result<(), Diagnostic> {
+    ) -> Checked {
         if let Some((owner, _)) = qualified.rsplit_once("::")
             && let Some(imported) = self.modules.get(owner)
         {
@@ -65,10 +65,10 @@ impl<'source> Compiler<'source> {
         {
             Ok(())
         } else {
-            Err(at.error(format!("'{qualified}' is private")))
+            at.reject(format!("'{qualified}' is private"))
         }
     }
-    pub(super) fn declare_source_types(&mut self) -> Result<(), Diagnostic> {
+    pub(super) fn declare_source_types(&mut self) -> Checked {
         let mut graph = self
             .output
             .managed
@@ -81,14 +81,9 @@ impl<'source> Compiler<'source> {
                 let name = format!("{module}::{short}");
                 let ty = if let Some(graph) = &mut graph {
                     let id = graph.reserve(format!("source:{name}"));
-                    graph.alias(name.clone(), id).map_err(|error| {
-                        Location {
-                            file: module.clone(),
-                            line: 1,
-                            column: 1,
-                        }
-                        .error(error)
-                    })?;
+                    graph
+                        .alias(name.clone(), id)
+                        .map_err(|error| Location::start(module).error(error))?;
                     Ty::Managed(id)
                 } else if record {
                     Ty::Record(name.clone())
@@ -106,13 +101,13 @@ impl<'source> Compiler<'source> {
         module: &str,
         name: &str,
         at: &Location,
-    ) -> Result<Option<Ty>, Diagnostic> {
+    ) -> Checked<Option<Ty>> {
         if let Some((ty, public)) = self.source_types.get(name) {
             self.visible(module, name, *public, at)?;
             return Ok(Some(ty.clone()));
         }
         if self.output.managed.is_some() {
-            let graph = self.metadata_graph();
+            let graph = self.graph();
             let Some(&id) = graph.exports().get(name) else {
                 return Ok(None);
             };
@@ -135,7 +130,7 @@ impl<'source> Compiler<'source> {
         module: &str,
         name: &str,
         at: &Location,
-    ) -> Result<Option<Ty>, Diagnostic> {
+    ) -> Checked<Option<Ty>> {
         for qualified in self.candidates(module, name) {
             if let Some(ty) = self.qualified_type(module, &qualified, at)? {
                 return Ok(Some(ty));
@@ -149,7 +144,7 @@ impl<'source> Compiler<'source> {
         module: &str,
         name: &str,
         at: &Location,
-    ) -> Result<Ty, Diagnostic> {
+    ) -> Checked<Ty> {
         if self.output.managed.is_none() {
             match name {
                 "i32" => return Ok(INT),
@@ -170,28 +165,18 @@ impl<'source> Compiler<'source> {
         })
     }
 
-    fn value_ty(
-        &mut self,
-        module: &str,
-        source: &TypeRef,
-        at: &Location,
-    ) -> Result<Ty, Diagnostic> {
+    fn value_ty(&mut self, module: &str, source: &TypeRef, at: &Location) -> Checked<Ty> {
         let ty = self.ty(module, source, at)?;
         value_type(&ty, at)?;
         Ok(ty)
     }
 
-    pub(super) fn ty(
-        &mut self,
-        module: &str,
-        source: &TypeRef,
-        at: &Location,
-    ) -> Result<Ty, Diagnostic> {
+    pub(super) fn ty(&mut self, module: &str, source: &TypeRef, at: &Location) -> Checked<Ty> {
         use symphonia_script::schema::Shape;
         Ok(match source {
             TypeRef::Named(name) => self.require_named_type(module, name, at)?,
             TypeRef::List(_) | TypeRef::Map(_) if self.output.managed.is_none() => {
-                return Err(at.error("variable collections require script assets"));
+                return at.reject("variable collections require script assets");
             }
             TypeRef::Array(inner, _)
             | TypeRef::Optional(inner)
@@ -206,18 +191,18 @@ impl<'source> Compiler<'source> {
                     },
                     (TypeRef::List(_), Ty::Managed(element)) => Shape::List { element, len: None },
                     (TypeRef::Map(_), Ty::Managed(value)) => Shape::Map {
-                        key: self.metadata_named("string"),
+                        key: self.named_id("string"),
                         value,
                     },
                     (TypeRef::Array(_, len), inner) => return Ok(Ty::Array(Box::new(inner), *len)),
                     (TypeRef::Optional(_), inner) => return Ok(Ty::Option(Box::new(inner))),
                     _ => unreachable!(),
                 };
-                Ty::Managed(self.metadata_shape(format!("source:{module}::{source:?}"), shape))
+                Ty::Managed(self.add_shape(format!("source:{module}::{source:?}"), shape))
             }
             TypeRef::Screen(name, request, reply) => {
                 if self.named_type(module, name, at)? != Some(Ty::Scalar(SCREEN_ASSET)) {
-                    return Err(at.error("expected game::ui::Screen<Request, Reply>"));
+                    return at.reject("expected game::ui::Screen<Request, Reply>");
                 }
                 Ty::Screen(
                     Box::new(self.value_ty(module, request, at)?),
@@ -226,7 +211,7 @@ impl<'source> Compiler<'source> {
             }
             TypeRef::Task(result) => {
                 if self.output.managed.is_some() {
-                    return Err(at.error("asset transformations cannot schedule tasks"));
+                    return at.reject("asset transformations cannot schedule tasks");
                 }
                 let result = result
                     .as_ref()
@@ -244,8 +229,8 @@ impl<'source> Compiler<'source> {
         let Ty::Managed(id) = ty else {
             return ty.scalar();
         };
-        let graph = self.metadata_graph();
-        Some(match graph.get(graph.resolve_alias(*id)).shape {
+        let graph = self.graph();
+        Some(match *graph.shape(*id) {
             Shape::Integer { .. } => Scalar::I32,
             Shape::Float(_) => Scalar::F32,
             Shape::Bool => Scalar::Bool,
@@ -259,7 +244,7 @@ impl<'source> Compiler<'source> {
         record: &str,
         field: &str,
         at: &Location,
-    ) -> Result<(u16, Ty), Diagnostic> {
+    ) -> Checked<(u16, Ty)> {
         let mut offset = 0;
         for (name, ty) in &self.records[record] {
             if name == field {
@@ -267,11 +252,11 @@ impl<'source> Compiler<'source> {
             }
             offset += self.width(ty, at)?;
         }
-        Err(at.error(format!("unknown field '{field}'")))
+        at.reject(format!("unknown field '{field}'"))
     }
     /// Named declarations are checked once, then reused by every local and
     /// expression. A task handle is one local slot and has no external layout.
-    pub(super) fn storage(&self, ty: &Ty, at: &Location) -> Result<(u16, bool), Diagnostic> {
+    pub(super) fn storage(&self, ty: &Ty, at: &Location) -> Checked<(u16, bool)> {
         let layout = match ty {
             Ty::Task(_) => return Ok((1, false)),
             Ty::Record(name) | Ty::Enum(name) if let Some(layout) = self.layouts.get(name) => {
@@ -281,11 +266,11 @@ impl<'source> Compiler<'source> {
         };
         Ok((layout.slots().unwrap() as u16, layout.contains_text()))
     }
-    pub(super) fn width(&self, ty: &Ty, at: &Location) -> Result<u16, Diagnostic> {
+    pub(super) fn width(&self, ty: &Ty, at: &Location) -> Checked<u16> {
         Ok(self.storage(ty, at)?.0)
     }
 
-    pub(super) fn layout(&self, ty: &Ty, at: &Location) -> Result<ValueLayout, Diagnostic> {
+    pub(super) fn layout(&self, ty: &Ty, at: &Location) -> Checked<ValueLayout> {
         self.expand(ty, &mut BTreeSet::new())
             .ok_or_else(|| at.error("recursive or oversized value layout"))
     }
@@ -347,7 +332,7 @@ impl<'source> Compiler<'source> {
         Some(ValueLayout::Sequence(layouts))
     }
 
-    fn check_imports(&self, module: &str, ast: &syntax::Module) -> Result<(), Diagnostic> {
+    fn check_imports(&self, module: &str, ast: &syntax::Module) -> Checked {
         let modules = self.modules;
         let mut names = BTreeSet::new();
         for (name, _, at) in ast.declarations() {
@@ -357,14 +342,14 @@ impl<'source> Compiler<'source> {
                     .types()
                     .contains_key(format!("{module}::{name}").as_str())
             {
-                return Err(at.error(format!("duplicate declaration '{name}'")));
+                return at.reject(format!("duplicate declaration '{name}'"));
             }
         }
         let mut aliases = BTreeSet::new();
         for (import, at) in &ast.imports {
             let alias = import.rsplit("::").next().unwrap();
             if names.contains(alias) || !aliases.insert(alias) {
-                return Err(at.error(format!("duplicate imported name '{alias}'")));
+                return at.reject(format!("duplicate imported name '{alias}'"));
             }
             if modules.contains_key(import) {
                 continue;
@@ -376,25 +361,25 @@ impl<'source> Compiler<'source> {
                     .find_map(|(candidate, public, _)| (candidate == name).then_some(public))
             });
             match public {
-                Some(false) => return Err(at.error(format!("import '{import}' is private"))),
+                Some(false) => return at.reject(format!("import '{import}' is private")),
                 Some(true) => (),
                 None if self.metadata_external(import) || self.natives.imports(import) => {
                     if self.output.managed.is_some() {
                         self.qualified_type(module, import, at)?;
                     }
                 }
-                None => return Err(at.error(format!("import '{import}' was not found"))),
+                None => return at.reject(format!("import '{import}' was not found")),
             }
         }
         Ok(())
     }
 
-    fn define_types(&mut self, module: &str, ast: &syntax::Module) -> Result<(), Diagnostic> {
+    fn define_types(&mut self, module: &str, ast: &syntax::Module) -> Checked {
         for record in &ast.records {
             let mut fields = Vec::new();
             for (name, ty) in &record.fields {
                 if fields.iter().any(|(field, _)| field == name) {
-                    return Err(record.at.error(format!("duplicate field '{name}'")));
+                    return record.at.reject(format!("duplicate field '{name}'"));
                 }
                 fields.push((name.clone(), self.value_ty(module, ty, &record.at)?));
             }
@@ -407,9 +392,9 @@ impl<'source> Compiler<'source> {
                 .map(|(name, _, _)| name)
                 .collect();
             if variants.len() != enumeration.variants.len() || variants.is_empty() {
-                return Err(enumeration
+                return enumeration
                     .at
-                    .error("enum variants must be unique and nonempty"));
+                    .reject("enum variants must be unique and nonempty");
             }
             let mut variants = Vec::new();
             let mut tags = BTreeSet::new();
@@ -423,13 +408,13 @@ impl<'source> Compiler<'source> {
                     next.ok_or_else(|| enumeration.at.error("enum discriminant overflows i32"))?
                 };
                 if !tags.insert(tag) {
-                    return Err(enumeration.at.error("duplicate enum discriminant"));
+                    return enumeration.at.reject("duplicate enum discriminant");
                 }
                 next = tag.checked_add(1);
                 let payload = parameters
                     .iter()
                     .map(|ty| self.value_ty(module, ty, &enumeration.at))
-                    .collect::<Result<_, Diagnostic>>()?;
+                    .collect::<Checked<_>>()?;
                 variants.push(Variant {
                     name: name.clone(),
                     tag,
@@ -441,26 +426,26 @@ impl<'source> Compiler<'source> {
         Ok(())
     }
 
-    fn resolve_layouts(&mut self, module: &str, ast: &syntax::Module) -> Result<(), Diagnostic> {
+    fn resolve_layouts(&mut self, module: &str, ast: &syntax::Module) -> Checked {
         for message in &ast.messages {
             if message.parameters.len() > MAX_MESSAGE_ARGUMENTS {
-                return Err(message.at.error(format!(
+                return message.at.reject(format!(
                     "message accepts at most {MAX_MESSAGE_ARGUMENTS} arguments"
-                )));
+                ));
             }
             let mut names = BTreeSet::new();
             let mut parameters = Vec::new();
             for (name, reference) in &message.parameters {
                 if !names.insert(name) {
-                    return Err(message
+                    return message
                         .at
-                        .error(format!("duplicate message parameter '{name}'")));
+                        .reject(format!("duplicate message parameter '{name}'"));
                 }
                 let ty = self.ty(module, reference, &message.at)?;
                 let Ty::Scalar(scalar @ (Scalar::I32 | Scalar::TextReference { .. })) = ty else {
-                    return Err(message
+                    return message
                         .at
-                        .error("message substitutions require i32 or a typed text reference"));
+                        .reject("message substitutions require i32 or a typed text reference");
                 };
                 parameters.push(MessageParameter {
                     name: name.clone(),
@@ -504,7 +489,7 @@ impl<'source> Compiler<'source> {
     pub(super) fn declarations(
         &mut self,
         root: &str,
-    ) -> Result<BTreeMap<String, Function<'source>>, Diagnostic> {
+    ) -> Checked<BTreeMap<String, Function<'source>>> {
         let mut signatures = BTreeMap::new();
         let modules = self.modules;
         for (module, ast) in modules {
@@ -520,7 +505,7 @@ impl<'source> Compiler<'source> {
         for (module, ast) in order {
             for function in &ast.functions {
                 if self.output.managed.is_some() && function.task {
-                    return Err(function.at.error("asset transformations are synchronous"));
+                    return function.at.reject("asset transformations are synchronous");
                 }
                 let index = u16::try_from(signatures.len())
                     .map_err(|_| function.at.error("too many functions"))?;
@@ -528,7 +513,7 @@ impl<'source> Compiler<'source> {
                     .parameters
                     .iter()
                     .map(|(_, ty)| self.value_ty(module, ty, &function.at))
-                    .collect::<Result<_, Diagnostic>>()?;
+                    .collect::<Checked<_>>()?;
                 let result = function
                     .result
                     .as_ref()
@@ -551,10 +536,10 @@ impl<'source> Compiler<'source> {
             for binding in &ast.bindings {
                 if self.output.managed.is_some() {
                     if binding.kind != BindingKind::Constant {
-                        return Err(binding
+                        return binding
                             .value
                             .at
-                            .error("asset transformations admit pure constants only"));
+                            .reject("asset transformations admit pure constants only");
                     }
                     continue;
                 }
@@ -567,30 +552,21 @@ impl<'source> Compiler<'source> {
         }
         Ok(signatures)
     }
-    pub(super) fn text(&mut self, value: &str) -> i32 {
-        if let Some(index) = self
-            .output
-            .texts
+    pub(super) fn intern(&mut self, value: &str, message: bool) -> i32 {
+        let table = if message {
+            &mut self.output.texts
+        } else {
+            &mut self.output.strings
+        };
+        let literal = |i: usize| !message || !self.output.templates.contains_key(&(i as u32));
+        let index = table
             .iter()
             .enumerate()
-            .position(|(index, text)| {
-                text == value && !self.output.templates.contains_key(&(index as u32))
-            })
-        {
-            return index as i32;
-        }
-        let index = self.output.texts.len();
-        self.output.texts.push(value.into());
-        index as i32
-    }
-    pub(super) fn string(&mut self, value: &str) -> i32 {
-        if let Some(index) = self.output.strings.iter().position(|text| text == value) {
-            index as i32
-        } else {
-            let index = self.output.strings.len();
-            self.output.strings.push(value.into());
-            index as i32
-        }
+            .position(|(i, text)| text == value && literal(i));
+        index.unwrap_or_else(|| {
+            table.push(value.into());
+            table.len() - 1
+        }) as i32
     }
     pub(super) fn binding(
         &self,
@@ -601,12 +577,12 @@ impl<'source> Compiler<'source> {
         let binding = ast.bindings.iter().find(|binding| binding.name == short)?;
         Some((module, binding))
     }
-    fn constant(&mut self, name: &str, at: &Location) -> Result<Constant, Diagnostic> {
+    pub(super) fn constant(&mut self, name: &str, at: &Location) -> Checked<Constant> {
         if let Some(value) = self.constants.get(name) {
             return Ok(value.clone());
         }
         if !self.resolving_constants.insert(name.into()) {
-            return Err(at.error(format!("constant cycle through '{name}'")));
+            return at.reject(format!("constant cycle through '{name}'"));
         }
         let (module, binding) = self.binding(name).unwrap();
         let declared = binding
@@ -621,16 +597,16 @@ impl<'source> Compiler<'source> {
                     authored::SCREEN_KIND,
                     Some(self.screen_interface(request, reply, at)?),
                 ),
-                _ => return Err(at.error("asset declaration needs a native asset type")),
+                _ => return at.reject("asset declaration needs a native asset type"),
             };
             let E::Text(path) = &binding.value.kind else {
-                return Err(at.error("asset declaration needs a literal logical resource path"));
+                return at.reject("asset declaration needs a literal logical resource path");
             };
             if path.is_empty()
                 || path.starts_with('/')
                 || path.split('/').any(|part| part == ".." || part.is_empty())
             {
-                return Err(at.error("asset path must be a nonempty logical resource path"));
+                return at.reject("asset path must be a nonempty logical resource path");
             }
             let index = if let Some(asset) = self
                 .output
@@ -639,7 +615,7 @@ impl<'source> Compiler<'source> {
                 .find(|asset| asset.kind == kind && asset.path == *path)
             {
                 if self.output.screen_assets.get(&asset.index) != interface.as_ref() {
-                    return Err(at.error(format!("conflicting screen interfaces for '{path}'")));
+                    return at.reject(format!("conflicting screen interfaces for '{path}'"));
                 }
                 asset.index
             } else {
@@ -665,156 +641,31 @@ impl<'source> Compiler<'source> {
         self.constants.insert(name.into(), value.clone());
         Ok(value)
     }
+    /// Initializers use exactly the runtime literal and constructor encodings.
+    /// Detach the emitted pushes before assigning PCs or source locations.
     fn constant_expr(
         &mut self,
-        module: &str,
+        module: &'source str,
         expr: &Expr,
         expected: Option<&Ty>,
-    ) -> Result<Constant, Diagnostic> {
-        let (ty, words) = match &expr.kind {
-            E::Number(number) => {
-                let (ty, value) = number_value(number, &expr.at)?;
-                (ty, vec![Op::Push(value)])
-            }
-            E::Bool(value) => (BOOL, vec![Op::Push(i32::from(*value))]),
-            E::Text(value) if expected == Some(&Ty::Scalar(Scalar::Message)) => {
-                let mut words = vec![Op::Push(0); Scalar::Message.slots()];
-                words[0] = Op::Push(self.text(value));
-                (Ty::Scalar(Scalar::Message), words)
-            }
-            E::Text(value) => (
-                Ty::Scalar(Scalar::String),
-                vec![Op::Push(self.string(value))],
-            ),
-            E::Name(name) => {
-                let value = self.named_constant(module, name, None, &expr.at)?;
-                (value.ty, value.words)
-            }
-            E::Call(name, args) => {
-                let value = self.named_constant(module, name, Some(args), &expr.at)?;
-                (value.ty, value.words)
-            }
-            E::Record(name, fields) => {
-                let ty = self.require_named_type(module, name, &expr.at)?;
-                let Ty::Record(record) = &ty else {
-                    return Err(expr.at.error("record literal requires a record type"));
-                };
-                let declared = self.records[record].clone();
-                if fields.len() != declared.len() {
-                    return Err(expr
-                        .at
-                        .error("record literal must provide every field exactly once"));
-                }
-                let mut words = Vec::new();
-                for (field, ty) in declared {
-                    let (_, value) = fields
-                        .iter()
-                        .find(|(name, _)| *name == field)
-                        .ok_or_else(|| expr.at.error(format!("missing field '{field}'")))?;
-                    words.extend(self.constant_expr(module, value, Some(&ty))?.words);
-                }
-                (ty, words)
-            }
-            E::Unary(op, value) if op == "-" => {
-                if let E::Number(number) = &value.kind {
-                    let (ty, value) = number_value(&format!("-{number}"), &expr.at)?;
-                    (ty, vec![Op::Push(value)])
-                } else {
-                    return Err(expr
-                        .at
-                        .error("constant negation requires a numeric literal"));
-                }
-            }
-            E::Array(items) => {
-                let hint = match expected {
-                    Some(Ty::Array(item, _)) => Some(item.as_ref()),
-                    _ => None,
-                };
-                let mut ty = hint.cloned();
-                let mut words = Vec::new();
-                for item in items {
-                    let value = self.constant_expr(module, item, ty.as_ref())?;
-                    ty.get_or_insert(value.ty);
-                    words.extend(value.words);
-                }
-                (
-                    Ty::Array(
-                        Box::new(ty.ok_or_else(|| {
-                            expr.at.error("empty array requires an explicit type")
-                        })?),
-                        array_length(items.len(), &expr.at)?,
-                    ),
-                    words,
-                )
-            }
-            _ => {
-                return Err(expr.at.error(
-                    "constant requires a literal, record, enum variant, array or another constant",
-                ));
-            }
-        };
-        if let Some(expected) = expected {
-            self.same(expected, &ty, &expr.at)?;
-        }
+    ) -> Checked<Constant> {
+        let start = self.output.code.len();
+        let ty = Body::new(self, module, None, &BTreeMap::new()).expr(expr, expected)?;
+        let words = self.output.code.split_off(start);
         Ok(Constant { ty, words })
     }
-    pub(super) fn state(
-        &self,
-        module: &str,
-        name: &str,
-        at: &Location,
-    ) -> Result<Option<Local>, Diagnostic> {
+    pub(super) fn state(&self, module: &str, name: &str, at: &Location) -> Checked<Option<Local>> {
         for qualified in self.candidates(module, name) {
             if let Some(state) = self.states.get(&qualified) {
                 let (_, binding) = self.binding(&qualified).unwrap();
                 self.visible(module, &qualified, binding.public, at)?;
                 if self.painter && state.scope == Some(StateScope::Persistent) {
-                    return Err(at.error("painters cannot read persistent script state"));
+                    return at.reject("painters cannot read persistent script state");
                 }
                 return Ok(Some(state.clone()));
             }
         }
         Ok(None)
-    }
-    pub(super) fn named_constant(
-        &mut self,
-        module: &str,
-        name: &str,
-        args: Option<&[Expr]>,
-        at: &Location,
-    ) -> Result<Constant, Diagnostic> {
-        for qualified in self.candidates(module, name) {
-            if let Some((owner, short)) = qualified.rsplit_once("::") {
-                if args.is_none()
-                    && let Some((_, binding)) = self.binding(&qualified)
-                {
-                    self.visible(module, &qualified, binding.public, at)?;
-                    if matches!(binding.kind, BindingKind::State(_)) {
-                        return Err(at.error("state is not a compile-time constant"));
-                    }
-                    return self.constant(&qualified, at);
-                }
-                if let Some(variants) = self.enums.get(owner)
-                    && let Some(variant) = variants.iter().find(|variant| variant.name == short)
-                {
-                    let args = args.unwrap_or_default();
-                    if args.len() != variant.payload.len() {
-                        return Err(at.error("enum variant has the wrong number of arguments"));
-                    }
-                    let ty = self.require_named_type(module, owner, at)?;
-                    let mut words = vec![Op::Push(variant.tag)];
-                    for (arg, param) in args.iter().zip(variant.payload.clone()) {
-                        words.extend(self.constant_expr(module, arg, Some(&param))?.words);
-                    }
-                    words.resize(self.width(&ty, at)? as usize, Op::Push(0));
-                    return Ok(Constant { ty, words });
-                }
-            }
-        }
-        if args.is_some() {
-            return Err(at.error("only enum constructors may be called in constants"));
-        }
-        Err(at.error(format!("unknown value '{name}'")))
     }
 }
 
@@ -822,7 +673,7 @@ fn message_parts(
     text: &str,
     parameters: &[MessageParameter],
     at: &Location,
-) -> Result<Vec<MessagePart>, Diagnostic> {
+) -> Checked<Vec<MessagePart>> {
     let mut parts = Vec::new();
     let mut literal = String::new();
     let mut characters = text.chars().peekable();
@@ -845,9 +696,9 @@ fn message_parts(
                     match characters.next() {
                         Some('}') => break,
                         Some('{') | None => {
-                            return Err(at.error(
+                            return at.reject(
                                 "unclosed message placeholder; use '{{' for a literal brace",
-                            ));
+                            );
                         }
                         Some(character) => name.push(character),
                     }
@@ -858,7 +709,7 @@ fn message_parts(
                     .ok_or_else(|| at.error(format!("unknown message placeholder '{{{name}}}'")))?;
                 parts.push(MessagePart::Argument(index as u8));
             }
-            '}' => return Err(at.error("unmatched message brace; use '}}' for a literal brace")),
+            '}' => return at.reject("unmatched message brace; use '}}' for a literal brace"),
             character => literal.push(character),
         }
     }
@@ -875,7 +726,7 @@ impl Compiler<'_> {
         request: &Ty,
         reply: &Ty,
         at: &Location,
-    ) -> Result<Arc<ScreenInterface>, Diagnostic> {
+    ) -> Checked<Arc<ScreenInterface>> {
         // Keep nominal identity as well as layout. Two quest IDs may have the
         // same integer representation but must not be interchangeable.
         fn name(ty: &Ty) -> String {
@@ -888,7 +739,7 @@ impl Compiler<'_> {
                 other => format!("{other:?}"),
             }
         }
-        let value = |ty: &Ty| -> Result<_, Diagnostic> {
+        let value = |ty: &Ty| -> Checked<_> {
             Ok(ScreenType {
                 name: name(ty),
                 layout: self.layout(ty, at)?,
@@ -904,18 +755,18 @@ impl Compiler<'_> {
 }
 
 // Each named menu state slot has an independent checked default.
-impl Compiler<'_> {
+impl<'source> Compiler<'source> {
     fn declare_state(
         &mut self,
-        module: &str,
+        module: &'source str,
         binding: &syntax::Binding,
         scope: StateScope,
-    ) -> Result<(), Diagnostic> {
+    ) -> Checked {
         let at = &binding.value.at;
         if scope != StateScope::Persistent
             && !matches!(self.kind, ScriptKind::Menu | ScriptKind::Library)
         {
-            return Err(at.error("menu state requires a menu host"));
+            return at.reject("menu state requires a menu host");
         }
         let ty = self.value_ty(module, binding.ty.as_ref().unwrap(), at)?;
         let name = format!("{module}::{}", binding.name);
@@ -926,7 +777,7 @@ impl Compiler<'_> {
         } else {
             let width = usize::from(self.width(&ty, at)?);
             if self.menu_state_slots + width > authored::VALUE_SLOT_LIMIT {
-                return Err(at.error("too many menu state slots"));
+                return at.reject("too many menu state slots");
             }
             self.menu_state_slots += width;
             self.menu_fields(name.clone(), &ty, &mut slots, at)?;
@@ -937,10 +788,10 @@ impl Compiler<'_> {
             _ => "menu state fields require numbers, bools, ticks or fieldless enums",
         };
         if slots.len() != value.words.len() {
-            return Err(at.error(invalid));
+            return at.reject(invalid);
         }
         if base + slots.len() > usize::from(u16::MAX) + 1 {
-            return Err(at.error("too many state declarations"));
+            return at.reject("too many state declarations");
         }
         for ((key, layout), initial) in slots.into_iter().zip(value.words) {
             let declaration = authored::State {
@@ -954,7 +805,7 @@ impl Compiler<'_> {
                 },
             };
             if !declaration.accepts(declaration.initial) {
-                return Err(at.error(invalid));
+                return at.reject(invalid);
             }
             self.output.states.push(declaration);
         }
@@ -977,9 +828,9 @@ impl Compiler<'_> {
         ty: &Ty,
         slots: &mut Vec<(String, ValueLayout)>,
         at: &Location,
-    ) -> Result<(), Diagnostic> {
+    ) -> Checked {
         if self.width(ty, at)? == 0 {
-            return Err(at.error("menu state values cannot be empty"));
+            return at.reject("menu state values cannot be empty");
         }
         match ty {
             Ty::Record(record) => {

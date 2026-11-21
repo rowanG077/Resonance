@@ -1,13 +1,10 @@
 //! Rebuild reflections, animated surfaces and the world portal from Steam scenery.
-use crate::output;
-use crate::{model, package::Package, source::Source};
-use anyhow::{Context, Result};
+use crate::{model, prelude::*};
 use glam::Mat4;
 use resonance_content::{
     ScenePart,
     field::{DrawStage, FieldWater, RenderValue, document::Scene, scenery_actor},
 };
-use std::path::Path;
 
 pub(crate) fn apply(
     source: &Source,
@@ -48,10 +45,7 @@ pub(crate) fn apply(
         };
         ymir_reflection(id, water.height, main, model(0)?, layer, &mut reflection)?;
         resonance_content::library::validate_path(&layer.mesh)?;
-        output::write(
-            &library.join(&layer.mesh),
-            &reflection.glb(&reflection.materials.tints())?,
-        )?;
+        library.save_bytes(&layer.mesh, &reflection.glb(&reflection.materials.tints())?)?;
         scene.water = Some(water);
     }
     super::filters::scene(id, scene);
@@ -64,8 +58,8 @@ pub(super) fn portal(library: &Path) -> Result<()> {
     let ring = library.join(
         "world/models/cinematics/escape-from-sylvarant-base/portal/textures/body-texture-0.ktx2",
     );
-    output::write(
-        &library.join("world/models/actors/world-portal/textures/body-texture-0.ktx2"),
+    library.save_bytes(
+        "world/models/actors/world-portal/textures/body-texture-0.ktx2",
         &output::read(&ring)?,
     )
 }

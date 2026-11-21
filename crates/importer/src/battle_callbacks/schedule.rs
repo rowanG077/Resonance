@@ -34,7 +34,7 @@ pub(super) fn calls(code: &[u8], start: u32, target: u32) -> impl Iterator<Item 
 }
 
 impl<'a> Callback<'a> {
-    pub fn read(image: &'a pe::Image, member: u16) -> Result<Self> {
+    pub fn read(image: &'a PeImage, member: u16) -> Result<Self> {
         let descriptor = image.word(0x8e98d0 + u32::from(member) * 4)?;
         let start = image.word(descriptor)?;
         let store = image
@@ -42,7 +42,7 @@ impl<'a> Callback<'a> {
             .windows(7)
             .find(|w| w[..3] == [0xc7, 0x46, 0x18])
             .context("missing martial callback")?;
-        let address = pe::word(store, 3)?;
+        let address = word(store, 3)?;
         // The compiler places the update routine directly after its initializer.
         let len = address.wrapping_sub(start) as usize;
         ensure!(
@@ -85,7 +85,7 @@ impl<'a> Callback<'a> {
             .windows(5)
             .rfind(|w| w[0] == 0xb8 + register)
             .context("missing action clock operand")?;
-        Ok(u16::try_from(pe::word(load, 1)?)?)
+        Ok(u16::try_from(word(load, 1)?)?)
     }
 
     pub fn launches(&self) -> Result<Vec<Launch>> {
@@ -101,8 +101,8 @@ impl<'a> Callback<'a> {
             let hit = match after {
                 [0x89, ..] => 0,
                 [0x83, 0xc1 | 0xc2, offset, ..] => u32::from(*offset),
-                [0x81, 0xc1 | 0xc2, ..] => pe::word(after, 2)?,
-                _ => anyhow::bail!("unknown projectile hit selector"),
+                [0x81, 0xc1 | 0xc2, ..] => word(after, 2)?,
+                _ => bail!("unknown projectile hit selector"),
             };
             ensure!(
                 matches!(
@@ -113,7 +113,7 @@ impl<'a> Callback<'a> {
             );
             launches.push(Launch {
                 age: self.age(call)?,
-                offset: pe::word(prefix, call - 4)? as usize,
+                offset: word(prefix, call - 4)? as usize,
                 hit: u8::try_from(hit / 28)?,
                 // Holy Binds writes zero to the launch position's Y component.
                 floor: prefix[call.saturating_sub(0x70)..]
@@ -137,9 +137,9 @@ impl<'a> Callback<'a> {
                 .context("missing notice actor")?;
             let (duration, party_only) = match &args[actor + 1..] {
                 [0x0f, 0xb6, _, 0x6a, n, ..] => (u16::from(*n), false),
-                [0x0f, 0xb6, _, 0x68, ..] => (u16::try_from(pe::word(args, actor + 5)?)?, false),
+                [0x0f, 0xb6, _, 0x68, ..] => (u16::try_from(word(args, actor + 5)?)?, false),
                 [0x6a, n, 0x6a, 0, 0x6a, 0, ..] => (u16::from(*n), true),
-                _ => anyhow::bail!("unknown finisher notice arguments"),
+                _ => bail!("unknown finisher notice arguments"),
             };
             notices.push(Notice {
                 age: self.age(call)?,

@@ -1,12 +1,8 @@
 //! Convert away from the live library, then install only completed output.
-use crate::output::{self, Destination};
-use anyhow::{Context, Result, ensure};
+use crate::output::Destination;
+use crate::prelude::*;
 use resonance_content::library::{self, DESCRIPTOR, Descriptor, GAME, Library, VERSION};
-use std::{
-    collections::{BTreeSet, HashSet},
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{collections::HashSet, fs, io, path::PathBuf};
 
 pub(crate) fn staging(target: &Path) -> Result<tempfile::TempDir> {
     let parent = target.parent().context("missing destination parent")?;
@@ -62,8 +58,9 @@ pub fn install_mod(
             "refusing to replace unrelated mod at {}",
             target.display()
         );
-        let descriptor: Descriptor =
-            crate::authoring::read_json(assets, DESCRIPTOR).context("open Steam asset library")?;
+        let descriptor: Descriptor = assets
+            .load(DESCRIPTOR)
+            .context("open Steam asset library")?;
         descriptor.validate()?;
         generate(stage)?;
         fs::write(stage.join(marker), [])?;
@@ -85,7 +82,8 @@ pub fn cook_library(
     let target = destination.path();
     destination.replace_with(|stage| {
         if target.try_exists()? && fs::read_dir(target)?.next().transpose()?.is_some() {
-            let descriptor: Descriptor = crate::authoring::read_json(target, DESCRIPTOR)
+            let descriptor: Descriptor = target
+                .load(DESCRIPTOR)
                 .context("refusing to replace a non-library directory")?;
             ensure!(
                 descriptor.game == GAME && descriptor.version <= VERSION,
@@ -207,7 +205,7 @@ pub(crate) fn install(
         }
         if failed {
             let _ = work.keep();
-            anyhow::bail!(
+            bail!(
                 "install failed ({error}), unfinished restore, previous files saved at {}",
                 old.display()
             );

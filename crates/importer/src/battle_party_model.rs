@@ -1,20 +1,15 @@
 //! Native battle motion banks bind to the ordinary party bodies and GC documents.
 use crate::{
     animation::{ActorRig, Animation, Clips},
-    battle_party_mappings, model, preview_model,
-    source::Source,
+    battle_party_mappings, model,
+    prelude::*,
+    preview_model,
 };
-use crate::{authoring, output};
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     animation::Skeleton,
     battle_model::document::{PartyDefinition, take_part_animations},
     battle_victory::document::Selection,
     field::{COLETTE_WINGS_RESOURCE, document::Model},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::PartyCharacterId;
 mod props;
@@ -73,7 +68,7 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                 && package.reference(1)?.is_none()
             {
                 let key = crate::character_models::source_key(character, costume)?;
-                let document: Model = authoring::read_json(inputs, &key.entry_path())?;
+                let document: Model = inputs.entry(&key)?;
                 (
                     document.parts,
                     model::Rig::read(&source.require(descriptor)?)?,
@@ -125,10 +120,7 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                 }
             }
             if character == 1 {
-                ensure!(
-                    selected.insert(100, duel).is_none(),
-                    "duel motion slot collision"
-                );
+                declare!(selected, 100 => duel, "duel motion slot collision");
                 null_motions.remove(&100);
             }
             let actor = ActorRig {
@@ -153,8 +145,7 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                 part.clips = clips.clone();
             }
             let animations = take_part_animations(&mut parts);
-            output::resource(
-                library,
+            library.publish(
                 &owner,
                 &PartyDefinition {
                     attachment_nodes,

@@ -17,16 +17,7 @@ impl Actors {
         native_models: ModelMappings,
         namespace: &crate::library::Library,
     ) -> Result<(Vec<Actor>, BTreeMap<u32, ModelKey>)> {
-        let groups = if models
-            .iter()
-            .any(|model| matches!(model, ModelBinding::Group { .. }))
-        {
-            Some(namespace.document::<BTreeMap<String, ModelGroup>>(MODEL_GROUPS)?)
-        } else {
-            None
-        };
-        let mut result: Vec<Actor> = Vec::new();
-        let mut indices = BTreeMap::<ModelKey, usize>::new();
+        let mut result = indexmap::IndexMap::<ModelKey, Actor>::new();
         let mut routes = BTreeMap::new();
         for binding in models {
             let (actors, local) = match binding {
@@ -39,8 +30,8 @@ impl Actors {
                 ),
                 ModelBinding::Local(actor) => (vec![actor], true),
                 ModelBinding::Group { group } => {
-                    let group = groups
-                        .unwrap()
+                    let group = namespace
+                        .document::<BTreeMap<String, ModelGroup>>(MODEL_GROUPS)?
                         .get(&group)
                         .with_context(|| format!("unknown model group {group}"))?;
                     for (id, key) in group.native_models.iter() {
@@ -55,24 +46,19 @@ impl Actors {
                 }
             };
             for actor in actors {
-                if let Some(&index) = indices.get(&actor.model) {
+                // IndexMap replacement leaves the first declaration in place.
+                if !local && let Some(previous) = result.get(&actor.model) {
                     ensure!(
-                        local || result[index] == actor,
+                        previous == &actor,
                         "conflicting model selection {}",
                         actor.model
                     );
-                    if local {
-                        result[index] = actor;
-                    }
                 } else {
-                    indices.insert(actor.model.clone(), result.len());
-                    result.push(actor);
+                    result.insert(actor.model.clone(), actor);
                 }
             }
         }
-        for (id, key) in native_models.iter() {
-            routes.insert(id, key.clone());
-        }
-        Ok((result, routes))
+        routes.extend(native_models.iter().map(|(id, key)| (id, key.clone())));
+        Ok((result.into_values().collect(), routes))
     }
 }

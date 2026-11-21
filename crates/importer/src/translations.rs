@@ -1,11 +1,8 @@
 //! Keep common data in its existing owner. Only differing properties and
 //! translated images accompany the per-language scenario message tables.
-use crate::Language;
-use crate::output;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{library, localization};
 use serde_json::Value;
-use std::path::Path;
 
 pub(crate) fn stage(
     language: Language,
@@ -55,7 +52,7 @@ fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
                 !path.ends_with(".sym"),
                 "unexpected translated script {path}"
             );
-            output::write(&root.join(localization::path(language, &path)), &translated)?;
+            root.save_bytes(localization::path(language, &path), &translated)?;
         }
     }
     Ok(())
@@ -76,7 +73,7 @@ pub(crate) fn publish_json(
         changes.get("").is_none_or(Value::is_string) && !path.starts_with("bindings/"),
         "localized resource identities changed in {path}"
     );
-    output::json(&root.join(localization::path(language, path)), &changes)
+    root.save(localization::path(language, path), &changes)
 }
 
 /// When a changed value becomes identical to English, remove its old override.

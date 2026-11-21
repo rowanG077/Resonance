@@ -7,14 +7,13 @@ use crate::{
 
 pub const PATH: &str = "fields/settings.jsonc";
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(particles), strict)]
 pub struct Settings {
     pub effects: FieldEffects,
     pub blink: BlinkCycle,
     pub contact_shadow: ContactShadow,
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub toon_ramp: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub particles: BTreeMap<i32, FlutterRecipe>,
     pub save_point: SavePointText,
     #[serde(default, skip_serializing_if = "EnvironmentDefaults::is_empty")]

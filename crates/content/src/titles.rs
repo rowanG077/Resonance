@@ -72,17 +72,15 @@ pub use awards::*;
 #[cfg(test)]
 mod tests;
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(growth, awards), omit_none, strict)]
 pub struct Entry {
     pub character: crate::characters::Key,
     #[serde(default)]
     pub order: i32,
     /// Ranked battle awards compete for one slot per character. Lower values win.
     pub battle_priority: Option<i32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub growth: BTreeMap<Statistic, f64>,
     pub costume: Option<crate::costumes::Key>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub awards: BTreeMap<String, Award>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text: Value,

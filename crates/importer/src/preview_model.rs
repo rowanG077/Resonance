@@ -1,17 +1,15 @@
 //! Catalogue bodies and selected idle clips use the shared model writer.
+use crate::prelude::*;
 use crate::{
     actor_model,
     animation::{ActorRig, Clips},
     model,
-    source::Source,
 };
-use anyhow::Result;
 use resonance_content::{
     ScenePart,
     animation::Skeleton,
     model_preview::{ModelPreview, PreviewPart},
 };
-use std::path::Path;
 
 /// Keep the source slot even when other entries in the directory are empty.
 pub(crate) fn motions<'a>(

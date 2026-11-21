@@ -14,12 +14,10 @@ pub use trails::{TrailDefinition, TrailStyle};
 #[cfg(test)]
 mod tests;
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Model {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
     /// Layers with their own motion clock and rig; all others use the first layer.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub independent_layers: BTreeSet<u16>,
     #[serde(flatten, with = "crate::model_parts::layers")]
     pub layers: Vec<crate::model_preview::PreviewPart>,
@@ -75,13 +73,11 @@ impl Model {
     }
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(trails, uv_animation), strict)]
 pub struct Equipment {
     pub kind: EquipmentKind,
     pub parts: BTreeMap<u8, Model>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trails: BTreeMap<u8, TrailDefinition>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
 }
 
@@ -91,12 +87,10 @@ pub enum EquipmentKind {
     Shield,
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(trails, uv_animation), strict)]
 pub struct WeaponDefinition {
     pub parts: BTreeMap<u8, Model>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trails: BTreeMap<u8, TrailDefinition>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
 }
 
@@ -131,36 +125,104 @@ pub fn capture_equipment(
     let path = key.entry_path();
     let weapon = read_weapon(definition, diagnostics, snapshot.reader(cancelled))
         .with_context(|| path.clone())?;
-    capture_textures(
-        snapshot,
+    ModelLoader::new(snapshot, diagnostics, cancelled).textures(
         &path,
         weapon.parts.values(),
-        diagnostics,
-        cancelled,
         "equipment",
     )?;
     Ok(weapon)
 }
 
-/// Effect banks, equipment, and scene weapons share the same model layout.
-/// Preserve traversal order and recover image failures independently of the rig.
-pub(crate) fn capture_textures<'a>(
-    snapshot: &mut Snapshot,
-    path: &str,
-    models: impl Iterator<Item = &'a ModelPart>,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-    scope: &str,
-) -> Result<()> {
-    for texture in models
-        .flat_map(|model| &model.layers)
-        .flat_map(|layer| &layer.scene.textures)
-    {
-        ensure!(!cancelled(), "{scope} preparation cancelled");
-        diagnostics.attempt(path, snapshot.read(texture, ASSET_LIMIT))?;
+/// A model load has one capture and one diagnostic policy. The mesh is
+/// mandatory except for optional previews. Recover texture and motion failures
+/// separately, keeping clip declarations for runtime admission diagnostics.
+pub(crate) struct ModelLoader<'a> {
+    snapshot: &'a mut Snapshot,
+    diagnostics: &'a Diagnostics,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> ModelLoader<'a> {
+    pub(crate) fn new(
+        snapshot: &'a mut Snapshot,
+        diagnostics: &'a Diagnostics,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            snapshot,
+            diagnostics,
+            cancelled,
+        }
     }
-    ensure!(!cancelled(), "{scope} preparation cancelled");
-    Ok(())
+    /// Effect banks, equipment, and scene weapons share traversal order.
+    pub(crate) fn textures<'m>(
+        &mut self,
+        path: &str,
+        models: impl Iterator<Item = &'m ModelPart>,
+        scope: &str,
+    ) -> Result<()> {
+        let textures = models
+            .flat_map(|model| &model.layers)
+            .flat_map(|layer| &layer.scene.textures);
+        self.images(path, textures, scope)?;
+        ensure!(!(self.cancelled)(), "{scope} preparation cancelled");
+        Ok(())
+    }
+
+    fn images<'m>(
+        &mut self,
+        path: &str,
+        textures: impl IntoIterator<Item = &'m String>,
+        scope: &str,
+    ) -> Result<()> {
+        for texture in textures {
+            ensure!(!(self.cancelled)(), "{scope} preparation cancelled");
+            self.diagnostics
+                .attempt(path, self.snapshot.read(texture, ASSET_LIMIT))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scene(&mut self, path: &str, part: &mut crate::ScenePart) -> Result<()> {
+        self.mesh(path, part)?;
+        self.assets(path, part)
+    }
+    fn mesh(&mut self, path: &str, part: &mut crate::ScenePart) -> Result<()> {
+        ensure!(!(self.cancelled)(), "battle model preparation cancelled");
+        let mesh = self
+            .snapshot
+            .read(&part.mesh, ASSET_LIMIT)
+            .with_context(|| format!("{path} mesh {}", part.mesh))?;
+        part.prepare_bones(&mesh).with_context(|| path.to_owned())
+    }
+    fn assets(&mut self, path: &str, part: &mut crate::ScenePart) -> Result<()> {
+        let cancelled = self.cancelled;
+        part.validate_textures(self.snapshot.reader(&cancelled))
+            .and_then(|_| part.validate(|_| true))
+            .with_context(|| path.to_owned())?;
+        self.images(path, &part.textures, "battle model")?;
+        let mut slots = BTreeSet::new();
+        let mut sources = crate::MotionSources::new();
+        let mut motions = Vec::with_capacity(part.clips.len());
+        for clip in &part.clips {
+            ensure!(
+                slots.insert((clip.animation_resource, clip.resource_slot)),
+                "duplicate battle motion slot in {path}"
+            );
+            ensure!(!cancelled(), "battle motion preparation cancelled");
+            let bound = clip
+                .capture(self.snapshot.reader(&cancelled))
+                .and_then(|input| clip.bind_captured(input, &part.bone_names, &mut sources));
+            motions.push(self.diagnostics.attempt(&clip.motion, bound)?);
+        }
+        part.retain_motions(motions);
+        ensure!(!cancelled(), "battle model preparation cancelled");
+        Ok(())
+    }
+
+    fn parts(&mut self, path: &str, parts: &mut [crate::ScenePart]) -> Result<()> {
+        parts.iter_mut().try_for_each(|part| self.scene(path, part))
+    }
 }
 
 /// A scene-owned temporary weapon uses the same editable model bindings as an
@@ -198,15 +260,12 @@ pub fn prepare_part(
     Ok(())
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(attachment_nodes, animations, null_motions), omit_none, strict)]
 pub struct PartyDefinition {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
     #[serde(flatten, with = "crate::model_parts")]
     pub parts: Vec<crate::ScenePart>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<PartAnimations>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub null_motions: BTreeSet<u16>,
     pub wings: Option<crate::field::document::ModelKey>,
     pub weapon_prop: Option<WeaponProp>,
@@ -321,11 +380,10 @@ pub fn capture_party(
     );
     let mut parts = definition.take_model_parts()?;
     ensure!(!parts.is_empty(), "party has no model parts in {path}");
-    for part in &mut parts {
-        capture_scene(snapshot, &path, part, diagnostics, cancelled)?;
-    }
+    let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
+    loader.parts(&path, &mut parts)?;
     let body = Rig::from_glb(
-        &snapshot.read(&parts[0].mesh, ASSET_LIMIT)?,
+        &loader.snapshot.read(&parts[0].mesh, ASSET_LIMIT)?,
         &definition.attachment_nodes,
     )
     .with_context(|| path.clone())?;
@@ -338,11 +396,14 @@ pub fn capture_party(
     );
     let wings = if let Some(key) = &definition.wings {
         let path = key.entry_path();
-        let result =
-            capture_visuals(snapshot, key, diagnostics, cancelled).and_then(|mut parts| {
-                ensure!(parts.len() == 1, "party wings need one model in {path}");
-                Ok(parts.remove(0))
-            });
+        let result = (|| {
+            ensure!(!cancelled(), "party model preparation cancelled");
+            let mut parts = loader.snapshot.capture_resource(key)?.parts;
+            ensure!(!parts.is_empty(), "invalid party model in {path}");
+            loader.parts(&path, &mut parts)?;
+            ensure!(parts.len() == 1, "party wings need one model in {path}");
+            Ok(parts.remove(0))
+        })();
         ensure!(!cancelled(), "party preparation cancelled");
         diagnostics.attempt(&path, result)?
     } else {
@@ -357,79 +418,4 @@ pub fn capture_party(
     };
     ensure!(!cancelled(), "party preparation cancelled");
     Ok((definition.victory, party))
-}
-
-fn capture_visuals(
-    snapshot: &mut Snapshot,
-    key: &crate::field::document::ModelKey,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Vec<crate::ScenePart>> {
-    ensure!(!cancelled(), "party model preparation cancelled");
-    let path = key.entry_path();
-    let mut parts = snapshot.capture_resource(key)?.parts;
-    ensure!(!parts.is_empty(), "invalid party model in {path}");
-    for part in &mut parts {
-        capture_scene(snapshot, &path, part, diagnostics, cancelled)?;
-    }
-    Ok(parts)
-}
-
-/// Capture editable body resources with independently optional images and clips.
-/// Keep failed clip declarations for the runtime's existing admission diagnostics.
-pub(crate) fn capture_scene(
-    snapshot: &mut Snapshot,
-    path: &str,
-    part: &mut crate::ScenePart,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    prepare_scene_mesh(snapshot, path, part, cancelled)?;
-    capture_scene_assets(snapshot, path, part, diagnostics, cancelled)
-}
-
-fn prepare_scene_mesh(
-    snapshot: &mut Snapshot,
-    path: &str,
-    part: &mut crate::ScenePart,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    ensure!(!cancelled(), "battle model preparation cancelled");
-    let mesh = snapshot
-        .read(&part.mesh, ASSET_LIMIT)
-        .with_context(|| format!("{path} mesh {}", part.mesh))?;
-    part.prepare_bones(&mesh).with_context(|| path.to_owned())
-}
-
-fn capture_scene_assets(
-    snapshot: &mut Snapshot,
-    path: &str,
-    part: &mut crate::ScenePart,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<()> {
-    part.validate_textures(snapshot.reader(cancelled))
-        .with_context(|| path.to_owned())?;
-    part.validate(|_| true).with_context(|| path.to_owned())?;
-    for texture in &part.textures {
-        ensure!(!cancelled(), "battle model preparation cancelled");
-        diagnostics.attempt(path, snapshot.read(texture, ASSET_LIMIT))?;
-    }
-    let mut slots = BTreeSet::new();
-    let mut sources = crate::MotionSources::new();
-    let mut motions = Vec::with_capacity(part.clips.len());
-    for clip in &part.clips {
-        ensure!(
-            slots.insert((clip.animation_resource, clip.resource_slot)),
-            "duplicate battle motion slot in {path}"
-        );
-        ensure!(!cancelled(), "battle motion preparation cancelled");
-        let bound = clip
-            .capture(snapshot.reader(cancelled))
-            .and_then(|input| clip.bind_captured(input, &part.bone_names, &mut sources));
-        motions.push(diagnostics.attempt(&clip.motion, bound)?);
-    }
-    part.retain_motions(motions);
-    ensure!(!cancelled(), "battle model preparation cancelled");
-    Ok(())
 }

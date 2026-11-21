@@ -62,13 +62,11 @@ impl Table {
 }
 
 /// Choices made by an automatic fighter in addition to the player's strategy.
-#[symphonia_script::asset(omit_none, strict, Copy, Default, PartialEq)]
+#[symphonia_script::asset(sparse, strict, Copy, Default, PartialEq)]
 pub struct CompanionTactics {
     /// Prefer a normal opening at or above this HP percentage in melee positions.
     pub normal_opening_min_hp_percent: Option<u8>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_melee_openers: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overlimit_summons_only: bool,
     pub throws: Option<CompanionThrows>,
     /// Preferred continuation after a neutral attack, except on a rising roll.
@@ -248,11 +246,10 @@ pub struct Entry {
     pub fade_color: [u8; 3],
 }
 
-#[symphonia_script::asset(PartialEq, Eq)]
+#[symphonia_script::asset(sparse(techniques), PartialEq, Eq)]
 #[serde(bound(deserialize = "A:Deserialize<'de>,K:Deserialize<'de>"))]
 pub struct VoicePolicy<A = Sound, K: Ord = u16> {
     pub default: VoiceSequence<A>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub techniques: BTreeMap<K, VoiceSequence<A>>,
 }
 
@@ -327,84 +324,48 @@ impl VoicePolicy {
 }
 
 /// Actor capabilities resolved during asset import. False leaves ordinary behavior enabled.
-#[symphonia_script::asset(omit_none, strict, Copy, Default, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, strict, Copy, Default, PartialEq, Eq)]
 pub struct ProfileTraits {
     /// One point per damaging or absorbed hit, with resistance to forced flinches from ordinary hits.
     pub one_damage_per_hit: Option<bool>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initial_weakness_known: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initial_resistance_known: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hosts_participants: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flying: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hover_bobbing: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turning_disabled: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inactive_item_target: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub knockdown_immune: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear_pending_on_hit: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_body_attachments: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_guard_disabled: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retain_defeated_body: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_defeat_animation: bool,
-    #[serde(default)]
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hit_shake_disabled: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recover_in_air: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_immune: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immune_to_unison: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_motion_disabled: bool,
     /// Blend a replacement body motion from the pose reached so far when
     /// it interrupts an earlier transition.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blend_from_current_pose: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub push_immovable: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unrestricted_arena: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enemy_contact_recovery: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passes_allied_obstacles: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passable_for_allies: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress_hurt_motion: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppress_victory_motion: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub push_obstacle_disabled: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub item_target_excluded: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secondary_body_entry: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_height: bool,
 }
 
-#[symphonia_script::asset(Copy, Default, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, Copy, Default, PartialEq, Eq)]
 pub struct WeaponStyle {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_body: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub toon: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub additive: bool,
 }
 
@@ -438,25 +399,20 @@ impl TargetAnchor {
     }
 }
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(offset), strict, PartialEq)]
 pub struct HeadAnchor {
     /// Joint name in the selected model's GLB, resolved for each costume.
     pub bone: String,
     /// Actor-local offset, scaled and turned independently of the head pose.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
 }
 
 /// A participant carried on its formation leader until that leader releases it.
-#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, strict, Copy, PartialEq, Eq)]
 pub struct HostedBody {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release_on_hurt: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release_below_half_health: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub release_on_defeat: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launch_on_release: bool,
 }
 
@@ -481,24 +437,23 @@ impl<A> std::ops::DerefMut for Profile<A> {
         &mut self.body
     }
 }
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct ProfileBody {
     /// Actor-local collision radii for markers whose names encode a different size.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub marker_radii: BTreeMap<String, f32>,
     /// Points on the soles, relative to each named joint. These keep the
     /// drawn body above the arena floor when poses blend between strides.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sole_points: BTreeMap<String, Vec<[f32; 3]>>,
+    #[required]
     pub walk_speed: f32,
+    #[required]
     pub run_speed: f32,
+    #[required]
     pub turn_ticks: u8,
     /// Idle delay; entry uses only the random variation.
+    #[required]
     pub idle_ticks: u8,
-    #[serde(
-        default = "idle_variation_default",
-        skip_serializing_if = "idle_variation_is_default"
-    )]
+    #[initial(30)]
     pub idle_variation: u8,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     #[serde(with = "crate::battle_motion::byte")]
@@ -507,84 +462,48 @@ pub struct ProfileBody {
     #[serde(with = "crate::battle_motion::byte")]
     pub initial_motion_override: u8,
     /// Initial primary body alpha, separate from material texture alpha.
-    #[serde(
-        default = "crate::defaults::opaque",
-        skip_serializing_if = "crate::defaults::is_opaque"
-    )]
+    #[initial(255)]
     pub body_alpha: u8,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expressions: Vec<Expression>,
     /// Styles for every attachment slot, including those enabled by equipment.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub weapon_styles: [WeaponStyle; 8],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub initial_conditions: ConditionSet,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub intrinsic_conditions: ConditionSet,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub immunities: ConditionSet,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub recoil_weight: RecoilWeight,
     /// Actor species category used by weapon damage bonuses.
+    #[required]
     pub species: Species,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub stun_resistance: u8,
-    #[serde(
-        default = "stagger_threshold_default",
-        skip_serializing_if = "stagger_threshold_is_default"
-    )]
+    #[initial(100)]
     pub stagger_threshold: u8,
-    #[serde(
-        default = "stagger_ticks_default",
-        skip_serializing_if = "stagger_ticks_is_default"
-    )]
+    #[initial(60)]
     pub stagger_ticks: u8,
-    #[serde(
-        default = "guard_reduction_default",
-        skip_serializing_if = "guard_reduction_is_default"
-    )]
+    #[initial(75)]
     pub guard_reduction: u8,
-    #[serde(
-        default = "guard_pressure_limit_default",
-        skip_serializing_if = "guard_pressure_limit_is_default"
-    )]
+    #[initial(10)]
     pub guard_pressure_limit: u32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub traits: ProfileTraits,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_body: Option<HostedBody>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub armor: u8,
+    #[required]
     pub center_offset: [f32; 3],
     /// Omitted targeting follows the head, including its actor-local offset.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub target_anchor: TargetAnchor,
+    #[required]
     pub head_anchor: HeadAnchor,
-    #[serde(
-        default = "crate::defaults::unit",
-        skip_serializing_if = "crate::defaults::is_unit"
-    )]
+    #[initial(1.0)]
     pub model_scale: f32,
-    #[serde(
-        default = "shadow::default",
-        skip_serializing_if = "shadow::is_default"
-    )]
+    #[initial(Some(Shadow::default()))]
     pub shadow: Option<Shadow>,
-    #[serde(
-        default = "crate::defaults::unit",
-        skip_serializing_if = "crate::defaults::is_unit"
-    )]
+    #[initial(1.0)]
     pub effect_scale: f32,
     /// Independent recurring effects attached to the actor's root.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passive_effects: Vec<RecurringEffect>,
     /// Recurring effect while the actor rests between actions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_effect: Option<RecurringEffect>,
     /// Recurring effect while approaching a target or returning to formation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub movement_effect: Option<RecurringEffect>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size: Size,
     /// Air guard normally shares the alternate hurt slot. A model can
     /// select another motion, including its standing guard.
@@ -595,20 +514,14 @@ pub struct ProfileBody {
     #[serde(with = "crate::battle_motion::byte")]
     pub death_motion: u8,
     /// Bone sampled once for the activation burst.
+    #[required]
     pub overlimit_bone: String,
-    #[serde(
-        default = "crate::defaults::unit",
-        skip_serializing_if = "crate::defaults::is_unit"
-    )]
+    #[initial(1.0)]
     pub overlimit_scale: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub overlimit_gain: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub initial_overlimit: i16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub ground_offset: f32,
     /// Casting defaults are shared by the format; each actor only stores overrides.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub casting: Casting,
 }
 
@@ -616,39 +529,4 @@ pub struct ProfileBody {
 pub struct RecurringEffect {
     pub program: u16,
     pub interval: u16,
-}
-
-fn idle_variation_default() -> u8 {
-    30
-}
-fn idle_variation_is_default(value: &u8) -> bool {
-    *value == 30
-}
-
-fn stagger_threshold_default() -> u8 {
-    100
-}
-fn stagger_threshold_is_default(value: &u8) -> bool {
-    *value == 100
-}
-
-fn stagger_ticks_default() -> u8 {
-    60
-}
-fn stagger_ticks_is_default(value: &u8) -> bool {
-    *value == 60
-}
-
-fn guard_reduction_default() -> u8 {
-    75
-}
-fn guard_reduction_is_default(value: &u8) -> bool {
-    *value == 75
-}
-
-fn guard_pressure_limit_default() -> u32 {
-    10
-}
-fn guard_pressure_limit_is_default(value: &u32) -> bool {
-    *value == 10
 }

@@ -21,8 +21,7 @@ pub struct Award {
     #[serde(flatten)]
     pub condition: Condition,
 }
-#[symphonia_script::asset(omit_none)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(manual, at_entry, check_leader), kind, strict, omit_none)]
 pub enum Condition {
     Level {
         minimum: u8,
@@ -31,15 +30,12 @@ pub enum Condition {
         minimum: u16,
     },
     Battle {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         manual: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         at_entry: bool,
         formation: Option<crate::battle_rules::FormationKey>,
         check: BattleCheck,
     },
     Equipment {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         check_leader: bool,
         requirements: Vec<menu_data::EquipmentRequirement>,
     },
@@ -47,8 +43,7 @@ pub enum Condition {
 
 /// One condition on the recipient, party or encounter. Multiple awards on the
 /// same title are alternatives, including different qualifying party rosters.
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum BattleCheck {
     WoodenBladeOnly,
     NoEscape,

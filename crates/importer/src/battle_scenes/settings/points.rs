@@ -1,7 +1,6 @@
 //! Source coordinates are addresses of constants in Z/Y/X order. A zero
 //! address denotes a literal zero, distinct from a pointer to a zero value.
-use crate::pe::Image;
-use anyhow::Result;
+use crate::{pe::Image, prelude::*};
 
 type Ground = [u32; 2];
 
@@ -98,10 +97,7 @@ pub(super) fn strike_points(image: &Image, id: u16) -> Result<Vec<[f32; 3]>> {
         292 => meteors(true),
         _ => return Ok(Vec::new()),
     };
-    points
-        .into_iter()
-        .map(|point| ground(image, point))
-        .collect()
+    read_rows(points, |point| ground(image, point))
 }
 
 pub(crate) fn unison(image: &Image, native: u16) -> Result<Vec<[f32; 3]>> {
@@ -143,13 +139,8 @@ pub(crate) fn unison(image: &Image, native: u16) -> Result<Vec<[f32; 3]>> {
         ),
         _ => return Ok(Vec::new()),
     };
-    points
-        .into_iter()
-        .cycle()
-        .take(count)
-        .map(|[z, y, x]| {
-            let [z, y, x] = [scalar(image, z)?, scalar(image, y)?, scalar(image, x)?];
-            Ok([x, y, z])
-        })
-        .collect()
+    read_rows(points.into_iter().cycle().take(count), |[z, y, x]| {
+        let [z, y, x] = [scalar(image, z)?, scalar(image, y)?, scalar(image, x)?];
+        Ok([x, y, z])
+    })
 }

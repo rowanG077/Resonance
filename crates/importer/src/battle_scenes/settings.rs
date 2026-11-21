@@ -1,4 +1,5 @@
 use super::*;
+use points::strike_points;
 
 mod angel_support;
 mod paths;
@@ -6,7 +7,6 @@ mod patterns;
 mod points;
 mod recovery;
 mod summons;
-use points::strike_points;
 pub(crate) use points::unison as unison_points;
 
 fn title(source: &Source, handler: u32) -> Result<String> {
@@ -31,24 +31,43 @@ pub(super) fn localize_caption(source: &Source, id: u16, rules: &mut Definition)
                 .context("missing Holy Judgment reveal")?;
             text
         }
-        _ => anyhow::bail!("missing scene caption for spell {id}"),
+        _ => bail!("missing scene caption for spell {id}"),
     };
     let handler = crate::techniques::spell_handler(&source.executable, id)?;
     *caption = title(source, handler)?;
     Ok(())
 }
 
+/// Directory entry and its initialization callback, resolved once per spell.
+#[derive(Clone, Copy)]
+struct Spell {
+    id: u16,
+    entry: u32,
+    init: u32,
+}
+
+impl PeImage {
+    // Timers and member selectors use both byte and wide immediates.
+    fn small(&self, at: u32) -> Result<u16> {
+        self.byte(at).map(u16::from)
+    }
+    fn narrow(&self, at: u32) -> Result<u16> {
+        Ok(self.word(at)?.try_into()?)
+    }
+}
+
 /// Stored spells specify the stage tint as RGBA and the minimum camera
 /// bounds as two floats, elevation first and distance second.
-fn spell_style(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()> {
-    let init = image.word(crate::techniques::spell_handler(image, id)?)?;
+fn spell_style(image: &PeImage, id: u16, rules: &mut Definition) -> Result<Spell> {
+    let entry = crate::techniques::spell_handler(image, id)?;
+    let init = image.word(entry)?;
     let code = image.slice(init, 100)?;
     let call = code
         .windows(5)
         .enumerate()
         .position(|(offset, op)| {
             op[0] == 0xe8
-                && pe::word(op, 1).ok() == Some(0x4282b0u32.wrapping_sub(init + offset as u32 + 5))
+                && word(op, 1).ok() == Some(0x4282b0u32.wrapping_sub(init + offset as u32 + 5))
         })
         .context("missing spell scene initializer call")?;
     let args = &code[..call];
@@ -62,7 +81,7 @@ fn spell_style(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()>
     let mut loads = args.windows(6).filter(|op| op[..2] == [0xd9, 0x05]);
     let mut value = || -> Result<f32> {
         let load = loads.next().context("missing spell camera bound")?;
-        image.float(pe::word(load, 2)?)
+        image.float(word(load, 2)?)
     };
     // Read the active duration from the last value because spells with
     // two tints also specify a scene selector before the duration.
@@ -70,18 +89,19 @@ fn spell_style(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()>
         .windows(5)
         .rfind(|op| op[0] == 0xb8 && op[3..] == [0, 0])
         .context("missing Steam spell lifetime")?;
-    rules.duration = pe::half(timer, 1)?;
+    rules.duration = half(timer, 1)?;
     rules.stage_color = Some(color[4..7].try_into()?);
     rules.camera = Some(battle_scene::CameraBounds {
         minimum_elevation: value()?,
         minimum_distance: value()?,
     });
     angel_support::bind(image, init, rules)?;
-    recovery::bind(image, init, rules)
+    recovery::bind(image, init, rules)?;
+    Ok(Spell { id, entry, init })
 }
 
 /// Caster armor and party reservations use separate calls and timers.
-fn protection(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()> {
+fn protection(image: &PeImage, id: u16, rules: &mut Definition) -> Result<()> {
     use battle_scene::CasterProtection::{Armor, Transition};
     rules.caster_protection = match id {
         267 => Some(Armor(image.word(0x417e81)?.try_into()?)),
@@ -122,15 +142,16 @@ pub(super) fn bind(
     audio: &Audio<'_>,
 ) -> Result<()> {
     let image = source.executable.as_ref();
-    let voice = |id| audio(crate::battle_voices::sound(id)?.context("silent scene voice")?);
-    if (symphonia_constants::FIRST_SPELL_ACTION..300).contains(&id) {
-        spell_style(image, id, rules)?;
-        protection(image, id, rules)?;
+    if !(symphonia_constants::FIRST_SPELL_ACTION..300).contains(&id) {
+        rules.effect_paths = paths::read(image, id, rules.duration)?;
+        return Ok(());
     }
+    let voice = |id| audio(crate::battle_voices::sound(id)?.context("silent scene voice")?);
+    let spell = spell_style(image, id, rules)?;
+    protection(image, id, rules)?;
     if id == 271 {
-        let entry = crate::techniques::spell_handler(image, id)?;
         ensure!(
-            image.word(entry)? == 0x418f60 && image.word(0x41901e)? == 0x419030,
+            spell.init == 0x418f60 && image.word(0x41901e)? == 0x419030,
             "Grand Cross handlers changed"
         );
         image.verify(
@@ -170,18 +191,20 @@ pub(super) fn bind(
             ],
         )?;
     }
-    summons::bind(source, image, id, rules, &voice, audio)?;
-    if id == 296 {
-        rules.spell_recipe = Some(patterns::holy_judgment(
-            source,
-            image,
-            &strike_points(image, id)?,
-            &voice,
-        )?);
-    } else if rules.spell_recipe.is_none()
-        && (symphonia_constants::FIRST_SPELL_ACTION..300).contains(&id)
-    {
-        rules.spell_recipe = patterns::read(image, id, &strike_points(image, id)?, &voice)?;
+    match id {
+        284..=293 => summons::bind(source, spell, rules, &voice, audio)?,
+        296 => {
+            rules.spell_recipe = Some(patterns::holy_judgment(
+                source,
+                spell,
+                &strike_points(image, id)?,
+                &voice,
+            )?)
+        }
+        _ if rules.spell_recipe.is_none() => {
+            rules.spell_recipe = patterns::read(image, spell, &strike_points(image, id)?, &voice)?;
+        }
+        _ => {}
     }
     if id == 222
         && let Some(battle_scene::SpellRecipe::FixedPattern(pattern)) = &mut rules.spell_recipe

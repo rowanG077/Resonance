@@ -1,13 +1,11 @@
 //! Native HUD art in the shared 640 × 480 battle layout.
-use crate::{effect_atlas, output, source::Source, text::Menu, ui_images};
-use anyhow::{Context, Result, ensure};
+use crate::{effect_atlas, prelude::*, ui_images};
 use image::{RgbaImage, imageops};
 use resonance_content::{
     battle_ui::{Art, Captions, document},
     characters::NATIVE_PARTY_NAMES,
     font::{BitmapFont, Glyph, Key},
 };
-use std::{collections::BTreeMap, path::Path};
 
 mod atlas;
 mod layout;
@@ -17,7 +15,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let directory = effect_atlas::Directory::read(&source.executable)?;
     let (mut atlas, portraits) = hud(source, &directory)?;
     let font = font(source, library, &atlas.page(0)?)?;
-    crate::output::resource(library, &Key::from_entry_path(document::FONT)?, &font)?;
+    library.publish(&Key::from_entry_path(document::FONT)?, &font)?;
     let mut art = layout::read(&source.executable, &mut atlas, library)?;
     atlas.commands(library, &mut art.commands)?;
     let portraits = source.package(&portraits)?;
@@ -54,7 +52,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     let directory = effect_atlas::Directory::read(&source.executable)?;
     let (atlas, _) = hud(source, &directory)?;
     let font = font(source, stage, &atlas.page(0)?)?;
-    let art = crate::authoring::read_json(english, document::PATH)?;
+    let art = english.load(document::PATH)?;
     labels(source, stage, art, font)
 }
 
@@ -86,20 +84,18 @@ fn labels(source: &Source, library: &Path, mut art: Art<String>, font: BitmapFon
     let validation = art.clone().with_font(font);
     validation.validate()?;
     validation.validate_required_dialogue(&validation.font)?;
-    output::json(&library.join(document::PATH), &art)
+    library.save(document::PATH, &art)
 }
 
 // Steam pairs the sorted BTLSTR row numbers with a language-specific TXB
 // directory. Each dub uses the same sound key.
 fn voice_subtitles(menu: &Menu<'_>) -> Result<BTreeMap<resonance_content::sound::Key, String>> {
     let directory = menu.directory(0x8e97f0)?;
-    (0..235)
-        .map(|index| {
-            let row = menu.word(0x7eaff0 + index * 4)?;
-            let key = crate::audio_streams::speech_key("btlstr", row.try_into()?)?;
-            Ok((key, menu.caption(directory, index)?))
-        })
-        .collect()
+    read_table(0..235, |index| {
+        let row = menu.word(0x7eaff0 + index * 4)?;
+        let key = crate::audio_streams::speech_key("btlstr", row.try_into()?)?;
+        Ok((key, menu.caption(directory, index)?))
+    })
 }
 
 fn captions(menu: &Menu<'_>) -> Result<Captions> {
@@ -132,12 +128,12 @@ fn captions(menu: &Menu<'_>) -> Result<Captions> {
     let maximum_combo = match result(14)?.as_str() {
         "%s  %4d %s" => [result(12)?, result(13)?],
         "%s%4d" => [result(12)?.trim_end().into(), String::new()],
-        _ => anyhow::bail!("unsupported battle result combo format"),
+        _ => bail!("unsupported battle result combo format"),
     };
     let decimal_separator = match result(20)?.as_str() {
         "%s   +%2d.%d%d" => ".",
         "%s   +%2d,%d%d" => ",",
-        _ => anyhow::bail!("unsupported battle result grade format"),
+        _ => bail!("unsupported battle result grade format"),
     };
     Ok(Captions {
         voice_subtitles: voice_subtitles(menu)?,

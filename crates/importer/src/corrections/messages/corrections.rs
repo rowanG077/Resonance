@@ -1,8 +1,7 @@
 //! Apply editorial changes by message ID after recovering companion tables.
 //! Work on the local UTF-8 source so edits can also name script constants.
 use super::{books, items};
-use crate::source::Language;
-use anyhow::{Context, Result};
+use crate::{prelude::*, source::Language};
 use std::{borrow::Cow, ops::Range};
 
 fn body(text: &str, slot: usize) -> Result<Range<usize>> {

@@ -8,14 +8,14 @@ mod terrain;
 mod wings;
 mod world;
 
-use crate::{output, publication};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::publication;
 use nod::{
     common::PartitionKind,
     read::{DiscOptions, DiscReader, FileReader, PartitionMeta, PartitionOptions, PartitionReader},
 };
 use resonance_content::library::{MANIFEST, Manifest};
-use std::{io::Read, path::Path};
+use std::io::Read;
 
 const MOD: &str = "000001-gamecube-augmentation";
 const MARKER: &str = ".resonance-gamecube";
@@ -90,11 +90,8 @@ impl Disc {
                 "GameCube Augmentation",
                 "Adds GameCube music and visual enhancements.",
             );
-            output::json(&stage.join(MANIFEST), &manifest)?;
-            output::write(
-                &stage.join("README.md"),
-                include_bytes!("augment/README.md"),
-            )?;
+            stage.save(MANIFEST, &manifest)?;
+            stage.save_bytes("README.md", include_bytes!("augment/README.md"))?;
 
             type Pass = fn(&mut Disc, &Path, &Path) -> Result<usize>;
             let passes: [(&str, Pass); 7] = [

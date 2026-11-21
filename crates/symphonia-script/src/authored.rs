@@ -451,6 +451,18 @@ pub struct SourceLocation {
 }
 
 impl SourceLocation {
+    pub fn start(file: impl Into<String>) -> Self {
+        Self {
+            file: file.into(),
+            line: 1,
+            column: 1,
+        }
+    }
+
+    pub fn reject<T>(&self, message: impl Into<String>) -> Result<T, Diagnostic> {
+        Err(self.error(message))
+    }
+
     pub fn error(&self, message: impl Into<String>) -> Diagnostic {
         Diagnostic {
             location: self.clone(),
@@ -706,101 +718,104 @@ pub enum UnaryOp {
     BitNot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
-    AddI32,
-    SubI32,
-    MulI32,
-    DivI32,
-    RemI32,
-    Shl,
-    Shr,
-    BitAnd,
-    BitOr,
-    BitXor,
-    Eq,
-    Ne,
-    EqText,
-    NeText,
-    LtI32,
-    LeI32,
-    GtI32,
-    GeI32,
-    AddF32,
-    SubF32,
-    MulF32,
-    DivF32,
-    RemF32,
-    EqF32,
-    NeF32,
-    LtF32,
-    LeF32,
-    GtF32,
-    GeF32,
+// Keep the source spelling, the two VM opcodes, and evaluation together.
+// Checked script words and widened metadata integers have different limits.
+// Floating-point expressions similarly run at their own precision.
+macro_rules! operators {
+    (math {$($op:tt $word:ident $real:ident $checked:ident;)*}
+     bits {$($bit:tt $integer:ident;)*}
+     equality {$($eq:tt $test:ident $ftest:ident;)*}
+     order {$($ord:tt $cmp:ident $fcmp:ident;)*}) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum BinaryOp {
+            $($word,)* $($integer,)* $($test,)* EqText, NeText, $($cmp,)*
+            $($real,)* $($ftest,)* $($fcmp,)*
+        }
+
+        impl BinaryOp {
+            /// Select the opcode from the authored spelling. Integer-only operators
+            /// are unavailable on ticks, even though both occupy an integer slot.
+            pub fn resolve(symbol: &str, operand: Option<Type>) -> Option<Self> {
+                let (word, real) = match symbol {
+                    $(stringify!($op) => (Self::$word, Self::$real),)*
+                    $(stringify!($eq) => (Self::$test, Self::$ftest),)*
+                    $(stringify!($ord) => (Self::$cmp, Self::$fcmp),)*
+                    $(stringify!($bit) if operand == Some(Type::I32) => return Some(Self::$integer),)*
+                    _ => return None,
+                };
+                Some(if operand == Some(Type::F32) { real } else { word })
+            }
+
+            /// Comparison semantics apply equally to numbers, strings and tags.
+            pub(crate) fn compare<T: PartialOrd>(self, a: T, b: T) -> Option<bool> {
+                match self {
+                    $(Self::$test | Self::$ftest => Some(a $eq b),)*
+                    $(Self::$cmp | Self::$fcmp => Some(a $ord b),)*
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn floating(self) -> bool {
+                matches!(self, $(Self::$real |)* $(Self::$ftest |)* $(Self::$fcmp)|*)
+            }
+
+            pub(crate) fn checked_word(self, a: i32, b: i32) -> Option<i32> {
+                match self {
+                    $(Self::$word => a.$checked(b),)*
+                    $(Self::$integer => Some(a $bit b),)*
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn checked_integer(self, a: i128, b: i128) -> Option<i128> {
+                match self {
+                    $(Self::$word => a.$checked(b),)*
+                    $(Self::$integer => Some(a $bit b),)*
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn float(self, a: f32, b: f32) -> Option<f32> {
+                match self {
+                    $(Self::$real => Some(a $op b),)*
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn double(self, a: f64, b: f64) -> Option<f64> {
+                match self {
+                    $(Self::$word | Self::$real => Some(a $op b),)*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl BinaryOp {
-    /// Select the opcode from the authored spelling. Integer-only operators
-    /// are unavailable on ticks, even though both occupy an integer slot.
-    pub fn resolve(symbol: &str, operand: Option<Type>) -> Option<Self> {
-        let integer = operand == Some(Type::I32);
-        use BinaryOp::*;
-        let (word, real) = match symbol {
-            "+" => (AddI32, AddF32),
-            "-" => (SubI32, SubF32),
-            "*" => (MulI32, MulF32),
-            "/" => (DivI32, DivF32),
-            "%" => (RemI32, RemF32),
-            "==" => (Eq, EqF32),
-            "!=" => (Ne, NeF32),
-            "<" => (LtI32, LtF32),
-            "<=" => (LeI32, LeF32),
-            ">" => (GtI32, GtF32),
-            ">=" => (GeI32, GeF32),
-            "&" if integer => return Some(BitAnd),
-            "|" if integer => return Some(BitOr),
-            "^" if integer => return Some(BitXor),
-            "<<" if integer => return Some(Shl),
-            ">>" if integer => return Some(Shr),
-            _ => return None,
-        };
-        Some(if operand == Some(Type::F32) {
-            real
-        } else {
-            word
-        })
+operators! {
+    math {
+        + AddI32 AddF32 checked_add;
+        - SubI32 SubF32 checked_sub;
+        * MulI32 MulF32 checked_mul;
+        / DivI32 DivF32 checked_div;
+        % RemI32 RemF32 checked_rem;
     }
-
-    /// Comparison semantics apply equally to numbers, strings and tags.
-    pub(crate) fn compare<T: PartialOrd>(self, a: T, b: T) -> Option<bool> {
-        use BinaryOp::*;
-        Some(match self {
-            Eq | EqF32 => a == b,
-            Ne | NeF32 => a != b,
-            LtI32 | LtF32 => a < b,
-            LeI32 | LeF32 => a <= b,
-            GtI32 | GtF32 => a > b,
-            GeI32 | GeF32 => a >= b,
-            _ => return None,
-        })
+    bits {
+        << Shl;
+        >> Shr;
+        & BitAnd;
+        | BitOr;
+        ^ BitXor;
     }
-
-    pub(crate) fn floating(self) -> bool {
-        use BinaryOp::*;
-        matches!(
-            self,
-            AddF32
-                | SubF32
-                | MulF32
-                | DivF32
-                | RemF32
-                | EqF32
-                | NeF32
-                | LtF32
-                | LeF32
-                | GtF32
-                | GeF32
-        )
+    equality {
+        == Eq EqF32;
+        != Ne NeF32;
+    }
+    order {
+        < LtI32 LtF32;
+        <= LeI32 LeF32;
+        > GtI32 GtF32;
+        >= GeI32 GeF32;
     }
 }
 

@@ -35,8 +35,7 @@ impl AttachmentAnimation {
     }
 }
 
-#[symphonia_script::asset(PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(frames), kind, strict, PartialEq)]
 pub enum AttachmentTextureAnimation {
     Scroll {
         #[serde(default, skip_serializing_if = "zero")]
@@ -52,7 +51,6 @@ pub enum AttachmentTextureAnimation {
         rows: u8,
         ticks_per_frame: NonZeroU16,
         /// When omitted, visit every row in order, starting at zero.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         frames: Vec<u8>,
     },
 }
@@ -65,19 +63,17 @@ pub struct Trail {
 }
 
 /// Blade ribbon appearance; history and visibility belong to combat.
-#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(smooth, fixed_variant), omit_none, strict, Copy, PartialEq)]
 pub struct TrailMaterial {
     /// Sample curves densely with continuous UVs. An untextured, two-point
     /// blade uses a soft gradient with a glint at the second endpoint.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub smooth: bool,
     /// Keep the authored color and palette during arte highlights and enchantments.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_variant: bool,
     pub texture: Option<TrailTexture>,
     #[serde(default, skip_serializing_if = "zero")]
     pub palette: u8,
-    #[serde(default = "additive", skip_serializing_if = "is_additive")]
+    #[initial(true)]
     pub additive: bool,
     /// Linear RGB multipliers; 1.0 is full intensity, values above 1.0 brighten.
     pub color: [f32; 3],
@@ -107,12 +103,6 @@ fn origin(value: &[i16; 2]) -> bool {
 }
 fn empty_rectangle(value: &[i16; 4]) -> bool {
     *value == [0; 4]
-}
-fn additive() -> bool {
-    true
-}
-fn is_additive(value: &bool) -> bool {
-    *value
 }
 
 #[cfg(test)]

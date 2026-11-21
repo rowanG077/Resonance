@@ -1,25 +1,19 @@
 //! PHD/PBD banks and streamed effects share named recordings and playback recipes.
-use crate::{audio_streams, pe, source::Source};
-use crate::{authoring::read_json, output};
-use anyhow::{Context, Result, ensure};
+use crate::audio_streams;
+use crate::prelude::*;
 use resonance_audio::effect::{Alternative, Definition, Loop, Wave};
 use resonance_content::{
     field_audio::{FOOTSTEP_EFFECTS, ServiceCue, document::EFFECTS},
-    resources::NativeBindings,
     sound,
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
 use symphonia_constants::EffectId;
 
 pub(crate) fn id(native: u16) -> Result<u16> {
     match native {
         0..=0x43ff => Ok(native + 512),
         0x8000..=0x80ff => Ok(0x7000 + (native & 255)),
-        _ => anyhow::bail!("unsupported native effect ID {native:#x}"),
+        _ => bail!("unsupported native effect ID {native:#x}"),
     }
 }
 
@@ -56,10 +50,7 @@ impl Effects {
             "audio/sounds/effects/streams/{owner}/stream-{index:04}"
         ))?;
         let cue = id(0x8000 | index)?;
-        ensure!(
-            self.mappings.insert(u32::from(cue), key.clone()).is_none(),
-            "duplicate streamed effect"
-        );
+        declare!(self.mappings, u32::from(cue) => key.clone(), "duplicate streamed effect");
         let wave = self.encode(library, &key, bytes, 1., false)?;
         publish(library, &key, wave)
     }
@@ -78,7 +69,7 @@ impl Effects {
         let index = self.files.len();
         let source = output::shared_path(&mut self.files, Sha256::digest(&flac).into(), |_| {
             let path = format!("_packed/audio/effects/take-{index:04}.flac");
-            output::write(&library.join(&path), &flac)?;
+            library.save_bytes(&path, &flac)?;
             Ok(path)
         })?;
         let audio = self
@@ -102,11 +93,7 @@ fn publish(library: &Path, key: &sound::Key, wave: Wave) -> Result<()> {
         && !wave.start_centered
         && wave.alternatives.is_empty()
     {
-        return output::resource(
-            library,
-            key,
-            &sound::Definition::Effect { file: wave.audio },
-        );
+        return library.publish(key, &sound::Definition::Effect { file: wave.audio });
     }
     recipe(library, key, &Definition::Wave(wave))
 }
@@ -122,16 +109,16 @@ fn bank_wave(
     let mut wave = recordings[index].1.clone();
     while let threshold @ 1..=98 = rows[index][5] {
         let row = &rows[index];
-        let remaining = pe::half(row, 10)?;
+        let remaining = half(row, 10)?;
         ensure!(
-            remaining != 0 && pe::half(row, 12)? == 3,
+            remaining != 0 && half(row, 12)? == 3,
             "unsupported random effect link"
         );
-        index = usize::from(pe::half(row, 8)?);
-        let target = rows.get(index).context("effect link outside bank")?;
+        index = usize::from(half(row, 8)?);
+        let target = lookup!(rows[index] => "effect link outside bank")?;
         let next = &recordings[index].1;
         ensure!(
-            pe::half(target, 10)? == remaining - 1
+            half(target, 10)? == remaining - 1
                 && next.gain == wave.gain
                 && next.start_centered == wave.start_centered
                 && next.repeat == wave.repeat,
@@ -147,24 +134,24 @@ fn bank_wave(
 
 fn recipe(library: &Path, key: &sound::Key, definition: &Definition) -> Result<()> {
     let file = format!("{key}/recipe.jsonc");
-    output::json(&library.join(&file), definition)?;
-    output::resource(library, key, &sound::Definition::Effect { file })
+    library.save(&file, definition)?;
+    library.publish(key, &sound::Definition::Effect { file })
 }
 
 /// Shared services select a native recording during import. Aliases reference
 /// the same named resource, including when a battle action uses the same row.
 /// The selector packs the sound bank and row into one value.
-pub(crate) fn selector(image: &pe::Image, at: u32) -> Result<u16> {
+pub(crate) fn selector(image: &PeImage, at: u32) -> Result<u16> {
     let code = image.slice(at, 5)?;
     match code[0] {
         0x6a => Ok(code[1].into()),
-        0x68 | 0xb9..=0xbb | 0xbf => Ok(u16::try_from(pe::word(code, 1)?)?),
+        0x68 | 0xb9..=0xbb | 0xbf => Ok(u16::try_from(word(code, 1)?)?),
         0x33 if code[1] == 0xc0 => Ok(0), // Ship travel uses selector zero.
-        _ => anyhow::bail!("unknown sound selector at {at:#x}"),
+        _ => bail!("unknown sound selector at {at:#x}"),
     }
 }
 
-fn services(image: &pe::Image) -> Result<BTreeMap<u16, u32>> {
+fn services(image: &PeImage) -> Result<BTreeMap<u16, u32>> {
     use ServiceCue::*;
     // Travel uses shared aliases.
     let mut services = BTreeMap::from([
@@ -207,12 +194,7 @@ fn services(image: &pe::Image) -> Result<BTreeMap<u16, u32>> {
         (RingSplash, 0x4a580c),
         (RingShrink, 0x4cc891),
     ] {
-        ensure!(
-            services
-                .insert(selector(image, at)?, service as u32)
-                .is_none(),
-            "duplicate service cue"
-        );
+        declare!(services, selector(image, at)? => service as u32, "duplicate service cue");
     }
     // Each field material selects its own footstep cue.
     // The forest selector lives in the overworld terrain table instead.
@@ -222,10 +204,7 @@ fn services(image: &pe::Image) -> Result<BTreeMap<u16, u32>> {
         } else {
             selector(image, 0x4cfe77 + index as u32 * 7)?
         };
-        ensure!(
-            services.insert(native, cue).is_none(),
-            "duplicate footstep cue"
-        );
+        declare!(services, native => cue, "duplicate footstep cue");
     }
     Ok(services)
 }
@@ -251,7 +230,7 @@ pub(crate) fn bind_unused(
     library: &Path,
     requested: impl IntoIterator<Item = u32>,
 ) -> Result<NativeBindings<sound::Definition>> {
-    let entries: NativeBindings<sound::Definition> = read_json(library, EFFECTS)?;
+    let entries: NativeBindings<sound::Definition> = library.load(EFFECTS)?;
     let missing: BTreeSet<_> = requested
         .into_iter()
         .filter(|&id| entries.find(id).is_none())
@@ -261,7 +240,7 @@ pub(crate) fn bind_unused(
     }
     let image = source.executable.as_ref();
     ensure!(
-        image.slice(0x580943, 10)? == [0x66, 0x39, 0x78, 8, 0x0f, 0x82, 0x98, 0, 0, 0],
+        image.matches(0x580943, &[0x66, 0x39, 0x78, 8, 0x0f, 0x82, 0x98, 0, 0, 0])?,
         "changed effect bank range guard"
     );
     let package = source.sound()?;
@@ -270,8 +249,8 @@ pub(crate) fn bind_unused(
         .map(|(id, key)| (id, key.clone()))
         .collect::<Vec<_>>();
     let file = "audio/sounds/effects/no-sound/recipe.jsonc";
-    output::json(
-        &library.join(file),
+    library.save(
+        file,
         &Definition::Silence(resonance_audio::effect::Silence {
             frames: 1,
             sample_rate: 48_000,
@@ -288,28 +267,25 @@ pub(crate) fn bind_unused(
             let header = package.data(bank, "missing effect bank header")?;
             // The native test is strictly greater than the bank's declared count.
             ensure!(
-                (native & 255) > u32::from(pe::half(header, 8)?),
+                (native & 255) > u32::from(half(header, 8)?),
                 "mapped effect {mapped} is missing a valid native recording"
             );
         }
         let key = sound::Key::new(format!("audio/sounds/effects/unbound-{native:04}"))?;
         let sound = if let Some(recording) = restored_cue(native) {
-            read_json(
-                library,
-                &format!("audio/sounds/effects/{recording}/sound.jsonc"),
-            )?
+            library.load(&format!("audio/sounds/effects/{recording}/sound.jsonc"))?
         } else {
             silent += 1;
             sound::Definition::Effect { file: file.into() }
         };
-        output::resource(library, &key, &sound)?;
+        library.publish(&key, &sound)?;
         mappings.push((mapped, key));
     }
     eprintln!(
         "  Preserved {silent} out-of-bank sound selectors as silent Steam effects (audio/sounds/effects/unbound-*)."
     );
     let mappings = NativeBindings::new(mappings)?;
-    output::json(&library.join(EFFECTS), &mappings)?;
+    library.save(EFFECTS, &mappings)?;
     Ok(mappings)
 }
 
@@ -322,7 +298,7 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
     let full_volume = image.double_as_float(0x8829c0)?;
     ensure!(package.len() == 67, "unexpected effect bank count");
     for bank in 0..package.len() {
-        let name = image.text(image.word(0x8ad5a0 + bank as u32 * 4)?)?;
+        let name = image.pointer(0x8ad5a0 + bank as u32 * 4)?;
         crate::source::validate_name(name)?;
         let owner = name
             .strip_suffix(".PBD")
@@ -332,25 +308,23 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
         let bytes = source.require(name)?;
         let header = package.data(bank, "missing effect header")?;
         ensure!(
-            header.get(..4) == Some(b"PHDp") && pe::half(header, 6)? == bank as u16,
+            header.get(..4) == Some(b"PHDp") && half(header, 6)? == bank as u16,
             "invalid effect bank header"
         );
-        let count = usize::from(pe::half(header, 8)?);
+        let count = usize::from(half(header, 8)?);
         ensure!(count <= 256, "effect bank exceeds ID range");
-        let rows = header
-            .get(16..16 + count * 80)
-            .context("truncated effect rows")?
+        let rows = lookup!(header[16..16 + count * 80] => "truncated effect rows")?
             .as_chunks::<80>()
             .0;
         eprintln!("  Effect bank: {name} ({count} recordings)");
         let mut recordings = Vec::with_capacity(count);
         for (index, row) in rows.iter().enumerate() {
-            ensure!(pe::half(row, 0)? == index as u16, "unordered effect rows");
-            let start = pe::word(row, 60)? as usize;
+            ensure!(half(row, 0)? == index as u16, "unordered effect rows");
+            let start = word(row, 60)? as usize;
             let end = start
-                .checked_add(pe::word(row, 56)? as usize)
+                .checked_add(word(row, 56)? as usize)
                 .context("effect range overflow")?;
-            let bytes = bytes.get(start..end).context("effect exceeds bank")?;
+            let bytes = lookup!(bytes[start..end] => "effect exceeds bank")?;
             let native = (bank as u16) << 8 | index as u16;
             let key = if let Some(service) = services.remove(&native) {
                 let name = EffectId::try_from(u16::try_from(service)?)
@@ -359,10 +333,7 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("cue-{service:04}"));
                 let key = sound::Key::new(format!("audio/sounds/effects/{name}"))?;
-                ensure!(
-                    effects.mappings.insert(service, key.clone()).is_none(),
-                    "service cue collision"
-                );
+                declare!(effects.mappings, service => key.clone(), "service cue collision");
                 key
             } else {
                 sound::Key::new(format!("audio/sounds/effects/{owner}/effect-{index:03}"))?
@@ -371,9 +342,9 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
             // loop points. A linked stereo companion mirrors its owner's
             // flag but does not start a second loop.
             let companion = index > 0
-                && pe::half(&rows[index - 1], 8)? == index as u16
-                && pe::half(&rows[index - 1], 10)? == 1
-                && pe::half(&rows[index - 1], 12)? == 0;
+                && half(&rows[index - 1], 8)? == index as u16
+                && half(&rows[index - 1], 10)? == 1
+                && half(&rows[index - 1], 12)? == 0;
             let bank_loop = row[2] & 1 != 0 && !companion;
             let mut wave = effects
                 .encode(
@@ -386,14 +357,9 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
                 .with_context(|| format!("decode {name}:{index}"))?;
             // Linked heads start with centered pan, even for mono recordings.
             // Companions have no links of their own.
-            wave.start_centered = pe::half(row, 10)? != 0 && matches!(pe::half(row, 12)?, 0 | 2);
-            ensure!(
-                effects
-                    .mappings
-                    .insert(u32::from(id(native)?), key.clone())
-                    .is_none(),
-                "duplicate effect ID"
-            );
+            wave.start_centered = half(row, 10)? != 0 && matches!(half(row, 12)?, 0 | 2);
+            declare!(effects.mappings, u32::from(id(native)?) => key.clone(),
+                "duplicate effect ID");
             recordings.push((key, wave));
         }
         // All forward references can now reuse the bank's original recordings.
@@ -415,7 +381,7 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
     crate::battle_audio::bind_cues(image, &mut mappings)?;
     let bindings = NativeBindings::new(mappings)?;
     crate::audio_settings::menu(library, &bindings)?;
-    output::json(&library.join(EFFECTS), &bindings)
+    library.save(EFFECTS, &bindings)
 }
 
 #[cfg(test)]

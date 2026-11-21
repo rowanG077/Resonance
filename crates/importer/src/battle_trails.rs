@@ -1,12 +1,10 @@
 //! Give identical Steam ribbon materials shared names for mod authors.
-use crate::{authoring, output};
-use anyhow::{Context, Result};
+use crate::prelude::*;
 use resonance_content::battle_model::{
     TrailMaterial,
     document::{TrailDefinition, TrailStyle, trails::MATERIALS},
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,12 +29,12 @@ impl Palette {
             let material = read(sample).with_context(|| format!("trail {name}"))?;
             materials.insert(name, material);
         }
-        output::json(&library.join(MATERIALS), &materials)?;
+        library.save(MATERIALS, &materials)?;
         Ok(Self(materials))
     }
 
     pub fn read(library: &Path) -> Result<Self> {
-        Ok(Self(authoring::read_json(library, MATERIALS)?))
+        Ok(Self(library.load(MATERIALS)?))
     }
 
     /// Steam uses each attachment's own record.

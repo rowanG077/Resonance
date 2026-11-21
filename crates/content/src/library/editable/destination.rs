@@ -98,7 +98,8 @@ fn check_translation(asset: &Asset, layer: &Layer, package: &PackageInventory) -
     } else {
         layer
             .translations
-            .document(&asset.owner)
+            .get(&asset.owner)
+            .map(String::as_str)
             .filter(|path| path.ends_with(".patch") || *path == asset.name)
     };
     if let Some(path) = conflict {

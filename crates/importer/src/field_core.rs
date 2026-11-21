@@ -1,19 +1,16 @@
 //! Native field scripts with localized dialogue and optional collision meshes.
 
-use crate::dol;
+use crate::field_actors;
+use crate::prelude::*;
 use crate::{
-    audio_fields, corrections::messages, field_directory, package::Package, script, script::Script,
-    source::Source,
+    audio_fields,
+    corrections::messages,
+    field_directory,
+    script::{self, Script},
 };
-use crate::{authoring, field_actors, output};
-use anyhow::{Context, Result, ensure};
 use resonance_content::field::{
     CollisionGroup, collision_mesh,
     document::{Collision, Definition, Key},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::FieldId;
 use symphonia_script::{NativeCall, scenario};
@@ -108,7 +105,7 @@ pub(crate) fn cook(
         let definition = if inputs != library {
             // A focused recook retains the field's authored entry task, media
             // selections and scene overrides. Only our collision file can retire.
-            let mut field: Definition = authoring::read_json(inputs, &key.entry_path())?;
+            let mut field: Definition = inputs.entry(key)?;
             field.script = path;
             if collision.is_none() {
                 retired.push(format!("{key}/collision.glb"));
@@ -122,7 +119,7 @@ pub(crate) fn cook(
             );
             base(id, key, collision)
         };
-        output::resource(library, key, &definition)?;
+        library.publish(key, &definition)?;
     }
     Ok((selections_by_field, retired))
 }
@@ -133,23 +130,12 @@ pub(crate) fn optional_section(bytes: &[u8], index: usize) -> Result<Option<&[u8
         count > index && count <= bytes.len().saturating_sub(4) / 4,
         "invalid field section table"
     );
-    let table_end = 4 + count * 4;
-    let (offsets, _) = bytes[4..table_end].as_chunks::<4>();
-    let start = u32::from_be_bytes(offsets[index]) as usize;
-    if start == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        start >= table_end && start < bytes.len(),
-        "invalid field section offset"
-    );
-    let end = offsets
-        .iter()
-        .map(|&offset| u32::from_be_bytes(offset) as usize)
-        .filter(|&at| at > start && at <= bytes.len())
-        .min()
-        .unwrap_or(bytes.len());
-    Ok(Some(&bytes[start..end]))
+    crate::native_archive::battle_member(
+        bytes,
+        4 + index * 4,
+        4..4 + count * 4,
+        "invalid field section offset",
+    )
 }
 
 pub fn field_name(id: usize) -> String {
@@ -163,67 +149,55 @@ pub fn field_name(id: usize) -> String {
 
 /// Field and world meshes may use compact indices. Actor meshes use halfwords.
 pub(crate) fn collision_groups(bytes: &[u8], short_indices: bool) -> Result<Vec<CollisionGroup>> {
-    use crate::le::{half, word};
+    // Record extents are checked once below. Complete vectors are grouped
+    // directly from the packed scalar arrays, without a second offset walk.
+    fn triples<const W: usize, T>(bytes: &[u8], decode: fn([u8; W]) -> T) -> Vec<[T; 3]> {
+        let components = bytes.as_chunks::<W>().0;
+        components
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|row| row.map(decode))
+            .collect()
+    }
     // Actor packages use short triangle indices even when the first header
     // word is nonzero. Field ground/region sections encode that choice there.
     let compact = !short_indices && word(bytes, 0)? != 0;
-    let (header, stride, index_bytes, count) = if compact {
-        (4, 16, 1, word(bytes, 0)? as usize)
+    let (header, stride, count) = if compact {
+        (4, 16, word(bytes, 0)? as usize)
     } else {
-        (8, 20, 2, word(bytes, 4)? as usize)
+        (8, 20, word(bytes, 4)? as usize)
     };
     ensure!(
         count <= bytes.len().saturating_sub(header) / stride,
         "truncated field collision groups"
     );
     let table_end = header + count * stride;
-    let mut groups = Vec::with_capacity(count);
-    for index in 0..count {
-        let at = header + index * stride;
-        let vertex_count = half(bytes, at)? as usize;
-        let triangle_count = half(bytes, at + 2)? as usize;
-        let vertices_at = word(bytes, at + 4)? as usize;
-        let triangles_at = word(bytes, at + 8)? as usize;
-        ensure!(
-            vertices_at >= table_end
-                && vertices_at
-                    .checked_add(vertex_count * 12)
-                    .is_some_and(|end| end <= bytes.len())
-                && triangles_at >= table_end
-                && triangles_at
-                    .checked_add(triangle_count * 3 * index_bytes)
-                    .is_some_and(|end| end <= bytes.len()),
-            "field collision geometry exceeds source"
-        );
-        let vertices = (0..vertex_count)
-            .map(|vertex| {
-                let at = vertices_at + vertex * 12;
-                Ok([
-                    f32::from_bits(word(bytes, at)?),
-                    f32::from_bits(word(bytes, at + 4)?),
-                    f32::from_bits(word(bytes, at + 8)?),
-                ])
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let triangles = (0..triangle_count)
-            .map(|triangle| {
-                let at = triangles_at + triangle * 3 * index_bytes;
-                if compact {
-                    Ok([bytes[at] as u16, bytes[at + 1] as u16, bytes[at + 2] as u16])
-                } else {
-                    Ok([half(bytes, at)?, half(bytes, at + 2)?, half(bytes, at + 4)?])
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+    let geometry = |at: usize, length: usize| {
+        let start = word(bytes, at)? as usize;
+        let error = "field collision geometry exceeds source";
+        ensure!(start >= table_end, error);
+        bytes
+            .get(start..)
+            .and_then(|tail| tail.get(..length))
+            .context(error)
+    };
+    read_rows((header..table_end).step_by(stride), |at| {
+        let vertices = geometry(at + 4, usize::from(half(bytes, at)?) * 12)?;
+        let triangle_count = usize::from(half(bytes, at + 2)?);
+        let triangles = geometry(at + 8, triangle_count * if compact { 3 } else { 6 })?;
         let group = CollisionGroup {
             surface: word(bytes, at + 12)?,
-            vertices,
-            triangles,
+            vertices: triples(vertices, f32::from_le_bytes),
+            triangles: if compact {
+                triples(triangles, |[byte]| u16::from(byte))
+            } else {
+                triples(triangles, u16::from_le_bytes)
+            },
         };
         group.validate()?;
-        groups.push(group);
-    }
-    Ok(groups)
+        Ok(group)
+    })
 }
 
 fn collision_path(owner: &Key, collision: &Collision) -> Option<String> {
@@ -243,7 +217,7 @@ pub fn write_collision(
 ) -> Result<Option<String>> {
     let path = collision_path(owner, collision);
     if let Some(path) = &path {
-        crate::output::write(&library.join(path), &collision_mesh::encode(collision)?)?;
+        library.save_bytes(path, &collision_mesh::encode(collision)?)?;
     }
     Ok(path)
 }

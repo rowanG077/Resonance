@@ -1,23 +1,15 @@
 //! Executable bank selections become named FLAC music, speech and effects.
 mod adx;
-use crate::{audio_effects, awb, battle_voices, pe, source::Source};
-use crate::{authoring, output, parallel};
+use crate::parallel;
+use crate::prelude::*;
+use crate::{audio_effects, awb, battle_voices};
 use adx::Adx;
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     field_audio::{document, speech},
     media::Binding,
-    music,
-    resources::NativeBindings,
-    sound,
+    music, sound,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    ops::Range,
-    path::Path,
-    sync::Mutex,
-};
+use std::{fs, ops::Range, sync::Mutex};
 use symphonia_constants::MusicId;
 
 pub(crate) const RAW: &str = "P12E/Data/TOS_Server/Rawdata/WIN";
@@ -50,10 +42,7 @@ impl Recordings {
     fn insert_take(&mut self, prefix: &str, key: &sound::Key, entry: Binding) -> Result<()> {
         let (bank, member) = recording(key);
         let members = self.0.entry(format!("{prefix}{bank}")).or_default();
-        ensure!(
-            members.insert(member.into(), entry).is_none(),
-            "duplicate recording {key}"
-        );
+        declare!(members, member.into() => entry, "duplicate recording {key}");
         Ok(())
     }
 
@@ -111,35 +100,31 @@ pub(crate) fn cook(
     let image = source.executable.as_ref();
     let mut speech_bases = BTreeMap::new();
     let muted = muted_slots(image)?;
-    let directory = image.slice(0x8adc78, 18 * 12)?;
+    let directory = image.rows::<12>(0x8adc78, 18)?;
     ensure!(
-        directory[17 * 12..] == [0; 12],
+        directory[17] == [0; 12],
         "missing speech directory terminator"
     );
-    for (slot, row) in directory[..17 * 12].as_chunks::<12>().0.iter().enumerate() {
-        let base = pe::word(row, 4)?;
+    for (slot, row) in directory[..17].iter().enumerate() {
+        let base = word(row, 4)?;
         ensure!(base != 0 && base & 0xffff == 0, "invalid speech group");
-        ensure!(
-            speech_bases
-                .insert(u32::from(pe::half(row, 8)?), (base, muted.contains(&slot)))
-                .is_none(),
-            "duplicate speech bank"
-        );
+        declare!(speech_bases, u32::from(half(row, 8)?) => (base, muted.contains(&slot)),
+            "duplicate speech bank");
     }
-    let songs = image.slice(0x8ad188, 115 * 8)?;
+    let songs = image.rows::<8>(0x8ad188, 115)?;
     ensure!(
-        pe::half(songs, 114 * 8)? == 0xffff,
+        half(&songs[114], 0)? == 0xffff,
         "missing music directory terminator"
     );
     let mut music_ids = BTreeSet::new();
-    for row in songs[..114 * 8].as_chunks::<8>().0 {
-        let id = pe::half(row, 0)?;
-        match pe::half(row, 2)? {
+    for row in &songs[..114] {
+        let id = half(row, 0)?;
+        match half(row, 2)? {
             0 => {}
             4 => {
                 music_ids.insert(id);
             }
-            mode => anyhow::bail!("unsupported music mode {mode}"),
+            mode => bail!("unsupported music mode {mode}"),
         }
     }
     let mut voices = SoundBindings::new();
@@ -149,10 +134,10 @@ pub(crate) fn cook(
     let mut effects = audio_effects::Effects::default();
     let mut resources = BTreeSet::new();
     let raw = source.root.join(RAW);
-    for row in image.slice(0x8acf98, 20 * 8)?.as_chunks::<8>().0 {
-        let name = image.text(pe::word(row, 0)?)?;
+    for row in image.rows::<8>(0x8acf98, 20)? {
+        let name = image.text(word(row, 0)?)?;
         crate::source::validate_name(name)?;
-        let resource = pe::word(row, 4)?;
+        let resource = word(row, 4)?;
         ensure!(resources.insert(resource), "duplicate stream bank");
         let owner = name
             .strip_suffix(".AWB")
@@ -255,17 +240,11 @@ pub(crate) fn cook(
             let id = entry.id;
             let key = speech_key(&owner, id)?;
             if let Some(base) = base {
-                ensure!(
-                    voices.insert(base | u32::from(id), key.clone()).is_none(),
-                    "duplicate speech ID"
-                );
+                declare!(voices, base | u32::from(id) => key.clone(), "duplicate speech ID");
             }
             if matches!(resource, 120 | 130) && usize::from(id) >= start {
                 let alias = battle_voices::stream_id(id)?;
-                ensure!(
-                    voices.insert(u32::from(alias), key).is_none(),
-                    "duplicate battle voice ID"
-                );
+                declare!(voices, u32::from(alias) => key, "duplicate battle voice ID");
             }
         }
     }
@@ -274,7 +253,7 @@ pub(crate) fn cook(
     if !music_ids.is_empty() {
         eprintln!("  Music declarations without bank recordings: {music_ids:?}");
     }
-    output::json(&library.join(document::MUSIC), &NativeBindings::new(songs)?)?;
+    library.save(document::MUSIC, &NativeBindings::new(songs)?)?;
     battle_voices::bind_shared_streams(image, &mut voices)?;
     correct_speech(library, &voices, &mut recordings)?;
     recordings.write(library)?;
@@ -293,18 +272,14 @@ fn correct_speech(
 
     // Give each corrected cue its own recording. A mod replacing the
     // borrowed take must not also change a different conversation.
-    let key = |id| {
-        voices
-            .get(&id)
-            .with_context(|| format!("missing speech selector {id}"))
-    };
+    let key = |id| lookup!(voices[&id] => "missing speech selector {id}");
     let mut replace = |prefix: &str, id, bytes: &[u8]| -> Result<()> {
         let target = key(id)?;
         let (bank, member) = recording(target);
         if let Some(clocks) = recordings.0.get_mut(&format!("{prefix}{bank}")) {
             clocks.remove(member);
         }
-        output::write(&library.join(format!("{prefix}media/{target}.flac")), bytes)
+        library.save_bytes(format!("{prefix}media/{target}.flac"), bytes)
     };
     replace(JAPANESE, ossa + 132, &ossa_reply(library)?)?;
     // In Luin only the first English introduction is silent. Sheena's two
@@ -328,8 +303,8 @@ fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
         let key = speech_key("sce-021-030", id)?;
         let bytes = output::read(&library.join(JAPANESE).join(format!("media/{key}.flac")))?;
         if id == 132 {
-            output::write(
-                &library.join("media/audio/sounds/speech/sce-021-030/ossa-trail-raine.flac"),
+            library.save_bytes(
+                "media/audio/sounds/speech/sce-021-030/ossa-trail-raine.flac",
                 &bytes,
             )?;
         }
@@ -365,20 +340,13 @@ fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
 
 /// The native English setting mutes the three skit banks. Preserve their exact
 /// clocks in the existing silence representation. Japanese keeps its recordings.
-fn muted_slots(image: &pe::Image) -> Result<std::ops::RangeInclusive<usize>> {
-    let branch = image.slice(0x5710b9, 30)?;
-    ensure!(
-        branch[..2] == [0x83, 0xc6]
-            && branch[3..6] == [0x66, 0x83, 0xfe]
-            && branch[7..]
-                == [
-                    0x77, 0x24, 0xa1, 0x68, 0x3f, 0xad, 0, 0x80, 0xb8, 0x74, 2, 0, 0, 0, 0x75, 7,
-                    0xb9, 0x40, 0xfc, 0xff, 0xff, 0xeb, 0x35
-                ],
-        "changed skit voice mute branch"
-    );
-    let first = usize::try_from(-i32::from(branch[2] as i8))?;
-    let last = first + usize::from(branch[6]);
+fn muted_slots(image: &PeImage) -> Result<std::ops::RangeInclusive<usize>> {
+    instruction!(image, 0x5710b9, "changed skit voice mute branch";
+        [0x83, 0xc6] => offset: i8, [0x66, 0x83, 0xfe] => span: u8;
+        [0x77, 0x24, 0xa1, 0x68, 0x3f, 0xad, 0, 0x80, 0xb8, 0x74, 2, 0, 0, 0, 0x75, 7,
+         0xb9, 0x40, 0xfc, 0xff, 0xff, 0xeb, 0x35]);
+    let first = usize::try_from(-i32::from(offset))?;
+    let last = first + usize::from(span);
     ensure!(first > 0 && last < 17, "invalid muted speech bank range");
     Ok(first..=last)
 }
@@ -386,13 +354,12 @@ fn muted_slots(image: &pe::Image) -> Result<std::ops::RangeInclusive<usize>> {
 pub(crate) fn music(library: &Path, key: &music::Key, bytes: &[u8]) -> Result<()> {
     let file = authoring::music_recording(key);
     let (flac, _) = wave(bytes, false)?;
-    output::write(&library.join(&file), &flac)?;
-    output::resource(library, key, &music::Definition { file, reverb: None })
+    library.save_bytes(&file, &flac)?;
+    library.publish(key, &music::Definition { file, reverb: None })
 }
 
 fn publish_voice(library: &Path, key: &sound::Key) -> Result<()> {
-    output::resource(
-        library,
+    library.publish(
         key,
         &sound::Definition::Voice {
             source: speech::Source::Wave(name(key)),
@@ -431,7 +398,7 @@ pub(crate) fn voice(
     }
     let path = format!("{prefix}media/{key}.flac");
     let flac = resonance_formats::flac::encode(clock.channels, clock.sample_rate, &pcm, repeat)?;
-    output::write(&library.join(&path), &flac)?;
+    library.save_bytes(&path, &flac)?;
     Ok(None)
 }
 

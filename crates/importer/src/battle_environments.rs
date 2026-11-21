@@ -1,14 +1,10 @@
 //! Steam battle scenery and local effects use the ordinary GC arena documents.
-use crate::output;
 use crate::{
     animation::Animation,
     battle_effects::{self, AtlasBank, Atlases},
     model,
-    package::Package,
-    pe,
-    source::Source,
+    prelude::*,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_effect::document::Artwork,
     battle_stage::{
@@ -16,11 +12,6 @@ use resonance_content::{
         document::{self, Definition, Layer},
     },
     model_preview::PreviewPart,
-    resources::NativeBindings,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::ArenaId;
 
@@ -48,12 +39,9 @@ fn texture_animations(
         let motion = match row[0] {
             1 => TextureMotion::Atlas { frames: row[3] },
             2 => TextureMotion::Scroll {
-                velocity: [
-                    f32::from_bits(pe::word(row, 4)?),
-                    f32::from_bits(pe::word(row, 8)?),
-                ],
+                velocity: [f32::from_bits(word(row, 4)?), f32::from_bits(word(row, 8)?)],
             },
-            kind => anyhow::bail!("unsupported arena texture motion {kind}"),
+            kind => bail!("unsupported arena texture motion {kind}"),
         };
         for &texture in targets {
             animations.push(TextureAnimation {
@@ -89,7 +77,7 @@ fn effects(
     });
     battle_effects::bind_scene_opacity(&mut bank)?;
     let path = format!("{owner}/effects.jsonc");
-    output::json(&library.join(&path), &bank)?;
+    library.save(&path, &bank)?;
     Ok(Some(path))
 }
 
@@ -123,7 +111,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let mut layers_count = 0;
     let mut cooked_count = 0;
     for (id, pointer) in directory.chunks_exact(4).enumerate() {
-        let resource = image.text(pe::word(pointer, 0)?)?;
+        let resource = image.text(word(pointer, 0)?)?;
         ensure!(
             resource == format!("BG_{id:03}.PAC"),
             "Steam arena directory changed"
@@ -197,7 +185,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                         .bind_from(rig, &model.rig, &skeleton)
                         .with_context(|| format!("arena {id} layer {label} motion {name}"))?;
                     let path = format!("{owner}/animations/{label}-0.glb");
-                    output::write(&library.join(&path), &clip.encode(&skeleton)?)?;
+                    library.save_bytes(&path, &clip.encode(&skeleton)?)?;
                     scene.clips.push(output::clip(path, 0, None));
                 }
                 if slot == 0 {
@@ -247,7 +235,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     joint,
                     minimum_alpha: (slot >= 4 && data[0x2d6] != 0).then(|| data[0x2d8 + slot - 4]),
                     animation_rate: if motion.is_some() && section < 5 {
-                        Some(f32::from_bits(pe::word(&data, settings + 0xa0)?))
+                        Some(f32::from_bits(word(&data, settings + 0xa0)?))
                     } else {
                         None
                     },
@@ -260,23 +248,23 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     .is_some_and(|layer| layer.name == "background"),
                 "arena has no background"
             );
-            let number = |at| -> Result<f32> { Ok(f32::from_bits(pe::word(&data, at)?)) };
+            let number = |at| -> Result<f32> { Ok(f32::from_bits(word(&data, at)?)) };
             let vector =
                 |at| -> Result<[f32; 3]> { Ok([number(at)?, number(at + 4)?, number(at + 8)?]) };
             let color = |at| -> Result<[u8; 4]> { Ok(data[at..at + 4].try_into()?) };
-            let recurring = pe::half(&data, 0x2d4)?;
+            let recurring = half(&data, 0x2d4)?;
             let effects = effects(source, library, &package, &atlases, owner.as_str())?;
             ensure!(
                 recurring == 0 || effects.is_some(),
                 "recurring arena has no effect bank"
             );
-            let fog_end = pe::half(&data, 0x302)?;
+            let fog_end = half(&data, 0x302)?;
             let fog = if fog_end == 0 {
                 None
             } else {
                 Some(Fog {
                     color: color(0x2fc)?,
-                    start: f32::from(pe::half(&data, 0x300)?),
+                    start: f32::from(half(&data, 0x300)?),
                     end: f32::from(fog_end),
                 })
             };
@@ -297,7 +285,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 recurring_interval: (recurring != 0).then_some(recurring),
             };
             layers_count += definition.layers.len();
-            output::resource(library, &owner, &definition)?;
+            library.publish(&owner, &definition)?;
             mappings.insert(id as u32, owner);
             cooked_count += 1;
             Ok(())
@@ -307,10 +295,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             failures.push(id);
         }
     }
-    output::json(
-        &library.join(document::MAPPINGS),
-        &NativeBindings::new(mappings)?,
-    )?;
+    library.save(document::MAPPINGS, &NativeBindings::new(mappings)?)?;
     eprintln!(
         "  Battle arenas: {cooked_count} owners, {layers_count} layers; absent source packages: {absent:?}",
     );

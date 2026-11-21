@@ -1,14 +1,9 @@
 //! Lift one executable per owner. Alternate archives supply only message tables.
 use super::{NativeMessages, Script, TextEncoding, control, definitions, message_voices};
-use crate::output;
-use crate::{
-    corrections::{messages as dialogue, scenarios},
-    pe,
-    source::Source,
-};
-use anyhow::{Context, Result, ensure};
+use crate::corrections::{messages as dialogue, scenarios};
+use crate::prelude::*;
 use resonance_content::localization::{self, Language};
-use std::{borrow::Cow, fmt::Write, path::Path};
+use std::{borrow::Cow, fmt::Write};
 use symphonia_constants::MessageControl;
 use symphonia_script::{message, scenario};
 use symphonia_script_compiler::scenario::Context as ScriptContext;
@@ -35,7 +30,7 @@ pub(crate) fn treasure(source: &Source, library: &Path) -> Result<()> {
             "full_item(item: text::Item)" => (0x8d7db0, "%s", "{item}"),
             "received_gald(amount: i32)" => (0x8d7d80, "%d", "{amount}"),
             "full_gald(amount: i32)" => (0x8d7d50, "%d", "{amount}"),
-            _ => anyhow::bail!("unknown treasure message {signature}"),
+            _ => bail!("unknown treasure message {signature}"),
         };
         for (language, table) in &mut tables {
             let id = image.word(image.word(directory + language.slot() * 4)?)?;
@@ -52,7 +47,7 @@ pub(crate) fn treasure(source: &Source, library: &Path) -> Result<()> {
     output::write(&path, shared.as_bytes())?;
     for (language, table) in tables {
         let path = localization::path(language, "scripts/field/treasure.messages");
-        output::write(&library.join(path), table.as_bytes())?;
+        library.save_bytes(path, table.as_bytes())?;
     }
     Ok(())
 }
@@ -127,13 +122,13 @@ pub(crate) fn cook(
                 _ => Cow::Borrowed(text.as_ref()),
             };
             let destination = localization::path(language, &logical);
-            output::write(&library.join(destination), corrected.as_bytes())?;
+            library.save_bytes(destination, corrected.as_bytes())?;
         }
     }
     if let ScriptContext::FieldScene(id) = context {
         scenarios::correct(id, &mut script)?;
     }
-    output::write(&library.join(&path), script.as_bytes())?;
+    library.save_bytes(&path, script.as_bytes())?;
     Ok((path, analyzed))
 }
 
@@ -171,12 +166,12 @@ fn auxiliary(bytes: &[u8]) -> Result<&[u8]> {
     if start == 0 {
         return Ok(&[]);
     }
-    bytes.get(start..).context("invalid auxiliary offset")
+    lookup!(bytes[start..] => "invalid auxiliary offset")
 }
 
 fn native_code(bytes: &[u8]) -> Result<&[u8]> {
-    let start = usize::from(pe::half(bytes, 4)?) * 2;
-    bytes.get(..start).context("invalid Steam auxiliary offset")
+    let start = usize::from(half(bytes, 4)?) * 2;
+    lookup!(bytes[..start] => "invalid Steam auxiliary offset")
 }
 
 fn translation(
@@ -204,7 +199,7 @@ fn translation(
             "df42313c2081bf304de5fc6c50a171cac8bbfcfa3fa2415843859e8e9bcba257",
             "ccb30d08e526485e9ea6633d6bb0903f30cf1b17991c0e17d23d9a0112423df1",
         ),
-        _ => anyhow::bail!("localized scenario has different executable code"),
+        _ => bail!("localized scenario has different executable code"),
     };
     ensure!(
         super::code_digest(base) == known.0 && super::code_digest(code) == known.1,

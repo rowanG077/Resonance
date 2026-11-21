@@ -17,15 +17,12 @@ pub const STANDALONE_MODELS: &str = "bindings/standalone-models.jsonc";
 pub const ANIMATIONS: &str = "bindings/animations.jsonc";
 pub const ANIMATION_BINDINGS: &str = "bindings/animation-targets.jsonc";
 
-#[symphonia_script::asset(strict, Default)]
+#[symphonia_script::asset(sparse, strict, Default)]
 pub struct Actors {
     /// Resolve script-computed IDs at an explicit preparation boundary.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_resources: bool,
     /// Field-owned IDs take precedence over the global standalone catalogue.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub local_resources: BTreeSet<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelBinding>,
     /// Native field selectors deliberately override shared roster routes.
     #[serde(
@@ -33,9 +30,7 @@ pub struct Actors {
         skip_serializing_if = "crate::resources::NativeBindings::is_empty"
     )]
     pub native_models: ModelMappings,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub animations: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_animations: BTreeMap<u32, Vec<AnimationBinding>>,
 }
 
@@ -58,7 +53,7 @@ pub struct Actor {
 
 /// One GLB and gameplay slot can serve several actors and model parts. Keep
 /// genuinely different rigs as separate bindings; never infer sharing from names.
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(pose_chains), strict)]
 pub struct AnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
@@ -68,23 +63,20 @@ pub struct AnimationBinding {
     pub joints: crate::JointMap,
     #[serde(default = "default_slot", skip_serializing_if = "is_default_slot")]
     pub resource_slot: u16,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pose_chains: Vec<String>,
 }
 
 /// Shared bank targets refer to one reusable joint map. Local field motions
 /// keep their joint overrides directly in `AnimationBinding`.
-#[symphonia_script::asset(strict, Default)]
+#[symphonia_script::asset(sparse(rigs, tracks), strict, Default)]
 pub struct SharedBankBindings {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rigs: BTreeMap<String, Vec<AnimationJoint>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tracks: BTreeMap<u32, Vec<AnimationJoint>>,
     pub joint_maps: BTreeMap<String, crate::JointMap>,
     pub banks: BTreeMap<u32, Vec<SharedAnimationBinding>>,
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(pose_chains), omit_none, strict)]
 pub struct SharedAnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
@@ -93,7 +85,6 @@ pub struct SharedAnimationBinding {
     pub joint_map: Option<String>,
     #[serde(default = "default_slot", skip_serializing_if = "is_default_slot")]
     pub resource_slot: u16,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pose_chains: Vec<String>,
 }
 
@@ -116,6 +107,28 @@ pub enum ResourceSelection {
         resource: u32,
         path: String,
     },
+}
+
+impl ScenePart {
+    // Replace an existing slot in place. Explicit slots precede inherited
+    // defaults within this bank and preserve declaration order.
+    fn assign_clip(&mut self, clip: SceneClip, before: impl Fn(u16) -> bool) {
+        let bank = clip.animation_resource;
+        if let Some(old) = self
+            .clips
+            .iter_mut()
+            .find(|c| c.animation_resource == bank && c.resource_slot == clip.resource_slot)
+        {
+            *old = clip;
+        } else {
+            let at = self
+                .clips
+                .iter()
+                .position(|c| c.animation_resource == bank && before(c.resource_slot))
+                .unwrap_or(self.clips.len());
+            self.clips.insert(at, clip);
+        }
+    }
 }
 
 impl Actors {
@@ -143,11 +156,9 @@ impl Actors {
                 binding: Some(resource),
             });
         }
-        if namespace.contains_key(ANIMATIONS)
-            && namespace
-                .document::<AnimationMappings>(ANIMATIONS)?
-                .0
-                .contains_key(&resource)
+        if namespace
+            .optional_document::<AnimationMappings>(ANIMATIONS)?
+            .is_some_and(|m| m.0.contains_key(&resource))
         {
             return Ok(ResourceSelection::NativeAnimation(resource));
         }
@@ -157,15 +168,11 @@ impl Actors {
         } else {
             MODELS
         };
-        let model =
-            routes
-                .get(&resource)
-                .filter(|_| !standalone)
-                .or(if namespace.contains_key(path) {
-                    namespace.document::<ModelMappings>(path)?.find(resource)
-                } else {
-                    None
-                });
+        let declared = namespace.optional_document::<ModelMappings>(path)?;
+        let model = routes
+            .get(&resource)
+            .filter(|_| !standalone)
+            .or_else(|| declared?.find(resource));
         if let Some(model) = model {
             return Ok(ResourceSelection::Model {
                 model: model.clone(),
@@ -198,68 +205,49 @@ impl Actors {
             assets.camera_tracks.insert(*resource, camera);
             return Ok(Vec::new());
         }
-        let animations = if namespace.contains_key(ANIMATIONS) {
-            Some(namespace.document::<AnimationMappings>(ANIMATIONS)?)
-        } else {
-            None
-        };
-        let animation = match selection {
-            ResourceSelection::NativeAnimation(id) => Some(*id),
-            _ => None,
-        };
-        let mut banks = assets
-            .actors
-            .iter()
-            .flat_map(|actor| &actor.parts)
-            .flat_map(|part| &part.clips)
-            .filter_map(|clip| clip.animation_resource)
-            .filter(|id| animations.is_some_and(|mappings| mappings.0.contains_key(id)))
-            .collect::<BTreeSet<_>>();
-        if let Some(id) = animation {
-            banks = [id].into();
-        }
-        let selected = Self {
-            models: match selection {
-                ResourceSelection::Model { model, .. } => vec![ModelBinding::Shared(model.clone())],
-                _ => Vec::new(),
-            },
-            animations: banks
-                .into_iter()
-                .map(|id| {
-                    animations
-                        .context("missing native animation declarations")?
-                        .target(id)
-                        .map(str::to_owned)
-                })
-                .collect::<Result<_>>()?,
-            ..Default::default()
-        };
+        let animations = namespace.optional_document::<AnimationMappings>(ANIMATIONS)?;
         use crate::media::Reader as _;
         let mut read = snapshot.reader(cancelled);
-        let (mut actors, routes) = if animation.is_some() {
-            let mut actors = assets.actors.clone();
-            Self::bind_animations(
-                selected.animations,
-                selected.local_animations,
-                &mut actors,
-                &namespace,
-                &mut read,
-            )?;
-            (actors, BTreeMap::new())
-        } else {
-            let (actors, mut routes) = selected.assemble(&namespace, &mut read, None)?;
-            routes.retain(|id, _| !assets.model_bindings.contains_key(id));
-            if let ResourceSelection::Model {
-                model,
-                binding: Some(id),
-            } = selection
-            {
-                routes.insert(
-                    *id,
-                    u32::try_from(namespace.catalogue::<Model>()?.resolve(model)?)?,
-                );
+        let (mut actors, routes, animation) = match selection {
+            ResourceSelection::NativeCamera { .. } => unreachable!(),
+            ResourceSelection::NativeAnimation(id) => {
+                let name = animations
+                    .context("missing native animation declarations")?
+                    .target(*id)?;
+                let mut actors = assets.actors.clone();
+                Self::bind_animations(
+                    [name.to_owned()].into(),
+                    BTreeMap::new(),
+                    &mut actors,
+                    &namespace,
+                    &mut read,
+                )?;
+                (actors, BTreeMap::new(), Some(*id))
             }
-            (actors, routes)
+            ResourceSelection::Model { model, binding } => {
+                let animations = assets
+                    .actors
+                    .iter()
+                    .flat_map(|actor| &actor.parts)
+                    .flat_map(|part| &part.clips)
+                    .filter_map(|clip| animations?.0.get(&clip.animation_resource?))
+                    .map(|bank| bank.name().to_owned())
+                    .collect();
+                let selected = Self {
+                    models: vec![ModelBinding::Shared(model.clone())],
+                    animations,
+                    ..Default::default()
+                };
+                let (actors, mut routes) = selected.assemble(&namespace, &mut read, None)?;
+                routes.retain(|id, _| !assets.model_bindings.contains_key(id));
+                if let Some(id) = binding {
+                    routes.insert(
+                        *id,
+                        u32::try_from(namespace.catalogue::<Model>()?.resolve(model)?)?,
+                    );
+                }
+                (actors, routes, None)
+            }
         };
         super::prepare_clips(
             actors.iter_mut().flat_map(|actor| &mut actor.parts),
@@ -471,28 +459,8 @@ impl Actors {
                             animation_resource: Some(resource),
                             pose_chains: binding.pose_chains.clone(),
                         };
-                        let clips = &mut actors[index].parts[usize::from(*part)].clips;
-                        if let Some(previous) = clips.iter_mut().find(|previous| {
-                            previous.animation_resource == Some(resource)
-                                && previous.resource_slot == binding.resource_slot
-                        }) {
-                            *previous = clip;
-                        } else {
-                            // Explicit bindings precede inherited defaults in
-                            // this bank, preserving their own declaration order.
-                            let at = clips
-                                .iter()
-                                .position(|existing| {
-                                    existing.animation_resource == Some(resource)
-                                        && !targets.contains(&(
-                                            actor,
-                                            *part,
-                                            existing.resource_slot,
-                                        ))
-                                })
-                                .unwrap_or(clips.len());
-                            clips.insert(at, clip);
-                        }
+                        actors[index].parts[usize::from(*part)]
+                            .assign_clip(clip, |slot| !targets.contains(&(actor, *part, slot)));
                     }
                 }
             }

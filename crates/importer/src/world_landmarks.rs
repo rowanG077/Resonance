@@ -1,12 +1,9 @@
 //! Travel locations are the single shared source for maps, shops and guideposts.
-use crate::authoring;
+use crate::prelude::*;
 use crate::{
-    output, pe,
-    source::Source,
     text,
     world::{double, float},
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     menu_data::world_map::{Shop, ShopKey},
     overworld::{
@@ -14,9 +11,9 @@ use resonance_content::{
         Marker, Mount, ShipCameraClearance, ShopVariant, World, document,
         landmarks::{self, AirborneContact, LocationEvent},
     },
-    resources::{Catalogue, NativeBindings},
+    resources::Catalogue,
 };
-use std::{collections::BTreeMap, num::NonZeroU16, path::Path};
+use std::num::NonZeroU16;
 
 const LOCATIONS: [(u32, usize); 2] = [(0x8b7700, 100), (0x8b7ed0, 83)];
 
@@ -31,15 +28,15 @@ fn labels() -> Result<BTreeMap<u16, String>> {
 
 /// Resource names use the English directory regardless of the selected language.
 /// The displayed names and guideposts still come from the localized tables.
-pub(crate) fn bindings(image: &pe::Image, bank: &text::Bank) -> Result<NativeBindings<Landmark>> {
+pub(crate) fn bindings(image: &PeImage, bank: &text::Bank) -> Result<NativeBindings<Landmark>> {
     let labels = labels()?;
     let names = image.word(0x8b9500)?;
     let mut keys = BTreeMap::new();
     for (world, (address, count)) in LOCATIONS.into_iter().enumerate() {
         let mut used = BTreeMap::new();
         for (index, row) in image
-            .slice(address, count * 20)?
-            .chunks_exact(20)
+            .rows::<20>(address, count)?
+            .iter()
             .enumerate()
             .skip(1)
             .take(count - 2)
@@ -48,7 +45,7 @@ pub(crate) fn bindings(image: &pe::Image, bank: &text::Bank) -> Result<NativeBin
             let name = if let Some(name) = labels.get(&id) {
                 name.clone()
             } else {
-                let at = names + pe::word(row, 16)? * 4;
+                let at = names + word(row, 16)? * 4;
                 bank.menu(image.word(at)?, encoding_rs::WINDOWS_1252)?
             };
             let name = resonance_content::menu_data::document::unique_name(&name, &used);
@@ -69,18 +66,16 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let keys = bindings(image, bank)?;
     let landmarks = read(image, bank, source, library, &keys)?;
     for location in landmarks.worlds.into_iter().flatten() {
-        crate::output::resource(library, &location.key, &location.definition)?;
+        library.publish(&location.key, &location.definition)?;
     }
-    output::json(&library.join(document::LOCATIONS), &keys)
+    library.save(document::LOCATIONS, &keys)
 }
 
 type Locations = BTreeMap<u16, Landmark>;
 fn landmark(landmarks: &mut Locations, id: u16) -> Result<&mut Landmark> {
-    landmarks
-        .get_mut(&id)
-        .with_context(|| format!("missing landmark {id}"))
+    lookup!(mut landmarks[&id] => "missing landmark {id}")
 }
-fn shop_list(image: &pe::Image, at: u32, shops: &NativeBindings<Shop>) -> Result<Vec<ShopKey>> {
+fn shop_list(image: &PeImage, at: u32, shops: &NativeBindings<Shop>) -> Result<Vec<ShopKey>> {
     if at == 0 {
         return Ok(Vec::new());
     }
@@ -103,14 +98,14 @@ fn shop_list(image: &pe::Image, at: u32, shops: &NativeBindings<Shop>) -> Result
 }
 
 fn read(
-    image: &pe::Image,
+    image: &PeImage,
     bank: &text::Bank,
     source: &Source,
     library: &Path,
     keys: &NativeBindings<Landmark>,
 ) -> Result<Landmarks> {
     let labels = labels()?;
-    let shops = authoring::read_json(library, "bindings/shops.jsonc")?;
+    let shops = library.load("bindings/shops.jsonc")?;
     let slot = source.language.slot();
     let caption = |directory, index| {
         bank.menu(
@@ -121,13 +116,13 @@ fn read(
     let names = image.word(0x8b94fc + slot * 4)?;
     let mut landmarks = Locations::new();
     for (world, (address, count)) in LOCATIONS.into_iter().enumerate() {
-        let rows = image.slice(address, count * 20)?;
+        let rows = image.rows::<20>(address, count)?;
         ensure!(
-            pe::word(rows, (count - 1) * 20)? == u32::MAX,
+            word(&rows[count - 1], 0)? == u32::MAX,
             "missing Steam landmark terminator"
         );
-        for (index, row) in rows.chunks_exact(20).enumerate().skip(1).take(count - 2) {
-            let name_id = pe::word(row, 16)?;
+        for (index, row) in rows.iter().enumerate().skip(1).take(count - 2) {
+            let name_id = word(row, 16)?;
             let mut name = caption(names, name_id)?;
             // Several unlisted locations have blank Western translations.
             // Retain their shipped English name in the shared landmark entry.
@@ -139,7 +134,7 @@ fn read(
                 "Steam landmark {} has no name",
                 world * 256 + index
             );
-            let height = f32::from_bits(pe::word(row, 8)?);
+            let height = f32::from_bits(word(row, 8)?);
             let id = (world * 256 + index) as u16;
             landmarks.insert(
                 id,
@@ -168,26 +163,23 @@ fn read(
                             )
                         })
                         .transpose()?,
-                    position: [
-                        pe::word(row, 0)? as i32 as f32,
-                        pe::word(row, 4)? as i32 as f32,
-                    ],
+                    position: [word(row, 0)? as i32 as f32, word(row, 4)? as i32 as f32],
                     height: (height != 0.).then_some(if height == 0.01 { 0. } else { height }),
-                    radius: f32::from(pe::half(row, 12)?),
+                    radius: f32::from(half(row, 12)?),
                     // Bit 0 controls menu visibility. The remaining bits
                     // select the interaction on contact.
                     interaction: match row[14] >> 1 {
                         0 => Interaction::Disabled,
                         1 => Interaction::Active,
                         2 => Interaction::Blocked,
-                        other => anyhow::bail!("unsupported Steam landmark interaction {other}"),
+                        other => bail!("unsupported Steam landmark interaction {other}"),
                     },
                     marker: match row[15] {
                         0 => Marker::None,
                         id @ 1..=17 => Marker::Model(crate::world::marker_key(world, id)?),
                         0xfe => Marker::FieldPoint,
                         0xff => Marker::Unmodeled,
-                        other => anyhow::bail!("unsupported Steam landmark marker {other}"),
+                        other => bail!("unsupported Steam landmark marker {other}"),
                     },
                     map_listed: row[14] & 1 != 0,
                     visit_alias: matches!(id, 43 | 44)
@@ -263,15 +255,12 @@ fn read(
         height: double(image, 0x883310)?,
     });
     let names = image.word(0x8df978 + slot * 4)?;
-    let rows = image.slice(0x8dfa00, 13 * 12)?;
-    ensure!(
-        rows[12 * 12..] == [0; 12],
-        "missing Steam guidepost terminator"
-    );
-    for row in rows[..12 * 12].chunks_exact(12) {
-        let flags = [pe::half(row, 6)?, pe::half(row, 8)?, pe::half(row, 10)?];
+    let rows = image.rows::<12>(0x8dfa00, 13)?;
+    ensure!(rows[12] == [0; 12], "missing Steam guidepost terminator");
+    for row in &rows[..12] {
+        let flags = [half(row, 6)?, half(row, 8)?, half(row, 10)?];
         let post = Guidepost {
-            name: caption(names, pe::word(row, 0)?)?,
+            name: caption(names, word(row, 0)?)?,
             discovery_flag: NonZeroU16::new(flags[0])
                 .context("missing guidepost discovery flag")?,
             unlock_flags: flags[1..]
@@ -281,39 +270,33 @@ fn read(
         };
         post.validate()?;
         ensure!(
-            landmark(&mut landmarks, pe::half(row, 4)?)?
+            landmark(&mut landmarks, half(row, 4)?)?
                 .guidepost
                 .replace(post)
                 .is_none(),
             "duplicate guidepost"
         );
     }
-    let catalogue = Catalogue::new(
-        landmarks
-            .into_iter()
-            .map(|(id, landmark)| Ok((keys.target(u32::from(id))?.clone(), landmark)))
-            .collect::<Result<Vec<_>>>()?,
-    )?;
+    let catalogue = Catalogue::new(read_rows(landmarks, |(id, landmark)| {
+        Ok((keys.target(u32::from(id))?.clone(), landmark))
+    })?)?;
     Landmarks::from_catalogue(&catalogue)
 }
 
-fn pairs(image: &pe::Image, address: u32) -> Result<BTreeMap<u16, u16>> {
+fn pairs(image: &PeImage, address: u32) -> Result<BTreeMap<u16, u16>> {
     let mut pairs = BTreeMap::new();
     for index in 0..64 {
         let row = image.slice(address + index * 4, 4)?;
-        let location = pe::half(row, 0)?;
+        let location = half(row, 0)?;
         if location == 0 {
             return Ok(pairs);
         }
-        ensure!(
-            pairs.insert(location, pe::half(row, 2)?).is_none(),
-            "duplicate Steam landmark handler"
-        );
+        declare!(pairs, location => half(row, 2)?, "duplicate Steam landmark handler");
     }
-    anyhow::bail!("unterminated Steam landmark handlers")
+    bail!("unterminated Steam landmark handlers")
 }
 
-fn entries(image: &pe::Image, landmarks: &mut Locations) -> Result<()> {
+fn entries(image: &PeImage, landmarks: &mut Locations) -> Result<()> {
     // Field returns use the same normalized map and heading units
     // as ordinary transfers for fixed coordinates and saved angles.
     let immediate = |at| -> Result<f32> { Ok(image.word(at)? as f32) };

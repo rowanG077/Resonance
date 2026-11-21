@@ -1,13 +1,15 @@
 //! Stored spell media. Scene rules, cut-ins and combat actions stay with Steam.
 
-use crate::battle_effect_media::{self, AtlasEntry, store};
-use crate::{character_models, dol, output, world_gpl, world_motion, world_texture};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    battle_effect_media::{self, AtlasEntry, store},
+    character_models,
+    prelude::*,
+    world_gpl, world_motion, world_texture,
+};
 use resonance_content::{
     battle_effect::{EffectImage, EffectTexture},
     battle_model::document::Model,
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
     ensure!(package.len() >= 0x114, "truncated executable word");
@@ -26,9 +28,7 @@ pub(crate) fn model(
 ) -> Result<Model> {
     let body = member(package, 12 + slot * 4)?.context("missing effect model")?;
     let outline = member(package, 0x34 + slot * 4)?;
-    let motions = (0..4)
-        .map(|index| member(package, 0x5c + slot * 16 + index * 4))
-        .collect::<Result<Vec<_>>>()?;
+    let motions = read_rows(0..4, |index| member(package, 0x5c + slot * 16 + index * 4))?;
     let mut layers = Vec::new();
     for (layer, source) in std::iter::once(body).chain(outline).enumerate() {
         let (source, owns_palette) = world_gpl::layered_model(body, source)?;

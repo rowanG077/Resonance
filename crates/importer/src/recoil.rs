@@ -1,14 +1,9 @@
 //! Steam hit impulses and automatic guard preferences.
-use crate::{
-    pe::{self, Image},
-    source::Source,
-};
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     battle_recoil::{self, GuardRecovery, Table},
     battle_rules::Recoil,
 };
-use std::path::Path;
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     let image = source.executable.as_ref();
@@ -21,13 +16,10 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     };
     let table = Table {
         impulses: image
-            .slice(0x918f98, 19 * 8)?
-            .chunks_exact(8)
+            .rows::<8>(0x918f98, 19)?
+            .iter()
             .map(|row| {
-                let value = [
-                    f32::from_bits(pe::word(row, 0)?),
-                    f32::from_bits(pe::word(row, 4)?),
-                ];
+                let value = [f32::from_bits(word(row, 0)?), f32::from_bits(word(row, 4)?)];
                 ensure!(
                     value.iter().all(|v| v.is_finite()),
                     "invalid Steam recoil impulse"
@@ -44,13 +36,13 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
             .map(|id| (id as u8, guard_recovery.bonus(strategy[19 + id])))
             .collect(),
     };
-    crate::output::json(
-        &output.join(battle_recoil::PATH),
+    output.save(
+        battle_recoil::PATH,
         &Recoil::from_table(table, &mut |id| crate::characters::source_key(id.into()))?,
     )
 }
 
-pub(crate) fn guard_recovery(image: &Image) -> Result<GuardRecovery> {
+pub(crate) fn guard_recovery(image: &PeImage) -> Result<GuardRecovery> {
     // Subtract one from the position, clamp the index and multiply
     // by five. Position zero wraps to the maximum index, and the
     // hold-position row gets an additional bonus.
@@ -72,21 +64,15 @@ pub(crate) fn guard_recovery(image: &Image) -> Result<GuardRecovery> {
     })
 }
 
-pub(crate) fn strategy_defaults(image: &Image) -> Result<Vec<u8>> {
+pub(crate) fn strategy_defaults(image: &PeImage) -> Result<Vec<u8>> {
     let mut strategy = Vec::new();
     for index in 0..7u32 {
-        let instruction = image.slice(0x44446c + index * 7, 7)?;
-        ensure!(
-            instruction[..3] == [0xc7, 0x45, 0xdc + index as u8 * 4],
-            "Steam strategy initializer changed"
-        );
-        strategy.extend_from_slice(&instruction[3..]);
+        instruction!(image, 0x44446c + index * 7, "Steam strategy initializer changed";
+            [0xc7, 0x45, 0xdc + index as u8 * 4] => values: u32);
+        strategy.extend(values.to_le_bytes());
     }
-    let tail = image.slice(0x44449d, 6)?;
-    ensure!(
-        tail[..4] == [0x66, 0xc7, 0x45, 0xf8],
-        "Steam strategy initializer tail changed"
-    );
-    strategy.extend_from_slice(&tail[4..]);
+    instruction!(image, 0x44449d, "Steam strategy initializer tail changed";
+        [0x66, 0xc7, 0x45, 0xf8] => tail: u16);
+    strategy.extend(tail.to_le_bytes());
     Ok(strategy)
 }

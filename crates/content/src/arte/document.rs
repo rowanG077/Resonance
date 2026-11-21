@@ -235,13 +235,12 @@ pub(crate) fn require_periodic_spell(library: &Library, key: &Key) -> Result<()>
     Ok(())
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(menu), omit_none, strict)]
 pub struct Entry {
     pub action: crate::action::Key,
     /// Artwork shared by party and enemy timelines for this arte.
     pub skill: Option<crate::battle_scene::document::Key>,
     pub rules: Definition,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub menu: Menu,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text: Value,

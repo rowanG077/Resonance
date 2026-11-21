@@ -8,13 +8,10 @@ pub const MUSIC: &str = "bindings/music.jsonc";
 pub const EFFECTS: &str = "bindings/sounds.jsonc";
 pub const SPEECH: &str = "bindings/voices.jsonc";
 
-#[symphonia_script::asset(strict, Default)]
+#[symphonia_script::asset(sparse, strict, Default)]
 pub struct Definition {
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub music: BTreeSet<music::Key>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub effects: BTreeSet<sound::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speech: Vec<Speech>,
     #[serde(
         default,
@@ -54,15 +51,26 @@ pub struct Bindings {
 impl Bindings {
     pub fn capture(snapshot: &mut Snapshot) -> Result<Self> {
         Ok(Self {
-            music: snapshot
-                .document::<NativeBindings<music::Definition>>(MUSIC)?
-                .clone(),
-            sounds: snapshot
-                .document::<NativeBindings<sound::Definition>>(EFFECTS)?
-                .clone(),
-            voices: snapshot
-                .document::<NativeBindings<sound::Definition>>(SPEECH)?
-                .clone(),
+            music: snapshot.capture_document(MUSIC)?,
+            sounds: snapshot.capture_document(EFFECTS)?,
+            voices: snapshot.capture_document(SPEECH)?,
+        })
+    }
+    /// Resolve common music first. Each scene still selects its own sound
+    /// roles and may override speech clocks independently.
+    pub(crate) fn with_music(
+        self,
+        snapshot: &mut Snapshot,
+        music: &BTreeSet<music::Key>,
+    ) -> Result<Resolved> {
+        let music = music
+            .iter()
+            .map(|key| Ok((key.clone(), snapshot.capture_resource(key)?)))
+            .collect::<Result<_>>()?;
+        Ok(Resolved {
+            bindings: self,
+            music,
+            sounds: BTreeMap::new(),
         })
     }
 }
@@ -114,15 +122,7 @@ impl Definition {
         mix.environment(reverbs)
     }
     pub fn resolve(&self, snapshot: &mut Snapshot) -> Result<Resolved> {
-        let mut resolved = Resolved {
-            bindings: Bindings::capture(snapshot)?,
-            ..Resolved::default()
-        };
-        for key in &self.music {
-            resolved
-                .music
-                .insert(key.clone(), snapshot.capture_resource(key)?);
-        }
+        let mut resolved = Bindings::capture(snapshot)?.with_music(snapshot, &self.music)?;
         for key in &self.effects {
             let definition: sound::Definition = snapshot.capture_resource(key)?;
             definition.require(sound::Role::Effect)?;

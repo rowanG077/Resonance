@@ -8,11 +8,9 @@ pub struct FlightZone {
     pub height: f32,
 }
 
-#[symphonia_script::asset(strict, Default, PartialEq)]
+#[symphonia_script::asset(sparse, strict, Default, PartialEq)]
 pub struct FlightZones {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sylvarant: Vec<FlightZone>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tethe_alla: Vec<FlightZone>,
 }
 impl FlightZones {

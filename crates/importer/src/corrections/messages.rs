@@ -1,13 +1,10 @@
 //! Recover field dialogue from the companion Steam message tables.
 use crate::{
+    prelude::*,
     script::{self, NativeMessages, control},
-    source::{Language, Source},
+    source::Language,
 };
-use anyhow::{Context, Result, ensure};
-use std::{
-    borrow::Cow::{self, Borrowed, Owned},
-    collections::BTreeSet,
-};
+use std::borrow::Cow::{self, Borrowed, Owned};
 use symphonia_constants::{CharacterId, MessageControl};
 
 mod books;
@@ -51,26 +48,31 @@ fn glyph(id: usize) -> [u8; 7] {
 
 // Replace only whole highlighted button names. Leave place names, vehicles
 // and movement labels for the ordinary dialogue pass.
-fn button_labels(mut body: &[u8], ids: &[Option<usize>]) -> Result<Vec<u8>> {
+fn button_labels(mut body: &[u8], labels: &[(usize, usize)]) -> Result<Vec<u8>> {
     let reset = control(MessageControl::Color, 0);
     let mut result = Vec::new();
-    for &id in ids {
-        let start = body
-            .iter()
-            .position(|&b| b == MessageControl::Color.raw())
-            .context("missing button label")?;
-        let end = body
-            .windows(reset.len())
-            .position(|w| w == reset)
-            .context("missing button label reset")?;
-        ensure!(start < end, "empty button label");
-        if let Some(id) = id {
-            result.extend_from_slice(&body[..start]);
-            result.extend(glyph(id));
-        } else {
-            result.extend_from_slice(&body[..end + reset.len()]);
+    let mut next = 0;
+    for &(slot, glyph_id) in labels {
+        // Slots count every highlight, including those that remain ordinary text.
+        while next <= slot {
+            let start = body
+                .iter()
+                .position(|&b| b == MessageControl::Color.raw())
+                .context("missing button label")?;
+            let end = body
+                .windows(reset.len())
+                .position(|w| w == reset)
+                .context("missing button label reset")?;
+            ensure!(start < end, "empty button label");
+            if next == slot {
+                result.extend_from_slice(&body[..start]);
+                result.extend(glyph(glyph_id));
+            } else {
+                result.extend_from_slice(&body[..end + reset.len()]);
+            }
+            body = &body[end + reset.len()..];
+            next += 1;
         }
-        body = &body[end + reset.len()..];
     }
     result.extend_from_slice(body);
     Ok(result)
@@ -211,6 +213,7 @@ pub(crate) fn scenario(
                 .to_vec())
         };
         let old = original[slot];
+        let buttons = |labels: &[(usize, usize)]| button_labels(body, labels).map(Owned);
         let edited = match (id, slot, source.language) {
             // Sheena's reply was replaced with Zelos's line 78.
             (25, 68, _) => Borrowed(old),
@@ -251,7 +254,7 @@ pub(crate) fn scenario(
             // The exam win and loss both announce the tie score in the update.
             (68 | 69 | 72 | 73, 221 | 245, English | French) => Borrowed(old),
             (77, 161, German | Italian | Spanish) => {
-                Owned(button_labels(body, &[6, 16, 6, 14, 6, 18].map(Some))?)
+                buttons(&[(0, 6), (1, 16), (2, 6), (3, 14), (4, 6), (5, 18)])?
             }
             // These EC lessons retain stray lead bytes from the old arrow
             // symbols. Replace them with native message padding.
@@ -260,19 +263,7 @@ pub(crate) fn scenario(
                     .map(|&b| if b == 0x81 { 0x1f } else { b })
                     .collect(),
             ),
-            (78, 146, _) => Owned(button_labels(
-                body,
-                &[
-                    None,
-                    None,
-                    None,
-                    Some(6),
-                    Some(24),
-                    Some(14),
-                    Some(16),
-                    Some(8),
-                ],
-            )?),
+            (78, 146, _) => buttons(&[(3, 6), (4, 24), (5, 14), (6, 16), (7, 8)])?,
             // Restore the Long-range Mode prompt and the missing pages on
             // discoveries, exploration and the button that toggles the mode.
             (81, 38 | 40, _) => Borrowed(old),
@@ -285,9 +276,7 @@ pub(crate) fn scenario(
             // The climb tutorial calls the action button “Aktionstaste” in
             // the companion and names a fixed A button in the update.
             (193, 119, German) => Borrowed(old),
-            (218, 66, language) if language != English => {
-                Owned(button_labels(body, &[2, 10].map(Some))?)
-            }
+            (218, 66, language) if language != English => buttons(&[(0, 2), (1, 10)])?,
             // Messages 68 and 70 open together. The original omits the
             // duplicate cue on 68 and lets 70 play the combined reply.
             (221, 68, _) => Borrowed(old),
@@ -306,31 +295,15 @@ pub(crate) fn scenario(
             // The translated EX lesson and later dialogue are shifted by
             // one message. Keep the updated button instructions. Both
             // versions repeat an earlier line in place of voice 194.
-            (238, 310, _) => Owned(button_labels(current.lines[308], &[6, 6].map(Some))?),
+            (238, 310, _) => Owned(button_labels(current.lines[308], &[(0, 6), (1, 6)])?),
             (238, 593, language) if language != English => Owned(alternate(English)?),
             (238, 302..=614, language) if language != English => Borrowed(old),
             // The German and French Rheaird lessons combine boarding and landing.
-            (266, 34, German) => Owned(button_labels(
-                body,
-                &[Some(8), None, Some(6), Some(24), Some(14), Some(16)],
-            )?),
-            (266, 34, French) => Owned(button_labels(
-                body,
-                &[Some(8), None, None, Some(6), Some(24), Some(14), Some(16)],
-            )?),
-            (266, 34, Italian | Spanish) => Owned(button_labels(
-                body,
-                &[
-                    None,
-                    Some(8),
-                    None,
-                    Some(6),
-                    Some(24),
-                    Some(14),
-                    Some(16),
-                    Some(8),
-                ],
-            )?),
+            (266, 34, German) => buttons(&[(0, 8), (2, 6), (3, 24), (4, 14), (5, 16)])?,
+            (266, 34, French) => buttons(&[(0, 8), (3, 6), (4, 24), (5, 14), (6, 16)])?,
+            (266, 34, Italian | Spanish) => {
+                buttons(&[(1, 8), (3, 6), (4, 24), (5, 14), (6, 16), (7, 8)])?
+            }
             // Lloyd's question was replaced by Sheena's defeat line 103.
             (329, 89, _) => Borrowed(old),
             // Only movement changes targets. The directional pad issues orders.
@@ -339,7 +312,7 @@ pub(crate) fn scenario(
                 &[b" or press \x1f".as_slice(), &glyph(27)].concat(),
                 b"",
             ),
-            (332, 104, _) => Owned(button_labels(body, &[Some(16)])?),
+            (332, 104, _) => buttons(&[(0, 16)])?,
             // Phaidra's lesson reverted to Japanese. The French companion
             // repeats the earlier refusal (155) when Colette is finally ready.
             (336, 169, French) => Owned(alternate(English)?),
@@ -352,13 +325,13 @@ pub(crate) fn scenario(
             // Only the companion has all the pages of the cooking lesson.
             (338, 25, _) => Borrowed(old),
             (347, 24, _) => Borrowed(old), // Raine's voice instead of Colette's.
-            (350, 7, language) if language != English => Owned(button_labels(body, &[Some(23)])?),
+            (350, 7, language) if language != English => buttons(&[(0, 23)])?,
             (350, 9 | 13, language) if language != English => {
-                Owned(button_labels(body, &[6, 8, 10, 12].map(Some))?)
+                buttons(&[(0, 6), (1, 8), (2, 10), (3, 12)])?
             }
             // These shelves open the books in slots 211, 213, 215, 217 and 219.
             (362, 191 | 195 | 199 | 203 | 207, _) => Borrowed(old),
-            (478, 23, language) if language != English => Owned(button_labels(body, &[Some(6)])?),
+            (478, 23, language) if language != English => buttons(&[(0, 6)])?,
             // The Spanish originals omit Genis's ID in the name control.
             (524, 349 | 399, Spanish) if body == [0] => replace(
                 old,

@@ -1,590 +1,127 @@
-ids! {
-    pub enum ItemId: u16 {
-        NoItem = 0,
-        AppleGel = 1 => "apple-gel",
-        LemonGel = 2 => "lemon-gel",
-        OrangeGel = 3 => "orange-gel",
-        PineappleGel = 4 => "pineapple-gel",
-        MelangeGel = 5 => "melange-gel",
-        MiracleGel = 6 => "miracle-gel",
-        Elixir = 7 => "elixir",
-        EnergyTablets = 8 => "energy-tablets",
-        SpiritBottle = 9 => "spirit-bottle",
-        PanaceaBottle = 10 => "panacea-bottle",
-        LifeBottle = 11 => "life-bottle",
-        MiracleBottle = 12 => "miracle-bottle",
-        AntiMagicBottle = 13 => "anti-magic-bottle",
-        FlareBottle = 14 => "flare-bottle",
-        FlanoirPotion = 15 => "flanoir-potion",
-        GuardBottle = 16 => "guard-bottle",
-        AcuityBottle = 17 => "acuity-bottle",
-        SyrupBottle = 18 => "syrup-bottle",
-        PalmaPotion = 19 => "palma-potion",
-        ShellBottle = 20 => "shell-bottle",
-        MizuhoPotion = 21 => "mizuho-potion",
-        RuneBottle = 22 => "rune-bottle",
-        HolyBottle = 23 => "holy-bottle",
-        DarkBottle = 24 => "dark-bottle",
-        Savory = 25 => "savory",
-        Sage = 26 => "sage",
-        Lavender = 27 => "lavender",
-        Bellebane = 28 => "bellebane",
-        Rosemary = 29 => "rosemary",
-        Saffron = 30 => "saffron",
-        RedSavory = 31 => "red-savory",
-        RedSage = 32 => "red-sage",
-        RedLavender = 33 => "red-lavender",
-        RedBellebane = 34 => "red-bellebane",
-        RedRosemary = 35 => "red-rosemary",
-        RedSaffron = 36 => "red-saffron",
-        MagicLens = 37 => "magic-lens",
-        AllDivide = 38 => "all-divide",
-        Hourglass = 39 => "hourglass",
-        EXGemLv1 = 40 => "ex-gem-lv1",
-        EXGemLv2 = 41 => "ex-gem-lv2",
-        EXGemLv3 = 42 => "ex-gem-lv3",
-        EXGemLv4 = 43 => "ex-gem-lv4",
-        AquaQuartz = 44 => "aqua-quartz",
-        GreenQuartz = 45 => "green-quartz",
-        RedQuartz = 46 => "red-quartz",
-        YellowQuartz = 47 => "yellow-quartz",
-        BlueQuartz = 48 => "blue-quartz",
-        PurpleQuartz = 49 => "purple-quartz",
-        BlackQuartz = 50 => "black-quartz",
-        WhiteQuartz = 51 => "white-quartz",
-        UnicornHorn = 52 => "unicorn-horn",
-        BoltzmanSBook = 53 => "boltzman-s-book",
-        MapOfBalacruf = 54 => "map-of-balacruf",
-        SorcererSRing = 55 => "sorcerer-s-ring",
-        TowerKey = 56 => "tower-key",
-        CardKey = 57 => "card-key",
-        WingPack = 58 => "wing-pack",
-        InhibitorOre = 59 => "inhibitor-ore",
-        Pass = 60 => "pass",
-        ColetteSNecklace = 61 => "colette-s-necklace",
-        LylaSLetter = 62 => "lyla-s-letter",
-        SpirituaStatue = 63 => "spiritua-statue",
-        DesianOrb = 64 => "desian-orb",
-        ManaFragment = 65 => "mana-fragment",
-        ManaLeafHerb = 66 => "mana-leaf-herb",
-        Zircon = 67 => "zircon",
-        TetheAllaMap = 68 => "tethe-alla-map",
-        SylvarantMap = 69 => "sylvarant-map",
-        CollectorSBook = 70 => "collector-s-book",
-        MonsterList = 71 => "monster-list",
-        FigurineBook = 72 => "figurine-book",
-        TrainingManual = 73 => "training-manual",
-        EternalRing = 74 => "eternal-ring",
-        MetalSphere = 75 => "metal-sphere",
-        MagicalCloth = 76 => "magical-cloth",
-        Mythril = 77 => "mythril",
-        BeastFang = 78 => "beast-fang",
-        Brass = 79 => "brass",
-        BeastHide = 80 => "beast-hide",
-        WhiteSilver = 81 => "white-silver",
-        BlackSilver = 82 => "black-silver",
-        MysticHerb = 83 => "mystic-herb",
-        MermaidSTear = 84 => "mermaid-s-tear",
-        Pork = 85 => "pork",
-        Beef = 86 => "beef",
-        Chicken = 87 => "chicken",
-        JuicyMeat = 88 => "juicy-meat",
-        BeefStrips = 89 => "beef-strips",
-        Snapper = 90 => "snapper",
-        Tuna = 91 => "tuna",
-        Cod = 92 => "cod",
-        Squid = 93 => "squid",
-        Shrimp = 94 => "shrimp",
-        Octopus = 95 => "octopus",
-        Tomato = 96 => "tomato",
-        BellPepper = 97 => "bell-pepper",
-        Cucumber = 98 => "cucumber",
-        Cabbage = 99 => "cabbage",
-        Lettuce = 100 => "lettuce",
-        Mushroom = 101 => "mushroom",
-        Potato = 102 => "potato",
-        Onion = 103 => "onion",
-        Radish = 104 => "radish",
-        Carrot = 105 => "carrot",
-        Strawberry = 106 => "strawberry",
-        Banana = 107 => "banana",
-        Grapes = 108 => "grapes",
-        Apple = 109 => "apple",
-        Lemon = 110 => "lemon",
-        Peach = 111 => "peach",
-        Pear = 112 => "pear",
-        Melon = 113 => "melon",
-        Pineapple = 114 => "pineapple",
-        Kirima = 115 => "kirima",
-        Amango = 116 => "amango",
-        Rice = 117 => "rice",
-        BarleyRice = 118 => "barley-rice",
-        Pasta = 119 => "pasta",
-        Panyan = 120 => "panyan",
-        Bread = 121 => "bread",
-        Roll = 122 => "roll",
-        PurpleSatay = 123 => "purple-satay",
-        WhiteSatay = 124 => "white-satay",
-        RedSatay = 125 => "red-satay",
-        BlackSatay = 126 => "black-satay",
-        Egg = 127 => "egg",
-        Cheese = 128 => "cheese",
-        Milk = 129 => "milk",
-        Seaweed = 130 => "seaweed",
-        Kelp = 131 => "kelp",
-        Tofu = 132 => "tofu",
-        Konjac = 133 => "konjac",
-        Miso = 134 => "miso",
-        WoodenBlade = 135 => "wooden-blade",
-        Rapier = 136 => "rapier",
-        Mumei = 137 => "mumei",
-        KnightSSaber = 138 => "knight-s-saber",
-        Masamune = 139 => "masamune",
-        Osafune = 140 => "osafune",
-        Sinclaire = 141 => "sinclaire",
-        NimbleRapier = 142 => "nimble-rapier",
-        OgreSword = 143 => "ogre-sword",
-        Kotetsu = 144 => "kotetsu",
-        Shiden = 145 => "shiden",
-        SaintRapier = 146 => "saint-rapier",
-        DragonTooth = 147 => "dragon-tooth",
-        Defenser = 148 => "defenser",
-        ElementalBrand = 149 => "elemental-brand",
-        Muramasa = 150 => "muramasa",
-        WasierRapier = 151 => "wasier-rapier",
-        AngelSTear = 152 => "angel-s-tear",
-        NinjaSword = 153 => "ninja-sword",
-        MaterialBlade = 154 => "material-blade",
-        KusanagiBlade = 155 => "kusanagi-blade",
-        ValkyrieSaber = 156 => "valkyrie-saber",
-        PaperFan = 157 => "paper-fan",
-        Nebilim = 158 => "nebilim",
-        Chakram = 159 => "chakram",
-        FlyingDisk = 160 => "flying-disk",
-        DuelRing = 161 => "duel-ring",
-        SlicerRing = 162 => "slicer-ring",
-        MysticRing = 163 => "mystic-ring",
-        StingerRing = 164 => "stinger-ring",
-        RayThrust = 165 => "ray-thrust",
-        MythrilRing = 166 => "mythril-ring",
-        Shuriken = 167 => "shuriken",
-        SolarSpinner = 168 => "solar-spinner",
-        LunarRing = 169 => "lunar-ring",
-        Toroid = 170 => "toroid",
-        Stardust = 171 => "stardust",
-        AngelSHalo = 172 => "angel-s-halo",
-        Tambourine = 173 => "tambourine",
-        EvilEye = 174 => "evil-eye",
-        Nova = 175 => "nova",
-        FineStar = 176 => "fine-star",
-        DuelStar = 177 => "duel-star",
-        FallingStar = 178 => "falling-star",
-        CoolOrbit = 179 => "cool-orbit",
-        Thunderbolt = 180 => "thunderbolt",
-        ShiningStar = 181 => "shining-star",
-        ShadowDancer = 182 => "shadow-dancer",
-        CorLeonis = 183 => "cor-leonis",
-        NorthernLights = 184 => "northern-lights",
-        SouthernCross = 185 => "southern-cross",
-        FinalPlayer = 186 => "final-player",
-        OneWorld = 187 => "one-world",
-        Phantasmagoria = 188 => "phantasmagoria",
-        Disaster = 189 => "disaster",
-        Rod = 190 => "rod",
-        BattleStaff = 191 => "battle-staff",
-        GemRod = 192 => "gem-rod",
-        EarthRod = 193 => "earth-rod",
-        RubyWand = 194 => "ruby-wand",
-        RuneStaff = 195 => "rune-staff",
-        GaleStaff = 196 => "gale-staff",
-        PhoenixRod = 197 => "phoenix-rod",
-        HolyStaff = 198 => "holy-staff",
-        ThunderScepter = 199 => "thunder-scepter",
-        AncientRod = 200 => "ancient-rod",
-        HanumanSStaff = 201 => "hanuman-s-staff",
-        CrystalRod = 202 => "crystal-rod",
-        DeckBrush = 203 => "deck-brush",
-        HeartOfChaos = 204 => "heart-of-chaos",
-        SpellCard = 205 => "spell-card",
-        CardOfWater = 206 => "card-of-water",
-        CardOfEarth = 207 => "card-of-earth",
-        CardOfFire = 208 => "card-of-fire",
-        CardOfLightning = 209 => "card-of-lightning",
-        CardOfWind = 210 => "card-of-wind",
-        CardOfIce = 211 => "card-of-ice",
-        Vajra = 212 => "vajra",
-        Yaksa = 213 => "yaksa",
-        Asura = 214 => "asura",
-        Acalanatha = 215 => "acalanatha",
-        DivineJudgment = 216 => "divine-judgment",
-        MoneyBag = 217 => "money-bag",
-        GatesOfHell = 218 => "gates-of-hell",
-        Stiletto = 219 => "stiletto",
-        EarthDagger = 220 => "earth-dagger",
-        HydraDagger = 221 => "hydra-dagger",
-        AssaultDagger = 222 => "assault-dagger",
-        FlameDagger = 223 => "flame-dagger",
-        Gladius = 224 => "gladius",
-        CrystalDagger = 225 => "crystal-dagger",
-        ToyDagger = 226 => "toy-dagger",
-        Fafnir = 227 => "fafnir",
-        LongSword = 228 => "long-sword",
-        SteelSword = 229 => "steel-sword",
-        SilverSword = 230 => "silver-sword",
-        AquaBrand = 231 => "aqua-brand",
-        SandSaber = 232 => "sand-saber",
-        LightningSword = 233 => "lightning-sword",
-        IceCoffin = 234 => "ice-coffin",
-        EtherSword = 235 => "ether-sword",
-        Flamberge = 236 => "flamberge",
-        LaserBlade = 237 => "laser-blade",
-        Excalibur = 238 => "excalibur",
-        LastFencer = 239 => "last-fencer",
-        BaseballBat = 240 => "baseball-bat",
-        SoulEater = 241 => "soul-eater",
-        Francesca = 242 => "francesca",
-        BattleAx = 243 => "battle-ax",
-        GreatAx = 244 => "great-ax",
-        CrescentAx = 245 => "crescent-ax",
-        TomahawkLance = 246 => "tomahawk-lance",
-        Halberd = 247 => "halberd",
-        Bardiche = 248 => "bardiche",
-        MythrilAx = 249 => "mythril-ax",
-        WarHammer = 250 => "war-hammer",
-        BattlePick = 251 => "battle-pick",
-        StrikeAx = 252 => "strike-ax",
-        OgreAx = 253 => "ogre-ax",
-        BahamutSTear = 254 => "bahamut-s-tear",
-        GaiaCleaver = 255 => "gaia-cleaver",
-        PowHammerDX = 256 => "pow-hammer-dx",
-        Diablos = 257 => "diablos",
-        LeatherGreaves = 258 => "leather-greaves",
-        IronGreaves = 259 => "iron-greaves",
-        PowerGreaves = 260 => "power-greaves",
-        Venom = 261 => "venom",
-        BearClaw = 262 => "bear-claw",
-        GhostShell = 263 => "ghost-shell",
-        MythrilGreaves = 264 => "mythril-greaves",
-        AquaGreaves = 265 => "aqua-greaves",
-        CrystalShell = 266 => "crystal-shell",
-        FlareGreaves = 267 => "flare-greaves",
-        DragonFang = 268 => "dragon-fang",
-        DiamondShell = 269 => "diamond-shell",
-        KaiserGreaves = 270 => "kaiser-greaves",
-        Dynast = 271 => "dynast",
-        GloryArts = 272 => "glory-arts",
-        Apocalypse = 273 => "apocalypse",
-        SoftLeather = 274 => "soft-leather",
-        ChainMail = 275 => "chain-mail",
-        RingMail = 276 => "ring-mail",
-        IronMail = 277 => "iron-mail",
-        SplintMail = 278 => "splint-mail",
-        Breastplate = 279 => "breastplate",
-        Battlesuit = 280 => "battlesuit",
-        SilverMail = 281 => "silver-mail",
-        MythrilArmor = 282 => "mythril-armor",
-        RuneMail = 283 => "rune-mail",
-        Brunnhilde = 284 => "brunnhilde",
-        Reflect = 285 => "reflect",
-        RarePlate = 286 => "rare-plate",
-        DragonMail = 287 => "dragon-mail",
-        GoldenArmor = 288 => "golden-armor",
-        StarMail = 289 => "star-mail",
-        Mumbane = 290 => "mumbane",
-        LeatherGuard = 291 => "leather-guard",
-        FineGuard = 292 => "fine-guard",
-        IronGuard = 293 => "iron-guard",
-        ElvenProtector = 294 => "elven-protector",
-        LunarGuard = 295 => "lunar-guard",
-        RuneGuard = 296 => "rune-guard",
-        StarGuard = 297 => "star-guard",
-        PrismGuard = 298 => "prism-guard",
-        ManaProtector = 299 => "mana-protector",
-        ElementalGuard = 300 => "elemental-guard",
-        Cloak = 301 => "cloak",
-        WhiteCloak = 302 => "white-cloak",
-        AmberCloak = 303 => "amber-cloak",
-        SilkCloak = 304 => "silk-cloak",
-        RuneCloak = 305 => "rune-cloak",
-        HolyCloak = 306 => "holy-cloak",
-        MythrilMesh = 307 => "mythril-mesh",
-        StarCloak = 308 => "star-cloak",
-        PhoenixCloak = 309 => "phoenix-cloak",
-        MortalityCloak = 310 => "mortality-cloak",
-        Robe = 311 => "robe",
-        FeatherRobe = 312 => "feather-robe",
-        MistyRobe = 313 => "misty-robe",
-        WitchSRobe = 314 => "witch-s-robe",
-        SilkRobe = 315 => "silk-robe",
-        RuneRobe = 316 => "rune-robe",
-        HolyRobe = 317 => "holy-robe",
-        SpiritRobe = 318 => "spirit-robe",
-        ShamanDress = 319 => "shaman-dress",
-        Kannazuki = 320 => "kannazuki",
-        LeatherHelm = 321 => "leather-helm",
-        IronHelm = 322 => "iron-helm",
-        ArmetHelm = 323 => "armet-helm",
-        CrossHelm = 324 => "cross-helm",
-        DuelHelm = 325 => "duel-helm",
-        RuneHelm = 326 => "rune-helm",
-        Sigurd = 327 => "sigurd",
-        RareHelm = 328 => "rare-helm",
-        StarHelm = 329 => "star-helm",
-        GoldenHelm = 330 => "golden-helm",
-        UnclassifiedHelm = 331 => "unclassified-helm",
-        Ribbon = 332 => "ribbon",
-        BlueRibbon = 333 => "blue-ribbon",
-        StripedRibbon = 334 => "striped-ribbon",
-        TartanRibbon = 335 => "tartan-ribbon",
-        PrettyRibbon = 336 => "pretty-ribbon",
-        Hairpin = 337 => "hairpin",
-        MaidSHairband = 338 => "maid-s-hairband",
-        MagicalRibbon = 339 => "magical-ribbon",
-        Beret = 340 => "beret",
-        ClericSHat = 341 => "cleric-s-hat",
-        StrawHat = 342 => "straw-hat",
-        PointedHat = 343 => "pointed-hat",
-        RuneHat = 344 => "rune-hat",
-        Headband = 345 => "headband",
-        StarCap = 346 => "star-cap",
-        AifreadSHat = 347 => "aifread-s-hat",
-        Circlet = 348 => "circlet",
-        SilverCirclet = 349 => "silver-circlet",
-        GoldCirclet = 350 => "gold-circlet",
-        MythrilCirclet = 351 => "mythril-circlet",
-        RuneCirclet = 352 => "rune-circlet",
-        HolyCirclet = 353 => "holy-circlet",
-        StarCirclet = 354 => "star-circlet",
-        ElementalCirclet = 355 => "elemental-circlet",
-        LidShield = 356 => "lid-shield",
-        WoodenShield = 357 => "wooden-shield",
-        OmegaShield = 358 => "omega-shield",
-        MythrilShield = 359 => "mythril-shield",
-        RuneShield = 360 => "rune-shield",
-        RedShield = 361 => "red-shield",
-        RareShield = 362 => "rare-shield",
-        Arredoval = 363 => "arredoval",
-        StarShield = 364 => "star-shield",
-        BeamShield = 365 => "beam-shield",
-        BlueShield = 366 => "blue-shield",
-        LeatherGlove = 367 => "leather-glove",
-        IronGauntlet = 368 => "iron-gauntlet",
-        ClawGauntlet = 369 => "claw-gauntlet",
-        MythrilGauntlet = 370 => "mythril-gauntlet",
-        RuneGauntlet = 371 => "rune-gauntlet",
-        PenguinistGloves = 372 => "penguinist-gloves",
-        RareGauntlet = 373 => "rare-gauntlet",
-        StarGauntlet = 374 => "star-gauntlet",
-        HyperGauntlet = 375 => "hyper-gauntlet",
-        Bracelet = 376 => "bracelet",
-        IronBracelet = 377 => "iron-bracelet",
-        MythrilBracelet = 378 => "mythril-bracelet",
-        LapisBracelet = 379 => "lapis-bracelet",
-        StarBracelet = 380 => "star-bracelet",
-        AngelBracelet = 381 => "angel-bracelet",
-        Draupnir = 382 => "draupnir",
-        ShieldRing = 383 => "shield-ring",
-        Gloves = 384 => "gloves",
-        KitchenMittens = 385 => "kitchen-mittens",
-        PrettyMittens = 386 => "pretty-mittens",
-        BridalGloves = 387 => "bridal-gloves",
-        SilkGloves = 388 => "silk-gloves",
-        CuteMittens = 389 => "cute-mittens",
-        LovelyMittens = 390 => "lovely-mittens",
-        KatzMittens = 391 => "katz-mittens",
-        PoisonCharm = 392 => "poison-charm",
-        DrainCharm = 393 => "drain-charm",
-        StoneCharm = 394 => "stone-charm",
-        ParalysisCharm = 395 => "paralysis-charm",
-        StunCharm = 396 => "stun-charm",
-        Amulet = 397 => "amulet",
-        Talisman = 398 => "talisman",
-        BlueTalisman = 399 => "blue-talisman",
-        ManjiSeal = 400 => "manji-seal",
-        StunBracelet = 401 => "stun-bracelet",
-        HealBracelet = 402 => "heal-bracelet",
-        SpiritBangle = 403 => "spirit-bangle",
-        YasakaniJewel = 404 => "yasakani-jewel",
-        YataMirror = 405 => "yata-mirror",
-        EmeraldRing = 406 => "emerald-ring",
-        FaerieRing = 407 => "faerie-ring",
-        ProtectRing = 408 => "protect-ring",
-        ForceRing = 409 => "force-ring",
-        ResistRing = 410 => "resist-ring",
-        ReflectRing = 411 => "reflect-ring",
-        HolyRing = 412 => "holy-ring",
-        SpiritRing = 413 => "spirit-ring",
-        ReviveRing = 414 => "revive-ring",
-        AttackRing = 415 => "attack-ring",
-        DefenseRing = 416 => "defense-ring",
-        MagicRing = 417 => "magic-ring",
-        WarriorSymbol = 418 => "warrior-symbol",
-        GuardianSymbol = 419 => "guardian-symbol",
-        RabbitSFoot = 420 => "rabbit-s-foot",
-        HolySymbol = 421 => "holy-symbol",
-        SpiritSymbol = 422 => "spirit-symbol",
-        DarkSeal = 423 => "dark-seal",
-        DemonSSeal = 424 => "demon-s-seal",
-        ExtremeSymbol = 425 => "extreme-symbol",
-        MysticSymbol = 426 => "mystic-symbol",
-        KronaSymbol = 427 => "krona-symbol",
-        AttackSymbol = 428 => "attack-symbol",
-        Cape = 429 => "cape",
-        LeatherCape = 430 => "leather-cape",
-        ThiefSCape = 431 => "thief-s-cape",
-        ElvenCape = 432 => "elven-cape",
-        AquaCape = 433 => "aqua-cape",
-        FlareCape = 434 => "flare-cape",
-        ThunderCape = 435 => "thunder-cape",
-        RuneCape = 436 => "rune-cape",
-        Boots = 437 => "boots",
-        LeatherBoots = 438 => "leather-boots",
-        ElvenBoots = 439 => "elven-boots",
-        WaterSpider = 440 => "water-spider",
-        HeavyBoots = 441 => "heavy-boots",
-        RuneBoots = 442 => "rune-boots",
-        PersianBoots = 443 => "persian-boots",
-        JetBoots = 444 => "jet-boots",
-        Aquamarine = 445 => "aquamarine",
-        Amethyst = 446 => "amethyst",
-        Opal = 447 => "opal",
-        Garnet = 448 => "garnet",
-        Sapphire = 449 => "sapphire",
-        Diamond = 450 => "diamond",
-        Topaz = 451 => "topaz",
-        Ruby = 452 => "ruby",
-        Sardonyx = 453 => "sardonyx",
-        BlackOnyx = 454 => "black-onyx",
-        Moonstone = 455 => "moonstone",
-        MagicMist = 456 => "magic-mist",
-        ReverseDoll = 457 => "reverse-doll",
-        Sephira = 458 => "sephira",
-        BlueSephira = 459 => "blue-sephira",
-        HardLeather = 460 => "hard-leather",
-        LamellarLeather = 461 => "lamellar-leather",
-        SilverGuard = 462 => "silver-guard",
-        RareGuard = 463 => "rare-guard",
-        MageCloak = 464 => "mage-cloak",
-        DruidCloak = 465 => "druid-cloak",
-        WarlockGarb = 466 => "warlock-garb",
-        BattleCloak = 467 => "battle-cloak",
-        WhiteRobe = 468 => "white-robe",
-        Yayoi = 469 => "yayoi",
-        Minazuki = 470 => "minazuki",
-        Nagazuki = 471 => "nagazuki",
-        MirrorShard = 472 => "mirror-shard",
-        SpiderFigurine = 473 => "spider-figurine",
-        ChippedDagger = 474 => "chipped-dagger",
-        DerrisEmblem = 475 => "derris-emblem",
-        StrikeRing = 476 => "strike-ring",
-        TechnicalRing = 477 => "technical-ring",
-        ElevatorKey = 478 => "elevator-key",
-        MithosPanpipe = 479 => "mithos-panpipe",
-        LinkiteOcarina = 480 => "linkite-ocarina",
-        SnowHare = 481 => "snow-hare",
-        TheChosenSOrb = 482 => "the-chosen-s-orb",
-        KratosLocket = 483 => "kratos-locket",
-        ElfElderSStaff = 484 => "elf-elder-s-staff",
-        MythrilGuard = 485 => "mythril-guard",
-        SolarGuard = 486 => "solar-guard",
-        ElderCloak = 487 => "elder-cloak",
-        MoonRobe = 488 => "moon-robe",
-        AncientRobe = 489 => "ancient-robe",
-        HeavenlyRobe = 490 => "heavenly-robe",
-        MemoryGem = 491 => "memory-gem",
-        EmployeeID = 492 => "employee-id",
-        PastStone = 493 => "past-stone",
-        FutureStone = 494 => "future-stone",
-        YmirFruit = 495 => "ymir-fruit",
-        EXGemMax = 496 => "ex-gem-max",
-        KingSLetter = 497 => "king-s-letter",
-        CorrineSBell = 498 => "corrine-s-bell",
-        RenameGem = 499 => "rename-gem",
-        LinkiteNut = 500 => "linkite-nut",
-        ExsphereShard = 501 => "exsphere-shard",
-        BlueCandle = 502 => "blue-candle",
-        CelsiusTear = 503 => "celsius-tear",
-        KuchinawaSCharm = 504 => "kuchinawa-s-charm",
-        PurpleCard = 505 => "purple-card",
-        RedCard = 506 => "red-card",
-        BlueCard = 507 => "blue-card",
-        BlueSeed = 508 => "blue-seed",
-        WhiteSeed = 509 => "white-seed",
-        TheChosenSBible = 510 => "the-chosen-s-bible",
-        SacredStone = 511 => "sacred-stone",
-        StepRing = 512 => "step-ring",
-        PenguinistQuill = 513 => "penguinist-quill",
-        SheenaSLetter = 514 => "sheena-s-letter",
-        Pellets = 515 => "pellets",
-        FinePellets = 516 => "fine-pellets",
-        SuperPellets = 517 => "super-pellets",
-        RarePellets = 518 => "rare-pellets",
-        AssassinSRing = 519 => "assassin-s-ring",
-        Turquoise = 520 => "turquoise",
-        VirginiaSDiary = 521 => "virginia-s-diary",
-        AifreadSLetter = 522 => "aifread-s-letter",
-        NebilimSKey = 523 => "nebilim-s-key",
-        SecretNotebook = 524 => "secret-notebook",
-        PinkPearlRing = 525 => "pink-pearl-ring",
-        SpirituaSRing = 526 => "spiritua-s-ring",
-        VinheimKey = 527 => "vinheim-key",
+asset_schema_derive::catalogue! {
+    pub enum ItemId: u16 named {
+        0..=6: NoItem = "", AppleGel, LemonGel, OrangeGel, PineappleGel, MelangeGel, MiracleGel;
+        7..=9: Elixir, EnergyTablets, SpiritBottle;
+        10..=14: PanaceaBottle, LifeBottle, MiracleBottle, AntiMagicBottle, FlareBottle;
+        15..=19: FlanoirPotion, GuardBottle, AcuityBottle, SyrupBottle, PalmaPotion;
+        20..=26: ShellBottle, MizuhoPotion, RuneBottle, HolyBottle, DarkBottle, Savory, Sage;
+        27..=29: Lavender, Bellebane, Rosemary;
+        30..=36: Saffron, RedSavory, RedSage, RedLavender, RedBellebane, RedRosemary, RedSaffron;
+        37..=39: MagicLens, AllDivide, Hourglass;
+        40..=42: EXGemLv1 = "ex-gem-lv1", EXGemLv2 = "ex-gem-lv2", EXGemLv3 = "ex-gem-lv3";
+        43..=47: EXGemLv4 = "ex-gem-lv4", AquaQuartz, GreenQuartz, RedQuartz, YellowQuartz;
+        48..=49: BlueQuartz, PurpleQuartz;
+        50..=54: BlackQuartz, WhiteQuartz, UnicornHorn, BoltzmanSBook, MapOfBalacruf;
+        55..=59: SorcererSRing, TowerKey, CardKey, WingPack, InhibitorOre;
+        60..=65: Pass, ColetteSNecklace, LylaSLetter, SpirituaStatue, DesianOrb, ManaFragment;
+        66..=69: ManaLeafHerb, Zircon, TetheAllaMap, SylvarantMap;
+        70..=74: CollectorSBook, MonsterList, FigurineBook, TrainingManual, EternalRing;
+        75..=79: MetalSphere, MagicalCloth, Mythril, BeastFang, Brass;
+        80..=86: BeastHide, WhiteSilver, BlackSilver, MysticHerb, MermaidSTear, Pork, Beef;
+        87..=89: Chicken, JuicyMeat, BeefStrips;
+        90..=98: Snapper, Tuna, Cod, Squid, Shrimp, Octopus, Tomato, BellPepper, Cucumber;
+        99: Cabbage;
+        100..=108: Lettuce, Mushroom, Potato, Onion, Radish, Carrot, Strawberry, Banana, Grapes;
+        109: Apple;
+        110..=119: Lemon, Peach, Pear, Melon, Pineapple, Kirima, Amango, Rice, BarleyRice, Pasta;
+        120..=127: Panyan, Bread, Roll, PurpleSatay, WhiteSatay, RedSatay, BlackSatay, Egg;
+        128..=129: Cheese, Milk;
+        130..=138: Seaweed, Kelp, Tofu, Konjac, Miso, WoodenBlade, Rapier, Mumei, KnightSSaber;
+        139: Masamune;
+        140..=146: Osafune, Sinclaire, NimbleRapier, OgreSword, Kotetsu, Shiden, SaintRapier;
+        147..=149: DragonTooth, Defenser, ElementalBrand;
+        150..=155: Muramasa, WasierRapier, AngelSTear, NinjaSword, MaterialBlade, KusanagiBlade;
+        156..=159: ValkyrieSaber, PaperFan, Nebilim, Chakram;
+        160..=165: FlyingDisk, DuelRing, SlicerRing, MysticRing, StingerRing, RayThrust;
+        166..=169: MythrilRing, Shuriken, SolarSpinner, LunarRing;
+        170..=177: Toroid, Stardust, AngelSHalo, Tambourine, EvilEye, Nova, FineStar, DuelStar;
+        178..=179: FallingStar, CoolOrbit;
+        180..=184: Thunderbolt, ShiningStar, ShadowDancer, CorLeonis, NorthernLights;
+        185..=189: SouthernCross, FinalPlayer, OneWorld, Phantasmagoria, Disaster;
+        190..=196: Rod, BattleStaff, GemRod, EarthRod, RubyWand, RuneStaff, GaleStaff;
+        197..=199: PhoenixRod, HolyStaff, ThunderScepter;
+        200..=205: AncientRod, HanumanSStaff, CrystalRod, DeckBrush, HeartOfChaos, SpellCard;
+        206..=209: CardOfWater, CardOfEarth, CardOfFire, CardOfLightning;
+        210..=216: CardOfWind, CardOfIce, Vajra, Yaksa, Asura, Acalanatha, DivineJudgment;
+        217..=219: MoneyBag, GatesOfHell, Stiletto;
+        220..=225: EarthDagger, HydraDagger, AssaultDagger, FlameDagger, Gladius, CrystalDagger;
+        226..=229: ToyDagger, Fafnir, LongSword, SteelSword;
+        230..=235: SilverSword, AquaBrand, SandSaber, LightningSword, IceCoffin, EtherSword;
+        236..=239: Flamberge, LaserBlade, Excalibur, LastFencer;
+        240..=245: BaseballBat, SoulEater, Francesca, BattleAx, GreatAx, CrescentAx;
+        246..=249: TomahawkLance, Halberd, Bardiche, MythrilAx;
+        250..=255: WarHammer, BattlePick, StrikeAx, OgreAx, BahamutSTear, GaiaCleaver;
+        256..=259: PowHammerDX = "pow-hammer-dx", Diablos, LeatherGreaves, IronGreaves;
+        260..=265: PowerGreaves, Venom, BearClaw, GhostShell, MythrilGreaves, AquaGreaves;
+        266..=269: CrystalShell, FlareGreaves, DragonFang, DiamondShell;
+        270..=275: KaiserGreaves, Dynast, GloryArts, Apocalypse, SoftLeather, ChainMail;
+        276..=279: RingMail, IronMail, SplintMail, Breastplate;
+        280..=285: Battlesuit, SilverMail, MythrilArmor, RuneMail, Brunnhilde, Reflect;
+        286..=289: RarePlate, DragonMail, GoldenArmor, StarMail;
+        290..=295: Mumbane, LeatherGuard, FineGuard, IronGuard, ElvenProtector, LunarGuard;
+        296..=299: RuneGuard, StarGuard, PrismGuard, ManaProtector;
+        300..=305: ElementalGuard, Cloak, WhiteCloak, AmberCloak, SilkCloak, RuneCloak;
+        306..=309: HolyCloak, MythrilMesh, StarCloak, PhoenixCloak;
+        310..=316: MortalityCloak, Robe, FeatherRobe, MistyRobe, WitchSRobe, SilkRobe, RuneRobe;
+        317..=319: HolyRobe, SpiritRobe, ShamanDress;
+        320..=326: Kannazuki, LeatherHelm, IronHelm, ArmetHelm, CrossHelm, DuelHelm, RuneHelm;
+        327..=329: Sigurd, RareHelm, StarHelm;
+        330..=335: GoldenHelm, UnclassifiedHelm, Ribbon, BlueRibbon, StripedRibbon, TartanRibbon;
+        336..=339: PrettyRibbon, Hairpin, MaidSHairband, MagicalRibbon;
+        340..=346: Beret, ClericSHat, StrawHat, PointedHat, RuneHat, Headband, StarCap;
+        347..=349: AifreadSHat, Circlet, SilverCirclet;
+        350..=354: GoldCirclet, MythrilCirclet, RuneCirclet, HolyCirclet, StarCirclet;
+        355..=359: ElementalCirclet, LidShield, WoodenShield, OmegaShield, MythrilShield;
+        360..=365: RuneShield, RedShield, RareShield, Arredoval, StarShield, BeamShield;
+        366..=369: BlueShield, LeatherGlove, IronGauntlet, ClawGauntlet;
+        370..=374: MythrilGauntlet, RuneGauntlet, PenguinistGloves, RareGauntlet, StarGauntlet;
+        375..=379: HyperGauntlet, Bracelet, IronBracelet, MythrilBracelet, LapisBracelet;
+        380..=385: StarBracelet, AngelBracelet, Draupnir, ShieldRing, Gloves, KitchenMittens;
+        386..=389: PrettyMittens, BridalGloves, SilkGloves, CuteMittens;
+        390..=394: LovelyMittens, KatzMittens, PoisonCharm, DrainCharm, StoneCharm;
+        395..=399: ParalysisCharm, StunCharm, Amulet, Talisman, BlueTalisman;
+        400..=404: ManjiSeal, StunBracelet, HealBracelet, SpiritBangle, YasakaniJewel;
+        405..=409: YataMirror, EmeraldRing, FaerieRing, ProtectRing, ForceRing;
+        410..=415: ResistRing, ReflectRing, HolyRing, SpiritRing, ReviveRing, AttackRing;
+        416..=419: DefenseRing, MagicRing, WarriorSymbol, GuardianSymbol;
+        420..=425: RabbitSFoot, HolySymbol, SpiritSymbol, DarkSeal, DemonSSeal, ExtremeSymbol;
+        426..=429: MysticSymbol, KronaSymbol, AttackSymbol, Cape;
+        430..=435: LeatherCape, ThiefSCape, ElvenCape, AquaCape, FlareCape, ThunderCape;
+        436..=439: RuneCape, Boots, LeatherBoots, ElvenBoots;
+        440..=445: WaterSpider, HeavyBoots, RuneBoots, PersianBoots, JetBoots, Aquamarine;
+        446..=449: Amethyst, Opal, Garnet, Sapphire;
+        450..=457: Diamond, Topaz, Ruby, Sardonyx, BlackOnyx, Moonstone, MagicMist, ReverseDoll;
+        458..=459: Sephira, BlueSephira;
+        460..=465: HardLeather, LamellarLeather, SilverGuard, RareGuard, MageCloak, DruidCloak;
+        466..=469: WarlockGarb, BattleCloak, WhiteRobe, Yayoi;
+        470..=475: Minazuki, Nagazuki, MirrorShard, SpiderFigurine, ChippedDagger, DerrisEmblem;
+        476..=479: StrikeRing, TechnicalRing, ElevatorKey, MithosPanpipe;
+        480..=484: LinkiteOcarina, SnowHare, TheChosenSOrb, KratosLocket, ElfElderSStaff;
+        485..=489: MythrilGuard, SolarGuard, ElderCloak, MoonRobe, AncientRobe;
+        490..=494: HeavenlyRobe, MemoryGem, EmployeeID = "employee-id", PastStone, FutureStone;
+        495..=499: YmirFruit, EXGemMax = "ex-gem-max", KingSLetter, CorrineSBell, RenameGem;
+        500..=504: LinkiteNut, ExsphereShard, BlueCandle, CelsiusTear, KuchinawaSCharm;
+        505..=509: PurpleCard, RedCard, BlueCard, BlueSeed, WhiteSeed;
+        510..=514: TheChosenSBible, SacredStone, StepRing, PenguinistQuill, SheenaSLetter;
+        515..=519: Pellets, FinePellets, SuperPellets, RarePellets, AssassinSRing;
+        520..=524: Turquoise, VirginiaSDiary, AifreadSLetter, NebilimSKey, SecretNotebook;
+        525..=527: PinkPearlRing, SpirituaSRing, VinheimKey;
     }
 }
 
-ids! {
+asset_schema_derive::catalogue! {
     /// Item categories follow the order of the menu captions.
     /// The inventory sprites use the same order starting at Gel.
     #[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
     #[index_base(0)]
-    pub enum ItemCategory: u8 {
-        Unclassified = 0 => "unclassified",
-        Gel = 1 => "gel",
-        Medicine = 2 => "medicine",
-        Bottle = 3 => "bottle",
-        Herb = 4 => "herb",
-        Utility = 5 => "utility",
-        Quartz = 6 => "quartz",
-        Meat = 7 => "meat",
-        Fish = 8 => "fish",
-        Vegetable = 9 => "vegetable",
-        Fruit = 10 => "fruit",
-        Carbs = 11 => "carbs",
-        MiscellaneousFood = 12 => "miscellaneous_food",
-        DualBlades = 13 => "dual_blades",
-        Dagger = 14 => "dagger",
-        Chakram = 15 => "chakram",
-        Bow = 16 => "bow",
-        Kendama = 17 => "kendama",
-        Staff = 18 => "staff",
-        Card = 19 => "card",
-        Sword = 20 => "sword",
-        Axe = 21 => "axe",
-        LegGuard = 22 => "leg_guard",
-        Armor = 23 => "armor",
-        Guard = 24 => "guard",
-        Cloak = 25 => "cloak",
-        Robe = 26 => "robe",
-        Helmet = 27 => "helmet",
-        Hat = 28 => "hat",
-        Ribbon = 29 => "ribbon",
-        Circlet = 30 => "circlet",
-        Shield = 31 => "shield",
-        Gauntlet = 32 => "gauntlet",
-        Bracelet = 33 => "bracelet",
-        Gloves = 34 => "gloves",
-        Charm = 35 => "charm",
-        Ring = 36 => "ring",
-        Symbol = 37 => "symbol",
-        Cape = 38 => "cape",
-        Boots = 39 => "boots",
-        Jewel = 40 => "jewel",
-        Doll = 41 => "doll",
-        Article = 42 => "article",
-        Collectible = 43 => "collectible",
-        BattleItem = 44 => "battle_item",
-        KeyItem = 45 => "key_item",
-        TradeMaterial = 46 => "trade_material",
-        Other = 47 => "other",
+    pub enum ItemCategory: u8 named {
+        0..=9: Unclassified, Gel, Medicine, Bottle, Herb, Utility, Quartz, Meat, Fish, Vegetable;
+        10..=12: Fruit, Carbs, MiscellaneousFood = "miscellaneous_food";
+        13..=20: DualBlades = "dual_blades", Dagger, Chakram, Bow, Kendama, Staff, Card, Sword;
+        21..=29: Axe, LegGuard = "leg_guard", Armor, Guard, Cloak, Robe, Helmet, Hat, Ribbon;
+        30..=39: Circlet, Shield, Gauntlet, Bracelet, Gloves, Charm, Ring, Symbol, Cape, Boots;
+        40..=44: Jewel, Doll, Article, Collectible, BattleItem = "battle_item";
+        45..=47: KeyItem = "key_item", TradeMaterial = "trade_material", Other;
     }
 }
 
@@ -668,61 +205,28 @@ impl ItemCategory {
     }
 }
 
-ids! {
+asset_schema_derive::catalogue! {
     /// Primary and active item effects. Only effects with a description
     /// key have published text. Other effects take their names from the
     /// equipment that carries them or remain unassigned.
-    pub enum EquipmentEffectId: u8 {
-        None = 0,
-        PoisonImmunity = 1 => "poison-immunity",
-        StunImmunity = 2 => "stun-immunity",
-        ParalysisImmunity = 3 => "paralysis-immunity",
-        WeaknessImmunity = 4 => "weakness-immunity",
-        PetrificationImmunity = 5 => "petrification-immunity",
-        Unassigned6 = 6,
-        CurseImmunity = 7 => "curse-immunity",
-        ReducedItemEffectImmunity = 9 => "reduced-item-effect-immunity",
-        HeavyImmunity = 10 => "heavy-immunity",
-        PhysicalAilmentImmunity = 12 => "physical-ailment-immunity",
-        PhysicalAilmentResistance = 13 => "physical-ailment-resistance",
-        ShorterStun = 14 => "shorter-stun",
-        Venom = 33,
-        GhostShell = 38,
-        HeavyBoots = 39,
-        FasterCasting = 47 => "faster-casting",
-        ThirdTpCost = 48 => "third-tp-cost",
-        HalfTpCost = 49 => "half-tp-cost",
-        SmallHpRegeneration = 50 => "small-hp-regeneration",
-        SmallTpRegeneration = 51 => "small-tp-regeneration",
-        LargeHpRegeneration = 52 => "large-hp-regeneration",
-        LargeTpRegeneration = 53 => "large-tp-regeneration",
-        HpOnDefeat = 60 => "hp-on-defeat",
-        TpOnDefeat = 61 => "tp-on-defeat",
-        IncreasedPhysicalDamage = 64 => "increased-physical-damage",
-        ReducedPhysicalDamage = 65 => "reduced-physical-damage",
-        IncreasedMagicDamage = 68 => "increased-magic-damage",
-        FasterMovement = 73 => "faster-movement",
-        SlowerMovement = 74 => "slower-movement",
-        ExperienceBonus50Percent = 79 => "experience-bonus-50-percent",
-        ExperienceBonus100Percent = 80 => "experience-bonus-100-percent",
-        GaldBonus50Percent = 81 => "gald-bonus-50-percent",
-        GaldBonus100Percent = 82 => "gald-bonus-100-percent",
-        FasterEscape = 83 => "faster-escape",
-        RabbitsFootFirst = 84,
-        RabbitsFootSecond = 85,
-        DarkSeal = 86,
-        DemonsSeal = 87,
-        PlantDamage = 97 => "plant-damage",
-        UndeadDamage = 98 => "undead-damage",
-        BeastDamage = 99 => "beast-damage",
-        MagicalDamage = 100 => "magical-damage",
-        MachineDamage = 101 => "machine-damage",
-        HumanDamage = 102 => "human-damage",
-        BirdDamage = 103 => "bird-damage",
-        InsectDamage = 104 => "insect-damage",
-        AquaticDamage = 105 => "aquatic-damage",
-        ImmaterialDamage = 106 => "immaterial-damage",
-        DragonDamage = 107 => "dragon-damage",
-        AngelDamage = 108 => "angel-damage",
+    pub enum EquipmentEffectId: u8 named {
+        0..=4: None = "", PoisonImmunity, StunImmunity, ParalysisImmunity, WeaknessImmunity;
+        5..=7: PetrificationImmunity, Unassigned6 = "", CurseImmunity;
+        9..=10: ReducedItemEffectImmunity, HeavyImmunity;
+        12..=14: PhysicalAilmentImmunity, PhysicalAilmentResistance, ShorterStun;
+        33: Venom = "";
+        38..=39: GhostShell = "", HeavyBoots = "";
+        47..=51: FasterCasting, ThirdTpCost, HalfTpCost, SmallHpRegeneration, SmallTpRegeneration;
+        52..=53: LargeHpRegeneration, LargeTpRegeneration;
+        60..=61: HpOnDefeat, TpOnDefeat;
+        64..=65: IncreasedPhysicalDamage, ReducedPhysicalDamage;
+        68: IncreasedMagicDamage;
+        73..=74: FasterMovement, SlowerMovement;
+        79..=81: ExperienceBonus50Percent, ExperienceBonus100Percent, GaldBonus50Percent;
+        82..=85: GaldBonus100Percent, FasterEscape, RabbitsFootFirst = "", RabbitsFootSecond = "";
+        86..=87: DarkSeal = "", DemonsSeal = "";
+        97..=101: PlantDamage, UndeadDamage, BeastDamage, MagicalDamage, MachineDamage;
+        102..=106: HumanDamage, BirdDamage, InsectDamage, AquaticDamage, ImmaterialDamage;
+        107..=108: DragonDamage, AngelDamage;
     }
 }

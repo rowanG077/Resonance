@@ -1,5 +1,5 @@
 //! Steam equipment attachment and trail metadata.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     animation::Skeleton,
     battle_model::{
@@ -123,7 +123,7 @@ pub fn texture_animation(bytes: &[u8]) -> Result<Option<AttachmentAnimation>> {
                     frames,
                 }
             }
-            _ => anyhow::bail!("unsupported equipment animation mode {mode}"),
+            _ => bail!("unsupported equipment animation mode {mode}"),
         }))
     };
     let animation = AttachmentAnimation {

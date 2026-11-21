@@ -1,9 +1,6 @@
 //! Resolve each bank's native slot bindings before publishing its sprite sheets.
 use super::*;
-use crate::{
-    effect_atlas::frames,
-    package::{Package, scene_reference},
-};
+use crate::{effect_atlas::frames, package::scene_reference};
 use resonance_content::battle_effect::EffectTexture;
 
 #[derive(Clone, Copy)]
@@ -63,7 +60,7 @@ impl<'a> Atlases<'a> {
                     let field = match slot {
                         2 => 0x1d0,
                         14 => 0x1d4,
-                        _ => anyhow::bail!("unbound enemy effect texture slot {slot}"),
+                        _ => bail!("unbound enemy effect texture slot {slot}"),
                     };
                     monsters::reference(bytes, field)?
                         .with_context(|| format!("missing enemy effect atlas {slot}"))?

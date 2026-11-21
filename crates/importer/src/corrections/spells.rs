@@ -1,14 +1,8 @@
 //! Recover empty additive sprites from the player's Steam battle sheets.
-use crate::{
-    authoring::{read_document, read_json},
-    output,
-};
-use crate::{source::Source, ui_images};
-use anyhow::{Context, Result, ensure};
+use crate::{authoring::read_document, prelude::*, ui_images};
 use image::{GenericImage, RgbaImage, imageops::crop_imm};
 use resonance_content::battle_effect::{EffectImage, document::Definition};
 use resonance_formats::{ktx2, texture};
-use std::path::Path;
 
 // Page numbers depend on which images the importer could share.
 fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a EffectImage> {
@@ -91,8 +85,8 @@ pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
             let mut sheet = RgbaImage::from_raw(pixels.width, pixels.height, pixels.rgba)
                 .context("invalid sprite sheet")?;
             sheet.copy_from(sprite, x, y)?;
-            output::write(
-                &output.join(image.source.as_str()),
+            output.save_bytes(
+                image.source.as_str(),
                 &ktx2::encode_rgba8(sheet.width(), sheet.height(), sheet.as_raw())?,
             )?;
         }

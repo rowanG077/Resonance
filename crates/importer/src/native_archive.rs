@@ -1,13 +1,9 @@
 //! Offset-table members used by native world and actor packages.
-use crate::dol;
-use anyhow::{Context, Result, ensure};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use crate::prelude::*;
+use std::{fs, path::PathBuf};
 
 pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
-    let mut path = crate::output::checked(files)?;
+    let mut path = output::checked(files)?;
     for component in name.split('/') {
         ensure!(
             !component.is_empty()
@@ -21,7 +17,7 @@ pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
             let entry = entry?;
             if component.eq_ignore_ascii_case(&entry.file_name().to_string_lossy()) {
                 ensure!(found.is_none(), "ambiguous native resource path {name}");
-                found = Some(crate::output::checked(&entry.path())?);
+                found = Some(output::checked(&entry.path())?);
             }
         }
         let Some(next) = found else {
@@ -57,9 +53,7 @@ pub(crate) fn group_member(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> 
         .checked_add(size)
         .context("resource member size overflow")?;
     Ok(Some(
-        bytes
-            .get(start..end)
-            .context("resource member exceeds bank")?,
+        lookup!(bytes[start..end] => "resource member exceeds bank")?,
     ))
 }
 
@@ -106,8 +100,6 @@ pub(crate) fn member(bytes: &[u8], index: usize, expected: usize) -> Result<Opti
     let end = next_offset(&bytes[4..4 + count * 4], start).unwrap_or(bytes.len());
     ensure!(start >= 4 + count * 4, "archive member overlaps directory");
     Ok(Some(
-        bytes
-            .get(start..end)
-            .context("archive member exceeds file")?,
+        lookup!(bytes[start..end] => "archive member exceeds file")?,
     ))
 }

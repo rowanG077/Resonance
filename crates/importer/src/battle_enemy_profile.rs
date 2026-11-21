@@ -1,5 +1,5 @@
 //! Decode Steam’s 512-byte actor records into editable battle profiles.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     battle_conditions::{Condition, ConditionSet},
     battle_profile::{
@@ -12,62 +12,54 @@ use resonance_content::{
 
 fn conditions(mut flags: u64, immunity: bool) -> Result<ConditionSet> {
     use Condition::*;
+    // Native status bits in order. The two physical affliction selectors
+    // both confer the same condition. Reserved gaps must survive the scan.
+    const RUNS: &[(u8, &[Condition])] = &[
+        (
+            0,
+            &[PoisonMild, PoisonSevere, Stun, Paralysis, Weak, Petrified],
+        ),
+        (7, &[Curse, ReduceItemEffect, Heavy]),
+        (10, &[PhysicalAffliction, PhysicalAffliction]),
+        (
+            12,
+            &[
+                AttackUp,
+                DefenseUp,
+                AccuracyUp,
+                MagicAttackUp,
+                MagicDefenseUp,
+            ],
+        ),
+        (17, &[AttackDown, DefenseDown, AccuracyDown]),
+        (20, &[MagicAttackDown, MagicDefenseDown, EvasionDown]),
+        (23, &[PhysicalProtection, MagicalProtection, Revive]),
+        (26, &[DefenseHalved, RegenerateHp, RegenerateTp]),
+        (29, &[Acuity, Flare, Guard, Quartz]),
+        (33, &[PhysicalBarrier, MagicalBarrier, HolySong]),
+        (36, &[RecoveryDown, Enchanted]),
+        (
+            40,
+            &[ShortStun, AilmentResistance, KillHpRecovery, KillTpRecovery],
+        ),
+        (44, &[TpThird, TpHalf]),
+        (47, &[CastingSpeed]),
+        (56, &[MovementBoost]),
+    ];
     let mut result = ConditionSet::EMPTY;
-    for (mask, condition) in [
-        (1, PoisonMild),
-        (1 << 1, PoisonSevere),
-        (1 << 2, Stun),
-        (1 << 3, Paralysis),
-        (1 << 4, Weak),
-        (1 << 5, Petrified),
-        (1 << 7, Curse),
-        (1 << 8, ReduceItemEffect),
-        (1 << 9, Heavy),
-        ((1 << 10) | (1 << 11), PhysicalAffliction),
-        (1 << 12, AttackUp),
-        (1 << 13, DefenseUp),
-        (1 << 14, AccuracyUp),
-        (1 << 15, MagicAttackUp),
-        (1 << 16, MagicDefenseUp),
-        (1 << 17, AttackDown),
-        (1 << 18, DefenseDown),
-        (1 << 19, AccuracyDown),
-        (1 << 20, MagicAttackDown),
-        (1 << 21, MagicDefenseDown),
-        (1 << 22, EvasionDown),
-        (1 << 23, PhysicalProtection),
-        (1 << 24, MagicalProtection),
-        (1 << 25, Revive),
-        (1 << 26, DefenseHalved),
-        (1 << 27, RegenerateHp),
-        (1 << 28, RegenerateTp),
-        (1 << 29, Acuity),
-        (1 << 30, Flare),
-        (1 << 31, Guard),
-        (1 << 32, Quartz),
-        (1 << 33, PhysicalBarrier),
-        (1 << 34, MagicalBarrier),
-        (1 << 35, HolySong),
-        (1 << 36, RecoveryDown),
-        (1 << 37, Enchanted),
-        (1 << 40, ShortStun),
-        (1 << 41, AilmentResistance),
-        (1 << 42, KillHpRecovery),
-        (1 << 43, KillTpRecovery),
-        (1 << 44, TpThird),
-        (1 << 45, TpHalf),
-        (1 << 47, CastingSpeed),
-        (1 << 56, MovementBoost),
-    ] {
-        if flags & mask == 0 {
-            continue;
+    for &(first, row) in RUNS {
+        for (bit, &condition) in (first..).zip(row) {
+            let mask = 1u64 << bit;
+            if flags & mask == 0 {
+                continue;
+            }
+            ensure!(
+                immunity || !matches!(condition, Stun | ShortStun),
+                "{condition:?} is only supported as immunity"
+            );
+            result = result.union(condition.into());
+            flags &= !mask;
         }
-        ensure!(
-            immunity || !matches!(condition, Stun | ShortStun),
-            "{condition:?} is only supported as immunity"
-        );
-        result = result.union(condition.into());
-        flags &= !mask;
     }
     ensure!(flags == 0, "unsupported profile condition flags {flags:#x}");
     Ok(result)
@@ -178,7 +170,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
     let b = data
         .first_chunk::<512>()
         .context("truncated Steam actor profile")?;
-    let values = crate::le::Floats(b, "native actor profile");
+    let values = le::Floats(b, "native actor profile");
     let half = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let signed = |at| half(at) as i16;
     let party = nodes.is_none();

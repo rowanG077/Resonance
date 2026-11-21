@@ -8,8 +8,7 @@ pub struct ScheduledEvent {
     pub at: u32,
     pub operation: EffectOperation,
 }
-#[symphonia_script::asset(PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(palette, birth, priority), kind, strict, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub enum EffectOperation<Particle = u8> {
     Spawn {
@@ -17,9 +16,7 @@ pub enum EffectOperation<Particle = u8> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(with = "super::labels::blend::optional")]
         blend: Option<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         palette: Option<u8>,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         birth: Box<ParticleBirth>,
     },
     /// Change one earlier birth in this emitter; sound filtering cannot change
@@ -32,7 +29,6 @@ pub enum EffectOperation<Particle = u8> {
     },
     Sound {
         id: u16,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         priority: u8,
     },
     Shake {
@@ -52,32 +48,24 @@ pub enum EffectOperation<Particle = u8> {
 }
 
 /// Motion changes applied to one retained particle.
-#[symphonia_script::asset(omit_none, strict, Default, PartialEq)]
+#[symphonia_script::asset(sparse, strict, Default, PartialEq)]
 pub struct MotionChange {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [Option<f32>; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size: [Option<f32>; 3],
     pub animation: Option<ModelAnimation>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub velocity: [Option<f32>; 3],
     pub velocity_add: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [Option<f32>; 3],
     /// Replace the change in acceleration per tick, relative to the retained emitter heading.
     pub local_jerk: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angles: [Option<f32>; 3],
     pub angles_add: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angular_velocity: [Option<f32>; 3],
     pub angular_velocity_add: Option<[f32; 3]>,
     pub forward_motion: Option<ForwardMotion>,
     /// Multiply the current velocity after any explicit assignment.
     pub velocity_scale: Option<[f32; 3]>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size_velocity: [Option<f32>; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size_acceleration: [Option<f32>; 3],
 }
 
@@ -92,15 +80,11 @@ fn is_zero(value: &f32) -> bool {
     *value == 0.
 }
 
-#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse, strict, Copy, PartialEq)]
 pub struct PolarSpread {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angles: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub radius: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub radius_jitter: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angle_jitter: f32,
     pub radius_draw: Option<i64>,
     pub angle_draw: Option<i64>,
@@ -156,20 +140,15 @@ pub struct ModelParent {
     pub joint: u8,
 }
 
-#[symphonia_script::asset(strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(blend_ticks, repeat), strict, Copy, PartialEq)]
 pub struct ModelAnimation {
     pub model: u8,
     pub clip: u16,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub frame: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub blend_ticks: u8,
-    #[serde(
-        default = "crate::defaults::unit",
-        skip_serializing_if = "crate::defaults::is_unit"
-    )]
+    #[initial(1.0)]
     pub rate: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub repeat: bool,
 }
 impl ModelAnimation {
@@ -206,16 +185,13 @@ pub struct BirthSum {
 
 /// Final birth settings. Absent fields retain the prepared particle template.
 /// Ranges reference explicit shared draws; unrelated settings vary independently.
-#[symphonia_script::asset(Default, PartialEq)]
+#[symphonia_script::asset(sparse, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParticleBirth {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sums: Vec<BirthSum>,
     /// Sample this owner body bone's world position once when the particle is born.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_bone: Option<u8>,
     /// Replace the bone of an existing attachment without changing its mode.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub attachment_bone: Option<u8>,
     /// New unit draws consumed in authored order before applying this birth.
     #[serde(skip_serializing_if = "is_zero_count")]
@@ -262,43 +238,26 @@ pub struct ParticleBirth {
     pub brighten: [Option<ValueRange>; 4],
     #[serde(skip_serializing_if = "empty")]
     pub fade: [Option<ValueRange>; 4],
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_angle_step: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub brighten_until: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fade_from: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry_count: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub effect_group: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub palette: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub alpha_palette: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ValueRange>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_parent: Option<ModelParent>,
     /// Start a prepared clip at birth, optionally holding a selected frame.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub animation: Option<ModelAnimation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset_spread: Option<PolarSpread>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub velocity_spread: Option<PolarSpread>,
     /// Emitter heading contribution to the prepared yaw.
     #[serde(skip_serializing_if = "is_zero")]
     pub yaw_heading: f32,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cull_back: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub element_tint: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ribbon_depth: bool,
 }
 fn is_zero_count(value: &u32) -> bool {

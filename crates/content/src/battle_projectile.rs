@@ -17,17 +17,15 @@ impl Table {
 }
 
 /// A short spell uses release ticks directly, without a stored scene's opening transition.
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse(heading_offset, effects), omit_none, strict, PartialEq)]
 pub struct ResidentSpell {
     /// Occupied spell-slot ticks, including release.
     pub duration: u16,
     pub origin: crate::battle_scene::PatternOrigin,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub heading_offset: f32,
     pub startup: Option<ResidentStartup>,
     /// Effect cue played once per launch.
     pub sound: Option<crate::battle_voice::Sound>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<crate::battle_scene::PatternEffect>,
     /// Projectile numbers select shared table records. Omitted hit variants use hits[0].
     pub contacts: Vec<crate::battle_scene::PatternContact>,
@@ -100,22 +98,19 @@ pub struct ResidentVolume {
     pub recoil_direction: RecoilDirection,
 }
 
-#[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(placement, aid_response), omit_none, strict, Copy, PartialEq)]
 pub struct SupportSpell {
     /// Occupied spell-slot ticks, including release.
     pub duration: u16,
     pub effect: crate::battle_scene::RecipientEffect,
     pub at: u16,
     pub benefit: SupportBenefit,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub placement: crate::battle_scene::RecoveryEffectPlacement,
     pub flash: Option<[u8; 3]>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub aid_response: bool,
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum SupportBenefit {
     Inspect {
         scan_effect: u16,
@@ -146,8 +141,7 @@ pub enum DamageKind {
     Magic,
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, Copy, PartialEq)]
 pub enum HitShape {
     Box,
     Cylinder,
@@ -166,40 +160,34 @@ pub enum RecoilDirection {
     None,
 }
 
-#[symphonia_script::asset(strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(rotate_spread), strict, Copy, PartialEq)]
 pub struct ProjectileTurn {
     /// Brake during the outward leg, then turn once toward the live target on the ground plane.
     pub ticks: u32,
     pub braking: f32,
     pub acceleration: f32,
     /// Apply the launch heading twice to a local spread, as in Aqua Edge.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rotate_spread: bool,
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
+#[symphonia_script::asset(sparse(start, planar), Copy, PartialEq)]
 pub struct ProjectileSteering {
     pub blend: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub start: u32,
     /// Exclusive; None leaves steering active indefinitely.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<u32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub planar: bool,
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
+#[symphonia_script::asset(sparse, Copy, PartialEq)]
 pub struct ProjectileResponse {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bounce: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ricochet: bool,
     /// Rebound on guarded or guard-broken contacts and attack clashes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ricochet_on_deflect: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ground_ricochet: bool,
+    #[required]
     pub restitution: f32,
 }
 
@@ -235,7 +223,7 @@ pub struct ProjectileDeparture {
     pub ground_reference: [f32; 2],
 }
 
-#[symphonia_script::asset(omit_none, Default, PartialEq)]
+#[symphonia_script::asset(sparse, Default, PartialEq)]
 pub struct ProjectileMotion {
     #[serde(default)]
     pub origin: ProjectileOrigin,
@@ -246,26 +234,19 @@ pub struct ProjectileMotion {
     /// Replace velocity after this age's movement; acceleration remains active.
     pub velocity_reset: Option<ProjectileVelocityReset>,
     /// Use the supplied world direction without rotating it by the owner's heading.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub world_direction: bool,
     /// Update heading from a positive X or Z motion component.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub face_velocity: bool,
     /// Choose a fixed world direction toward the captured aim point at launch.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aim_at_target: bool,
     /// Keep the projectile at its first floor contact until its lifetime ends.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_on_ground: bool,
     /// Animated contact points in projectile-local space, indexed by age; hold the final sample.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contact_path: Vec<Vec<[f32; 3]>>,
     /// This flight may travel beyond the ordinary arena retirement radius.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlimited_range: bool,
     /// Brake, turn and accelerate toward the target.
     pub turn: Option<ProjectileTurn>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub velocity_jitter: [f32; 3],
     /// Direction-times-speed integration; None uses ballistic velocity.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,42 +269,37 @@ impl ProjectileMotion {
     }
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
+#[symphonia_script::asset(sparse(additive), Copy, PartialEq)]
 pub struct ProjectileShadow {
     pub color: [u8; 4],
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub additive: bool,
     pub radius: f32,
 }
 
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(sparse, PartialEq)]
 pub struct Contact {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass_guard: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub repeat_limit: u8,
+    #[required]
     pub shape: HitShape,
+    #[required]
     pub recoil_direction: RecoilDirection,
+    #[required]
     pub radius: f32,
+    #[required]
     pub height: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub growth: [f32; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub survives_contact: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clashes: bool,
 }
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(acceleration, clamp_ground), strict, PartialEq)]
 pub struct Projectile<B = NativeBindings> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u32>,
     pub velocity: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [f32; 3],
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clamp_ground: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<[u32; 2]>,
@@ -336,9 +312,8 @@ pub struct Projectile<B = NativeBindings> {
 }
 
 /// Native rows select encounter banks by number. Authored projectiles bind resource keys.
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(sparse(spawn_offset), PartialEq)]
 pub struct NativeBindings {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub spawn_offset: [f32; 3],
     pub birth_effect: Effect,
     pub ground_effect: Effect,

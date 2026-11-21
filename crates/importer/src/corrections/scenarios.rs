@@ -1,5 +1,5 @@
 //! Correct the shared scenario once, before writing the field's editable source.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use std::fmt::Write;
 
 pub(crate) fn correct(id: u16, text: &mut String) -> Result<()> {

@@ -1,7 +1,7 @@
 //! Summon schedules use tick zero for arrival and tick one for the first active update.
 use crate::sound;
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(voices, sounds), strict, PartialEq)]
 pub struct SummonSpell {
     pub title: String,
     pub entry_effect: u16,
@@ -12,9 +12,7 @@ pub struct SummonSpell {
     pub focus_world: bool,
     pub effects: Vec<SummonEmission>,
     pub contacts: Vec<SummonStrike>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voices: Vec<(u16, sound::Key)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sounds: Vec<(u16, sound::Key)>,
     pub blessing: SummonBlessing,
     /// First and last tick on which a party member can enter the blessing.
@@ -41,8 +39,7 @@ pub struct SummonStrike {
     pub heading: SummonHeading,
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum SummonOrigin {
     World,
     TargetGround {

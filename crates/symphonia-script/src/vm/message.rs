@@ -1,13 +1,13 @@
 //! Message expressions use the same operand and calculator boundary as bytecode.
-use super::{Fault, Memory, NativeAssetResolver, NativeResult, NativeValue, Value};
+use super::{Execution, Fault, Memory, NativeAssetResolver, NativeResult, NativeValue, Value};
 use crate::message::Expression;
 
-pub fn evaluate(expression: &Expression, memory: &mut Memory) -> Result<i32, Fault> {
+pub fn evaluate(expression: &Expression, memory: &mut Memory) -> Execution<i32> {
     evaluate_value(expression, memory)?
         .as_scalar()
         .map_err(Fault::ResourceValue)
 }
-pub fn evaluate_value(expression: &Expression, memory: &mut Memory) -> Result<NativeValue, Fault> {
+pub fn evaluate_value(expression: &Expression, memory: &mut Memory) -> Execution<NativeValue> {
     evaluate_value_with_host(expression, memory, None, &mut |name, _, _| {
         Err(format!("unsupported dialogue call {name}"))
     })
@@ -29,9 +29,7 @@ pub fn evaluate_value_with_host(
         Ok(Some(match expression {
             Expression::Constant(value) => Value::scalar(*value),
             Expression::State { offset, width } => {
-                let mut value = Value::native(memory.read_value(*offset, *width)?);
-                value.reference = Some((*offset, *width));
-                value
+                Value::Reference(memory.read_value(*offset, *width)?, *offset, *width)
             }
             Expression::Calculate {
                 operator,
@@ -75,12 +73,12 @@ pub fn evaluate_value_with_host(
                     _ => return Err(Fault::NativeResult),
                 };
                 memory.write_value(0x20, crate::Width::S32, &result)?;
-                Value::native(result)
+                Value::Native(result)
             }
         }))
     }
     visit(expression, memory, resolver, call, &mut 1024)?
-        .map(|value| value.native_value())
+        .map(Value::into_native)
         .transpose()
         .map(|value| value.unwrap_or(NativeValue::Scalar(-1)))
 }

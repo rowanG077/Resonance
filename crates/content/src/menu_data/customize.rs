@@ -110,10 +110,9 @@ pub fn default_display_resolution() -> [u32; 2] {
     [640, 480]
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(description))]
 pub struct CustomizeOption {
     pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
 

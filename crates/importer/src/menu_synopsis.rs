@@ -1,6 +1,5 @@
 //! Authored journal entries wrapped to the 640 × 480 reading panel.
-use crate::{Language, output, pe, source::Source, text::Menu};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     font::{BitmapFont, wraps_by_word},
     library::Mappings,
@@ -10,11 +9,10 @@ use resonance_content::{
     },
     overworld::World,
 };
-use std::{collections::BTreeMap, path::Path};
 
 pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<()> {
     let source = source.menu()?;
-    output::json(&output.join(SYNOPSIS_PATH), &read(&source, font)?)
+    output.save(SYNOPSIS_PATH, &read(&source, font)?)
 }
 
 fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
@@ -27,15 +25,15 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
     let mut entries = BTreeMap::new();
     let mappings = source
         .image
-        .slice(0x8b5d00, SYNOPSIS_COUNT * 24)?
-        .chunks_exact(24)
+        .rows::<24>(0x8b5d00, SYNOPSIS_COUNT)?
+        .iter()
         .enumerate()
         .map(|(event, row)| -> Result<_> {
             ensure!(
-                pe::half(row, 0)? == 0,
+                half(row, 0)? == 0,
                 "unsupported Steam synopsis record flags"
             );
-            let id = pe::half(row, 2)?;
+            let id = half(row, 2)?;
             let location = if id < 0x152 {
                 let (world, table) = if id < 0x100 {
                     (World::Sylvarant, 0x8b7700)
@@ -61,7 +59,7 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
                 None
             };
             let body = |offset| -> Result<Option<Vec<SynopsisLine>>> {
-                let index = pe::word(row, offset)?;
+                let index = word(row, offset)?;
                 (index != 0)
                     .then(|| wrap(&source.caption(text, index)?, font))
                     .transpose()
@@ -74,10 +72,10 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
                     updates.insert(state, lines);
                 }
             }
-            let title = pe::word(row, 8)?;
+            let title = word(row, 8)?;
             let key = unique_name(&source.caption(english, title)?, &entries);
             let entry = SynopsisEntry {
-                heading: source.caption(text, pe::word(row, 4)?)?,
+                heading: source.caption(text, word(row, 4)?)?,
                 title: source.caption(text, title)?,
                 location,
                 text: base,
@@ -91,11 +89,9 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
     let document = SynopsisData {
         mappings: Mappings::new(mappings)?,
         entries,
-        months: SYNOPSIS_MONTHS
-            .into_iter()
-            .enumerate()
-            .map(|(index, key)| Ok((key.to_owned(), source.caption(months, index as u32)?)))
-            .collect::<Result<_>>()?,
+        months: read_table(SYNOPSIS_MONTHS.into_iter().enumerate(), |(index, key)| {
+            Ok((key.to_owned(), source.caption(months, index as u32)?))
+        })?,
     };
     document.validate()?;
     Ok(document)
@@ -107,10 +103,7 @@ fn wrap(text: &str, font: &BitmapFont) -> Result<Vec<SynopsisLine>> {
         let width = if ch.is_control() {
             0
         } else {
-            font.glyphs
-                .get(&ch)
-                .with_context(|| format!("missing synopsis glyph {ch:?}"))?
-                .advance
+            lookup!(font.glyphs[&ch] => "missing synopsis glyph {ch:?}")?.advance
         };
         chars.push((ch, width));
     }
@@ -128,7 +121,7 @@ fn wrap(text: &str, font: &BitmapFont) -> Result<Vec<SynopsisLine>> {
                     break;
                 }
                 if ch == '\u{c}' {
-                    let &(code, _) = chars.get(at).context("missing journal color")?;
+                    let &(code, _) = lookup!(chars[at] => "missing journal color")?;
                     ensure!(
                         u32::from(code) <= 10,
                         "invalid journal color {}",

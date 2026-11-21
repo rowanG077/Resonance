@@ -1,11 +1,40 @@
 //! Read initialized PE32 image data without loading or executing the program.
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
 
 pub use crate::le::{half, word};
 
+/// A sequence of known x86 opcodes interleaved with little-endian immediates.
+/// Check the whole span first, then consume the operands in declaration order.
+/// Fixed bytes and ignored operands still contribute to the width.
+macro_rules! instruction {
+    (@value $operand:ident, [u8; $size:expr]) => { <[u8; $size]>::try_from($operand)? };
+    (@value $operand:ident, $ty:ty) => { <$ty>::from_le_bytes($operand.try_into()?) };
+    (@tail) => { &[] };
+    (@tail $bytes:expr) => { &$bytes };
+    ($image:expr, $address:expr, $error:literal;
+        $($opcode:expr => $field:tt : $ty:tt),+ $(; $tail:expr)? $(,)?
+    ) => {
+        let tail: &[u8] = $crate::pe::instruction!(@tail $($tail)?);
+        let width = |opcode: &[u8]| opcode.len();
+        let size = tail.len() $(+ width(&$opcode) + size_of::<$ty>())+;
+        let mut bytes = $image.slice($address, size)?;
+        $(
+            let Some(operands) = bytes.strip_prefix(&$opcode) else {
+                anyhow::bail!($error)
+            };
+            let (operand, rest) = operands.split_at(size_of::<$ty>());
+            let $field = $crate::pe::instruction!(@value operand, $ty);
+            bytes = rest;
+        )+
+        anyhow::ensure!(bytes == tail, $error);
+    };
+}
+pub(crate) use instruction;
+
 pub(crate) fn string(bytes: &[u8], at: usize) -> Result<&str> {
-    let bytes = bytes.get(at..).context("string starts outside resource")?;
+    let bytes = lookup!(bytes[at..] => "string starts outside resource")?;
     let end = bytes
         .iter()
         .take(4097)
@@ -29,7 +58,7 @@ impl Image {
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         ensure!(bytes.get(..2) == Some(b"MZ"), "invalid DOS header");
         let pe = word(&bytes, 0x3c)? as usize;
-        let header = bytes.get(pe..).context("PE header offset outside file")?;
+        let header = lookup!(bytes[pe..] => "PE header offset outside file")?;
         ensure!(
             header.get(..4) == Some(b"PE\0\0") && half(header, 4)? == 0x14c,
             "expected an x86 PE image"
@@ -40,9 +69,7 @@ impl Image {
             (1..=96).contains(&count) && optional_size >= 96,
             "invalid PE header dimensions"
         );
-        let optional = header
-            .get(24..24 + optional_size)
-            .context("truncated PE optional header")?;
+        let optional = lookup!(header[24..24 + optional_size] => "truncated PE optional header")?;
         ensure!(half(optional, 0)? == 0x10b, "expected PE32 optional header");
         let base = word(optional, 28)?;
         let image_size = word(optional, 56)?;
@@ -120,30 +147,66 @@ impl Image {
             .context("PE read crosses initialized section boundary")
     }
 
-    fn field<const N: usize>(&self, address: u32) -> Result<[u8; N]> {
+    pub fn bytes<const N: usize>(&self, address: u32) -> Result<&[u8; N]> {
         self.tail(address)?
             .first_chunk()
-            .copied()
             .context("PE read crosses initialized section boundary")
     }
 
+    /// One boundary check covers every row. Do not truncate a short final record.
+    pub fn rows<const N: usize>(&self, address: u32, count: usize) -> Result<&[[u8; N]]> {
+        let size = count.checked_mul(N).context("PE table size overflow")?;
+        Ok(self.slice(address, size)?.as_chunks::<N>().0)
+    }
+
+    pub fn words<const N: usize>(&self, address: u32) -> Result<[u32; N]> {
+        let rows = self.rows::<4>(address, N)?;
+        Ok(std::array::from_fn(|i| u32::from_le_bytes(rows[i])))
+    }
+
+    pub fn floats<const N: usize>(&self, address: u32) -> Result<[f32; N]> {
+        Ok(self.words(address)?.map(f32::from_bits))
+    }
+
+    /// Address of one branch in an executable jump table.
+    pub fn case(&self, address: u32, count: usize, index: usize) -> Result<u32> {
+        word(self.slice(address, count * 4)?, index * 4)
+    }
+
+    pub fn pointer(&self, address: u32) -> Result<&str> {
+        self.text(self.word(address)?)
+    }
+
+    pub fn load_float(&self, address: u32) -> Result<f32> {
+        self.float(self.word(address)?)
+    }
+
+    pub fn load_double(&self, address: u32) -> Result<f32> {
+        self.double_as_float(self.word(address)?)
+    }
+
     pub fn byte(&self, address: u32) -> Result<u8> {
-        Ok(self.field::<1>(address)?[0])
+        Ok(self.bytes::<1>(address)?[0])
     }
 
     pub fn half(&self, address: u32) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.field(address)?))
+        Ok(u16::from_le_bytes(*self.bytes(address)?))
     }
 
     pub fn word(&self, address: u32) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.field(address)?))
+        Ok(u32::from_le_bytes(*self.bytes(address)?))
+    }
+
+    /// Compare a fixed instruction without repeating its encoded length.
+    pub fn matches(&self, address: u32, op: &[u8]) -> Result<bool> {
+        Ok(self.slice(address, op.len())? == op)
     }
 
     /// Validate the instructions a decoder relies on before reading their operands.
     pub fn verify(&self, owner: &str, instructions: &[(u32, &[u8])]) -> Result<()> {
         for &(address, bytes) in instructions {
             ensure!(
-                self.slice(address, bytes.len())? == bytes,
+                self.matches(address, bytes)?,
                 "{owner} changed at {address:#x}"
             );
         }
@@ -151,12 +214,12 @@ impl Image {
     }
 
     pub fn float(&self, address: u32) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.field(address)?))
+        Ok(f32::from_le_bytes(*self.bytes(address)?))
     }
 
     /// Round the constant only once, when writing the single-precision asset.
     pub fn double_as_float(&self, address: u32) -> Result<f32> {
-        Ok(f64::from_le_bytes(self.field(address)?) as f32)
+        Ok(f64::from_le_bytes(*self.bytes(address)?) as f32)
     }
 
     pub fn is_zero_initialized(&self, address: u32, length: usize) -> Result<bool> {

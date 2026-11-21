@@ -1,8 +1,7 @@
 //! Indexed menu text. A TXB contains several languages in one physical bank;
 //! its executable references, rather than its archive, choose the encoding.
 use super::pe::word;
-use crate::dol;
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::menu_data::{MenuSpan, MenuText};
 use std::ops::Range;
 
@@ -50,7 +49,7 @@ impl Bank {
         let mut spans = Vec::new();
         let (mut at, mut start, mut color) = (0, 0, 0);
         loop {
-            let byte = *bytes.get(at).context("unterminated system text")?;
+            let byte = *lookup!(bytes[at] => "unterminated system text")?;
             if matches!(byte, 0 | 2 | 3 | 6) {
                 if start < at {
                     let (text, invalid) =
@@ -64,14 +63,14 @@ impl Bank {
                 if byte == 0 {
                     break;
                 }
-                let operand = *bytes.get(at + 1).context("truncated system text control")?;
+                let operand = *lookup!(bytes[at + 1] => "truncated system text control")?;
                 match byte {
                     2 => ensure!(at == 0 && operand == 1, "unknown system window control"),
                     3 => {
                         color = match operand {
                             8 | 9 | 0x39 => 0,
                             1..=6 => operand,
-                            _ => anyhow::bail!("unknown system text palette"),
+                            _ => bail!("unknown system text palette"),
                         }
                     }
                     6 => {
@@ -104,9 +103,7 @@ impl Bank {
         );
         let base = word(bytes, 20)? as usize;
         ensure!(base >= 32, "Steam text section overlaps header");
-        let section = bytes
-            .get(base..)
-            .context("Steam text section exceeds file")?;
+        let section = lookup!(bytes[base..] => "Steam text section exceeds file")?;
         ensure!(
             section.get(..4) == Some(b"NBXT"),
             "missing Steam text strings"
@@ -120,33 +117,20 @@ impl Bank {
         let table_end = table
             .checked_add(count * 4)
             .context("Steam text directory overflow")?;
-        let offsets = section
-            .get(table..table_end)
-            .context("truncated Steam text directory")?
-            .chunks_exact(4)
-            .map(|v| u32::from_le_bytes(v.try_into().unwrap()) as usize)
-            .collect::<Vec<_>>();
-        ensure!(
-            offsets
+        let table = lookup!(section[table..table_end] => "truncated Steam text directory")?;
+        let spans = crate::package::spans(
+            table,
+            table_end..section.len(),
+            false,
+            "Steam text string overlaps directory or exceeds file",
+        )?;
+        let (strings, limits) = read_table(spans, |Range { start, end }| {
+            let length = section[start..end]
                 .iter()
-                .all(|&offset| (table_end..section.len()).contains(&offset)),
-            "Steam text string overlaps directory or exceeds file"
-        );
-        let mut boundaries = offsets.clone();
-        boundaries.push(section.len());
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        let (strings, limits) = offsets
-            .into_iter()
-            .map(|start| {
-                let end = boundaries[boundaries.partition_point(|&v| v <= start)];
-                let length = section[start..end]
-                    .iter()
-                    .position(|&v| v == 0)
-                    .context("unterminated Steam text string")?;
-                Ok((base + start..base + start + length, base + end))
-            })
-            .collect::<Result<_>>()?;
+                .position(|&v| v == 0)
+                .context("unterminated Steam text string")?;
+            Ok((base + start..base + start + length, base + end))
+        })?;
         Ok(Self {
             bytes: bytes.into(),
             strings,
@@ -221,7 +205,7 @@ impl Bank {
         let mut output = String::new();
         loop {
             ensure!(at < 65536, "unterminated Steam menu text");
-            let value = *bytes.get(at).context("truncated Steam menu text")?;
+            let value = *lookup!(bytes[at] => "truncated Steam menu text")?;
             // Western menu captions retain 0x81-prefixed Shift-JIS symbols
             // (notably Colette's matching-costume title). Preserve the native
             // glyph code through Unicode, as the GameCube font importer does.
@@ -235,9 +219,7 @@ impl Bank {
                     return Ok((output, at + 1));
                 }
                 if symbol {
-                    let pair = bytes
-                        .get(at..at + 2)
-                        .context("truncated Steam menu symbol")?;
+                    let pair = lookup!(bytes[at..at + 2] => "truncated Steam menu symbol")?;
                     let text = encoding_rs::SHIFT_JIS
                         .decode_without_bom_handling_and_without_replacement(pair)
                         .context("invalid Steam menu symbol")?;
@@ -246,9 +228,7 @@ impl Bank {
                     part = at;
                     continue;
                 }
-                let mut operand = *bytes
-                    .get(at + 1)
-                    .context("missing Steam menu text operand")?;
+                let mut operand = *lookup!(bytes[at + 1] => "missing Steam menu text operand")?;
                 // Controls 0x0d and 0x0b share a GameCube button ID.
                 // Steam maps 0x0d to the current device's glyph.
                 // Shared captions keep the GameCube glyph.
@@ -515,3 +495,25 @@ impl Menu<'_> {
         (0..count).map(|i| self.caption(directory, i)).collect()
     }
 }
+
+/// Names follow the native slot order, with a new start for each gap or alias.
+/// The reader can also decode EX button controls and other nonstandard tables.
+pub(crate) fn named(
+    mut read: impl FnMut(u32) -> Result<String>,
+    groups: &[(u32, &[&str])],
+) -> Result<BTreeMap<String, String>> {
+    let mut labels = BTreeMap::new();
+    for &(first, keys) in groups {
+        for (index, &key) in (first..).zip(keys) {
+            labels.insert(key.into(), read(index)?);
+        }
+    }
+    Ok(labels)
+}
+
+macro_rules! captions {
+    ($read:expr; $($first:literal => [$($name:ident),+ $(,)?]),+ $(,)?) => {
+        $crate::text::named($read, &[$(($first, &[$(stringify!($name)),+])),+])
+    };
+}
+pub(crate) use captions;

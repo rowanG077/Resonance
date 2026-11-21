@@ -1,6 +1,5 @@
 //! Martial callbacks select a landing pose and rewind the action clock for recovery.
-use crate::pe::Image;
-use anyhow::Result;
+use crate::{pe::Image, prelude::*};
 use resonance_content::{
     battle_action::ActionPose,
     battle_martial::{CallbackProjectile, Landing, LandingKind},

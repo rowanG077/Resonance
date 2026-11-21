@@ -1,4 +1,5 @@
 //! Steam ADX streams retain their authored sample clock and loop boundaries.
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
 use resonance_content::field_audio::speech::Clock;
 use std::ops::Range;
@@ -55,9 +56,7 @@ impl<'a> Adx<'a> {
             header.get(minimum..minimum + 24)
         };
         let size = (clock.frames as usize).div_ceil(32) * usize::from(clock.channels) * 18;
-        let data = bytes
-            .get(start..start + size)
-            .context("truncated ADX audio")?;
+        let data = lookup!(bytes[start..start + size] => "truncated ADX audio")?;
         Ok(Self {
             clock,
             encoding,

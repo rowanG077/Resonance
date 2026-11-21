@@ -1,15 +1,8 @@
 //! Native world logic, terrain, models and cinematics publish named resources.
+use crate::prelude::*;
+use crate::preview_model;
 use crate::world_terrain_collision::surface;
-use crate::{output, package::Package, pe, preview_model, source::Source};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    overworld::{self as world, document},
-    resources::NativeBindings,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use resonance_content::overworld::{self as world, document};
 
 mod actors;
 mod cinematics;
@@ -22,14 +15,8 @@ pub(crate) use visuals::marker_key;
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let image = source.executable.as_ref();
-    output::json(
-        &library.join("world/movement.jsonc"),
-        &movement::read(image)?,
-    )?;
-    output::json(
-        &library.join("world/encounters.jsonc"),
-        &encounters::read(image)?,
-    )?;
+    library.save("world/movement.jsonc", &movement::read(image)?)?;
+    library.save("world/encounters.jsonc", &encounters::read(image)?)?;
     let native = image.text(0x870980)?;
     let (_, script) = crate::script::cook(
         source,
@@ -49,31 +36,26 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     assemble(source, library, &script, &scenes)
 }
 
-pub(crate) fn float(image: &pe::Image, address: u32) -> Result<f32> {
+pub(crate) fn float(image: &PeImage, address: u32) -> Result<f32> {
     let value = image.float(address)?;
     ensure!(value.is_finite(), "nonfinite world parameter");
     Ok(value)
 }
-pub(crate) fn double(image: &pe::Image, address: u32) -> Result<f32> {
+pub(crate) fn double(image: &PeImage, address: u32) -> Result<f32> {
     let value = image.double_as_float(address)?;
     ensure!(value.is_finite(), "nonfinite world parameter");
     Ok(value)
 }
 /// Travel and scene actors use the same four slots in their motion packages.
-fn motion_indices(image: &pe::Image) -> Result<[usize; 4]> {
-    let mut indices = [0; 4];
-    for (index, address) in indices
-        .iter_mut()
-        .zip([0x4ae5c8, 0x4ae5ca, 0x4ae5d0, 0x4ae5d2])
-    {
-        *index = usize::from(
-            image
-                .half(address)?
-                .checked_sub(1)
-                .context("invalid native world motion slot")?,
-        );
-    }
-    Ok(indices)
+fn motion_indices(image: &PeImage) -> Result<[usize; 4]> {
+    let slots = [0x4ae5c8, 0x4ae5ca, 0x4ae5d0, 0x4ae5d2];
+    read_array(|i| {
+        let one_based = image.half(slots[i])?;
+        one_based
+            .checked_sub(1)
+            .map(usize::from)
+            .context("invalid native world motion slot")
+    })
 }
 
 fn motions<'a>(package: &'a Package<'_>, indices: &[usize; 4]) -> Result<Vec<(u16, &'a str)>> {
@@ -88,7 +70,7 @@ fn motions<'a>(package: &'a Package<'_>, indices: &[usize; 4]) -> Result<Vec<(u1
 }
 
 // The fog color stores red separately and packs green and blue together.
-fn fog_color(image: &pe::Image, red: u32, green_blue: u32) -> Result<[u8; 3]> {
+fn fog_color(image: &PeImage, red: u32, green_blue: u32) -> Result<[u8; 3]> {
     let r = image.slice(red, 2)?;
     let gb = image.slice(green_blue, 7)?;
     ensure!(
@@ -98,7 +80,7 @@ fn fog_color(image: &pe::Image, red: u32, green_blue: u32) -> Result<[u8; 3]> {
     Ok([r[1], gb[5], gb[6]])
 }
 
-fn stack_array(image: &pe::Image, origin: i32, runs: &[(u32, usize, usize)]) -> Result<Vec<u8>> {
+fn stack_array(image: &PeImage, origin: i32, runs: &[(u32, usize, usize)]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for &(start, count, stride) in runs {
         ensure!(matches!(stride, 7 | 10), "invalid world stack-array stride");
@@ -106,7 +88,7 @@ fn stack_array(image: &pe::Image, origin: i32, runs: &[(u32, usize, usize)]) -> 
             let instruction = image.slice(start + (index * stride) as u32, stride)?;
             let displacement = if stride == 10 {
                 ensure!(instruction[..2] == [0xc7, 0x85], "expected EBP disp32 MOV");
-                pe::word(instruction, 2)? as i32
+                word(instruction, 2)? as i32
             } else {
                 ensure!(instruction[..2] == [0xc7, 0x45], "expected EBP disp8 MOV");
                 i32::from(instruction[2] as i8)
@@ -127,15 +109,14 @@ fn assemble(
     script: &crate::script::Script,
     scenes: &BTreeMap<u16, crate::world_cinematics::SceneRule>,
 ) -> Result<()> {
-    use crate::authoring::read_json;
     use crate::script::select;
     use resonance_content::{
         field_audio::{FOOTSTEP_EFFECTS, ServiceCue, document as audio},
         music, sound,
     };
     use symphonia_script::NativeCall;
-    let music: NativeBindings<music::Definition> = read_json(library, audio::MUSIC)?;
-    let speech: NativeBindings<sound::Definition> = read_json(library, audio::SPEECH)?;
+    let music: NativeBindings<music::Definition> = library.load(audio::MUSIC)?;
+    let speech: NativeBindings<sound::Definition> = library.load(audio::SPEECH)?;
     let music = music.iter().map(|(id, _)| id).collect();
     let voices = speech.iter().map(|(id, _)| id).collect();
     let mut selected_effects = BTreeSet::new();

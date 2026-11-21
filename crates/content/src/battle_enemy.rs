@@ -1,4 +1,5 @@
 //! Enemy gameplay inputs, available independently of body and attachment artwork.
+use crate::battle_action::{POSE_BLEND, POSE_RATE};
 use crate::battle_martial::{ContactBurst, Landing, Launch, Seal, Shockwave};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -8,13 +9,12 @@ pub mod rules;
 
 /// Extra effects and releases for an enemy's physical arte. The attack itself
 /// owns the enemy's poses, contacts, captions and recovery.
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(skill_effects, launches, shockwaves), omit_none, strict)]
 pub struct Physical {
     /// Also supplies the default artwork for callback projectiles and presentation.
     pub arte: crate::arte::document::Key,
     pub effect: Option<u16>,
     /// Use this arte's skill artwork for the opening effect and melee hits.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skill_effects: bool,
     #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
     #[serde(
@@ -23,10 +23,8 @@ pub struct Physical {
         deserialize_with = "crate::battle_martial::read_slots"
     )]
     pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launches: Vec<Launch>,
     pub landing: Option<Landing>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shockwaves: Vec<Shockwave>,
     pub contact_burst: Option<ContactBurst>,
     pub seal: Option<Seal>,
@@ -67,13 +65,12 @@ impl WeaponVisibility {
 }
 
 /// Optional opening shot and the final enemy's defeat hold.
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(conversation))]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Presentation<C = u8, A = crate::battle_voice::Sound, E = u16> {
     pub opening: Option<Opening<C, A, E>>,
     pub defeat: crate::battle_voice::TimedVoice<A>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<HealthConversation<C, A>>,
 }
 
@@ -124,7 +121,7 @@ pub enum Opening<C = u8, A = crate::battle_voice::Sound, E = u16> {
     Entrance(Entrance<C, A, E>),
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(reveal_at, hide_combat_indicators, staging))]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
@@ -132,7 +129,6 @@ pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
     pub gravity: f32,
     pub flash: Option<EntranceFlash>,
     /// Displayed update when the entering enemy first becomes visible.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_at: Option<u16>,
     /// Vertical impulses applied before movement, indexed by actor age.
     pub launches: Vec<(u16, f32)>,
@@ -147,14 +143,12 @@ pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
     #[serde(default)]
     pub show_hud: bool,
     /// Keep target markers and the Unison gauge hidden while the rest of the HUD is visible.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hide_combat_indicators: bool,
     /// Optional conversation staging and camera cuts before combat begins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging: Option<EntranceStaging<C, A>>,
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(enemy_heading, fallback))]
 #[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct EntranceStaging<C = u8, A = crate::battle_voice::Sound> {
@@ -163,11 +157,9 @@ pub struct EntranceStaging<C = u8, A = crate::battle_voice::Sound> {
     pub party_positions: Vec<[f32; 3]>,
     pub enemy_position: [f32; 3],
     /// Override the enemy's combat heading for this dialogue setup.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enemy_heading: Option<f32>,
     pub hide_party_at: Option<u16>,
     /// A short introduction when the conversation's party speaker is absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<crate::battle_voice::TimedVoice<A>>,
     pub shots: Vec<(u16, EntranceShot)>,
 }
@@ -216,16 +208,10 @@ pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16> {
     Pose {
         #[serde(with = "crate::battle_motion")]
         clip: u16,
-        #[serde(
-            default = "crate::battle_action::pose_rate",
-            skip_serializing_if = "crate::battle_action::ordinary_pose_rate"
-        )]
+        #[initial(POSE_RATE)]
         rate: f32,
         repeat: bool,
-        #[serde(
-            default = "crate::battle_action::pose_blend",
-            skip_serializing_if = "crate::battle_action::ordinary_pose_blend"
-        )]
+        #[initial(POSE_BLEND)]
         blend: u8,
     },
     StageTint {
@@ -247,16 +233,10 @@ pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16> {
     PartyPose {
         #[serde(with = "crate::battle_motion")]
         clip: u16,
-        #[serde(
-            default = "crate::battle_action::pose_rate",
-            skip_serializing_if = "crate::battle_action::ordinary_pose_rate"
-        )]
+        #[initial(POSE_RATE)]
         rate: f32,
         repeat: bool,
-        #[serde(
-            default = "crate::battle_action::pose_blend",
-            skip_serializing_if = "crate::battle_action::ordinary_pose_blend"
-        )]
+        #[initial(POSE_BLEND)]
         blend: u8,
     },
     Dissolve,

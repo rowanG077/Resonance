@@ -1,12 +1,11 @@
 //! Character and enemy chain metadata and pose ownership in the shared renderer.
 mod names;
+use crate::prelude::*;
 use crate::{animation::Animation, model::Rig};
-use anyhow::{Context, Result, ensure};
 use names::chain_name;
 use resonance_content::secondary_motion::{Chain, Joint};
 use resonance_content::{animation::Skeleton, secondary_motion::Definition};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
 
 // Steam uppercases labels and escapes signs in embedded decimal parameters.
 // Decode only the tags still present. Cooked joints retain their model names.
@@ -131,7 +130,7 @@ pub fn bind(gltf: &Value, names: &[String], friendly: &[String]) -> Result<Defin
     );
     let nodes = gltf["nodes"].as_array().context("chain skeleton")?;
     ensure!(nodes.len() >= names.len(), "incomplete chain skeleton");
-    let mut used = std::collections::BTreeSet::new();
+    let mut used = BTreeSet::new();
     let mut chains = Vec::new();
     for (index, name) in names
         .iter()
@@ -139,7 +138,7 @@ pub fn bind(gltf: &Value, names: &[String], friendly: &[String]) -> Result<Defin
         .filter(|(_, name)| name.starts_with("AB_ROOT"))
     {
         let chain = read_chain(index, name, |node| {
-            let name = names.get(node).context("chain joint outside skeleton")?;
+            let name = lookup!(names[node] => "chain joint outside skeleton")?;
             let child = nodes[node]["children"].as_array().and_then(|c| c.first());
             let child = match child {
                 Some(child) => Some(child.as_u64().context("invalid chain child")?.try_into()?),

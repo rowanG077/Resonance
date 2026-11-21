@@ -32,17 +32,14 @@ pub fn capture_scene(
     Ok((definition, field))
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(entry, interactions, collision, movies, battle_music), strict)]
 pub struct Definition {
     #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<EntryTask>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interactions: Vec<Interaction>,
     #[asset_schema(as = "crate::media::links::FieldSceneFile")]
     pub scene: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[asset_schema(as = "Option<crate::media::links::MeshFile>")]
     pub collision: Option<String>,
     #[asset_schema(as = "crate::media::links::FieldActorsFile")]
@@ -53,11 +50,9 @@ pub struct Definition {
     )]
     pub audio: crate::field_audio::document::Definition,
     /// Movie inventory for tools. Playback follows the active script and bindings.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub movies: BTreeSet<crate::movie::Key>,
     #[serde(default, skip_serializing_if = "RingScenery::is_none")]
     pub ring_scenery: RingScenery,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle_music: Option<crate::music::Key>,
 }
 
@@ -71,13 +66,11 @@ pub struct Interaction {
 }
 
 /// A field-local task compiled from the same captured script modules as its services.
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(arguments, on), strict)]
 pub struct EntryTask {
     pub module: String,
     pub task: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arguments: Vec<symphonia_script::authored::ScriptValue>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub on: EntryWhen,
 }
 
@@ -399,186 +392,112 @@ fn prepare_clips<'a>(
     common: Option<&Common>,
     motions: &mut Motions,
 ) -> Result<()> {
-    // Match the checkpoint's source-grouped, four-worker preparation. Reads
-    // remain on the snapshot thread; workers share only immutable captured bytes.
+    use crate::{BoundMotion, MotionInput, MotionSource, MotionSources, animation::MotionRef};
+    use std::collections::btree_map::Entry;
+    // Reads remain on the snapshot thread. Every target borrows its output
+    // slot directly, so workers share only immutable bytes, joints and bones.
     struct Target<'a> {
-        part: usize,
-        clip: usize,
         bones: &'a [String],
         joints: &'a crate::JointMap,
-        motion: Option<Arc<crate::animation::Motion>>,
+        output: &'a mut Option<BoundMotion>,
     }
-    struct Request<'a> {
-        named: Option<Arc<crate::animation::NamedMotion>>,
-        targets: Vec<Target<'a>>,
-    }
-    struct Job<'a> {
+    #[derive(Default)]
+    struct Bank<'a> {
         bytes: Arc<[u8]>,
-        clips: BTreeMap<crate::animation::MotionRef, Request<'a>>,
-    }
-    impl Job<'_> {
-        fn prepare(&mut self, common: Option<&Common>) -> Result<()> {
-            let mut sources = crate::MotionSources::new();
-            for (reference, request) in &mut self.clips {
-                let named = match &request.named {
-                    Some(named) => named.clone(),
-                    None => match common {
-                        Some(common) => common.decode(reference, &self.bytes, &mut sources)?,
-                        None => crate::MotionSource::capture(&mut sources, reference, &self.bytes)?
-                            .named(reference)?,
-                    },
-                };
-                for target in &mut request.targets {
-                    target.motion = Some(
-                        named
-                            .bind_shared(target.bones, target.joints)
-                            .with_context(|| format!("decode field motion {reference:?}"))?,
-                    );
-                }
-                request.named = Some(named);
-            }
-            Ok(())
-        }
+        clips: BTreeMap<MotionRef, Vec<Target<'a>>>,
     }
     let parts: Vec<_> = parts.collect();
-    let mut results: Vec<Vec<_>> = parts
-        .iter()
-        .map(|part| {
-            (0..part.clips.len())
-                .map(|index| {
-                    part.retained_motion(index)
-                        .map(|(input, motion)| (input.clone(), motion.clone()))
-                })
-                .collect()
-        })
-        .collect();
-    let mut sources = vec![Vec::new(); parts.len()];
-    let mut jobs = BTreeMap::<crate::media::StorageKey, Job<'_>>::new();
-    for (part_index, part) in parts.iter().enumerate() {
-        for (clip_index, clip) in part.clips.iter().enumerate() {
+    let mut outputs: Vec<_> = parts.iter().map(|part| part.retained_motions()).collect();
+    let mut jobs = BTreeMap::new();
+    for (model, slots) in parts.iter().zip(&mut outputs) {
+        for (clip, output) in model.clips.iter().zip(slots) {
             if bank.is_some_and(|bank| clip.animation_resource != Some(bank)) {
                 continue;
             }
             let reference = read.resolve(&clip.motion)?.motion()?;
             let job = match jobs.entry(reference.source.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let bytes = read.read(&clip.motion)?;
-                    entry.insert(Job {
-                        bytes,
-                        clips: BTreeMap::new(),
-                    })
-                }
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Bank {
+                    bytes: read.read(&clip.motion)?,
+                    clips: BTreeMap::new(),
+                }),
             };
-            let request = job
-                .clips
-                .entry(reference)
-                .or_insert_with_key(|reference| Request {
-                    named: motions
-                        .get(reference)
-                        .filter(|(captured, _)| crate::same_bytes(captured, &job.bytes))
-                        .map(|(_, named)| named.clone()),
-                    targets: Vec::new(),
-                });
-            request.targets.push(Target {
-                part: part_index,
-                clip: clip_index,
-                bones: &part.bone_names,
+            job.clips.entry(reference).or_default().push(Target {
+                bones: &model.bone_names,
                 joints: &clip.joints,
-                motion: None,
+                output,
             });
         }
     }
-    let mut jobs: Vec<_> = jobs.into_values().collect();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4);
-    if workers > 1 && jobs.len() >= 8 {
-        let pending = std::sync::Mutex::new(jobs.iter_mut());
-        std::thread::scope(|scope| -> Result<()> {
-            let workers: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| -> Result<()> {
-                        loop {
-                            let Some(job) = pending.lock().unwrap().next() else {
-                                return Ok(());
-                            };
-                            job.prepare(common)?;
-                        }
-                    })
-                })
-                .collect();
-            // Always join every worker before returning or mutating any target.
-            let results: Vec<_> = workers
-                .into_iter()
-                .map(|worker| {
-                    worker
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("animation preparation worker panicked"))?
-                })
-                .collect();
-            results.into_iter().collect()
-        })?;
-    } else {
-        jobs.iter_mut().try_for_each(|job| job.prepare(common))?;
-    }
-    for job in jobs {
-        for (reference, request) in job.clips {
-            let named = request.named.unwrap();
-            let mut retained_parts = BTreeSet::new();
-            for target in request.targets {
-                let input = crate::MotionInput {
-                    reference: reference.clone(),
-                    bytes: job.bytes.clone(),
+
+    // One bank per job, up to four workers. A clip is decoded once even
+    // when it is bound to different models or selected through aliases.
+    let decoded = crate::library::ordered(
+        jobs.into_values(),
+        (8, 4, 1),
+        "animation preparation worker panicked",
+        |job| {
+            let mut sources = MotionSources::new();
+            let mut clips = Vec::new();
+            for (reference, targets) in job.clips {
+                let named = match motions.get(&reference) {
+                    Some((bytes, named)) if crate::same_bytes(bytes, &job.bytes) => named.clone(),
+                    _ => match common {
+                        Some(common) => common.decode(&reference, &job.bytes, &mut sources)?,
+                        None => MotionSource::capture(&mut sources, &reference, &job.bytes)?
+                            .named(&reference)?,
+                    },
                 };
-                results[target.part][target.clip] = Some((input, target.motion.unwrap()));
-                if common.is_some() && retained_parts.insert(target.part) {
-                    sources[target.part].push(named.clone());
+                let input = Arc::new(MotionInput {
+                    reference,
+                    bytes: job.bytes.clone(),
+                    _source: common.map(|_| named.clone()),
+                });
+                for target in targets {
+                    let motion = named
+                        .bind_shared(target.bones, target.joints)
+                        .with_context(|| format!("decode field motion {:?}", input.reference))?;
+                    *target.output = Some((input.clone(), motion));
+                }
+                if common.is_none() {
+                    clips.push((input.reference.clone(), (input.bytes.clone(), named)));
                 }
             }
-            if common.is_none() {
-                motions.insert(reference, (job.bytes.clone(), named));
-            }
-        }
-    }
-    for ((part, prepared), sources) in parts.into_iter().zip(results).zip(sources) {
-        part.retain_motions_with_sources(prepared, sources);
+            Ok(clips)
+        },
+    )?;
+    motions.extend(decoded.into_iter().flatten());
+    for (part, prepared) in parts.into_iter().zip(outputs) {
+        part.retain_motions(prepared);
     }
     Ok(())
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(
+    omit_none,
+    sparse(camera_tracks, texture_animations, unbound_geometry, overlays),
+    strict
+)]
 pub struct Scene {
     pub parts: Vec<ScenePart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[asset_schema(as = "Option<crate::media::links::ImageFile>")]
     pub panorama: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub water: Option<FieldWater>,
     #[serde(default, skip_serializing_if = "EnvironmentDocument::is_empty")]
     pub environment: EnvironmentDocument,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[asset_schema(as = "BTreeMap<u32, crate::media::links::CameraFile>")]
     pub camera_tracks: BTreeMap<u32, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub texture_animations: Vec<FieldTextureAnimation>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbound_geometry: Vec<UnboundGeometry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_shadow: Option<ContactShadow>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[asset_schema(as = "Option<crate::media::links::ImageFile>")]
     pub toon_ramp: Option<String>,
     #[serde(rename = "settings")]
     pub effects: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<crate::effect::BlinkCycle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub particles: Option<BTreeMap<i32, crate::effect::FlutterRecipe>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[asset_schema(as = "BTreeMap<i32, crate::media::links::OverlayFile>")]
     pub overlays: BTreeMap<i32, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_point: Option<settings::SavePointText>,
 }
 
@@ -588,22 +507,17 @@ pub struct Collision {
     pub regions: Vec<CollisionGroup>,
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Model {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<crate::characters::Key>,
     /// Explicit original-model provenance for native face/accessory recipes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_resource: Option<u32>,
     /// Service roles select an actual motion declared on this model's primary part.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_motions: BTreeMap<ServiceMotion, ServiceMotionBinding>,
     #[serde(flatten, with = "crate::model_parts")]
     pub parts: Vec<ScenePart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[asset_schema(as = "Option<crate::media::links::MeshFile>")]
     pub collision: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_geometry: Vec<String>,
 }
 

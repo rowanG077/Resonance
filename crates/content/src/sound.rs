@@ -7,8 +7,7 @@ use anyhow::{Context, Result, ensure};
 
 pub type Key = ResourceKey<Definition>;
 
-#[symphonia_script::asset(omit_none)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, omit_none)]
 pub enum Definition {
     Effect {
         #[asset_schema(as = "crate::media::links::Effect")]

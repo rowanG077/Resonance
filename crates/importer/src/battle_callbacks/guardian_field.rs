@@ -1,7 +1,7 @@
 //! Guardian Field's executable callback uses ordinary contacts and recovery.
 use super::*;
 
-pub(super) fn attach(image: &pe::Image, bytes: &[u8], attack: &mut Attack) -> Result<()> {
+pub(super) fn attach(image: &PeImage, bytes: &[u8], attack: &mut Attack) -> Result<()> {
     let callback = Callback::read(image, 150)?;
     let code = callback.code;
     ensure!(
@@ -15,8 +15,8 @@ pub(super) fn attach(image: &pe::Image, bytes: &[u8], attack: &mut Attack) -> Re
         (
             callback.age(0xf3)?,
             Event::HealOtherAllies {
-                radius: image.double_as_float(pe::word(code, 0xc3)?)?,
-                percent: pe::word(code, 0xef)?.try_into()?,
+                radius: image.double_as_float(word(code, 0xc3)?)?,
+                percent: word(code, 0xef)?.try_into()?,
                 tint: Some(code[0xd8..0xdb].try_into()?),
             },
         ),
@@ -26,19 +26,19 @@ pub(super) fn attach(image: &pe::Image, bytes: &[u8], attack: &mut Attack) -> Re
     // every period thereafter, excluding the end tick.
     let first = code[0x168];
     let end = code[0x172];
-    let period = pe::word(code, 0x17f)? as usize;
+    let period = word(code, 0x17f)? as usize;
     ensure!(
         period > 0 && code[0x17c] == first,
         "unknown Guardian Field pulse interval"
     );
-    let single = |at| image.float(pe::word(code, at)?);
+    let single = |at| image.float(word(code, at)?);
     let pulse = stationary_pulse(
         code[0x1d1].into(),
         single(0x1b0)?,
         single(0x19d)?,
         single(0x1fa)?,
     );
-    let rules = crate::le::section(bytes, 0, "missing Guardian Field hit rules")?;
+    let rules = le::section(bytes, 0, "missing Guardian Field hit rules")?;
     let hit = crate::battle_party_native::HitRules::local(rules).decode(
         0,
         DamageKind::Slash,

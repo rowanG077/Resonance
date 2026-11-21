@@ -92,39 +92,6 @@ impl<H, const N: usize> NativeBindings<H, N> {
     }
 }
 impl<H> NativeBindings<H> {
-    /// Duplicate IDs are errors, including when this builder is evaluated at compile time.
-    pub const fn register(
-        self,
-        opcode: u8,
-        arguments: usize,
-        returns_value: bool,
-        handler: NativeHandler<H>,
-    ) -> Self {
-        self.register_handler(
-            opcode as usize,
-            arguments,
-            returns_value,
-            None,
-            &[],
-            Handler::Scalar(handler),
-        )
-    }
-    pub const fn register_values(
-        self,
-        opcode: u8,
-        arguments: usize,
-        returns_value: bool,
-        handler: NativeValueHandler<H>,
-    ) -> Self {
-        self.register_handler(
-            opcode as usize,
-            arguments,
-            returns_value,
-            None,
-            &[],
-            Handler::Values(handler),
-        )
-    }
     pub fn get(&self, opcode: u8) -> Option<&NativeBinding<H>> {
         self.entries[usize::from(opcode)].as_ref()
     }
@@ -149,42 +116,85 @@ impl<H> NativeBindings<H> {
 }
 // Keep the scalar and resource-aware builders identical. The handler type
 // must be concrete so a closure can coerce to a function pointer in a const.
-macro_rules! authored_functions {
-    ($variant:ident, $handler:ident, $typed:ident, $function:ident, $named:ident) => {
-        pub const fn $typed(self, declaration: NativeDeclaration, handler: $handler<H>) -> Self {
-            self.register_declaration(declaration, &[], Handler::$variant(handler))
+macro_rules! bindings {
+    ($variant:ident, $handler:ident, $scenario:ident, $typed:ident, $function:ident, $named:ident) => {
+        impl<H> NativeBindings<H> {
+            /// Duplicate IDs are errors, including when evaluated at compile time.
+            pub const fn $scenario(
+                self,
+                opcode: u8,
+                arguments: usize,
+                returns_value: bool,
+                handler: $handler<H>,
+            ) -> Self {
+                self.register_handler(
+                    opcode as usize,
+                    arguments,
+                    returns_value,
+                    None,
+                    &[],
+                    Handler::$variant(handler),
+                )
+            }
         }
 
-        pub const fn $function(
-            self,
-            name: &'static str,
-            parameters: &'static [Type],
-            result: Option<Type>,
-            suspends: bool,
-            handler: $handler<H>,
-        ) -> Self {
-            let declaration = self.declare(name, parameters, result, suspends);
-            self.$typed(declaration, handler)
-        }
+        impl<H> AuthoredBindings<H> {
+            pub const fn $typed(
+                self,
+                declaration: NativeDeclaration,
+                handler: $handler<H>,
+            ) -> Self {
+                self.register_declaration(declaration, &[], Handler::$variant(handler))
+            }
 
-        pub const fn $named(
-            self,
-            name: &'static str,
-            names: &'static [&'static str],
-            parameters: &'static [Type],
-            result: Option<Type>,
-            suspends: bool,
-            handler: $handler<H>,
-        ) -> Self {
-            assert!(
-                names.len() == parameters.len(),
-                "expected one name per native parameter"
-            );
-            let declaration = self.declare(name, parameters, result, suspends);
-            self.register_declaration(declaration, names, Handler::$variant(handler))
+            pub const fn $function(
+                self,
+                name: &'static str,
+                parameters: &'static [Type],
+                result: Option<Type>,
+                suspends: bool,
+                handler: $handler<H>,
+            ) -> Self {
+                let declaration = self.declare(name, parameters, result, suspends);
+                self.$typed(declaration, handler)
+            }
+
+            pub const fn $named(
+                self,
+                name: &'static str,
+                names: &'static [&'static str],
+                parameters: &'static [Type],
+                result: Option<Type>,
+                suspends: bool,
+                handler: $handler<H>,
+            ) -> Self {
+                assert!(
+                    names.len() == parameters.len(),
+                    "expected one name per native parameter"
+                );
+                let declaration = self.declare(name, parameters, result, suspends);
+                self.register_declaration(declaration, names, Handler::$variant(handler))
+            }
         }
     };
 }
+
+bindings!(
+    Scalar,
+    NativeHandler,
+    register,
+    register_typed,
+    function,
+    named_function
+);
+bindings!(
+    Values,
+    NativeValueHandler,
+    register_values,
+    register_typed_values,
+    function_values,
+    named_function_values
+);
 
 impl<H> AuthoredBindings<H> {
     /// Borrow the promoted constant even for hosts with non-static lifetimes.
@@ -199,21 +209,6 @@ impl<H> AuthoredBindings<H> {
     pub fn get(&self, opcode: u16) -> Option<&NativeBinding<H>> {
         self.entries.get(usize::from(opcode))?.as_ref()
     }
-    authored_functions!(
-        Scalar,
-        NativeHandler,
-        register_typed,
-        function,
-        named_function
-    );
-    authored_functions!(
-        Values,
-        NativeValueHandler,
-        register_typed_values,
-        function_values,
-        named_function_values
-    );
-
     /// Explicit opcodes may already occupy slots in the table.
     const fn declare(
         &self,

@@ -6,8 +6,7 @@ use super::{
     visual::{ModelVisual, ParticleVisual},
 };
 
-#[symphonia_script::asset(PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 #[derive(symphonia_script::TryMap)]
 pub enum Declaration<Child = u16> {

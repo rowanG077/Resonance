@@ -8,11 +8,19 @@ impl Snapshot {
         Capture(Arc::new(Mutex::new(self)))
     }
 
-    pub(super) fn with_shared_reader<T>(
+    fn branch(&self) -> Self {
+        let mut branch = self
+            .library
+            .snapshot_with_tables(self.message_tables.clone());
+        branch.captured.common = self.captured.common.clone();
+        branch
+    }
+
+    pub(super) fn with_shared_reader(
         &mut self,
         path: &StorageKey,
-        operation: impl FnOnce(&mut Snapshot) -> Result<T>,
-    ) -> Result<T> {
+        request: Request,
+    ) -> Result<Option<Arc<[u8]>>> {
         let source = self.source.as_ref().unwrap().clone();
         let path_lock = source
             .lock()
@@ -24,25 +32,36 @@ impl Snapshot {
         let _reading = path_lock.lock().unwrap();
         let mut reader = {
             let source = source.lock().unwrap();
-            let mut reader = source
-                .library
-                .snapshot_with_tables(source.message_tables.clone());
+            let mut reader = source.branch();
             reader.source = source.source.clone();
-            reader.captured.common = source.captured.common.clone();
             reader.reused = source.reused.clone();
             reader.merge_reader_path(path, &source, 0);
             reader
         };
         // Slow storage and injected I/O delays must not hold
         // the namespace mutex. One path lock still serializes its first capture.
-        let result = operation(&mut reader)?;
+        // The immediate capture owns playback. A nested view still shares
+        // its original stream with ancestors without extending their pins.
+        let bytes = if matches!(request, Request::Pin) {
+            reader.acquire(path, Request::Stream)?;
+            reader.keep_stream(path);
+            None
+        } else {
+            reader.acquire(path, request)?
+        };
+        // A read of common startup bytes also publishes the dependency.
+        if let Some(selected) = &bytes
+            && !reader.captured.bytes.contains_key(path)
+        {
+            reader.captured.record(path, selected.clone());
+        }
         let disk_bytes = reader.captured.disk_bytes;
         source
             .lock()
             .unwrap()
             .merge_reader_path(path, &reader, disk_bytes);
         self.merge_reader_path(path, &reader, disk_bytes);
-        Ok(result)
+        Ok(bytes)
     }
 
     fn merge_reader_path(&mut self, path: &StorageKey, reader: &Snapshot, disk_bytes: u64) {
@@ -68,10 +87,7 @@ impl Snapshot {
 impl Capture {
     pub fn view(&self) -> Snapshot {
         let source = self.0.lock().unwrap();
-        let mut snapshot = source
-            .library
-            .snapshot_with_tables(source.message_tables.clone());
-        snapshot.captured.common = source.captured.common.clone();
+        let mut snapshot = source.branch();
         if let Some(common) = &snapshot.captured.common {
             snapshot
                 .captured

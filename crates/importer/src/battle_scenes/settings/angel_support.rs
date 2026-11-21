@@ -1,14 +1,13 @@
 //! Party benefits scheduled inside Colette's prayer and attack callbacks.
-use super::{Definition, Result, pe};
-use crate::battle_projectiles::call;
-use anyhow::ensure;
+use super::Definition;
+use crate::{battle_projectiles::call, prelude::*};
 use resonance_content::battle_scene::{
     CasterLift, DistanceRecovery, PatternContact, PatternEffect, PatternOrigin, PatternPlacement,
     PatternPolicy, PatternSpell, RecipientEffect, Recovery, RecoveryBenefit,
     RecoveryEffectPlacement, RecoveryOrigin, RecoveryTargets, SpellRecipe,
 };
 
-pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Result<()> {
+pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result<()> {
     // Both prayer gestures load the playback rate nine bytes after their tick.
     let caster_pose = |tick, clip, lift| -> Result<_> {
         let gesture = resonance_content::battle_action::ActionPose {
@@ -16,7 +15,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             start: 0.,
             end: None,
             repeat: image.byte(clip - 10)? != 0,
-            rate: image.float(image.word(tick + 9)?)?,
+            rate: image.load_float(tick + 9)?,
             blend: image.byte(clip - 2)?,
         };
         Ok(PatternPolicy::CasterPose {
@@ -67,7 +66,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         ),
         0x418700 => {
             // FLD1 starts the rise. The fall loads its negative from the constant table.
-            let rise_speed = -image.float(image.word(0x418bdc)?)?;
+            let rise_speed = -image.load_float(0x418bdc)?;
             ensure!(
                 image.slice(0x418a8c, 2)? == [0xd9, 0xe8] && rise_speed == 1.,
                 "unknown Sacrifice lift"
@@ -160,7 +159,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         startup_member: None,
         ring: None,
         aid_response: false,
-        flash: Some(image.slice(flash, 3)?.try_into()?),
+        flash: Some(*image.bytes::<3>(flash)?),
     });
     Ok(())
 }

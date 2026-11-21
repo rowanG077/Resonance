@@ -1,598 +1,217 @@
 //! Skit identities and initial resource names from the maintained retail filename/title bindings.
-ids! {
-    pub enum SkitId: u16 {
-        WhatsTheTempleLike = 1 => "whats-the-temple-like",
-        TheJourney = 2 => "the-journey",
-        RestlessNoishe = 3 => "restless-noishe",
-        WhatIsColetteHiding = 4 => "what-is-colette-hiding",
-        EmptyId5 = 5 => "empty",
-        ToPalmacosta = 6 => "to-palmacosta",
-        TheOssaTrail = 7 => "the-ossa-trail",
-        AnAssassin = 8 => "an-assassin",
-        DorrOfPalmacosta = 9 => "dorr-of-palmacosta",
-        Imposters = 10 => "imposters",
-        DontTellLloyd = 11 => "dont-tell-lloyd",
-        TheyreElves = 12 => "theyre-elves",
-        LloydConfessesHisLove = 13 => "lloyd-confesses-his-love",
-        DontGiveUp = 14 => "dont-give-up",
-        AngryNoishe = 15 => "angry-noishe",
-        TetheallaTheFlourishingWorld = 16 => "tethealla-the-flourishing-world",
-        Similar = 17 => "similar",
-        HurryAlongTheTetheallaBridge = 18 => "hurry-along-the-tethealla-bridge",
-        HalfElvesInTethealla = 19 => "half-elves-in-tethealla",
-        CorrineInDanger = 20 => "corrine-in-danger",
-        PrettyBoysDieYoung = 21 => "pretty-boys-die-young",
-        WeirdGuest = 22 => "weird-guest",
-        UseYourHead = 23 => "use-your-head",
-        IsTabathaAnAngel = 24 => "is-tabatha-an-angel",
-        FightWithYourFeet = 25 => "fight-with-your-feet",
-        SheenasRealName = 26 => "sheenas-real-name",
-        DoYourBest = 27 => "do-your-best",
-        ThankYouCorrine = 28 => "thank-you-corrine",
-        ICantTellAnyone = 29 => "i-cant-tell-anyone",
-        LetsBeFriends = 30 => "lets-be-friends",
-        KendamaAndMithos = 31 => "kendama-and-mithos",
-        TwoWhoCantReturn = 32 => "two-who-cant-return",
-        WhatZelosWants = 33 => "what-zelos-wants",
-        WhatSheenaGave = 34 => "what-sheena-gave",
-        Traitors = 35 => "traitors",
-        ShesAWalkingBomb = 36 => "shes-a-walking-bomb",
-        HumanRanchRebuilt = 37 => "human-ranch-rebuilt",
-        BetterToBeDeceived = 38 => "better-to-be-deceived",
-        Enemies = 39 => "enemies",
-        DontBetrayMe = 40 => "dont-betray-me",
-        WhatIsBest = 41 => "what-is-best",
-        MyExsphere = 42 => "my-exsphere",
-        EndOfTheRevenge = 43 => "end-of-the-revenge",
-        TheConman = 44 => "the-conman",
-        GreatMysteriousHandsomeWarrior = 45 => "great-mysterious-handsome-warrior",
-        FifteenYearsFromNow = 46 => "fifteen-years-from-now",
-        CursedSwordOfNebilim = 47 => "cursed-sword-of-nebilim",
-        YouHaveUs = 48 => "you-have-us",
-        Dolls = 49 => "dolls",
-        GoodDoctor = 50 => "good-doctor",
-        HeWasMyFriend = 51 => "he-was-my-friend",
-        ChiefAwakens = 52 => "chief-awakens",
-        CorrineIsCallingMe = 53 => "corrine-is-calling-me",
-        EmptyId54 = 54 => "empty",
-        PactWithMaxwell = 55 => "pact-with-maxwell",
-        ZelosBetrayal = 56 => "zelos-betrayal",
-        AfterTheBattle = 57 => "after-the-battle",
-        DearFriend = 58 => "dear-friend",
-        Sacrifices = 59 => "sacrifices",
-        ForestOfTheElves = 60 => "forest-of-the-elves",
-        SwordsFromTwoFathers = 61 => "swords-from-two-fathers",
-        PitifulMithos = 62 => "pitiful-mithos",
-        NoTurningBack = 63 => "no-turning-back",
-        DerrisEmblem = 64 => "derris-emblem",
-        TheDarknessInMithos = 65 => "the-darkness-in-mithos",
-        GettingBoring = 66 => "getting-boring",
-        LloydsBadHabit = 67 => "lloyds-bad-habit",
-        SummonerSheena = 68 => "summoner-sheena",
-        LooksCanBeDeceiving = 69 => "looks-can-be-deceiving",
-        TopOfTheClass = 70 => "top-of-the-class",
-        ToBecomeAnAngel = 71 => "to-become-an-angel",
-        LloydPraised = 72 => "lloyd-praised",
-        PalmacostasFuture = 73 => "palmacostas-future",
-        AngelLanguage = 74 => "angel-language",
-        Someday = 75 => "someday",
-        MysteryOfTheDesians = 76 => "mystery-of-the-desians",
-        ParentalLove = 77 => "parental-love",
-        HesAFather = 78 => "hes-a-father",
-        LeaveItToMe = 79 => "leave-it-to-me",
-        TragedyInLuin = 80 => "tragedy-in-luin",
-        TheTruth = 81 => "the-truth",
-        JustAnotherPact = 82 => "just-another-pact",
-        PresidentsJob = 83 => "presidents-job",
-        ShamefulKnowledge = 84 => "shameful-knowledge",
-        TheLifeSheChose = 85 => "the-life-she-chose",
-        ColetteDressedUp = 86 => "colette-dressed-up",
-        KindHeart = 87 => "kind-heart",
-        ImSorry = 88 => "im-sorry",
-        EscapeRate = 89 => "escape-rate",
-        AncestralObsidianJewel = 90 => "ancestral-obsidian-jewel",
-        ThePowerOfExspheres = 91 => "the-power-of-exspheres",
-        TheSecondRanch = 92 => "the-second-ranch",
-        MakeSense = 93 => "make-sense",
-        Avenge = 94 => "avenge",
-        WhenTheWorldsSplitApart = 95 => "when-the-worlds-split-apart",
-        DarknessBeam = 96 => "darkness-beam",
-        AskaFascinating = 97 => "aska-fascinating",
-        GiveTheFluteToMithos = 98 => "give-the-flute-to-mithos",
-        Trust = 99 => "trust",
-        WhereShallWeLiveTetheallaTeam = 100 => "where-shall-we-live-tethealla-team",
-        WhereShallWeLiveSylvarantTeam = 101 => "where-shall-we-live-sylvarant-team",
-        Mother = 102 => "mother",
-        TheEternalObsession = 103 => "the-eternal-obsession",
-        ThroughTheForest = 104 => "through-the-forest",
-        EmptyPaddedId105 = 105 => "empty-padded",
-        EmptyPaddedId106 = 106 => "empty-padded",
-        EmptyId107 = 107 => "empty",
-        EmptyId108 = 108 => "empty",
-        TestForTheChosen = 250 => "test-for-the-chosen",
-        PanaceaBottle = 251 => "panacea-bottle",
-        DesiansAttack = 252 => "desians-attack",
-        FeelsDifferent = 253 => "feels-different",
-        ComboLloydAndColette = 254 => "combo-lloyd-and-colette",
-        ComboLloydAndGenis = 255 => "combo-lloyd-and-genis",
-        ComboLloydAndRaine = 256 => "combo-lloyd-and-raine",
-        ComboLloydAndKratos = 257 => "combo-lloyd-and-kratos",
-        ComboLloydAndSheena = 258 => "combo-lloyd-and-sheena",
-        ComboLloydAndZelos = 259 => "combo-lloyd-and-zelos",
-        ComboLloydAndRegal = 260 => "combo-lloyd-and-regal",
-        ComboLloydAndPresea = 261 => "combo-lloyd-and-presea",
-        ComboAgainLloydAndPresea = 262 => "combo-again-lloyd-and-presea",
-        AnAdultsSenseOfTaste = 263 => "an-adults-sense-of-taste",
-        ChefRaine = 264 => "chef-raine",
-        TooHot = 265 => "too-hot",
-        LightEater = 266 => "light-eater",
-        ICanTasteAgain = 267 => "i-can-taste-again",
-        ChefRegal = 268 => "chef-regal",
-        UnforgettableTaste = 269 => "unforgettable-taste",
-        MasterChefGenis = 270 => "master-chef-genis",
-        DwarvenPotLuckSurprise = 271 => "dwarven-pot-luck-surprise",
-        EmptyId272 = 272 => "empty",
-        EmptyId273 = 273 => "empty",
-        EmptyId274 = 274 => "empty",
-        EmptyId275 = 275 => "empty",
-        EmptyId276 = 276 => "empty",
-        EmptyId277 = 277 => "empty",
-        RemnantsOfTheGiantTree = 278 => "remnants-of-the-giant-tree",
-        EmptyId279 = 279 => "empty",
-        ThePowerThatTranscendsTime = 280 => "the-power-that-transcends-time",
-        EliteFromTheUnderworld = 281 => "elite-from-the-underworld",
-        EliteFromTheUnderworldReturns = 282 => "elite-from-the-underworld-returns",
-        EliteFromTheUnderworldTakeThree = 283 => "elite-from-the-underworld-take-three",
-        EmptyPaddedId284 = 284 => "empty-padded",
-        EmptyId350 = 350 => "empty",
-        TheWantedPoster = 450 => "the-wanted-poster",
-        IDontSleepInClass = 451 => "i-dont-sleep-in-class",
-        KnowTheEnemy = 452 => "know-the-enemy",
-        EmptyPaddedId453 = 453 => "empty-padded",
-        Prayer = 454 => "prayer",
-        SenseOfDirection = 455 => "sense-of-direction",
-        EmptyPaddedId456 = 456 => "empty-padded",
-        EmptyPaddedId457 = 457 => "empty-padded",
-        IntellectualHunnies = 458 => "intellectual-hunnies",
-        EmptyPaddedId459 = 459 => "empty-padded",
-        EmptyPaddedId460 = 460 => "empty-padded",
-        PrayForColettesSafety = 461 => "pray-for-colettes-safety",
-        EmptyPaddedId462 = 462 => "empty-padded",
-        NotTheTimeToWanderOff = 463 => "not-the-time-to-wander-off",
-        EmptyPaddedId464 = 464 => "empty-padded",
-        EmptyId465 = 465 => "empty",
-        EmptyPaddedId466 = 466 => "empty-padded",
-        RegalsSuggestion = 467 => "regals-suggestion",
-        LloydsSuggestion = 468 => "lloyds-suggestion",
-        EmptyPaddedId469 = 469 => "empty-padded",
-        TheDesianHero = 470 => "the-desian-hero",
-        AFineChosen = 471 => "a-fine-chosen",
-        ChildhoodMemory = 472 => "childhood-memory",
-        Maxwell = 473 => "maxwell",
-        EmptyPaddedId474 = 474 => "empty-padded",
-        EmptyPaddedId475 = 475 => "empty-padded",
-        WelcomeBackColette = 476 => "welcome-back-colette",
-        WelcomeBackGenis = 477 => "welcome-back-genis",
-        WelcomeBackRaine = 478 => "welcome-back-raine",
-        WelcomeBackPresea = 479 => "welcome-back-presea",
-        WelcomeBackSheena = 480 => "welcome-back-sheena",
-        WelcomeBackZelos = 481 => "welcome-back-zelos",
-        WelcomeBackRegal = 482 => "welcome-back-regal",
-        WelcomeBackKratos = 483 => "welcome-back-kratos",
-        SleeplessNight = 484 => "sleepless-night",
-        WhyIsColette = 485 => "why-is-colette",
-        KratosAndNoishe = 486 => "kratos-and-noishe",
-        EmptyId487 = 487 => "empty",
-        EmptyId488 = 488 => "empty",
-        EternalSwordAndTheRight = 489 => "eternal-sword-and-the-right",
-        BornToSaveTheWorld = 490 => "born-to-save-the-world",
-        TheFirstPact = 491 => "the-first-pact",
-        Heimdall = 492 => "heimdall",
-        EmptyPaddedId493 = 493 => "empty-padded",
-        ThereSheGoes = 494 => "there-she-goes",
-        EmptyPaddedId495 = 495 => "empty-padded",
-        EmptyPaddedId496 = 496 => "empty-padded",
-        SheenasNightmare = 497 => "sheenas-nightmare",
-        HumanRanch = 498 => "human-ranch",
-        EmptyId499 = 499 => "empty",
-        EmptyId500 = 500 => "empty",
-        EmptyId501 = 501 => "empty",
-        ColetteMakingFriends = 502 => "colette-making-friends",
-        ColetteFearOfDying = 503 => "colette-fear-of-dying",
-        ColetteWantsADog = 504 => "colette-wants-a-dog",
-        ColetteDragonWagonRide = 505 => "colette-dragon-wagon-ride",
-        ColetteTetheallasPoverty = 506 => "colette-tetheallas-poverty",
-        ColetteEightHundredYearsOfPeace = 507 => "colette-eight-hundred-years-of-peace",
-        GenisPurposeOfTheJourney = 508 => "genis-purpose-of-the-journey",
-        GenisHomework = 509 => "genis-homework",
-        GenisAndLloydsFirstMeeting = 510 => "genis-and-lloyds-first-meeting",
-        GenisLearningToBeStubborn = 511 => "genis-learning-to-be-stubborn",
-        GenisCookingAndStudying = 512 => "genis-cooking-and-studying",
-        RaineScienceAndMagitechnology = 513 => "raine-science-and-magitechnology",
-        RaineWatchingLloydGrowUp = 514 => "raine-watching-lloyd-grow-up",
-        RaineStudyingWithoutSchool = 515 => "raine-studying-without-school",
-        RaineFollowingTheRecipe = 516 => "raine-following-the-recipe",
-        RaineFearOfWater = 517 => "raine-fear-of-water",
-        SheenasGuardianCards = 518 => "sheenas-guardian-cards",
-        SheenaTrustingFormerEnemies = 519 => "sheena-trusting-former-enemies",
-        SheenaAndLloydsSwordTraining = 520 => "sheena-and-lloyds-sword-training",
-        SheenasElementalResearchStudies = 521 => "sheenas-elemental-research-studies",
-        SheenaCryingAboutThePast = 522 => "sheena-crying-about-the-past",
-        ZelosMissingCasinosAndBars = 523 => "zelos-missing-casinos-and-bars",
-        ZelosAdviceAboutGirls = 524 => "zelos-advice-about-girls",
-        ZelosRichAndPoor = 525 => "zelos-rich-and-poor",
-        ZelosHidingHisTroubles = 526 => "zelos-hiding-his-troubles",
-        ZelosPopularityAsTheChosen = 527 => "zelos-popularity-as-the-chosen",
-        PreseasAge = 528 => "preseas-age",
-        PreseasFlyingCharms = 529 => "preseas-flying-charms",
-        PreseasFearOfDeath = 530 => "preseas-fear-of-death",
-        PreseaAsksWhoLloydLikes = 531 => "presea-asks-who-lloyd-likes",
-        PreseaGrowingOlder = 532 => "presea-growing-older",
-        RegalIdealsAndSacrifice = 533 => "regal-ideals-and-sacrifice",
-        RegalFundingReconstruction = 534 => "regal-funding-reconstruction",
-        RegalTrainingWithShackles = 535 => "regal-training-with-shackles",
-        RegalCookingAndStrength = 536 => "regal-cooking-and-strength",
-        RegalAndGrowingUp = 537 => "regal-and-growing-up",
-        KratosOnWorldRegeneration = 538 => "kratos-on-world-regeneration",
-        KratosLifeAsAMercenary = 539 => "kratos-life-as-a-mercenary",
-        KratosArrivalInIselia = 540 => "kratos-arrival-in-iselia",
-        KratosWarningToLloyd = 541 => "kratos-warning-to-lloyd",
-        LloydPortraitDemoId542 = 542 => "lloyd-portrait-demo",
-        LloydPortraitDemoId543 = 543 => "lloyd-portrait-demo",
-        ItllBeFine = 600 => "itll-be-fine",
-        DirkTheCraftsman = 601 => "dirk-the-craftsman",
-        TheOracle = 602 => "the-oracle",
-        DoIHaveTo = 603 => "do-i-have-to",
-        LloydsThoughtsOnAngels = 604 => "lloyds-thoughts-on-angels",
-        SoleRedeemingFeature = 605 => "sole-redeeming-feature",
-        GenisFriend = 606 => "genis-friend",
-        EvidenceOfColette = 607 => "evidence-of-colette",
-        LonelyDeparture = 608 => "lonely-departure",
-        WhyDoDesiansExist = 609 => "why-do-desians-exist",
-        GetStrong = 610 => "get-strong",
-        UnknownTechnology = 611 => "unknown-technology",
-        LloydAcknowledgesHisMistake = 612 => "lloyd-acknowledges-his-mistake",
-        HelpGenis = 613 => "help-genis",
-        GoodJobNoishe = 614 => "good-job-noishe",
-        JourneyToSaveTheWorld = 615 => "journey-to-save-the-world",
-        TheHoleInTheWall = 616 => "the-hole-in-the-wall",
-        NoisheWorries = 617 => "noishe-worries",
-        TeamCoordination = 618 => "team-coordination",
-        KratosIntention = 619 => "kratos-intention",
-        WereNotOnVacation = 620 => "were-not-on-vacation",
-        KratosTrainsLloyd = 621 => "kratos-trains-lloyd",
-        ImFine = 622 => "im-fine",
-        RaisedByADwarf = 623 => "raised-by-a-dwarf",
-        ColettesImposter = 624 => "colettes-imposter",
-        MysteryOfTheImposters = 625 => "mystery-of-the-imposters",
-        StrangeRaine = 626 => "strange-raine",
-        EmptyPaddedId627 = 627 => "empty-padded",
-        YggdrasillsAim = 628 => "yggdrasills-aim",
-        BetrayerKratos = 629 => "betrayer-kratos",
-        LloydHumiliated = 630 => "lloyd-humiliated",
-        KratosOurEnemy = 631 => "kratos-our-enemy",
-        HunniesOfTheWorld = 632 => "hunnies-of-the-world",
-        PreseasJob = 633 => "preseas-job",
-        SharpNosedSpottedJerboa = 634 => "sharp-nosed-spotted-jerboa",
-        TetheallasChosen = 635 => "tetheallas-chosen",
-        AngelYggdrasill = 636 => "angel-yggdrasill",
-        Flying = 637 => "flying",
-        ImAHypocrite = 638 => "im-a-hypocrite",
-        HappinessCharms = 639 => "happiness-charms",
-        OzetteAndColette = 640 => "ozette-and-colette",
-        TetheallasArchitecturalTechnology = 641 => "tetheallas-architectural-technology",
-        SheenasSpell = 642 => "sheenas-spell",
-        CuriosityTowardsTheUnknown = 643 => "curiosity-towards-the-unknown",
-        YouChangedToo = 644 => "you-changed-too",
-        WereAlike = 645 => "were-alike",
-        AGirlWhoLostHerHeart = 646 => "a-girl-who-lost-her-heart",
-        Ec = 647 => "ec",
-        ImSoTired = 648 => "im-so-tired",
-        ZelosPowerOfObservation = 649 => "zelos-power-of-observation",
-        CuteRibbon = 650 => "cute-ribbon",
-        TwoChosens = 651 => "two-chosens",
-        MizuhoKingdomOfGold = 652 => "mizuho-kingdom-of-gold",
-        MizuhoTheMysteriousKingdom = 653 => "mizuho-the-mysterious-kingdom",
-        PeopleOfMizuho = 654 => "people-of-mizuho",
-        LegendaryStrategy = 655 => "legendary-strategy",
-        BestStrategy = 656 => "best-strategy",
-        MizuhoTheMysticalVillage = 657 => "mizuho-the-mystical-village",
-        ReasonsForTheShackles = 658 => "reasons-for-the-shackles",
-        ChosenFromTheOtherWorld = 659 => "chosen-from-the-other-world",
-        SmallKnight = 660 => "small-knight",
-        MizuhosInformationNetwork = 661 => "mizuhos-information-network",
-        EmptyId662 = 662 => "empty",
-        Shackles = 663 => "shackles",
-        AutomaticDollTabatha = 664 => "automatic-doll-tabatha",
-        DirkAndAltessa = 665 => "dirk-and-altessa",
-        Homesick = 666 => "homesick",
-        YouAndIAre = 667 => "you-and-i-are",
-        ImTiredOfMines = 668 => "im-tired-of-mines",
-        BomberRing = 669 => "bomber-ring",
-        MachinesThatAreStillAlive = 670 => "machines-that-are-still-alive",
-        MineFromAncientTimes = 671 => "mine-from-ancient-times",
-        ImNotAKid = 672 => "im-not-a-kid",
-        IIIII = 673 => "i-i-i-i-i",
-        Reminiscent = 674 => "reminiscent",
-        SmallHope = 675 => "small-hope",
-        ColettesSecret = 676 => "colettes-secret",
-        PreseasWishTag = 677 => "preseas-wish-tag",
-        WishTagFromSacredWood = 678 => "wish-tag-from-sacred-wood",
-        WhenTheWishComesTrue = 679 => "when-the-wish-comes-true",
-        PokePoke = 680 => "poke-poke",
-        PactWithVolt = 681 => "pact-with-volt",
-        BeautifulMutualTrust = 682 => "beautiful-mutual-trust",
-        BornAsAHalfElf = 683 => "born-as-a-half-elf",
-        BewareOfLightning = 684 => "beware-of-lightning",
-        ForDepressedPeople = 685 => "for-depressed-people",
-        EmptyPaddedId686 = 686 => "empty-padded",
-        CommonAndSilly = 687 => "common-and-silly",
-        SmileAndForgive = 688 => "smile-and-forgive",
-        LloydReluctant = 689 => "lloyd-reluctant",
-        ThankYouForSavingMe = 690 => "thank-you-for-saving-me",
-        YoureNotAlone = 691 => "youre-not-alone",
-        TimeDoesNotGoBack = 692 => "time-does-not-go-back",
-        CuteAndStrongRibbon = 693 => "cute-and-strong-ribbon",
-        KendamaCompetition = 694 => "kendama-competition",
-        TheirRelationship = 695 => "their-relationship",
-        Paw = 696 => "paw",
-        SecretOfOzette = 697 => "secret-of-ozette",
-        MithosTheHero = 698 => "mithos-the-hero",
-        NoisheAndMithos = 699 => "noishe-and-mithos",
-        OldFriendOfNoishe = 700 => "old-friend-of-noishe",
-        OtherworldlyGate = 701 => "otherworldly-gate",
-        WhatRaineWants = 702 => "what-raine-wants",
-        WhatColetteWants = 703 => "what-colette-wants",
-        PastWounds = 704 => "past-wounds",
-        EmptyPaddedId705 = 705 => "empty-padded",
-        Avenged = 706 => "avenged",
-        RemoteIslandHumanRanch = 707 => "remote-island-human-ranch",
-        MemoriesOfCorrine = 708 => "memories-of-corrine",
-        NextChief = 709 => "next-chief",
-        Klonoa = 710 => "klonoa",
-        IsItAPunishment = 711 => "is-it-a-punishment",
-        IsItMyFault = 712 => "is-it-my-fault",
-        ChosensSickness = 713 => "chosens-sickness",
-        ToHeimdall = 714 => "to-heimdall",
-        FutureOfThisKingdom = 715 => "future-of-this-kingdom",
-        YourSisterHatesYou = 716 => "your-sister-hates-you",
-        AngelsWithoutSoul = 717 => "angels-without-soul",
-        StrangeCity = 718 => "strange-city",
-        GenisDisturbed = 719 => "genis-disturbed",
-        Weightless = 720 => "weightless",
-        EmptySilentWorld = 721 => "empty-silent-world",
-        AlmostToTheExit = 722 => "almost-to-the-exit",
-        LookingAtTheStars = 723 => "looking-at-the-stars",
-        MindOverMatter = 724 => "mind-over-matter",
-        NoisheInDanger = 725 => "noishe-in-danger",
-        LuinRebuilt3 = 726 => "luin-rebuilt-3",
-        LuinRebuilt4 = 727 => "luin-rebuilt-4",
-        LuinRebuilt = 728 => "luin-rebuilt",
-        LuinReborn = 729 => "luin-reborn",
-        LivingOurDaysToTheFullest = 730 => "living-our-days-to-the-fullest",
-        LloydsStatue = 731 => "lloyds-statue",
-        SheenasStatue = 732 => "sheenas-statue",
-        RainesStatue = 733 => "raines-statue",
-        EmptyPaddedId734 = 734 => "empty-padded",
-        GenisApprehensive = 735 => "genis-apprehensive",
-        Priorities = 736 => "priorities",
-        MartelsMemories = 737 => "martels-memories",
-        Hurry = 738 => "hurry",
-        WhenThisJourneyIsOver = 739 => "when-this-journey-is-over",
-        MithosCruxisCrystal = 740 => "mithos-cruxis-crystal",
-        PridefulElves = 741 => "prideful-elves",
-        NextStep = 742 => "next-step",
-        Recognition = 743 => "recognition",
-        AsLongAsGenisIsAlive = 744 => "as-long-as-genis-is-alive",
-        SearchingForColette = 745 => "searching-for-colette",
-        SearchingForGenis = 746 => "searching-for-genis",
-        SearchingForRaine = 747 => "searching-for-raine",
-        SearchingForSheena = 748 => "searching-for-sheena",
-        SearchingForZelos = 749 => "searching-for-zelos",
-        SearchingForPresea = 750 => "searching-for-presea",
-        SearchingForRegal = 751 => "searching-for-regal",
-        TheresStillTime = 752 => "theres-still-time",
-        MithosAbandonmentAndSadness = 753 => "mithos-abandonment-and-sadness",
-        MithosCrimeAndSadness = 754 => "mithos-crime-and-sadness",
-        NoishesMission = 755 => "noishes-mission",
-        SeparationOfDerrisKharlan = 756 => "separation-of-derris-kharlan",
-        ZelosHormones = 757 => "zelos-hormones",
-        RenegadesTechnology = 758 => "renegades-technology",
-        Tingles = 759 => "tingles",
-        SmallFirstStep = 760 => "small-first-step",
-        ToAltamira = 761 => "to-altamira",
-        EvenIfIBecomeAnAngel = 762 => "even-if-i-become-an-angel",
-        AssassinWithKindEyes = 763 => "assassin-with-kind-eyes",
-        ThatsEnough = 764 => "thats-enough",
-        ColetteNotCold = 765 => "colette-not-cold",
-        AreYouTiredGenis = 766 => "are-you-tired-genis",
-        IWantToSaveColette = 767 => "i-want-to-save-colette",
-        DoGoddessesGetSick = 768 => "do-goddesses-get-sick",
-        WhatsEc = 769 => "whats-ec",
-        SheenaAfraidOfFailure = 770 => "sheena-afraid-of-failure",
-        ItJustGotHotter = 771 => "it-just-got-hotter",
-        ZelosLecture = 772 => "zelos-lecture",
-        ForLazyPeople = 773 => "for-lazy-people",
-        DirkAndAnimals = 774 => "dirk-and-animals",
-        MoreThanWords = 775 => "more-than-words",
-        ZelosAndAnimals = 776 => "zelos-and-animals",
-        YmirFruit = 777 => "ymir-fruit",
-        ZelosSister = 778 => "zelos-sister",
-        ZelosDepressed = 779 => "zelos-depressed",
-        SheenaTheEvilWitch = 780 => "sheena-the-evil-witch",
-        TowerOfSalvation = 781 => "tower-of-salvation",
-        LloydAdmonished = 782 => "lloyd-admonished",
-        DorrsTrueIntention = 783 => "dorrs-true-intention",
-        LetsMakeThemPay = 784 => "lets-make-them-pay",
-        ChickenOrTheEgg = 785 => "chicken-or-the-egg",
-        TruthAboutExspheres = 786 => "truth-about-exspheres",
-        MasterBoltzman = 787 => "master-boltzman",
-        CorrinesHappyToo = 788 => "corrines-happy-too",
-        QualificationsAsATeacher = 789 => "qualifications-as-a-teacher",
-        JusticeAndStrength = 790 => "justice-and-strength",
-        DefeatMagnius = 791 => "defeat-magnius",
-        LloydsParents = 792 => "lloyds-parents",
-        KratosAngry = 793 => "kratos-angry",
-        AtThePalmacostaRanch = 794 => "at-the-palmacosta-ranch",
-        GetBoredBeforeLloyd = 795 => "get-bored-before-lloyd",
-        SealOfWater = 796 => "seal-of-water",
-        TrapsInRuins = 797 => "traps-in-ruins",
-        TestInRuins = 798 => "test-in-ruins",
-        Restless = 799 => "restless",
-        SplittingUpIsNervous = 800 => "splitting-up-is-nervous",
-        SplittingUpIsAnxious = 801 => "splitting-up-is-anxious",
-        HurryAndRegroup = 802 => "hurry-and-regroup",
-        DifficultToFightSeparated = 803 => "difficult-to-fight-separated",
-        SplittingUpIsWorrisome = 804 => "splitting-up-is-worrisome",
-        EmptyPaddedId805 = 805 => "empty-padded",
-        EmptyPaddedId806 = 806 => "empty-padded",
-        Gnomelette = 807 => "gnomelette",
-        GreedyPeople = 808 => "greedy-people",
-        Earthquake = 809 => "earthquake",
-        ColdWeather = 810 => "cold-weather",
-        WhenYouGetOlder = 811 => "when-you-get-older",
-        AnotherSideOfLloyd = 812 => "another-side-of-lloyd",
-        OnPurpose = 813 => "on-purpose",
-        Rhythm = 814 => "rhythm",
-        Despised = 815 => "despised",
-        LuinRebuilt1 = 816 => "luin-rebuilt-1",
-        LuinRebuilt2 = 817 => "luin-rebuilt-2",
-        MySister = 818 => "my-sister",
-        DirksWayOfMemorization = 819 => "dirks-way-of-memorization",
-        MysteryBehindZelosTheValedictorian = 820 => "mystery-behind-zelos-the-valedictorian",
-        AllGuysAreTheSame = 821 => "all-guys-are-the-same",
-        Nicknames = 822 => "nicknames",
-        ARuinInTheSea = 823 => "a-ruin-in-the-sea",
-        LabyrinthForest = 824 => "labyrinth-forest",
-        WorryingBrother = 825 => "worrying-brother",
-        GenisDecision = 826 => "genis-decision",
-        ToFightTheStrong = 827 => "to-fight-the-strong",
-        OlderSister = 828 => "older-sister",
-        AgainOnAJourneyOfRegeneration = 829 => "again-on-a-journey-of-regeneration",
-        ProofForMaxwell = 830 => "proof-for-maxwell",
-        DirksSkills = 831 => "dirks-skills",
-        FlowOfTime = 832 => "flow-of-time",
-        ThePursuitOfStrength = 833 => "the-pursuit-of-strength",
-        ImAPirate = 834 => "im-a-pirate",
-        Ribbon = 835 => "ribbon",
-        ZelosTrueNature = 836 => "zelos-true-nature",
+asset_schema_derive::catalogue! {
+    pub enum SkitId: u16 named {
+        1..=4: WhatsTheTempleLike, TheJourney, RestlessNoishe, WhatIsColetteHiding;
+        5..=9: EmptyId5 = "empty", ToPalmacosta, TheOssaTrail, AnAssassin, DorrOfPalmacosta;
+        10..=14: Imposters, DontTellLloyd, TheyreElves, LloydConfessesHisLove, DontGiveUp;
+        15..=17: AngryNoishe, TetheallaTheFlourishingWorld, Similar;
+        18..=19: HurryAlongTheTetheallaBridge, HalfElvesInTethealla;
+        20..=24: CorrineInDanger, PrettyBoysDieYoung, WeirdGuest, UseYourHead, IsTabathaAnAngel;
+        25..=28: FightWithYourFeet, SheenasRealName, DoYourBest, ThankYouCorrine;
+        29: ICantTellAnyone;
+        30..=33: LetsBeFriends, KendamaAndMithos, TwoWhoCantReturn, WhatZelosWants;
+        34..=37: WhatSheenaGave, Traitors, ShesAWalkingBomb, HumanRanchRebuilt;
+        38..=39: BetterToBeDeceived, Enemies;
+        40..=44: DontBetrayMe, WhatIsBest, MyExsphere, EndOfTheRevenge, TheConman;
+        45..=47: GreatMysteriousHandsomeWarrior, FifteenYearsFromNow, CursedSwordOfNebilim;
+        48..=49: YouHaveUs, Dolls;
+        50..=53: GoodDoctor, HeWasMyFriend, ChiefAwakens, CorrineIsCallingMe;
+        54..=58: EmptyId54 = "empty", PactWithMaxwell, ZelosBetrayal, AfterTheBattle, DearFriend;
+        59: Sacrifices;
+        60..=63: ForestOfTheElves, SwordsFromTwoFathers, PitifulMithos, NoTurningBack;
+        64..=67: DerrisEmblem, TheDarknessInMithos, GettingBoring, LloydsBadHabit;
+        68..=69: SummonerSheena, LooksCanBeDeceiving;
+        70..=74: TopOfTheClass, ToBecomeAnAngel, LloydPraised, PalmacostasFuture, AngelLanguage;
+        75..=79: Someday, MysteryOfTheDesians, ParentalLove, HesAFather, LeaveItToMe;
+        80..=84: TragedyInLuin, TheTruth, JustAnotherPact, PresidentsJob, ShamefulKnowledge;
+        85..=89: TheLifeSheChose, ColetteDressedUp, KindHeart, ImSorry, EscapeRate;
+        90..=94: AncestralObsidianJewel, ThePowerOfExspheres, TheSecondRanch, MakeSense, Avenge;
+        95..=98: WhenTheWorldsSplitApart, DarknessBeam, AskaFascinating, GiveTheFluteToMithos;
+        99: Trust;
+        100..=102: WhereShallWeLiveTetheallaTeam, WhereShallWeLiveSylvarantTeam, Mother;
+        103..=105: TheEternalObsession, ThroughTheForest, EmptyPaddedId105 = "empty-padded";
+        106..=108: EmptyPaddedId106 = "empty-padded", EmptyId107 = "empty", EmptyId108 = "empty";
+        250..=253: TestForTheChosen, PanaceaBottle, DesiansAttack, FeelsDifferent;
+        254..=256: ComboLloydAndColette, ComboLloydAndGenis, ComboLloydAndRaine;
+        257..=259: ComboLloydAndKratos, ComboLloydAndSheena, ComboLloydAndZelos;
+        260..=262: ComboLloydAndRegal, ComboLloydAndPresea, ComboAgainLloydAndPresea;
+        263..=267: AnAdultsSenseOfTaste, ChefRaine, TooHot, LightEater, ICanTasteAgain;
+        268..=269: ChefRegal, UnforgettableTaste;
+        270..=272: MasterChefGenis, DwarvenPotLuckSurprise, EmptyId272 = "empty";
+        273..=275: EmptyId273 = "empty", EmptyId274 = "empty", EmptyId275 = "empty";
+        276..=278: EmptyId276 = "empty", EmptyId277 = "empty", RemnantsOfTheGiantTree;
+        279: EmptyId279 = "empty";
+        280..=281: ThePowerThatTranscendsTime, EliteFromTheUnderworld;
+        282..=283: EliteFromTheUnderworldReturns, EliteFromTheUnderworldTakeThree;
+        284: EmptyPaddedId284 = "empty-padded";
+        350: EmptyId350 = "empty";
+        450..=452: TheWantedPoster, IDontSleepInClass, KnowTheEnemy;
+        453..=455: EmptyPaddedId453 = "empty-padded", Prayer, SenseOfDirection;
+        456..=457: EmptyPaddedId456 = "empty-padded", EmptyPaddedId457 = "empty-padded";
+        458..=459: IntellectualHunnies, EmptyPaddedId459 = "empty-padded";
+        460..=461: EmptyPaddedId460 = "empty-padded", PrayForColettesSafety;
+        462..=463: EmptyPaddedId462 = "empty-padded", NotTheTimeToWanderOff;
+        464..=465: EmptyPaddedId464 = "empty-padded", EmptyId465 = "empty";
+        466..=468: EmptyPaddedId466 = "empty-padded", RegalsSuggestion, LloydsSuggestion;
+        469: EmptyPaddedId469 = "empty-padded";
+        470..=473: TheDesianHero, AFineChosen, ChildhoodMemory, Maxwell;
+        474..=475: EmptyPaddedId474 = "empty-padded", EmptyPaddedId475 = "empty-padded";
+        476..=479: WelcomeBackColette, WelcomeBackGenis, WelcomeBackRaine, WelcomeBackPresea;
+        480..=483: WelcomeBackSheena, WelcomeBackZelos, WelcomeBackRegal, WelcomeBackKratos;
+        484..=487: SleeplessNight, WhyIsColette, KratosAndNoishe, EmptyId487 = "empty";
+        488..=489: EmptyId488 = "empty", EternalSwordAndTheRight;
+        490..=493: BornToSaveTheWorld, TheFirstPact, Heimdall, EmptyPaddedId493 = "empty-padded";
+        494..=495: ThereSheGoes, EmptyPaddedId495 = "empty-padded";
+        496..=498: EmptyPaddedId496 = "empty-padded", SheenasNightmare, HumanRanch;
+        499: EmptyId499 = "empty";
+        500..=502: EmptyId500 = "empty", EmptyId501 = "empty", ColetteMakingFriends;
+        503..=505: ColetteFearOfDying, ColetteWantsADog, ColetteDragonWagonRide;
+        506..=507: ColetteTetheallasPoverty, ColetteEightHundredYearsOfPeace;
+        508..=509: GenisPurposeOfTheJourney, GenisHomework;
+        510..=511: GenisAndLloydsFirstMeeting, GenisLearningToBeStubborn;
+        512..=513: GenisCookingAndStudying, RaineScienceAndMagitechnology;
+        514..=516: RaineWatchingLloydGrowUp, RaineStudyingWithoutSchool, RaineFollowingTheRecipe;
+        517..=519: RaineFearOfWater, SheenasGuardianCards, SheenaTrustingFormerEnemies;
+        520..=521: SheenaAndLloydsSwordTraining, SheenasElementalResearchStudies;
+        522..=524: SheenaCryingAboutThePast, ZelosMissingCasinosAndBars, ZelosAdviceAboutGirls;
+        525..=527: ZelosRichAndPoor, ZelosHidingHisTroubles, ZelosPopularityAsTheChosen;
+        528..=529: PreseasAge, PreseasFlyingCharms;
+        530..=532: PreseasFearOfDeath, PreseaAsksWhoLloydLikes, PreseaGrowingOlder;
+        533..=534: RegalIdealsAndSacrifice, RegalFundingReconstruction;
+        535..=537: RegalTrainingWithShackles, RegalCookingAndStrength, RegalAndGrowingUp;
+        538..=539: KratosOnWorldRegeneration, KratosLifeAsAMercenary;
+        540..=541: KratosArrivalInIselia, KratosWarningToLloyd;
+        542: LloydPortraitDemoId542 = "lloyd-portrait-demo";
+        543: LloydPortraitDemoId543 = "lloyd-portrait-demo";
+        600..=604: ItllBeFine, DirkTheCraftsman, TheOracle, DoIHaveTo, LloydsThoughtsOnAngels;
+        605..=608: SoleRedeemingFeature, GenisFriend, EvidenceOfColette, LonelyDeparture;
+        609: WhyDoDesiansExist;
+        610..=613: GetStrong, UnknownTechnology, LloydAcknowledgesHisMistake, HelpGenis;
+        614..=617: GoodJobNoishe, JourneyToSaveTheWorld, TheHoleInTheWall, NoisheWorries;
+        618..=619: TeamCoordination, KratosIntention;
+        620..=623: WereNotOnVacation, KratosTrainsLloyd, ImFine, RaisedByADwarf;
+        624..=626: ColettesImposter, MysteryOfTheImposters, StrangeRaine;
+        627..=629: EmptyPaddedId627 = "empty-padded", YggdrasillsAim, BetrayerKratos;
+        630..=633: LloydHumiliated, KratosOurEnemy, HunniesOfTheWorld, PreseasJob;
+        634..=637: SharpNosedSpottedJerboa, TetheallasChosen, AngelYggdrasill, Flying;
+        638..=639: ImAHypocrite, HappinessCharms;
+        640..=642: OzetteAndColette, TetheallasArchitecturalTechnology, SheenasSpell;
+        643..=646: CuriosityTowardsTheUnknown, YouChangedToo, WereAlike, AGirlWhoLostHerHeart;
+        647..=649: Ec, ImSoTired, ZelosPowerOfObservation;
+        650..=653: CuteRibbon, TwoChosens, MizuhoKingdomOfGold, MizuhoTheMysteriousKingdom;
+        654..=657: PeopleOfMizuho, LegendaryStrategy, BestStrategy, MizuhoTheMysticalVillage;
+        658..=659: ReasonsForTheShackles, ChosenFromTheOtherWorld;
+        660..=663: SmallKnight, MizuhosInformationNetwork, EmptyId662 = "empty", Shackles;
+        664..=668: AutomaticDollTabatha, DirkAndAltessa, Homesick, YouAndIAre, ImTiredOfMines;
+        669: BomberRing;
+        670..=673: MachinesThatAreStillAlive, MineFromAncientTimes, ImNotAKid, IIIII;
+        674..=678: Reminiscent, SmallHope, ColettesSecret, PreseasWishTag, WishTagFromSacredWood;
+        679: WhenTheWishComesTrue;
+        680..=683: PokePoke, PactWithVolt, BeautifulMutualTrust, BornAsAHalfElf;
+        684..=686: BewareOfLightning, ForDepressedPeople, EmptyPaddedId686 = "empty-padded";
+        687..=689: CommonAndSilly, SmileAndForgive, LloydReluctant;
+        690..=693: ThankYouForSavingMe, YoureNotAlone, TimeDoesNotGoBack, CuteAndStrongRibbon;
+        694..=698: KendamaCompetition, TheirRelationship, Paw, SecretOfOzette, MithosTheHero;
+        699: NoisheAndMithos;
+        700..=703: OldFriendOfNoishe, OtherworldlyGate, WhatRaineWants, WhatColetteWants;
+        704..=706: PastWounds, EmptyPaddedId705 = "empty-padded", Avenged;
+        707..=709: RemoteIslandHumanRanch, MemoriesOfCorrine, NextChief;
+        710..=714: Klonoa, IsItAPunishment, IsItMyFault, ChosensSickness, ToHeimdall;
+        715..=718: FutureOfThisKingdom, YourSisterHatesYou, AngelsWithoutSoul, StrangeCity;
+        719: GenisDisturbed;
+        720..=723: Weightless, EmptySilentWorld, AlmostToTheExit, LookingAtTheStars;
+        724..=728: MindOverMatter, NoisheInDanger, LuinRebuilt3, LuinRebuilt4, LuinRebuilt;
+        729: LuinReborn;
+        730..=733: LivingOurDaysToTheFullest, LloydsStatue, SheenasStatue, RainesStatue;
+        734..=736: EmptyPaddedId734 = "empty-padded", GenisApprehensive, Priorities;
+        737..=739: MartelsMemories, Hurry, WhenThisJourneyIsOver;
+        740..=743: MithosCruxisCrystal, PridefulElves, NextStep, Recognition;
+        744..=746: AsLongAsGenisIsAlive, SearchingForColette, SearchingForGenis;
+        747..=749: SearchingForRaine, SearchingForSheena, SearchingForZelos;
+        750..=752: SearchingForPresea, SearchingForRegal, TheresStillTime;
+        753..=755: MithosAbandonmentAndSadness, MithosCrimeAndSadness, NoishesMission;
+        756..=759: SeparationOfDerrisKharlan, ZelosHormones, RenegadesTechnology, Tingles;
+        760..=763: SmallFirstStep, ToAltamira, EvenIfIBecomeAnAngel, AssassinWithKindEyes;
+        764..=767: ThatsEnough, ColetteNotCold, AreYouTiredGenis, IWantToSaveColette;
+        768..=769: DoGoddessesGetSick, WhatsEc;
+        770..=773: SheenaAfraidOfFailure, ItJustGotHotter, ZelosLecture, ForLazyPeople;
+        774..=778: DirkAndAnimals, MoreThanWords, ZelosAndAnimals, YmirFruit, ZelosSister;
+        779: ZelosDepressed;
+        780..=783: SheenaTheEvilWitch, TowerOfSalvation, LloydAdmonished, DorrsTrueIntention;
+        784..=787: LetsMakeThemPay, ChickenOrTheEgg, TruthAboutExspheres, MasterBoltzman;
+        788..=789: CorrinesHappyToo, QualificationsAsATeacher;
+        790..=793: JusticeAndStrength, DefeatMagnius, LloydsParents, KratosAngry;
+        794..=797: AtThePalmacostaRanch, GetBoredBeforeLloyd, SealOfWater, TrapsInRuins;
+        798..=799: TestInRuins, Restless;
+        800..=802: SplittingUpIsNervous, SplittingUpIsAnxious, HurryAndRegroup;
+        803..=804: DifficultToFightSeparated, SplittingUpIsWorrisome;
+        805..=806: EmptyPaddedId805 = "empty-padded", EmptyPaddedId806 = "empty-padded";
+        807..=809: Gnomelette, GreedyPeople, Earthquake;
+        810..=815: ColdWeather, WhenYouGetOlder, AnotherSideOfLloyd, OnPurpose, Rhythm, Despised;
+        816..=819: LuinRebuilt1, LuinRebuilt2, MySister, DirksWayOfMemorization;
+        820..=822: MysteryBehindZelosTheValedictorian, AllGuysAreTheSame, Nicknames;
+        823..=826: ARuinInTheSea, LabyrinthForest, WorryingBrother, GenisDecision;
+        827..=829: ToFightTheStrong, OlderSister, AgainOnAJourneyOfRegeneration;
+        830..=834: ProofForMaxwell, DirksSkills, FlowOfTime, ThePursuitOfStrength, ImAPirate;
+        835..=836: Ribbon, ZelosTrueNature;
     }
 }
 
 // Packed skit portrait resources: resource type 13 and its bank slot.
-ids! {
-    pub enum PortraitId: u32 {
-        LloydNeutral = 851968 => "lloyd/neutral",
-        LloydLaughing = 851969 => "lloyd/laughing",
-        LloydAngry = 851970 => "lloyd/angry",
-        LloydDejected = 851971 => "lloyd/dejected",
-        LloydWorried = 851972 => "lloyd/worried",
-        LloydSurprised = 851973 => "lloyd/surprised",
-        LloydConfident = 851974 => "lloyd/confident",
-        LloydShocked = 851975 => "lloyd/shocked",
-        LloydStartled = 851976 => "lloyd/startled",
-        LloydThinking = 851977 => "lloyd/thinking",
-        LloydStern = 851978 => "lloyd/stern",
-        LloydEmbarrassed = 851979 => "lloyd/embarrassed",
-        ColetteNeutral = 851989 => "colette/neutral",
-        ColetteSmiling = 851990 => "colette/smiling",
-        ColetteWorried = 851991 => "colette/worried",
-        ColetteLaughing = 851992 => "colette/laughing",
-        ColetteStern = 851993 => "colette/stern",
-        ColetteSurprised = 851994 => "colette/surprised",
-        ColetteDetermined = 851995 => "colette/determined",
-        ColetteShocked = 851996 => "colette/shocked",
-        ColetteCrying = 851997 => "colette/crying",
-        ColetteBlushing = 851998 => "colette/blushing",
-        ColetteWings = 851999 => "colette/wings",
-        ColettePlainCollarNeutral = 852009 => "colette/plain-collar-neutral",
-        ColettePlainCollarSmiling = 852010 => "colette/plain-collar-smiling",
-        ColettePlainCollarStern = 852013 => "colette/plain-collar-stern",
-        ColettePlainCollarSurprised = 852014 => "colette/plain-collar-surprised",
-        ColettePlainCollarDetermined = 852015 => "colette/plain-collar-determined",
-        GenisNeutral = 852022 => "genis/neutral",
-        GenisSmiling = 852023 => "genis/smiling",
-        GenisAngry = 852024 => "genis/angry",
-        GenisSad = 852025 => "genis/sad",
-        GenisHalfLidded = 852026 => "genis/half-lidded",
-        GenisStartled = 852027 => "genis/startled",
-        GenisWorried = 852028 => "genis/worried",
-        GenisBlushing = 852029 => "genis/blushing",
-        GenisDowncast = 852030 => "genis/downcast",
-        GenisHopeful = 852031 => "genis/hopeful",
-        GenisExasperated = 852032 => "genis/exasperated",
-        GenisUncertain = 852033 => "genis/uncertain",
-        GenisScratchingHead = 852034 => "genis/scratching-head",
-        RaineNeutral = 852043 => "raine/neutral",
-        RaineSmiling = 852044 => "raine/smiling",
-        RaineAngry = 852045 => "raine/angry",
-        RaineDejected = 852046 => "raine/dejected",
-        RaineSmirking = 852047 => "raine/smirking",
-        RaineBlushing = 852048 => "raine/blushing",
-        RaineEyesClosed = 852049 => "raine/eyes-closed",
-        RaineStudying = 852050 => "raine/studying",
-        RaineShocked = 852051 => "raine/shocked",
-        RaineThinking = 852052 => "raine/thinking",
-        SheenaNeutral = 852064 => "sheena/neutral",
-        SheenaSmiling = 852065 => "sheena/smiling",
-        SheenaAngry = 852066 => "sheena/angry",
-        SheenaDejected = 852067 => "sheena/dejected",
-        SheenaWorried = 852068 => "sheena/worried",
-        SheenaSmug = 852069 => "sheena/smug",
-        SheenaSurprised = 852070 => "sheena/surprised",
-        SheenaBlushing = 852071 => "sheena/blushing",
-        SheenaEmbarrassed = 852072 => "sheena/embarrassed",
-        SheenaUncertain = 852073 => "sheena/uncertain",
-        ZelosNeutral = 852085 => "zelos/neutral",
-        ZelosLaughing = 852086 => "zelos/laughing",
-        ZelosAngry = 852087 => "zelos/angry",
-        ZelosDejected = 852088 => "zelos/dejected",
-        ZelosWorried = 852089 => "zelos/worried",
-        ZelosShocked = 852090 => "zelos/shocked",
-        ZelosGrinning = 852091 => "zelos/grinning",
-        ZelosEyesClosed = 852092 => "zelos/eyes-closed",
-        ZelosSmug = 852093 => "zelos/smug",
-        ZelosConfident = 852094 => "zelos/confident",
-        ZelosAnnoyed = 852095 => "zelos/annoyed",
-        ZelosHeartEyes = 852096 => "zelos/heart-eyes",
-        PreseaNeutral = 852106 => "presea/neutral",
-        PreseaSmiling = 852107 => "presea/smiling",
-        PreseaAngry = 852108 => "presea/angry",
-        PreseaSad = 852109 => "presea/sad",
-        PreseaUncertain = 852110 => "presea/uncertain",
-        PreseaHopeful = 852111 => "presea/hopeful",
-        PreseaEyesClosed = 852112 => "presea/eyes-closed",
-        PreseaShocked = 852113 => "presea/shocked",
-        PreseaBlushing = 852114 => "presea/blushing",
-        PreseaWorried = 852115 => "presea/worried",
-        PreseaStern = 852116 => "presea/stern",
-        PreseaDetermined = 852117 => "presea/determined",
-        RegalNeutral = 852127 => "regal/neutral",
-        RegalSmirking = 852128 => "regal/smirking",
-        RegalAngry = 852129 => "regal/angry",
-        RegalFrowning = 852130 => "regal/frowning",
-        RegalWorried = 852131 => "regal/worried",
-        RegalShocked = 852132 => "regal/shocked",
-        RegalEyesClosed = 852133 => "regal/eyes-closed",
-        RegalBlushing = 852134 => "regal/blushing",
-        RegalShouting = 852135 => "regal/shouting",
-        KratosNeutral = 852148 => "kratos/neutral",
-        KratosSmiling = 852149 => "kratos/smiling",
-        KratosAngry = 852150 => "kratos/angry",
-        KratosEyesClosed = 852151 => "kratos/eyes-closed",
-        KratosShocked = 852152 => "kratos/shocked",
-        KratosWorried = 852153 => "kratos/worried",
-        KratosSad = 852154 => "kratos/sad",
+asset_schema_derive::catalogue! {
+    pub enum PortraitId: u32 named {
+        Lloyd "lloyd/";
+        851968..=851974: Neutral, Laughing, Angry, Dejected, Worried, Surprised, Confident;
+        851975..=851979: Shocked, Startled, Thinking, Stern, Embarrassed;
+
+        Colette "colette/";
+        851989..=851995: Neutral, Smiling, Worried, Laughing, Stern, Surprised, Determined;
+        851996..=851999: Shocked, Crying, Blushing, Wings;
+        852009..=852010: PlainCollarNeutral, PlainCollarSmiling;
+        852013..=852015: PlainCollarStern, PlainCollarSurprised, PlainCollarDetermined;
+
+        Genis "genis/";
+        852022..=852029: Neutral, Smiling, Angry, Sad, HalfLidded, Startled, Worried, Blushing;
+        852030..=852034: Downcast, Hopeful, Exasperated, Uncertain, ScratchingHead;
+
+        Raine "raine/";
+        852043..=852049: Neutral, Smiling, Angry, Dejected, Smirking, Blushing, EyesClosed;
+        852050..=852052: Studying, Shocked, Thinking;
+
+        Sheena "sheena/";
+        852064..=852071: Neutral, Smiling, Angry, Dejected, Worried, Smug, Surprised, Blushing;
+        852072..=852073: Embarrassed, Uncertain;
+
+        Zelos "zelos/";
+        852085..=852091: Neutral, Laughing, Angry, Dejected, Worried, Shocked, Grinning;
+        852092..=852096: EyesClosed, Smug, Confident, Annoyed, HeartEyes;
+
+        Presea "presea/";
+        852106..=852113: Neutral, Smiling, Angry, Sad, Uncertain, Hopeful, EyesClosed, Shocked;
+        852114..=852117: Blushing, Worried, Stern, Determined;
+
+        Regal "regal/";
+        852127..=852133: Neutral, Smirking, Angry, Frowning, Worried, Shocked, EyesClosed;
+        852134..=852135: Blushing, Shouting;
+
+        Kratos "kratos/";
+        852148..=852154: Neutral, Smiling, Angry, EyesClosed, Shocked, Worried, Sad;
+
+        Mithos "mithos/";
         /// Guest 2000 in Let's Be Friends uses all three Mithos portraits.
-        MithosNeutral = 852169 => "mithos/neutral",
-        MithosSmiling = 852170 => "mithos/smiling",
-        MithosDowncast = 852171 => "mithos/downcast",
-        CorrineSmiling = 852172 => "corrine/smiling",
-        NoisheSideView = 852173 => "noishe/side-view",
+        852169..=852171: Neutral, Smiling, Downcast;
+
+        Corrine "corrine/";
+        852172: Smiling;
+
+        Noishe "noishe/";
+        852173: SideView;
+
+        "";
         /// Tales of Destiny 2 guest artwork in the original portrait archive.
-        KyleDunamis = 852190 => "kyle-dunamis/default",
+        852190: KyleDunamis = "kyle-dunamis/default";
         /// Tales of Destiny 2 guest artwork in the original portrait archive.
-        Judas = 852191 => "judas/default",
+        852191: Judas = "judas/default";
     }
 }
 

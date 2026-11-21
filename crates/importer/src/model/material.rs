@@ -116,49 +116,47 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Materials> {
             texture,
         })
     })?;
-    let records = (0..records.count)
-        .map(|i| {
-            let at = records.at(i);
-            let count = source.half(at + 8)? as usize;
-            let first = source.half(at + 12)? as usize;
-            ensure!(count <= 8, "too many material texture stages");
-            let shader = source.signed(at + 18)?;
-            let parameter = if shader == 0 {
-                None
-            } else {
-                let parameters = source.table(at + 32, 4)?;
-                ensure!(parameters.count >= 5, "missing material parameter binding");
-                Some(source.word(parameters.at(4))? as usize)
-            };
-            // Texture count and the state table key select the pixel shader.
-            // Programs 203/204 sample alpha and RGB from separate stages.
-            // Programs 205/206 use the same slot kinds with a different key
-            // and multiply RGB.
-            let pixel_key = if shader == 3 {
-                let key = source.table(states.at(i) + 8, 4)?;
-                (key.count == 4)
-                    .then(|| source.words(key.start))
-                    .transpose()?
-            } else {
-                None
-            };
-            Ok(Material {
-                name: source.name(states.at(i) + 16)?,
-                variation_flags: source.half(at + 4)?,
-                outline: true,
-                parameter,
-                opacity: 1.,
-                alpha_test: [4, 0],
-                separate_alpha: count == 2 && pixel_key == Some([0, 2, 0, 0]),
-                additive_light: count <= 1 && pixel_key == Some([1, 0, 0, 0]),
-                textures: slots
-                    .get(first..first + count)
-                    .context("material textures exceed directory")?
-                    .to_vec(),
-                ..Default::default()
-            })
+    let records = read_rows(0..records.count, |i| {
+        let at = records.at(i);
+        let count = source.half(at + 8)? as usize;
+        let first = source.half(at + 12)? as usize;
+        ensure!(count <= 8, "too many material texture stages");
+        let shader = source.signed(at + 18)?;
+        let parameter = if shader == 0 {
+            None
+        } else {
+            let parameters = source.table(at + 32, 4)?;
+            ensure!(parameters.count >= 5, "missing material parameter binding");
+            Some(source.word(parameters.at(4))? as usize)
+        };
+        // Texture count and the state table key select the pixel shader.
+        // Programs 203/204 sample alpha and RGB from separate stages.
+        // Programs 205/206 use the same slot kinds with a different key
+        // and multiply RGB.
+        let pixel_key = if shader == 3 {
+            let key = source.table(states.at(i) + 8, 4)?;
+            (key.count == 4)
+                .then(|| source.words(key.start))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok(Material {
+            name: source.name(states.at(i) + 16)?,
+            variation_flags: source.half(at + 4)?,
+            outline: true,
+            parameter,
+            opacity: 1.,
+            alpha_test: [4, 0],
+            separate_alpha: count == 2 && pixel_key == Some([0, 2, 0, 0]),
+            additive_light: count <= 1 && pixel_key == Some([1, 0, 0, 0]),
+            textures: slots
+                .get(first..first + count)
+                .context("material textures exceed directory")?
+                .to_vec(),
+            ..Default::default()
         })
-        .collect::<Result<Vec<_>>>()?;
+    })?;
     let textures = textures.read(|at| {
         let name = source.name(at)?;
         crate::source::validate_name(&format!("{name}.totexb_d"))?;

@@ -1,15 +1,14 @@
 //! Import the initial settings and timed events for Steam world cinematics.
 use crate::output::resource;
+use crate::prelude::*;
 use crate::world_cinematics::{Catalogue, SceneControls, SceneRule};
-use crate::{audio_effects, field_scene, output, pe, preview_model, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::{audio_effects, field_scene, preview_model};
 use resonance_content::{
     AppearanceTextures, ScenePart,
     camera_motion::CameraMotion,
     overworld::{self as world, document},
     secondary_motion::Parameter,
 };
-use std::{collections::BTreeMap, path::Path};
 
 mod actors;
 mod audio;
@@ -18,11 +17,11 @@ mod windows;
 
 // All scenes have setup entries, but only the first twelve have
 // per-frame updates.
-fn setup(image: &pe::Image, id: u16) -> Result<u32> {
+fn setup(image: &PeImage, id: u16) -> Result<u32> {
     image.word(0x4afdbc + 4 * u32::from(id - 513))
 }
 
-fn update(image: &pe::Image, id: u16) -> Result<Option<u32>> {
+fn update(image: &PeImage, id: u16) -> Result<Option<u32>> {
     let index = u32::from(id - 513);
     if index > u32::from(image.byte(0x4afe78)?) {
         return Ok(None);
@@ -30,11 +29,11 @@ fn update(image: &pe::Image, id: u16) -> Result<Option<u32>> {
     Ok(Some(image.word(0x4b0da0 + index * 4)?))
 }
 
-fn is_crash(image: &pe::Image, id: u16) -> Result<bool> {
+fn is_crash(image: &PeImage, id: u16) -> Result<bool> {
     Ok(update(image, id)? == Some(0x4b049a))
 }
 
-fn controls(image: &pe::Image, catalogue: &Catalogue, id: u16) -> Result<SceneControls> {
+fn controls(image: &PeImage, catalogue: &Catalogue, id: u16) -> Result<SceneControls> {
     use document::cinematics::{Completion, CompletionEffect};
     let scene = u32::from(id);
     let index = scene - 513;
@@ -67,7 +66,7 @@ fn controls(image: &pe::Image, catalogue: &Catalogue, id: u16) -> Result<SceneCo
         let store = image.slice(0x4bf0ab, 3)?;
         ensure!(
             image.word(0x4b0dfc + index * 4)? == 0x4b0cdc
-                && image.slice(0x4bf052, 3)? == [0x8d, 0x71, 1]
+                && image.matches(0x4bf052, &[0x8d, 0x71, 1])?
                 && store.starts_with(&[0x89, 0x41])
                 && store[2].is_multiple_of(4),
             "unknown cinematic continuation"
@@ -80,7 +79,7 @@ fn controls(image: &pe::Image, catalogue: &Catalogue, id: u16) -> Result<SceneCo
     } else if scene == image.word(0x4c4ac1)? {
         // Resume flight on the Rheairds when returning to the overworld.
         ensure!(
-            image.slice(0x4c4ace, 7)? == [0x83, 0x0d, 8, 0x3f, 0xad, 0, 8],
+            image.matches(0x4c4ace, &[0x83, 0x0d, 8, 0x3f, 0xad, 0, 8])?,
             "unknown cinematic return mount"
         );
         completion.effects.push(CompletionEffect::SetReturnMount {
@@ -95,16 +94,19 @@ fn controls(image: &pe::Image, catalogue: &Catalogue, id: u16) -> Result<SceneCo
     })
 }
 
-fn opacity(image: &pe::Image) -> Result<Vec<world::CinematicOpacity>> {
+fn opacity(image: &PeImage) -> Result<Vec<world::CinematicOpacity>> {
     ensure!(
-        image.slice(0x4b0480, 12)? == [0x83, 0xc7, 4, 0x81, 0xc3, 0, 0x2d, 0, 0, 0x83, 0xff, 8],
+        image.matches(
+            0x4b0480,
+            &[0x83, 0xc7, 4, 0x81, 0xc3, 0, 0x2d, 0, 0, 0x83, 0xff, 8]
+        )?,
         "cinematic opacity actor stride changed"
     );
     super::stack_array(image, -0x24, &[(0x4b0344, 7, 7), (0x4b037a, 1, 7)])?
         .chunks_exact(4)
         .map(|row| {
-            let begin = u32::from(pe::half(row, 0)?);
-            let end = u32::from(pe::half(row, 2)?);
+            let begin = u32::from(half(row, 0)?);
+            let end = u32::from(half(row, 2)?);
             ensure!(
                 begin < end && end <= 36000,
                 "invalid cinematic opacity window"
@@ -128,23 +130,20 @@ fn dialogue(source: &Source, id: u16) -> Result<Vec<world::CinematicDialogue<u32
     let captions = image.word(0x8df978 + source.language.slot() * 4)?;
     let voice = image.word(0x4b04de)?;
     image
-        .slice(0x8df990, styles.len() * 12)?
-        .chunks_exact(12)
+        .rows::<12>(0x8df990, styles.len())?
+        .iter()
         .zip(styles)
         .map(|(row, at)| {
-            let style = image.slice(at, 16)?;
-            ensure!(
-                style[..8] == [0x66, 0xc7, 0x86, 0x98, 0xf8, 9, 0, 0]
-                    && style[9..15] == [0xc6, 0x86, 0x9a, 0xf8, 9, 0],
-                "unknown cinematic dialogue style at {at:#x}"
-            );
-            let text = image.word(captions + pe::word(row, 8)? * 4)?;
+            instruction!(image, at, "unknown cinematic dialogue style at {at:#x}";
+                [0x66, 0xc7, 0x86, 0x98, 0xf8, 9, 0, 0] => duration: u8,
+                [0xc6, 0x86, 0x9a, 0xf8, 9, 0] => speaker: u8);
+            let text = image.word(captions + word(row, 8)? * 4)?;
             Ok(world::CinematicDialogue {
-                tick: pe::word(row, 0)?,
-                duration: u16::from(style[8]),
-                speaker: style[15],
+                tick: word(row, 0)?,
+                duration: u16::from(duration),
+                speaker,
                 voice: voice
-                    .checked_add(pe::word(row, 4)?)
+                    .checked_add(word(row, 4)?)
                     .context("world dialogue voice overflow")?,
                 text: bank.menu(text, encoding_rs::WINDOWS_1252)?,
             })
@@ -152,7 +151,7 @@ fn dialogue(source: &Source, id: u16) -> Result<Vec<world::CinematicDialogue<u32
         .collect()
 }
 
-fn rules(source: &Source, image: &pe::Image) -> Result<BTreeMap<u16, SceneRule>> {
+fn rules(source: &Source, image: &PeImage) -> Result<BTreeMap<u16, SceneRule>> {
     let windows = windows::read(image)?;
     let fog_scene = image.word(0x4b7786)?;
     let fog_color = super::fog_color(image, 0x4b77d8, 0x4b77da)?;
@@ -185,9 +184,8 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
             continue;
         }
         let key: document::cinematics::Key =
-            crate::authoring::native_key(english, document::cinematics::BINDINGS, id.into())?;
-        let mut scene: document::Presentation =
-            crate::authoring::read_json(english, &key.entry_path())?;
+            authoring::native_key(english, document::cinematics::BINDINGS, id.into())?;
+        let mut scene: document::Presentation = english.entry(&key)?;
         ensure!(
             scene.dialogue.len() == lines.len(),
             "world dialogue count changed"
@@ -249,7 +247,7 @@ pub(super) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u16, Scen
         let camera =
             field_scene::camera(&source.require(directory.name(0, "missing cinematic camera")?)?)?;
         let camera_path = format!("{owner}/camera.glb");
-        output::write(&library.join(&camera_path), &camera)?;
+        library.save_bytes(&camera_path, &camera)?;
         let camera = CameraMotion::decode(&camera)?;
         let mut actors = BTreeMap::new();
         let mut scene_actors = BTreeMap::new();
@@ -324,10 +322,7 @@ pub(super) fn cook(source: &Source, library: &Path) -> Result<BTreeMap<u16, Scen
         .validate(|_| true)?;
         resource(library, key, &document)?;
     }
-    output::json(
-        &library.join(document::cinematics::BINDINGS),
-        &catalogue.bindings,
-    )?;
+    library.save(document::cinematics::BINDINGS, &catalogue.bindings)?;
     eprintln!(
         "  World cinematics: 14 scenes, {models} actors, {uv_tracks} UV tracks, {opacity_tracks} opacity tracks and {lines} dialogue lines"
     );

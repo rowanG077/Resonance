@@ -1,12 +1,11 @@
 //! Native world encounter tables directly into named regions and dock rules.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::overworld::{
     Terrain, TerrainSurface,
     encounters::{
         Continent, Definition, Dock, Groups, Region, RegionGroups, SurfaceTerrain, TerrainGroups,
     },
 };
-use std::collections::BTreeMap;
 use symphonia_constants::ArenaId;
 
 pub fn pool_source_key(id: u16) -> Result<resonance_content::battle_rules::PoolKey> {
@@ -53,7 +52,7 @@ const REGION_NAMES: [[&str; AREA_COUNT]; 2] = [
 ];
 
 pub(crate) fn arena_key(id: u16) -> Result<resonance_content::battle_stage::document::Key> {
-    crate::authoring::source_key(ArenaId::try_from(id)?)
+    authoring::source_key(ArenaId::try_from(id)?)
 }
 
 fn native_surfaces(data: &[u8]) -> Result<Vec<[Option<Terrain>; 12]>> {
@@ -181,19 +180,11 @@ pub fn from_native(
             } else {
                 None
             };
-            ensure!(
-                regions
-                    .insert(
-                        name,
-                        Region {
-                            id: id as u8,
-                            groups,
-                            later
-                        }
-                    )
-                    .is_none(),
-                "duplicate encounter region name"
-            );
+            declare!(regions, name => Region {
+                    id: id as u8,
+                    groups,
+                    later
+                }, "duplicate encounter region name");
         }
         let arenas = Terrain::ALL
             .into_iter()

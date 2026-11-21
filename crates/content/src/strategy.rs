@@ -73,12 +73,11 @@ pub struct Choice {
 fn all_characters() -> crate::items::Characters {
     crate::items::Characters::Group(crate::items::CharacterGroup::All)
 }
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(characters), strict)]
 pub struct Preset {
     #[serde(default)]
     pub name: Value,
     pub default: Orders,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub characters: BTreeMap<characters::Key, Overrides>,
 }
 #[symphonia_script::asset(strict)]

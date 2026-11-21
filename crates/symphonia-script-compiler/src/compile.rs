@@ -3,7 +3,7 @@ mod expressions;
 mod metadata;
 mod pattern;
 use crate::{
-    AssetReference, Compilation, Diagnostic, Location, ScriptKind, SourceResolver,
+    AssetReference, Checked, Compilation, Location, ScriptKind, SourceResolver,
     syntax::{
         self, BindingKind, Expr, Expression as E, Pattern, Statement, StatementKind as S, TypeRef,
     },
@@ -33,6 +33,12 @@ enum Ty {
     Screen(Box<Ty>, Box<Ty>),
 }
 impl Ty {
+    fn managed(&self, at: &Location) -> Checked<symphonia_script::schema::TypeId> {
+        match self {
+            Self::Managed(id) => Ok(*id),
+            _ => at.reject("expected metadata value"),
+        }
+    }
     fn scalar(&self) -> Option<Scalar> {
         if let Self::Scalar(ty) = self {
             Some(*ty)
@@ -113,7 +119,7 @@ pub(super) fn compile(
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
     entry: Option<syntax::Module>,
-) -> Result<Compilation, Diagnostic> {
+) -> Checked<Compilation> {
     compile_profile(root, sources, natives, entry, Profile::Program)
 }
 
@@ -122,7 +128,7 @@ pub fn compile_menu_painter(
     root: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
-) -> Result<Compilation, Diagnostic> {
+) -> Checked<Compilation> {
     compile_profile(root, sources, natives, None, Profile::Painter)
 }
 
@@ -133,7 +139,7 @@ pub fn check_library(
     natives: &[NativeDeclaration],
     host: ScriptKind,
     painter: bool,
-) -> Result<(), Diagnostic> {
+) -> Checked {
     compile_profile(
         root,
         sources,
@@ -149,7 +155,7 @@ pub(super) fn compile_assets(
     sources: &impl SourceResolver,
     graph: &symphonia_script::schema::Graph,
     ty: symphonia_script::schema::TypeId,
-) -> Result<Compilation, Diagnostic> {
+) -> Checked<Compilation> {
     compile_profile(root, sources, &[], None, Profile::Assets(graph, ty))
 }
 fn compile_profile(
@@ -158,12 +164,8 @@ fn compile_profile(
     natives: &[NativeDeclaration],
     entry: Option<syntax::Module>,
     profile: Profile<'_>,
-) -> Result<Compilation, Diagnostic> {
-    let at = Location {
-        file: root.into(),
-        line: 1,
-        column: 1,
-    };
+) -> Checked<Compilation> {
+    let at = Location::start(root);
     let managed = match profile {
         Profile::Assets(graph, ty) => Some((graph, ty)),
         _ => None,
@@ -190,18 +192,18 @@ fn compile_profile(
     let kind = modules[root].kind;
     let (host, painter) = match profile {
         Profile::Library { host, painter } if kind == ScriptKind::Library => (host, painter),
-        Profile::Library { .. } => return Err(at.error("expected `script library;`")),
+        Profile::Library { .. } => return at.reject("expected `script library;`"),
         Profile::Painter => (kind, true),
         _ => (kind, false),
     };
     if painter && host != ScriptKind::Menu {
-        return Err(at.error("expected `script menu;` for a painter"));
+        return at.reject("expected `script menu;` for a painter");
     }
     if !matches!(kind, ScriptKind::Library | ScriptKind::Menu) && modules[root].functions.is_empty()
     {
-        return Err(at.error(format!(
+        return at.reject(format!(
             "{kind} scripts must declare an entry function or task"
-        )));
+        ));
     }
     let managed = managed
         .map(|(graph, ty)| metadata::profile(graph, ty, &at))
@@ -239,16 +241,16 @@ fn compile_profile(
         };
         let run = signatures.get(&name).ok_or_else(|| at.error(expected))?;
         if !run.ast.public || !run.ast.task {
-            return Err(run.ast.at.error(expected));
+            return run.ast.at.reject(expected);
         }
         match (run.parameters.as_slice(), &run.result) {
             ([], Ty::Unit) => {}
-            ([_], Ty::Unit) => return Err(run.ast.at.error(expected)),
+            ([_], Ty::Unit) => return run.ast.at.reject(expected),
             ([request], reply) if !painter => {
                 compiler.output.screen =
                     Some(compiler.screen_interface(request, reply, &run.ast.at)?);
             }
-            _ => return Err(run.ast.at.error(expected)),
+            _ => return run.ast.at.reject(expected),
         }
         select_entry(&mut signatures, &name);
     }
@@ -260,10 +262,10 @@ fn compile_profile(
     for function in &compiler.output.functions {
         let index = signatures[&function.name].index;
         if reaches(index, index, &compiler.calls, &mut BTreeSet::new()) {
-            return Err(at.error(format!(
+            return at.reject(format!(
                 "recursive function cycle contains '{}'",
                 function.name
-            )));
+            ));
         }
     }
     let program = Program::link_authored(compiler.output, &compiler.natives)
@@ -300,7 +302,7 @@ struct ModuleGraph {
 pub fn selected_sources(
     roots: &[String],
     sources: &impl SourceResolver,
-) -> Result<BTreeSet<String>, Diagnostic> {
+) -> Checked<BTreeSet<String>> {
     let mut graph = ModuleGraph::default();
     let mut selected = BTreeSet::new();
     for root in roots {
@@ -336,7 +338,7 @@ impl ModuleGraph {
         module: syntax::Module,
         sources: &impl SourceResolver,
         external: &impl Fn(&str) -> bool,
-    ) -> Result<(), Diagnostic> {
+    ) -> Checked {
         self.visiting.insert(name.into());
         for (import, at) in &module.imports {
             let selected = sources
@@ -348,14 +350,14 @@ impl ModuleGraph {
                 });
             if let Some((imported, text)) = selected {
                 if self.visiting.contains(imported) {
-                    return Err(at.error(format!("import cycle through '{imported}'")));
+                    return at.reject(format!("import cycle through '{imported}'"));
                 }
                 if !self.modules.contains_key(imported) {
                     self.load(imported, syntax::parse(imported, text)?, sources, external)?;
                 }
                 check_import(module.kind, self.modules[imported].kind, imported, at)?;
             } else if !external(import) {
-                return Err(at.error(format!("import '{import}' was not found")));
+                return at.reject(format!("import '{import}' was not found"));
             }
         }
         self.visiting.remove(name);
@@ -364,18 +366,13 @@ impl ModuleGraph {
     }
 }
 
-fn check_import(
-    kind: ScriptKind,
-    imported: ScriptKind,
-    name: &str,
-    at: &Location,
-) -> Result<(), Diagnostic> {
+fn check_import(kind: ScriptKind, imported: ScriptKind, name: &str, at: &Location) -> Checked {
     if kind == imported || imported == ScriptKind::Library {
         Ok(())
     } else {
-        Err(at.error(format!(
+        at.reject(format!(
             "{kind} script cannot use {imported} module '{name}'"
-        )))
+        ))
     }
 }
 
@@ -384,7 +381,7 @@ impl<'source> Compiler<'source> {
         &mut self,
         function: &Function<'source>,
         signatures: &BTreeMap<String, Function<'source>>,
-    ) -> Result<(), Diagnostic> {
+    ) -> Checked {
         let entry = self.output.code.len() as u32;
         let at = &function.ast.at;
         let parameter_layout = ValueLayout::Sequence(
@@ -399,27 +396,15 @@ impl<'source> Compiler<'source> {
             .and_then(|n| u16::try_from(n).ok())
             .ok_or_else(|| at.error("too many parameter slots"))?;
         let results = self.width(&function.result, at)?;
-        let mut body = Body {
-            compiler: self,
-            function,
-            signatures,
-            scopes: vec![Scope::default()],
-            next_local: 0,
-            loops: Vec::new(),
-            in_cleanup: false,
-            source_module: function.module,
-        };
+        let mut body = Body::new(self, function.module, Some(function), signatures);
         for ((name, _), ty) in function.ast.parameters.iter().zip(&function.parameters) {
             body.local(name, ty.clone(), false, &function.ast.at)?;
         }
         let returns = body.block(&function.ast.body)?;
         if function.result != Ty::Unit && !returns {
-            return Err(function
-                .ast
-                .at
-                .error("function must return a value on every path"));
+            return at.reject("function must return a value on every path");
         }
-        body.emit(Op::ReturnValues(0), &function.ast.at);
+        body.emit(Op::ReturnValues(0), at);
         let locals = body.next_local;
         self.output.functions.push(authored::Function {
             name: format!("{}::{}", function.module, function.ast.name),
@@ -466,7 +451,9 @@ enum Iteration {
 }
 struct Body<'a, 'source> {
     compiler: &'a mut Compiler<'source>,
-    function: &'a Function<'source>,
+    // A constant initializer shares expression lowering but can emit only literal
+    // pushes. It has no function, source map or runtime control flow.
+    function: Option<&'a Function<'source>>,
     signatures: &'a BTreeMap<String, Function<'source>>,
     scopes: Vec<Scope<'source>>,
     next_local: u16,
@@ -474,21 +461,41 @@ struct Body<'a, 'source> {
     in_cleanup: bool,
     source_module: &'source str,
 }
-impl<'source> Body<'_, 'source> {
-    fn emit(&mut self, op: Op, at: &Location) -> usize {
-        if let Op::CallFunction(target) | Op::SpawnFunction(target) = op {
-            self.compiler
-                .calls
-                .entry(self.function.index)
-                .or_default()
-                .insert(target);
+impl<'a, 'source> Body<'a, 'source> {
+    fn new(
+        compiler: &'a mut Compiler<'source>,
+        source_module: &'source str,
+        function: Option<&'a Function<'source>>,
+        signatures: &'a BTreeMap<String, Function<'source>>,
+    ) -> Self {
+        Self {
+            compiler,
+            function,
+            signatures,
+            scopes: vec![Scope::default()],
+            next_local: 0,
+            loops: Vec::new(),
+            in_cleanup: false,
+            source_module,
         }
-        let index = self.compiler.output.code.len();
-        self.compiler.output.code.push(op);
-        self.compiler
-            .output
-            .locations
-            .insert(index as u32, at.clone());
+    }
+    fn emit(&mut self, op: impl Into<Op>, at: &Location) -> usize {
+        let op = op.into();
+        let output = &mut self.compiler.output;
+        let index = output.code.len();
+        output.code.push(op);
+        if let Some(function) = self.function {
+            output.locations.insert(index as u32, at.clone());
+            if let Op::CallFunction(target) | Op::SpawnFunction(target) = op {
+                self.compiler
+                    .calls
+                    .entry(function.index)
+                    .or_default()
+                    .insert(target);
+            }
+        } else {
+            debug_assert!(matches!(op, Op::Asset(_) | Op::Push(_)));
+        }
         index
     }
     fn patch(&mut self, instruction: usize, target: u32) {
@@ -501,22 +508,16 @@ impl<'source> Body<'_, 'source> {
     fn pc(&self) -> u32 {
         self.compiler.output.code.len() as u32
     }
-    fn reserve(&mut self, ty: &Ty, at: &Location) -> Result<u16, Diagnostic> {
+    fn reserve(&mut self, ty: &Ty, at: &Location) -> Checked<u16> {
         let base = self.next_local;
         self.next_local = base
             .checked_add(self.compiler.width(ty, at)?)
             .ok_or_else(|| at.error("too many local slots"))?;
         Ok(base)
     }
-    fn local(
-        &mut self,
-        name: &str,
-        ty: Ty,
-        mutable: bool,
-        at: &Location,
-    ) -> Result<Local, Diagnostic> {
+    fn local(&mut self, name: &str, ty: Ty, mutable: bool, at: &Location) -> Checked<Local> {
         if self.scopes.last().unwrap().locals.contains_key(name) {
-            return Err(at.error(format!("duplicate local '{name}'")));
+            return at.reject(format!("duplicate local '{name}'"));
         }
         let local = Local {
             base: self.reserve(&ty, at)?,
@@ -538,13 +539,13 @@ impl<'source> Body<'_, 'source> {
             .rev()
             .find_map(|scope| scope.locals.get(name).cloned())
     }
-    fn store(&mut self, base: u16, ty: &Ty, at: &Location) -> Result<(), Diagnostic> {
+    fn store(&mut self, base: u16, ty: &Ty, at: &Location) -> Checked {
         for offset in (0..self.compiler.width(ty, at)?).rev() {
             self.emit(Op::StoreLocal(base + offset), at);
         }
         Ok(())
     }
-    fn load(&mut self, base: u16, ty: &Ty, at: &Location) -> Result<(), Diagnostic> {
+    fn load(&mut self, base: u16, ty: &Ty, at: &Location) -> Checked {
         for offset in 0..self.compiler.width(ty, at)? {
             self.emit(Op::LoadLocal(base + offset), at);
         }
@@ -552,7 +553,7 @@ impl<'source> Body<'_, 'source> {
     }
     /// Type-check every statement, including unreachable code. The result
     /// says whether all paths return or remain inside an unconditional loop.
-    fn block(&mut self, statements: &'source [Statement]) -> Result<bool, Diagnostic> {
+    fn block(&mut self, statements: &'source [Statement]) -> Checked<bool> {
         self.scopes.push(Scope::default());
         let mut returns = false;
         for statement in statements {
@@ -562,7 +563,7 @@ impl<'source> Body<'_, 'source> {
         self.scopes.pop();
         Ok(returns)
     }
-    fn unwind(&mut self, first: usize) -> Result<(), Diagnostic> {
+    fn unwind(&mut self, first: usize) -> Checked {
         let defers: Vec<_> = self.scopes[first..]
             .iter()
             .rev()
@@ -588,7 +589,7 @@ impl<'source> Body<'_, 'source> {
         }
         Ok(())
     }
-    fn statement(&mut self, statement: &'source Statement) -> Result<bool, Diagnostic> {
+    fn statement(&mut self, statement: &'source Statement) -> Checked<bool> {
         let at = &statement.at;
         match &statement.kind {
             S::Block(body) => return self.block(body),
@@ -616,7 +617,7 @@ impl<'source> Body<'_, 'source> {
                     .transpose()?;
                 let ty = self.expr(value, hint.as_ref())?;
                 if ty == Ty::Unit {
-                    return Err(at.error("cannot bind a function with no result"));
+                    return at.reject("cannot bind a function with no result");
                 }
                 let local = self.local(name, ty, *mutable, at)?;
                 self.store(local.base, &local.ty, at)?;
@@ -630,9 +631,9 @@ impl<'source> Body<'_, 'source> {
             }
             S::Return(value) => {
                 if self.in_cleanup {
-                    return Err(at.error("cleanup cannot return from its enclosing function"));
+                    return at.reject("cleanup cannot return from its enclosing function");
                 }
-                let expected = self.function.result.clone();
+                let expected = self.function.unwrap().result.clone();
                 let ty = if let Some(value) = value {
                     self.expr(value, Some(&expected))?
                 } else {
@@ -671,11 +672,11 @@ impl<'source> Body<'_, 'source> {
             S::Match(value, arms) => return self.match_value(value, arms, at),
             S::Break | S::Continue => {
                 if self.loops.is_empty() {
-                    return Err(at.error(if self.in_cleanup {
+                    return at.reject(if self.in_cleanup {
                         "cleanup cannot exit an outer loop"
                     } else {
                         "loop control used outside a loop"
-                    }));
+                    });
                 }
                 self.unwind(self.loops.last().unwrap().scope_depth)?;
                 let jump = self.emit(Op::Jump(0), at);
@@ -719,7 +720,7 @@ impl<'source> Body<'_, 'source> {
         end: Option<&Expr>,
         body: &'source [Statement],
         at: &Location,
-    ) -> Result<(), Diagnostic> {
+    ) -> Checked {
         self.scopes.push(Scope::default());
         let integer = self.compiler.integer();
         let index = self.reserve(&integer, at)?;
@@ -748,7 +749,7 @@ impl<'source> Body<'_, 'source> {
             Iteration::Managed(base) => {
                 self.emit(Op::LoadLocal(base), at);
                 self.emit(Op::LoadLocal(index), at);
-                self.metadata_emit(ManagedOp::Index, at);
+                self.emit(ManagedOp::Index, at);
             }
             Iteration::Array { base, length } => {
                 let stride = self.compiler.width(&item.ty, at)?;
@@ -791,12 +792,7 @@ impl<'source> Body<'_, 'source> {
 
     /// Capture the collection once and leave the upper bound on the stack,
     /// exactly like an explicit range.
-    fn iteration(
-        &mut self,
-        ty: Ty,
-        base: u16,
-        at: &Location,
-    ) -> Result<(Iteration, Ty), Diagnostic> {
+    fn iteration(&mut self, ty: Ty, base: u16, at: &Location) -> Checked<(Iteration, Ty)> {
         use symphonia_script::{managed::Builtin, schema::Shape};
         Ok(match ty {
             Ty::Managed(id) => {
@@ -804,14 +800,14 @@ impl<'source> Body<'_, 'source> {
                     Shape::List { element, .. } => element,
                     Shape::Map { value, .. } => {
                         self.emit(Op::LoadLocal(base), at);
-                        self.metadata_emit(ManagedOp::Builtin(Builtin::Values), at);
+                        self.emit(ManagedOp::Builtin(Builtin::Values), at);
                         self.emit(Op::StoreLocal(base), at);
                         value
                     }
-                    _ => return Err(at.error("for requires a list, map or integer range")),
+                    _ => return at.reject("for requires a list, map or integer range"),
                 };
                 self.emit(Op::LoadLocal(base), at);
-                self.metadata_emit(ManagedOp::Builtin(Builtin::Len), at);
+                self.emit(ManagedOp::Builtin(Builtin::Len), at);
                 (Iteration::Managed(base), Ty::Managed(item))
             }
             Ty::Array(item, length) => {
@@ -832,30 +828,30 @@ impl<'source> Body<'_, 'source> {
                 (Iteration::Host { handle: base, get }, Ty::Scalar(*element))
             }
             _ => {
-                return Err(at.error(
+                return at.reject(
                     "for expects an integer range, fixed array or read-only host collection",
-                ));
+                );
             }
         })
     }
 }
 
-fn value_type(ty: &Ty, at: &Location) -> Result<(), Diagnostic> {
+fn value_type(ty: &Ty, at: &Location) -> Checked {
     if matches!(ty, Ty::Task(_)) {
-        Err(at.error("task handles must remain in task-local variables"))
+        at.reject("task handles must remain in task-local variables")
     } else {
         Ok(())
     }
 }
 
-fn same(expected: &Ty, actual: &Ty, at: &Location) -> Result<(), Diagnostic> {
+fn same(expected: &Ty, actual: &Ty, at: &Location) -> Checked {
     if expected == actual {
         Ok(())
     } else {
-        Err(at.error(format!("expected {expected:?}, found {actual:?}")))
+        at.reject(format!("expected {expected:?}, found {actual:?}"))
     }
 }
-fn array_length(length: usize, at: &Location) -> Result<u16, Diagnostic> {
+fn array_length(length: usize, at: &Location) -> Checked<u16> {
     u16::try_from(length).map_err(|_| at.error("array length exceeds u16"))
 }
 fn parse_integer(text: &str) -> Option<i128> {
@@ -870,14 +866,14 @@ fn parse_integer(text: &str) -> Option<i128> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-fn number_value(source: &str, at: &Location) -> Result<(Ty, i32), Diagnostic> {
+fn number_value(source: &str, at: &Location) -> Checked<(Ty, i32)> {
     let text = source.replace('_', "");
     if let Some(ticks) = text.strip_suffix("ticks") {
         let value = ticks
             .parse::<i32>()
             .map_err(|_| at.error("tick literal is outside i32"))?;
         if value < 0 {
-            return Err(at.error("tick duration cannot be negative"));
+            return at.reject("tick duration cannot be negative");
         }
         return Ok((Ty::Scalar(Scalar::Ticks), value));
     }
@@ -886,7 +882,7 @@ fn number_value(source: &str, at: &Location) -> Result<(Ty, i32), Diagnostic> {
             .parse::<f32>()
             .map_err(|_| at.error("invalid f32 literal"))?;
         if !value.is_finite() {
-            return Err(at.error("f32 literal must be finite"));
+            return at.reject("f32 literal must be finite");
         }
         return Ok((FLOAT, value.to_bits() as i32));
     }

@@ -1,7 +1,6 @@
 //! Replace instructions while retaining source branches, events and message data.
 use super::Script;
-use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use crate::prelude::*;
 use symphonia_script::scenario::Control;
 
 impl Script {

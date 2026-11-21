@@ -151,12 +151,9 @@ pub fn capture(
         .flat_map(|bank| &bank.art)
         .flat_map(|art| art.models.values())
         .chain(scene.weapon.iter().flat_map(|weapon| weapon.parts.values()));
-    models::capture_textures(
-        snapshot,
+    models::ModelLoader::new(snapshot, diagnostics, cancelled).textures(
         &path,
         models,
-        diagnostics,
-        cancelled,
         "battle scene",
     )?;
     Ok((scene, bank))

@@ -1,40 +1,15 @@
 //! Battle effect IDs are local to each group of effects.
 
-ids! {
+asset_schema_derive::catalogue! {
     /// Common effect programs.
-    pub enum CommonEffect: u16 {
-        GuardBreak = 0,
-        Guard = 1,
-        RepeatedGuard = 2,
-        OffensiveChant = 3,
-        HealingChant = 4,
-        StandardChant = 5,
-        ChargedSpell = 6,
-        SpellRelease = 7,
-        HealingRelease = 8,
-        ItemUse = 9,
-        Impact = 11,
-        CompactImpact = 12,
-        Acquisition = 13,
-        Defeat = 14,
-        Breakfall = 15,
-        Critical = 16,
-        TakeoffLanding = 17,
-        LethalRescue = 19,
-        ResultAdvancement = 20,
-        AdvancedAdmission = 21,
-        ArcaneAdmission = 22,
-        SummonEntry = 36,
-        SpellOpening = 37,
-        Revival = 42,
-        HolySong = 43,
-        Poison = 44,
-        OverLimit = 45,
-        OverLimitAura = 46,
-        OverLimitContact = 47,
-        Counter = 48,
-        SkillReady = 50,
-        AngelOpening = 51,
+    pub enum CommonEffect: u16 plain {
+        0..=5: GuardBreak, Guard, RepeatedGuard, OffensiveChant, HealingChant, StandardChant;
+        6..=9: ChargedSpell, SpellRelease, HealingRelease, ItemUse;
+        11..=17: Impact, CompactImpact, Acquisition, Defeat, Breakfall, Critical, TakeoffLanding;
+        19..=22: LethalRescue, ResultAdvancement, AdvancedAdmission, ArcaneAdmission;
+        36..=37: SummonEntry, SpellOpening;
+        42..=48: Revival, HolySong, Poison, OverLimit, OverLimitAura, OverLimitContact, Counter;
+        50..=51: SkillReady, AngelOpening;
     }
 }
 

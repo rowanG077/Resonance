@@ -1,12 +1,9 @@
 //! Steam's stream volume conversions and shared menu cues.
-use crate::pe;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     field_audio::mix::{Mix, PATH},
-    resources::NativeBindings,
     sound, startup,
 };
-use std::path::Path;
 use symphonia_constants::EffectId;
 
 pub(crate) fn menu(library: &Path, effects: &NativeBindings<sound::Definition>) -> Result<()> {
@@ -24,22 +21,17 @@ pub(crate) fn menu(library: &Path, effects: &NativeBindings<sound::Definition>) 
         reverbs: None,
         cues,
     };
-    crate::output::json(&library.join("audio/menu.jsonc"), &document)
+    library.save("audio/menu.jsonc", &document)
 }
 
 // Volume uses a signed integer offset from full volume. The point
 // of conversion to an integer varies by source. Truncating a
 // negative offset rounds the final gain up.
-fn stream_mix(image: &pe::Image) -> Result<Mix> {
+fn stream_mix(image: &PeImage) -> Result<Mix> {
     let constant = |address, opcode: [u8; 2]| -> Result<f64> {
-        let op = image.slice(address, 6)?;
-        ensure!(
-            op[..2] == opcode,
-            "unexpected volume instruction at {address:#x}"
-        );
-        Ok(f64::from_le_bytes(
-            image.slice(pe::word(op, 2)?, 8)?.try_into()?,
-        ))
+        instruction!(image, address, "unexpected volume instruction at {address:#x}";
+            opcode => value: u32);
+        Ok(f64::from_le_bytes(*image.bytes(value)?))
     };
     let full = constant(0x58272b, [0xdd, 0x05])?;
     let dialogue = constant(0x5710f9, [0xdc, 0x0d])?;
@@ -75,6 +67,6 @@ fn stream_mix(image: &pe::Image) -> Result<Mix> {
     )
 }
 
-pub(crate) fn cook(image: &pe::Image, library: &Path) -> Result<()> {
-    crate::output::json(&library.join(PATH), &stream_mix(image)?)
+pub(crate) fn cook(image: &PeImage, library: &Path) -> Result<()> {
+    library.save(PATH, &stream_mix(image)?)
 }

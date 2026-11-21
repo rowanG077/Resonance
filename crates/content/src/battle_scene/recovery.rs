@@ -2,8 +2,7 @@
 use super::PatternOrigin;
 use crate::battle_conditions::Condition;
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum RecoveryTargets {
     Target,
     /// The ally chosen when the spell placed its scene.
@@ -38,7 +37,7 @@ pub enum RecoveryEffectPlacement {
     RecipientFacingCenterUnscaled,
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(defeat_caster, placement, aid_response), omit_none, strict)]
 pub struct Recovery {
     /// Zero is scene initialization. Active callback age zero is tick one.
     pub ticks: Vec<u16>,
@@ -49,20 +48,16 @@ pub struct Recovery {
     /// Apply in order to each recipient, sharing one flash and effect.
     pub benefits: Vec<RecoveryBenefit>,
     /// Pay the caster's life once before resolving recipients.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub defeat_caster: bool,
     pub recipient: Option<RecipientEffect>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub placement: RecoveryEffectPlacement,
     pub startup_member: Option<u16>,
     pub ring: Option<RecoveryRing>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub aid_response: bool,
     pub flash: Option<[u8; 3]>,
 }
 
-#[symphonia_script::asset(omit_none, Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, omit_none, Copy, PartialEq)]
 pub enum RecoveryBenefit {
     Hp {
         percent: u8,

@@ -1,15 +1,9 @@
 //! Global and local picture resources use the ordinary shared overlay texture catalogue.
-use crate::{authoring, field_scene::global_overlay_path, output::resource as write_resource};
-use crate::{
-    field_core::Field, field_directory, output, package::Package, source::Source, ui_images,
-};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{field_core::Field, field_directory, ui_images};
+use crate::{field_scene::global_overlay_path, output::resource as write_resource};
 use resonance_content::{
     TextureWrap, effect::OverlayArt, physical_scene::TextureImage, resources::Key,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 
 fn local_banks(
@@ -17,18 +11,16 @@ fn local_banks(
     package: &Package<'_>,
 ) -> Result<BTreeMap<usize, Vec<Option<String>>>> {
     let mut banks = BTreeMap::new();
-    for slot in 16..package.len() {
-        let Some(name) = package.reference(slot)? else {
-            continue;
-        };
+    for entry in package.references(16) {
+        let (slot, name) = entry?;
         let lower = name.to_ascii_lowercase();
         let names = if lower.ends_with(".totexb_d") {
             vec![Some(name.to_owned())]
         } else if lower.ends_with(".pac") {
             let bank = source.package(name)?;
-            let names = (0..bank.len())
-                .map(|index| Ok(bank.reference(index)?.map(str::to_owned)))
-                .collect::<Result<Vec<_>>>()?;
+            let names = read_rows(0..bank.len(), |index| {
+                Ok(bank.reference(index)?.map(str::to_owned))
+            })?;
             if !names
                 .iter()
                 .flatten()
@@ -68,7 +60,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
                 continue;
             }
             let owner = local_key(field.as_str(), slot)?;
-            let mut art: OverlayArt = authoring::read_json(english, &owner.entry_path())?;
+            let mut art: OverlayArt = english.entry(&owner)?;
             art.validate()?;
             ensure!(
                 names.len() == art.textures.len(),
@@ -82,7 +74,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
                     .as_mut()
                     .context("missing localized overlay binding")?;
                 let [path] = texture.images.as_slice() else {
-                    anyhow::bail!("expected one image for localized overlay {name}");
+                    bail!("expected one image for localized overlay {name}");
                 };
                 let image = ui_images::cook(source, stage, name, path, false)?;
                 texture.size = Some([image.width, image.height]);
@@ -136,8 +128,8 @@ pub(crate) fn cook(
         );
         let owner = Key::<OverlayArt>::new(format!("overlays/{root}/local-03"))?;
         let path = format!("{owner}/transparent.ktx2");
-        output::write(
-            &library.join(&path),
+        library.save_bytes(
+            &path,
             &resonance_formats::ktx2::encode_rgba8(1, 1, &[0; 4])?,
         )?;
         let document = owner.entry_path();
@@ -166,7 +158,7 @@ pub(crate) fn write_single(
         })],
     };
     art.validate()?;
-    output::json(&library.join(document), &art)
+    library.save(document, &art)
 }
 
 /// Resolve script-selected shared pictures and the independently cooked ending art.

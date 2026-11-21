@@ -5,45 +5,31 @@ use crate::{diagnostics::Diagnostics, library::Snapshot, preparation::ASSET_LIMI
 use anyhow::Context;
 
 pub const MAPPINGS: &str = "bindings/arenas.jsonc";
+const NEUTRAL: [u8; 4] = [64, 64, 64, 255];
 pub type Key = crate::resources::Key<Definition>;
 impl crate::resources::Resource for Definition {
     const FAMILY: &'static str = "arena";
     const ROOT: &'static str = "battle/arenas";
     const ENTRY: &'static str = "arena.jsonc";
 }
-fn neutral() -> [u8; 4] {
-    [64, 64, 64, 255]
-}
-fn is_neutral(value: &[u8; 4]) -> bool {
-    *value == neutral()
-}
-fn fade_step() -> u8 {
-    24
-}
-fn is_fade_step(value: &u8) -> bool {
-    *value == fade_step()
-}
 
-#[symphonia_script::asset(omit_none, strict, symphonia_script::TryMap)]
+#[symphonia_script::asset(sparse, strict, symphonia_script::TryMap)]
 pub struct Definition<L = Layer> {
     pub unsupported_reason: Option<String>,
+    #[required]
     pub light_position: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub chain_acceleration: [f32; 3],
-    #[serde(default = "neutral", skip_serializing_if = "is_neutral")]
+    #[initial(NEUTRAL)]
     pub actor_color: [u8; 4],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub translation: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub yaw_degrees: f32,
-    #[serde(default = "neutral", skip_serializing_if = "is_neutral")]
+    #[initial(NEUTRAL)]
     pub color: [u8; 4],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub camera_pitch_offset: f32,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub fixed_result_view: bool,
+    #[required]
     pub layers: Vec<L>,
-    #[serde(default = "fade_step", skip_serializing_if = "is_fade_step")]
+    #[initial(24)]
     pub fade_step: u8,
     pub fog: Option<Fog>,
     pub effects: Option<String>,

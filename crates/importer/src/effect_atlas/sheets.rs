@@ -1,13 +1,12 @@
 //! One bank of public sprite names. Only their stored pixels are shared.
 use crate::media;
-use crate::output;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::media::{Binding, Selector};
 use resonance_formats::{
     ktx2,
     texture::{Pixels, fingerprint},
 };
-use std::{cmp::Reverse, collections::BTreeMap, path::Path};
+use std::cmp::Reverse;
 
 const EDGE: u32 = 512;
 const GAP: u32 = 2;
@@ -118,18 +117,16 @@ impl Sheets {
                 }
                 ktx2::encode_rgba8(width, height, &rgba)?
             };
-            output::write(&library.join(&source), &bytes)?;
+            library.save_bytes(&source, &bytes)?;
             for page in sheet {
                 for member in &page.members {
                     let entry = Binding {
                         source: source.clone().into(),
                         selector: page.region.map_or(Selector::Whole, Selector::Region),
                     };
-                    ensure!(
-                        members.insert(member.clone(), entry).is_none(),
+                    declare!(members, member.clone() => entry,
                         "duplicate sprite {}#{member}",
-                        self.bank
-                    );
+                        self.bank);
                 }
             }
             index += 1;

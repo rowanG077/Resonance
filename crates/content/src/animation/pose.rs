@@ -1,5 +1,5 @@
 //! Sparse channels and affine keys keep their native mode through a cross-fade.
-use super::{Matrix, Motion, Skeleton, Track, Transform};
+use super::{Matrix, Motion, Skeleton, Track, Transform, TransformChannels};
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,8 +56,7 @@ impl std::ops::Deref for Palette {
 
 impl Palette {
     pub fn new(skeleton: &Skeleton, local: Vec<LocalPose>) -> Result<Self> {
-        let matrices: Vec<_> = local.iter().map(|p| p.matrix()).collect();
-        let global = skeleton.global_matrices(&matrices)?;
+        let global = skeleton.compose(local.iter().map(|p| p.matrix()))?;
         Ok(Self {
             hidden: Vec::new(),
             joints: skeleton
@@ -139,14 +138,7 @@ impl Palette {
 pub struct BonePose {
     hidden: bool,
     value: LocalPose,
-    authored: Option<Channels>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Channels {
-    scale: bool,
-    rotation: bool,
-    translation: bool,
+    authored: Option<TransformChannels>,
 }
 
 pub fn sample(skeleton: &Skeleton, motion: &Motion, frame: f32) -> Result<Vec<BonePose>> {
@@ -170,14 +162,7 @@ pub fn sample(skeleton: &Skeleton, motion: &Motion, frame: f32) -> Result<Vec<Bo
 /// Sample only authored channels. Callers may retain the unwritten channels
 /// from their last displayed pose before starting a new cross-fade.
 pub fn sample_bone(bind: Transform, track: Option<&Track>, frame: f32) -> Result<BonePose> {
-    let authored = track.map(|track| {
-        let channels = track.channels().0;
-        Channels {
-            scale: channels & 1 != 0,
-            rotation: channels & 4 != 0,
-            translation: channels & 8 != 0,
-        }
-    });
+    let authored = track.map(Track::channels);
     let value = match track {
         Some(track) if track.is_affine() => LocalPose::Affine(track.sample_matrix(frame, bind)?),
         Some(track) => LocalPose::Trs(track.sample(frame, bind)?),
@@ -271,11 +256,7 @@ impl BonePose {
         Self {
             value,
             hidden: false,
-            authored: Some(Channels {
-                scale: true,
-                rotation: true,
-                translation: true,
-            }),
+            authored: Some(TransformChannels(1 | 4 | 8)),
         }
     }
 
@@ -298,23 +279,23 @@ impl BonePose {
         };
         match (&mut self.value, previous.value) {
             (LocalPose::Trs(value), LocalPose::Trs(from)) => {
-                if !authored.scale {
+                if !authored.scale() {
                     value.scale = from.scale;
                 }
-                if !authored.translation {
+                if !authored.translation() {
                     value.translation = from.translation;
                 }
-                if !authored.rotation {
+                if !authored.rotation() {
                     value.rotation = from.rotation;
                 }
             }
             (LocalPose::Trs(value), LocalPose::Affine(mut from)) => {
-                if !authored.scale && !authored.rotation {
-                    if authored.translation {
+                if !authored.scale() && !authored.rotation() {
+                    if authored.translation() {
                         from[3][..3].copy_from_slice(&value.translation);
                     }
                     self.value = LocalPose::Affine(from);
-                } else if !authored.translation {
+                } else if !authored.translation() {
                     // Explicit basis channels select TRS without decomposing shear;
                     // translation is independent and can still be retained exactly.
                     value.translation.copy_from_slice(&from[3][..3]);
@@ -491,11 +472,7 @@ mod tests {
         let mut affine = BonePose {
             hidden: false,
             value: LocalPose::Affine(matrix),
-            authored: Some(Channels {
-                scale: false,
-                rotation: false,
-                translation: false,
-            }),
+            authored: Some(TransformChannels::default()),
         };
         assert_eq!(affine.translation(), [10., 20., 30.]);
         affine.suppress_translation([false, true, false]);
@@ -527,11 +504,7 @@ mod tests {
                 [0., 0., 1., 0.],
                 [0., 0., 0., 1.],
             ]),
-            authored: Some(Channels {
-                scale: false,
-                rotation: false,
-                translation: false,
-            }),
+            authored: Some(TransformChannels::default()),
         };
         for weight in [0., 0.25, 0.5, 0.75, 1.] {
             let matrix = from.mix(to, weight).matrix();

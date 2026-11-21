@@ -1,14 +1,10 @@
 //! Convert Steam poses, contacts and commands to elapsed martial action events.
 use crate::{
     battle_callbacks,
-    pe::{half, word},
-};
-use crate::{
     battle_party_native::{self as native, HitRules, MotionTrack, PoseClock},
-    le::signed,
+    prelude::*,
 };
 use TechniqueId::*;
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     arte::elemental,
     battle_action::{ActionHit, HitElement},
@@ -21,7 +17,6 @@ use resonance_content::{
     battle_normal::{Event, ProjectileRef},
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
 };
-use std::collections::BTreeMap;
 use symphonia_constants::TechniqueId;
 
 pub(super) struct Tracks<'a> {
@@ -32,7 +27,7 @@ pub(super) struct Tracks<'a> {
 impl Tracks<'_> {
     // Each action member sets its per-frame callback on the actor.
     // Related members may share the same callback.
-    fn callback(&self, image: &crate::pe::Image) -> Result<u32> {
+    fn callback(&self, image: &PeImage) -> Result<u32> {
         let entry = crate::techniques::MARTIAL_HANDLERS + u32::from(self.member) * 4;
         let descriptor = image.word(entry)?;
         let init = image.word(descriptor)?;
@@ -57,12 +52,12 @@ pub(super) struct Recipes<'a> {
     pub(super) elemental: &'a [crate::techniques::elemental::Variant],
     pub(super) projectiles: &'a [u8],
     pub(super) reset_scale: f32,
-    pub(super) image: &'a crate::pe::Image,
+    pub(super) image: &'a PeImage,
 }
 
 impl Recipes<'_> {
     fn projectile(&self, member: u16) -> Result<&[u8; 400]> {
-        crate::le::row(self.projectiles, member).context("missing martial projectile")
+        le::row(self.projectiles, member).context("missing martial projectile")
     }
 
     // The projectile selector is a byte offset into btlusual's array
@@ -122,49 +117,35 @@ pub(super) fn prepare(
         );
         Ok(member)
     };
-    let mut sweep = |operand| -> Result<Shots> {
-        Ok(Shots::Sweep {
-            member: projectile(0, operand)?,
+    // A volley always uses hit zero. Its optional second shot uses hit one
+    // and installs the effect selected by the native rebound callback.
+    let mut volley = |operand, burst: Option<(u32, u32, bool)>| -> Result<_> {
+        let member = projectile(0, operand)?;
+        let burst = match burst {
+            None => None,
+            Some((at, effect, rebound)) => Some(ShotBurst {
+                member: projectile(1, at)?,
+                effect: image.byte(effect)?,
+                rebound,
+            }),
+        };
+        Ok(Some(Shots::Volley { member, burst }))
+    };
+    let rebound = Some((0x40c517, 0x40c53c, true));
+    let sweep = |member| -> Result<_> {
+        Ok(Some(Shots::Sweep {
+            member,
             forward: image.double_as_float(0x882dd0)?,
             ground: id == Some(InfiniteDestruction),
-        })
+        }))
     };
     action.shots = match id {
-        Some(TripleRayThrust | TripleRaySatellite) => Some(Shots::Volley {
-            member: projectile(
-                0,
-                if id == Some(TripleRayThrust) {
-                    0x40821e
-                } else {
-                    0x40830e
-                },
-            )?,
-            burst: None,
-        }),
-        Some(GrandChariot) => Some(Shots::Volley {
-            member: projectile(0, 0x409103)?,
-            burst: Some(ShotBurst {
-                member: projectile(1, 0x40925a)?,
-                effect: image.byte(0x409289)?,
-                rebound: false,
-            }),
-        }),
+        Some(TripleRayThrust) => volley(0x40821e, None)?,
+        Some(TripleRaySatellite) => volley(0x40830e, None)?,
+        Some(GrandChariot) => volley(0x409103, Some((0x40925a, 0x409289, false)))?,
         // Both Para Ball variants install the same rebound callback.
-        Some(ParaBall | TorrentialParaBall) => Some(Shots::Volley {
-            member: projectile(
-                0,
-                if id == Some(ParaBall) {
-                    0x40c2f9
-                } else {
-                    0x40c44b
-                },
-            )?,
-            burst: Some(ShotBurst {
-                member: projectile(1, 0x40c517)?,
-                effect: image.byte(0x40c53c)?,
-                rebound: true,
-            }),
-        }),
+        Some(ParaBall) => volley(0x40c2f9, rebound)?,
+        Some(TorrentialParaBall) => volley(0x40c44b, rebound)?,
         Some(StardustCross) => {
             let opening = projectile(0, 0x409417)?;
             let lifetime = signed(source.projectile(opening)?, 0xc)?;
@@ -177,12 +158,12 @@ pub(super) fn prepare(
                 position_step: image.double_as_float(0x883098)?,
             })
         }
-        Some(Destruction) => Some(sweep(0x40afee)?),
-        Some(DeadlyDestruction) => Some(sweep(0x40b10c)?),
-        Some(InfiniteDestruction) => Some(sweep(0x40b2d0)?),
-        Some(FieryDestruction) => Some(sweep(0x40b50e)?),
-        Some(FieryInfliction) => Some(sweep(0x40bafe)?),
-        Some(EternalDamnation) => Some(sweep(0x40bc0e)?),
+        Some(Destruction) => sweep(projectile(0, 0x40afee)?)?,
+        Some(DeadlyDestruction) => sweep(projectile(0, 0x40b10c)?)?,
+        Some(InfiniteDestruction) => sweep(projectile(0, 0x40b2d0)?)?,
+        Some(FieryDestruction) => sweep(projectile(0, 0x40b50e)?)?,
+        Some(FieryInfliction) => sweep(projectile(0, 0x40bafe)?)?,
+        Some(EternalDamnation) => sweep(projectile(0, 0x40bc0e)?)?,
         _ => None,
     };
     action.landing = super::landing::read(image, id, tracks.member, variant, projectile)?;
@@ -195,7 +176,7 @@ pub(super) fn prepare(
         _ => None,
     };
     if let Some(operand) = joint {
-        let name = image.text(image.word(operand)?)?;
+        let name = image.pointer(operand)?;
         let contact = action
             .events
             .iter_mut()
@@ -359,9 +340,7 @@ fn attack(
             break;
         }
         let at = u16::try_from(at).context("martial contact control is not prepared")?;
-        let contact = contacts
-            .get(cursor..cursor + 32)
-            .context("truncated martial contact")?;
+        let contact = le::chunk::<32>(contacts, cursor).context("truncated martial contact")?;
         if contact[2] as i8 == -2 {
             ensure!(
                 contact[3] == 1 && half(contact, 22)? == 0,
@@ -629,7 +608,7 @@ fn launches(
     id: Option<TechniqueId>,
     variant: usize,
     tracks: &Tracks<'_>,
-    image: &crate::pe::Image,
+    image: &PeImage,
     mut holds: Vec<(u16, u8)>,
 ) -> Result<Vec<Launch>> {
     // Steam visits the callback at even ages. An odd-age pose begins after
@@ -851,7 +830,7 @@ fn hammer(
             }
             super::ICE_HAMMER_TRACK => 1,
             _ if variant == toss => 2,
-            _ => anyhow::bail!("unexpected Pow Hammer track"),
+            _ => bail!("unexpected Pow Hammer track"),
         };
         let mut definition =
             crate::battle_projectiles::scene_record(projectile, source.reset_scale)?;

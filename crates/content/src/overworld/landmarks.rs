@@ -4,14 +4,6 @@ use std::{collections::BTreeSet, num::NonZeroU16};
 
 pub use symphonia_constants::WorldInteraction as Interaction;
 
-fn active_interaction() -> Interaction {
-    Interaction::Active
-}
-
-fn is_active_interaction(value: &Interaction) -> bool {
-    *value == Interaction::Active
-}
-
 #[symphonia_script::asset(snake_case, Default, PartialEq, Eq)]
 pub enum Marker {
     #[default]
@@ -40,29 +32,23 @@ pub struct FlightFloor {
     /// Extends the landmark footprint by this distance.
     pub margin: f32,
     pub height: f32,
-    #[serde(default = "active_only", skip_serializing_if = "is_active_only")]
+    #[initial(true)]
     pub active_only: bool,
 }
-fn active_only() -> bool {
-    true
-}
-fn is_active_only(value: &bool) -> bool {
-    *value
-}
 
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse, strict, PartialEq)]
 pub struct Landmark {
+    #[required]
     pub world: World,
     #[serde(default)]
     pub order: i32,
+    #[required]
     pub position: [f32; 2],
     /// None follows terrain; Some(0) is an authored sea-level placement.
     pub height: Option<f32>,
+    #[required]
     pub radius: f32,
-    #[serde(
-        default = "active_interaction",
-        skip_serializing_if = "is_active_interaction"
-    )]
+    #[initial(Interaction::Active)]
     pub interaction: Interaction,
     #[serde(default, skip_serializing_if = "Marker::is_none")]
     pub marker: Marker,
@@ -72,17 +58,13 @@ pub struct Landmark {
     pub portal_to: Option<World>,
     pub event: Option<LocationEvent>,
     pub battle: Option<LocationBattle>,
+    #[required]
     pub name: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub map_listed: bool,
     pub visit_alias: Option<Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shops: Vec<crate::menu_data::world_map::ShopKey>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shop_variants: Vec<ShopVariant>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entry_overrides: Vec<EntryOverride>,
     pub reward_item: Option<crate::items::Key>,
     pub required_character: Option<crate::characters::Key>,
@@ -91,15 +73,13 @@ pub struct Landmark {
 
 pub type Key = crate::resources::Key<Landmark>;
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum AirborneContact {
     Always,
     Height { tolerance: f32 },
 }
 
-#[symphonia_script::asset(PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, PartialEq, Eq)]
 pub enum LocationEvent {
     Task {
         function: String,
@@ -110,12 +90,11 @@ pub enum LocationEvent {
     },
 }
 
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse(flags), omit_none, strict, PartialEq)]
 pub struct LocationBattle {
     pub formation: crate::battle_rules::FormationKey,
     pub arena: crate::battle_stage::document::Key,
     pub reward: Option<crate::items::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<u16>,
 }
 
@@ -225,8 +204,7 @@ pub struct EntryOverride {
     pub camera_yaw: Option<f32>,
 }
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum EntryPlacement {
     Fixed { position: [f32; 3] },
     LandmarkCenter { height: f32 },
@@ -332,12 +310,11 @@ impl Landmarks {
 }
 
 /// A landmark's displayed region and the flags set when it is discovered.
-#[symphonia_script::asset(strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse(unlock_flags), strict, PartialEq, Eq)]
 pub struct Guidepost {
     #[serde(rename = "region")]
     pub name: String,
     pub discovery_flag: NonZeroU16,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlock_flags: Vec<NonZeroU16>,
 }
 impl Guidepost {

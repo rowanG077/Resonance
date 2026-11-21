@@ -14,7 +14,7 @@ use symphonia_constants::{BattleStream, PartyCharacterId};
 #[path = "entrances.rs"]
 mod entrances;
 
-pub(super) fn verify(image: &pe::Image) -> Result<()> {
+pub(super) fn verify(image: &PeImage) -> Result<()> {
     image.verify(
         "enemy voice-hold consumer",
         &[
@@ -33,7 +33,7 @@ pub(super) fn verify(image: &pe::Image) -> Result<()> {
 }
 
 /// Only enemies that wait for their defeat voice delay the victory fade.
-fn has_defeat_hold(image: &pe::Image, update: u32) -> Result<bool> {
+fn has_defeat_hold(image: &PeImage, update: u32) -> Result<bool> {
     // One direct call site per distinct update, including the shared wrapper.
     let call = match update {
         0x401900 => 0x4019b5,
@@ -50,11 +50,11 @@ fn has_defeat_hold(image: &pe::Image, update: u32) -> Result<bool> {
         _ => return Ok(false),
     };
     let code = image.slice(call, 5)?;
-    Ok(code[0] == 0xe8 && (call + 5).wrapping_add(pe::word(code, 1)?) == 0x401000)
+    Ok(code[0] == 0xe8 && (call + 5).wrapping_add(word(code, 1)?) == 0x401000)
 }
 
 pub(super) fn read_package(
-    image: &pe::Image,
+    image: &PeImage,
     package: &[u8],
     durations: Durations<'_>,
     defeat_role: u32,
@@ -67,7 +67,7 @@ pub(super) fn read_package(
     if entrance == 0 && !hold {
         return Ok((None, false));
     }
-    let override_id = pe::word(metadata, 0xf8)?;
+    let override_id = word(metadata, 0xf8)?;
     let defeat_id = if override_id != 0 {
         profile.voices.get_or_insert_with(Default::default).defeat =
             battle_voices::sound(override_id)?;
@@ -92,7 +92,7 @@ pub(super) fn read_package(
 }
 
 fn conversation(
-    image: &pe::Image,
+    image: &PeImage,
     update: u32,
     durations: Durations<'_>,
 ) -> Result<Option<HealthConversation>> {

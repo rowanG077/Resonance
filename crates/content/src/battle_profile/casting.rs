@@ -1,63 +1,29 @@
 //! Ordinary casting gestures with only actor-specific differences in JSON.
 use crate::battle_action::ActionPose;
 
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[symphonia_script::asset(overrides, strict, Copy, PartialEq)]
 pub struct Casting {
     /// Chant duration before technique adjustments and explicit enemy overrides.
-    #[serde(skip_serializing_if = "base_ticks")]
     pub base_ticks: i16,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub chant_once: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub chant_loop_start: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(with = "crate::battle_motion::optional_byte")]
     pub recovery_motion: Option<u8>,
-    #[serde(skip_serializing_if = "opening_clip")]
     #[serde(with = "crate::battle_motion")]
     pub opening_clip: u16,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub opening_start: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub opening_end: Option<f32>,
-    #[serde(skip_serializing_if = "ordinary_rate")]
     pub opening_rate: f32,
-    #[serde(skip_serializing_if = "ordinary_blend")]
     pub opening_blend: u8,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub opening_repeat: bool,
-    #[serde(skip_serializing_if = "release_clip")]
     #[serde(with = "crate::battle_motion")]
     pub release_clip: u16,
-    #[serde(skip_serializing_if = "crate::defaults::is_unit")]
     pub release_start: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub release_end: Option<f32>,
-    #[serde(skip_serializing_if = "ordinary_rate")]
     pub release_rate: f32,
-    #[serde(skip_serializing_if = "ordinary_blend")]
     pub release_blend: u8,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub release_repeat: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub release_loop_start: f32,
-}
-
-fn base_ticks(value: &i16) -> bool {
-    *value == 120
-}
-fn opening_clip(value: &u16) -> bool {
-    *value == 13
-}
-fn release_clip(value: &u16) -> bool {
-    *value == 12
-}
-fn ordinary_rate(value: &f32) -> bool {
-    *value == 0.5
-}
-fn ordinary_blend(value: &u8) -> bool {
-    *value == 4
 }
 
 impl Default for Casting {

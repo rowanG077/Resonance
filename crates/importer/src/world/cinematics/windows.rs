@@ -5,8 +5,8 @@ pub(super) fn read(image: &pe::Image) -> Result<Vec<(u32, u32)>> {
     // Each scene selects a three-row bank of burst windows and a
     // four-row bank of pulse windows.
     ensure!(
-        image.slice(0x4b0028, 7)? == [0x8d, 0x9c, 0xdd, 0x34, 0xff, 0xff, 0xff]
-            && image.slice(0x4b0081, 3)? == [0xc1, 0xe7, 0x05],
+        image.matches(0x4b0028, &[0x8d, 0x9c, 0xdd, 0x34, 0xff, 0xff, 0xff])?
+            && image.matches(0x4b0081, &[0xc1, 0xe7, 0x05])?,
         "unknown cinematic atlas bank selection"
     );
     let words = decode(image.slice(0x4afee5, (0x4b0022 - 0x4afee5) as usize)?)?;
@@ -37,9 +37,9 @@ fn decode(code: &[u8]) -> Result<Vec<u32>> {
                 3
             }
             0x89 | 0xc7 => {
-                let mode = *bytes.get(1).context("truncated window store")?;
+                let mode = *lookup!(bytes[1] => "truncated window store")?;
                 let (displacement, prefix) = match mode & 0xc7 {
-                    0x45 => (i32::from(*bytes.get(2).context("missing disp8")? as i8), 3),
+                    0x45 => (i32::from(*lookup!(bytes[2] => "missing disp8")? as i8), 3),
                     0x85 => (pe::word(bytes, 2)? as i32, 6),
                     _ => anyhow::bail!("window store does not address EBP"),
                 };
@@ -57,10 +57,7 @@ fn decode(code: &[u8]) -> Result<Vec<u32>> {
                     (-0xd0..=-0x2c).contains(&displacement) && (displacement + 0xd0) % 4 == 0,
                     "window store exceeds its array"
                 );
-                ensure!(
-                    rows.insert(displacement, value).is_none(),
-                    "duplicate window store"
-                );
+                declare!(rows, displacement => value, "duplicate window store");
                 size
             }
             _ => anyhow::bail!("unexpected atlas initializer opcode {opcode:#x} at {at:#x}"),

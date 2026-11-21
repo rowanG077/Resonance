@@ -1,21 +1,15 @@
 //! Decode the Steam party tables and localized names into character resources.
-use crate::{authoring, output};
+use crate::prelude::*;
 use crate::{
     ex_skills::NativeSkills,
     pe::{half, word},
-    techniques,
-    text::Menu,
-    titles,
+    techniques, titles,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     characters::{self, Direction, Entry, Gain, Gem, Growth, GrowthTable, Initial},
     overworld::PartyCharacter,
-    resources::NativeBindings,
     titles::{Slot, Statistic},
 };
-use std::collections::BTreeMap;
-use std::path::Path;
 use symphonia_constants::CharacterId;
 
 const CHARACTERS: u32 = 0x8cf128;
@@ -33,25 +27,20 @@ pub(crate) fn cook(
     let image = menu.image;
     let names = menu.directory(0x8cf10c)?;
     let formats = menu.directory(0x8b87a0)?;
-    let growth_rows = image.slice(GROWTH, 9 * 14)?;
+    let growth_rows = image.rows::<14>(GROWTH, 9)?;
     ensure!(
-        growth_rows[5 * 14..6 * 14] == growth_rows[8 * 14..],
+        growth_rows[5] == growth_rows[8],
         "magic swordsmen have different growth"
     );
-    let rows = image.slice(CHARACTERS, 11 * STRIDE)?;
+    let rows = image.rows::<STRIDE>(CHARACTERS, 11)?;
     let mut characters = BTreeMap::new();
     for (index, record) in techniques::learning_lists(image)?.enumerate() {
         let (member, allowed) = record?;
         let key = source_key(member.into())?;
         let owner = member.resource_name().context("missing character name")?;
-        let row = &rows[index * STRIDE..(index + 1) * STRIDE];
-        let title = titles
-            .get(&key)
-            .context("missing Steam title bindings")?
-            .target(1)?;
-        let skills = ex
-            .get(&member)
-            .context("missing native compound bindings")?;
+        let row = &rows[index];
+        let title = lookup!(titles[&key] => "missing Steam title bindings")?.target(1)?;
+        let skills = lookup!(ex[&member] => "missing native compound bindings")?;
         let format = menu.caption(formats, index as u32)?.replace("%s", "{name}");
         characters.insert(
             key,
@@ -65,7 +54,7 @@ pub(crate) fn cook(
                 )?),
                 full_name: format.into(),
                 initial: Some(initial(row, allowed, member, skills, title.clone())?),
-                growth: Some(Growth::Inline(growth(&growth_rows[index * 14..][..14]))),
+                growth: Some(Growth::Inline(growth(&growth_rows[index]))),
                 native_role: Some(member),
                 native_actor_slot: Some(member.into()),
                 title_carry_reset_costume: (member == PartyCharacter::Presea)
@@ -101,18 +90,10 @@ pub(crate) fn cook(
             "invalid character name {id}"
         );
     }
-    let mut experience = vec![0];
-    for row in image
-        .slice(EXPERIENCE, 252 * 4)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .skip(1)
-    {
-        experience.push(word(row, 0)?);
-    }
+    let mut experience = image.words::<252>(EXPERIENCE)?.to_vec();
+    experience[0] = 0;
     let fields: NativeBindings<resonance_content::field::document::Definition> =
-        authoring::read_json(library, resonance_content::library::FIELDS)?;
+        library.load(resonance_content::library::FIELDS)?;
     // Both starts run the setup script. The clear-data story flag selects the Grade Shop.
     let setup = fields.target(symphonia_constants::FieldId::NewGameSettings.into())?;
     let initial = resonance_content::session::NewGameDefaults {
@@ -147,11 +128,8 @@ pub(crate) fn cook(
     }
     output::family(library, characters)?;
     output::family(library, lessons)?;
-    output::json(&library.join("bindings/characters.jsonc"), &bindings)?;
-    output::json(
-        &library.join(resonance_content::session::PARTY_RULES),
-        &rules,
-    )
+    library.save("bindings/characters.jsonc", &bindings)?;
+    library.save(resonance_content::session::PARTY_RULES, &rules)
 }
 
 fn growth(row: &[u8]) -> GrowthTable {
@@ -193,13 +171,14 @@ fn initial(
         }
     }
     let learned = u64::from_le_bytes(row[0x70..0x78].try_into()?);
-    let learned_techniques = allowed
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(slot, _)| learned & (1 << slot) != 0)
-        .map(|(_, id)| techniques::source_key(u32::from(id)))
-        .collect::<Result<Vec<_>>>()?;
+    let learned_techniques = read_rows(
+        allowed
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(slot, _)| learned & (1 << slot) != 0),
+        |(_, id)| techniques::source_key(u32::from(id)),
+    )?;
     let mut shortcuts = BTreeMap::new();
     for (index, direction) in Direction::ALL.into_iter().enumerate() {
         let id = half(row, 0xd8 + index * 2)?;
@@ -207,13 +186,14 @@ fn initial(
             shortcuts.insert(direction, techniques::source_key(u32::from(id))?);
         }
     }
-    let cooking = row[0xf4..0x10c]
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, mastery)| *mastery != 0)
-        .map(|(id, mastery)| Ok((crate::cooking::source_key(id as u32)?, mastery)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let cooking = read_table(
+        row[0xf4..0x10c]
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, mastery)| *mastery != 0),
+        |(id, mastery)| Ok((crate::cooking::source_key(id as u32)?, mastery)),
+    )?;
     let mut ex_gems = BTreeMap::new();
     for slot in 0..4 {
         let level = row[0xea + slot];
@@ -243,7 +223,7 @@ fn initial(
     };
     Ok(Initial {
         costume: titles::costume_key(character as u32, 0)?,
-        titles: std::collections::BTreeSet::from([title.clone()]),
+        titles: BTreeSet::from([title.clone()]),
         title,
         stats,
         equipment,
@@ -263,9 +243,9 @@ fn initial(
 }
 
 pub fn native_bindings() -> Result<NativeBindings<Entry>> {
-    crate::authoring::native_bindings::<Entry, symphonia_constants::PartyCharacterId>()
+    authoring::native_bindings::<Entry, symphonia_constants::PartyCharacterId>()
 }
 
 pub fn source_key(id: u32) -> Result<characters::Key> {
-    crate::authoring::source_key(CharacterId::try_from(u8::try_from(id)?)?)
+    authoring::source_key(CharacterId::try_from(u8::try_from(id)?)?)
 }

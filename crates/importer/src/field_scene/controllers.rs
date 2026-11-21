@@ -3,8 +3,7 @@
 //! directly so that changing a field's selection doesn't require
 //! a second table of animations keyed by field.
 use super::timelines;
-use crate::pe::{self, Image};
-use anyhow::{Result, bail, ensure};
+use crate::prelude::*;
 use resonance_content::field::{
     FieldTextureAnimation as Track, FieldTextureWave,
     RenderValue::{self, Fixed, Setting, SettingOffset},
@@ -15,7 +14,7 @@ use resonance_content::field::{
 };
 
 pub(super) struct Callback<'a> {
-    pub image: &'a Image,
+    pub image: &'a PeImage,
     pub address: u32,
 }
 
@@ -26,8 +25,8 @@ impl Callback<'_> {
         let row = self.image.slice(self.address + offset, 6)?;
         match row {
             [0xd9, 0xe8, ..] => Ok(1.),
-            [0xd9 | 0xd8, _, ..] => self.image.float(pe::word(row, 2)?),
-            [0xdd | 0xdc, _, ..] => self.image.double_as_float(pe::word(row, 2)?),
+            [0xd9 | 0xd8, _, ..] => self.image.float(word(row, 2)?),
+            [0xdd | 0xdc, _, ..] => self.image.double_as_float(word(row, 2)?),
             [0x66, 0x83, 0xf8..=0xff, n, ..] => Ok(*n as f32),
             _ => bail!("expected a UV parameter at {:#x}", self.address + offset),
         }
@@ -42,7 +41,7 @@ impl Callback<'_> {
             [0x66, 0x8b, ..] | [0x0f, 0xb7, ..] => 3,
             _ => bail!("expected a UV setting at {:#x}", self.address + offset),
         };
-        let addr = pe::word(row, at)?;
+        let addr = word(row, at)?;
         ensure!(
             (0xad4a9c..0xad4abc).contains(&addr) && addr % 4 == 0,
             "unknown UV setting {addr:#x}"
@@ -59,7 +58,7 @@ impl Callback<'_> {
     pub fn literal(&self, at: u32) -> Result<RenderValue> {
         let row = self.image.slice(self.address + at, 5)?;
         ensure!(matches!(row[0], 0xb8..=0xbf), "missing field literal");
-        Ok(Fixed(pe::word(row, 1)? as i32))
+        Ok(Fixed(word(row, 1)? as i32))
     }
 
     fn helper(&self, at: u32) -> Result<Self> {
@@ -67,7 +66,7 @@ impl Callback<'_> {
         ensure!(matches!(row[0], 0xe8 | 0xe9), "missing UV routine");
         Ok(Self {
             image: self.image,
-            address: (self.address + at + 5).wrapping_add(pe::word(row, 1)?),
+            address: (self.address + at + 5).wrapping_add(word(row, 1)?),
         })
     }
 
@@ -222,7 +221,7 @@ impl Callback<'_> {
     }
 }
 
-pub(super) fn read(image: &Image, id: u32, address: u32) -> Result<Vec<Track>> {
+pub(super) fn read(image: &PeImage, id: u32, address: u32) -> Result<Vec<Track>> {
     let callback = Callback { image, address };
     let n = |at| callback.number(at);
     let s = |at| callback.setting(at);

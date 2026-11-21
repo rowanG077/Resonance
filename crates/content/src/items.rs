@@ -30,28 +30,23 @@ impl crate::resources::Resource for Entry {
     }
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Entry {
+    #[required]
     pub category: Category,
     #[serde(default, skip_serializing_if = "Characters::is_empty")]
     pub characters: Characters,
     pub stack_limit: Option<u8>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub field_usable: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub battle_usable: bool,
     pub view: Option<menu_data::ItemView>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stats: BTreeMap<Statistic, i16>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub properties: EquipmentProperties,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub price: u32,
     pub transforms_to: Option<Key>,
     pub field_use: Option<Action>,
     pub battle_use: Option<BattlePolicy>,
     pub attention: Option<menu_data::ItemAttention>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub meal_recovery_excluded: bool,
     pub model: Option<crate::battle_model::document::EquipmentKey>,
     pub icon: Option<Icon>,
@@ -66,17 +61,14 @@ pub struct Icon {
     pub rect: [u32; 4],
     pub size: [u32; 2],
 }
-#[symphonia_script::asset(Copy, PartialEq)]
+#[symphonia_script::asset(sparse, Copy, PartialEq)]
 pub struct BattlePolicy {
     #[serde(flatten)]
     pub effect: BattleUse,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub records_gel_use: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub records_potion_use: bool,
 }
-#[symphonia_script::asset(Copy, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum BattleUse {
     Recover {
         hp: u8,

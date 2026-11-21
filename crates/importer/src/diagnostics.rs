@@ -1,11 +1,11 @@
 //! Isolated native-source observations for the external replay tools.
+use crate::prelude::*;
 use crate::{
-    battle_effect_recipes::NativeBank, battle_enemy_media, dol, native_archive, output, text,
-    world_gpl, world_motion,
+    battle_effect_recipes::NativeBank, battle_enemy_media, native_archive, text, world_gpl,
+    world_motion,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{animation::Motion, battle_effect::declaration::Declaration};
-use std::{fs, path::Path};
+use std::fs;
 
 /// Preserve native declaration indices, including unsupported unused entries.
 pub fn inspect_effect_templates(bytes: &[u8]) -> Result<serde_json::Value> {

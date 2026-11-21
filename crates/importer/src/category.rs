@@ -1,43 +1,40 @@
 //! Focused development cooks write the same owners as the full importer.
 use super::*;
 
-#[derive(Debug, Clone, Copy)]
-pub enum Category {
-    Tables,
-    MenuArt,
-    MenuScripts,
-    BattleUi,
-    FieldScripts,
-    FieldSettings,
-    PartyModels,
-    MartialAttacks,
-    EnemyModels,
-    EnemyEffects,
-    EnemyRules,
-    ResidentEffects,
+macro_rules! categories {
+    ($($name:ident => $spelling:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy)]
+        pub enum Category { $($name),+ }
+
+        impl std::str::FromStr for Category {
+            type Err = anyhow::Error;
+            fn from_str(value: &str) -> Result<Self> {
+                match value {
+                    $($spelling => Ok(Self::$name),)+
+                    _ => {
+                        let (last, rest) = [$($spelling),+].split_last().unwrap();
+                        let choices = rest.join(", ");
+                        anyhow::bail!("unknown Steam category {value}; expected {choices} or {last}; field scenery, field actors and audio require a full cook")
+                    }
+                }
+            }
+        }
+    };
 }
 
-impl std::str::FromStr for Category {
-    type Err = anyhow::Error;
-    fn from_str(value: &str) -> Result<Self> {
-        Ok(match value {
-            "tables" => Self::Tables,
-            "menu-art" => Self::MenuArt,
-            "menu-scripts" => Self::MenuScripts,
-            "battle-ui" => Self::BattleUi,
-            "field-scripts" => Self::FieldScripts,
-            "field-settings" => Self::FieldSettings,
-            "party-models" => Self::PartyModels,
-            "martial-attacks" => Self::MartialAttacks,
-            "enemy-models" => Self::EnemyModels,
-            "enemy-effects" => Self::EnemyEffects,
-            "enemy-rules" => Self::EnemyRules,
-            "resident-effects" => Self::ResidentEffects,
-            _ => anyhow::bail!(
-                "unknown Steam category {value}; expected tables, menu-art, menu-scripts, battle-ui, field-scripts, field-settings, party-models, martial-attacks, enemy-models, enemy-effects, enemy-rules or resident-effects; field scenery, field actors and audio require a full cook"
-            ),
-        })
-    }
+categories! {
+    Tables => "tables",
+    MenuArt => "menu-art",
+    MenuScripts => "menu-scripts",
+    BattleUi => "battle-ui",
+    FieldScripts => "field-scripts",
+    FieldSettings => "field-settings",
+    PartyModels => "party-models",
+    MartialAttacks => "martial-attacks",
+    EnemyModels => "enemy-models",
+    EnemyEffects => "enemy-effects",
+    EnemyRules => "enemy-rules",
+    ResidentEffects => "resident-effects",
 }
 
 /// Recook selected owners; dependencies must already exist in the output library.

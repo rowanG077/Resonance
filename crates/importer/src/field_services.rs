@@ -1,12 +1,10 @@
 //! Native save circles and treasure chests use ordinary shared actor models.
-use crate::output::resource;
-use crate::{actor_model, pe, source::Source};
-use anyhow::{Result, ensure};
+use crate::actor_model;
+use crate::prelude::*;
 use resonance_content::field::{
     SAVE_POINT_RESOURCE, TREASURE_RESOURCE_BASE,
     document::{ModelKey, ModelMappings},
 };
-use std::path::Path;
 
 pub(crate) fn cook(
     source: &Source,
@@ -24,9 +22,9 @@ pub(crate) fn cook(
     for (index, id) in resources.into_iter().enumerate() {
         // Field initialization loads these four packages, independent of the
         // scenario's explicit ResolveScriptResource declarations.
-        let call = image.slice(0x4c3649 + index as u32 * 18, 5)?;
-        ensure!(call[0] == 0x68, "unknown service package selection");
-        let source_name = image.text(pe::word(call, 1)?)?;
+        instruction!(image, 0x4c3649 + index as u32 * 18, "unknown service package selection";
+            [0x68] => pointer: u32);
+        let source_name = image.text(pointer)?;
         let key = names.target(id)?;
         eprintln!("  Field service: {key} ({source_name})");
         let (mut model, _, _) = actor_model::cook(
@@ -37,7 +35,7 @@ pub(crate) fn cook(
             actor_model::Origin::Shared,
         )?;
         model.native_resource = Some(id);
-        resource(library, key, &model)?;
+        library.publish(key, &model)?;
         services.push((id, key.clone()));
     }
     Ok(services)

@@ -54,13 +54,16 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
         };
         (128, format, false)
     };
-    let block = match format {
-        28 | 29 | 87 | 91 => 0,
-        71 | 72 => 8,
-        74 | 75 | 77 | 78 | 98 | 99 => 16,
+    type Decoder = fn(&[u8], &mut [u8], usize);
+    let codec: Option<(usize, Decoder)> = match format {
+        28 | 29 | 87 | 91 => None,
+        71 | 72 => Some((8, bcdec_rs::bc1)),
+        74 | 75 => Some((16, bcdec_rs::bc2)),
+        77 | 78 => Some((16, bcdec_rs::bc3)),
+        98 | 99 => Some((16, bcdec_rs::bc7)),
         _ => anyhow::bail!("unsupported DDS format {format}"),
     };
-    if block == 0 {
+    if codec.is_none() {
         ensure!(
             word(8)? & 8 == 0 || word(20)? == width * 4,
             "DDS rows must be tightly packed"
@@ -68,43 +71,23 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
     }
     let mut levels = Vec::new();
     let mut total = 0;
-    for mip in 0..count {
-        let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
-        let length = if block == 0 {
-            byte_count(w, h)?
-        } else {
+    for index in 0..count as usize {
+        let [w, h] = mip(width, height, index);
+        let size = byte_count(w, h)?;
+        let length = codec.map_or(size, |(block, _)| {
             (w.div_ceil(4) * h.div_ceil(4)) as usize * block
-        };
+        });
         let payload = bytes.get(at..at + length).context("truncated DDS mip")?;
         at += length;
-        total += byte_count(w, h)?;
+        total += size;
         ensure!(total <= MAX_BYTES, "DDS mip chain exceeds decoded budget");
-        let mut rgba = vec![0; byte_count(w, h)?];
-        if block == 0 {
-            rgba.copy_from_slice(payload);
-            if matches!(format, 87 | 91) {
-                for pixel in rgba.as_chunks_mut::<4>().0 {
-                    pixel.swap(0, 2);
-                }
-            }
-        } else {
-            for (index, data) in payload.chunks_exact(block).enumerate() {
-                let mut decoded = [0; 64];
-                match format {
-                    71 | 72 => bcdec_rs::bc1(data, &mut decoded, 16),
-                    74 | 75 => bcdec_rs::bc2(data, &mut decoded, 16),
-                    77 | 78 => bcdec_rs::bc3(data, &mut decoded, 16),
-                    98 | 99 => bcdec_rs::bc7(data, &mut decoded, 16),
-                    _ => unreachable!(),
-                }
-                let x = index as u32 % w.div_ceil(4) * 4;
-                let y = index as u32 / w.div_ceil(4) * 4;
-                for row in 0..4.min(h - y) {
-                    let from = row as usize * 16;
-                    let to = ((y + row) * w + x) as usize * 4;
-                    let length = 4.min(w - x) as usize * 4;
-                    rgba[to..to + length].copy_from_slice(&decoded[from..from + length]);
-                }
+        let mut rgba = match codec {
+            Some((block, decode)) => decode_blocks(w, h, payload, block, decode)?,
+            None => payload.to_vec(),
+        };
+        if matches!(format, 87 | 91) {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
             }
         }
         if opaque {

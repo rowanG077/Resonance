@@ -61,12 +61,11 @@ impl<'a> Atlas<'a> {
         library: &Path,
         palettes: [u16; N],
     ) -> Result<[HudImage; N]> {
-        Ok(palettes
-            .into_iter()
-            .map(|palette| self.publish(library, palette))
-            .collect::<Result<Vec<_>>>()?
-            .try_into()
-            .expect("one HUD image per palette"))
+        Ok(
+            read_rows(palettes, |palette| self.publish(library, palette))?
+                .try_into()
+                .expect("one HUD image per palette"),
+        )
     }
 
     pub(super) fn publish(&mut self, library: &Path, palette: u16) -> Result<HudImage> {

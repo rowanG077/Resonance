@@ -1,13 +1,13 @@
 //! Install the authored Ghost Wolf layer directly from the import executable.
-use anyhow::{Context, Result};
-use std::{fs, path::Path};
+use crate::prelude::*;
+use std::fs;
 
 /// Seed an empty installation without overwriting authored changes.
 pub fn install_ghost_wolf(library: &Path, output: &Path) -> Result<bool> {
-    let destination = crate::output::Destination::new(output, &[library])?;
+    let destination = output::Destination::new(output, &[library])?;
     let output = destination.path();
     if output.try_exists()? {
-        crate::output::inspect(output)?;
+        output::inspect(output)?;
         if fs::read_dir(output)?.next().transpose()?.is_some() {
             return Ok(false);
         }
@@ -39,7 +39,7 @@ pub fn install_ghost_wolf(library: &Path, output: &Path) -> Result<bool> {
         bundled!("battle/unison.patch.sym"),
         bundled!("characters/lloyd/learning.patch.sym"),
     ] {
-        crate::output::write(&staged.path().join(path), bytes)?;
+        output::write(&staged.path().join(path), bytes)?;
     }
     crate::publication::check_publication(library, &[staged.path().to_owned()])
         .context("check bundled Ghost Wolf mod")?;

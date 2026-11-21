@@ -181,12 +181,10 @@ pub fn capture(
         }
     }
     let landmarks = Landmarks::from_catalogue(&snapshot.capture_catalogue::<Landmark>(cancelled)?)?;
-    let native_actors = snapshot
-        .document::<crate::resources::NativeBindings<Model>>(ACTORS)?
-        .clone();
-    let native_markers = snapshot
-        .document::<crate::resources::NativeBindings<Model>>(MARKERS)?
-        .clone();
+    let native_actors: crate::resources::NativeBindings<Model> =
+        snapshot.capture_document(ACTORS)?;
+    let native_markers: crate::resources::NativeBindings<Model> =
+        snapshot.capture_document(MARKERS)?;
     let mut models = BTreeMap::new();
     capture_models(
         snapshot,

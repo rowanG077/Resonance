@@ -15,15 +15,13 @@ pub mod portraits;
 #[cfg(test)]
 mod tests;
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(title, order), omit_none, strict)]
 pub struct Definition {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
     #[serde(default = "allow_skip", skip_serializing_if = "is_allowed")]
     pub allow_skip: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub order: i32,
     pub replay_order: Option<i32>,
     pub notification: Option<Availability>,
@@ -31,11 +29,10 @@ pub struct Definition {
     pub media: Media,
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(party), omit_none, strict)]
 pub struct Availability {
     pub trigger: SkitTrigger,
     pub story: Option<[i32; 2]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub party: Vec<crate::characters::Key>,
     #[serde(default, skip_serializing_if = "Location::is_anywhere")]
     pub location: Location,
@@ -62,8 +59,7 @@ impl Location {
     }
 }
 
-#[symphonia_script::asset(omit_none, Default)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, omit_none, Default)]
 pub enum Condition {
     #[default]
     None,
@@ -92,8 +88,7 @@ pub enum Condition {
     },
 }
 
-#[symphonia_script::asset]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict)]
 pub enum Value {
     StoryProgress,
     WorldSide,
@@ -194,7 +189,7 @@ impl Resource for Definition {
 
 #[symphonia_script::asset(strict)]
 pub struct Media {
-    #[serde(default = "normal_speed", skip_serializing_if = "is_normal_speed")]
+    #[initial(normal_speed())]
     pub speed: f64,
 }
 

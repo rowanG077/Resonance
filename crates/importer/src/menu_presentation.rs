@@ -1,8 +1,7 @@
 //! Localized item, technique and status captions.
-use crate::{menu_labels, output, source::Source};
-use anyhow::{Result, ensure};
+use crate::menu_labels;
+use crate::prelude::*;
 use serde_json::json;
-use std::{collections::BTreeMap, path::Path};
 
 // Language directory, first row, key prefix and consecutive caption names.
 // The two party-swap prompts share rows with the equipment and technique pages.
@@ -95,35 +94,22 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         "item_group_prompt": crate::text::action_prompt(&prompt)?,
         "item_bottle_count": crate::text::decode(&bottle, 8)?,
     });
-    let mut conditions = BTreeMap::new();
     let table = source.directory(0x8b8830)?;
-    for (key, index) in [
-        ("poison", 5),
-        ("severe_poison", 6),
-        ("paralysis", 7),
-        ("petrified", 8),
-        ("curse", 9),
-        ("attack_up", 12),
-        ("attack_down", 13),
-        ("defense_up", 14),
-        ("defense_down", 15),
-        ("accuracy_up", 16),
-        ("accuracy_down", 17),
-        ("magic_attack_up", 18),
-        ("magic_attack_down", 19),
-        ("magic_defense_up", 20),
-        ("knockout", 31),
-    ] {
-        conditions.insert(key, source.caption(table, index)?);
-    }
+    let conditions = captions! {
+        |i| source.caption(table, i);
+        5 => [poison, severe_poison, paralysis, petrified, curse],
+        12 => [attack_up, attack_down, defense_up, defense_down, accuracy_up, accuracy_down,
+               magic_attack_up, magic_attack_down, magic_defense_up],
+        31 => [knockout],
+    }?;
     let ex = source.directory(0x8cb88c)?;
     let status = json!({
         "conditions": conditions,
         "technical_type": source.caption(ex, 16)?,
         "strike_type": source.caption(ex, 15)?,
     });
-    output::json(
-        &output.join(resonance_content::menu_data::PRESENTATION_PATH),
+    output.save(
+        resonance_content::menu_data::PRESENTATION_PATH,
         &json!({"labels": labels, "items": items, "status": status}),
     )
 }

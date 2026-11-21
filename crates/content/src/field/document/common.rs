@@ -449,7 +449,14 @@ mod tests {
             let mut reused = 0;
             for part in shared.actors.iter().flat_map(|actor| &actor.parts) {
                 assert_eq!(
-                    part.prepared_motions.as_ref().unwrap()._sources.len(),
+                    (0..part.clips.len())
+                        .map(|index| {
+                            let input = part.retained_motion(index).unwrap().0;
+                            assert!(input._source.is_some());
+                            Arc::as_ptr(input)
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .len(),
                     (0..part.clips.len())
                         .map(|index| &part.retained_motion(index).unwrap().0.reference)
                         .collect::<BTreeSet<_>>()

@@ -2,8 +2,7 @@
 use super::Scene;
 use anyhow::{Context, Result, ensure};
 
-#[symphonia_script::asset(PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, PartialEq)]
 pub enum SpellRecipe {
     FixedPattern(PatternSpell),
     Summon(super::SummonSpell),
@@ -56,14 +55,12 @@ pub struct PatternSpell {
     pub cutin: Option<PatternCutin>,
 }
 
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse(hold_ticks, voices), omit_none, strict, PartialEq)]
 pub struct PatternCutin {
     pub tick: u16,
     pub duration: u16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hold_ticks: u16,
     /// Lines use the same active-scene clock as the portrait and contacts.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voices: Vec<(u16, crate::sound::Key)>,
     /// Replace the concealed initial caption with (active tick, text, duration).
     pub reveal: Option<(u16, String, u16)>,
@@ -75,8 +72,7 @@ pub struct PatternCutin {
     pub enemy_speaker: Option<crate::battle_enemy::document::Key>,
 }
 
-#[symphonia_script::asset(PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, PartialEq)]
 pub enum EnemyPortrait {
     Shared,
     /// Use the second cut-in image except for the named enemy, who uses the first.
@@ -171,8 +167,7 @@ pub enum PatternPlacement {
     EnemyCenters,
 }
 
-#[symphonia_script::asset(omit_none, Copy, Default, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, omit_none, Copy, Default, PartialEq)]
 pub enum PatternPolicy {
     #[default]
     Static,
@@ -202,20 +197,19 @@ pub struct PatternEffect {
     pub deferred: bool,
 }
 
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse, strict, PartialEq)]
 pub struct PatternContact {
     /// Active callback tick. The projectile visits collision one tick later.
+    #[required]
     pub tick: u16,
+    #[required]
     pub projectile: u8,
     /// Omit to use the projectile's primary hit.
     pub hit_variant: Option<u8>,
     #[serde(default)]
     pub aim: PatternAim,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effect_members: Vec<u16>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub height_offset: f32,
     /// Overrides the projectile's velocity. Omit when using forward_cone aim.
     pub velocity: Option<[f32; 3]>,

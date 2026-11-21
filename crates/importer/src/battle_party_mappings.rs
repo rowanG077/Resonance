@@ -1,11 +1,9 @@
 //! Native battle package selections in the same costume mappings as GC.
-use crate::{output, pe, source::Source};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{battle_model::document::PartyKey, resources::NativeBindings};
-use std::{collections::BTreeMap, path::Path};
+use crate::prelude::*;
+use resonance_content::battle_model::document::PartyKey;
 use symphonia_constants::PartyCharacterId;
 
-pub(crate) fn costume_name(image: &pe::Image, character: u8, costume: u8) -> Result<String> {
+pub(crate) fn costume_name(image: &PeImage, character: u8, costume: u8) -> Result<String> {
     let package = source_name(image, character, costume)?;
     for earlier in 0..costume {
         if source_name(image, character, earlier)?.eq_ignore_ascii_case(package) {
@@ -19,7 +17,7 @@ pub(crate) fn costume_name(image: &pe::Image, character: u8, costume: u8) -> Res
         .unwrap_or_else(|| format!("costume-{costume}")))
 }
 
-pub(crate) fn source_key(image: &pe::Image, character: u8, costume: u8) -> Result<PartyKey> {
+pub(crate) fn source_key(image: &PeImage, character: u8, costume: u8) -> Result<PartyKey> {
     let name = PartyCharacterId::try_from(character)?
         .resource_name()
         .context("unnamed battle character")?;
@@ -27,13 +25,13 @@ pub(crate) fn source_key(image: &pe::Image, character: u8, costume: u8) -> Resul
     PartyKey::new(format!("battle/party/{name}/{variant}"))
 }
 
-pub(crate) fn source_name(image: &pe::Image, character: u8, costume: u8) -> Result<&str> {
+pub(crate) fn source_name(image: &PeImage, character: u8, costume: u8) -> Result<&str> {
     ensure!(
         (1..=9).contains(&character) && costume < 7,
         "invalid battle costume"
     );
     let index = u32::from(character - 1) * 7 + u32::from(costume);
-    image.text(image.word(0x9191c0 + index * 4)?)
+    image.pointer(0x9191c0 + index * 4)
 }
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
@@ -55,5 +53,5 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             NativeBindings::new(costumes)?,
         );
     }
-    output::json(&library.join("bindings/party-models.jsonc"), &characters)
+    library.save("bindings/party-models.jsonc", &characters)
 }

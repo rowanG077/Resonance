@@ -1,4 +1,4 @@
-use crate::{Diagnostic, ScriptKind, SourceResolver, syntax};
+use crate::{Checked, ScriptKind, SourceResolver, syntax};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::Arc,
@@ -28,34 +28,14 @@ impl Definitions {
         self.asset_roots.insert(family, root);
     }
 
-    pub fn from_sources(sources: &impl SourceResolver) -> Result<Self, Diagnostic> {
+    pub fn from_sources(sources: &impl SourceResolver) -> Checked<Self> {
         Self::from_resolver(|module| sources.source(module))
     }
 
     /// Borrow the standard modules directly from an archive or a set of files.
-    pub fn from_resolver<'a>(
-        mut resolve: impl FnMut(&str) -> Option<&'a str>,
-    ) -> Result<Self, Diagnostic> {
+    pub fn from_resolver<'a>(mut resolve: impl FnMut(&str) -> Option<&'a str>) -> Checked<Self> {
         let mut result = Self::default();
-        for module in [
-            "story",
-            "characters",
-            "monsters",
-            "items",
-            "fields",
-            "music",
-            "battle",
-            "locations",
-            "world",
-            "effects",
-            "treasure",
-            "figurines",
-            "scenario",
-            "techniques",
-            "recipes",
-            "resources",
-            "skits",
-        ] {
+        for &module in symphonia_constants::SCRIPT_MODULES {
             let path = format!("std::{module}");
             let Some(source) = resolve(&path) else {
                 continue;
@@ -67,7 +47,7 @@ impl Definitions {
             for enumeration in parsed.enums.into_iter().filter(|e| e.public) {
                 let domain = format!("{module}::{}", enumeration.name);
                 let Entry::Vacant(entry) = result.domains.entry(domain.clone()) else {
-                    return Err(enumeration.at.error("duplicate constant enum"));
+                    return enumeration.at.reject("duplicate constant enum");
                 };
                 let members = entry.insert(BTreeMap::new());
                 let mut next = 0i64;
@@ -84,10 +64,10 @@ impl Definitions {
                         .map_err(|_| enumeration.at.error("scenario constants must fit i32"))?;
                     let symbol: Arc<str> = format!("{domain}::{name}").into();
                     if result.symbols.insert(symbol.clone(), value).is_some() {
-                        return Err(enumeration.at.error("duplicate enum variant"));
+                        return enumeration.at.reject("duplicate enum variant");
                     }
                     if members.insert(value, symbol).is_some() {
-                        return Err(enumeration.at.error("duplicate enum discriminant"));
+                        return enumeration.at.reject("duplicate enum discriminant");
                     }
                     if domain == "story::GlobalId"
                         && let Some((address, domain)) = global_domain(value)
@@ -101,7 +81,7 @@ impl Definitions {
         Ok(result)
     }
 
-    pub(super) fn require(&self, domain: &str) -> Result<(), Diagnostic> {
+    pub(super) fn require(&self, domain: &str) -> Checked {
         if self.domains.contains_key(domain) {
             Ok(())
         } else {

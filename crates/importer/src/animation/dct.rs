@@ -116,9 +116,7 @@ pub(super) fn read(
     if !normalized {
         source.align()?;
     }
-    let anchors = (0..=segments)
-        .map(|_| source.vector(dimensions, normalized))
-        .collect::<Result<Vec<_>>>()?;
+    let anchors = read_rows(0..=segments, |_| source.vector(dimensions, normalized))?;
     let base = source.at;
     let mut blocks = BTreeMap::new();
     for &offset in &offsets {
@@ -137,9 +135,7 @@ pub(super) fn read(
             .get(start..end)
             .context("compressed animation segment exceeds stream")?;
         let mut segment = Cursor::new(data);
-        let components = (0..dimensions)
-            .map(|_| Component::read(&mut segment, scale))
-            .collect::<Result<Vec<_>>>()?;
+        let components = read_rows(0..dimensions, |_| Component::read(&mut segment, scale))?;
         ensure!(
             segment.at == data.len(),
             "unexpected compressed animation segment extent"

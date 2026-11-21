@@ -8,11 +8,10 @@ pub const PATH: &str = "bindings/portraits.jsonc";
 pub const TRACKS: &str = "bindings/portrait-tracks.jsonc";
 pub type Key = crate::resources::Key<Document>;
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(tracks), strict)]
 pub struct Document {
     /// Native timelines index these directly. Authored tracks use their names.
     pub images: Vec<Cutout>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tracks: BTreeMap<String, NamedTrack>,
 }
 

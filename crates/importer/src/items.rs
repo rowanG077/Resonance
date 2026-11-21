@@ -1,7 +1,7 @@
 //! Steam item catalogue, equipment properties and localized descriptions.
-use crate::{authoring, output, text::decode};
-use crate::{menu_art::Atlas, pe, source::Source, text::Menu};
-use anyhow::{Context, Result, ensure};
+use crate::menu_art::Atlas;
+use crate::prelude::*;
+use crate::text::decode;
 use resonance_content::{
     items::{
         self, Action, Category, Characters, Description, EncounterAura, Entry, GrowthStat,
@@ -9,11 +9,6 @@ use resonance_content::{
     },
     menu::Sprite,
     menu_data::{EquipmentProperties, ItemAttention, ItemText, ItemView},
-    resources::NativeBindings,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::{EquipmentEffectId, ItemId};
 
@@ -34,16 +29,13 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
     let menu = source.menu()?;
     let image = menu.image;
     let captions = menu.directory(0x8b7200)?;
-    let rows = image.slice(ITEMS, COUNT * STRIDE)?;
-    let wing_pack = pe::word(rows, usize::from(ItemId::WingPack.raw()) * STRIDE + 0x34)?;
-    let bindings = NativeBindings::new(
-        (1..COUNT as u32)
-            .map(|id| Ok((id, source_key(id)?)))
-            .collect::<Result<Vec<_>>>()?,
-    )?;
+    let rows = image.rows::<STRIDE>(ITEMS, COUNT)?;
+    let wing_pack = word(&rows[usize::from(ItemId::WingPack.raw())], 0x34)?;
+    let bindings =
+        NativeBindings::new(read_rows(1..COUNT as u32, |id| Ok((id, source_key(id)?)))?)?;
     let models = crate::equipment::source_bindings(source)?;
     let caption = |row: &[u8], at| -> Result<_> {
-        let index = pe::word(row, at)?;
+        let index = word(row, at)?;
         if at == 0x38 && index == 0 {
             return Ok(String::new());
         }
@@ -66,7 +58,7 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
     let attention = attention(image)?;
     let mut entries = BTreeMap::new();
     let mut used_descriptions = BTreeSet::new();
-    for (index, row) in rows.as_chunks::<STRIDE>().0.iter().enumerate().skip(1) {
+    for (index, row) in rows.iter().enumerate().skip(1) {
         let key = bindings.target(index as u32)?;
         let category = Category::try_from(row[0x1a])?;
         let raw_mask = u16::from(row[0x15]);
@@ -87,8 +79,8 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
                 (value != 0).then_some((stat, value))
             })
             .collect();
-        let transform = pe::half(row, 0x18)?;
-        let price = u32::try_from(pe::word(row, 4)? as i32).context("negative item price")?;
+        let transform = half(row, 0x18)?;
+        let price = u32::try_from(word(row, 4)? as i32).context("negative item price")?;
         let entry = Entry {
             category,
             characters: Characters::from_mask(mask, &characters)?,
@@ -114,14 +106,11 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
                 details: decode(&caption(row, 0x38)?, 9)?,
             })?,
         };
-        ensure!(
-            entries.insert(key.clone(), entry).is_none(),
-            "duplicate item name"
-        );
+        declare!(entries, key.clone() => entry, "duplicate item name");
     }
     output::family(library, entries)?;
     output::family(library, descriptions(&menu, &used_descriptions)?)?;
-    output::json(&library.join("bindings/items.jsonc"), &bindings)
+    library.save("bindings/items.jsonc", &bindings)
 }
 
 fn descriptions(
@@ -153,11 +142,10 @@ fn descriptions(
                 Effect::HeavyImmunity,
             ]);
         }
-        let suppresses = targets
-            .into_iter()
-            .filter(|target| used.contains(target))
-            .map(authoring::source_key)
-            .collect::<Result<Vec<_>>>()?;
+        let suppresses = read_rows(
+            targets.into_iter().filter(|target| used.contains(target)),
+            authoring::source_key,
+        )?;
         let description = Description::new(menu.caption(captions, id.into())?, suppresses);
         result.insert(authoring::source_key(id)?, description);
     }
@@ -166,14 +154,14 @@ fn descriptions(
 
 // Cooking and battle title counters use six bytes per item check.
 // The fourth byte holds the item ID.
-fn item_check(image: &pe::Image, address: u32, count: usize, index: usize) -> Result<bool> {
-    let checks = image.slice(address, count * 6)?.as_chunks::<6>().0;
+fn item_check(image: &PeImage, address: u32, count: usize, index: usize) -> Result<bool> {
+    let checks = image.rows::<6>(address, count)?;
     Ok(checks.iter().any(|case| usize::from(case[3]) == index))
 }
 
 // Inventory highlights check HP and TP separately.
 // Mixed recovery items satisfy both tests.
-fn attention(image: &pe::Image) -> Result<BTreeMap<usize, ItemAttention>> {
+fn attention(image: &PeImage) -> Result<BTreeMap<usize, ItemAttention>> {
     use ItemAttention::*;
     let id = |at| -> Result<usize> { Ok(usize::from(image.byte(at)?)) };
     let mut result = BTreeMap::new();
@@ -197,7 +185,7 @@ fn attention(image: &pe::Image) -> Result<BTreeMap<usize, ItemAttention>> {
 }
 
 // Six direct inventory actions and the rename action after choosing a member.
-fn views(image: &pe::Image) -> Result<BTreeMap<usize, ItemView>> {
+fn views(image: &PeImage) -> Result<BTreeMap<usize, ItemView>> {
     use ItemView::*;
     let mut result = BTreeMap::new();
     for (at, view) in [
@@ -216,14 +204,14 @@ fn views(image: &pe::Image) -> Result<BTreeMap<usize, ItemView>> {
 
 // Field actions use item ID minus one as their index. The inventory
 // opens the transformation picker before applying ordinary field actions.
-fn field_use(image: &pe::Image, index: usize, flags: u8) -> Result<Option<Action>> {
+fn field_use(image: &PeImage, index: usize, flags: u8) -> Result<Option<Action>> {
     if flags & 1 == 0 || index > 36 {
         return Ok(None);
     }
     if index == usize::from(image.byte(0x518168)?) {
         return Ok(Some(Action::Transform));
     }
-    let handler = pe::word(image.slice(0x515808, 36 * 4)?, (index - 1) * 4)?;
+    let handler = image.case(0x515808, 36, index - 1)?;
     let recover = |hp, tp, party| Action::Recover { hp, tp, party };
     Ok(Some(match handler {
         0x515632 => Action::Cure,
@@ -232,7 +220,7 @@ fn field_use(image: &pe::Image, index: usize, flags: u8) -> Result<Option<Action
             aura: match image.byte(handler + 11)? {
                 1 => EncounterAura::Holy,
                 2 => EncounterAura::Dark,
-                rate => anyhow::bail!("unknown Steam encounter rate {rate}"),
+                rate => bail!("unknown Steam encounter rate {rate}"),
             },
         },
         // Party-wide recovery applies the percentage to each member.
@@ -245,15 +233,15 @@ fn field_use(image: &pe::Image, index: usize, flags: u8) -> Result<Option<Action
             let code = image.slice(handler, 18)?;
             let (amount, call) = match code[0] {
                 0x6a => (code[1], 4),
-                0xb9 => (u8::try_from(pe::word(code, 1)?)?, 7),
-                _ => anyhow::bail!("unknown Steam field item handler {handler:#x}"),
+                0xb9 => (u8::try_from(word(code, 1)?)?, 7),
+                _ => bail!("unknown Steam field item handler {handler:#x}"),
             };
             let helper = |call: usize| -> Result<u32> {
                 ensure!(
                     code[call] == 0xe8,
                     "missing Steam field item call at {handler:#x}"
                 );
-                Ok((handler + call as u32 + 5).wrapping_add(pe::word(code, call + 1)?))
+                Ok((handler + call as u32 + 5).wrapping_add(word(code, call + 1)?))
             };
             let herb = |stat| Action::Herb {
                 stat,
@@ -273,7 +261,7 @@ fn field_use(image: &pe::Image, index: usize, flags: u8) -> Result<Option<Action
                 0x5302c0 => herb(GrowthStat::Defense),
                 0x5302f0 => herb(GrowthStat::Accuracy),
                 0x530320 => herb(GrowthStat::Evasion),
-                target => anyhow::bail!("unknown Steam field item helper {target:#x}"),
+                target => bail!("unknown Steam field item helper {target:#x}"),
             }
         }
     }))
@@ -281,20 +269,20 @@ fn field_use(image: &pe::Image, index: usize, flags: u8) -> Result<Option<Action
 
 // Battle items have separate effects and recovery values. In particular,
 // mixed gels use one adjusted percentage for both HP and TP in battle.
-fn battle_use(image: &pe::Image, index: usize) -> Result<Option<items::BattlePolicy>> {
+fn battle_use(image: &PeImage, index: usize) -> Result<Option<items::BattlePolicy>> {
     use items::BattleUse::*;
     use resonance_content::menu_data::Element;
     let Some(&case) = image.slice(0x466dd8, 51)?.get(index - 1) else {
         return Ok(None);
     };
-    let handler = pe::word(image.slice(0x466d54, 33 * 4)?, usize::from(case) * 4)?;
+    let handler = image.case(0x466d54, 33, usize::from(case))?;
     let percent = |at| -> Result<u8> {
         let code = image.slice(at, 5)?;
         ensure!(
             code[0] == 0xbf,
             "missing Steam battle item percentage at {at:#x}"
         );
-        Ok(u8::try_from(pe::word(code, 1)?)?)
+        Ok(u8::try_from(word(code, 1)?)?)
     };
     let recover = |hp, tp, party| Recover { hp, tp, party };
     let effect = match handler {
@@ -321,16 +309,15 @@ fn battle_use(image: &pe::Image, index: usize) -> Result<Option<items::BattlePol
         0x466bdd => Hourglass,
         0x466926..=0x466a45 => {
             // Quartz items use one-based attack element IDs.
-            let code = image.slice(handler, 3)?;
-            ensure!(code[..2] == [0x57, 0x6a], "missing Steam quartz element");
-            let element = code[2]
+            instruction!(image, handler, "missing Steam quartz element"; [0x57, 0x6a] => id: u8);
+            let element = id
                 .checked_sub(1)
                 .and_then(|index| Element::ALL.get(usize::from(index)))
                 .context("invalid Steam quartz element")?;
             Quartz { element: *element }
         }
         0x466c05 => return Ok(None),
-        _ => anyhow::bail!("unknown Steam battle item handler {handler:#x}"),
+        _ => bail!("unknown Steam battle item handler {handler:#x}"),
     };
     Ok(Some(items::BattlePolicy {
         records_gel_use: item_check(image, 0x488e63, 6, index)?,
@@ -340,7 +327,7 @@ fn battle_use(image: &pe::Image, index: usize) -> Result<Option<items::BattlePol
 }
 
 fn properties(
-    image: &pe::Image,
+    image: &PeImage,
     id: u32,
     row: &[u8],
     used: &mut BTreeSet<EquipmentEffectId>,
@@ -396,9 +383,7 @@ fn properties(
         physical_damage_reduction: id == image.word(0x47b0ab)?,
         magic_damage_boost: id == image.word(0x47b0bc)?,
         kills_damage: image
-            .slice(0x47af78, 9 * 10)?
-            .as_chunks::<10>()
-            .0
+            .rows::<10>(0x47af78, 9)?
             .iter()
             .any(|case| case[1..5] == id.to_le_bytes()),
         rescue: if id == image.word(0x43ea88)? {
@@ -414,7 +399,7 @@ fn properties(
     // determines the stat and percentage bonus, if any.
     let index = id.wrapping_add(image.word(0x530b82)?) as usize;
     if let Some(&case) = image.slice(0x530e34, 58)?.get(index) {
-        let handler = pe::word(image.slice(0x530e18, 7 * 4)?, usize::from(case) * 4)?;
+        let handler = image.case(0x530e18, 7, usize::from(case))?;
         let bonus = match handler {
             0x530c5f => Some((ExStat::MaxHp, 30)),
             0x530c9e => Some((ExStat::MaxTp, 30)),
@@ -423,7 +408,7 @@ fn properties(
             0x530c57 => Some((ExStat::Defense, 5)),
             0x530bdb => Some((ExStat::Strength, 10)),
             0x530cdb => None,
-            _ => anyhow::bail!("unknown Steam accessory bonus handler {handler:#x}"),
+            _ => bail!("unknown Steam accessory bonus handler {handler:#x}"),
         };
         if let Some((stat, percent)) = bonus {
             value.stat_bonuses.push(ExStatBonus { stat, percent });
@@ -445,30 +430,14 @@ fn properties(
             | E::ExperienceBonus50Percent
             | E::ExperienceBonus100Percent => value.unsupported_modifier = true,
             _ if slot == 0 => continue,
-            E::PoisonImmunity => {
-                value.immunities.insert(Ailment::Poison);
-            }
-            E::StunImmunity => {
-                value.immunities.insert(Ailment::Stun);
-            }
-            E::ParalysisImmunity => {
-                value.immunities.insert(Ailment::Paralysis);
-            }
-            E::WeaknessImmunity => {
-                value.immunities.insert(Ailment::Weak);
-            }
-            E::PetrificationImmunity => {
-                value.immunities.insert(Ailment::Petrify);
-            }
-            E::CurseImmunity => {
-                value.immunities.insert(Ailment::Curse);
-            }
-            E::HeavyImmunity => {
-                value.immunities.insert(Ailment::Heavy);
-            }
-            E::PhysicalAilmentImmunity => {
-                value.immunities.insert(Ailment::PhysicalAilments);
-            }
+            E::PoisonImmunity => value.immunities.extend([Ailment::Poison]),
+            E::StunImmunity => value.immunities.extend([Ailment::Stun]),
+            E::ParalysisImmunity => value.immunities.extend([Ailment::Paralysis]),
+            E::WeaknessImmunity => value.immunities.extend([Ailment::Weak]),
+            E::PetrificationImmunity => value.immunities.extend([Ailment::Petrify]),
+            E::CurseImmunity => value.immunities.extend([Ailment::Curse]),
+            E::HeavyImmunity => value.immunities.extend([Ailment::Heavy]),
+            E::PhysicalAilmentImmunity => value.immunities.extend([Ailment::PhysicalAilments]),
             E::PhysicalAilmentResistance => value.ailment_resistance = true,
             E::ShorterStun => value.short_stun = true,
             E::HeavyBoots => {

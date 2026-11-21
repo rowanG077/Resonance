@@ -122,8 +122,8 @@ pub(super) fn cook(
     for rows in bindings.banks.values_mut() {
         group_targets(rows);
     }
-    output::json(&library.join(document::ANIMATIONS), &mappings)?;
-    output::json(&library.join(document::ANIMATION_BINDINGS), &bindings)?;
+    library.save(document::ANIMATIONS, &mappings)?;
+    library.save(document::ANIMATION_BINDINGS, &bindings)?;
     cameras(source, library, resources)
 }
 
@@ -181,7 +181,7 @@ fn cameras(source: &Source, library: &Path, resources: &Resources) -> Result<()>
         } else {
             let path = format!("cameras/event-{resource:08x}.glb");
             let bytes = crate::field_scene::camera(&source.require(name)?)?;
-            output::write(&library.join(&path), &bytes)?;
+            library.save_bytes(&path, &bytes)?;
             owners.insert(name.to_ascii_lowercase(), path.clone());
             path
         };
@@ -191,5 +191,5 @@ fn cameras(source: &Source, library: &Path, resources: &Resources) -> Result<()>
         "  Shared field cameras: {} resource bindings",
         mappings.len()
     );
-    output::json(&library.join("bindings/cameras.jsonc"), &mappings)
+    library.save("bindings/cameras.jsonc", &mappings)
 }

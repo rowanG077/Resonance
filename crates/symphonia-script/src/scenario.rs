@@ -10,7 +10,10 @@
     clippy::too_many_lines
 )]
 
-use crate::{Op, Width};
+use crate::{
+    Op, Width,
+    semantics::{NativeProcedure, calculator},
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -44,8 +47,6 @@ pub fn global_index(address: i32) -> Option<i32> {
         .then(|| i32::from((address - STORY_GLOBALS.start) / 4))
 }
 
-const UNUSED_PROCEDURES: &[u8] = &[0x05, 0x06, 0x07, 0x08, 0x09, 0x5b, 0xef];
-
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum Error {
     #[error("scenario blob is shorter than its 8-byte header")]
@@ -73,6 +74,15 @@ pub struct Header {
 }
 
 impl Header {
+    fn code_end(self, size: usize) -> usize {
+        let end = self.auxiliary_offset();
+        if self.code_base() < end && end <= size {
+            end
+        } else {
+            size
+        }
+    }
+
     #[must_use]
     pub const fn code_base(self) -> usize {
         self.code_base_words as usize * 2
@@ -185,39 +195,20 @@ impl Instruction {
     }
 
     pub fn operation(&self) -> Result<Op, crate::ProgramError> {
-        if self.encoding.is_raw() {
-            return Err(crate::ProgramError::Invalid(format!(
-                "undecoded instruction at PC {:#x}",
-                self.pc
-            )));
-        }
-        if self.encoding.opcode == Opcode::Calculate && !known_calculator(self.operand as u8) {
-            return Err(crate::ProgramError::Invalid(format!(
-                "unsupported instruction at PC {:#x}",
-                self.pc
-            )));
-        }
-        Ok(self.executable())
+        let why = match self.decoded() {
+            Some(Op::Calculate(op)) if calculator(op).is_none() => "unsupported",
+            None => "undecoded",
+            Some(op) => return Ok(op),
+        };
+        Err(crate::ProgramError::Invalid(format!(
+            "{why} instruction at PC {:#x}",
+            self.pc
+        )))
     }
-
     /// Program admission has already rejected opaque words and unknown calculators.
     #[inline]
     pub(crate) fn executable(&self) -> Op {
-        let n = self.operand;
-        match self.encoding.opcode {
-            Opcode::Push => Op::Push(n),
-            Opcode::Asset => Op::Asset(n as u32),
-            Opcode::Load(width) => Op::Load(n as u16, width),
-            Opcode::Argument => Op::Argument,
-            Opcode::Calculate => Op::Calculate(n as u8),
-            Opcode::Native => Op::Native(n as u8),
-            Opcode::Jump => Op::Jump(n as u32),
-            Opcode::Call => Op::Call(n as u32),
-            Opcode::Return => Op::Return,
-            Opcode::BranchFalse => Op::BranchFalse(n as u32),
-            Opcode::End => Op::End,
-            Opcode::Raw(_) => unreachable!("opaque word in executable program"),
-        }
+        self.decoded().expect("opaque word in executable program")
     }
 }
 
@@ -227,6 +218,52 @@ pub struct BasicBlock {
     pub end_pc: u32,
     pub instruction_pcs: Vec<u32>,
     pub successors: Vec<u32>,
+}
+
+impl BasicBlock {
+    /// A fact survives a join only if every reachable predecessor proves it.
+    /// Task entries always start with unknown memory. Byte proofs and word
+    /// snapshots use the same fixed point, never carrying a stack across edges.
+    pub fn memory_entries<T: Clone + Eq>(
+        blocks: &BTreeMap<u32, &Self>,
+        roots: &BTreeSet<u32>,
+        mut transfer: impl FnMut(&Self, BTreeMap<u16, T>) -> BTreeMap<u16, T>,
+    ) -> BTreeMap<u32, BTreeMap<u16, T>> {
+        let mut parents = BTreeMap::<u32, Vec<u32>>::new();
+        for block in blocks.values() {
+            for &target in &block.successors {
+                parents.entry(target).or_default().push(block.start_pc);
+            }
+        }
+        let mut entries = BTreeMap::new();
+        let mut outgoing = BTreeMap::<u32, BTreeMap<u16, T>>::new();
+        let mut pending = roots.clone();
+        while let Some(pc) = pending.pop_first() {
+            let Some(&block) = blocks.get(&pc) else {
+                continue;
+            };
+            let mut input = BTreeMap::new();
+            if !roots.contains(&pc) {
+                let mut sources = parents[&pc]
+                    .iter()
+                    .filter_map(|source| outgoing.get(source));
+                input = sources.next().unwrap().clone();
+                for previous in sources {
+                    input.retain(|address, fact| previous.get(address) == Some(fact));
+                }
+            }
+            if entries.get(&pc) == Some(&input) {
+                continue;
+            }
+            entries.insert(pc, input.clone());
+            let output = transfer(block, input);
+            if outgoing.get(&pc) != Some(&output) {
+                outgoing.insert(pc, output);
+                pending.extend(&block.successors);
+            }
+        }
+        entries
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -245,12 +282,7 @@ pub struct Analysis {
 impl Analysis {
     #[must_use]
     pub fn code_end(&self) -> usize {
-        let auxiliary = self.header.auxiliary_offset();
-        if self.header.code_base() < auxiliary && auxiliary <= self.data.len() {
-            auxiliary
-        } else {
-            self.data.len()
-        }
+        self.header.code_end(self.data.len())
     }
 
     /// Byte offsets may address data before code or the second byte of a word.
@@ -295,7 +327,7 @@ impl Analysis {
                 continue;
             }
             let (i, diagnostics) = decode_instruction(&self.data, self.header, pc, end);
-            if diagnostics.is_empty() && code.range(pc..i.end_pc()).next().is_none() {
+            if diagnostics.is_none() && code.range(pc..i.end_pc()).next().is_none() {
                 offset = i.end_offset();
                 code.insert(pc, i);
                 retained.insert(pc);
@@ -492,14 +524,6 @@ fn parse_records(data: &[u8], header: Header) -> (Vec<RegistryRecord>, Vec<Diagn
     (records, diagnostics)
 }
 
-fn known_procedure(opcode: u8) -> bool {
-    (1..=0xf4).contains(&opcode) && !UNUSED_PROCEDURES.contains(&opcode)
-}
-
-fn known_calculator(opcode: u8) -> bool {
-    crate::semantics::calculator(opcode).is_some()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operand {
     None,
@@ -535,92 +559,78 @@ impl Operand {
 pub struct Encoding {
     pub mnemonic: &'static str,
     word: u16,
-    mask: u16,
     operand: Operand,
-    opcode: Opcode,
     pub control: Control,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Opcode {
-    Asset,
-    Push,
-    Load(Width),
-    Argument,
-    Calculate,
-    Native,
-    Jump,
-    Call,
-    Return,
-    BranchFalse,
-    End,
-    Raw(Control),
-}
 
-const fn encoding(
-    mnemonic: &'static str,
-    word: u16,
-    mask: u16,
-    operand: Operand,
-    opcode: Opcode,
-) -> Encoding {
-    let control = match opcode {
-        Opcode::Jump => Control::Jump,
-        Opcode::Call => Control::Call,
-        Opcode::Return => Control::Return,
-        Opcode::BranchFalse => Control::Branch,
-        Opcode::End => Control::Stop,
-        Opcode::Raw(control) => control,
-        _ => Control::Fallthrough,
-    };
-    Encoding {
-        mnemonic,
-        word,
-        mask,
-        operand,
-        opcode,
-        control,
-    }
-}
 // Only linked source programs have an asset bank. Never accept this as a retail opcode.
-pub(crate) const ASSET: Encoding = encoding("asset", 0, 0, Operand::U16, Opcode::Asset);
-
-const RAW_WORD: Encoding = encoding(
-    ".word",
-    0,
-    0,
-    Operand::Raw16,
-    Opcode::Raw(Control::Fallthrough),
-);
-const MISSING_WORD: Encoding = encoding(".word", 0, 0, Operand::Raw16, Opcode::Raw(Control::Stop));
-static ENCODINGS: &[Encoding] = {
-    use Opcode::*;
-    use Operand::*;
-    &[
-        encoding("push.s8", 0x0000, 0xff00, I8, Push),
-        encoding("push.s16", 0x0100, 0xffff, I16, Push),
-        encoding("push.s32", 0x0200, 0xffff, I32, Push),
-        encoding("push.u16", 0x0300, 0xffff, U16, Push),
-        encoding("load.s8", 0x1000, 0xffff, U16, Load(Width::S8)),
-        encoding("load.s16", 0x1100, 0xffff, U16, Load(Width::S16)),
-        encoding("load.s32", 0x1200, 0xffff, U16, Load(Width::S32)),
-        encoding("jump", 0x2001, 0xffff, U16, Jump),
-        encoding("call", 0x2002, 0xffff, U16, Call),
-        encoding("ret", 0x2003, 0xffff, None, Return),
-        encoding("branch_false", 0x2004, 0xffff, U16, BranchFalse),
-        encoding("end", 0x20ff, 0xffff, None, End),
-        // Fixed control instructions above take priority over the native-call family.
-        encoding("proc", 0x2000, 0xff00, U8, Native),
-        encoding("calc", 0x3000, 0xff00, U8, Calculate),
-        encoding("arg", 0x4000, 0xffff, None, Argument),
-        RAW_WORD,
-        encoding(".byte", 0, 0, Raw8, Raw(Control::Fallthrough)),
-    ]
+pub(crate) const ASSET: Encoding = Encoding::new("asset", 0, Operand::U16, Control::Fallthrough);
+const RAW_WORD: Encoding = Encoding::new(".word", 0, Operand::Raw16, Control::Fallthrough);
+const MISSING_WORD: Encoding = Encoding {
+    control: Control::Stop,
+    ..RAW_WORD
 };
-impl Encoding {
-    pub fn is_raw(&self) -> bool {
-        matches!(self.opcode, Opcode::Raw(_))
-    }
 
+// One wire definition supplies assembly, control flow and VM dispatch. The
+// width distinguishes the linker's asset pseudo-op from a retail push.s8.
+macro_rules! instructions {
+    ($n:ident; $($mnemonic:literal $word:literal $operand:ident $control:ident => $op:expr;)+) => {
+        static ENCODINGS:&[Encoding]=&[
+            $(Encoding::new($mnemonic,$word,Operand::$operand,Control::$control),)+
+            RAW_WORD,
+            Encoding::new(".byte",0,Operand::Raw8,Control::Fallthrough),
+        ];
+        impl Instruction {
+            #[inline]
+            fn decoded(&self)->Option<Op> {
+                let $n=self.operand;
+                Some(match (self.encoding.word,self.encoding.operand) {
+                    $(($word,Operand::$operand)=>$op,)+
+                    (0,Operand::U16)=>Op::Asset($n as u32),
+                    _=>return None,
+                })
+            }
+        }
+    };
+}
+
+instructions! { n;
+    "push.s8"      0x0000 I8   Fallthrough => Op::Push(n);
+    "push.s16"     0x0100 I16  Fallthrough => Op::Push(n);
+    "push.s32"     0x0200 I32  Fallthrough => Op::Push(n);
+    "push.u16"     0x0300 U16  Fallthrough => Op::Push(n);
+    "load.s8"      0x1000 U16  Fallthrough => Op::Load(n as u16, Width::S8);
+    "load.s16"     0x1100 U16  Fallthrough => Op::Load(n as u16, Width::S16);
+    "load.s32"     0x1200 U16  Fallthrough => Op::Load(n as u16, Width::S32);
+    "jump"         0x2001 U16  Jump        => Op::Jump(n as u32);
+    "call"         0x2002 U16  Call        => Op::Call(n as u32);
+    "ret"          0x2003 None Return      => Op::Return;
+    "branch_false" 0x2004 U16  Branch      => Op::BranchFalse(n as u32);
+    "end"          0x20ff None Stop        => Op::End;
+    // Fixed control instructions above take priority over the native-call family.
+    "proc"         0x2000 U8   Fallthrough => Op::Native(n as u8);
+    "calc"         0x3000 U8   Fallthrough => Op::Calculate(n as u8);
+    "arg"          0x4000 None Fallthrough => Op::Argument;
+}
+
+impl Encoding {
+    const fn new(mnemonic: &'static str, word: u16, operand: Operand, control: Control) -> Self {
+        Self {
+            mnemonic,
+            word,
+            operand,
+            control,
+        }
+    }
+    pub fn is_raw(&self) -> bool {
+        matches!(self.operand, Operand::Raw8 | Operand::Raw16)
+    }
+    fn accepts(&self, word: u16) -> bool {
+        match self.operand {
+            Operand::I8 | Operand::U8 => word & 0xff00 == self.word,
+            _ => word == self.word && !self.is_raw(),
+        }
+    }
     pub fn named(mnemonic: &str) -> Option<&'static Self> {
         ENCODINGS
             .iter()
@@ -673,72 +683,42 @@ fn decode_instruction(
     header: Header,
     pc: u32,
     code_end: usize,
-) -> (Instruction, Vec<Diagnostic>) {
+) -> (Instruction, Option<Diagnostic>) {
     let offset = header.code_base().saturating_add(pc as usize * 2);
-    let raw_word = |word: u16, encoding| Instruction {
+    let at = Some(offset);
+    let instruction = |encoding, operand| Instruction {
         pc,
         offset,
         encoding,
-        operand: i32::from(word),
+        operand,
     };
     let Some(word) = be_u16(data, offset).filter(|_| offset + 2 <= code_end) else {
+        let message = format!("PC 0x{pc:X} has no complete word");
         return (
-            raw_word(0, &MISSING_WORD),
-            vec![Diagnostic::error(
-                "truncated-word",
-                format!("PC 0x{pc:X} has no complete word"),
-                Some(offset),
-            )],
+            instruction(&MISSING_WORD, 0),
+            Some(Diagnostic::error("truncated-word", message, at)),
         );
     };
-    let Some(encoding) = ENCODINGS
-        .iter()
-        .find(|encoding| encoding.mask != 0 && word & encoding.mask == encoding.word)
-    else {
-        let (code, message) = match word & 0xf000 {
-            0x0000 if word & 0xff != 0 => (
-                "noncanonical-literal",
-                format!("literal word 0x{word:04X} has nonzero low byte"),
-            ),
-            0x0000 => (
-                "unknown-literal-mode",
-                format!("literal word 0x{word:04X} uses unknown mode"),
-            ),
-            0x1000 => (
-                "noncanonical-load",
-                format!("load word 0x{word:04X} is noncanonical"),
-            ),
-            0x2000 => (
-                "noncanonical-procedure",
-                format!("procedure word 0x{word:04X} has mode bits"),
-            ),
-            0x3000 => (
-                "noncanonical-calculator",
-                format!("calculator word 0x{word:04X} has mode bits"),
-            ),
-            0x4000 => (
-                "noncanonical-argument",
-                format!("argument word 0x{word:04X} has ignored bits"),
-            ),
-            _ => (
-                "unknown-group",
-                format!("word 0x{word:04X} uses unknown instruction group"),
-            ),
+    let raw = || instruction(&RAW_WORD, i32::from(word));
+    let Some(encoding) = ENCODINGS.iter().find(|e| e.accepts(word)) else {
+        let (code, kind, reason) = match word & 0xf000 {
+            0 if word & 0xff != 0 => ("noncanonical-literal", "literal ", "has nonzero low byte"),
+            0 => ("unknown-literal-mode", "literal ", "uses unknown mode"),
+            0x1000 => ("noncanonical-load", "load ", "is noncanonical"),
+            0x2000 => ("noncanonical-procedure", "procedure ", "has mode bits"),
+            0x3000 => ("noncanonical-calculator", "calculator ", "has mode bits"),
+            0x4000 => ("noncanonical-argument", "argument ", "has ignored bits"),
+            _ => ("unknown-group", "", "uses unknown instruction group"),
         };
-        return (
-            raw_word(word, &RAW_WORD),
-            vec![Diagnostic::warning(code, message, Some(offset))],
-        );
+        let message = format!("{kind}word 0x{word:04X} {reason}");
+        return (raw(), Some(Diagnostic::warning(code, message, at)));
     };
     if offset + encoding.size() > code_end {
         let index = (code_end - offset - 2) / 2;
+        let message = format!("instruction at PC 0x{pc:X} lacks operand word {index}");
         return (
-            raw_word(word, &RAW_WORD),
-            vec![Diagnostic::error(
-                "truncated-operand",
-                format!("instruction at PC 0x{pc:X} lacks operand word {index}"),
-                Some(offset),
-            )],
+            raw(),
+            Some(Diagnostic::error("truncated-operand", message, at)),
         );
     }
     // The wire stores the low half of a 32-bit immediate first.
@@ -752,102 +732,43 @@ fn decode_instruction(
         Operand::I32 => i32::from(following(2)) | (i32::from(following(4)) << 16),
         Operand::Raw8 | Operand::Raw16 => unreachable!(),
     };
-    let opcode = (word & 0xff) as u8;
-    let warning = match encoding.mnemonic {
-        "proc" if !known_procedure(opcode) => Some((
+    let decoded = instruction(encoding, operand);
+    let warning = match decoded.executable() {
+        Op::Native(op) if NativeProcedure::get(op).is_none() => Some(Diagnostic::warning(
             "unknown-procedure",
-            format!("procedure 0x{opcode:02X} is absent from the GQSEAF registry"),
+            format!("procedure 0x{op:02X} is absent from the GQSEAF registry"),
+            at,
         )),
-        "calc" if !known_calculator(opcode) => Some((
+        Op::Calculate(op) if calculator(op).is_none() => Some(Diagnostic::warning(
             "unknown-calculator",
-            format!("calculator opcode 0x{opcode:02X} is not supported"),
+            format!("calculator opcode 0x{op:02X} is not supported"),
+            at,
         )),
         _ => None,
     };
-    (
-        Instruction {
-            pc,
-            offset,
-            encoding,
-            operand,
-        },
-        warning
-            .into_iter()
-            .map(|(code, message)| Diagnostic::warning(code, message, Some(offset)))
-            .collect(),
-    )
+    (decoded, warning)
 }
 
 /// Inspect a single wordcode location, including code unreachable from the
 /// resource's current event registry. This does not add an executable entry.
 pub fn decode_at(data: &[u8], pc: u32) -> Result<(Instruction, Vec<Diagnostic>), Error> {
     let header = parse_header(data)?;
-    let auxiliary = header.auxiliary_offset();
-    let end = if header.code_base() < auxiliary && auxiliary <= data.len() {
-        auxiliary
-    } else {
-        data.len()
-    };
-    Ok(decode_instruction(data, header, pc, end))
+    let (instruction, diagnostic) =
+        decode_instruction(data, header, pc, header.code_end(data.len()));
+    Ok((instruction, diagnostic.into_iter().collect()))
 }
 
-fn stack_requirement(instruction: &Instruction) -> (i32, Option<i32>) {
-    match instruction.encoding.opcode {
-        Opcode::Push | Opcode::Asset | Opcode::Load(_) => (0, Some(1)),
-        Opcode::BranchFalse => (1, Some(0)),
-        Opcode::Calculate => crate::semantics::calculator(instruction.operand as u8)
-            .map_or((0, None), |spec| {
-                (i32::from(spec.inputs), Some(i32::from(spec.stack_delta)))
-            }),
-        Opcode::Native | Opcode::Raw(_) => (0, None),
-        _ => (0, Some(0)),
-    }
-}
-
-fn analyze_stack(analysis: &mut Analysis) {
-    let mut seen: HashMap<u32, Option<i32>> = HashMap::new();
-    let mut work: Vec<(u32, Option<i32>)> =
-        analysis.roots.iter().map(|&root| (root, Some(0))).collect();
-    let mut reported: HashSet<(&'static str, u32)> = HashSet::new();
-    while let Some((pc, depth)) = work.pop() {
-        let Some(current) = analysis.instructions.get(&pc) else {
-            continue;
-        };
-        if let Some(previous) = seen.get(&pc) {
-            if let (Some(previous), Some(depth)) = (*previous, depth)
-                && previous != depth
-                && reported.insert(("stack-merge", pc))
-            {
-                analysis.diagnostics.push(Diagnostic::warning(
-                    "stack-merge",
-                    format!("PC 0x{pc:X} is reached with stack depths {previous} and {depth}"),
-                    Some(current.offset),
-                ));
-            }
-            continue;
+fn stack_effect(instruction: &Instruction) -> Option<(i32, i32)> {
+    Some(match instruction.decoded()? {
+        Op::Push(_) | Op::Asset(_) | Op::Load(..) => (0, 1),
+        Op::BranchFalse(_) => (1, 0),
+        Op::Calculate(op) => {
+            let spec = calculator(op)?;
+            (spec.inputs.into(), spec.stack_delta.into())
         }
-        seen.insert(pc, depth);
-        let (required, delta) = stack_requirement(current);
-        let next_depth = match (depth, delta) {
-            (Some(depth), _) if depth < required => {
-                if reported.insert(("stack-underflow", pc)) {
-                    analysis.diagnostics.push(Diagnostic::warning(
-                        "stack-underflow",
-                        format!("PC 0x{pc:X} requires {required} value(s), depth is {depth}"),
-                        Some(current.offset),
-                    ));
-                }
-                None
-            }
-            (Some(depth), Some(delta)) => Some(depth + delta),
-            _ => None,
-        };
-        work.extend(
-            current
-                .successors()
-                .map(|successor| (successor, next_depth)),
-        );
-    }
+        Op::Native(_) => return None,
+        _ => (0, 0),
+    })
 }
 
 pub fn analyze(data: &[u8]) -> Result<Analysis, Error> {
@@ -933,15 +854,30 @@ fn analyze_code(
             ));
         }
     }
-    let mut work: Vec<u32> = analysis
+    // Check stack depth while decoding in depth-first order. Publish stack
+    // warnings after structural diagnostics, as in the original verifier.
+    let mut work: Vec<_> = analysis
         .roots
         .iter()
-        .copied()
-        .filter(|pc| pc_valid(*pc))
+        .filter(|&&pc| pc_valid(pc))
+        .map(|&pc| (pc, Some(0)))
         .collect();
+    let mut depths = HashMap::<u32, Option<i32>>::new();
+    let mut merges = HashSet::new();
+    let mut warnings = Vec::new();
     let instructions = Arc::get_mut(&mut analysis.instructions).expect("new instruction map");
-    while let Some(pc) = work.pop() {
-        if instructions.contains_key(&pc) {
+    while let Some((pc, depth)) = work.pop() {
+        if let Some(&previous) = depths.get(&pc) {
+            if let (Some(previous), Some(depth)) = (previous, depth)
+                && previous != depth
+                && merges.insert(pc)
+            {
+                warnings.push(Diagnostic::warning(
+                    "stack-merge",
+                    format!("PC 0x{pc:X} is reached with stack depths {previous} and {depth}"),
+                    Some(instructions[&pc].offset),
+                ));
+            }
             continue;
         }
         if let Some((owner, _)) = instructions
@@ -965,16 +901,27 @@ fn analyze_code(
             ));
             continue;
         }
+        depths.insert(pc, depth);
+        let depth = depth.and_then(|depth| {
+            let (required, delta) = stack_effect(&decoded)?;
+            if depth < required {
+                warnings.push(Diagnostic::warning(
+                    "stack-underflow",
+                    format!("PC 0x{pc:X} requires {required} value(s), depth is {depth}"),
+                    Some(decoded.offset),
+                ));
+                None
+            } else {
+                Some(depth + delta)
+            }
+        });
         let next = decoded.successors();
-        if matches!(
-            decoded.encoding.control,
-            Control::Jump | Control::Call | Control::Branch
-        ) {
+        if decoded.target().is_some() {
             analysis.labels.extend(next.clone());
         }
         for successor in next {
             if pc_valid(successor) {
-                work.push(successor);
+                work.push((successor, depth));
             } else {
                 analysis.diagnostics.push(Diagnostic::error(
                     "target-out-of-range",
@@ -986,7 +933,7 @@ fn analyze_code(
         analysis.diagnostics.extend(decoded_diagnostics);
         instructions.insert(pc, decoded);
     }
-    analyze_stack(&mut analysis);
+    analysis.diagnostics.extend(warnings);
     analysis
 }
 
@@ -1008,10 +955,8 @@ fn format_instruction(instruction: &Instruction, analysis: &Analysis) -> String 
         return encoding.mnemonic.to_owned();
     };
     let value = i64::from(instruction.operand);
-    let operand = if matches!(
-        encoding.control,
-        Control::Jump | Control::Call | Control::Branch
-    ) && analysis.labels.contains(&(value as u32))
+    let operand = if instruction.target().is_some()
+        && analysis.labels.contains(&(value as u32))
         && analysis.instructions.contains_key(&(value as u32))
     {
         format!("L_{:04X}", value as u32)

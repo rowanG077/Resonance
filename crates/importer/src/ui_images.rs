@@ -1,9 +1,8 @@
 //! UI categories share the same DDS decoder and final KTX2 writer.
-use crate::{output, source::Source, texture};
-use anyhow::{Context, Result};
+use crate::prelude::*;
+use crate::texture;
 use image::RgbaImage;
 use resonance_content::font::UiTexture;
-use std::path::Path;
 
 pub(crate) fn read(source: &Source, name: &str) -> Result<RgbaImage> {
     let descriptor = texture::Descriptor::read(&source.require(name)?)
@@ -27,8 +26,8 @@ pub(crate) fn write_sized(
     pixels: &RgbaImage,
     (width, height): (u32, u32),
 ) -> Result<UiTexture> {
-    output::write(
-        &output.join(path),
+    output.save_bytes(
+        path,
         &resonance_formats::gpu::encode_rgba8(pixels.width(), pixels.height(), pixels.as_raw())?,
     )?;
     Ok(UiTexture {

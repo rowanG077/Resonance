@@ -55,11 +55,10 @@ impl Resource for Pool {
     }
 }
 
-#[symphonia_script::asset(strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse(hunting), strict, PartialEq, Eq)]
 pub struct Pool {
     /// Order is significant for the same random draw.
     pub choices: Vec<runtime::WeightedFormation<FormationKey>>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hunting: Hunting,
 }
 
@@ -76,49 +75,34 @@ impl Pool {
         runtime::select(&self.choices, random)
     }
 }
-#[symphonia_script::asset(strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse(reserves, escape_restricted), strict, PartialEq, Eq)]
 pub struct Formation {
     pub actors: Vec<Actor>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bonus_drops: crate::monster::BonusDrops,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserves: Vec<Reserve>,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub play_music: bool,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub celebrate: bool,
     /// Play the pose and speech after staging the victory lineup.
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub victory_performance: bool,
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub entry_voice: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub escape_restricted: bool,
 }
-#[symphonia_script::asset(strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse(hidden_name), strict, PartialEq, Eq)]
 pub struct Reserve {
     pub enemy: EnemyKey,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
 }
-#[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, strict, PartialEq, Eq)]
 pub struct Actor {
+    #[required]
     pub enemy: EnemyKey,
-    #[serde(default = "one", skip_serializing_if = "is_one")]
+    #[initial(1)]
     pub count: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
     #[serde(
         default,
@@ -126,18 +110,10 @@ pub struct Actor {
         rename = "statistics_variant"
     )]
     pub variant: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub texture_variant: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub weapon_variant: u8,
     pub position: Option<[i16; 2]>,
     pub unsupported_reason: Option<String>,
-}
-fn one() -> u8 {
-    1
-}
-fn is_one(value: &u8) -> bool {
-    *value == 1
 }
 /// Native observations number each distinct (enemy, hidden name) pair in first-use order.
 pub struct Slots<'a> {

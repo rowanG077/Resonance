@@ -1,15 +1,13 @@
 //! Only run converters that read a text directory or localized artwork. The
 //! complete English library supplies all shared media and native bindings.
+use crate::prelude::*;
 use crate::{
-    Category, Language, battle_defense, battle_effects, battle_party_rules, battle_scenes,
-    battle_ui, battle_unison, cook_menu_text, cook_table_text, field_overlays, field_settings,
-    figurines, game_over, menu_art, menu_settings, monsters, movies, skits, source::Source,
-    startup, techniques, translations, world, world_landmarks,
+    Category, battle_defense, battle_effects, battle_party_rules, battle_scenes, battle_ui,
+    battle_unison, cook_menu_text, cook_table_text, field_overlays, field_settings, figurines,
+    game_over, menu_art, menu_settings, monsters, movies, skits, startup, techniques, translations,
+    world, world_landmarks,
 };
-use crate::{authoring, output};
-use anyhow::{Context, Result};
 use resonance_content::{font::BitmapFont, library::FIELDS};
-use std::path::Path;
 
 fn translate(
     source: &Source,
@@ -26,10 +24,7 @@ fn translate(
 
 pub(super) fn tables(source: &Source, english: &Path, stage: &Path) -> Result<menu_art::Atlas> {
     // Characters and shops refer to fields by the common English bindings.
-    output::write(
-        &stage.join(FIELDS),
-        &authoring::read_document(english, FIELDS)?,
-    )?;
+    stage.save_bytes(FIELDS, &authoring::read_document(english, FIELDS)?)?;
     let learning = techniques::localized(source, stage)?;
     cook_table_text(source, stage, learning, &mut |_| {})
 }
@@ -60,25 +55,20 @@ pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<
 }
 
 pub(crate) fn category(source: &Source, output: &Path, category: Category) -> Result<()> {
-    match category {
-        Category::Tables => translate(source, output, |source, stage| {
-            tables(source, output, stage).map(drop)
-        }),
-        Category::MenuArt => translate(source, output, |source, stage| {
-            menu_art::localized(source, output, stage, menu_art::sprites(source)?)
-        }),
-        Category::BattleUi => translate(source, output, |source, stage| {
-            battle_ui::localized(source, output, stage)
-        }),
-        Category::FieldSettings => translate(source, output, |source, stage| {
-            field_settings::localized(source, output, stage)
-        }),
-        Category::MartialAttacks => translate(source, output, |source, stage| {
-            techniques::localized(source, stage).map(drop)
-        }),
-        Category::EnemyEffects => translate(source, output, |source, stage| {
-            battle_effects::localized(source, output, stage)
-        }),
-        _ => Ok(()),
-    }
+    let localize: fn(&Source, &Path, &Path) -> Result<()> = match category {
+        Category::Tables => |source, base, stage| tables(source, base, stage).map(drop),
+        Category::MenuArt => |source, base, stage| {
+            menu_art::localized(source, base, stage, menu_art::sprites(source)?)
+        },
+        Category::BattleUi => battle_ui::localized,
+        Category::FieldSettings => field_settings::localized,
+        Category::MartialAttacks => {
+            |source, _, stage| techniques::localized(source, stage).map(drop)
+        }
+        Category::EnemyEffects => battle_effects::localized,
+        _ => return Ok(()),
+    };
+    translate(source, output, |source, stage| {
+        localize(source, output, stage)
+    })
 }

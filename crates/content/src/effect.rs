@@ -30,14 +30,13 @@ impl BlinkCycle {
 pub type OverlayArt = crate::physical_scene::TextureCatalogue;
 
 /// A textured leaf tumbling in world space, with wind expressed per gameplay tick.
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(sparse(palette), PartialEq)]
 pub struct FlutterRecipe<Image = String> {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
     pub uv: [f32; 4],
     pub aspect_ratio: f32,
     /// Omission in a field document uses its shared settings palette.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub palette: Vec<[u8; 4]>,
     pub fall_speed: f32,
     pub fall_variation: f32,
@@ -162,17 +161,14 @@ pub struct SpriteFrame {
     pub ticks: u16,
 }
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(additive, frames, repeat), strict, PartialEq)]
 pub struct SpriteRecipe<Image = String> {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: Image,
     pub uv: [f32; 4],
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub additive: bool,
     /// Frame durations include the native timer-zero pose.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<SpriteFrame>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repeat: bool,
 }
 impl<Image: AsRef<str>> SpriteRecipe<Image> {

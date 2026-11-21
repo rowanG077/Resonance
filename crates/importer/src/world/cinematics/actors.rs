@@ -68,7 +68,7 @@ fn atlas(texture: usize, offsets: Vec<[f32; 2]>) -> Uv {
 // Modes 3 and 4 advance the two portal layers once per frame
 // after drawing. Both hold their final frame instead of wrapping.
 fn portal(image: &pe::Image) -> Result<Vec<Uv>> {
-    let scalar = |at| image.double_as_float(image.word(at)?);
+    let scalar = |at| image.load_double(at);
     let layer = |texture: u32, hold: u8, pieces: &[(u8, f32, f32)]| {
         let offsets = (0..=hold)
             .map(|tick| {
@@ -101,7 +101,7 @@ fn portal(image: &pe::Image) -> Result<Vec<Uv>> {
         layer(
             image.word(0x4af9d6)?,
             image.byte(0x4bb0f9)?,
-            &[(0, 0., image.float(image.word(0x4afa14)?)?.recip())],
+            &[(0, 0., image.load_float(0x4afa14)?.recip())],
         ),
     ])
 }
@@ -111,8 +111,8 @@ fn ranch(image: &pe::Image, id: u16, windows: &[(u32, u32)]) -> Result<BTreeMap<
     let bursts = image.word(0x4b0032)? as usize;
     let count = usize::from(image.byte(0x4afd0d)?);
     let pulses = count - bursts;
-    let burst_rows = image.float(image.word(0x4afce8)?)?;
-    let pulse_rows = image.float(image.word(0x4afcf0)?)?;
+    let burst_rows = image.load_float(0x4afce8)?;
+    let pulse_rows = image.load_float(0x4afcf0)?;
     // The smoke controller is unrolled four times. Each branch selects
     // an atlas row by comparing half the elapsed ticks with a threshold.
     let mut pulse = vec![(image.byte(0x4b02b6)?, image.byte(0x4b02ec)?)];
@@ -158,7 +158,7 @@ pub(super) fn read(
     id: u16,
     windows: &[(u32, u32)],
 ) -> Result<BTreeMap<u8, Actor>> {
-    let scalar = |at| image.float(image.word(at)?);
+    let scalar = |at| image.load_float(at);
     let mut actors = BTreeMap::new();
     let setup = setup(image, id)?;
     match setup {

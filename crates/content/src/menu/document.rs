@@ -39,14 +39,12 @@ pub const EDGES: [&str; 11] = [
     "bottom_left_flourish",
 ];
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(repeat, opaque), strict, PartialEq)]
 pub struct Image {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub size: [u32; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub repeat: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub opaque: bool,
 }
 impl From<Image> for MenuTexture {
@@ -61,29 +59,27 @@ impl From<Image> for MenuTexture {
     }
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Window {
+    #[required]
     pub fill: Image,
     /// Normally all styles use the shared background choices.
     pub patterns: Option<[Image; 5]>,
     pub frame: Option<BTreeMap<String, Image>>,
     pub heading: Option<Image>,
     pub cursor: Option<Image>,
+    #[required]
     pub cursor_motion: [f32; 2],
     /// Opacity at the cursor end of the trail, before fading over eight steps.
     pub cursor_trail_alpha: Option<u8>,
+    #[required]
     pub outset: u8,
     /// Distance from the upper-left corner to the ornament's origin.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub flourish_outset: [u8; 2],
     /// Distance inward from the lower-right corner to the ornament's origin.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub right_flourish_inset: [u8; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub foot_outset: u8,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub left_joins: [u8; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub left_strip: [u8; 2],
 }
 

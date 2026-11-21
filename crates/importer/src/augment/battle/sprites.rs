@@ -1,11 +1,10 @@
 //! Isolated Steam pages with missing RGB or coverage. These are native
 //! emitter indices paired with Steam template names. Page order differs
 //! across imports, so resolve each destination through its actual binding.
-use super::{Definition, NativeBank, ParticleTexture, read_json};
-use crate::{dol, native_archive, output, world_texture};
-use anyhow::{Context, Result, ensure};
+use super::{Definition, NativeBank, ParticleTexture};
+use crate::prelude::*;
+use crate::{native_archive, world_texture};
 use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
-use std::path::Path;
 use symphonia_constants::{BattleSequenceId, MonsterId};
 
 #[derive(Clone, Copy)]
@@ -42,7 +41,7 @@ pub(super) fn resident(assets: &Path, output: &Path, usual: &[u8]) -> Result<usi
         (COMMON, 2, Sprite(4, "additive-billboard-quad-2")),
         (TECHNIQUES, 3, Sprite(137, "additive-billboard-quad-19")),
     ] {
-        let mut effects = read_json(assets, path)?;
+        let mut effects = assets.load(path)?;
         if sprite.restore(output, path, &mut effects, member(bank)?, tpl)? {
             super::write_effects(assets, output, path, &effects)?;
         }
@@ -74,7 +73,7 @@ impl Sprite {
             slot, palette_set, ..
         } = declaration.particle_visual()?.texture
         else {
-            anyhow::bail!("missing atlas for {name}")
+            bail!("missing atlas for {name}")
         };
         let target = &mut declaration.template_mut()?.state;
         let textures = &mut bank.artwork.as_mut().context("missing artwork")?.textures;
@@ -125,7 +124,7 @@ impl Sprite {
             }
         }
         let bytes = resonance_formats::ktx2::encode_rgba8(cols, rows, &pixels)?;
-        output::write(&output.join(destination), &bytes)?;
+        output.save_bytes(destination, &bytes)?;
         if image.size == [cols, rows] {
             return Ok(false);
         }

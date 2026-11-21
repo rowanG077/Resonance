@@ -4,19 +4,16 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[symphonia_script::asset(omit_none)]
+#[symphonia_script::asset(sparse(initial_audio, audio, end_audio), omit_none)]
 #[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicPresentation<A = crate::sound::Key> {
     /// Override the selected sky's horizon color for this scene.
     pub fog_color: Option<[u8; 3]>,
     pub fade: CinematicFade,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initial_audio: Vec<CinematicAudio<A>>,
     /// Stable source order is retained for simultaneous events, including duplicates.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<CinematicAudioEvent<A>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub end_audio: Vec<CinematicAudio<A>>,
     #[serde(default, skip_serializing_if = "no_actor_overrides")]
     pub actors: BTreeMap<u8, CinematicActor>,
@@ -25,13 +22,11 @@ pub struct CinematicPresentation<A = crate::sound::Key> {
 fn no_actor_overrides(actors: &BTreeMap<u8, CinematicActor>) -> bool {
     actors.values().all(CinematicActor::is_empty)
 }
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(white, flashes), omit_none, strict)]
 pub struct CinematicFade {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub white: bool,
     pub end_rate: u8,
     pub intro_rate: Option<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flashes: Vec<CinematicFlash>,
 }
 
@@ -90,17 +85,15 @@ impl CinematicFade {
     }
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(before_dialogue), strict)]
 #[derive(symphonia_script::TryMap)]
 pub struct CinematicAudioEvent<A = crate::sound::Key> {
     pub tick: u32,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_dialogue: bool,
     pub action: CinematicAudio<A>,
 }
 
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 #[derive(symphonia_script::TryMap)]
 pub enum CinematicAudio<A = crate::sound::Key> {
     Sound {
@@ -154,21 +147,15 @@ impl<A> CinematicAudio<A> {
     }
 }
 
-#[symphonia_script::asset(Default)]
+#[symphonia_script::asset(sparse, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct CinematicActor {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background: bool,
     /// None preserves the model's own material setting.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub depth_write: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub depth_test: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub blend: Option<CinematicBlend>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub opacity: Option<CinematicOpacity>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub uv: Vec<CinematicUv>,
 }
 

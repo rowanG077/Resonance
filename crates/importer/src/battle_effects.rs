@@ -1,10 +1,11 @@
 //! Steam's wider effect records stop at the shared effect compiler boundary.
-use crate::battle_effect_recipes::{Command, NativeBank, Pools, decode_effect_bank};
 use crate::{
-    Language, audio_effects, effect_atlas, model, monsters, output, pe, preview_model,
-    source::Source,
+    audio_effects,
+    battle_effect_recipes::{Command, NativeBank, Pools, decode_effect_bank, modifier_layout},
+    effect_atlas, model, monsters,
+    prelude::*,
+    preview_model,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_effect::{
         EffectOperation,
@@ -14,10 +15,7 @@ use resonance_content::{
     },
     battle_model::document::Model,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    path::Path,
-};
+use std::collections::btree_map::Entry;
 use symphonia_constants::MonsterId;
 
 mod atlases;
@@ -35,7 +33,7 @@ pub(crate) use resident::cook as cook_resident;
 
 fn actor(bytes: &[u8; 360]) -> Result<[u8; 352]> {
     ensure!(
-        pe::word(bytes, 28)? == 0,
+        word(bytes, 28)? == 0,
         "expanded particle flags are not converted"
     );
     let mut row = [0; 352];
@@ -70,55 +68,42 @@ fn actor(bytes: &[u8; 360]) -> Result<[u8; 352]> {
 fn modifier(bytes: &[u8], mut at: usize, result: &mut Vec<u8>) -> Result<u32> {
     let mut render_flags = 0;
     loop {
-        let opcode = pe::half(bytes, at)?;
+        let opcode = half(bytes, at)?;
         if opcode == 0xffff {
             result.extend(opcode.to_be_bytes());
             return Ok(render_flags);
         }
-        let count = match opcode {
-            0 | 2..=6 | 10..=12 | 21 | 23..=25 => 4,
-            1 | 22 => 8,
-            7 | 8 | 13..=15 | 18 | 26 | 27 | 30 => 6,
-            9 => 12,
-            _ => anyhow::bail!("Steam particle modifier {opcode} is not converted"),
+        let (size, wide) = modifier_layout(opcode)?;
+        let row = bytes
+            .get(at..at + size)
+            .context("truncated Steam halfword")?;
+        let target = match (opcode, half(row, 2)?) {
+            (21, _) => 0x14,
+            (22, _) => 0x5c,
+            (26 | 27, _) => 0x40,
+            (_, target @ (0..=0x13 | 0x7ff8..=0x7fff)) => target,
+            (_, target @ 0x20..=0x167) => target - 8,
+            (_, target) => bail!("Steam particle destination {target:#x} is not converted"),
         };
-        let mut words = (0..count)
-            .map(|index| pe::half(bytes, at + index * 2))
-            .collect::<Result<Vec<_>>>()?;
-        if opcode == 21 {
-            // These constructor ORs select an already supported static visual
-            // and actor ordering. Intern a declaration variant at the call
-            // site rather than adding mutable pipeline state to the runtime.
-            const STATIC_RENDER_FLAGS: u32 = 0x80000 | 0x2000;
-            let flags = pe::word(bytes, at + 4)?;
-            render_flags |= flags & STATIC_RENDER_FLAGS;
-            let retained = flags & !STATIC_RENDER_FLAGS;
-            words[2] = retained as u16;
-            words[3] = (retained >> 16) as u16;
+        result.extend(opcode.to_be_bytes());
+        result.extend(target.to_be_bytes());
+        let (words, halves) = row[4..].split_at(wide * 4);
+        for bytes in words.as_chunks::<4>().0 {
+            let mut value = u32::from_le_bytes(*bytes);
+            if opcode == 21 {
+                // These constructor ORs select an already supported static visual
+                // and actor ordering. Intern a declaration variant at the call
+                // site rather than adding mutable pipeline state to the runtime.
+                const STATIC_RENDER_FLAGS: u32 = 0x80000 | 0x2000;
+                render_flags |= value & STATIC_RENDER_FLAGS;
+                value &= !STATIC_RENDER_FLAGS;
+            }
+            result.extend(value.to_be_bytes());
         }
-        words[1] = match opcode {
-            21 => 0x14,
-            22 => 0x5c,
-            26 | 27 => 0x40,
-            _ => match words[1] {
-                0..=0x13 | 0x7ff8..=0x7fff => words[1],
-                0x20..=0x167 => words[1] - 8,
-                target => anyhow::bail!("Steam particle destination {target:#x} is not converted"),
-            },
-        };
-        let pairs: &[usize] = match opcode {
-            1 => &[2, 4, 6],
-            9 => &[2, 4, 6, 8],
-            7 | 8 | 13..=15 | 21 | 26 | 27 | 30 => &[2],
-            _ => &[],
-        };
-        for &pair in pairs {
-            words.swap(pair, pair + 1);
+        for &[lo, hi] in halves.as_chunks::<2>().0 {
+            result.extend([hi, lo]);
         }
-        for word in words {
-            result.extend(word.to_be_bytes());
-        }
-        at += count * 2;
+        at += size;
     }
 }
 
@@ -144,7 +129,7 @@ fn pools(bytes: &[u8]) -> Result<Pools<'_>> {
 fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
     let pools = pools(bytes)?;
     let (actors, _) = pools.actors.as_chunks::<360>();
-    let mut actors = actors.iter().map(actor).collect::<Result<Vec<_>>>()?;
+    let mut actors = read_rows(actors.iter(), actor)?;
     let (rows, tail) = pools.commands.as_chunks::<8>();
     ensure!(tail.is_empty(), "misaligned Steam effect commands");
     let (tracks, tail) = pools.uv.as_chunks::<12>();
@@ -158,7 +143,7 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
     let mut commands = Vec::with_capacity(rows.len());
     for row in rows {
         let mut opcode = row[2];
-        let value = pe::word(row, 4)?;
+        let value = word(row, 4)?;
         let operand = match opcode {
             252 => audio_effects::id(value as u16)?,
             253 | 0..=251 if value != 0 => {
@@ -181,20 +166,20 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
                         opcode < 252,
                         "static render flags cannot change a retained particle"
                     );
-                    if let Some(&variant) = variants.get(&(opcode, flags)) {
-                        opcode = variant;
-                    } else {
-                        ensure!(actors.len() < 252, "too many effect declaration variants");
-                        let mut actor = *actors
-                            .get(usize::from(opcode))
-                            .context("modifier actor exceeds pool")?;
-                        let combined = u32::from_be_bytes(actor[20..24].try_into()?) | flags;
-                        actor[20..24].copy_from_slice(&combined.to_be_bytes());
-                        let variant = actors.len() as u8;
-                        variants.insert((opcode, flags), variant);
-                        actors.push(actor);
-                        opcode = variant;
-                    }
+                    opcode = match variants.entry((opcode, flags)) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            ensure!(actors.len() < 252, "too many effect declaration variants");
+                            let mut actor = *actors
+                                .get(usize::from(opcode))
+                                .context("modifier actor exceeds pool")?;
+                            let combined = u32::from_be_bytes(actor[20..24].try_into()?) | flags;
+                            actor[20..24].copy_from_slice(&combined.to_be_bytes());
+                            let variant = actors.len() as u8;
+                            actors.push(actor);
+                            *entry.insert(variant)
+                        }
+                    };
                 }
                 offset
             }
@@ -204,7 +189,7 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
             _ => u16::try_from(value).context("expanded effect command operand")?,
         };
         commands.push(Command {
-            age: pe::half(row, 0)? as i16,
+            age: half(row, 0)? as i16,
             opcode,
             argument: row[3],
             operand,
@@ -214,12 +199,12 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
     for row in tracks {
         uv.extend_from_slice(&row[..2]);
         for at in (4..12).step_by(2) {
-            uv.extend(pe::half(row, at)?.to_be_bytes());
+            uv.extend(half(row, at)?.to_be_bytes());
         }
     }
     let mut roots = Vec::new();
     for index in 0..usize::from(bytes[4]) {
-        let root = pe::half(pools.roots, index * 2)? as i16;
+        let root = half(pools.roots, index * 2)? as i16;
         let root = usize::try_from(root).context("negative effect program root")?;
         ensure!(
             root.is_multiple_of(8) && root < pools.commands.len(),
@@ -228,7 +213,7 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
         roots.push(root / 8);
     }
     for index in 0..usize::from(bytes[5]) {
-        let root = usize::from(pe::half(pools.uv_roots, index * 2)?);
+        let root = usize::from(half(pools.uv_roots, index * 2)?);
         ensure!(
             root.is_multiple_of(12) && root < pools.uv.len(),
             "effect UV root outside pool"
@@ -446,7 +431,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
                 label.as_ref().clone_into(text);
             }
         }
-        output::json(&stage.join(path), &effects)?;
+        stage.save(path, &effects)?;
     }
     Ok(())
 }
@@ -516,7 +501,7 @@ pub(crate) fn cook_enemies(
                 _ => crate::corrections::wings::enemy(inputs, library, enemy, &mut definition)?,
             }
         }
-        output::json(&library.join(&owner).join("effects.jsonc"), &definition)?;
+        library.save(Path::new(&owner).join("effects.jsonc"), &definition)?;
         prepared += 1;
         model_count += count;
         image_count += images;

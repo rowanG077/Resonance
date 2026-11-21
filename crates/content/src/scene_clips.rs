@@ -1,11 +1,12 @@
 //! A performance can serve several slots and banks without repeating its path.
 //! Prepared clips remain individual requests for gameplay and rendering.
 use crate::SceneClip;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+#[cfg(test)]
+use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serializer, de::Error};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, sparse(banks, duration_seconds, pose_chains))]
 pub(crate) struct Binding {
     #[asset_schema(as = "crate::media::links::Motion")]
     motion: String,
@@ -13,76 +14,60 @@ pub(crate) struct Binding {
     joints: crate::JointMap,
     slots: Vec<u16>,
     /// An omitted bank list binds to the model itself.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     banks: Vec<u32>,
-    #[serde(default, skip_serializing_if = "SceneClip::duration_is_derived")]
     duration_seconds: f32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pose_chains: Vec<String>,
 }
-impl Binding {
-    fn same_performance(&self, clip: &SceneClip) -> bool {
+impl SceneClip {
+    fn same_performance(&self, clip: &Self) -> bool {
         self.motion == clip.motion
             && self.joints == clip.joints
             && self.duration_seconds == clip.duration_seconds
             && self.pose_chains == clip.pose_chains
     }
-    fn same_bank(&self, bank: Option<u32>) -> bool {
-        match bank {
-            Some(bank) => self.banks == [bank],
-            None => self.banks.is_empty(),
-        }
-    }
 }
 
 pub fn serialize<S: Serializer>(clips: &[SceneClip], serializer: S) -> Result<S::Ok, S::Error> {
-    let mut groups = Wire::new();
+    let mut groups = Vec::<(&SceneClip, Vec<u16>)>::new();
     let mut first_slot = BTreeMap::<u16, usize>::new();
     for clip in clips {
-        // Some consumers choose the first matching slot without a bank. Do not
-        // move a later alias ahead of an earlier, different performance.
-        let group = groups.iter().enumerate().position(|(index, group)| {
-            group.same_performance(clip)
-                && group.same_bank(clip.animation_resource)
-                && first_slot
-                    .get(&clip.resource_slot)
-                    .is_none_or(|&first| index >= first)
+        // A consumer picking the first slot without a bank must still find
+        // the same performance after grouping non-consecutive aliases.
+        let first = first_slot.get(&clip.resource_slot).copied().unwrap_or(0);
+        let index = groups[first..].iter().position(|(other, _)| {
+            clip.animation_resource == other.animation_resource && clip.same_performance(other)
         });
-        let index = if let Some(index) = group {
-            groups[index].slots.push(clip.resource_slot);
-            index
-        } else {
-            groups.push(Binding {
-                motion: clip.motion.clone(),
-                joints: clip.joints.clone(),
-                slots: vec![clip.resource_slot],
-                banks: clip.animation_resource.into_iter().collect(),
-                duration_seconds: clip.duration_seconds,
-                pose_chains: clip.pose_chains.clone(),
-            });
-            groups.len() - 1
+        let index = match index {
+            Some(distance) => first + distance,
+            None => {
+                groups.push((clip, Vec::new()));
+                groups.len() - 1
+            }
         };
         first_slot.entry(clip.resource_slot).or_insert(index);
+        groups[index].1.push(clip.resource_slot);
     }
     // Only equal slot lists share banks: never invent a Cartesian-product target.
-    let mut result = Wire::new();
-    for group in groups {
-        let existing = result.iter_mut().find(|old| {
-            !old.banks.is_empty()
-                && !group.banks.is_empty()
-                && old.slots == group.slots
-                && old.motion == group.motion
-                && old.joints == group.joints
-                && old.duration_seconds == group.duration_seconds
-                && old.pose_chains == group.pose_chains
-        });
-        if let Some(existing) = existing {
-            existing.banks.extend(group.banks);
+    let mut result = Vec::<(&SceneClip, Vec<u16>, Vec<u32>)>::new();
+    for (clip, slots) in groups {
+        if let Some(bank) = clip.animation_resource
+            && let Some((_, _, banks)) = result.iter_mut().find(|(other, targets, banks)| {
+                !banks.is_empty() && *targets == slots && clip.same_performance(other)
+            })
+        {
+            banks.push(bank);
         } else {
-            result.push(group);
+            result.push((clip, slots, clip.animation_resource.into_iter().collect()));
         }
     }
-    result.serialize(serializer)
+    serializer.collect_seq(result.into_iter().map(|(clip, slots, banks)| Binding {
+        motion: clip.motion.clone(),
+        joints: clip.joints.clone(),
+        slots,
+        banks,
+        duration_seconds: clip.duration_seconds,
+        pose_chains: clip.pose_chains.clone(),
+    }))
 }
 
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SceneClip>, D::Error> {
@@ -94,12 +79,8 @@ pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Sce
             return Err(D::Error::custom("animation binding has no slots"));
         }
         crate::animation::validate_reference(&group.motion).map_err(D::Error::custom)?;
-        let banks = if group.banks.is_empty() {
-            vec![None]
-        } else {
-            group.banks.into_iter().map(Some).collect()
-        };
-        for bank in banks {
+        let default = group.banks.is_empty().then_some(None);
+        for bank in default.into_iter().chain(group.banks.into_iter().map(Some)) {
             for &slot in &group.slots {
                 if !requests.insert((bank, slot)) {
                     return Err(D::Error::custom(format!(

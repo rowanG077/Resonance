@@ -1,4 +1,5 @@
 //! Normalize Steam scenario storage at import, keeping the shared VM format.
+use crate::prelude::lookup;
 use anyhow::{Context, Result, ensure};
 use std::borrow::Cow;
 use symphonia_constants::MessageControl;
@@ -93,7 +94,7 @@ pub(super) struct NativeMessages<'a> {
 impl<'a> NativeMessages<'a> {
     pub fn read(bytes: &'a [u8]) -> Result<Self> {
         let start = usize::from(crate::pe::half(bytes, 4)?) * 2;
-        let region = bytes.get(start..).context("invalid Steam message offset")?;
+        let region = lookup!(bytes[start..] => "invalid Steam message offset")?;
         if start == 0 || region.is_empty() || region.starts_with(&[0; 4]) {
             return Ok(Self {
                 prefix: bytes,

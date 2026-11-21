@@ -158,8 +158,7 @@ pub struct Technique {
     pub field_use: Option<TechniqueUse>,
 }
 
-#[symphonia_script::asset(Copy, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, Copy, PartialEq, Eq)]
 pub enum TechniqueUse {
     Recover { hp: u8, party: bool },
     Cure { party: bool },
@@ -218,8 +217,7 @@ pub enum ItemAttention {
     MagicalAilment,
 }
 
-#[symphonia_script::asset(Copy)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[symphonia_script::asset(kind, Copy)]
 pub enum ItemUse {
     Recover {
         hp: u8,

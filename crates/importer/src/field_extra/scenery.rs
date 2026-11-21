@@ -1,14 +1,12 @@
 //! Script-selected scenery motions bind to the same native rig as its default clip.
 use super::*;
-use crate::{
-    animation::{Animation, Clips},
-    model,
-};
+use crate::animation::{Animation, Clips};
+use crate::output::Stage;
 use resonance_content::field::document::Scene;
 
 #[derive(Default)]
 pub(crate) struct Scenery {
-    rigs: BTreeMap<String, (model::Rig, Skeleton)>,
+    rigs: crate::field_actors::RigCache,
     files: BTreeMap<(String, String), String>,
     missing: BTreeSet<String>,
     added: usize,
@@ -33,7 +31,7 @@ impl Scenery {
             return Ok(());
         }
         let path = format!("{root}/scene.jsonc");
-        let mut scene: Scene = read_json(library, &path)?;
+        let mut scene: Scene = library.load(&path)?;
         let mut changed = false;
         if let Some(name) = bank {
             let bank = source.package(name)?;
@@ -55,27 +53,18 @@ impl Scenery {
                     usize::from(part.resource),
                     "scenery has no source descriptor",
                 )?;
-                if !self.rigs.contains_key(descriptor) {
-                    let rig = model::Rig::read(&source.require(descriptor)?)?;
-                    let skeleton = Skeleton::from_glb(&read(&library.join(&part.mesh))?)?;
-                    self.rigs.insert(descriptor.into(), (rig, skeleton));
-                }
-                let (rig, skeleton) = &self.rigs[descriptor];
+                let (rig, skeleton) = self.rigs.load(source, library, descriptor, &part.mesh)?;
                 if animation.binding(rig) == crate::animation::Binding::Unmatched {
                     continue;
                 }
                 let key = (motion_key.clone(), descriptor.to_ascii_lowercase());
-                let motion = if let Some(path) = self.files.get(&key) {
-                    path.clone()
-                } else {
+                let motion = output::shared_path(&mut self.files, key, |_| {
                     let bank = clips.entry(part.resource).or_insert_with_key(|id| {
                         Clips::new(format!("{root}/motions/scenery-{id}"))
                     });
                     let clip = animation.bind_scenery(rig, skeleton)?;
-                    let path = bank.push(&format!("event-{resource:08x}"), &clip, skeleton)?;
-                    self.files.insert(key, path.clone());
-                    path
-                };
+                    bank.push(&format!("event-{resource:08x}"), &clip, skeleton)
+                })?;
                 part.reset_pose = true;
                 part.clips.retain(|clip| {
                     clip.animation_resource != Some(resource) || clip.resource_slot != 12
@@ -89,7 +78,7 @@ impl Scenery {
             bank.write(library)?;
         }
         if changed {
-            output::json(&library.join(path), &scene)?;
+            library.save(path, &scene)?;
         }
         Ok(())
     }

@@ -1,13 +1,10 @@
 //! Party bodies and field/service motions share model documents.
+use crate::prelude::*;
 use crate::{
     actor_model,
     animation::{ActorRig, Animation, Clips},
-    output, pe,
-    source::Source,
 };
-use crate::{authoring, output::resource};
-use crate::{character_dynamics, dol, world_gpl};
-use anyhow::{Context, Result, ensure};
+use crate::{character_dynamics, world_gpl};
 use resonance_content::{
     appearance::costume_resource,
     field::{
@@ -18,20 +15,16 @@ use resonance_content::{
 };
 use serde::Deserialize;
 use std::sync::LazyLock;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
 use symphonia_constants::PartyCharacterId;
 
 /// The field costume table is also the source of battle body aliases.
-pub(crate) fn field_package(image: &pe::Image, character: u32, costume: u8) -> Result<&str> {
+pub(crate) fn field_package(image: &PeImage, character: u32, costume: u8) -> Result<&str> {
     ensure!(
         (1..=9).contains(&character) && costume < 7,
         "invalid party costume"
     );
     let index = (character - 1) * 7 + u32::from(costume);
-    image.text(image.word(0x8cfe80 + index * 4)?)
+    image.pointer(0x8cfe80 + index * 4)
 }
 
 /// Keep the shared field names, including story selectors which reuse a body.
@@ -79,19 +72,15 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<ModelMappings> {
             let package_id = package.to_ascii_lowercase();
             // Each selector has its own editable model entry. Identical packages
             // share the first entry's media and service clip paths.
-            let mut document: Model = if let Some(owner) = owners.get(&package_id) {
-                authoring::read_json(library, &owner.entry_path())?
-            } else {
+            let mut document = library.shared_entry(&mut owners, package_id, &target, || {
                 eprintln!("  Party model: {target}");
-                let document = cook_body(
+                cook_body(
                     source, library, package, &target, character, &motions, &services,
-                )?;
-                owners.insert(package_id, target.clone());
-                document
-            };
+                )
+            })?;
             document.character = Some(authoring::source_key(character)?);
             document.native_resource = Some(selector);
-            resource(library, &target, &document)?;
+            library.publish(&target, &document)?;
             mappings.push((selector, target.clone()));
             models.push(Actor {
                 model: target,
@@ -107,8 +96,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<ModelMappings> {
         hidden_geometry: None,
     });
     let native_models = ModelMappings::new(mappings)?;
-    output::json(
-        &library.join(document::MODEL_GROUPS),
+    library.save(
+        document::MODEL_GROUPS,
         &BTreeMap::from([(
             "party",
             ModelGroup {
@@ -191,35 +180,23 @@ fn cook_body(
 
 fn bank(source: &Source, name: &str) -> Result<BTreeMap<u16, Animation>> {
     let package = source.package(name)?;
-    let mut motions = BTreeMap::new();
-    for slot in 2..package.len() {
-        if let Some(name) = package.reference(slot)? {
-            motions.insert(
-                (4 + slot * 4).try_into()?,
-                Animation::read(&source.require(name)?)
-                    .with_context(|| format!("party motion {name}"))?,
-            );
-        }
-    }
-    Ok(motions)
+    package
+        .motions()
+        .map(|row| {
+            let (slot, name) = row?;
+            let clip = Animation::read(&source.require(name)?)
+                .with_context(|| format!("party motion {name}"))?;
+            Ok((slot, clip))
+        })
+        .collect()
 }
 
 fn resident_wings(source: &Source, library: &Path) -> Result<ModelKey> {
     let image = source.executable.as_ref();
-    let instruction = image.slice(0x4c3104, 5)?;
-    ensure!(
-        instruction[0] == 0x68,
-        "resident field wing package load changed"
-    );
-    let package = source.package(image.text(pe::word(instruction, 1)?)?)?;
+    instruction!(image, 0x4c3104, "resident field wing package load changed"; [0x68] => file: u32);
+    let package = source.package(image.text(file)?)?;
     ensure!(package.len() == 31, "resident field wing directory changed");
-    let motions = (2..package.len())
-        .filter_map(|member| match package.reference(member) {
-            Ok(Some(name)) => Some(Ok(((4 + member * 4) as u16, name))),
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let motions = package.motions().collect::<Result<Vec<_>>>()?;
     ensure!(
         motions.iter().any(|(slot, _)| *slot == 12),
         "resident field wings have no idle motion"
@@ -244,7 +221,7 @@ fn resident_wings(source: &Source, library: &Path) -> Result<ModelKey> {
         collision: None,
         hidden_geometry: Vec::new(),
     };
-    resource(library, &owner, &model)?;
+    library.publish(&owner, &model)?;
     Ok(owner)
 }
 

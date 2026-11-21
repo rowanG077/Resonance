@@ -9,58 +9,40 @@ pub mod elemental;
 
 pub const MAX_USES: u16 = 999;
 
-#[symphonia_script::asset(Default, PartialEq)]
+#[symphonia_script::asset(sparse, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Definition {
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub tp_cost: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub element: Option<crate::menu_data::Element>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub learning: LearningRules<document::Key>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub capabilities: TechniqueCapabilities,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub admission_flash: Option<AdmissionFlash>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub learn_on_level_up: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub casting: Casting,
     /// Maximum target distance in world units.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub action_range: f32,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub cast_time_adjustment: i16,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub recovery_ticks: i16,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub required_level: u16,
 }
 
 /// Requirements evaluated when a technique is used. Every prerequisite group must
 /// contain a currently learned technique with the requested usage count.
-#[symphonia_script::asset(PartialEq, Eq)]
+#[symphonia_script::asset(sparse, PartialEq, Eq)]
+#[derive(symphonia_script::TryMap)]
 #[serde(
     default,
     deny_unknown_fields,
     bound(serialize = "I: Serialize", deserialize = "I: Deserialize<'de>")
 )]
 pub struct LearningRules<I = u16> {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<LearningRoute>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<I>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub technical_successor: Option<I>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub strike_successor: Option<I>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub parent_uses: u16,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prerequisites: Vec<LearningPrerequisite<I>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excludes: Vec<I>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub minimum_angel_progress: u32,
 }
 
@@ -71,6 +53,7 @@ pub enum LearningRoute {
 }
 
 #[symphonia_script::asset(strict, PartialEq, Eq)]
+#[derive(symphonia_script::TryMap)]
 pub struct LearningPrerequisite<I = u16> {
     pub any_of: Vec<I>,
     pub minimum_uses: u16,
@@ -158,36 +141,22 @@ impl AiTargetScope {
     }
 }
 
-#[symphonia_script::asset(Copy, Default, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, Copy, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct TechniqueCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<ArteFamily>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub regal_family: Option<RegalArteFamily>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub spell: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub aerial: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub uses_weapon_reach: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub chains_without_contact: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub target: TechniqueTarget,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub ai_target_scope: AiTargetScope,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub summon: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub offensive: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub revives: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub healing: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub requires_overlimit: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub hp_below_percent: Option<u8>,
 }
 
@@ -236,16 +205,13 @@ pub enum AdmissionFlash {
     Arcane,
 }
 
-#[symphonia_script::asset(Default, PartialEq, Eq)]
+#[symphonia_script::asset(sparse, Default, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
     /// Preserve the authored cast duration despite equipment or Over Limit.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub fixed_timing: bool,
     /// Allow a shorter chant at its own lead time if the caster is silent.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub fallback_when_idle: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub effects: CastingEffects,
 }
 

@@ -1,10 +1,8 @@
 //! Altamira cards, machine parts and portraits are shared. Only the result
 //! lettering and the labelled buttons need a different sheet per language.
 use super::{Definition, RgbaImage, Sheet, Source, Sprite, imageops, ui_images, write_image};
-use crate::Language;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::menu::casino::SHEETS;
-use std::path::Path;
 
 fn sheet(
     output: &Path,
@@ -135,9 +133,9 @@ pub(super) fn localized(source: &Source, output: &Path, art: &mut Definition) ->
     let mut labels = Vec::new();
     let mut start = 0;
     for count in counts {
-        let letters = (start..start + count)
-            .map(|index| picture(source, "bj", 102, index))
-            .collect::<Result<Vec<_>>>()?;
+        let letters = read_rows(start..start + count, |index| {
+            picture(source, "bj", 102, index)
+        })?;
         let width = letters.iter().map(RgbaImage::width).sum();
         let mut word = RgbaImage::new(width, letters[0].height());
         let mut x = 0;

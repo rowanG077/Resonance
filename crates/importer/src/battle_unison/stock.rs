@@ -1,6 +1,6 @@
 //! Measured participant tracks and shared callbacks for the original Unison scenes.
 use super::{both_orders, directed, effect, feedback, pair_voice, projectile, role};
-use anyhow::{Result, bail};
+use crate::prelude::*;
 use resonance_content::battle_unison::{
     Callback, Execution, Feedback, Origin, Role, TemporaryWeapons,
 };
@@ -9,7 +9,7 @@ use symphonia_constants::{BattleCue, BattleSequenceId, BattleStream, UnisonRecip
 const ANGLED: [f32; 3] = [0.9063078, 0., 0.42261818];
 const NORTH: [f32; 3] = [0., 0., 1.];
 const SWORDS: &[(&str, u8)] = &[("zelos", 0), ("kratos", 1)];
-const CASTERS: &[(&str, u8)] = &[("genis", 1), ("zelos", 1), ("kratos", 1)];
+pub(super) const CASTERS: &[(&str, u8)] = &[("genis", 1), ("zelos", 1), ("kratos", 1)];
 
 fn lead(name: &str, distance: f32) -> Role {
     role(&[(name, 0)], 0., distance)

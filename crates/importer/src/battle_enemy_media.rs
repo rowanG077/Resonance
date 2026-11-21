@@ -1,5 +1,5 @@
 //! Enemy preview animation bindings.
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     TextureAnimation, model_behavior::ModelBehaviorBinding, model_preview::PreviewPart,
 };
@@ -72,7 +72,7 @@ pub fn animate_enemy_textures(parts: &mut [PreviewPart], settings: &[u8; 8]) -> 
                 }
                 (0, offsets)
             }
-            mode => anyhow::bail!("unsupported enemy texture animation mode {mode}"),
+            mode => bail!("unsupported enemy texture animation mode {mode}"),
         };
         animations.push(TextureAnimation {
             texture,

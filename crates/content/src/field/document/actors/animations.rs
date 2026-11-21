@@ -45,12 +45,11 @@ impl<'de> Deserialize<'de> for AnimationMappings {
     }
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(animated), omit_none, strict)]
 pub struct AnimationJoint {
     pub id: u16,
     pub name: String,
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub animated: bool,
 }
 
@@ -119,6 +118,15 @@ impl SharedBankBindings {
             return Ok(());
         };
         crate::animation::validate_reference(motion)?;
+        // First track wins duplicate names and IDs, as in a sequential scan.
+        let mut names = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        for track in tracks {
+            if let Some(name) = &track.source {
+                names.entry(name).or_insert(track);
+            }
+            ids.entry(track.id).or_insert(track);
+        }
         for actor in actors {
             let model = models.key(usize::try_from(actor.resource)?)?;
             for (part_index, target) in actor.parts.iter_mut().enumerate() {
@@ -132,40 +140,23 @@ impl SharedBankBindings {
                 }) {
                     continue;
                 }
-                let by_name =
-                    tracks
-                        .iter()
-                        .filter_map(|track| track.source.as_ref())
-                        .any(|source| {
-                            rig.iter()
-                                .any(|joint| joint.source.as_ref() == Some(source))
-                        });
-                let selected = rig
+                let by_name = rig
                     .iter()
-                    .map(|joint| {
-                        tracks.iter().find(|track| {
-                            if by_name {
-                                track.source.is_some() && track.source == joint.source
-                            } else {
-                                track.id == joint.id
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let joints = rig
-                    .iter()
-                    .zip(&selected)
-                    .map(|(joint, track)| {
-                        (joint.name.clone(), track.map(|track| track.name.clone()))
-                    })
-                    .collect::<BTreeMap<_, _>>()
-                    .into();
-                let animated = rig
-                    .iter()
-                    .zip(&selected)
-                    .filter(|(_, track)| track.is_some_and(|track| track.animated))
-                    .map(|(joint, _)| joint.name.as_str())
-                    .collect::<BTreeSet<_>>();
+                    .filter_map(|j| j.source.as_ref())
+                    .any(|name| names.contains_key(name));
+                let mut animated = BTreeSet::new();
+                let mut joints = BTreeMap::new();
+                for joint in rig {
+                    let track = if by_name {
+                        joint.source.as_ref().and_then(|name| names.get(name))
+                    } else {
+                        ids.get(&joint.id)
+                    };
+                    if track.is_some_and(|t| t.animated) {
+                        animated.insert(joint.name.as_str());
+                    }
+                    joints.insert(joint.name.clone(), track.map(|t| t.name.clone()));
+                }
                 let pose_chains = target
                     .secondary_motion
                     .chains
@@ -180,19 +171,13 @@ impl SharedBankBindings {
                     .collect();
                 let clip = SceneClip {
                     motion: motion.to_owned(),
-                    joints,
-                    resource_slot: 12,
+                    joints: joints.into(),
+                    resource_slot: default_slot(),
                     pose_chains,
                     animation_resource: Some(resource),
                     duration_seconds: 0.,
                 };
-                if let Some(previous) = target.clips.iter_mut().find(|clip| {
-                    clip.animation_resource == Some(resource) && clip.resource_slot == 12
-                }) {
-                    *previous = clip;
-                } else {
-                    target.clips.push(clip);
-                }
+                target.assign_clip(clip, |_| false);
             }
         }
         Ok(())

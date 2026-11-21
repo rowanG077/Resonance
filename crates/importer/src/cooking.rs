@@ -1,16 +1,11 @@
 //! Native meals and ingredient lists directly into named, editable recipes.
-use crate::{authoring, output};
-use crate::{menu_art::Atlas, pe, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::menu_art::Atlas;
+use crate::prelude::*;
 use resonance_content::{
     cooking::{self, Cook, Group, Icon, Ingredient, Preferences, Recipe, Selection},
     items,
     menu::Sprite,
     menu_data::MealEffect,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::RecipeId;
 
@@ -23,7 +18,7 @@ const LIKES: u32 = 0x8c6d0c;
 const DISLIKES: u32 = 0x8c6d30;
 const LABELS: u32 = 0x8cb850;
 
-fn item_list(image: &pe::Image, address: u32) -> Result<Vec<items::Key>> {
+fn item_list(image: &PeImage, address: u32) -> Result<Vec<items::Key>> {
     // These three authored empty preferences live in the PE's zero-filled tail.
     if [0x1c30d5c, 0x1c30dd0, 0x1c30dd4].contains(&address) {
         ensure!(
@@ -35,24 +30,22 @@ fn item_list(image: &pe::Image, address: u32) -> Result<Vec<items::Key>> {
     ensure!(address != 0, "null cooking item list");
     let count = (image.half(address)? as i16).max(0) as usize;
     image
-        .slice(address + 2, count * 2)?
-        .as_chunks::<2>()
-        .0
+        .rows::<2>(address + 2, count)?
         .iter()
         .map(|row| crate::items::source_key(u32::from(u16::from_le_bytes(*row))))
         .collect()
 }
 
 fn ingredients(bytes: &[u8]) -> Result<Vec<u16>> {
-    let count = usize::from(pe::half(bytes, 0)?);
-    Ok(bytes
-        .get(2..2 + count * 2)
-        .context("recipe ingredient count exceeds fixed slots")?
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|row| u16::from_le_bytes(*row))
-        .collect())
+    let count = usize::from(half(bytes, 0)?);
+    Ok(
+        lookup!(bytes[2..2 + count * 2] => "recipe ingredient count exceeds fixed slots")?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|row| u16::from_le_bytes(*row))
+            .collect(),
+    )
 }
 
 // Find the shortest ordered list covering all three mastery grades. A repeated
@@ -101,12 +94,9 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
     let effects = menu.directory(EFFECTS)?;
     let mut source_icons = Vec::new();
     for i in 0..7 {
-        let instruction = image.slice(0x4f60ab + i * 8, 8)?;
-        ensure!(
-            instruction[..4] == [0xc7, 0x44, 0x24, 0x64 + i as u8 * 4],
-            "unknown cooking icons"
-        );
-        source_icons.extend_from_slice(&instruction[4..]);
+        instruction!(image, 0x4f60ab + i * 8, "unknown cooking icons";
+            [0xc7, 0x44, 0x24, 0x64 + i as u8 * 4] => icons: u32);
+        source_icons.extend(icons.to_le_bytes());
     }
     source_icons.extend_from_slice(image.slice(0x4f60ea, 4)?);
     let group_names: [&str; 32] =
@@ -128,7 +118,7 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
                 used_groups.insert(group);
                 (None, Some(group_key(group)?))
             }
-            _ => anyhow::bail!("unsupported cooking ingredient {id}"),
+            _ => bail!("unsupported cooking ingredient {id}"),
         };
         Ok(Ingredient::Selection(Selection {
             item,
@@ -138,15 +128,12 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
         }))
     };
 
-    let rows = image.slice(RECIPES, RECIPE_COUNT * 700)?;
+    let rows = image.rows::<700>(RECIPES, RECIPE_COUNT)?;
     let mut recipes = BTreeMap::new();
-    for (id, row) in rows.as_chunks::<700>().0.iter().enumerate() {
-        let required = ingredients(&row[8..16])?
-            .into_iter()
-            .map(|value| ingredient(value, 0, 8))
-            .collect::<Result<_>>()?;
+    for (id, row) in rows.iter().enumerate() {
+        let required = read_table(ingredients(&row[8..16])?, |value| ingredient(value, 0, 8))?;
         // Effects are fixed per recipe, recovery and ingredients depend on the cook and mastery.
-        let mask = pe::word(row, 20)?;
+        let mask = word(row, 20)?;
         ensure!(
             mask & !0xfff == 0,
             "unsupported cooking effect bits {mask:#x}"
@@ -157,10 +144,10 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             let mut lists = [Vec::new(), Vec::new(), Vec::new()];
             for (index, grade) in cook[4..].as_chunks::<24>().0.iter().enumerate() {
                 ensure!(
-                    pe::word(grade, 0)? == mask,
+                    word(grade, 0)? == mask,
                     "recipe has differing effects between cooks or mastery grades"
                 );
-                recovery[index] = (pe::half(grade, 4)? as i16).try_into()?;
+                recovery[index] = (half(grade, 4)? as i16).try_into()?;
                 lists[index] = ingredients(&grade[6..])?;
                 lists[index].retain(|&id| id != 0);
             }
@@ -186,7 +173,7 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             cooks.insert(
                 crate::characters::source_key(member as u32 + 1)?,
                 Cook {
-                    stars: pe::half(cook, 0)?.try_into()?,
+                    stars: half(cook, 0)?.try_into()?,
                     recovery,
                     extras,
                 },
@@ -196,8 +183,8 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             icon: Some(atlas.icon(Sprite::Recipes, id)?),
             order: id as i32,
             text: serde_json::json!({
-                "name": menu.caption(recipe_text, pe::word(row, 0)?)?,
-                "description": menu.caption(recipe_text, pe::word(row, 4)?)?,
+                "name": menu.caption(recipe_text, word(row, 0)?)?,
+                "description": menu.caption(recipe_text, word(row, 4)?)?,
             }),
             effects: MealEffect::ALL
                 .into_iter()
@@ -207,10 +194,7 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             required,
             cooks,
         };
-        ensure!(
-            recipes.insert(source_key(id as u32)?, recipe).is_none(),
-            "duplicate recipe name"
-        );
+        declare!(recipes, source_key(id as u32)? => recipe, "duplicate recipe name");
     }
 
     let mut groups = BTreeMap::new();
@@ -237,33 +221,25 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
     }
     let configuration = cooking::Configuration {
         preferences,
-        bonus_skill: Some(crate::ex_skills::source_key(u32::from(pe::half(
+        bonus_skill: Some(crate::ex_skills::source_key(u32::from(half(
             image.slice(0x48e1ae, 2)?,
             0,
         )?))?),
         affinity_owner: Some(crate::characters::source_key(1)?),
-        labels: serde_json::json!({
-            "cook": menu.caption(labels, 1)?,
-            "required": menu.caption(labels, 2)?,
-            "additional": menu.caption(labels, 3)?,
-            "success": menu.caption(labels, 5)?,
-            "failure": menu.caption(labels, 6)?,
-            "no_effect": menu.caption(labels, 7)?,
-            "missing": menu.caption(labels, 9)?,
-            "full": menu.caption(labels, 10)?,
-            "unknown": menu.caption(labels, 11)?,
-            "result_join": menu.caption(labels, 12)?,
-            "locked": menu.caption(labels, 4)?,
-        }),
-        effect_names: MealEffect::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(id, effect)| Ok((effect, menu.caption(effects, id as u32)?.into())))
-            .collect::<Result<_>>()?,
+        labels: serde_json::to_value(captions! {
+            |i| menu.caption(labels, i);
+            1 => [cook, required, additional],
+            5 => [success, failure, no_effect],
+            9 => [missing, full, unknown, result_join],
+            4 => [locked],
+        }?)?,
+        effect_names: read_table(MealEffect::ALL.into_iter().enumerate(), |(id, effect)| {
+            Ok((effect, menu.caption(effects, id as u32)?.into()))
+        })?,
     };
     let bindings = authoring::native_bindings::<Recipe, RecipeId>()?;
     output::family(library, recipes)?;
     output::family(library, groups)?;
-    output::json(&library.join("bindings/recipes.jsonc"), &bindings)?;
-    output::json(&library.join(cooking::PATH), &configuration)
+    library.save("bindings/recipes.jsonc", &bindings)?;
+    library.save(cooking::PATH, &configuration)
 }

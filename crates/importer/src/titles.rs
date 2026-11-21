@@ -1,17 +1,10 @@
 //! Native title growth, localized captions and costume/award bindings.
-use crate::output;
-use crate::{pe, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::{
     characters::{self, CharacterBound},
     costumes,
     menu_data::EquipmentRequirement,
-    resources::NativeBindings,
     titles::{self, Award, Condition, Entry, Slot, Statistic},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::{PartyCharacterId, TitleId};
 
@@ -49,7 +42,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
     let menu = source.menu()?;
     let image = menu.image;
     let starts = image.slice(0x8d849c, 9 * 2)?;
-    let rows = image.slice(0x8dee50, 177 * 16)?;
+    let rows = image.rows::<16>(0x8dee50, 177)?;
     let english = menu.word(0x8b8800 + 4)?;
     let localized = menu.directory(0x8b8800)?;
     let caption = |directory, index| -> Result<Option<String>> {
@@ -65,15 +58,15 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
     let mut bindings = BTreeMap::new();
     let mut entries = TitleRows::new();
     let mut keys = BTreeSet::new();
-    ensure!(pe::half(starts, 0)? == 0, "missing first Steam title");
+    ensure!(half(starts, 0)? == 0, "missing first Steam title");
     for role in PartyCharacterId::ALL {
         let character = role.raw();
         let member = crate::characters::source_key(u32::from(character))?;
-        let start = pe::half(starts, usize::from(character - 1) * 2)? as usize;
+        let start = half(starts, usize::from(character - 1) * 2)? as usize;
         let end = if character == 9 {
             177
         } else {
-            pe::half(starts, usize::from(character) * 2)? as usize
+            half(starts, usize::from(character) * 2)? as usize
         };
         ensure!(start < end && end <= 177, "invalid native title range");
         let known: BTreeSet<_> = TitleId::ALL
@@ -96,10 +89,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
                 field: Some(crate::character_models::source_key(character, variant)?),
                 world: None,
             };
-            ensure!(
-                costumes.insert(key.clone(), costume).is_none(),
-                "duplicate costume identity for character {character}, selector {variant}"
-            );
+            declare!(costumes, key.clone() => costume,
+                "duplicate costume identity for character {character}, selector {variant}");
             variants.push((u32::from(variant), key));
         }
         let variants = NativeBindings::new(variants)?;
@@ -110,11 +101,11 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
         );
         let owner = role.resource_name().context("unnamed party member")?;
         let mut names = BTreeMap::new();
-        for (index, row) in rows[start * 16..end * 16].chunks_exact(16).enumerate() {
+        for (index, row) in rows[start..end].iter().enumerate() {
             let id = index as u32 + 1;
             // English names keep keys stable across translations. Steam inserts
             // outfit titles into the middle of the local selector table.
-            let label_index = pe::word(row, 0)?;
+            let label_index = word(row, 0)?;
             let name = match caption(english, label_index)? {
                 Some(label) => {
                     let slug = label
@@ -148,7 +139,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
                 .map(|(stat, &amount)| (stat, f64::from(amount) / stat.scale()))
                 .collect();
             let label = caption(localized, label_index)?;
-            let description = caption(localized, pe::word(row, 4)?)?;
+            let description = caption(localized, word(row, 4)?)?;
             let text = label
                 .map(|name| {
                     serde_json::json!({
@@ -181,16 +172,15 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
     awards(image, &mut entries)?;
     output::family(library, costumes)?;
     output::family(library, entries.into_values())?;
-    output::json(&library.join(costumes::Entry::BINDINGS), &costume_bindings)?;
-    output::json(&library.join(Entry::BINDINGS), &bindings)?;
+    library.save(costumes::Entry::BINDINGS, &costume_bindings)?;
+    library.save(Entry::BINDINGS, &bindings)?;
     Ok(bindings)
 }
 
-fn costumes(image: &pe::Image) -> Result<BTreeMap<(u8, u32), u8>> {
+fn costumes(image: &PeImage) -> Result<BTreeMap<(u8, u32), u8>> {
     let immediate = |at| -> Result<i16> {
-        let bytes = image.slice(at, 5)?;
-        ensure!(bytes[0] == 0xba, "unknown costume title immediate");
-        Ok(i16::try_from(pe::word(bytes, 1)?)?)
+        instruction!(image, at, "unknown costume title immediate"; [0xba] => title: u32);
+        Ok(i16::try_from(title)?)
     };
     let mut titles = [
         [immediate(0x528366)?; 9],
@@ -231,10 +221,10 @@ fn costumes(image: &pe::Image) -> Result<BTreeMap<(u8, u32), u8>> {
     Ok(result)
 }
 
-fn call(image: &pe::Image, address: u32, target: u32) -> Result<()> {
+fn call(image: &PeImage, address: u32, target: u32) -> Result<()> {
     let bytes = image.slice(address, 5)?;
     ensure!(
-        bytes[0] == 0xe8 && address.wrapping_add(5).wrapping_add(pe::word(bytes, 1)?) == target,
+        bytes[0] == 0xe8 && address.wrapping_add(5).wrapping_add(word(bytes, 1)?) == target,
         "Steam title award call changed at {address:#x}"
     );
     Ok(())
@@ -245,15 +235,15 @@ const LIVE: i32 = 20;
 
 /// Title arguments pack a zero-based character byte and one-based title byte.
 fn title<'a>(
-    image: &pe::Image,
+    image: &PeImage,
     address: u32,
     rows: &'a mut TitleRows,
 ) -> Result<(u8, &'a mut Entry, u32)> {
     let bytes = image.slice(address, 5)?;
     let (packed, size) = match bytes[0] {
         0x6a => (u32::from(bytes[1]), 2),
-        0x68 => (pe::word(bytes, 1)?, 5),
-        _ => anyhow::bail!("Steam title argument changed at {address:#x}"),
+        0x68 => (word(bytes, 1)?, 5),
+        _ => bail!("Steam title argument changed at {address:#x}"),
     };
     ensure!(
         packed >> 8 < 9 && (1..32).contains(&(packed & 255)),
@@ -269,7 +259,7 @@ fn title<'a>(
 /// Steam keeps one pending award per party slot. Five encounter checks can
 /// replace it. Otherwise entry checks precede live events, then results and levels.
 fn battle_awards(
-    image: &pe::Image,
+    image: &PeImage,
     rows: &mut TitleRows,
     formations: &NativeBindings<resonance_content::battle_rules::Formation>,
 ) -> Result<()> {
@@ -278,10 +268,9 @@ fn battle_awards(
     let count = |at| -> Result<u16> { Ok(image.word(at)?.try_into()?) };
     let party = |at: u32| -> Result<titles::BattleCheck> {
         call(image, at, 0x462b20)?;
-        let characters = [1, 3, 7, 9]
-            .into_iter()
-            .map(|offset| crate::characters::source_key(byte(at - offset)?.into()))
-            .collect::<Result<_>>()?;
+        let characters = read_table([1, 3, 7, 9], |offset| {
+            crate::characters::source_key(byte(at - offset)?.into())
+        })?;
         Ok(PartyComposition {
             characters,
             minimum: byte(at - 5)?,
@@ -355,7 +344,7 @@ fn battle_awards(
             maximum if at == 0x484411 => LevelDifferenceAtMost {
                 maximum: maximum as i8,
             },
-            _ => anyhow::bail!("unknown Steam challenge flag at {at:#x}"),
+            _ => bail!("unknown Steam challenge flag at {at:#x}"),
         };
         add(at, index as i32, Some(operand), check)?;
     }
@@ -447,24 +436,21 @@ fn battle_awards(
     Ok(())
 }
 
-fn awards(image: &pe::Image, rows: &mut TitleRows) -> Result<()> {
+fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
     for (order, address) in [0x464665, 0x46467e, 0x464697, 0x4646b0]
         .into_iter()
         .enumerate()
     {
-        let bytes = image.slice(address, 13)?;
-        ensure!(
-            bytes[..6] == [0x83, 0xbb, 0xb4, 2, 0, 0]
-                && bytes[7..] == [0x7c, 0x10, 0x6a, 0, 0x6a, 0],
-            "Steam combo title condition changed"
-        );
+        instruction!(image, address, "Steam combo title condition changed";
+            [0x83, 0xbb, 0xb4, 2, 0, 0] => minimum: u8;
+            [0x7c, 0x10, 0x6a, 0, 0x6a, 0]);
         let (character, entry, size) = title(image, address + 13, rows)?;
         ensure!(
-            image.slice(address + 13 + size, 2)? == [0xb2, character],
+            image.matches(address + 13 + size, &[0xb2, character])?,
             "Steam combo title recipient changed"
         );
         call(image, address + 15 + size, 0x462920)?;
-        let minimum = u16::from(bytes[6]);
+        let minimum = u16::from(minimum);
         entry.battle_priority = Some(LIVE);
         entry.awards.insert(
             format!("combo-{minimum}"),
@@ -476,23 +462,18 @@ fn awards(image: &pe::Image, rows: &mut TitleRows) -> Result<()> {
     }
     let mut address = 0x48475c;
     for order in 0..22 {
-        let bytes = image.slice(address, 16)?;
-        ensure!(
-            bytes[0] == 0x6a
-                && bytes[2] == 0xb2
-                && bytes[9..15] == [0x83, 0xc4, 4, 0x85, 0xc0, 0x74],
-            "Steam level title condition changed"
-        );
+        instruction!(image, address, "Steam level title condition changed";
+            [0x6a] => recipient: u8, [0xb2] => minimum: u8,
+            [] => _: u8, [] => _: u32, [0x83, 0xc4, 4, 0x85, 0xc0, 0x74] => jump: u8);
         call(image, address + 4, 0x484a00)?;
         let (character, entry, size) = title(image, address + 16, rows)?;
         ensure!(
-            character == bytes[1]
-                && image.slice(address + 16 + size, 2)? == [0x6a, character]
-                && u32::from(bytes[15]) == size + 10,
+            character == recipient
+                && image.matches(address + 16 + size, &[0x6a, character])?
+                && u32::from(jump) == size + 10,
             "Steam level title recipient changed"
         );
         call(image, address + 18 + size, 0x4629f0)?;
-        let minimum = bytes[3];
         entry.battle_priority = Some(60);
         entry.awards.insert(
             format!("level-{minimum}"),
@@ -504,13 +485,12 @@ fn awards(image: &pe::Image, rows: &mut TitleRows) -> Result<()> {
         address += size + 26;
     }
     ensure!(
-        address == 0x4849fd && image.slice(address, 1)? == [0xc3],
+        address == 0x4849fd && image.matches(address, &[0xc3])?,
         "Steam level title bounds changed"
     );
     let item = |address, opcode| {
-        let bytes = image.slice(address, 5)?;
-        ensure!(bytes[0] == opcode, "Steam equipment title item changed");
-        crate::items::source_key(u16::try_from(pe::word(bytes, 1)?)?.into())
+        instruction!(image, address, "Steam equipment title item changed"; [opcode] => item: u32);
+        crate::items::source_key(u16::try_from(item)?.into())
     };
     call(image, 0x4846f6, 0x461cd0)?; // Select the preferred party leader.
     let (_, entry, size) = title(image, 0x48474d, rows)?;

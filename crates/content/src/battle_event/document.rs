@@ -51,8 +51,7 @@ pub struct Actor {
     pub appearance: Option<crate::AppearanceTextures>,
 }
 
-#[symphonia_script::asset(omit_none)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict, omit_none)]
 pub enum ActorSource {
     Party {
         path: crate::battle_model::document::PartyKey,
@@ -117,7 +116,7 @@ pub fn capture(
     let mut party_actors = BTreeMap::new();
     for (resource, path) in definition.actors {
         ensure!(!cancelled(), "battle event preparation cancelled");
-        let actor = snapshot.document::<Actor>(&path)?.clone();
+        let actor = snapshot.capture_document::<Actor>(&path)?;
         if let Some(character) = &actor.character {
             party_actors.insert(i32::try_from(resource)?, character.clone());
         }
@@ -127,47 +126,29 @@ pub fn capture(
                 party.take_model_parts()?
             }
             ActorSource::Model { path, body_parts } => {
-                let parts: Vec<_> = snapshot
-                    .capture_resource(path)?
-                    .parts
-                    .into_iter()
-                    .map(|part| part.scene)
-                    .collect();
+                let mut parts = snapshot.capture_resource(path)?.parts;
                 let count = body_parts.unwrap_or(parts.len());
                 ensure!(
                     count > 0 && count <= parts.len(),
                     "invalid event body part count in {path}"
                 );
-                parts.into_iter().take(count).collect()
+                parts.truncate(count);
+                parts.into_iter().map(|part| part.scene).collect()
             }
         };
         ensure!(!parts.is_empty(), "invalid event actor in {path}");
-        for (index, part) in parts.iter_mut().enumerate() {
-            let original = std::mem::take(&mut part.clips);
-            part.clips = match &actor.source {
-                ActorSource::Party { .. } => {
-                    let mut clips = actor.clips.clone();
-                    clips.extend(original);
-                    clips
-                }
-                ActorSource::Model { .. } => {
-                    let mut clips = original;
-                    clips.extend(actor.clips.clone());
-                    clips
-                }
-            };
-            if index == 0
-                && let Some(appearance) = &actor.appearance
-            {
-                part.appearance = Some(appearance.clone());
+        let mut loader =
+            crate::battle_model::document::ModelLoader::new(snapshot, diagnostics, cancelled);
+        if let Some(appearance) = actor.appearance {
+            parts[0].appearance = Some(appearance);
+        }
+        for part in &mut parts {
+            if matches!(actor.source, ActorSource::Party { .. }) {
+                part.clips.splice(..0, actor.clips.iter().cloned());
+            } else {
+                part.clips.extend_from_slice(&actor.clips);
             }
-            crate::battle_model::document::capture_scene(
-                snapshot,
-                &path,
-                part,
-                diagnostics,
-                cancelled,
-            )?;
+            loader.scene(&path, part)?;
         }
         let skeleton = Skeleton::from_glb(&snapshot.read(&parts[0].mesh, ASSET_LIMIT)?)?;
         actors.insert(resource, Model { skeleton, parts });

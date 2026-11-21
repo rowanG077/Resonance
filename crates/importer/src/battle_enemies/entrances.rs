@@ -5,16 +5,16 @@ use symphonia_constants::BattleCue;
 
 // The native battle-entry camera dispatch. AI policy selectors with a null
 // entry use the ordinary encounter opening rather than custom choreography.
-pub(super) fn callback(image: &pe::Image, selector: u8) -> Result<u32> {
-    let table = pe::word(image.slice(0x45cdf3, 7)?, 3)?;
-    pe::word(image.slice(table, 28 * 4)?, usize::from(selector) * 4)
+pub(super) fn callback(image: &PeImage, selector: u8) -> Result<u32> {
+    let table = word(image.slice(0x45cdf3, 7)?, 3)?;
+    word(image.slice(table, 28 * 4)?, usize::from(selector) * 4)
 }
 
 // Gnome's opening cues are indexed by ticks since the first cue.
-fn gnome_ticks(image: &pe::Image) -> Result<[u32; 5]> {
+fn gnome_ticks(image: &PeImage) -> Result<[u32; 5]> {
     let first = u32::from(image.byte(0x402cd9)?.wrapping_neg());
-    let last = pe::word(image.slice(0x402cdb, 5)?, 1)?;
-    let table = pe::word(image.slice(0x402ce6, 7)?, 3)?;
+    let last = word(image.slice(0x402cdb, 5)?, 1)?;
+    let table = word(image.slice(0x402ce6, 7)?, 3)?;
     let cases = image.slice(table, last as usize + 1)?;
     let mut ticks = [0; 5];
     for (case, tick) in ticks.iter_mut().enumerate() {
@@ -29,25 +29,25 @@ fn gnome_ticks(image: &pe::Image) -> Result<[u32; 5]> {
 
 fn launches(package: &[u8], metadata: &[u8]) -> Result<Vec<(u16, f32)>> {
     let commands = section(package, 14)?;
-    let mut cursor = usize::from(pe::half(metadata, 0xf6)?) * 2;
+    let mut cursor = usize::from(half(metadata, 0xf6)?) * 2;
     let mut launches = Vec::new();
     loop {
-        let tick = pe::half(commands, cursor)?;
+        let tick = half(commands, cursor)?;
         if tick == u16::MAX {
             return Ok(launches);
         }
         ensure!(
-            pe::half(commands, cursor + 2)? == 1,
+            half(commands, cursor + 2)? == 1,
             "unsupported Steam entrance launch command"
         );
-        let velocity = pe::half(commands, cursor + 4)? as i16;
+        let velocity = half(commands, cursor + 4)? as i16;
         launches.push((tick, f32::from(velocity) / 10.));
         cursor += 6;
     }
 }
 
 pub(super) fn read(
-    image: &pe::Image,
+    image: &PeImage,
     callback: u32,
     package: &[u8],
     metadata: &[u8],
@@ -58,7 +58,7 @@ pub(super) fn read(
         return Ok(None);
     }
     let voice = || -> Result<TimedVoice> {
-        let id = pe::word(metadata, 0xfc)?;
+        let id = word(metadata, 0xfc)?;
         Ok(TimedVoice {
             sound: battle_voices::sound(id)?,
             ticks: durations.ticks(id)?,
@@ -92,14 +92,31 @@ pub(super) fn read(
             "yaw":yaw,"yaw_step":0.,"elevation":elevation,"elevation_step":0.,"minimum_elevation":elevation
         })
     };
+    // Celsius and Gnome share a camera arc, with separate elevation limits.
+    let summon = |elevation, limit| -> Result<_> {
+        let mut cam = camera(
+            double(0x8830d0)?,
+            single(0x7d9220)?,
+            double(0x882a68)?,
+            double(elevation)?,
+        );
+        let step = double(0x882b40)?;
+        cam["yaw_step"] = json!(step);
+        cam["elevation_step"] = json!(-step);
+        cam["minimum_elevation"] = json!(single(limit)?);
+        Ok(cam)
+    };
     let mut entrance =
         json!({"ticks":0,"gravity":0.,"flash":null,"launches":[],"cues":[],"camera":null});
+    if matches!(callback, 0x4016f0 | 0x402900 | 0x402fb0) {
+        entrance["show_party"] = json!(true);
+        entrance["show_hud"] = json!(true);
+        entrance["hide_combat_indicators"] = json!(callback != 0x4016f0);
+    }
     match callback {
         // Sword Dancer
         0x4016f0 => {
             entrance["ticks"] = json!(image.word(0x401811)?);
-            entrance["show_party"] = json!(true);
-            entrance["show_hud"] = json!(true);
             entrance["cues"] = json!([
                 [2,{"animation_rate":0.0}], [63,{"animation_rate":0.5}],
                 [image.word(0x401634)?,{"feedback":{"duration":image.word(0x401642)?,"limit":byte(0x401653)?,"alpha":byte(0x40165a)?}}]
@@ -118,9 +135,6 @@ pub(super) fn read(
             let reveal = image.word(0x4026d4)?;
             let feedback = image.word(0x402720)?;
             entrance["ticks"] = json!(image.word(0x402a10)?);
-            entrance["show_party"] = json!(true);
-            entrance["show_hud"] = json!(true);
-            entrance["hide_combat_indicators"] = json!(true);
             entrance["reveal_at"] = json!(reveal);
             entrance["flash"] = json!({"tick":flash,"color":[255,255,255],"step":byte(0x402708)?,"hold":byte(0x4026ff)?});
             entrance["cues"] = json!([
@@ -131,25 +145,13 @@ pub(super) fn read(
                 [reveal,{"vertical":single(0x883fc4)?}],[image.word(0x40286f)?,{"voice":{"stream":BattleStream::CelsiusOpening.raw()}}],
                 [image.word(0x402876)?,pose(0x402899, 0x883068)?]
             ]);
-            let mut cam = camera(
-                double(0x8830d0)?,
-                single(0x7d9220)?,
-                double(0x882a68)?,
-                double(0x8830e0)?,
-            );
-            cam["yaw_step"] = json!(double(0x882b40)?);
-            cam["elevation_step"] = json!(-double(0x882b40)?);
-            cam["minimum_elevation"] = json!(single(0x8830dc)?);
-            entrance["camera"] = cam;
+            entrance["camera"] = summon(0x8830e0, 0x8830dc)?;
         }
         // Gnome
         0x402fb0 => {
             let [effect, land, speak, taunt, idle] = gnome_ticks(image)?;
             entrance["ticks"] = json!(image.word(0x4030b8)?);
             entrance["gravity"] = json!(-1.);
-            entrance["show_party"] = json!(true);
-            entrance["show_hud"] = json!(true);
-            entrance["hide_combat_indicators"] = json!(true);
             entrance["launches"] = json!(launches(package, metadata)?);
             entrance["cues"] = json!([
                 [1,{"height":single(0x882e64)?}],[1,pose(0x402c80, 0x72f3b8)?],
@@ -162,16 +164,7 @@ pub(super) fn read(
                 [taunt,{"expression":0}],
                 [idle,{"pose":{"clip":"idle","rate":single(0x72f3b8)?,"repeat":true,"blend":byte(0x402eb7)?}}]
             ]);
-            let mut cam = camera(
-                double(0x8830d0)?,
-                single(0x7d9220)?,
-                double(0x882a68)?,
-                double(0x8829a8)?,
-            );
-            cam["yaw_step"] = json!(double(0x882b40)?);
-            cam["elevation_step"] = json!(-double(0x882b40)?);
-            cam["minimum_elevation"] = json!(single(0x8830d8)?);
-            entrance["camera"] = cam;
+            entrance["camera"] = summon(0x8829a8, 0x8830d8)?;
         }
         // Final Mithos
         0x4065a0 => {

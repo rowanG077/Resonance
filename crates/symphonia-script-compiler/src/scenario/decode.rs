@@ -3,7 +3,7 @@ use super::provenance::Origin;
 use super::{
     Context, Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, domains, error, literal_width,
 };
-use crate::Diagnostic;
+use crate::Checked;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -56,14 +56,49 @@ pub struct IdentityUse {
     pub partial_mask: bool,
 }
 
+type Annotation<'a> = (&'a str, i32, Spelling);
+
+fn identity(
+    pc: u32,
+    native: &str,
+    parameter: &str,
+    (domain, value, spelling): Annotation,
+) -> IdentityUse {
+    IdentityUse {
+        pc,
+        native: if spelling == Spelling::IndexedBase {
+            format!("indexed::{native}")
+        } else {
+            native.into()
+        },
+        parameter: parameter.into(),
+        domain: domain.into(),
+        value,
+        symbolic: spelling != Spelling::Numeric,
+        partial_mask: spelling == Spelling::PartialMask,
+    }
+}
+fn known(domain: &str, value: i32, named: bool) -> Annotation<'_> {
+    (
+        domain,
+        value,
+        if named {
+            Spelling::Symbolic
+        } else {
+            Spelling::Numeric
+        },
+    )
+}
+
 struct Rendering<'a> {
     analysis: &'a scenario::Analysis,
     labels: &'a BTreeMap<usize, String>,
     definitions: &'a Definitions,
     imports: BTreeSet<String>,
     identities: Vec<IdentityUse>,
-    constant_domains: BTreeMap<u32, ConstantDomain<'a>>,
-    globals: Globals,
+    constant_domains: BTreeMap<u32, (&'a str, bool)>,
+    roles: BTreeMap<u32, &'static str>,
+    snapshots: BTreeMap<u32, Origin>,
     reset_slots: BTreeMap<u32, super::bank_reset::Slot>,
     message_count: usize,
     operand_profiles: super::operand_profiles::OperandProfiles,
@@ -78,7 +113,7 @@ impl<'a> Rendering<'a> {
         definitions: &'a Definitions,
         context: Context,
         operand_profiles: super::operand_profiles::OperandProfiles,
-    ) -> Result<Self, Diagnostic> {
+    ) -> Checked<Self> {
         let profiled = || {
             operand_profiles
                 .pcs()
@@ -94,53 +129,58 @@ impl<'a> Rendering<'a> {
             &definitions.global_domains,
             &roles,
         );
-        let globals = Globals { roles, snapshots };
-        let mut constant_domains = BTreeMap::new();
-        let mut identities = global_constants(
+        let mut rendering = Self {
             analysis,
             labels,
-            &globals,
             definitions,
             context,
-            &mut constant_domains,
-        );
-        for i in profiled() {
-            if let Some(literal) = analysis.instructions.get(&i.end_pc())
-                && let Some(calculate) = analysis.instructions.get(&literal.end_pc())
-                && !labels.contains_key(&literal.offset)
-                && !labels.contains_key(&calculate.offset)
-                && let Some(domain) =
-                    operand_profiles.flag_constant_domain(i, literal, calculate, definitions)
-            {
-                constant_domains.insert(
-                    literal.pc,
-                    ConstantDomain {
-                        name: domain,
-                        bound_before: false,
-                    },
-                );
-                identities.push(IdentityUse {
-                    pc: i.pc,
-                    native: "memory::flag_constant32".into(),
-                    parameter: format!("{:#x}/0x10", i.operand),
-                    domain: domain.into(),
-                    value: literal.operand,
-                    symbolic: true,
-                    partial_mask: false,
-                });
+            roles,
+            snapshots,
+            operand_profiles,
+            imports: BTreeSet::new(),
+            identities: Vec::new(),
+            constant_domains: BTreeMap::new(),
+            reset_slots: super::bank_reset::analyze(analysis, labels, definitions),
+            message_count: 0,
+        };
+        // Keep audit order stable: comparison proofs, profile-specific roles, then copies.
+        for load in analysis.instructions.values() {
+            if let Some(usage) = rendering.global_constant(load) {
+                rendering.identities.push(usage);
             }
-            if let Some(&domain) = globals.roles.get(&i.pc) {
+        }
+        let profiles = &rendering.operand_profiles;
+        for i in profiles
+            .pcs()
+            .filter_map(|pc| analysis.instructions.get(pc))
+        {
+            if let Some((literal, calculate)) = rendering.following_pair(i)
+                && let Some(domain) =
+                    profiles.flag_constant_domain(i, literal, calculate, definitions)
+            {
+                rendering
+                    .constant_domains
+                    .insert(literal.pc, (domain, false));
+                let parameter = format!("{:#x}/0x10", i.operand);
+                let proof = known(domain, literal.operand, true);
+                rendering.identities.push(identity(
+                    i.pc,
+                    "memory::flag_constant32",
+                    &parameter,
+                    proof,
+                ));
+            }
+            if let Some(&domain) = rendering.roles.get(&i.pc) {
                 let value = scenario::global_index(i.operand).expect("profiled global address");
                 if definitions.name(domain, value).is_some() {
-                    identities.push(IdentityUse {
-                        pc: i.pc,
-                        native: "memory::global_alias".into(),
-                        parameter: format!("{:#x}", i.operand),
-                        domain: domain.into(),
-                        value,
-                        symbolic: true,
-                        partial_mask: false,
-                    });
+                    let parameter = format!("{:#x}", i.operand);
+                    let proof = known(domain, value, true);
+                    rendering.identities.push(identity(
+                        i.pc,
+                        "memory::global_alias",
+                        &parameter,
+                        proof,
+                    ));
                 }
             }
         }
@@ -154,59 +194,54 @@ impl<'a> Rendering<'a> {
                 usage.domain
             };
             definitions.require(domain)?;
-            let symbolic = definitions.name(domain, value).is_some();
-            constant_domains.insert(
-                usage.constant_pc,
-                ConstantDomain {
-                    name: domain,
-                    bound_before: false,
-                },
+            let proof = known(domain, value, definitions.name(domain, value).is_some());
+            let pc = usage.constant_pc;
+            rendering.constant_domains.insert(pc, (domain, false));
+            let parameter = format!(
+                "{}.{} via {:#X} at {:#X}",
+                usage.native, usage.parameter, usage.address, usage.use_pc
             );
-            identities.push(IdentityUse {
-                pc: usage.constant_pc,
-                native: "memory::copy".into(),
-                parameter: format!(
-                    "{}.{} via {:#X} at {:#X}",
-                    usage.native, usage.parameter, usage.address, usage.use_pc
-                ),
-                domain: domain.into(),
-                value,
-                symbolic,
-                partial_mask: false,
-            });
+            rendering
+                .identities
+                .push(identity(pc, "memory::copy", &parameter, proof));
         }
-        Ok(Rendering {
-            analysis,
-            labels,
-            definitions,
-            imports: BTreeSet::new(),
-            identities,
-            constant_domains,
-            globals,
-            reset_slots: super::bank_reset::analyze(analysis, labels, definitions),
-            message_count: 0,
-            operand_profiles,
-            context,
-        })
+        Ok(rendering)
+    }
+
+    fn following_pair(&self, i: &Instruction) -> Option<(&'a Instruction, &'a Instruction)> {
+        let literal = self.analysis.instructions.get(&i.end_pc())?;
+        let calc = self.analysis.instructions.get(&literal.end_pc())?;
+        (!self.labels.contains_key(&literal.offset) && !self.labels.contains_key(&calc.offset))
+            .then_some((literal, calc))
     }
 
     /// Push and load must use the same identity annotations in expressions and
     /// in explicit VM instructions at control-flow boundaries.
-    fn operand(&mut self, i: &Instruction) -> Option<Expression> {
-        let definitions = self.definitions;
-        Some(match i.operation().ok()? {
-            Op::Push(_) => literal(
-                i,
-                self.constant_domains.get(&i.pc),
-                definitions,
-                &mut self.imports,
-            ),
-            Op::Load(_, width) => memory(i, width, definitions, &self.globals, &mut self.imports),
-            _ => return None,
-        })
+    fn operand(&mut self, i: &Instruction, op: Op) -> Option<Expression> {
+        match op {
+            Op::Push(n) => {
+                let width = i.encoding.mnemonic.strip_prefix("push.")?;
+                let mut expr = Expression {
+                    text: spell_literal(width, n, n.to_string()),
+                    literal_width: Some(width),
+                    constant: Some(n),
+                    ..Expression::default()
+                };
+                self.name_constant(i.pc, &mut expr);
+                Some(expr)
+            }
+            Op::Load(_, width) => Some(self.memory(i, width)),
+            _ => None,
+        }
     }
 
-    fn check_definitions(&self) -> Result<(), Diagnostic> {
+    fn name_constant(&mut self, pc: u32, expr: &mut Expression) {
+        if let Some(&(domain, bound)) = self.constant_domains.get(&pc) {
+            self.annotate(expr, domain, bound);
+        }
+    }
+
+    fn check_definitions(&self) -> Checked {
         let definitions = self.definitions;
         // An absent definitions file is a configuration error, not evidence that
         // the original identity is unknown. Never silently downgrade it to a number.
@@ -216,7 +251,7 @@ impl<'a> Rendering<'a> {
         for i in self.analysis.instructions.values() {
             if i.encoding.mnemonic == "load.s32" && scenario::global_index(i.operand).is_some() {
                 definitions.require("story::GlobalId")?;
-                if !self.globals.roles.contains_key(&i.pc)
+                if !self.roles.contains_key(&i.pc)
                     && let Some(domain) = definitions.global_domains.get(&i.operand)
                 {
                     definitions.require(domain)?;
@@ -239,14 +274,9 @@ impl<'a> Rendering<'a> {
     }
 }
 
-struct ConstantDomain<'a> {
-    name: &'a str,
-    bound_before: bool,
-}
-
 /// Lift every reachable instruction and preserve the resource's remaining data.
 /// Every result is compiled and compared to the input before being returned.
-pub fn decompile(bytes: &[u8], definitions: &Definitions) -> Result<Decompilation, Diagnostic> {
+pub fn decompile(bytes: &[u8], definitions: &Definitions) -> Checked<Decompilation> {
     decompile_with_context(bytes, definitions, Context::Unspecified)
 }
 
@@ -254,7 +284,7 @@ pub fn decompile_with_context(
     bytes: &[u8],
     definitions: &Definitions,
     context: Context,
-) -> Result<Decompilation, Diagnostic> {
+) -> Checked<Decompilation> {
     decompile_with_profiles(
         bytes,
         definitions,
@@ -270,7 +300,7 @@ pub fn decompile_utf8_with_context(
     bytes: &[u8],
     definitions: &Definitions,
     context: Context,
-) -> Result<Decompilation, Diagnostic> {
+) -> Checked<Decompilation> {
     decompile_with_profiles(
         bytes,
         definitions,
@@ -286,13 +316,25 @@ pub(super) fn decompile_with_profiles(
     context: Context,
     operand_profiles: super::operand_profiles::OperandProfiles,
     encoding: symphonia_script::message::TextEncoding,
-) -> Result<Decompilation, Diagnostic> {
+) -> Checked<Decompilation> {
     let mut analysis = scenario::Analysis::decode(bytes).map_err(|e| error(e.to_string()))?;
     analysis.text_encoding = encoding;
-    let base = analysis.header.code_base();
+    let header = analysis.header;
+    let base = header.code_base();
+    let offset_of = |pc: u32| base + pc as usize * 2;
     let retained = analysis.recover_retained();
     let mut labels = BTreeMap::new();
     let mut tasks = BTreeSet::new();
+    let mut target = |pc, task, name| {
+        let offset = offset_of(pc);
+        labels.entry(offset).or_insert(name);
+        if task {
+            tasks.insert(offset);
+        }
+    };
+    let default = u32::from(header.default_pc);
+    let entry = offset_of(default);
+    target(default, true, "entry".to_owned());
     let mut event_keys = BTreeSet::new();
     for record in analysis.records.iter().filter(|r| r.active()) {
         let kind = match record.kind {
@@ -300,57 +342,33 @@ pub(super) fn decompile_with_profiles(
             1 => "region",
             _ => "spawned",
         };
-        let name = if event_keys.insert((record.kind, record.key)) {
-            format!("{kind}_{}", record.key)
-        } else {
-            format!("{kind}_{}_r{}", record.key, record.index)
-        };
-        labels.entry(base + record.pc as usize * 2).or_insert(name);
-        tasks.insert(base + record.pc as usize * 2);
+        let mut name = format!("{kind}_{}", record.key);
+        if !event_keys.insert((record.kind, record.key)) {
+            write!(name, "_r{}", record.index).unwrap();
+        }
+        target(record.pc, true, name);
     }
-    let entry = base + usize::from(analysis.header.default_pc) * 2;
-    labels.insert(entry, "entry".into());
-    tasks.insert(entry);
     for &pc in &retained {
-        let i = &analysis.instructions[&pc];
         // An unreachable jump after an early return often closes the true
         // arm of an if/else. Splitting it into a task hides the enclosing branch.
-        if i.encoding.mnemonic == "jump" {
-            continue;
-        }
-        if analysis
-            .instructions
-            .range(..pc)
-            .next_back()
-            .is_some_and(|(&previous, before)| {
-                !retained.contains(&previous)
-                    && before.end_pc() == pc
-                    && matches!(before.encoding.mnemonic, "ret" | "end")
-            })
+        if analysis.instructions[&pc].encoding.mnemonic != "jump"
+            && let Some((&previous, before)) = analysis.instructions.range(..pc).next_back()
+            && !retained.contains(&previous)
+            && before.end_pc() == pc
+            && matches!(before.encoding.mnemonic, "ret" | "end")
         {
-            labels
-                .entry(i.offset)
-                .or_insert_with(|| format!("unused_{pc:04X}"));
-            tasks.insert(i.offset);
+            target(pc, true, format!("unused_{pc:04X}"));
         }
     }
     for i in analysis.instructions.values() {
-        if let Some(target) = i.target() {
-            let offset = base + target as usize * 2;
-            labels.entry(offset).or_insert_with(|| {
-                if i.encoding.mnemonic == "call" {
-                    format!("sub_{:04X}", i.operand)
-                } else {
-                    format!("L_{:04X}", i.operand)
-                }
-            });
-            if i.encoding.mnemonic == "call" {
-                tasks.insert(offset);
-            }
+        if let Some(pc) = i.target() {
+            let call = i.encoding.mnemonic == "call";
+            let prefix = if call { "sub" } else { "L" };
+            target(pc, call, format!("{prefix}_{pc:04X}"));
         }
     }
-    let auxiliary = analysis.header.auxiliary_offset();
-    if analysis.header.auxiliary_words != 0 && auxiliary <= bytes.len() {
+    let auxiliary = header.auxiliary_offset();
+    if header.auxiliary_words != 0 && auxiliary <= bytes.len() {
         labels
             .entry(auxiliary)
             .or_insert_with(|| "auxiliary".into());
@@ -362,40 +380,29 @@ pub(super) fn decompile_with_profiles(
         && analysis
             .records
             .iter()
-            .all(|record| labels.contains_key(&(base + record.pc as usize * 2)));
+            .all(|r| labels.contains_key(&offset_of(r.pc)));
     let mut data = super::auxiliary::Data::new();
-    let mut reference = |offset: usize, size: usize, kind: &str, target: usize| {
-        if !analysis.overlaps_code(offset..offset + size)
-            && let Some(label) = labels.get(&target)
-        {
-            data.insert(offset, (size, format!("{kind}({label});")));
-        }
-    };
-    reference(2, 2, "pc", entry);
-    if analysis.header.auxiliary_words != 0 {
-        reference(4, 2, "offset", auxiliary);
-    }
-    for record in &analysis.records {
-        reference(record.offset + 8, 4, "pc32", base + record.pc as usize * 2);
-    }
     let mut scalar = |at, size, text| {
         if !analysis.overlaps_code(at..at + size) {
             data.insert(at, (size, text));
         }
     };
-    scalar(
-        0,
-        2,
-        format!("word({}); // code base", analysis.header.code_base_words),
-    );
-    scalar(
-        6,
-        2,
-        format!(
-            "word({}); // event registry count",
-            analysis.header.registry_count
-        ),
-    );
+    let mut reference = |offset, size, kind: &str, target: usize| {
+        if let Some(label) = labels.get(&target) {
+            scalar(offset, size, format!("{kind}({label});"));
+        }
+    };
+    reference(2, 2, "pc", entry);
+    if header.auxiliary_words != 0 {
+        reference(4, 2, "offset", auxiliary);
+    }
+    for record in &analysis.records {
+        reference(record.offset + 8, 4, "pc32", offset_of(record.pc));
+    }
+    let base_words = header.code_base_words;
+    let count = header.registry_count;
+    scalar(0, 2, format!("word({base_words}); // code base"));
+    scalar(6, 2, format!("word({count}); // event registry count"));
     let mut imports = BTreeSet::new();
     let mut events = String::new();
     if structured_events {
@@ -405,7 +412,7 @@ pub(super) fn decompile_with_profiles(
         }
     }
     for record in &analysis.records {
-        let mut symbol = |domain: &str, value: u32| -> Result<String, Diagnostic> {
+        let mut symbol = |domain: &str, value: u32| -> Checked<String> {
             definitions.require(domain)?;
             Ok(definitions.name(domain, value as i32).map_or_else(
                 || value.to_string(),
@@ -425,7 +432,7 @@ pub(super) fn decompile_with_profiles(
             writeln!(
                 events,
                 "    on {kind}({key}) => {};",
-                labels[&(base + record.pc as usize * 2)]
+                labels[&offset_of(record.pc)]
             )
             .unwrap();
         } else {
@@ -450,8 +457,14 @@ pub(super) fn decompile_with_profiles(
     };
     imports.extend(auxiliary_text.imports);
     let mut body = events;
-    let (mut offset, mut in_task, mut in_data, mut intrinsic) =
-        (if structured_events { base } else { 0 }, false, false, 0);
+    let mut offset = if structured_events { base } else { 0 };
+    let mut intrinsic = 0;
+    #[derive(PartialEq)]
+    enum Section {
+        Task,
+        Data,
+    }
+    let mut section = None;
     let mut rendering = Rendering::analyze(
         &analysis,
         &labels,
@@ -471,22 +484,24 @@ pub(super) fn decompile_with_profiles(
             offset = first;
             continue;
         }
-        if let Some(label) = labels.get(&offset) {
-            if in_data {
-                body.push_str("}\n\n");
-                in_data = false;
-            }
-            if tasks.contains(&offset) || analysis.at_offset(offset).is_none() {
-                if in_task {
-                    body.push_str("}\n\n");
-                    in_task = false;
-                }
-                if analysis.at_offset(offset).is_some() {
-                    writeln!(body, "pub task {label}() {{").unwrap();
-                    in_task = true;
-                } else {
-                    writeln!(body, "{label}:").unwrap();
-                }
+        let instruction = analysis.at_offset(offset);
+        let label = labels.get(&offset);
+        let task = tasks.contains(&offset);
+        let close = match section {
+            Some(Section::Task) => task || instruction.is_none(),
+            Some(Section::Data) => label.is_some() || instruction.is_some(),
+            None => false,
+        };
+        if close {
+            body.push_str("}\n\n");
+            section = None;
+        }
+        if let Some(label) = label {
+            if instruction.is_none() {
+                writeln!(body, "{label}:").unwrap();
+            } else if task {
+                writeln!(body, "pub task {label}() {{").unwrap();
+                section = Some(Section::Task);
             } else {
                 regions.label(&mut body, offset, label);
             }
@@ -496,14 +511,10 @@ pub(super) fn decompile_with_profiles(
             offset = auxiliary_text.end;
             continue;
         }
-        if let Some(i) = analysis.at_offset(offset) {
-            if in_data {
-                body.push_str("}\n\n");
-                in_data = false;
-            }
-            if !in_task {
+        if let Some(i) = instruction {
+            if section.is_none() {
                 writeln!(body, "task code_{:04X}() {{", i.pc).unwrap();
-                in_task = true;
+                section = Some(Section::Task);
             }
             if regions.close(&mut body, offset, true) {
                 // The loop or else clause already emits this jump.
@@ -537,56 +548,55 @@ pub(super) fn decompile_with_profiles(
                 statement
             } else {
                 offset += i.encoding.size();
-                let target = || base + i.operand as usize * 2;
-                if i.encoding.mnemonic == "branch_false" {
-                    Lifted::Branch("result".into(), target())
-                } else {
-                    let text = match i.encoding.mnemonic {
-                        "jump" => regions.jump_text(target(), &labels[&target()]),
-                        "call" => format!("call {};", labels[&target()]),
-                        "ret" => "return;".into(),
-                        "end" => "end;".into(),
-                        "calc" => {
-                            intrinsic += 1;
-                            format!(
+                let target = || offset_of(i.operand as u32);
+                match i.encoding.mnemonic {
+                    "branch_false" => Lifted::Branch("result".into(), target()),
+                    "jump" => Lifted::Statement(regions.jump_text(target(), &labels[&target()])),
+                    "call" => Lifted::Statement(format!("call {};", labels[&target()])),
+                    "ret" => Lifted::Statement("return;".into()),
+                    "end" => Lifted::Statement("end;".into()),
+                    "arg" => Lifted::Statement("argument result;".into()),
+                    mnemonic => {
+                        intrinsic += 1;
+                        let opcode = i.operand as u8;
+                        let text = match mnemonic {
+                            "calc" => format!(
                                 "vm::calculate({});",
-                                semantics::calculator_name(i.operand as u8).unwrap()
-                            )
-                        }
-                        "arg" => "argument result;".into(),
-                        "proc" => {
-                            intrinsic += 1;
-                            let name = NativeProcedure::get(i.operand as u8)
-                                .map(|n| n.name.to_owned())
-                                .unwrap_or_else(|| format!("0x{:02X}", i.operand));
-                            format!("vm::native({name});")
-                        }
-                        _ => {
-                            let operand = rendering.operand(i).ok_or_else(|| {
-                                error(format!("unsupported instruction {}", i.encoding.mnemonic))
-                            })?;
-                            intrinsic += 1;
-                            format!("push {};", operand.text)
-                        }
-                    };
-                    Lifted::Statement(text)
+                                semantics::calculator_name(opcode).unwrap()
+                            ),
+                            "proc" => match NativeProcedure::get(opcode) {
+                                Some(n) => format!("vm::native({});", n.name),
+                                None => format!("vm::native(0x{opcode:02X});"),
+                            },
+                            _ => {
+                                let expr = i
+                                    .operation()
+                                    .ok()
+                                    .and_then(|op| rendering.operand(i, op))
+                                    .ok_or_else(|| {
+                                        error(format!("unsupported instruction {mnemonic}"))
+                                    })?;
+                                format!("push {};", expr.text)
+                            }
+                        };
+                        Lifted::Statement(text)
+                    }
                 }
             };
             let indent = regions.indent();
-            if let Lifted::Eval(expression) = &statement
-                && let Some(first) = regions.shared_exit(start, offset, true)
-            {
-                if expression.text == "1" {
-                    writeln!(body, "{indent}loop {{").unwrap();
-                } else {
-                    writeln!(body, "{indent}loop while ({}) {{", expression.text).unwrap();
-                }
-                offset = first;
-                continue;
-            }
             match statement {
                 Lifted::Eval(expression) => {
-                    if expression.operator.is_some_and(|op| op.writes_reference)
+                    let writes = expression.operator.is_some_and(|op| op.writes_reference);
+                    if let Some(first) = regions.shared_exit(start, offset, true) {
+                        if expression.text == "1" {
+                            writeln!(body, "{indent}loop {{").unwrap();
+                        } else {
+                            writeln!(body, "{indent}loop while ({}) {{", expression.text).unwrap();
+                        }
+                        offset = first;
+                        continue;
+                    }
+                    if writes
                         && let Some((first, test, update)) = rendering
                             .attempt(|r| regions.counted_loop(start, offset, |pc| r.lift(pc)))
                     {
@@ -601,9 +611,7 @@ pub(super) fn decompile_with_profiles(
                     }
                     // Assignments and increments already finish a calculation.
                     // Bare native calls leave the return value on the stack.
-                    let prefix = if expression.operator.is_some_and(|op| op.writes_reference)
-                        && !expression.text.starts_with("native::")
-                    {
+                    let prefix = if writes && !expression.text.starts_with("native::") {
                         ""
                     } else {
                         "result = "
@@ -626,13 +634,9 @@ pub(super) fn decompile_with_profiles(
             }
             .unwrap();
         } else {
-            if in_task {
-                body.push_str("}\n\n");
-                in_task = false;
-            }
-            if !in_data {
+            if section.is_none() {
                 body.push_str("data {\n");
-                in_data = true;
+                section = Some(Section::Data);
             }
             if let Some((size, text)) = data.get(&offset) {
                 writeln!(body, "    {text}").unwrap();
@@ -668,7 +672,7 @@ pub(super) fn decompile_with_profiles(
         }
     }
     regions.close(&mut body, offset, false);
-    if in_task || in_data {
+    if section.is_some() {
         body.push_str("}\n");
     }
     if let Some(label) = labels.get(&bytes.len()) {
@@ -783,15 +787,13 @@ impl Expression {
             ..Self::default()
         }
     }
+}
+
+impl<'a> Rendering<'a> {
     /// Name the outermost declared base in an addition chain with one constant
     /// operand at each step. The other operand still computes the original index.
-    fn name_indexed_base<'a>(
-        &mut self,
-        definitions: &'a Definitions,
-        imports: &mut BTreeSet<String>,
-        context: Context,
-    ) -> Option<(&'a str, i32)> {
-        let ("+", left, right) = self.binary.as_mut()? else {
+    fn indexed_base(&mut self, expr: &mut Expression) -> Option<Annotation<'a>> {
+        let ("+", left, right) = expr.binary.as_mut()? else {
             return None;
         };
         let (base, constant, offset) = match (left.constant, right.constant) {
@@ -799,98 +801,48 @@ impl Expression {
             (None, Some(base)) => (base, &mut **right, &mut **left),
             _ => return None,
         };
-        let domain = definitions
-            .scoped_flag_base_domain(context, base)
+        let domain = self
+            .definitions
+            .scoped_flag_base_domain(self.context, base)
             .unwrap_or("story::StoryFlagBase");
-        let found = if definitions.name(domain, base).is_some() {
-            constant.domain(Some(domain), definitions, imports);
-            (domain, base)
+        let proof = if self.definitions.name(domain, base).is_some() {
+            self.annotate(constant, domain, false);
+            (domain, base, Spelling::IndexedBase)
         } else {
-            offset.name_indexed_base(definitions, imports, context)?
+            self.indexed_base(offset)?
         };
-        self.text = Self::infix("+", left, right);
-        Some(found)
+        expr.text = Expression::infix("+", left, right);
+        Some(proof)
     }
-    fn treasure_reward(
+
+    fn annotate(
         &mut self,
-        definitions: &Definitions,
-        imports: &mut BTreeSet<String>,
-    ) -> bool {
-        if let Some(("+", left, right)) = &mut self.binary
-            && left.literal_width.is_some()
-            && left.constant == Some(TreasureRewardEncoding::GaldBase.into())
+        expr: &mut Expression,
+        domain: &'a str,
+        bound: bool,
+    ) -> Option<Annotation<'a>> {
+        let value = expr.constant?;
+        let Some((name, spelling)) = self.definitions.spelling(domain, value, bound) else {
+            return Some((domain, value, Spelling::Numeric));
+        };
+        self.imports
+            .insert(domain.split("::").next().unwrap().into());
+        if let Some(width) = expr.literal_width {
+            expr.text = spell_literal(width, value, name);
+        } else if matches!(domain, "scenario::DialogueFlag" | "scenario::AnimationFlag")
+            && let Some(("|", left, right)) = &mut expr.binary
         {
-            left.domain(
-                Some("treasure::TreasureRewardEncoding"),
-                definitions,
-                imports,
-            );
-            self.text = Self::infix("+", left, right);
-            true
+            self.annotate(left, domain, false);
+            self.annotate(right, domain, false);
+            expr.text = Expression::infix("|", left, right);
         } else {
-            false
+            // Replacing a constant calculator tree with a push would change
+            // matching bytecode. The symbol is checked against the retained
+            // encoding, without emitting an extra literal or operation.
+            expr.text = format!("encoded({name}, {})", expr.text);
+            expr.operator = None;
         }
-    }
-    fn domain(
-        &mut self,
-        domain: Option<&str>,
-        definitions: &Definitions,
-        imports: &mut BTreeSet<String>,
-    ) {
-        self.domain_or_bound(domain, false, definitions, imports);
-    }
-    fn domain_or_bound(
-        &mut self,
-        domain: Option<&str>,
-        allow_bound_before: bool,
-        definitions: &Definitions,
-        imports: &mut BTreeSet<String>,
-    ) {
-        self.annotate(
-            domain,
-            allow_bound_before,
-            definitions,
-            imports,
-            Context::Unspecified,
-        );
-    }
-    fn annotate<'a>(
-        &mut self,
-        domain: Option<&'a str>,
-        allow_bound_before: bool,
-        definitions: &'a Definitions,
-        imports: &mut BTreeSet<String>,
-        context: Context,
-    ) -> Option<(&'a str, i32, Spelling)> {
-        let domain = domain?;
-        if let Some(value) = self.constant {
-            let Some((name, spelling)) = definitions.spelling(domain, value, allow_bound_before)
-            else {
-                return Some((domain, value, Spelling::Numeric));
-            };
-            imports.insert(domain.split("::").next().unwrap().into());
-            if let Some(width) = self.literal_width {
-                self.text = spell_literal(width, value, name);
-            } else if matches!(domain, "scenario::DialogueFlag" | "scenario::AnimationFlag")
-                && let Some(("|", left, right)) = &mut self.binary
-            {
-                left.domain(Some(domain), definitions, imports);
-                right.domain(Some(domain), definitions, imports);
-                self.text = Self::infix("|", left, right);
-            } else {
-                // Replacing a constant calculator tree with a push would change
-                // matching bytecode. The symbol is checked against the retained
-                // encoding, without emitting an extra literal or operation.
-                self.text = format!("encoded({name}, {})", self.text);
-                self.operator = None;
-            }
-            Some((domain, value, spelling))
-        } else if domain == "story::StoryFlag" {
-            let (base, value) = self.name_indexed_base(definitions, imports, context)?;
-            Some((base, value, Spelling::IndexedBase))
-        } else {
-            None
-        }
+        Some((domain, value, spelling))
     }
 }
 /// A name or number can omit its width only when the compiler would emit the same push.
@@ -902,33 +854,6 @@ fn spell_literal(width: &str, value: i32, text: String) -> String {
     }
 }
 
-fn literal(
-    i: &Instruction,
-    domain: Option<&ConstantDomain<'_>>,
-    definitions: &Definitions,
-    imports: &mut BTreeSet<String>,
-) -> Expression {
-    let n = i.operand;
-    let width = i.encoding.mnemonic.strip_prefix("push.").unwrap();
-    let mut expression = Expression {
-        text: spell_literal(width, n, n.to_string()),
-        literal_width: Some(width),
-        constant: Some(n),
-        ..Expression::default()
-    };
-    expression.domain_or_bound(
-        domain.map(|d| d.name),
-        domain.is_some_and(|d| d.bound_before),
-        definitions,
-        imports,
-    );
-    expression
-}
-struct Globals {
-    roles: BTreeMap<u32, &'static str>,
-    snapshots: BTreeMap<u32, Origin>,
-}
-
 impl Origin {
     fn domain(self, definitions: &Definitions) -> Option<&'static str> {
         match self {
@@ -938,142 +863,103 @@ impl Origin {
     }
 }
 
-/// Report direct globals and must-proven snapshots. Snapshot slots have no
-/// permanent type: only comparisons are identities, never overwriting literals.
-fn global_constants<'a>(
-    analysis: &scenario::Analysis,
-    labels: &BTreeMap<usize, String>,
-    globals: &Globals,
-    definitions: &'a Definitions,
-    context: Context,
-    constant_domains: &mut BTreeMap<u32, ConstantDomain<'a>>,
-) -> Vec<IdentityUse> {
-    analysis
-        .instructions
-        .values()
-        .filter_map(|load| {
-            if load.encoding.mnemonic != "load.s32" || globals.roles.contains_key(&load.pc) {
-                return None;
-            }
-            let address = load.operand;
-            let origin = globals
-                .snapshots
-                .get(&load.pc)
-                .copied()
-                .unwrap_or(Origin::Global(address));
-            let snapshot = origin != Origin::Global(address);
-            let domain = origin.domain(definitions)?;
-            let literal = analysis.instructions.get(&load.end_pc())?;
-            let calculate = analysis.instructions.get(&literal.end_pc())?;
-            if !literal.encoding.mnemonic.starts_with("push.")
-                || calculate.encoding.mnemonic != "calc"
-                || !matches!(calculate.operand, 0x10 | 0x20..=0x25)
-                || (snapshot && calculate.operand == 0x10)
-                || labels.contains_key(&literal.offset)
-                || labels.contains_key(&calculate.offset)
-            {
-                return None;
-            }
-            let value = literal.operand;
-            let bound_before = calculate.operand == 0x22;
-            let domain = definitions.scoped_comparison_domain(
-                Some(domain),
-                context,
-                Some(value),
-                bound_before,
-            )?;
-            let named = definitions.name(domain, value).is_some();
-            let bound_before =
-                !named && bound_before && definitions.bound_before(domain, value).is_some();
-            if snapshot || bound_before {
-                constant_domains.insert(
-                    literal.pc,
-                    ConstantDomain {
-                        name: domain,
-                        bound_before,
-                    },
-                );
-            }
-            Some(IdentityUse {
-                pc: load.pc,
-                native: if origin == Origin::BattleOutcome {
-                    "memory::battle_outcome"
-                } else if snapshot {
-                    "memory::snapshot32"
-                } else {
-                    "memory::constant32"
-                }
-                .into(),
-                parameter: match origin {
-                    Origin::BattleOutcome => {
-                        format!("{address:#x} from battle/{:#x}", calculate.operand)
-                    }
-                    Origin::Global(origin) if snapshot => {
-                        format!("{address:#x} from {origin:#x}/{:#x}", calculate.operand)
-                    }
-                    _ => format!("{address:#x}/{:#x}", calculate.operand),
-                },
-                domain: domain.into(),
-                value,
-                symbolic: named || bound_before,
-                partial_mask: false,
-            })
-        })
-        .collect()
-}
-
-fn memory(
-    i: &Instruction,
-    width: Width,
-    definitions: &Definitions,
-    globals: &Globals,
-    imports: &mut BTreeSet<String>,
-) -> Expression {
-    let address = i.operand;
-    let role = globals.roles.get(&i.pc).copied();
-    if width == Width::S32
-        && let Some(index) = scenario::global_index(address)
-    {
-        let name = role
-            .and_then(|domain| definitions.name(domain, index))
-            .or_else(|| definitions.name("story::GlobalId", index));
-        if let Some(name) = name {
-            imports.insert("story".into());
-            return Expression {
-                text: format!("globals[{name}]"),
-                value_domain: if role.is_some() {
-                    None
-                } else {
-                    definitions.global_domains.get(&address).copied()
-                },
-                ..Expression::default()
-            };
+impl Rendering<'_> {
+    /// Report direct globals and must-proven snapshots. Snapshot slots have no
+    /// permanent type: only comparisons are identities, never overwriting literals.
+    fn global_constant(&mut self, load: &Instruction) -> Option<IdentityUse> {
+        if load.encoding.mnemonic != "load.s32" || self.roles.contains_key(&load.pc) {
+            return None;
         }
+        let address = load.operand;
+        let origin = self
+            .snapshots
+            .get(&load.pc)
+            .copied()
+            .unwrap_or(Origin::Global(address));
+        let snapshot = origin != Origin::Global(address);
+        let defs = self.definitions;
+        let hint = origin.domain(defs)?;
+        let (literal, calculate) = self.following_pair(load)?;
+        let op = calculate.operand;
+        if !literal.encoding.mnemonic.starts_with("push.")
+            || calculate.encoding.mnemonic != "calc"
+            || !matches!(op, 0x10 | 0x20..=0x25)
+            || (snapshot && op == 0x10)
+        {
+            return None;
+        }
+        let value = literal.operand;
+        let domain =
+            defs.scoped_comparison_domain(Some(hint), self.context, Some(value), op == 0x22)?;
+        let named = defs.name(domain, value).is_some();
+        let bound = !named && op == 0x22 && defs.bound_before(domain, value).is_some();
+        if snapshot || bound {
+            self.constant_domains.insert(literal.pc, (domain, bound));
+        }
+        let (native, via) = match origin {
+            Origin::BattleOutcome => ("memory::battle_outcome", " from battle".to_owned()),
+            Origin::Global(origin) if snapshot => {
+                ("memory::snapshot32", format!(" from {origin:#x}"))
+            }
+            _ => ("memory::constant32", String::new()),
+        };
+        let parameter = format!("{address:#x}{via}/{op:#x}");
+        Some(identity(
+            load.pc,
+            native,
+            &parameter,
+            known(domain, value, named || bound),
+        ))
     }
-    // Address aliases are optional and width-specific. They name shared cells,
-    // without giving the values in those cells an identity domain.
-    let offset_domain = match width {
-        Width::S8 => Some("story::ByteOffset"),
-        Width::S16 => Some("story::HalfwordOffset"),
-        Width::S32 => None,
-    };
-    let offset = offset_domain
-        .and_then(|domain| definitions.name(domain, address))
-        .map_or_else(
-            || format!("0x{address:04X}"),
-            |name| {
-                imports.insert("story".into());
-                name.to_owned()
-            },
-        );
-    let mut expression = Expression::text(format!("memory::i{}[{offset}]", width.bytes() * 8));
-    expression.snapshot_domain = globals
-        .snapshots
-        .get(&i.pc)
-        .and_then(|&origin| origin.domain(definitions));
-    expression
-}
 
+    fn memory(&mut self, i: &Instruction, width: Width) -> Expression {
+        let definitions = self.definitions;
+        let imports = &mut self.imports;
+        let address = i.operand;
+        let role = self.roles.get(&i.pc).copied();
+        if width == Width::S32
+            && let Some(index) = scenario::global_index(address)
+        {
+            let name = role
+                .and_then(|domain| definitions.name(domain, index))
+                .or_else(|| definitions.name("story::GlobalId", index));
+            if let Some(name) = name {
+                imports.insert("story".into());
+                return Expression {
+                    text: format!("globals[{name}]"),
+                    value_domain: if role.is_some() {
+                        None
+                    } else {
+                        definitions.global_domains.get(&address).copied()
+                    },
+                    ..Expression::default()
+                };
+            }
+        }
+        // Address aliases are optional and width-specific. They name shared cells,
+        // without giving the values in those cells an identity domain.
+        let offset_domain = match width {
+            Width::S8 => Some("story::ByteOffset"),
+            Width::S16 => Some("story::HalfwordOffset"),
+            Width::S32 => None,
+        };
+        let offset = offset_domain
+            .and_then(|domain| definitions.name(domain, address))
+            .map_or_else(
+                || format!("0x{address:04X}"),
+                |name| {
+                    imports.insert("story".into());
+                    name.to_owned()
+                },
+            );
+        let mut expression = Expression::text(format!("memory::i{}[{offset}]", width.bytes() * 8));
+        expression.snapshot_domain = self
+            .snapshots
+            .get(&i.pc)
+            .and_then(|&origin| origin.domain(definitions));
+        expression
+    }
+}
 enum Lifted {
     Eval(Expression),
     Branch(String, usize),
@@ -1096,7 +982,6 @@ impl Rendering<'_> {
     /// values crossing an incoming edge must remain explicit VM operations.
     fn lift(&mut self, start: u32) -> Option<(usize, Lifted)> {
         let analysis = self.analysis;
-        let definitions = self.definitions;
         let mut values: Vec<Expression> = Vec::new();
         // The VM has separate argument and operand stacks. For a source call to
         // preserve evaluation order, its arguments must form a contiguous tree
@@ -1106,12 +991,13 @@ impl Rendering<'_> {
         // Limits keep malformed or very large blocks from causing quadratic scans.
         for _ in 0..1024 {
             let i = line.next()?;
-            if let Some(operand) = self.operand(i) {
+            let op = i.operation().ok()?;
+            if let Some(operand) = self.operand(i, op) {
                 values.push(operand);
                 continue;
             }
             let reserved = arguments.last().map_or(0, |(_, depth)| *depth);
-            match i.operation().ok()? {
+            match op {
                 // A standalone argument reuses the register, including across jumps.
                 Op::Argument if values.is_empty() => {
                     arguments.push((Expression::text("result".into()), 0))
@@ -1156,74 +1042,9 @@ impl Rendering<'_> {
                     if values.len() < reserved + usize::from(spec.inputs) {
                         return None;
                     }
-                    let mut expression = match spec.form {
-                        OperatorForm::Prefix | OperatorForm::Noop => {
-                            let value = values.pop()?;
-                            let symbol = match spec.opcode {
-                                3 => "++",
-                                4 => "--",
-                                _ => spec.symbol,
-                            };
-                            Expression::prefix(spec.opcode, symbol, value)
-                        }
-                        OperatorForm::Postfix => {
-                            let value = values.pop()?;
-                            Expression::text(format!(
-                                "{}{}",
-                                value.operand(POSTFIX_PRECEDENCE),
-                                if spec.opcode == 1 { "++" } else { "--" }
-                            ))
-                        }
-                        OperatorForm::Index => {
-                            let right = values.pop()?;
-                            let left = values.pop()?;
-                            Expression::text(format!(
-                                "{}[{}]",
-                                left.operand(POSTFIX_PRECEDENCE),
-                                right.text
-                            ))
-                        }
-                        OperatorForm::Binary
-                        | OperatorForm::Assignment
-                        | OperatorForm::CompoundAssignment => {
-                            let mut right = values.pop()?;
-                            let mut left = values.pop()?;
-                            if matches!(spec.opcode, 0x10 | 0x20..=0x25) {
-                                let mut name_operand =
-                                    |operand: &mut Expression, peer: &Expression, bound| {
-                                        let hint = if spec.opcode == 0x10 {
-                                            peer.value_domain
-                                        } else {
-                                            peer.value_domain.or(peer.snapshot_domain)
-                                        };
-                                        let domain = definitions.scoped_comparison_domain(
-                                            hint,
-                                            self.context,
-                                            operand.constant,
-                                            bound,
-                                        );
-                                        operand.domain_or_bound(
-                                            domain,
-                                            bound,
-                                            definitions,
-                                            &mut self.imports,
-                                        );
-                                    };
-                                name_operand(&mut right, &left, spec.opcode == 0x22);
-                                name_operand(&mut left, &right, spec.opcode == 0x23);
-                            }
-                            Expression::binary(spec.opcode, spec.symbol, left, right)
-                        }
-                        _ => return None,
-                    };
+                    let mut expression = self.calculate(spec, &mut values)?;
                     expression.operator = Some(spec);
-                    let annotation = self.constant_domains.get(&i.pc);
-                    expression.domain_or_bound(
-                        annotation.map(|d| d.name),
-                        annotation.is_some_and(|d| d.bound_before),
-                        definitions,
-                        &mut self.imports,
-                    );
+                    self.name_constant(i.pc, &mut expression);
                     values.push(expression);
                 }
                 Op::Native(opcode) => {
@@ -1235,110 +1056,15 @@ impl Rendering<'_> {
                     {
                         return None;
                     }
-                    let mut args: Vec<_> = arguments.drain(at..).map(|(arg, _)| arg).collect();
-                    let argument_values: Vec<_> = args.iter().map(|arg| arg.constant).collect();
-                    for (index, arg) in args.iter_mut().enumerate() {
-                        if domains::message_slot(native.opcode, index, &argument_values)
-                            && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
-                            && (value as usize) < self.message_count
-                        {
-                            let name = super::auxiliary::line_name(value as usize);
-                            arg.text = spell_literal(width, value, name);
-                            continue;
-                        }
-                        if index == 0
-                            && let Some(slot) = self.reset_slots.get(&i.pc)
-                            && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
-                            && value == slot.base + slot.index
-                        {
-                            let domain = "story::StoryFlagBase";
-                            let name = definitions.name(domain, slot.base)?;
-                            let text = format!("flag_slot({name}, {})", slot.index);
-                            arg.text = spell_literal(width, value, text);
-                            self.imports.insert("story".into());
-                            self.identities.push(IdentityUse {
-                                pc: i.pc,
-                                native: format!("bank_reset::{}", native.name),
-                                parameter: format!("{}[{}]", native.arguments[index], slot.index),
-                                domain: domain.into(),
-                                value: slot.base,
-                                symbolic: true,
-                                partial_mask: false,
-                            });
-                            continue;
-                        }
-                        if native.opcode == NativeCall::CreateTreasureChest as u8
-                            && index == 1
-                            && arg.treasure_reward(definitions, &mut self.imports)
-                        {
-                            let domain = "treasure::TreasureRewardEncoding";
-                            let value = TreasureRewardEncoding::GaldBase.into();
-                            self.identities.push(IdentityUse {
-                                pc: i.pc,
-                                native: native.name.to_owned(),
-                                parameter: "reward_base".into(),
-                                domain: domain.into(),
-                                value,
-                                symbolic: definitions.name(domain, value).is_some(),
-                                partial_mask: false,
-                            });
-                            continue;
-                        }
-                        let domain = self
-                            .operand_profiles
-                            .domain(i.pc, native, index, arg.constant, definitions)
-                            .or_else(|| {
-                                domains::argument(
-                                    native,
-                                    index,
-                                    &argument_values,
-                                    self.context,
-                                    definitions,
-                                )
-                            });
-                        if let Some((domain, value, spelling)) = arg.annotate(
-                            domain,
-                            false,
-                            definitions,
-                            &mut self.imports,
-                            self.context,
-                        ) {
-                            self.identities.push(IdentityUse {
-                                pc: i.pc,
-                                native: if spelling == Spelling::IndexedBase {
-                                    format!("indexed::{}", native.name)
-                                } else {
-                                    native.name.to_owned()
-                                },
-                                parameter: native.arguments[index].to_owned(),
-                                domain: domain.into(),
-                                value,
-                                symbolic: spelling != Spelling::Numeric,
-                                partial_mask: spelling == Spelling::PartialMask,
-                            });
-                        }
-                    }
-                    let text = format!(
-                        "native::{}({})",
-                        native.name,
-                        args.iter()
-                            .zip(native.arguments)
-                            .map(|(a, name)| {
-                                if name.starts_with("arg") && name[3..].parse::<u32>().is_ok() {
-                                    a.text.clone()
-                                } else {
-                                    format!("{name}: {}", a.text)
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
+                    let args = arguments.drain(at..).map(|(arg, _)| arg).collect();
+                    let call = self.call(i.pc, native, args)?;
                     if native.returns_value == Some(true) {
-                        let mut expression = Expression::text(text);
-                        expression.value_domain = domains::result(native, &argument_values);
-                        values.push(expression);
+                        values.push(call);
                     } else if values.is_empty() && arguments.is_empty() {
-                        return Some((i.end_offset(), Lifted::Statement(format!("{text};"))));
+                        return Some((
+                            i.end_offset(),
+                            Lifted::Statement(format!("{};", call.text)),
+                        ));
                     } else {
                         return None;
                     }
@@ -1347,6 +1073,141 @@ impl Rendering<'_> {
             }
         }
         None
+    }
+}
+
+impl Rendering<'_> {
+    fn calculate(
+        &mut self,
+        spec: CalculatorSpec,
+        stack: &mut Vec<Expression>,
+    ) -> Option<Expression> {
+        let mut right = stack.pop()?;
+        let op = spec.opcode;
+        let symbol = match op {
+            3 => "++",
+            4 => "--",
+            _ => spec.symbol,
+        };
+        Some(match spec.form {
+            OperatorForm::Prefix | OperatorForm::Noop => Expression::prefix(op, symbol, right),
+            OperatorForm::Postfix => {
+                let sign = if op == 1 { "++" } else { "--" };
+                Expression::text(format!("{}{sign}", right.operand(POSTFIX_PRECEDENCE)))
+            }
+            OperatorForm::Index => Expression::text(format!(
+                "{}[{}]",
+                stack.pop()?.operand(POSTFIX_PRECEDENCE),
+                right.text
+            )),
+            OperatorForm::Binary | OperatorForm::Assignment | OperatorForm::CompoundAssignment => {
+                let mut left = stack.pop()?;
+                if matches!(op, 0x10 | 0x20..=0x25) {
+                    let mut name = |expr: &mut Expression, peer: &Expression, bound| {
+                        let hint = if op == 0x10 {
+                            peer.value_domain
+                        } else {
+                            peer.value_domain.or(peer.snapshot_domain)
+                        };
+                        let scoped = self.definitions.scoped_comparison_domain(
+                            hint,
+                            self.context,
+                            expr.constant,
+                            bound,
+                        );
+                        if let Some(domain) = scoped {
+                            self.annotate(expr, domain, bound);
+                        }
+                    };
+                    name(&mut right, &left, op == 0x22);
+                    name(&mut left, &right, op == 0x23);
+                }
+                Expression::binary(op, symbol, left, right)
+            }
+            _ => return None,
+        })
+    }
+
+    fn call(
+        &mut self,
+        pc: u32,
+        native: &NativeProcedure,
+        args: Vec<Expression>,
+    ) -> Option<Expression> {
+        let values: Vec<_> = args.iter().map(|arg| arg.constant).collect();
+        let mut text = format!("native::{}(", native.name);
+        for (index, (mut arg, &parameter)) in args.into_iter().zip(native.arguments).enumerate() {
+            let defs = self.definitions;
+            let name = native.name;
+            let proof = if domains::message_slot(native.opcode, index, &values)
+                && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
+                && (value as usize) < self.message_count
+            {
+                let line = super::auxiliary::line_name(value as usize);
+                arg.text = spell_literal(width, value, line);
+                None
+            } else if index == 0
+                && let Some(slot) = self.reset_slots.get(&pc)
+                && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
+                && value == slot.base + slot.index
+            {
+                let domain = "story::StoryFlagBase";
+                let alias = defs.name(domain, slot.base)?;
+                let symbol = format!("flag_slot({alias}, {})", slot.index);
+                arg.text = spell_literal(width, value, symbol);
+                self.imports.insert("story".into());
+                let native = format!("bank_reset::{name}");
+                let slot_name = format!("{parameter}[{}]", slot.index);
+                Some(identity(
+                    pc,
+                    &native,
+                    &slot_name,
+                    known(domain, slot.base, true),
+                ))
+            } else if native.opcode == NativeCall::CreateTreasureChest as u8
+                && index == 1
+                && let Some(("+", left, right)) = &mut arg.binary
+                && left.literal_width.is_some()
+                && left.constant == Some(TreasureRewardEncoding::GaldBase.into())
+            {
+                let domain = "treasure::TreasureRewardEncoding";
+                let value = TreasureRewardEncoding::GaldBase.into();
+                self.annotate(left, domain, false);
+                arg.text = Expression::infix("+", left, right);
+                let proof = known(domain, value, defs.name(domain, value).is_some());
+                Some(identity(pc, name, "reward_base", proof))
+            } else {
+                let profiled = self
+                    .operand_profiles
+                    .domain(pc, native, index, arg.constant, defs);
+                let domain = profiled
+                    .or_else(|| domains::argument(native, index, &values, self.context, defs));
+                domain
+                    .and_then(|domain| {
+                        if domain == "story::StoryFlag" && arg.constant.is_none() {
+                            self.indexed_base(&mut arg)
+                        } else {
+                            self.annotate(&mut arg, domain, false)
+                        }
+                    })
+                    .map(|proof| identity(pc, name, parameter, proof))
+            };
+            self.identities.extend(proof);
+            if index > 0 {
+                text.push_str(", ");
+            }
+            if !parameter
+                .strip_prefix("arg")
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                write!(text, "{parameter}: ").unwrap();
+            }
+            text.push_str(&arg.text);
+        }
+        text.push(')');
+        let mut expression = Expression::text(text);
+        expression.value_domain = domains::result(native, &values);
+        Some(expression)
     }
 }
 
@@ -1427,7 +1288,7 @@ pub(super) fn message_expression(
     control: u8,
     definitions: &Definitions,
     context: Context,
-) -> Result<Option<MessageExpression>, Diagnostic> {
+) -> Checked<Option<MessageExpression>> {
     let analysis = scenario::analyze_message(bytes).map_err(error)?;
     let labels = BTreeMap::new();
     let mut rendering = Rendering::analyze(
@@ -1470,22 +1331,12 @@ pub(super) fn message_expression(
         18 => Some("techniques::TechniqueId"),
         _ => None,
     };
-    if let Some((domain, value, spelling)) = expression.annotate(
-        domain,
-        false,
-        definitions,
-        &mut rendering.imports,
-        Context::Unspecified,
-    ) {
-        rendering.identities.push(IdentityUse {
-            pc: end_pc,
-            native: "message::value".into(),
-            parameter: "value".into(),
-            domain: domain.into(),
-            value,
-            symbolic: spelling != Spelling::Numeric,
-            partial_mask: false,
-        });
+    if let Some(domain) = domain
+        && let Some(proof) = rendering.annotate(&mut expression, domain, false)
+    {
+        rendering
+            .identities
+            .push(identity(end_pc, "message::value", "value", proof));
     }
     rendering.check_definitions()?;
     Ok(Some(MessageExpression {

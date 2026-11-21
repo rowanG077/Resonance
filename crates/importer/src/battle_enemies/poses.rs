@@ -1,14 +1,11 @@
 //! Decode the enemy's 12-byte motion rows on their animation clock.
-use super::{float, section, signed};
-use crate::authoring;
-use crate::pe::word;
-use anyhow::{Context, Result, bail, ensure};
+use super::section;
+use crate::prelude::*;
 use resonance_content::{
     animation::Bank,
     battle_action::{ActionPose, EnemyEvent},
     model_preview::ModelPreview,
 };
-use std::path::Path;
 
 type Row = [u8; 12];
 type TimedPose = (u16, EnemyEvent, u8);
@@ -88,10 +85,8 @@ fn duration(event: &EnemyEvent, library: &Path, name: &str) -> Result<u16> {
     let end = if let Some(end) = pose.end {
         end
     } else {
-        let preview: ModelPreview = authoring::read_json(
-            library,
-            &format!("models/previews/monsters/{name}/model.jsonc"),
-        )?;
+        let preview: ModelPreview =
+            library.load(&format!("models/previews/monsters/{name}/model.jsonc"))?;
         let clip = preview
             .parts
             .iter()

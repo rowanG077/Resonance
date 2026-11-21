@@ -1,7 +1,7 @@
 //! Shared melee and Pinion handlers dispatch by action member, independent of
 //! the catalogue row or the character executing the attack.
-use super::{Attack, Callback, pe, projectile_hit, schedule};
-use anyhow::{Context, Result};
+use super::{Attack, Callback, projectile_hit, schedule};
+use crate::prelude::*;
 use resonance_content::{
     battle_conditions::{Duration, RecoveryKind},
     battle_martial::{CallbackProjectile, CycloneCapture, Launch, Seal, SealChance},
@@ -9,7 +9,7 @@ use resonance_content::{
 };
 
 pub(super) fn attach(
-    image: &pe::Image,
+    image: &PeImage,
     member: u16,
     bytes: &[u8],
     projectiles: &[u8],
@@ -17,7 +17,7 @@ pub(super) fn attach(
 ) -> Result<()> {
     let script = Callback::read(image, member)?;
     let code = script.code;
-    let rules = crate::le::section(bytes, 0, "missing seal hit rules")?;
+    let rules = le::section(bytes, 0, "missing seal hit rules")?;
     let mut release = |age| {
         attack.launches.push(Launch {
             at: age,
@@ -58,20 +58,20 @@ pub(super) fn attach(
                 script.initializer[0x89].into(),
             ],
             duration: Duration {
-                ticks: pe::half(code, 0x30)?,
-                prolonged: pe::half(code, 0x53)?,
+                ticks: half(code, 0x30)?,
+                prolonged: half(code, 0x53)?,
             },
         },
         80 => {
             let shots = script.launches()?;
             let [opening, finisher] = shots.as_slice() else {
-                anyhow::bail!("missing Cyclone Seal launches")
+                bail!("missing Cyclone Seal launches")
             };
             let sizes = [Size::Small, Size::Medium, Size::Large, Size::Huge];
             Seal::Cyclone {
                 marker: script.initializer[0x72].into(),
                 capture: CycloneCapture {
-                    radius: image.double_as_float(pe::word(code, 0x63)?)?,
+                    radius: image.double_as_float(word(code, 0x63)?)?,
                     resisted_from: *sizes
                         .get(usize::from(code[0x32]))
                         .context("unknown Cyclone size")?,
@@ -86,22 +86,22 @@ pub(super) fn attach(
 }
 
 fn stat(
-    image: &pe::Image,
+    image: &PeImage,
     script: &Callback<'_>,
     pinion: Option<CallbackProjectile>,
 ) -> Result<Seal> {
     let code = script.code;
     // Melee and projectile contacts share the final status effect.
     // Read its stat, magnitude and timers from that shared definition.
-    let apply = (script.address + 0x134).wrapping_add(pe::word(code, 0x130)?);
+    let apply = (script.address + 0x134).wrapping_add(word(code, 0x130)?);
     let helper = image.slice(apply, 0xa0)?;
     let call = schedule::calls(helper, apply, 0x43d350)
         .next()
         .context("missing seal status helper")?;
     let effect = match helper[0x40] {
-        0x68 => pe::half(helper, 0x41)?,
+        0x68 => half(helper, 0x41)?,
         0x6a => helper[0x41].into(),
-        _ => anyhow::bail!("unknown seal effect selector"),
+        _ => bail!("unknown seal effect selector"),
     };
     // The Absolute branch sets success directly. Both other branches
     // compare random % 100 + luck / divisor to a threshold.
@@ -115,15 +115,15 @@ fn stat(
         };
         Some(SealChance {
             base_percent: u16::from(100 - threshold),
-            luck_divisor: super::luck_divisor(pe::word(code, 0xce)?, code[0xd6])?,
+            luck_divisor: super::luck_divisor(word(code, 0xce)?, code[0xd6])?,
         })
     };
     Ok(Seal::Stat {
-        condition: crate::battle_party_native::hit_condition(pe::word(helper, call - 6)?)?,
+        condition: crate::battle_party_native::hit_condition(word(helper, call - 6)?)?,
         percent: i16::from(helper[call - 10] as i8),
         duration: Duration {
-            ticks: pe::half(helper, call - 0x32)?,
-            prolonged: pe::half(helper, call - 0x14)?,
+            ticks: half(helper, call - 0x32)?,
+            prolonged: half(helper, call - 0x14)?,
         },
         effect,
         chance,
@@ -151,7 +151,7 @@ fn drain(script: &Callback<'_>) -> Result<Seal> {
         vital: match code[vital - 3] {
             0 => RecoveryKind::Hp,
             1 => RecoveryKind::Tp,
-            _ => anyhow::bail!("unknown seal vital"),
+            _ => bail!("unknown seal vital"),
         },
         percent,
         ex_bonus: code[skill + 14].into(),

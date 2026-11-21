@@ -57,10 +57,6 @@ impl Floats<'_> {
     }
 
     pub fn vector<const N: usize>(&self, at: usize) -> Result<[f32; N]> {
-        let mut values = [0.; N];
-        for (index, value) in values.iter_mut().enumerate() {
-            *value = self.get(at + index * 4)?;
-        }
-        Ok(values)
+        crate::prelude::read_array(|i| self.get(at + i * 4))
     }
 }

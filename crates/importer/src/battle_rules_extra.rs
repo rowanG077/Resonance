@@ -3,16 +3,8 @@
 use crate::{
     animation::{Animation, Clips},
     battle_party_mappings, model,
-    package::Package,
-    pe,
-    source::Source,
+    prelude::*,
 };
-use crate::{
-    authoring,
-    le::{float, signed},
-    output,
-};
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     animation::Skeleton,
     battle_model::document as models,
@@ -21,7 +13,6 @@ use resonance_content::{
         document::{self, Definition, NamedEvent, Performance, Timeline},
     },
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::PartyCharacterId;
 
 mod events;
@@ -38,9 +29,7 @@ fn timeline(bytes: &[u8], duration: f32) -> Result<Vec<(u16, NamedEvent)>> {
             ensure!(!events.is_empty(), "empty victory timeline");
             return Ok(events);
         }
-        let row = bytes
-            .get(cursor..cursor + 12)
-            .context("truncated victory timeline")?;
+        let row = le::chunk::<12>(bytes, cursor).context("truncated victory timeline")?;
         if at == -3 {
             ensure!(
                 row[2] == 0 && row[4..8] == [0, 0, 0x48, 255] && float(row, 8)? == 0.5,
@@ -112,12 +101,12 @@ fn timeline(bytes: &[u8], duration: f32) -> Result<Vec<(u16, NamedEvent)>> {
 
 // Steam constructs the three rows inline, reusing coordinates across slots.
 // The shared result camera takes only the ground-plane components.
-fn lineups(image: &pe::Image) -> Result<battle_victory::Lineups> {
+fn lineups(image: &PeImage) -> Result<battle_victory::Lineups> {
     let coordinate = |address| -> Result<f32> {
         let load = image.slice(address, 6)?;
         ensure!(load[..2] == [0xd9, 0x05], "victory lineup load changed");
-        let value = image.slice(pe::word(load, 2)?, 4)?;
-        Ok(f32::from_bits(pe::word(value, 0)?))
+        let value = image.slice(word(load, 2)?, 4)?;
+        Ok(f32::from_bits(word(value, 0)?))
     };
     let right = coordinate(0x48007e)?;
     let left = coordinate(0x4800a6)?;
@@ -150,7 +139,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             (0x460367, &[0xc1, 0xe2, 7]),
         ],
     )?;
-    let bytes = source.require(image.text(image.word(0x46034f)?)?)?;
+    let bytes = source.require(image.pointer(0x46034f)?)?;
     ensure!(
         bytes.len() == 9 * 5 * 128,
         "invalid victory package directory length"
@@ -186,8 +175,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 let descriptor = package.name(0, "missing victory body descriptor")?;
                 let rig = model::Rig::read(&source.require(descriptor)?)?;
                 let owner = battle_party_mappings::source_key(image, character, costume)?;
-                let party: models::PartyDefinition =
-                    authoring::read_json(library, &owner.entry_path())?;
+                let party: models::PartyDefinition = library.entry(&owner)?;
                 let body = party.parts.first().context("missing victory body mesh")?;
                 let skeleton = Skeleton::from_glb(&authoring::read_document(library, &body.mesh)?)?;
                 let mut bank = Clips::new(format!("{owner}/victory"));
@@ -226,12 +214,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 ensure!(prior == selections, "aliased victory costumes disagree");
             }
         }
-        output::json(
-            &library.join(format!("battle/party/{name}/victory.jsonc")),
-            &definition,
-        )?;
+        library.save(format!("battle/party/{name}/victory.jsonc"), &definition)?;
     }
-    output::json(&library.join(battle_victory::LINEUPS), &lineups(image)?)?;
+    library.save(battle_victory::LINEUPS, &lineups(image)?)?;
     groups::cook(image, library)?;
     eprintln!(
         "  Battle victories: {costumes} costume selections, {performances} performances and {} groups",

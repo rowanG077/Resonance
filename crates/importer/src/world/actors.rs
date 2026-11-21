@@ -25,7 +25,7 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
         let key = source_key(id)?;
         let owner = key.as_str();
         let path = crate::character_models::source_key(u8::try_from(id)?, 0)?.entry_path();
-        let mut model: FieldModel = authoring::read_json(library, &path)?;
+        let mut model: FieldModel = library.load(&path)?;
         let native = source.package(crate::character_models::field_package(
             image,
             u32::from(id),
@@ -148,10 +148,7 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
         )?;
         mappings.insert(u32::from(actor.raw()), key);
     }
-    output::json(
-        &library.join(document::ACTORS),
-        &NativeBindings::new(mappings)?,
-    )?;
+    library.save(document::ACTORS, &NativeBindings::new(mappings)?)?;
     eprintln!("  World actors: nine party bodies and twenty travel/symbol owners");
     Ok(())
 }

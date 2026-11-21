@@ -10,19 +10,16 @@ resource_paths!(Skill as Key; "ex-skill", "ex-skills", "skill.jsonc");
 impl crate::characters::CharacterBound for Skill {
     const BINDINGS: &'static str = "bindings/compound-ex-skills.jsonc";
 }
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Skill {
     #[serde(default)]
     pub text: Value,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub effects: BTreeSet<runtime::ExEffect>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stat_bonuses: Vec<runtime::ExStatBonus>,
     pub save_point_tp_cost: Option<u8>,
     pub tendency: Option<runtime::ExTendency>,
-    #[serde(default = "constant", skip_serializing_if = "is_constant")]
+    #[initial(runtime::ExActivation::Constant)]
     pub activation: runtime::ExActivation,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub combinations: Vec<Combination>,
 }
 
@@ -35,13 +32,6 @@ impl Skill {
         let recipe = recipes.next()?;
         recipes.next().is_none().then_some(recipe)
     }
-}
-
-fn constant() -> runtime::ExActivation {
-    runtime::ExActivation::Constant
-}
-fn is_constant(value: &runtime::ExActivation) -> bool {
-    *value == constant()
 }
 
 #[symphonia_script::asset(strict)]

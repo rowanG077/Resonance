@@ -1,8 +1,6 @@
 //! Native menu captions and engine translations.
-use crate::{Language, source::Source};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
 use resonance_content::menu::{self, EngineLabels};
-use std::collections::BTreeMap;
 mod casino;
 
 pub(super) fn engine(language: Language) -> Result<EngineLabels> {
@@ -95,32 +93,13 @@ pub(crate) fn read(source: &Source) -> Result<BTreeMap<String, String>> {
     save(source, &mut labels)?;
     // Localized field-action captions are inline arrays of 26 text IDs.
     let actions = 0x8d7e8c + menu.slot * 26 * 4;
-    for (index, key) in [
-        (0, "go_in"),
-        (1, "talk"),
-        (3, "shop"),
-        (4, "examine"),
-        (5, "open"),
-        (6, "push"),
-        (7, "pull"),
-        (8, "operate"),
-        (9, "switch"),
-        (10, "climb"),
-        (11, "descend"),
-        (12, "jump"),
-        (13, "hit"),
-        (14, "read"),
-        (15, "rest"),
-        (16, "eat"),
-        (17, "go_out"),
-        (18, "move"),
-        (19, "grab"),
-        (20, "question"),
-        (21, "exclamation"),
-        (23, "warp"),
-    ] {
-        labels.insert(key.into(), menu.caption(actions, index)?);
-    }
+    labels.extend(captions! {
+        |i| menu.caption(actions, i);
+        0 => [go_in, talk],
+        3 => [shop, examine, open, push, pull, operate, switch, climb, descend, jump, hit, read,
+              rest, eat, go_out, move, grab, question, exclamation],
+        23 => [warp],
+    }?);
     labels.extend(engine(source.language)?.ui);
     Ok(labels)
 }
@@ -173,9 +152,7 @@ pub(crate) fn localization(source: &Source) -> Result<impl Fn(&str) -> Result<St
         );
     }
     Ok(move |key: &str| {
-        let text = labels
-            .get(key)
-            .with_context(|| format!("missing Steam menu label {key}"))?;
+        let text = lookup!(labels[key] => "missing Steam menu label {key}")?;
         ensure!(
             !text.is_empty() && text.chars().all(|ch| !ch.is_control()),
             "invalid Steam menu label {key}"
@@ -215,7 +192,7 @@ fn row(line: &str) -> Result<Vec<String>> {
         match chars.next() {
             None => return Ok(cells),
             Some(',') => (),
-            Some(_) => anyhow::bail!("text after Steam localization quote"),
+            Some(_) => bail!("text after Steam localization quote"),
         }
     }
 }

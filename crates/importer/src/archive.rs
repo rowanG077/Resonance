@@ -1,9 +1,6 @@
 //! Steam's 32-bit TOFHDB directory and TLZC resource compression.
-use anyhow::{Context, Result, ensure};
-use std::{
-    collections::BTreeMap,
-    io::{Read, Seek, SeekFrom},
-};
+use crate::prelude::*;
+use std::io::{Read, Seek, SeekFrom};
 
 const HEADER_SIZE: usize = 40;
 const RECORD_SIZE: usize = 40;
@@ -58,13 +55,13 @@ pub(crate) struct Directory {
 
 pub(super) fn u32(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
-        *crate::le::chunk(bytes, offset).context("truncated Steam word")?,
+        *le::chunk(bytes, offset).context("truncated Steam word")?,
     ))
 }
 
 fn u64(bytes: &[u8], offset: usize) -> Result<u64> {
     Ok(u64::from_le_bytes(
-        *crate::le::chunk(bytes, offset).context("truncated Steam double word")?,
+        *le::chunk(bytes, offset).context("truncated Steam double word")?,
     ))
 }
 
@@ -131,9 +128,7 @@ impl Directory {
                 "unsorted or duplicate Steam lookup hash"
             );
             previous = Some(hash);
-            let entry = entries
-                .get_mut(index)
-                .context("Steam lookup references an absent record")?;
+            let entry = lookup!(mut entries[index] => "Steam lookup references an absent record")?;
             ensure!(
                 entry.name_hash == hash,
                 "Steam lookup hash disagrees with its record"

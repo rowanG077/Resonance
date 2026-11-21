@@ -1,119 +1,43 @@
-ids! {
+asset_schema_derive::catalogue! {
     /// Track names preserve the original sound test's spellings. Tracks 6 and
     /// 97 use different spellings in their cooked music paths.
     /// All nine Placeholder entries select byte-identical dummy arrangements.
-    pub enum MusicId: u16 {
-        Placeholder0 = 0 => "placeholder0",
-        TalesOfSymphonia = 1 => "tales-of-symphonia",
-        TheLandOfSylvarant = 2 => "the-land-of-sylvarant",
-        WalkingOnTetheAlla = 3 => "walking-on-tethe-alla",
-        TripOnTheShip = 4 => "trip-on-the-ship",
-        AviatorsRheaBird = 5 => "aviators-rhea-bird",
-        DikeIMHome = 6 => "dirk-i-m-home",
-        OldFamiliarScent = 7 => "old-familiar-scent",
-        DesertFlower = 8 => "desert-flower",
-        AlongTheBeach = 9 => "along-the-beach",
-        HarborTown = 10 => "harbor-town",
-        TownOfAWindAndRuins = 11 => "town-of-a-wind-and-ruins",
-        WaterSymphony = 12 => "water-symphony",
-        WaterSymphonyDespair = 13 => "water-symphony-despair",
-        VenturersColony = 14 => "venturers-colony",
-        TheKingdomCity = 15 => "the-kingdom-city",
-        DarksideOfMeltokio = 16 => "darkside-of-meltokio",
-        TetheAllaCastle = 17 => "tethe-alla-castle",
-        AcademicCity = 18 => "academic-city",
-        ShinobiLife = 19 => "shinobi-life",
-        DeepestWoods = 20 => "deepest-woods",
-        Anchoret = 21 => "anchoret",
-        SerenadeOfElves = 22 => "serenade-of-elves",
-        ASnowLight = 23 => "a-snow-light",
-        DanceInTheSunshine = 24 => "dance-in-the-sunshine",
-        ForgottenCity = 25 => "forgotten-city",
-        Nekonin = 26 => "katz-village",
-        RestOfTheHeart = 27 => "rest-of-the-heart",
-        RestOfTheHeartSanctuary = 28 => "rest-of-the-heart-sanctuary",
-        RomanyCaravan = 29 => "romany-caravan",
-        ASelfishWant = 30 => "a-selfish-want",
-        TalkAboutSylvarant = 31 => "talk-about-sylvarant",
-        FarFromOurWorld = 32 => "far-from-our-world",
-        SearchASealSylvarant = 33 => "search-a-seal-sylvarant",
-        UntoldDespair = 34 => "untold-despair",
-        Rovers = 35 => "rovers",
-        UndergroundPassage = 36 => "underground-passage",
-        DryTrail = 37 => "dry-trail",
-        InAShadowyWoods = 38 => "in-a-shadowy-woods",
-        EscapeFromEnemyBase = 39 => "escape-from-enemy-base",
-        ForestOfTheTreant = 40 => "forest-of-the-treant",
-        DerrisKharlanAppear = 41 => "derris-kharlan-appear",
-        DerrisKharlanFear = 42 => "derris-kharlan-fear",
-        DerrisKharlanShrine = 43 => "derris-kharlan-shrine",
-        DerrisKharlanRequiem = 44 => "derris-kharlan-requiem",
-        LastBattleWill = 45 => "last-battle-will",
-        LastBattleDecision = 46 => "last-battle-decision",
-        SearchASealTetheAlla = 47 => "search-a-seal-tethe-alla",
-        Lloyd = 48 => "lloyd",
-        LloydOcarinaVer = 49 => "lloyd-ocarina-ver",
-        Collet = 50 => "collete",
-        ColletItIsSad = 51 => "collete-it-is-sad",
-        Genius = 52 => "genis",
-        SecretFromTheBlueSky = 53 => "secret-from-the-blue-sky",
-        Refill = 54 => "raine",
-        RefillRelicalMode = 55 => "raine-relical-mode",
-        Shihna = 56 => "sheena",
-        Zelos = 57 => "zelos",
-        ZelosSeriousArrange = 58 => "zelos-serious-arrange",
-        Presea = 59 => "presea",
-        Placeholder60 = 60 => "placeholder60",
-        Regal = 61 => "regal",
-        Placeholder62 = 62 => "placeholder62",
-        Kratos = 63 => "kratos",
-        Placeholder64 = 64 => "placeholder64",
-        Mitos = 65 => "mithos",
-        EncountWithRenegade = 66 => "encount-with-renegade",
-        Placeholder67 = 67 => "placeholder67",
-        EternalOath = 68 => "eternal-oath",
-        UnsatisfiedDesire = 69 => "unsatisfied-desire",
-        JudgmentOfMana = 70 => "judgment-of-mana",
-        SpiritsWhisper = 71 => "spirits-whisper",
-        DelightfulDay = 72 => "delightful-day",
-        BehindUs = 73 => "behind-us",
-        StandingThePain = 74 => "standing-the-pain",
-        InTheAshs = 75 => "in-the-ashes",
-        Overcome = 76 => "overcome",
-        DeepFear = 77 => "deep-fear",
-        OnTheVeryEdge = 78 => "on-the-very-edge",
-        OffKey = 79 => "off-key",
-        Moonlight = 80 => "moonlight",
-        AWoodCarvingStar = 81 => "a-wood-carving-star",
-        ShiningDew = 82 => "shining-dew",
-        ThankForAll = 83 => "thank-for-all",
-        Placeholder84 = 84 => "placeholder84",
-        FullForce = 85 => "full-force",
-        LikeAGlintOfLight = 86 => "like-a-glint-of-light",
-        TheStruggleToSurvive = 87 => "the-struggle-to-survive",
-        TheEndOfAThought = 88 => "the-end-of-a-thought",
-        FightingOfTheSpirit = 89 => "fighting-of-the-spirit",
-        TheLawOfTheBattle = 90 => "the-law-of-the-battle",
-        KeepYourGuardUp = 91 => "keep-your-guard-up",
-        KeenEdgedBlade = 92 => "keen-edged-blade",
-        ItCanWaverAndFight = 93 => "it-can-waver-and-fight",
-        FinalDestination = 94 => "final-destination",
-        WonTheBattle = 95 => "won-the-battle",
-        NobodyKnows = 96 => "nobody-knows",
-        HaveASweatDream = 97 => "have-a-sweet-dream",
-        FunWithIdol = 98 => "fun-with-idol",
-        Placeholder99 = 99 => "placeholder99",
-        FloatingInTheAir = 100 => "floating-in-the-air",
-        TheGrudge = 101 => "the-grudge",
-        Placeholder102 = 102 => "placeholder102",
-        TheEdgeOfNowhere = 103 => "the-edge-of-nowhere",
-        Fatalize = 104 => "fatalize",
-        BeatTheAngel = 105 => "beat-the-angel",
-        OnTheTightRope = 106 => "on-the-tight-rope",
-        StarryHeavensHiroic = 107 => "starry-heavens-hiroic",
-        NewOneWorld = 108 => "new-one-world",
-        HiddenSorrow = 109 => "hidden-sorrow",
-        OnTheHillTheNight = 110 => "on-the-hill-that-night",
-        Placeholder111 = 111 => "placeholder111",
+    pub enum MusicId: u16 named {
+        0..=2: Placeholder0 = "placeholder0", TalesOfSymphonia, TheLandOfSylvarant;
+        3..=6: WalkingOnTetheAlla, TripOnTheShip, AviatorsRheaBird, DikeIMHome = "dirk-i-m-home";
+        7..=9: OldFamiliarScent, DesertFlower, AlongTheBeach;
+        10..=13: HarborTown, TownOfAWindAndRuins, WaterSymphony, WaterSymphonyDespair;
+        14..=17: VenturersColony, TheKingdomCity, DarksideOfMeltokio, TetheAllaCastle;
+        18..=19: AcademicCity, ShinobiLife;
+        20..=24: DeepestWoods, Anchoret, SerenadeOfElves, ASnowLight, DanceInTheSunshine;
+        25..=27: ForgottenCity, Nekonin = "katz-village", RestOfTheHeart;
+        28..=29: RestOfTheHeartSanctuary, RomanyCaravan;
+        30..=33: ASelfishWant, TalkAboutSylvarant, FarFromOurWorld, SearchASealSylvarant;
+        34..=38: UntoldDespair, Rovers, UndergroundPassage, DryTrail, InAShadowyWoods;
+        39: EscapeFromEnemyBase;
+        40..=43: ForestOfTheTreant, DerrisKharlanAppear, DerrisKharlanFear, DerrisKharlanShrine;
+        44..=47: DerrisKharlanRequiem, LastBattleWill, LastBattleDecision, SearchASealTetheAlla;
+        48..=49: Lloyd, LloydOcarinaVer;
+        50..=52: Collet = "collete", ColletItIsSad = "collete-it-is-sad", Genius = "genis";
+        53..=54: SecretFromTheBlueSky, Refill = "raine";
+        55..=57: RefillRelicalMode = "raine-relical-mode", Shihna = "sheena", Zelos;
+        58..=59: ZelosSeriousArrange, Presea;
+        60..=63: Placeholder60 = "placeholder60", Regal, Placeholder62 = "placeholder62", Kratos;
+        64..=66: Placeholder64 = "placeholder64", Mitos = "mithos", EncountWithRenegade;
+        67..=69: Placeholder67 = "placeholder67", EternalOath, UnsatisfiedDesire;
+        70..=74: JudgmentOfMana, SpiritsWhisper, DelightfulDay, BehindUs, StandingThePain;
+        75..=79: InTheAshs = "in-the-ashes", Overcome, DeepFear, OnTheVeryEdge, OffKey;
+        80..=83: Moonlight, AWoodCarvingStar, ShiningDew, ThankForAll;
+        84..=86: Placeholder84 = "placeholder84", FullForce, LikeAGlintOfLight;
+        87..=89: TheStruggleToSurvive, TheEndOfAThought, FightingOfTheSpirit;
+        90..=93: TheLawOfTheBattle, KeepYourGuardUp, KeenEdgedBlade, ItCanWaverAndFight;
+        94..=96: FinalDestination, WonTheBattle, NobodyKnows;
+        97..=98: HaveASweatDream = "have-a-sweet-dream", FunWithIdol;
+        99: Placeholder99 = "placeholder99";
+        100..=102: FloatingInTheAir, TheGrudge, Placeholder102 = "placeholder102";
+        103..=107: TheEdgeOfNowhere, Fatalize, BeatTheAngel, OnTheTightRope, StarryHeavensHiroic;
+        108..=109: NewOneWorld, HiddenSorrow;
+        110: OnTheHillTheNight = "on-the-hill-that-night";
+        111: Placeholder111 = "placeholder111";
     }
 }

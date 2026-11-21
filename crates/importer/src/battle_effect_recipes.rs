@@ -1,7 +1,8 @@
 //! Direct reader for the native `ef1` battle-effect program bank.
 //! Unsupported commands never become a partial program. The cross-source API
 //! can retain a whole unavailable program until its controller is implemented.
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use edits::EditState;
 use resonance_content::battle_effect::{
     EffectOperation, ModelParent, ParticleBirth, ScheduledEvent, UvAnimation, UvChange,
     declaration::Declaration,
@@ -9,11 +10,24 @@ use resonance_content::battle_effect::{
     visual::{Orientation, ParticleShape, ParticleTexture},
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 
 mod edits;
 mod particle;
-use edits::EditState;
+
+/// Command size in bytes and count of leading 32-bit operands. The remaining
+/// operands are 16-bit. Both source encodings use this layout.
+pub(crate) fn modifier_layout(opcode: u16) -> Result<(usize, usize)> {
+    Ok(match opcode {
+        0 | 2..=6 | 10..=12 | 23..=25 => (8, 0),
+        21 => (8, 1),
+        1 => (16, 3),
+        22 => (16, 0),
+        7 | 8 | 13..=15 | 26 | 27 | 30 => (12, 1),
+        18 => (12, 0),
+        9 => (24, 4),
+        _ => bail!("Steam particle modifier {opcode} is not converted"),
+    })
+}
 
 struct Row<'a>(&'a [u8]);
 
@@ -375,7 +389,7 @@ impl<'a> NativeBank<'a> {
                                 ..
                             }) = events.last()
                             else {
-                                anyhow::bail!("grouped effect has no predecessor");
+                                bail!("grouped effect has no predecessor");
                             };
                             let mut previous = ParticleBirth::clone(birth);
                             shift_lifetime(&mut previous, -1.);
@@ -415,7 +429,7 @@ impl<'a> NativeBank<'a> {
                         }
                     }
                 }
-                _ => anyhow::bail!("effect program requires retained edit"),
+                _ => bail!("effect program requires retained edit"),
             };
             events.push(ScheduledEvent { at, operation });
         }

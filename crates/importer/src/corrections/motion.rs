@@ -1,17 +1,15 @@
 //! Restore the missing cloth and hair settings on the rigs that retain their
 //! animation bindings. Costumes share parameters, but can have different chains.
-use crate::{authoring::read_json, output};
-use anyhow::Result;
+use crate::{character_models, figurines, mesh_mappings, monsters, prelude::*, world_actors};
 use resonance_content::{
     SceneMaterial, ScenePart,
     battle_model::document::{PartyDefinition, WeaponDefinition},
     field::document::Model as FieldModel,
     model_preview::ModelPreview,
     overworld::document::Model as WorldModel,
-    resources::{Key, Resource},
+    resources::Key,
     secondary_motion::{Parameter, PlaneDefinition},
 };
-use std::path::Path;
 
 mod presets;
 
@@ -128,46 +126,67 @@ fn blend_jewel(materials: &mut [SceneMaterial]) {
     }
 }
 
-fn edit<T: Resource>(library: &Path, path: &str, change: impl FnOnce(&mut T)) -> Result<()> {
-    let key = Key::<T>::new(path)?;
-    let entry = key.entry_path();
+fn edit<T: Resource>(library: &Path, key: Key<T>, change: impl FnOnce(&mut T)) -> Result<()> {
     // Focused updates stage only their selected party costumes or enemies.
-    if library.join(&entry).try_exists()? {
-        let mut model = read_json(library, &entry)?;
+    if library.join(key.entry_path()).try_exists()? {
+        let mut model = library.entry(&key)?;
         change(&mut model);
-        output::resource(library, &key, &model)?;
+        library.publish(&key, &model)?;
     }
     Ok(())
 }
 
 pub(crate) fn apply(library: &Path) -> Result<()> {
+    use presets::Owner::*;
+    let fields = mesh_mappings::source_bindings()?;
     for &(models, rules) in presets::RIGS {
-        for &key in models {
-            if key.starts_with("battle/party/") {
-                edit(library, key, |model: &mut PartyDefinition| {
-                    body(&mut model.parts, rules)
-                })?;
-            } else if key.starts_with("models/field/") {
-                edit(library, key, |model: &mut FieldModel| {
-                    body(&mut model.parts, rules)
-                })?;
-            } else if key.starts_with("models/previews/") {
-                edit(library, key, |model: &mut ModelPreview| {
-                    // The body and outline share motion. Leave equipment attachments alone.
-                    for part in model.parts.iter_mut().take(2) {
-                        restore(&mut part.scene, rules);
-                    }
-                    blend_jewel(&mut model.parts[0].scene.materials);
-                })?;
-            } else {
-                edit(library, key, |model: &mut WorldModel| {
-                    for part in &mut model.parts {
-                        restore(part, rules);
-                    }
-                    if model.rider.is_some() {
-                        blend_jewel(&mut model.parts[0].materials);
-                    }
-                })?;
+        let field = |model: &mut FieldModel| body(&mut model.parts, rules);
+        let preview = |model: &mut ModelPreview| {
+            // The body and outline share motion. Leave equipment attachments alone.
+            for part in model.parts.iter_mut().take(2) {
+                restore(&mut part.scene, rules);
+            }
+            blend_jewel(&mut model.parts[0].scene.materials);
+        };
+        for &owner in models {
+            match owner {
+                Party(name) => edit(
+                    library,
+                    Key::new(format!("battle/party/{name}"))?,
+                    |model: &mut PartyDefinition| body(&mut model.parts, rules),
+                )?,
+                Costume((actor, slot)) => {
+                    edit(library, character_models::source_key(actor, slot)?, field)?
+                }
+                Field(id) => {
+                    let key = match fields.find(id) {
+                        Some(k) => k.clone(),
+                        None => Key::new(format!("models/field/unidentified/model-{id}"))?,
+                    };
+                    edit(library, key, field)?;
+                }
+                Local(name) => edit(library, Key::new(format!("models/field/{name}"))?, field)?,
+                Figurine(id) => {
+                    let (name, _) = figurines::identity(id)?;
+                    edit(
+                        library,
+                        Key::new(format!("models/previews/figurines/{name}"))?,
+                        preview,
+                    )?;
+                }
+                Monster(id) => edit(library, monsters::preview_key(id)?, preview)?,
+                World(id) => edit(
+                    library,
+                    world_actors::source_key(id)?,
+                    |model: &mut WorldModel| {
+                        for part in &mut model.parts {
+                            restore(part, rules);
+                        }
+                        if model.rider.is_some() {
+                            blend_jewel(&mut model.parts[0].materials);
+                        }
+                    },
+                )?,
             }
         }
     }
@@ -175,7 +194,7 @@ pub(crate) fn apply(library: &Path) -> Result<()> {
     // Kusanagi's tassel is present on both weapon models.
     edit(
         library,
-        "meshes/equipment/kusanagi-blade",
+        Key::new("meshes/equipment/kusanagi-blade")?,
         |blade: &mut WeaponDefinition| {
             for part in blade.parts.values_mut() {
                 for layer in &mut part.layers {

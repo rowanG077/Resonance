@@ -1,14 +1,12 @@
 //! Steam encounter records directly into the shared named formation catalogue.
-use crate::{monsters, package::Resident, pe, source::Source};
-use crate::{output, world_encounters::pool_source_key};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::world_encounters::pool_source_key;
+use crate::{monsters, package::Resident};
 use resonance_content::{
     battle_enemy::document as enemy,
     battle_formation::WeightedFormation,
     battle_rules::{self, Formation, FormationPool, Hunting},
-    resources::NativeBindings,
 };
-use std::{collections::BTreeSet, path::Path};
 
 struct Tables<'a> {
     records: &'a [[u8; 128]],
@@ -58,12 +56,12 @@ fn read(package: &Resident, enemies: NativeBindings<enemy::Entry>) -> Result<Tab
         );
     }
     for row in pools {
-        let count = pe::word(row, 0)?;
+        let count = word(row, 0)?;
         ensure!((1..=6).contains(&count), "invalid encounter pool");
         for slot in 0..count as usize {
             ensure!(
-                usize::from(pe::half(row, 4 + slot * 2)?) < records.len()
-                    && pe::half(row, 16 + slot * 2)? > 0,
+                usize::from(half(row, 4 + slot * 2)?) < records.len()
+                    && half(row, 16 + slot * 2)? > 0,
                 "invalid encounter pool"
             );
         }
@@ -115,12 +113,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     // up the name in the localized monster table, which
     // supplies every monster we import, including the tutorial encounters.
     table.publish(library)?;
-    output::json(&library.join(enemy::MAPPINGS), &enemies)
+    library.save(enemy::MAPPINGS, &enemies)
 }
 
 impl Tables<'_> {
     fn enemy(&self, row: &[u8], slot: u8) -> Result<&enemy::Key> {
-        let id = pe::half(row, 8 + usize::from(slot) * 2)? as i16;
+        let id = half(row, 8 + usize::from(slot) * 2)? as i16;
         self.enemies.target(u32::try_from(id)?)
     }
 
@@ -197,8 +195,8 @@ impl Tables<'_> {
                 weapon_variant: row[40 + index],
                 position: if row[6] & 2 == 0 {
                     Some([
-                        pe::half(row, 56 + index * 4)? as i16,
-                        pe::half(row, 58 + index * 4)? as i16,
+                        half(row, 56 + index * 4)? as i16,
+                        half(row, 58 + index * 4)? as i16,
                     ])
                 } else {
                     None
@@ -219,10 +217,7 @@ impl Tables<'_> {
         Ok(battle_rules::Formation {
             actors,
             bonus_drops: Default::default(),
-            reserves: (0..row[5])
-                .filter(|slot| !slots.contains(slot))
-                .map(resource)
-                .collect::<Result<_>>()?,
+            reserves: read_table((0..row[5]).filter(|slot| !slots.contains(slot)), resource)?,
             play_music: row[6] & 0x10 == 0,
             celebrate: row[6] & 0x20 == 0,
             victory_performance: row[6] & 0x80 == 0,
@@ -234,32 +229,30 @@ impl Tables<'_> {
     fn publish(&self, library: &Path) -> Result<()> {
         let bindings = self.bindings()?;
         for (id, row) in self.records.iter().enumerate() {
-            output::resource(library, bindings.target(id as u32)?, &self.formation(row)?)?;
+            library.publish(bindings.target(id as u32)?, &self.formation(row)?)?;
         }
         let mut pools = Vec::new();
         for (id, row) in self.pools.iter().enumerate() {
             let key = pool_source_key(u16::try_from(id)?)?;
-            let choices = (0..pe::word(row, 0)? as usize)
-                .map(|slot| {
-                    Ok(WeightedFormation {
-                        formation: bindings
-                            .target(u32::from(pe::half(row, 4 + slot * 2)?))?
-                            .clone(),
-                        weight: pe::half(row, 16 + slot * 2)?,
-                    })
+            let choices = read_table(0..word(row, 0)? as usize, |slot| {
+                Ok(WeightedFormation {
+                    formation: bindings
+                        .target(u32::from(half(row, 4 + slot * 2)?))?
+                        .clone(),
+                    weight: half(row, 16 + slot * 2)?,
                 })
-                .collect::<Result<_>>()?;
+            })?;
             let mut pool = battle_rules::FormationPool {
                 choices,
                 hunting: Default::default(),
             };
             prepare_pool(id, row, &mut pool)?;
-            output::resource(library, &key, &pool)?;
+            library.publish(&key, &pool)?;
             pools.push((u32::try_from(id)?, key));
         }
-        output::json(&library.join("bindings/formations.jsonc"), &bindings)?;
-        output::json(
-            &library.join("bindings/encounter-pools.jsonc"),
+        library.save("bindings/formations.jsonc", &bindings)?;
+        library.save(
+            "bindings/encounter-pools.jsonc",
             &NativeBindings::<FormationPool>::new(pools)?,
         )
     }

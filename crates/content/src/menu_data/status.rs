@@ -91,7 +91,7 @@ pub struct FormExSkills {
 }
 
 /// A battle-only replacement. The wearer retains their field identity and progression.
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse(unison_artes), omit_none, strict, PartialEq)]
 pub struct BattleForm {
     pub model: crate::battle_model::document::PartyKey,
     pub profile: crate::battle_rules::ProfileKey,
@@ -113,7 +113,6 @@ pub struct BattleForm {
     #[serde(skip)]
     pub learnable: BTreeSet<crate::arte::document::Key>,
     /// Eligible U. Attack assignments, in menu order. The first is the default.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unison_artes: Vec<crate::arte::document::Key>,
     pub guard: crate::arte::document::Key,
     pub normal_combo_limit: u8,
@@ -254,89 +253,53 @@ pub struct FormTrack {
 }
 
 /// A hidden finisher follows contact or replaces a command at activation.
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(after, replace, minimum_level), strict, PartialEq)]
 pub struct OverlimitLink {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<crate::arte::document::Key>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replace: Vec<crate::arte::document::Key>,
     pub finisher: crate::arte::document::Key,
     #[serde(default)]
     pub hold_attack: bool,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub minimum_level: u8,
 }
 
-#[symphonia_script::asset(Default, PartialEq)]
+#[symphonia_script::asset(sparse, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub battle_form: Option<BattleForm>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub combo_damage: ComboDamage,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub free_arte_chance: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub attack_element: Option<Element>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub neutral_resistance: i8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub resistance: BTreeMap<Element, i8>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub critical_chance_bonus: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub technique_drift: i8,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub species_bonus: Option<crate::battle_profile::Species>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub stat_bonuses: Vec<ExStatBonus>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub tp_discount: TpDiscount,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub rescue: Option<EquipmentRescue>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub immunities: std::collections::BTreeSet<EquipmentAilment>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub ailments: std::collections::BTreeSet<EquipmentAilment>,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub hp_regeneration: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub tp_regeneration: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub movement_bonus: i16,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub experience_percent: u8,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub ailment_resistance: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub short_stun: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub faster_casting: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub kill_hp_recovery: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub kill_tp_recovery: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub physical_damage_boost: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub physical_damage_reduction: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub magic_damage_boost: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub gald_one_and_a_half: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub gald_double: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub defense_halved: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub quick_escape: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub kills_damage: bool,
     /// Named status-page descriptions; these never select gameplay effects.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub descriptions: Vec<crate::items::DescriptionKey>,
     /// A selected item whose behavior is unavailable cannot enter battle.
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub unsupported_modifier: bool,
 }
 

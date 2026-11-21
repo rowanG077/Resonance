@@ -1,10 +1,12 @@
 //! Resolve Steam battle voice roles before decoding actor profiles.
-use crate::battle_enemy_profile::{enemy_profile_with_voices, party_profile_with_voices};
-use crate::{battle_voices, pe};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    battle_enemy_profile::{enemy_profile_with_voices, party_profile_with_voices},
+    battle_voices,
+    prelude::*,
+};
 use resonance_content::battle_profile::Profile;
 
-pub(crate) fn party(image: &pe::Image) -> Result<Vec<Profile>> {
+pub(crate) fn party(image: &PeImage) -> Result<Vec<Profile>> {
     use symphonia_constants::PartyCharacterId::{Kratos, Raine, Regal, Zelos};
     ensure!(
         image.slice(0x442ad3, 14)?
@@ -22,18 +24,14 @@ pub(crate) fn party(image: &pe::Image) -> Result<Vec<Profile>> {
     );
     let item_for_ally = request(0x466f57)?;
     let healing_target_lost = request(0x42674c)?;
-    let mut profiles = image
-        .slice(0x8e1f18, 9 * 512)?
-        .as_chunks::<512>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
+    let mut profiles = read_rows(
+        image.rows::<512>(0x8e1f18, 9)?.iter().enumerate(),
+        |(index, row)| {
             let mut voices = battle_voices::actor(&selectors, row)?;
             if let Some(voices) = &mut voices {
                 voices.aid_received = Some(battle_voices::role(aid_received, row)?);
                 voices.item_for_ally = Some(battle_voices::role(item_for_ally, row)?);
-                voices.alternate_defeat = battle_voices::sound(pe::word(row, 0xf8)?)?;
+                voices.alternate_defeat = battle_voices::sound(word(row, 0xf8)?)?;
                 // Only these actors learn healing spells. The same stream offsets
                 // in other characters' banks can contain unrelated dialogue.
                 if matches!(
@@ -46,8 +44,8 @@ pub(crate) fn party(image: &pe::Image) -> Result<Vec<Profile>> {
             }
             party_profile_with_voices(row, voices)
                 .with_context(|| format!("party profile {}", index + 1))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        },
+    )?;
     battle_voices::party_extras(image, &mut profiles)?;
     Ok(profiles)
 }
@@ -56,7 +54,7 @@ pub(crate) fn enemy(bytes: &[u8], nodes: &[String], selectors: &[u32]) -> Result
     let mut voices = battle_voices::actor(selectors, bytes)?;
     // The enemy victory stream is a separate full-width profile field.
     if let Some(voices) = &mut voices {
-        voices.enemy_victory = battle_voices::sound(pe::word(bytes, 0xac)?)?;
+        voices.enemy_victory = battle_voices::sound(word(bytes, 0xac)?)?;
     }
     enemy_profile_with_voices(bytes, nodes, voices)
 }
@@ -65,7 +63,7 @@ pub(crate) fn enemy(bytes: &[u8], nodes: &[String], selectors: &[u32]) -> Result
 /// incoming attacks use the adjusted radius. Preserve bone names because
 /// the same joints also anchor animations and effects.
 pub(crate) fn bind_marker_radii(
-    image: &pe::Image,
+    image: &PeImage,
     enemy: u16,
     nodes: &[String],
     profile: &mut Profile,
@@ -79,7 +77,7 @@ pub(crate) fn bind_marker_radii(
     } else {
         return Ok(());
     };
-    let step = image.double_as_float(image.word(0x443521)?)?;
+    let step = image.load_double(0x443521)?;
     for node in nodes {
         if let Some(size) = resonance_content::battle_profile::marker_units(node, &[b"mo"])?
             && from.is_none_or(|required| size == required)

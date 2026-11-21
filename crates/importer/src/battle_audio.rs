@@ -1,20 +1,17 @@
 //! Shared battle cues select the native recordings through named sound bindings.
-use crate::{audio_effects, audio_streams::SoundBindings, output, pe, source::Source};
-use anyhow::{Context, Result, ensure};
-use resonance_content::battle_audio::{document, spatial_controls};
+use crate::{audio_effects, audio_streams::SoundBindings, prelude::*};
 use resonance_content::{
+    battle_audio::{document, spatial_controls},
     battle_voice::Sound,
     field_audio::document::{EFFECTS, SPEECH},
-    resources::NativeBindings,
     sound,
 };
-use std::path::Path;
 
 pub(crate) type Audio<'a> =
     dyn Fn(resonance_content::battle_voice::Sound) -> Result<resonance_content::sound::Key> + 'a;
 
 /// Add the common battle aliases while the effect bindings are still in memory.
-pub(crate) fn bind_cues(image: &pe::Image, mappings: &mut SoundBindings) -> Result<()> {
+pub(crate) fn bind_cues(image: &PeImage, mappings: &mut SoundBindings) -> Result<()> {
     use symphonia_constants::BattleCue::*;
     // Backstep (motion 28) and breakfall (motion 17) share one recording.
     // The results screen also shares CookingSuccess with treasure rewards.
@@ -94,10 +91,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             image.float(0x882da4)?,
         ])?,
     };
-    output::json(&library.join(document::PATH), &definition).context("battle audio settings")
+    library
+        .save(document::PATH, &definition)
+        .context("battle audio settings")
 }
 
-fn scene_mix(image: &pe::Image) -> Result<document::SceneMix> {
+fn scene_mix(image: &PeImage) -> Result<document::SceneMix> {
     // Martial and stored spell scenes share the same music and actor controls.
     let music_percent = image.byte(0x40c893)?;
     let fade_ms = image.word(0x40c8a7)?;
@@ -130,11 +129,11 @@ fn scene_mix(image: &pe::Image) -> Result<document::SceneMix> {
 }
 
 pub fn sound_keys(library: &Path) -> Result<impl Fn(Sound) -> Result<sound::Key>> {
-    let effects: NativeBindings<sound::Definition> = crate::authoring::read_json(library, EFFECTS)?;
-    let voices: NativeBindings<sound::Definition> = crate::authoring::read_json(library, SPEECH)?;
+    let effects: NativeBindings<sound::Definition> = library.load(EFFECTS)?;
+    let voices: NativeBindings<sound::Definition> = library.load(SPEECH)?;
     Ok(move |sound| match sound {
         Sound::Cue(id) => effects.target(id.into()).cloned(),
         Sound::Stream(id) => voices.target(id.into()).cloned(),
-        Sound::Named(_) => anyhow::bail!("prepared sound in native battle input"),
+        Sound::Named(_) => bail!("prepared sound in native battle input"),
     })
 }

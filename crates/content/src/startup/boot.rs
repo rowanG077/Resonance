@@ -5,25 +5,17 @@ use anyhow::{Result, ensure};
 #[serde(transparent)]
 pub struct Sequence(pub Vec<Logo>);
 
-#[symphonia_script::asset(omit_none, strict, PartialEq)]
+#[symphonia_script::asset(sparse(background), omit_none, strict, PartialEq)]
 pub struct Logo {
     #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub size: [u32; 2],
     /// Start fading out at this update, measured from this logo's entry.
     pub fade_out_at: u32,
-    #[serde(default = "fade_ticks", skip_serializing_if = "is_default_fade")]
+    #[initial(64)]
     pub fade_ticks: u32,
     pub skip_after: Option<u32>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub background: [u8; 3],
-}
-
-fn fade_ticks() -> u32 {
-    64
-}
-fn is_default_fade(value: &u32) -> bool {
-    *value == fade_ticks()
 }
 
 impl Sequence {

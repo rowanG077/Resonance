@@ -35,8 +35,5 @@ pub(crate) fn normalize(
             *color = normalized(*color);
         }
     }
-    output::write(
-        &library.join(&scene.mesh),
-        &model.glb(&model.materials.tints())?,
-    )
+    library.save_bytes(&scene.mesh, &model.glb(&model.materials.tints())?)
 }

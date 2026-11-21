@@ -13,6 +13,8 @@ pub use compile::{check_library, compile_menu_painter, selected_sources};
 pub use format::{format, format_modules};
 pub use reference::{native_reference, native_reference_with_parameters};
 
+type Checked<T = ()> = Result<T, Diagnostic>;
+
 /// A source ending in this line takes its messages from a separate language file.
 pub const MESSAGE_MARKER: &str = "// localized messages\n";
 
@@ -29,7 +31,7 @@ pub fn message_separator(source: &[u8]) -> Option<&'static str> {
 
 /// Check the translation before joining it to a module or included scenario part.
 /// The complete script resolves imports, type-checks templates and links references.
-pub fn validate_messages(file: &str, source: &str) -> Result<(), Diagnostic> {
+pub fn validate_messages(file: &str, source: &str) -> Checked {
     let tokens = syntax::lex(file, source)?;
     let mut input = syntax::Cursor::new(&tokens);
     if input.token().is("message") || input.token().is("pub") {
@@ -65,7 +67,7 @@ impl std::fmt::Display for ScriptKind {
 }
 
 /// Read the required leading `script` declaration.
-pub fn script_kind(module: &str, source: &str) -> Result<ScriptKind, Diagnostic> {
+pub fn script_kind(module: &str, source: &str) -> Checked<ScriptKind> {
     let tokens = syntax::lex(module, source)?;
     Ok(syntax::Cursor::new(&tokens)
         .authored_entry()?
@@ -105,7 +107,7 @@ pub fn compile(
     entry_module: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
-) -> Result<Compilation, Diagnostic> {
+) -> Checked<Compilation> {
     let Some(source) = sources.source(entry_module) else {
         return compile::compile(entry_module, sources, natives, None);
     };
@@ -132,7 +134,7 @@ pub fn compile_assets(
     sources: &impl SourceResolver,
     graph: &symphonia_script::schema::Graph,
     root: symphonia_script::schema::TypeId,
-) -> Result<Compilation, Diagnostic> {
+) -> Checked<Compilation> {
     compile::compile_assets(module, sources, graph, root)
 }
 
@@ -141,6 +143,6 @@ pub fn check(
     entry_module: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
-) -> Result<(), Diagnostic> {
+) -> Checked {
     compile(entry_module, sources, natives).map(|_| ())
 }

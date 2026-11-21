@@ -1,7 +1,7 @@
 //! Native title artwork on the 640 × 480 UI canvas.
-use crate::authoring::{read_json, source_key};
-use crate::{output, source::Source, ui_images};
-use anyhow::{Result, ensure};
+use crate::authoring::source_key;
+use crate::prelude::*;
+use crate::ui_images;
 use resonance_content::{
     font::UiTexture,
     startup::{
@@ -9,7 +9,6 @@ use resonance_content::{
         boot::{Logo, Sequence},
     },
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::{FieldId, MusicId};
 
 const TITLE: [&str; 16] = [
@@ -55,7 +54,7 @@ fn title_images(
 }
 
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let mut title: startup::Definition = read_json(english, startup::PATH)?;
+    let mut title: startup::Definition = english.load(startup::PATH)?;
     let images = title_images(source, stage, true)?;
     for art in &mut title.artwork {
         for slot in std::iter::once(&mut art.image).chain(&mut art.selected_image) {
@@ -65,7 +64,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
         }
     }
     title.validate()?;
-    output::json(&stage.join(startup::PATH), &title)
+    stage.save(startup::PATH, &title)
 }
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
@@ -95,7 +94,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     }
     let boot = Sequence(logos);
     boot.duration()?;
-    output::json(&output.join(startup::BOOT), &boot)?;
+    output.save(startup::BOOT, &boot)?;
     let artwork = |name: &str, choice: Option<Choice>, top| Artwork {
         image: images[name].clone(),
         selected_image: choice.map(|_| images[format!("{name}-highlighted").as_str()].clone()),
@@ -118,5 +117,5 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         alternate_opening: Some(13),
     };
     title.validate()?;
-    output::json(&output.join(startup::PATH), &title)
+    output.save(startup::PATH, &title)
 }

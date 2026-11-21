@@ -1,46 +1,34 @@
 //! Unison attack recipes, opener timings and scene bindings from the Steam executable.
-use crate::output;
 use crate::{
-    battle_audio::Audio, battle_martial::track_sounds, battle_voices, characters, pe,
-    source::Source, techniques, text::Menu,
-};
-use crate::{
+    battle_audio::Audio,
+    battle_martial::{CommandSet, track_sounds},
     battle_party_native::{HitRules, action_pose},
-    le::{half, signed, word},
+    battle_voices, characters,
+    prelude::*,
+    techniques,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     action,
+    battle_action::{ActionHit, ContactAttachments, MeleeContact},
     battle_normal::Event,
+    battle_projectile::{DamageKind, HitShape},
     battle_rules::{Unison, UnisonMember, unison},
     battle_scene::document as scene,
     battle_unison::{
-        Callback, Execution, Feedback, Host, Origin, PairVoice, Prelude, Role, RolePlacement,
-        RoleSource,
+        Callback, Execution, Feedback, Host, Opener, Origin, PairVoice, Prelude, Role,
+        RolePlacement, RoleSource,
     },
     battle_voice::Sound,
-    resources::NativeBindings,
-};
-use resonance_content::{
-    battle_action::{ActionHit, ContactAttachments, MeleeContact},
-    battle_projectile::{DamageKind, HitShape},
-    battle_unison::Opener,
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 use symphonia_constants::{BattleSequenceId, PartyCharacterId};
-mod extra_lower;
-mod extra_upper;
+mod added;
 mod innocent;
 mod stock;
 
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
     use resonance_content::battle_unison::{Catalogue, PATH};
-    let mut catalogue: Catalogue = crate::authoring::read_json(english, PATH)?;
-    let scenes: NativeBindings<scene::Definition> =
-        crate::authoring::read_json(english, scene::TECHNIQUES)?;
+    let mut catalogue: Catalogue = english.load(PATH)?;
+    let scenes: NativeBindings<scene::Definition> = english.load(scene::TECHNIQUES)?;
     let translated = combinations(&source.menu()?)?;
     ensure!(
         catalogue.combinations.len() == translated.len(),
@@ -54,7 +42,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
         row.name = native.name;
     }
     catalogue.validate()?;
-    output::json(&stage.join(PATH), &catalogue)
+    stage.save(PATH, &catalogue)
 }
 
 pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result<()> {
@@ -66,15 +54,15 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
     let mut placements = BTreeMap::new();
     for (native, row) in techniques::technique_rows(image)? {
         let key = techniques::source_key(native.into())?;
-        let ingredient = matching.target(pe::half(row, 0)?.into())?;
+        let ingredient = matching.target(half(row, 0)?.into())?;
         let matches = (*ingredient != key).then(|| ingredient.clone());
         placements.insert(
             key,
             unison::Placement {
                 matches,
                 altitude: u32::from(row[0x53]),
-                distance: pe::half(row, 0x54)?,
-                duration: pe::half(row, 0x56)?,
+                distance: half(row, 0x54)?,
+                duration: half(row, 0x56)?,
                 draw_resolved_start: false,
             },
         );
@@ -83,8 +71,7 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
     for row in rows {
         let execution = match row.native_id {
             306 => innocent::read(image),
-            319..=322 => extra_lower::read(image, &row),
-            323..=326 => extra_upper::read(image, row.native_id),
+            319..=326 => added::read(image, &row),
             _ => stock::read(row.native_id, row.id),
         }
         .with_context(|| format!("Unison combination {}", row.id))?;
@@ -111,12 +98,9 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
         combinations,
     };
     document.validate()?;
-    output::json(&library.join(unison::MATCHING), &matching)?;
-    output::json(
-        &library.join(resonance_content::battle_unison::PATH),
-        &document,
-    )?;
-    output::json(&library.join(scene::TECHNIQUES), &scenes)
+    library.save(unison::MATCHING, &matching)?;
+    library.save(resonance_content::battle_unison::PATH, &document)?;
+    library.save(scene::TECHNIQUES, &scenes)
 }
 
 fn combinations(menu: &Menu<'_>) -> Result<Vec<NativeCombination>> {
@@ -176,7 +160,7 @@ pub(crate) fn scene_mappings(
                 324 => "gospel",
                 325 => "gungnir",
                 326 => "purgatory-seal",
-                _ => anyhow::bail!("unnamed Steam battle sequence {id}"),
+                _ => bail!("unnamed Steam battle sequence {id}"),
             };
             format!("{name}-{id:04}")
         };
@@ -189,7 +173,7 @@ pub(crate) fn scene_mappings(
 }
 
 fn openers(
-    image: &pe::Image,
+    image: &PeImage,
     library: &Path,
     audio: &Audio<'_>,
 ) -> Result<BTreeMap<resonance_content::characters::Key, UnisonMember>> {
@@ -233,7 +217,7 @@ fn openers(
     Ok(members)
 }
 
-fn host(image: &pe::Image, scenes: &NativeBindings<scene::Definition>) -> Result<Host> {
+fn host(image: &PeImage, scenes: &NativeBindings<scene::Definition>) -> Result<Host> {
     let negative = image.float(0x882a00)?;
     Ok(Host {
         placement: [
@@ -255,13 +239,12 @@ fn host(image: &pe::Image, scenes: &NativeBindings<scene::Definition>) -> Result
             // comparisons reverse the subtraction before placing the actors.
             first_x: image.double_as_float(0x883ef8)?,
             spacing: -image.double_as_float(0x882d60)?,
-            mirrored_scenes: [0x47326b, 0x473275, 0x47327f]
-                .into_iter()
-                .map(|at| scenes.target(image.word(at)?).cloned())
-                .collect::<Result<_>>()?,
+            mirrored_scenes: read_table([0x47326b, 0x473275, 0x47327f], |at| {
+                scenes.target(image.word(at)?).cloned()
+            })?,
             camera_eye: [0., image.float(0x8830a0)?, image.float(0x882f5c)?],
             camera_target: [0., image.float(0x8835c0)?, 0.],
-            color: image.slice(0x473008, 3)?.try_into()?,
+            color: *image.bytes::<3>(0x473008)?,
         },
     })
 }
@@ -328,7 +311,7 @@ fn projectile(member: u8, hit_variant: u8, origin: Origin) -> Callback {
     }
 }
 
-fn voice(image: &pe::Image, operand: u32) -> Result<Callback> {
+fn voice(image: &PeImage, operand: u32) -> Result<Callback> {
     Ok(Callback::Ordinary(Event::Voice(battle_voices::sound(
         image.word(operand)?,
     )?)))
@@ -455,31 +438,7 @@ pub fn decode_openers(source: OpenerSource<'_>) -> Result<[Opener; 9]> {
         .context("Unison opening timeline overflow")
     };
     let mut events = vec![(0, Event::Pose(pose))];
-    let commands = source.commands;
-    let mut at = 0;
-    loop {
-        let tick = signed(commands, at)?;
-        if tick == -1 {
-            break;
-        }
-        ensure!(tick >= 0, "invalid Unison command time");
-        let (event, size) = match half(commands, at + 2)? {
-            0 => (
-                Event::Forward(f32::from(signed(commands, at + 4)?) / 10.),
-                6,
-            ),
-            13 => (
-                Event::Trail {
-                    slot: half(commands, at + 4)?.try_into()?,
-                    duration: half(commands, at + 6)?,
-                },
-                8,
-            ),
-            code => anyhow::bail!("unsupported Unison opening command {code}"),
-        };
-        events.push((elapsed(tick as u16)?, event));
-        at += size;
-    }
+    CommandSet::Opener.read(source.commands, 0, &mut events, elapsed)?;
     let duration = half(source.config, 0)?;
     ensure!(duration > 0, "empty Unison opener");
     let recovery = half(source.config, 2)?;
@@ -511,12 +470,9 @@ pub fn decode_combinations(
         !table.is_empty() && table.len().is_multiple_of(64) && table.len() / 64 <= u8::MAX as usize,
         "invalid Unison combination table length"
     );
-    table
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
+    read_table(
+        table.as_chunks::<64>().0.iter().enumerate(),
+        |(index, row)| {
             let native_id = half(row, 4)?;
             ensure!(
                 native_id != 0 && half(row, 6)? == 2 && row[0x3a..0x3c] == [0; 2],
@@ -543,6 +499,6 @@ pub fn decode_combinations(
                 duration: half(row, 0x38)?,
                 camera_pitch: float(row, 0x3c)?,
             })
-        })
-        .collect()
+        },
+    )
 }

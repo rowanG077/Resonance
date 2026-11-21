@@ -14,14 +14,13 @@ pub struct Recording {
     pub sample_rate: Option<u32>,
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(background), strict)]
 pub struct Definition {
     pub style: Style,
     pub scroll: Scroll,
     pub blocks: Vec<Block>,
     pub music: Recording,
     /// Optional MPEG-1 background. Only the separate music drives the roll.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[asset_schema(as = "Option<crate::media::links::VideoFile>")]
     pub background: Option<String>,
     pub final_hold_ticks: u32,
@@ -29,12 +28,11 @@ pub struct Definition {
 
 /// Text advances one normal line after its last line. Images do not advance;
 /// an explicit gap positions the following block. All distances are pixels.
-#[symphonia_script::asset(omit_none, PartialEq)]
+#[symphonia_script::asset(sparse(align, offset_x), omit_none, PartialEq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Block {
     Text {
         lines: Vec<String>,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         align: Alignment,
         line_spacing: Option<u16>,
     },
@@ -45,7 +43,6 @@ pub enum Block {
         #[asset_schema(as = "crate::media::links::ImageFile")]
         image: String,
         size: [u32; 2],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         offset_x: f32,
     },
 }

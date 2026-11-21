@@ -121,47 +121,45 @@ pub struct TraceEntry {
     pub argument_depth: usize,
 }
 #[derive(Debug, Clone)]
-enum Payload {
+enum Value {
     Native(NativeValue),
+    /// Only scenario loads can carry a writable address through a calculation.
+    Reference(NativeValue, u16, Width),
+    /// Only tagged local handles survive collection at a suspension boundary.
+    Text(i32),
     Managed(crate::value::Value),
 }
-#[derive(Debug, Clone)]
-struct Value {
-    payload: Payload,
-    reference: Option<(u16, Width)>,
-    is_text: bool,
-}
 impl Value {
-    fn scalar(number: i32) -> Self {
-        Self::native(NativeValue::Scalar(number))
+    fn scalar(word: i32) -> Self {
+        Self::Native(word.into())
     }
-    fn native(value: NativeValue) -> Self {
-        Self {
-            payload: Payload::Native(value),
-            reference: None,
-            is_text: false,
-        }
-    }
-    fn managed(value: crate::value::Value) -> Self {
-        Self {
-            payload: Payload::Managed(value),
-            reference: None,
-            is_text: false,
-        }
-    }
-    fn native_value(&self) -> Result<NativeValue, Fault> {
-        match &self.payload {
-            Payload::Native(value) => Ok(value.clone()),
-            _ => Err(Fault::Managed(
+    fn into_native(self) -> Execution<NativeValue> {
+        match self {
+            Self::Native(value) | Self::Reference(value, ..) => Ok(value),
+            Self::Text(word) => Ok(word.into()),
+            Self::Managed(_) => Err(Fault::Managed(
                 "metadata value crossed the native ABI".into(),
             )),
         }
     }
-    fn scalar_number(&self) -> Result<i32, Fault> {
-        self.native_value()?
-            .as_scalar()
-            .map_err(Fault::ResourceValue)
+    fn native_value(&self) -> Execution<NativeValue> {
+        self.clone().into_native()
     }
+    fn scalar_number(&self) -> Execution<i32> {
+        match self {
+            Self::Text(word) => Ok(*word),
+            Self::Native(value) | Self::Reference(value, ..) => {
+                value.as_scalar().map_err(Fault::ResourceValue)
+            }
+            Self::Managed(_) => Err(Fault::Managed(
+                "metadata value crossed the native ABI".into(),
+            )),
+        }
+    }
+}
+type Execution<T = ()> = Result<T, Fault>;
+fn scalar_values(values: &[i32]) -> Vec<NativeValue> {
+    values.iter().copied().map(NativeValue::from).collect()
 }
 #[derive(Debug, Clone, Copy)]
 enum Status {
@@ -174,16 +172,17 @@ enum Status {
 
 #[derive(Debug, Clone, Copy)]
 enum Completion {
-    Native {
-        returns_value: bool,
-        result_type: Option<Type>,
-    },
-    Task {
-        results: u16,
-    },
-    Screen {
-        interface: u16,
-    },
+    Native(Reply),
+    Task(u16),
+    Screen(u16),
+}
+
+/// Authored results carry a checked layout. Original calls declare only whether
+/// they produce a word. Keep the same contract across suspension.
+#[derive(Debug, Clone, Copy)]
+enum Reply {
+    Scenario(bool),
+    Authored(Option<Type>),
 }
 
 #[derive(Debug, Clone)]
@@ -233,15 +232,7 @@ impl Vm {
         entry: u32,
         arguments: &[i32],
     ) -> Result<Self, VmError> {
-        Self::with_values(
-            program,
-            entry,
-            &arguments
-                .iter()
-                .copied()
-                .map(NativeValue::from)
-                .collect::<Vec<_>>(),
-        )
+        Self::with_values(program, entry, &scalar_values(arguments))
     }
     pub fn with_values(
         program: Arc<Program>,
@@ -261,7 +252,7 @@ impl Vm {
             program,
             entry,
             function,
-            arguments.iter().cloned().map(Value::native),
+            arguments.iter().cloned().map(Value::Native),
         )?;
         vm.entry_assets = assets;
         Ok(vm)
@@ -357,7 +348,7 @@ impl Vm {
     pub fn result_values(&self) -> Option<Vec<NativeValue>> {
         self.results(Value::native_value)
     }
-    fn results<T>(&self, read: fn(&Value) -> Result<T, Fault>) -> Option<Vec<T>> {
+    fn results<T>(&self, read: fn(&Value) -> Execution<T>) -> Option<Vec<T>> {
         self.program.authored()?;
         if !matches!(self.status, Status::Halted) {
             return None;
@@ -458,8 +449,8 @@ impl Vm {
                 .chain(&self.values)
                 .chain(&self.arguments);
             self.texts
-                .retain_handles(slots.filter_map(|v| match v.payload {
-                    Payload::Native(NativeValue::Scalar(word)) if v.is_text => Some(word),
+                .retain_handles(slots.filter_map(|slot| match slot {
+                    Value::Text(word) => Some(*word),
                     _ => None,
                 }));
         }
@@ -513,20 +504,16 @@ impl Vm {
         check: AssetCheck<'_>,
     ) -> Result<(), VmError> {
         self.finish_pending(Fault::NotSuspended, |vm, completion| {
-            let Completion::Native {
-                returns_value,
-                result_type,
-            } = completion
-            else {
+            let Completion::Native(reply) = completion else {
                 return None;
             };
-            Some(vm.return_value(result, returns_value, result_type, memory, check))
+            Some(vm.return_value(reply, result, memory, check))
         })
     }
     fn finish_pending(
         &mut self,
         wrong_kind: Fault,
-        finish: impl FnOnce(&mut Self, Completion) -> Option<Result<(), Fault>>,
+        finish: impl FnOnce(&mut Self, Completion) -> Option<Execution>,
     ) -> Result<(), VmError> {
         if let Status::Pending { pc, completion } = self.status
             && let Some(result) = finish(self, completion)
@@ -554,7 +541,7 @@ impl Vm {
         results: impl ExactSizeIterator<Item = NativeValue>,
     ) -> Result<(), VmError> {
         self.finish_pending(Fault::TaskCompletion, |vm, completion| {
-            let Completion::Task { results: count } = completion else {
+            let Completion::Task(count) = completion else {
                 return None;
             };
             Some(vm.task_values(results, count))
@@ -564,67 +551,63 @@ impl Vm {
         &mut self,
         results: impl ExactSizeIterator<Item = NativeValue>,
         count: u16,
-    ) -> Result<(), Fault> {
+    ) -> Execution {
         if results.len() != usize::from(count) {
             return Err(Fault::CallShape);
         }
         self.push_results(results)
     }
-    fn push_results(
-        &mut self,
-        results: impl ExactSizeIterator<Item = NativeValue>,
-    ) -> Result<(), Fault> {
+    fn push_results(&mut self, results: impl ExactSizeIterator<Item = NativeValue>) -> Execution {
         if self.values.len() + results.len() > AUTHORED_VALUE_LIMIT {
             return Err(Fault::AuthoredLimit);
         }
-        self.values.extend(results.map(Value::native));
+        self.values.extend(results.map(Value::Native));
         Ok(())
     }
     fn return_value(
         &mut self,
+        reply: Reply,
         value: Option<NativeValue>,
-        expected: bool,
-        result_type: Option<Type>,
         memory: &mut Memory,
         check: AssetCheck<'_>,
-    ) -> Result<(), Fault> {
-        if value.is_some() != expected {
-            return Err(Fault::NativeResult);
-        }
-        if let Some(value) = value {
-            if let Some(ty) = result_type {
-                return self.return_aggregate([value], Some(ty), check);
+    ) -> Execution {
+        match (reply, value) {
+            (Reply::Scenario(false) | Reply::Authored(None), None) => Ok(()),
+            (Reply::Scenario(true), Some(value)) => {
+                self.push(Value::Native(value.clone()))?;
+                memory.write_value(0x20, Width::S32, &value)
             }
-            self.push(Value::native(value.clone()))?;
-            if self.program.authored().is_none() {
-                memory.write_value(0x20, Width::S32, &value)?;
-            }
+            (Reply::Authored(Some(_)), Some(value)) => self.return_aggregate(reply, [value], check),
+            _ => Err(Fault::NativeResult),
         }
-        Ok(())
     }
 
     /// Check every slot before publishing any part of an authored result.
     /// A single return value uses an inline array and needs no allocation.
     fn return_aggregate(
         &mut self,
+        reply: Reply,
         values: impl AsRef<[NativeValue]>
         + IntoIterator<Item = NativeValue, IntoIter: ExactSizeIterator>,
-        result_type: Option<Type>,
         check: AssetCheck<'_>,
-    ) -> Result<(), Fault> {
-        let ty = result_type
-            .filter(|ty| self.program.authored().is_some() && ty.slots() == values.as_ref().len())
-            .ok_or(Fault::NativeResult)?;
+    ) -> Execution {
+        let Reply::Authored(Some(ty)) = reply else {
+            return Err(Fault::NativeResult);
+        };
+        if ty.slots() != values.as_ref().len() {
+            return Err(Fault::NativeResult);
+        }
         let mut texts = Vec::new();
         self.check_values(values.as_ref(), ty, check, |i| texts.push(i))?;
         let start = self.values.len();
         self.push_results(values.into_iter())?;
         for i in texts {
-            self.values[start + i].is_text = true;
+            let slot = &mut self.values[start + i];
+            *slot = Value::Text(slot.scalar_number()?);
         }
         Ok(())
     }
-    fn push(&mut self, value: Value) -> Result<(), Fault> {
+    fn push(&mut self, value: Value) -> Execution {
         let authored = self.program.authored().is_some();
         if self.values.len() >= if authored { AUTHORED_VALUE_LIMIT } else { 64 } {
             return Err(if authored {
@@ -636,21 +619,21 @@ impl Vm {
         self.values.push(value);
         Ok(())
     }
-    fn argument_start(&self, count: usize) -> Result<usize, Fault> {
+    fn argument_start(&self, count: usize) -> Execution<usize> {
         self.arguments
             .len()
             .checked_sub(count)
             .filter(|&start| self.frames.last().is_none_or(|f| start >= f.argument_base))
             .ok_or(Fault::ArgumentUnderflow(count))
     }
-    fn value_start(&self, count: usize) -> Result<usize, Fault> {
+    fn value_start(&self, count: usize) -> Execution<usize> {
         self.values
             .len()
             .checked_sub(count)
             .filter(|&start| self.frames.last().is_none_or(|f| start >= f.value_base))
             .ok_or(Fault::ValueUnderflow)
     }
-    fn pop(&mut self) -> Result<Value, Fault> {
+    fn pop(&mut self) -> Execution<Value> {
         self.value_start(1)?;
         Ok(self.values.pop().unwrap())
     }
@@ -689,11 +672,7 @@ impl Vm {
         }
         false
     }
-    fn call_standard(
-        &mut self,
-        function: &stdlib::Function,
-        host: &mut impl Host,
-    ) -> Result<(), Fault> {
+    fn call_standard(&mut self, function: &stdlib::Function, host: &mut impl Host) -> Execution {
         let declaration = function.declaration;
         let start = self.argument_start(declaration.parameters.len())?;
         let mut args = [0; ARGUMENT_STACK_LIMIT];
@@ -710,9 +689,11 @@ impl Vm {
         )
         .map_err(|error| Fault::Host(format!("{}: {error}", declaration.name)))?;
         self.check_type(result, declaration.result.unwrap())?;
-        let mut slot = Value::scalar(result);
-        slot.is_text = declaration.result == Some(stdlib::TEXT);
-        self.push(slot)
+        self.push(if declaration.result == Some(stdlib::TEXT) {
+            Value::Text(result)
+        } else {
+            Value::scalar(result)
+        })
     }
 
     fn call_native<H: Host>(
@@ -722,18 +703,13 @@ impl Vm {
         binding: &NativeBinding<H>,
         host: &mut H,
         memory: &mut Memory,
-    ) -> Result<Option<RunEvent>, Fault> {
+    ) -> Execution<Option<RunEvent>> {
         let signature = binding.signature;
         let start = self.argument_start(signature.arguments)?;
         // Nested calls consume only their own tail, preserving outer args.
         let mut arguments = std::mem::take(&mut self.native_arguments);
         for argument in self.arguments.drain(start..) {
-            let Payload::Native(value) = argument.payload else {
-                return Err(Fault::Managed(
-                    "metadata value crossed the native ABI".into(),
-                ));
-            };
-            arguments.push(value);
+            arguments.push(argument.into_native()?);
         }
         if let Some(declaration) = binding.declaration {
             let mut offset = 0;
@@ -753,59 +729,49 @@ impl Vm {
             .map_err(Fault::Host)?;
         arguments.clear();
         self.native_arguments = arguments;
-        let result_type = binding.declaration.and_then(|d| d.result);
-        let check_resource = |asset: &AssetReference, kind: &str| host.validate_asset(asset, kind);
+        let reply = match binding.declaration {
+            Some(declaration) => Reply::Authored(declaration.result),
+            None => Reply::Scenario(signature.returns_value),
+        };
+        let resource = |asset: &AssetReference, kind: &str| host.validate_asset(asset, kind);
         match result {
-            NativeResult::Continue(value) => self.return_value(
-                value.map(NativeValue::from),
-                signature.returns_value,
-                result_type,
-                memory,
-                None,
-            )?,
-            NativeResult::Resource(value) => self.return_value(
-                Some(value),
-                signature.returns_value,
-                result_type,
-                memory,
-                Some(&check_resource),
-            )?,
+            NativeResult::Continue(value) => {
+                self.return_value(reply, value.map(Into::into), memory, None)?
+            }
+            NativeResult::Resource(value) => {
+                self.return_value(reply, Some(value), memory, Some(&resource))?
+            }
             NativeResult::NoStackValue if binding.declaration.is_none() => {
                 self.native_left_stack_unchanged = true;
             }
             NativeResult::NoStackValue => return Err(Fault::NativeResult),
-            NativeResult::Values(values) => self.return_aggregate(
-                values
-                    .into_iter()
-                    .map(NativeValue::from)
-                    .collect::<Vec<_>>(),
-                result_type,
-                None,
-            )?,
+            NativeResult::Values(values) => {
+                self.return_aggregate(reply, scalar_values(&values), None)?
+            }
             NativeResult::TypedValues(values) => {
-                self.return_aggregate(values, result_type, Some(&check_resource))?
+                self.return_aggregate(reply, values, Some(&resource))?
             }
             NativeResult::Suspend => {
                 if binding.declaration.is_some_and(|d| !d.suspends) {
                     return Err(Fault::UnexpectedSuspend(opcode));
                 }
-                self.status = Status::Pending {
-                    pc,
-                    completion: Completion::Native {
-                        returns_value: signature.returns_value,
-                        result_type,
-                    },
-                };
-                return Ok(Some(RunEvent::Suspended { opcode }));
+                let wait = Completion::Native(reply);
+                return self.suspend(pc, wait, RunEvent::Suspended { opcode });
             }
         }
         Ok(None)
     }
-    fn step<H: Host>(
+    fn suspend(
         &mut self,
-        host: &mut H,
-        memory: &mut Memory,
-    ) -> Result<Option<RunEvent>, Fault> {
+        pc: u32,
+        completion: Completion,
+        event: RunEvent,
+    ) -> Execution<Option<RunEvent>> {
+        self.status = Status::Pending { pc, completion };
+        Ok(Some(event))
+    }
+
+    fn step<H: Host>(&mut self, host: &mut H, memory: &mut Memory) -> Execution<Option<RunEvent>> {
         let pc = self.pc;
         let (op, next) = self.program.instruction(pc).ok_or(Fault::Pc)?;
         if self.trace_limit > 0 {
@@ -829,24 +795,30 @@ impl Vm {
                 let asset = host.resolve_asset(declaration).map_err(Fault::Host)?;
                 host.validate_asset(&asset, &declaration.kind)
                     .map_err(Fault::Host)?;
-                self.push(Value::native(NativeValue::Asset(asset)))?;
+                self.push(Value::Native(NativeValue::Asset(asset)))?;
             }
-            Op::Load(offset, width) => {
-                let mut value = Value::native(memory.read_value(offset, width)?);
-                value.reference = Some((offset, width));
-                self.push(value)?;
-            }
+            Op::Load(offset, width) => self.push(Value::Reference(
+                memory.read_value(offset, width)?,
+                offset,
+                width,
+            ))?,
             Op::Argument => {
                 if self.arguments.len() == ARGUMENT_STACK_LIMIT {
                     return Err(Fault::ArgumentOverflow);
                 }
-                self.arguments.push(Value::native(
+                self.arguments.push(Value::Native(
                     self.expression.clone().ok_or(Fault::ValueUnderflow)?,
                 ));
             }
             Op::Calculate(op) => {
                 if !self.native_stack_alias(op, next, no_result) {
-                    self.calculate(op, memory, host.native_asset_resolver())?;
+                    calculator::calculate(
+                        op,
+                        &mut self.values,
+                        &mut self.expression,
+                        memory,
+                        host.native_asset_resolver(),
+                    )?;
                 }
             }
             Op::Jump(target) => self.pc = target,
@@ -886,15 +858,15 @@ impl Vm {
             },
             Op::CallScreen { opcode, interface } => {
                 self.call_screen(host, interface)?;
-                self.status = Status::Pending {
+                return self.suspend(
                     pc,
-                    completion: Completion::Screen { interface },
-                };
-                return Ok(Some(RunEvent::Suspended { opcode }));
+                    Completion::Screen(interface),
+                    RunEvent::Suspended { opcode },
+                );
             }
             Op::LoadState(index) => self.state_slot(host, index, None)?,
             Op::StoreState(index) => {
-                let value = self.pop()?.native_value()?;
+                let value = self.pop()?.into_native()?;
                 self.state_slot(host, index, Some(value))?;
             }
             Op::LoadStateIndexed { base, len } => {
@@ -902,7 +874,7 @@ impl Vm {
                 self.state_slot(host, index, None)?;
             }
             Op::StoreStateIndexed { base, len } => {
-                let value = self.pop()?.native_value()?;
+                let value = self.pop()?.into_native()?;
                 let index = self.indexed_slot(base, len)?;
                 self.state_slot(host, index, Some(value))?;
             }
@@ -946,11 +918,11 @@ impl Vm {
                 if let Some(values) = host.join_values(handle).map_err(Fault::Host)? {
                     self.task_values(values.into_iter(), results)?;
                 } else {
-                    self.status = Status::Pending {
+                    return self.suspend(
                         pc,
-                        completion: Completion::Task { results },
-                    };
-                    return Ok(Some(RunEvent::SuspendedTask { handle }));
+                        Completion::Task(results),
+                        RunEvent::SuspendedTask { handle },
+                    );
                 }
             }
             Op::ReturnValues(count) => {

@@ -24,9 +24,8 @@ pub struct SceneMix {
     pub other_voice_percent: u8,
 }
 
-#[symphonia_script::asset(omit_none, strict)]
+#[symphonia_script::asset(sparse(speech_rates), omit_none, strict)]
 pub struct Definition {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speech_rates: Vec<Speech>,
     #[serde(
         default,
@@ -52,7 +51,7 @@ pub struct Catalogue {
 impl Catalogue {
     pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<Self> {
         ensure!(!cancelled(), "battle audio catalogue cancelled");
-        let definition = snapshot.document::<Definition>(PATH)?.clone();
+        let definition = snapshot.capture_document::<Definition>(PATH)?;
         definition.validate()?;
         let sounds = snapshot.catalogue::<sound::Definition>()?.clone();
         let mut speech_rates = BTreeMap::new();
@@ -125,15 +124,10 @@ impl Catalogue {
         Ok(Some(bound))
     }
     pub fn select(&self, selected: &Selection, snapshot: &mut Snapshot) -> Result<Resolved> {
-        let mut result = Resolved {
-            bindings: self.bindings.clone(),
-            ..Default::default()
-        };
-        for key in &selected.music {
-            result
-                .music
-                .insert(key.clone(), snapshot.capture_resource(key)?);
-        }
+        let mut result = self
+            .bindings
+            .clone()
+            .with_music(snapshot, &selected.music)?;
         for (keys, role) in [
             (&selected.sounds, sound::Role::Effect),
             (&selected.streams, sound::Role::RecordedVoice),

@@ -68,7 +68,7 @@ type Targets<'a> = Vec<(usize, &'a NodeTrack)>;
 
 impl Rig {
     fn build<'a>(motion: &'a Motion, skeleton: &Skeleton) -> Result<(Self, Targets<'a>)> {
-        motion.validate(skeleton)?;
+        let tracks = motion.indexed(skeleton.bones.len())?;
         skeleton.validate()?;
         let names: BTreeSet<_> = skeleton.bones.iter().map(|bone| &bone.name).collect();
         ensure!(
@@ -76,52 +76,45 @@ impl Rig {
             "animation rig has duplicate joint names"
         );
         let mut targets = Vec::new();
+        let mut roots = Vec::new();
+        // Allocate joints first so any parent can receive children immediately.
+        // Helper nodes follow, in the same order as their channels.
         let mut nodes: Vec<_> = skeleton
             .bones
             .iter()
-            .map(|bone| node(&bone.name, bone.bind))
+            .zip(&tracks)
+            .map(|(bone, track)| {
+                let last = track.and_then(|track| track.nodes.last());
+                node(&bone.name, last.map_or(bone.bind, |end| end.bind))
+            })
             .collect();
-        let mut roots = Vec::new();
-        let mut edges = Vec::new();
         for (bone, spec) in skeleton.bones.iter().enumerate() {
-            let track = motion
-                .tracks
-                .iter()
-                .find(|track| usize::from(track.bone) == bone);
-            let mut chain = Vec::new();
-            if let Some(track) = track {
-                for (step, transform) in track.nodes.iter().enumerate() {
-                    let index = if step + 1 == track.nodes.len() {
-                        nodes[bone] = node(&spec.name, transform.bind);
-                        bone
-                    } else {
-                        let index = nodes.len();
-                        nodes.push(node(
-                            &format!("{} transform {}", spec.name, step + 1),
-                            transform.bind,
-                        ));
-                        index
-                    };
-                    if let Some(keys) = &transform.visibility {
-                        nodes[index]["extras"]["resonance_visibility"] = json!(keys);
-                    }
-                    chain.push(index);
-                    targets.push((index, transform.as_ref()));
+            let mut parent = spec.parent.map(usize::from);
+            let mut attach = |nodes: &mut [Value], joint| {
+                if let Some(p) = parent.replace(joint) {
+                    child(nodes, p, joint);
+                } else {
+                    roots.push(joint);
                 }
-            } else {
-                chain.push(bone);
+            };
+            let Some(track) = tracks[bone] else {
+                attach(&mut nodes, bone);
+                continue;
+            };
+            for (step, transform) in track.nodes.iter().enumerate() {
+                let index = if step + 1 == track.nodes.len() {
+                    bone
+                } else {
+                    let name = format!("{} transform {}", spec.name, step + 1);
+                    nodes.push(node(&name, transform.bind));
+                    nodes.len() - 1
+                };
+                if let Some(keys) = &transform.visibility {
+                    nodes[index]["extras"]["resonance_visibility"] = json!(keys);
+                }
+                attach(&mut nodes, index);
+                targets.push((index, transform.as_ref()));
             }
-            for pair in chain.windows(2) {
-                edges.push((pair[0], pair[1]));
-            }
-            if let Some(parent) = spec.parent {
-                edges.push((usize::from(parent), chain[0]));
-            } else {
-                roots.push(chain[0]);
-            }
-        }
-        for (parent, child_index) in edges {
-            child(&mut nodes, parent, child_index);
         }
         Ok((
             Self {
@@ -180,19 +173,16 @@ impl Writer {
         // Hold clips share one extra node, separate from the gameplay joints.
         if self.samplers.is_empty() || self.end < motion.duration_frames / FRAME_HZ {
             self.needs_timeline = true;
-            self.channel(
-                rig.nodes.len(),
-                "scale",
-                &Channel {
-                    interpolation: Interpolation::Step,
-                    times: if motion.duration_frames == 0. {
-                        vec![0.]
-                    } else {
-                        vec![0., motion.duration_frames / FRAME_HZ]
-                    },
-                    values: vec![[1.; 3]; if motion.duration_frames == 0. { 1 } else { 2 }],
-                },
-            )?;
+            let mut times = vec![0.];
+            if motion.duration_frames > 0. {
+                times.push(motion.duration_frames / FRAME_HZ);
+            }
+            let hold = Channel {
+                interpolation: Interpolation::Step,
+                values: vec![[1.; 3]; times.len()],
+                times,
+            };
+            self.channel(rig.nodes.len(), "scale", &hold)?;
         }
         let mut clip = json!({"name":name});
         clip["channels"] = Value::Array(std::mem::take(&mut self.channels));
@@ -249,10 +239,7 @@ impl Writer {
         {
             *accessor
         } else {
-            let input = self.accessor(
-                &curve.times.iter().map(|&t| [t]).collect::<Vec<_>>(),
-                "SCALAR",
-            );
+            let input = self.accessor(curve.times.as_chunks::<1>().0, "SCALAR");
             self.accessors[input]["min"] = json!([curve.times[0]]);
             self.accessors[input]["max"] = json!([curve.times.last().unwrap()]);
             self.timelines.push((curve.times.clone(), input));

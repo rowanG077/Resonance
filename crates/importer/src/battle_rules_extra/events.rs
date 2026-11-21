@@ -1,11 +1,11 @@
 //! Native battle programs and the two authored Vidarr actor recipes.
-use crate::script::{Script, select};
 use crate::{
-    animation::Animation, battle_party_mappings, model, pe, resources::Resources, script,
-    source::Source,
+    animation::Animation,
+    battle_event_media, battle_event_scripts, battle_party_mappings, model,
+    prelude::*,
+    resources::Resources,
+    script::{self, Script, select},
 };
-use crate::{authoring, battle_event_media, battle_event_scripts, output};
-use anyhow::{Context, Result, ensure};
 use resonance_content::{
     AppearanceTextures, AtlasChannel, SceneClip,
     animation::Skeleton,
@@ -14,11 +14,7 @@ use resonance_content::{
     battle_model::document::PartyDefinition,
     field_audio::document as audio,
     model_preview::{self, ModelPreview},
-    resources::{Key, NativeBindings, Resource},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
+    resources::Key,
 };
 use symphonia_constants::{BattleEventId, MonsterId, PartyCharacterId};
 use symphonia_script::NativeCall;
@@ -34,7 +30,7 @@ fn clip(
     resource: Option<u32>,
 ) -> Result<SceneClip> {
     let motion = Animation::read(&source.require(native)?)?.bind(rig, skeleton)?;
-    output::write(&library.join(&path), &motion.encode(skeleton)?)?;
+    library.save_bytes(&path, &motion.encode(skeleton)?)?;
     Ok(output::clip(path, slot, resource))
 }
 
@@ -42,7 +38,7 @@ fn party(
     source: &Source,
     library: &Path,
     resources: &Resources,
-    image: &pe::Image,
+    image: &PeImage,
     character: u8,
     external: &[u32],
 ) -> Result<Actor> {
@@ -50,26 +46,23 @@ fn party(
         .resource_name()
         .context("unnamed event party actor")?;
     let path = battle_party_mappings::source_key(image, character, 0)?;
-    let actor: PartyDefinition = authoring::read_json(library, &path.entry_path())?;
+    let actor: PartyDefinition = library.entry(&path)?;
     let body = actor.parts.first().context("event party body missing")?;
     let skeleton = Skeleton::from_glb(&authoring::read_document(library, &body.mesh)?)?;
     let package = source.package(battle_party_mappings::source_name(image, character, 0)?)?;
     let rig = model::Rig::read(&source.require(package.name(0, "event party body absent")?)?)?;
-    let clips = external
-        .iter()
-        .map(|&id| {
-            clip(
-                source,
-                library,
-                &rig,
-                &skeleton,
-                resources.loaded(id)?,
-                format!("battle/events/actors/{name}/motion-{id:08x}.glb"),
-                0,
-                Some(id),
-            )
-        })
-        .collect::<Result<_>>()?;
+    let clips = read_table(external.iter(), |&id| {
+        clip(
+            source,
+            library,
+            &rig,
+            &skeleton,
+            resources.loaded(id)?,
+            format!("battle/events/actors/{name}/motion-{id:08x}.glb"),
+            0,
+            Some(id),
+        )
+    })?;
     Ok(Actor {
         character: Some(crate::characters::source_key(u32::from(character))?),
         source: ActorSource::Party { path },
@@ -82,7 +75,7 @@ fn soldier(source: &Source, library: &Path, resources: &Resources) -> Result<Act
     let package = source.package(resources.loaded(0x2005d)?)?;
     let rig = model::Rig::read(&source.require(package.name(0, "soldier body absent")?)?)?;
     let path = model_preview::Key::new("models/previews/figurines/renegade-0150")?;
-    let preview: ModelPreview = authoring::read_json(library, &path.entry_path())?;
+    let preview: ModelPreview = library.entry(&path)?;
     let body = preview.parts.first().context("soldier body mesh missing")?;
     let skeleton = Skeleton::from_glb(&authoring::read_document(library, &body.scene.mesh)?)?;
     let mut clips = Vec::new();
@@ -132,12 +125,11 @@ fn selected_keys<T: Resource>(
     path: &str,
     requested: impl IntoIterator<Item = Option<i32>>,
 ) -> Result<BTreeSet<Key<T>>> {
-    let bindings: NativeBindings<T> = authoring::read_json(library, path)?;
+    let bindings: NativeBindings<T> = library.load(path)?;
     let available = bindings.iter().map(|(id, _)| id).collect();
-    select(requested, &available)?
-        .into_iter()
-        .map(|id| bindings.target(id).cloned())
-        .collect()
+    read_table(select(requested, &available)?, |id| {
+        bindings.target(id).cloned()
+    })
 }
 
 fn audio(source: &Source, library: &Path, script: &Script) -> Result<Selection> {
@@ -150,10 +142,7 @@ fn audio(source: &Source, library: &Path, script: &Script) -> Result<Selection> 
     let mut requested = script.arguments(NativeCall::PlayVoice, 0)?;
     requested.extend(&script.voices);
     Ok(Selection {
-        sounds: sounds
-            .into_iter()
-            .map(|id| effects.target(id).cloned())
-            .collect::<Result<_>>()?,
+        sounds: read_table(sounds, |id| effects.target(id).cloned())?,
         streams: BTreeSet::new(),
         voices: selected_keys(library, audio::SPEECH, requested)?,
         music: selected_keys(
@@ -211,7 +200,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         },
     );
     for (name, actor) in actors {
-        output::json(&library.join(battle_event_media::actor_path(name)), &actor)?;
+        library.save(battle_event_media::actor_path(name), &actor)?;
     }
     let mut count = 0;
     for event in BattleEventId::ALL {

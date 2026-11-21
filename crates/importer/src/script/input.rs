@@ -1,9 +1,8 @@
 //! Adapt source input masks using ordinary GC bytecode and its existing native.
 //! The engine continues to sample logical GameCube actions.
 use super::{Script, arguments};
+use crate::prelude::*;
 use crate::source::Language;
-use anyhow::{Context, Result, ensure};
-use std::collections::{BTreeMap, BTreeSet};
 use symphonia_constants::{
     DialogueAnchor, DialogueFlag, DialogueGrid, DialogueSlot, EventKind, MessageControl,
 };

@@ -1,9 +1,8 @@
 //! The Steam archives retain a few actors in the same format as the disc wings.
-use crate::{dol, field_core, output, world_gpl, world_motion, world_texture};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{field_core, world_gpl, world_motion, world_texture};
 use resonance_content::animation::Skeleton;
 use resonance_content::field::document::{Model, ModelKey};
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::FieldModelId;
 
 /// Other small field selectors resolve through MAP section 7.
@@ -15,7 +14,7 @@ pub fn convert(library: &Path, id: u32, owner: &ModelKey, package: &[u8]) -> Res
     convert_with_textures(library, id, owner, package, |palette, index| {
         let path = format!("{owner}/textures/body-texture-{index}.ktx2");
         let (bytes, transparent) = world_texture::tpl_texture(palette, index)?;
-        output::write(&library.join(&path), &bytes)?;
+        library.save_bytes(&path, &bytes)?;
         Ok((path, transparent))
     })
 }
@@ -42,7 +41,7 @@ pub(crate) fn convert_with_textures(
     }
     let (mesh, mut part) = world_gpl::static_model(body, textures, alpha)?;
     part.mesh = format!("{base}/meshes/body.glb");
-    output::write(&library.join(&part.mesh), &mesh)?;
+    library.save_bytes(&part.mesh, &mesh)?;
 
     // Several slots share the same motion, sometimes stored at different offsets.
     let bindings = world_gpl::animation_bindings(body)?;
@@ -76,7 +75,7 @@ pub(crate) fn convert_with_textures(
         let (mesh, mut part) =
             world_gpl::static_model(&layer, textures.clone(), vec![false; textures.len()])?;
         part.mesh = format!("{base}/meshes/outline.glb");
-        output::write(&library.join(&part.mesh), &mesh)?;
+        library.save_bytes(&part.mesh, &mesh)?;
         part.resource = 1;
         part.clips = parts[0].clips.clone();
         world_gpl::outline(&mut part, 65536);
@@ -90,5 +89,5 @@ pub(crate) fn convert_with_textures(
         collision: None,
         hidden_geometry: Vec::new(),
     };
-    output::resource(library, owner, &model)
+    library.publish(owner, &model)
 }

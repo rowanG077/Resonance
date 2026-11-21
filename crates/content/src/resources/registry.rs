@@ -87,6 +87,7 @@ impl Pattern {
 }
 
 pub(crate) struct Descriptor {
+    pub id: usize,
     pub field: String,
     pub pattern: Pattern,
     // Different documents can export the same schema under distinct names.
@@ -224,6 +225,7 @@ impl Registry {
             self.wildcards.push(id);
         }
         let descriptor = self.descriptors.push_mut(Descriptor {
+            id,
             field: field.into(),
             pattern,
             #[cfg(feature = "media-export")]

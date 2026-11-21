@@ -1,8 +1,7 @@
 //! Add the sharper Sylvarant pages without touching Steam materials or UVs.
-use crate::{media, native_archive, output, parallel, world_texture};
-use anyhow::{Context, Result, ensure};
+use crate::prelude::*;
+use crate::{media, native_archive, parallel, world_texture};
 use resonance_formats::{ktx2, texture};
-use std::{collections::BTreeSet, path::Path};
 
 pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) -> Result<usize> {
     const BANK: &str = "world/sylvarant/terrain";
@@ -17,9 +16,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
         let mut upgrades = Vec::new();
         for &(gc, steam) in slots {
             let key = format!("{cell}-{prefix}part-0-slot-{steam}");
-            let entry = members
-                .get(&key)
-                .with_context(|| format!("missing {BANK}#{key}"))?;
+            let entry = lookup!(members[&key] => "missing {BANK}#{key}")?;
             ensure!(
                 entry.source.as_str().ends_with(".ktx2")
                     && entry.region().is_none()
@@ -64,7 +61,7 @@ pub(super) fn upgrade_texture(
         .map(|level| level.rgba.as_slice())
         .collect::<Vec<_>>();
     let bytes = ktx2::encode_levels(top.width, top.height, &pixels)?;
-    output::write(&output.join(path), &bytes)
+    output.save_bytes(path, &bytes)
 }
 
 // Row, column, alternate, and (TPL index, Steam texture slot) on the first

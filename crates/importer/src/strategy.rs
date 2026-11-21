@@ -1,6 +1,6 @@
 //! Native strategy tables directly into named orders and formation choices.
-use crate::{Language, characters, output, pe, source::Source, text::Menu};
-use anyhow::{Context, Result, ensure};
+use crate::characters;
+use crate::prelude::*;
 use resonance_content::{
     items::Characters,
     strategy::{
@@ -8,7 +8,6 @@ use resonance_content::{
         Overrides, Preset,
     },
 };
-use std::{collections::BTreeMap, path::Path};
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let menu = source.menu()?;
@@ -71,26 +70,20 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             "default": labels[3], "orders": labels[4],
         }),
     };
-    output::json(&library.join(strategy::PATH), &document)
+    library.save(strategy::PATH, &document)
 }
 
 // Both previews store nine selectors followed by six lane values.
-fn formation(image: &pe::Image, address: u32) -> Result<([u8; 9], [u8; 6])> {
-    let b = image.slice(address, 36)?;
-    ensure!(
-        b[..4] == [0xc7, 0x44, 0x24, 0x58]
-            && b[8..12] == [0xc7, 0x44, 0x24, 0x5c]
-            && b[16..20] == [0xc6, 0x44, 0x24, 0x60]
-            && b[21..25] == [0xc7, 0x44, 0x24, 0x48]
-            && b[29..34] == [0x66, 0xc7, 0x44, 0x24, 0x4c],
-        "unsupported strategy formation initializer"
-    );
+fn formation(image: &PeImage, address: u32) -> Result<([u8; 9], [u8; 6])> {
+    instruction!(image, address, "unsupported strategy formation initializer";
+        [0xc7, 0x44, 0x24, 0x58] => [p1, p2, p3, p4]: [u8; 4],
+        [0xc7, 0x44, 0x24, 0x5c] => [p5, p6, p7, p8]: [u8; 4],
+        [0xc6, 0x44, 0x24, 0x60] => p9: u8,
+        [0xc7, 0x44, 0x24, 0x48] => [l1, l2, l3, l4]: [u8; 4],
+        [0x66, 0xc7, 0x44, 0x24, 0x4c] => [l5, l6]: [u8; 2]);
     Ok((
-        [&b[4..8], &b[12..16], &b[20..21]]
-            .concat()
-            .try_into()
-            .unwrap(),
-        [&b[25..29], &b[34..36]].concat().try_into().unwrap(),
+        [p1, p2, p3, p4, p5, p6, p7, p8, p9],
+        [l1, l2, l3, l4, l5, l6],
     ))
 }
 
@@ -144,15 +137,8 @@ fn choices(menu: &Menu<'_>, lanes: &[u8; 6]) -> Result<BTreeMap<Group, Choices>>
             "unexpected strategy choice count"
         );
         let mut options = Vec::with_capacity(count);
-        for (id, row) in menu
-            .image
-            .slice(address, count * 16)?
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            let caption = |offset| menu.caption(descriptions, pe::word(row, offset)?);
+        for (id, row) in menu.image.rows::<16>(address, count)?.iter().enumerate() {
+            let caption = |offset| menu.caption(descriptions, word(row, offset)?);
             let mask = u16::from(row[12]);
             // The source shares Zelos's availability bit with Kratos.
             let mask = mask | ((mask & 0x20) << 3);
@@ -195,14 +181,7 @@ fn presets(menu: &Menu<'_>) -> Result<Vec<Preset>> {
             .map(|&name| name.to_owned())
     };
     let mut presets = Vec::new();
-    for (id, record) in menu
-        .image
-        .slice(0x8debe8, 3 * 60)?
-        .as_chunks::<60>()
-        .0
-        .iter()
-        .enumerate()
-    {
+    for (id, record) in menu.image.rows::<60>(0x8debe8, 3)?.iter().enumerate() {
         // Nine triples follow the original 32-byte name. Use the most
         // common triple as default, keeping the first in case of ties.
         let members = record[32..59].as_chunks::<3>().0;

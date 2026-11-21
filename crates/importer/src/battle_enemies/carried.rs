@@ -1,8 +1,7 @@
 //! Carried controls and alternate weapons share the enemy artwork owner.
 use super::*;
-use crate::{authoring::read_document, battle_equipment};
 use crate::{
-    effect_atlas, monsters, output, package::Package, preview_model, source::Source, texture,
+    authoring::read_document, battle_equipment, effect_atlas, monsters, preview_model, texture,
 };
 use resonance_content::{
     battle_effect::{EffectTexture, document::Definition as Effects},
@@ -204,8 +203,8 @@ fn local_trail_images(
             rectangles,
         )?;
         let relative = format!("{owner}/textures/weapon-trail-{selector}.ktx2");
-        output::write(
-            &library.join(&relative),
+        library.save_bytes(
+            &relative,
             &resonance_formats::ktx2::encode_rgba8(512, 512, &pixels)?,
         )?;
         set[usize::from(selector)] = Some(texture.images.len());

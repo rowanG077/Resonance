@@ -110,10 +110,9 @@ pub struct Glyph {
 pub struct MovieSubtitles {
     pub cues: Vec<SubtitleCue>,
 }
-#[symphonia_script::asset]
+#[symphonia_script::asset(sparse(lines))]
 pub struct SubtitleCue {
     pub frame: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<SubtitleLine>,
 }
 #[symphonia_script::asset(omit_none)]
@@ -163,10 +162,9 @@ pub struct DialogueArt {
 }
 
 /// Window artwork units relative to the UI, including speaker-name advances.
-#[symphonia_script::asset(strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(widescreen), strict, Copy, PartialEq)]
 pub struct DialogueLayout {
     /// Use the 1280×720 dialogue canvas for anchors and safe margins.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub widescreen: bool,
     pub scale: [f32; 2],
     pub speaker_width: f32,

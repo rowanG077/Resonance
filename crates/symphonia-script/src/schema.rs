@@ -91,6 +91,17 @@ pub struct Variant {
     pub ty: TypeId,
 }
 
+impl Field {
+    pub fn required(name: String, ty: TypeId) -> Self {
+        Self {
+            name,
+            ty,
+            optional: false,
+            flatten: false,
+            default: None,
+        }
+    }
+}
 impl Variant {
     /// A case whose script name and serialized name are identical.
     pub fn named(name: &str, ty: TypeId) -> Self {
@@ -164,6 +175,20 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
         } else {
             f(self)
         }
+    }
+
+    fn normalize(
+        &mut self,
+        graph: &Graph,
+        depth: usize,
+        suffix: std::fmt::Arguments<'_>,
+        ty: TypeId,
+        value: Value,
+    ) -> Result<Value, String> {
+        self.member(suffix, |child| {
+            graph.normal_at(ty, value, depth, None, child)
+        })
+        .map_err(|error| format!("{suffix}: {error}"))
     }
 
     fn reference(&mut self, family: &str, key: &str) {
@@ -362,29 +387,13 @@ impl Graph {
                 node.shape,
                 Shape::Record(_) | Shape::Enum { .. } | Shape::Alias(_)
             ) {
-                let declaration = node
-                    .name
-                    .split('<')
-                    .next()
-                    .unwrap()
-                    .rsplit("::")
-                    .next()
-                    .unwrap();
+                let plain = node.name.split('<').next().unwrap();
+                let declaration = plain.rsplit("::").next().unwrap();
                 short
                     .entry(declaration.into())
-                    .and_modify(|old| {
-                        if *old != Some(id) {
-                            *old = None;
-                        }
-                    })
+                    .and_modify(|previous| *previous = None)
                     .or_insert(Some(id));
-                let canonical = node
-                    .name
-                    .split('<')
-                    .next()
-                    .unwrap()
-                    .split_once("::")
-                    .map_or(node.name.as_str(), |(_, name)| name);
+                let canonical = plain.split_once("::").map_or(plain, |(_, name)| name);
                 if !node.name.contains('<') {
                     self.alias(format!("assets::{canonical}"), id)?;
                 }
@@ -448,7 +457,7 @@ impl Graph {
         self.fields(id).into_iter().find(|field| field.name == name)
     }
     pub fn fields(&self, id: TypeId) -> Vec<Field> {
-        match &self.get(self.resolve_alias(id)).shape {
+        match self.shape(id) {
             Shape::Record(fields) => fields
                 .iter()
                 .flat_map(|field| {
@@ -462,21 +471,13 @@ impl Graph {
             Shape::Variant { owner, index } => {
                 let mut fields = self.fields(*owner);
                 if let Some(variant) = self.variant(*owner, *index) {
-                    if matches!(
-                        self.get(self.resolve_alias(variant.ty)).shape,
-                        Shape::Record(_)
-                    ) {
+                    if matches!(*self.shape(variant.ty), Shape::Record(_)) {
                         fields.extend(self.fields(variant.ty));
-                    } else if !matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit)
+                    } else if !matches!(*self.shape(variant.ty), Shape::Unit)
                         && self.resolve_alias(*owner) != self.enum_owner(*owner).unwrap()
                     {
-                        fields.push(Field {
-                            name: self.payload_key(*owner, *index).to_owned(),
-                            ty: variant.ty,
-                            optional: false,
-                            flatten: false,
-                            default: None,
-                        });
+                        let name = self.payload_key(*owner, *index).into();
+                        fields.push(Field::required(name, variant.ty));
                     }
                 }
                 fields
@@ -528,8 +529,18 @@ impl Graph {
     pub fn variant(&self, id: TypeId, index: usize) -> Option<&Variant> {
         self.variants(id)?.get(index)
     }
+    /// The script-visible representation, including string-valued references.
+    pub fn shape(&self, id: TypeId) -> &Shape {
+        &self.get(self.resolve_alias(id)).shape
+    }
+    pub fn payload(&self, id: TypeId) -> Option<TypeId> {
+        let Shape::Variant { owner, index } = *self.shape(id) else {
+            return None;
+        };
+        Some(self.variant(owner, index)?.ty)
+    }
     pub fn element(&self, id: TypeId) -> Option<TypeId> {
-        match self.get(self.resolve_alias(id)).shape {
+        match *self.shape(id) {
             Shape::List { element, .. } => Some(element),
             _ => None,
         }
@@ -574,7 +585,7 @@ impl Graph {
         self.map_type(id).map(|(key, _)| key)
     }
     pub fn map_type(&self, id: TypeId) -> Option<(TypeId, TypeId)> {
-        match &self.get(self.resolve_alias(id)).shape {
+        match self.shape(id) {
             Shape::Map { key, value } => Some((*key, *value)),
             Shape::Record(fields) => fields
                 .iter()
@@ -601,7 +612,7 @@ impl Graph {
         false
     }
     pub fn decode_key(&self, ty: TypeId, text: &str) -> Result<Value, String> {
-        let value = match self.get(self.resolve_alias(ty)).shape {
+        let value = match *self.shape(ty) {
             Shape::Integer { signed: true, .. } => text
                 .parse::<i64>()
                 .ok()
@@ -622,8 +633,7 @@ impl Graph {
                 tag: Tag::External,
                 ref variants,
             } if variants.iter().any(|variant| {
-                variant.wire == text
-                    && matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit)
+                variant.wire == text && matches!(*self.shape(variant.ty), Shape::Unit)
             }) =>
             {
                 Some(Value::String(text.into()))
@@ -704,18 +714,14 @@ impl Graph {
                 bits,
                 nonzero,
             } => {
-                let valid = if *signed {
-                    value.as_i64().is_some_and(|n| {
-                        *bits == 64
-                            || (-(1_i64 << (*bits - 1))..(1_i64 << (*bits - 1))).contains(&n)
-                    })
+                let number = if *signed {
+                    value.as_i64().map(i128::from)
                 } else {
-                    value
-                        .as_u64()
-                        .is_some_and(|n| *bits == 64 || n < (1_u64 << bits))
-                };
-                if !valid || (*nonzero && (value.as_u64() == Some(0) || value.as_i64() == Some(0)))
-                {
+                    value.as_u64().map(i128::from)
+                }
+                .ok_or_else(fail)?;
+                let limit = 1_i128 << (bits - u8::from(*signed));
+                if !(-limit..limit).contains(&number) || (*nonzero && number == 0) {
                     return Err(fail());
                 }
                 value
@@ -748,19 +754,18 @@ impl Graph {
                     Shape::Tuple(types) if types.len() == values.len() => types.as_slice(),
                     _ => return Err(fail()),
                 };
-                Value::Array(
-                    values
-                        .into_iter()
-                        .zip(types.iter().cycle())
-                        .enumerate()
-                        .map(|(i, (value, ty))| {
-                            refs.member(format_args!("[{i}]"), |child| {
-                                self.normal_at(*ty, value, depth + 1, None, child)
-                            })
-                            .map_err(|e| format!("[{i}]: {e}"))
-                        })
-                        .collect::<Result<_, _>>()?,
-                )
+                let pairs = values.into_iter().zip(types.iter().cycle());
+                let mut result = Vec::with_capacity(pairs.size_hint().0);
+                for (i, (value, &ty)) in pairs.enumerate() {
+                    result.push(refs.normalize(
+                        self,
+                        depth + 1,
+                        format_args!("[{i}]"),
+                        ty,
+                        value,
+                    )?);
+                }
+                Value::Array(result)
             }
             Shape::Map { key, value: ty } => {
                 let Value::Object(values) = value else {
@@ -795,11 +800,14 @@ impl Graph {
                 for field in fields.iter().filter(|f| !f.flatten) {
                     let value = rest.remove(&field.name).or_else(|| field.default.clone());
                     if let Some(value) = value {
-                        let value = refs
-                            .member(format_args!("[{:?}]", field.name), |child| {
-                                self.normal_at(field.ty, value, depth + 1, None, child)
-                            })
-                            .map_err(|e| format!("[{:?}]: {e}", field.name))?;
+                        let path = &field.name;
+                        let value = refs.normalize(
+                            self,
+                            depth + 1,
+                            format_args!("[{path:?}]"),
+                            field.ty,
+                            value,
+                        )?;
                         if !COMPACT || field.default.as_ref() != Some(&value) {
                             result.insert(field.name.clone(), value);
                         }
@@ -831,18 +839,15 @@ impl Graph {
                 let (index, payload) = self.decode_enum(id, value, depth, unused, refs)?;
                 self.wrap(id, index, payload)?
             }
-            Shape::Variant { owner, index } => {
-                let (selected, _) = self.deconstruct(*owner, &value)?;
-                if selected != *index {
-                    return Err("value has a different enum variant".into());
-                }
+            Shape::Variant { owner, .. } => {
+                self.project(id, &value)?;
                 self.normal_at(*owner, value, depth + 1, unused, refs)?
             }
             _ => return Err(fail()),
         })
     }
     pub fn construct(&self, id: TypeId, payload: Value) -> Result<Value, String> {
-        match self.get(self.resolve_alias(id)).shape {
+        match *self.shape(id) {
             Shape::Variant { owner, index } => self.construct_variant(owner, index, payload, 0),
             _ => self.normalize(id, payload),
         }
@@ -872,10 +877,7 @@ impl Graph {
             };
             let ordinary = self.take_record_fields(owner, &mut payload);
             let variant = self.variant(owner, index).ok_or("unknown variant")?;
-            let value = if matches!(
-                self.get(self.resolve_alias(variant.ty)).shape,
-                Shape::Record(_)
-            ) {
+            let value = if matches!(*self.shape(variant.ty), Shape::Record(_)) {
                 Value::Object(payload)
             } else {
                 let value = payload
@@ -899,7 +901,7 @@ impl Graph {
             };
         }
         let variant = self.variant(owner, index).ok_or("unknown variant")?;
-        let value = if matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit)
+        let value = if matches!(*self.shape(variant.ty), Shape::Unit)
             && value.as_object().is_some_and(Map::is_empty)
         {
             Value::Null
@@ -911,7 +913,7 @@ impl Graph {
     }
     /// Project a constructor view without discarding its actual Serde owner value.
     pub fn project(&self, ty: TypeId, wire: &Value) -> Result<Value, String> {
-        if let Shape::Variant { owner, index } = self.get(self.resolve_alias(ty)).shape {
+        if let Shape::Variant { owner, index } = *self.shape(ty) {
             let (selected, payload) = self.deconstruct(owner, wire)?;
             if selected != index {
                 return Err("value has a different enum variant".into());
@@ -937,12 +939,9 @@ impl Graph {
         let (index, payload) =
             self.decode_enum(enum_id, source, 0, Some(&mut Map::new()), &mut refs)?;
         let variant = self.variant(owner, index).unwrap();
-        let mut values = if matches!(
-            self.get(self.resolve_alias(variant.ty)).shape,
-            Shape::Record(_)
-        ) {
+        let mut values = if matches!(*self.shape(variant.ty), Shape::Record(_)) {
             payload.as_object().cloned().unwrap_or_default()
-        } else if matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit) {
+        } else if matches!(*self.shape(variant.ty), Shape::Unit) {
             Map::new()
         } else {
             [(self.payload_key(owner, index).into(), payload)]
@@ -963,6 +962,18 @@ impl Graph {
         let Shape::Enum { tag, variants } = &self.get(owner).shape else {
             return Err("expected enum".into());
         };
+        fn leave(
+            fields: Map<String, Value>,
+            unused: Option<&mut Map<String, Value>>,
+            error: &str,
+        ) -> Result<(), String> {
+            if let Some(rest) = unused {
+                *rest = fields;
+            } else if !fields.is_empty() {
+                return Err(error.into());
+            }
+            Ok(())
+        }
         let tagged = |value: Value,
                       mut unused: Option<&mut Map<String, Value>>,
                       refs: &mut Traversal<'_, COLLECT, COMPACT>| {
@@ -973,12 +984,7 @@ impl Graph {
             };
             let selected =
                 |label: &str| find(label).ok_or_else(|| format!("unknown variant {label:?}"));
-            let unit = |index: usize| {
-                matches!(
-                    self.get(self.resolve_alias(variants[index].ty)).shape,
-                    Shape::Unit
-                )
-            };
+            let unit = |index: usize| matches!(*self.shape(variants[index].ty), Shape::Unit);
             let (index, payload) = match tag {
                 Tag::External => match value {
                     Value::String(label) => (selected(&label)?, Value::Null),
@@ -1001,23 +1007,17 @@ impl Graph {
                     };
                     let label = fields.remove(key).ok_or("missing enum tag")?;
                     let index = selected(label.as_str().ok_or("missing enum tag")?)?;
-                    let payload = if let Tag::Adjacent(_, content) = tag {
-                        let payload = fields.remove(content).unwrap_or(Value::Null);
-                        if let Some(rest) = unused.as_deref_mut() {
-                            *rest = fields;
-                        } else if !fields.is_empty() {
-                            return Err("unknown adjacent enum field".into());
+                    let payload = match tag {
+                        Tag::Adjacent(_, content) => {
+                            let payload = fields.remove(content).unwrap_or(Value::Null);
+                            leave(fields, unused.as_deref_mut(), "unknown adjacent enum field")?;
+                            payload
                         }
-                        payload
-                    } else if unit(index) {
-                        if let Some(rest) = unused.as_deref_mut() {
-                            *rest = fields;
-                        } else if !fields.is_empty() {
-                            return Err("unit variant has a payload".into());
+                        _ if unit(index) => {
+                            leave(fields, unused.as_deref_mut(), "unit variant has a payload")?;
+                            Value::Null
                         }
-                        Value::Null
-                    } else {
-                        Value::Object(fields)
+                        _ => Value::Object(fields),
                     };
                     (index, payload)
                 }
@@ -1093,44 +1093,34 @@ impl Graph {
             return Err("not an enum".into());
         };
         let variant = &variants[index];
-        if variant.untagged {
+        if variant.untagged || matches!(tag, Tag::Untagged) {
             return Ok(payload);
         }
-        Ok(match tag {
-            Tag::Untagged => payload,
-            Tag::External
-                if matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit) =>
-            {
-                Value::String(variant.wire.clone())
+        let unit = matches!(self.shape(variant.ty), Shape::Unit);
+        let label = || Value::String(variant.wire.clone());
+        let mut fields = Map::new();
+        match tag {
+            Tag::Untagged => unreachable!(),
+            Tag::External if unit => return Ok(label()),
+            Tag::External => {
+                fields.insert(variant.wire.clone(), payload);
             }
-            Tag::External => Value::Object([(variant.wire.clone(), payload)].into_iter().collect()),
-            Tag::Internal(tag) => {
-                let mut fields = match payload {
+            Tag::Internal(key) => {
+                fields = match payload {
                     Value::Null => Map::new(),
                     Value::Object(fields) => fields,
                     _ => return Err("internally tagged payload must be a record".into()),
                 };
-                fields.insert(tag.clone(), Value::String(variant.wire.clone()));
-                Value::Object(fields)
+                fields.insert(key.clone(), label());
             }
-            Tag::Adjacent(tag, _)
-                if matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit) =>
-            {
-                Value::Object(
-                    [(tag.clone(), Value::String(variant.wire.clone()))]
-                        .into_iter()
-                        .collect(),
-                )
+            Tag::Adjacent(key, content) => {
+                fields.insert(key.clone(), label());
+                if !unit {
+                    fields.insert(content.clone(), payload);
+                }
             }
-            Tag::Adjacent(tag, content) => Value::Object(
-                [
-                    (tag.clone(), Value::String(variant.wire.clone())),
-                    (content.clone(), payload),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-        })
+        }
+        Ok(Value::Object(fields))
     }
 }
 
@@ -1271,3 +1261,9 @@ known_enums!(
     symphonia_constants::PartyCharacterId,
     symphonia_constants::WorldInteraction
 );
+
+/// Serialization predicate used by sparse asset declarations.
+#[doc(hidden)]
+pub fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}

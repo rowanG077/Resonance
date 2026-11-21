@@ -3,23 +3,21 @@
 mod enemies;
 mod sprites;
 
+use crate::prelude::*;
 use crate::{
-    authoring::read_json,
     battle_effect_media,
     battle_effect_recipes::{self, NativeBank},
     battle_scene_package::{self as scene, member},
-    compression, dol, native_archive, output,
+    compression, native_archive,
     rel::Rel,
     world_texture,
 };
-use anyhow::{Context, Result, ensure};
 use resonance_content::battle_effect::{
     EffectOperation, ScheduledEvent, declaration::Declaration, document::Definition,
     visual::ParticleTexture,
 };
 use resonance_content::battle_model::document::Model;
 use resonance_formats::texture;
-use std::{collections::BTreeSet, path::Path};
 use symphonia_constants::{ArenaId, BattleSequenceId, BattleSkillId, FIRST_SPELL_ACTION};
 
 // These shared scenes have denser disc emitters or missing sprite frames
@@ -65,7 +63,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     let grand_fall = package(&skills, module.slice(5, 0x11c4, 16)?, 2)?;
     let body = member(grand_fall, 12)?.context("missing Grand Fall model")?;
     let name = BattleSkillId::GrandFall.resource_name().unwrap();
-    let bank: Definition = read_json(assets, &format!("battle/skills/{name}/effects.jsonc"))?;
+    let bank: Definition = assets.load(&format!("battle/skills/{name}/effects.jsonc"))?;
     let art = bank.artwork.context("missing Grand Fall artwork")?;
     let model = art
         .models
@@ -86,10 +84,10 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     };
     let owner = format!("battle/arenas/{}", arena.resource_name().unwrap());
     let path = format!("{owner}/effects.jsonc");
-    let mut snow = read_json(assets, &path)?;
+    let mut snow = assets.load(&path)?;
     let files = particles(&mut snow, section(9)?, section(10)?, &owner, 9)?;
     output::write_files(output, files)?;
-    output::json(&output.join(path), &snow)?;
+    output.save(path, &snow)?;
     Ok(count + 1 + enemies::install(source, assets, output)?)
 }
 
@@ -102,20 +100,18 @@ fn package<'a>(archive: &'a [u8], directory: &[u8], slot: usize) -> Result<&'a [
         .map(|&bytes| u32::from_be_bytes(bytes) as usize)
         .find(|&offset| offset > start)
         .context("missing battle package end")?;
-    archive
-        .get(start..end)
-        .context("battle package exceeds archive")
+    lookup!(archive[start..end] => "battle package exceeds archive")
 }
 
 fn write_effects(assets: &Path, output: &Path, path: &str, bank: &Definition) -> Result<()> {
-    output::json(&output.join(path), bank)?;
+    output.save(path, bank)?;
     output::copy_localizations(assets, output, path)
 }
 
 fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> Result<usize> {
     let owner = format!("battle/scenes/{}", id.resource_name().unwrap());
     let path = format!("{owner}/effects.jsonc");
-    let mut bank: Definition = read_json(assets, &path)?;
+    let mut bank: Definition = assets.load(&path)?;
     let mut files = Vec::new();
     let mut changed = false;
     let mut textures = 0;
@@ -180,7 +176,7 @@ fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> R
     let mut count = 0;
     for (index, path) in textures.iter().enumerate() {
         let header = dol::u32(tpl, table + index * 8)? as usize;
-        let bytes = crate::authoring::read_document(assets, path)?;
+        let bytes = authoring::read_document(assets, path)?;
         let [width, height] = texture::dimensions(&bytes)?;
         let size = [
             u32::from(dol::u16(tpl, header + 2)?),
@@ -200,7 +196,7 @@ fn model_textures(assets: &Path, output: &Path, body: &[u8], model: &Model) -> R
         } else {
             continue;
         }
-        output::write(&output.join(path), &battle_effect_media::texture(&levels)?)?;
+        output.save_bytes(path, &battle_effect_media::texture(&levels)?)?;
         count += 1;
     }
     Ok(count)

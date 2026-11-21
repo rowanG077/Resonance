@@ -89,15 +89,11 @@ pub enum EncounterAura {
     Holy,
     Dark,
 }
-#[symphonia_script::asset(Copy)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(sparse(hp, tp, party, percent), kind, strict, Copy)]
 pub enum Action {
     Recover {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         hp: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         tp: u8,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         party: bool,
     },
     Revive,
@@ -107,7 +103,6 @@ pub enum Action {
     Herb {
         stat: GrowthStat,
         amount: f64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         percent: bool,
     },
     EncounterRate {

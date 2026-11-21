@@ -1,4 +1,4 @@
-use crate::{Diagnostic, Location, ScriptKind};
+use crate::{Checked, Location, ScriptKind};
 use symphonia_script::{authored::StateScope, message::TextEncoding};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,27 +38,26 @@ impl Token {
     }
 }
 
-pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
+fn advance(at: &mut Location, text: &str) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            at.line += 1;
+            at.column = 1
+        } else {
+            at.column += 1
+        }
+    }
+}
+pub(crate) fn lex(file: &str, source: &str) -> Checked<Vec<Token>> {
     let mut result = Vec::new();
-    let (mut offset, mut line, mut column) = (0, 1, 1);
-    while offset < source.len() {
-        let rest = &source[offset..];
-        let ch = rest.chars().next().unwrap();
+    let mut at = Location::start(file);
+    let mut rest = source;
+    while let Some(ch) = rest.chars().next() {
         if ch.is_ascii_whitespace() {
-            offset += ch.len_utf8();
-            if ch == '\n' {
-                line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
+            advance(&mut at, &rest[..1]);
+            rest = &rest[1..];
             continue;
         }
-        let at = Location {
-            file: file.into(),
-            line,
-            column,
-        };
         let (kind, length) = if rest.starts_with("//") {
             let length = rest.find('\n').unwrap_or(rest.len());
             (Kind::Comment(rest[..length].into()), length)
@@ -67,7 +66,7 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
             while nesting != 0 {
                 let tail = &rest[length..];
                 if tail.is_empty() {
-                    return Err(at.error("unterminated block comment"));
+                    return at.reject("unterminated block comment");
                 }
                 if tail.starts_with("/*") {
                     nesting += 1;
@@ -93,11 +92,11 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 .skip(if encoding.is_some() { 2 } else { 1 });
             let length = loop {
                 let Some((position, c)) = chars.next() else {
-                    return Err(at.error("unterminated text literal"));
+                    return at.reject("unterminated text literal");
                 };
                 match c {
                     '"' => break position + 1,
-                    '\n' | '\r' => return Err(at.error("use \\n inside a text literal")),
+                    '\n' | '\r' => return at.reject("use \\n inside a text literal"),
                     '\\' => match chars.next().map(|(_, c)| c) {
                         Some('n') => text.push('\n'),
                         Some('r') => text.push('\r'),
@@ -119,7 +118,7 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                             };
                             bytes.push((digit()? * 16 + digit()?) as u8);
                         }
-                        _ => return Err(at.error("unsupported text escape")),
+                        _ => return at.reject("unsupported text escape"),
                     },
                     other => text.push(other),
                 }
@@ -159,43 +158,30 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
         } else if "{}[](),;:.=+-*/%!<>|&^~".contains(ch) {
             (Kind::Symbol(ch.to_string()), 1)
         } else {
-            return Err(at.error("expected ASCII identifier or punctuation"));
+            return at.reject("expected ASCII identifier or punctuation");
         };
-        for c in rest[..length].chars() {
-            if c == '\n' {
-                line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
-        }
-        offset += length;
-        result.push(Token { kind, at });
+        result.push(Token {
+            kind,
+            at: at.clone(),
+        });
+        advance(&mut at, &rest[..length]);
+        rest = &rest[length..];
     }
     result.push(Token {
         kind: Kind::End,
-        at: Location {
-            file: file.into(),
-            line,
-            column,
-        },
+        at,
     });
     Ok(result)
 }
 
-fn encode_text(
-    at: &Location,
-    text: &str,
-    bytes: &mut Vec<u8>,
-    encoding: TextEncoding,
-) -> Result<(), Diagnostic> {
+fn encode_text(at: &Location, text: &str, bytes: &mut Vec<u8>, encoding: TextEncoding) -> Checked {
     if encoding == TextEncoding::Utf8 {
         bytes.extend_from_slice(text.as_bytes());
         return Ok(());
     }
     let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(text);
     if errors {
-        return Err(at.error("text cannot be represented in Shift-JIS"));
+        return at.reject("text cannot be represented in Shift-JIS");
     }
     bytes.extend_from_slice(&encoded);
     Ok(())
@@ -270,92 +256,60 @@ pub(crate) enum Pattern {
     Text(String),
     Variant(String, Vec<String>),
 }
-#[derive(Clone, Debug)]
-pub(crate) struct Function {
-    pub name: String,
-    pub public: bool,
-    pub task: bool,
-    pub at: Location,
-    pub parameters: Vec<(String, TypeRef)>,
-    pub result: Option<TypeRef>,
-    pub body: Vec<Statement>,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BindingKind {
     Constant,
     Asset,
     State(StateScope),
 }
-#[derive(Clone, Debug)]
-pub(crate) struct Binding {
-    pub name: String,
-    pub public: bool,
-    pub kind: BindingKind,
-    pub ty: Option<TypeRef>,
-    pub value: Expr,
-}
-#[derive(Clone, Debug)]
-pub(crate) struct Record {
-    pub name: String,
-    pub public: bool,
-    pub fields: Vec<(String, TypeRef)>,
-    pub at: Location,
-}
-#[derive(Clone, Debug)]
-pub(crate) struct Enumeration {
-    pub name: String,
-    pub public: bool,
-    pub variants: Vec<(String, Vec<TypeRef>, Option<String>)>,
-    pub at: Location,
-}
-#[derive(Clone, Debug)]
-pub(crate) struct Message {
-    pub name: String,
-    pub public: bool,
-    pub parameters: Vec<(String, TypeRef)>,
-    pub text: String,
-    pub at: Location,
-}
-#[derive(Clone, Debug)]
-pub(crate) struct Module {
-    pub kind: ScriptKind,
-    pub imports: Vec<(String, Location)>,
-    pub bindings: Vec<Binding>,
-    pub functions: Vec<Function>,
-    pub records: Vec<Record>,
-    pub enums: Vec<Enumeration>,
-    pub messages: Vec<Message>,
+
+type Parameters = Vec<(String, TypeRef)>;
+
+// A declaration owns its name, visibility and diagnostic site. Keep the module's
+// typed lists and the name resolver's traversal in the same declaration order.
+macro_rules! declarations {
+    ($($list:ident: $item:ident($($field:ident: $ty:ty),+);)+) => {
+        $(
+            #[derive(Clone,Debug)]
+            pub(crate) struct $item {
+                pub name: String,
+                pub public: bool,
+                pub at: Location,
+                $(pub $field: $ty,)+
+            }
+            impl $item {
+                fn new(name: String, public: bool, at: Location, $($field: $ty),+) -> Self {
+                    Self {name, public, at, $($field),+}
+                }
+            }
+        )+
+        #[derive(Clone,Debug)]
+        pub(crate) struct Module {
+            pub kind: ScriptKind,
+            pub imports: Vec<(String, Location)>,
+            $(pub $list: Vec<$item>,)+
+        }
+        impl Module {
+            fn new(kind:ScriptKind)->Self {
+                Self {kind, imports: Vec::new(), $($list: Vec::new(),)+}
+            }
+            pub(crate) fn declarations(&self) -> impl Iterator<Item = (&str, bool, &Location)> {
+                std::iter::empty()
+                    $(.chain(self.$list.iter().map(|item| (item.name.as_str(), item.public, &item.at))))+
+            }
+        }
+    };
 }
 
-impl Module {
-    pub(crate) fn declarations(&self) -> impl Iterator<Item = (&str, bool, &Location)> {
-        self.records
-            .iter()
-            .map(|v| (v.name.as_str(), v.public, &v.at))
-            .chain(
-                self.enums
-                    .iter()
-                    .map(|v| (v.name.as_str(), v.public, &v.at)),
-            )
-            .chain(
-                self.bindings
-                    .iter()
-                    .map(|v| (v.name.as_str(), v.public, &v.value.at)),
-            )
-            .chain(
-                self.functions
-                    .iter()
-                    .map(|v| (v.name.as_str(), v.public, &v.at)),
-            )
-            .chain(
-                self.messages
-                    .iter()
-                    .map(|v| (v.name.as_str(), v.public, &v.at)),
-            )
-    }
+declarations! {
+    records: Record(fields: Parameters);
+    enums: Enumeration(variants: Vec<(String, Vec<TypeRef>, Option<String>)>);
+    bindings: Binding(kind: BindingKind, ty: Option<TypeRef>, value: Expr);
+    functions: Function(task: bool, parameters: Parameters, result: Option<TypeRef>, body: Vec<Statement>);
+    messages: Message(parameters: Parameters, text: String);
 }
 
-pub(crate) fn parse(file: &str, source: &str) -> Result<Module, Diagnostic> {
+pub(crate) fn parse(file: &str, source: &str) -> Checked<Module> {
     let tokens = lex(file, source)?;
     let mut input = Cursor::new(&tokens);
     let kind = input.header()?;
@@ -393,7 +347,7 @@ impl<'a> Cursor<'a> {
         // Both halves of a split >> point at the same source token.
         &self.remaining[0].at
     }
-    pub(crate) fn ahead_is(&self, distance: usize, value: &str) -> bool {
+    fn ahead(&self, distance: usize) -> Option<&Token> {
         std::iter::once(self.token())
             .chain(
                 self.remaining[1..]
@@ -401,7 +355,13 @@ impl<'a> Cursor<'a> {
                     .filter(|t| !matches!(t.kind, Kind::Comment(_))),
             )
             .nth(distance)
-            .is_some_and(|t| t.is(value))
+    }
+    pub(crate) fn ahead_is(&self, distance: usize, value: &str) -> bool {
+        self.ahead(distance).is_some_and(|t| t.is(value))
+    }
+    pub(crate) fn ahead_number(&self) -> bool {
+        self.ahead(1)
+            .is_some_and(|t| matches!(t.kind, Kind::Number(_)))
     }
     pub(crate) fn advance(&mut self) {
         self.closing_angle = None;
@@ -416,22 +376,26 @@ impl<'a> Cursor<'a> {
             false
         }
     }
-    pub(crate) fn expect(&mut self, value: &str) -> Result<(), Diagnostic> {
+    /// Consume the first matching keyword or operator, leaving operands untouched.
+    pub(crate) fn one_of<'s>(&mut self, choices: &[&'s str]) -> Option<&'s str> {
+        choices.iter().copied().find(|word| self.take(word))
+    }
+    pub(crate) fn expect(&mut self, value: &str) -> Checked {
         if self.take(value) {
             Ok(())
         } else {
-            Err(self.at().error(format!("expected '{value}'")))
+            self.at().reject(format!("expected '{value}'"))
         }
     }
-    pub(crate) fn name(&mut self) -> Result<String, Diagnostic> {
+    pub(crate) fn name(&mut self) -> Checked<String> {
         let Kind::Word(name) = &self.token().kind else {
-            return Err(self.at().error("expected identifier"));
+            return self.at().reject("expected identifier");
         };
         let name = name.clone();
         self.advance();
         Ok(name)
     }
-    pub(crate) fn path(&mut self) -> Result<String, Diagnostic> {
+    pub(crate) fn path(&mut self) -> Checked<String> {
         let mut result = self.name()?;
         while self.take("::") {
             result.push_str("::");
@@ -439,7 +403,7 @@ impl<'a> Cursor<'a> {
         }
         Ok(result)
     }
-    fn type_end(&mut self) -> Result<(), Diagnostic> {
+    fn type_end(&mut self) -> Checked {
         if self.token().is(">>") {
             self.closing_angle = Some(Token {
                 kind: Kind::Symbol(">".into()),
@@ -450,17 +414,17 @@ impl<'a> Cursor<'a> {
             self.expect(">")
         }
     }
-    fn header(&mut self) -> Result<ScriptKind, Diagnostic> {
+    fn header(&mut self) -> Checked<ScriptKind> {
         if !self.take("script") {
-            return Err(self.at().error(
+            return self.at().reject(
                 "expected 'script field;', 'script menu;', 'script model;', 'script library;', \
                  'script assets;' or 'script scenario;'. The script declaration must precede \
                  imports and definitions",
-            ));
+            );
         }
         let token = self.token();
         let Kind::Word(name) = &token.kind else {
-            return Err(token.at.error("expected identifier"));
+            return token.at.reject("expected identifier");
         };
         let kind = match name.as_str() {
             "assets" => ScriptKind::Assets,
@@ -470,9 +434,9 @@ impl<'a> Cursor<'a> {
             "library" => ScriptKind::Library,
             "scenario" => ScriptKind::Scenario,
             _ => {
-                return Err(token.at.error(
+                return token.at.reject(
                     "unknown script kind. Expected field, menu, model, library, assets or scenario",
-                ));
+                );
             }
         };
         self.advance();
@@ -480,7 +444,7 @@ impl<'a> Cursor<'a> {
         Ok(kind)
     }
     /// A scenario continues from the common header using its own bytecode grammar.
-    pub(crate) fn authored_entry(&mut self) -> Result<Option<Module>, Diagnostic> {
+    pub(crate) fn authored_entry(&mut self) -> Checked<Option<Module>> {
         let kind = self.header()?;
         if kind == ScriptKind::Scenario {
             Ok(None)
@@ -492,8 +456,8 @@ impl<'a> Cursor<'a> {
     fn list<T>(
         &mut self,
         end: &str,
-        mut item: impl FnMut(&mut Self) -> Result<T, Diagnostic>,
-    ) -> Result<Vec<T>, Diagnostic> {
+        mut item: impl FnMut(&mut Self) -> Checked<T>,
+    ) -> Checked<Vec<T>> {
         let mut items = Vec::new();
         while !self.take(end) {
             items.push(item(self)?);
@@ -505,18 +469,35 @@ impl<'a> Cursor<'a> {
         Ok(items)
     }
 
-    fn parameter(&mut self) -> Result<(String, TypeRef), Diagnostic> {
+    fn optional<T>(
+        &mut self,
+        marker: &str,
+        parse: impl FnOnce(&mut Self) -> Checked<T>,
+    ) -> Checked<Option<T>> {
+        self.take(marker).then(|| parse(self)).transpose()
+    }
+    fn integer(&mut self, error: &str) -> Checked<String> {
+        let negative = self.take("-");
+        let Kind::Number(n) = &self.token().kind else {
+            return self.at().reject(error);
+        };
+        let value = if negative { format!("-{n}") } else { n.clone() };
+        self.advance();
+        Ok(value)
+    }
+
+    fn parameter(&mut self) -> Checked<(String, TypeRef)> {
         let name = self.name()?;
         self.expect(":")?;
         Ok((name, self.ty()?))
     }
 
-    fn ty(&mut self) -> Result<TypeRef, Diagnostic> {
+    fn ty(&mut self) -> Checked<TypeRef> {
         if self.take("[") {
             let item = self.ty()?;
             self.expect(";")?;
             let Kind::Number(length) = &self.token().kind else {
-                return Err(self.at().error("expected fixed array length"));
+                return self.at().reject("expected fixed array length");
             };
             let length = length
                 .parse::<u16>()
@@ -549,33 +530,23 @@ impl<'a> Cursor<'a> {
         self.type_end()?;
         Ok(ty)
     }
-    pub(crate) fn message_declarations(&mut self) -> Result<(), Diagnostic> {
+    pub(crate) fn message_declarations(&mut self) -> Checked {
         self.module(ScriptKind::Library, true).map(drop)
     }
-    fn module(&mut self, kind: ScriptKind, messages_only: bool) -> Result<Module, Diagnostic> {
-        let mut module = Module {
-            kind,
-            imports: Vec::new(),
-            bindings: Vec::new(),
-            functions: Vec::new(),
-            records: Vec::new(),
-            enums: Vec::new(),
-            messages: Vec::new(),
-        };
+    fn module(&mut self, kind: ScriptKind, messages_only: bool) -> Checked<Module> {
+        let mut module = Module::new(kind);
         while !matches!(self.token().kind, Kind::End) {
             let at = self.at().clone();
             if self.token().is("script") {
-                return Err(
-                    at.error("script kind may only be declared once, at the top of the file")
-                );
+                return at.reject("script kind may only be declared once, at the top of the file");
             }
             let public = self.take("pub");
             if messages_only && !self.token().is("message") {
-                return Err(at.error("only message declarations are allowed in a translation"));
+                return at.reject("only message declarations are allowed in a translation");
             }
             if self.take("use") {
                 if public {
-                    return Err(at.error("imports cannot be public"));
+                    return at.reject("imports cannot be public");
                 }
                 module.imports.push((self.path()?, at));
                 self.expect(";")?;
@@ -587,28 +558,20 @@ impl<'a> Cursor<'a> {
                     let parameters = self.list(")", Self::parameter)?;
                     self.expect("=")?;
                     let Kind::Text(text) = self.token().kind.clone() else {
-                        return Err(self.at().error("message template requires a text literal"));
+                        return self.at().reject("message template requires a text literal");
                     };
                     self.advance();
                     self.expect(";")?;
-                    module.messages.push(Message {
-                        name,
-                        public,
-                        parameters,
-                        text,
-                        at,
-                    });
+                    module
+                        .messages
+                        .push(Message::new(name, public, at, parameters, text));
                     continue;
                 }
-                let ty = if self.take(":") {
-                    Some(self.ty()?)
-                } else if message {
-                    Some(TypeRef::Named("Message".into()))
-                } else {
-                    None
-                };
+                let ty = self
+                    .optional(":", Self::ty)?
+                    .or_else(|| message.then(|| TypeRef::Named("Message".into())));
                 if kind != BindingKind::Constant && ty.is_none() {
-                    return Err(at.error("asset and state declarations require a type"));
+                    return at.reject("asset and state declarations require a type");
                 }
                 self.expect("=")?;
                 let value = self.expr(0)?;
@@ -616,56 +579,37 @@ impl<'a> Cursor<'a> {
                     && (!matches!(value.kind, Expression::Text(_))
                         || !matches!(&ty, Some(TypeRef::Named(name)) if name == "Message"))
                 {
-                    return Err(
-                        at.error("translated message requires a text literal of type Message")
-                    );
+                    return at.reject("translated message requires a text literal of type Message");
                 }
                 self.expect(";")?;
-                module.bindings.push(Binding {
+                module.bindings.push(Binding::new(
                     name,
                     public,
+                    value.at.clone(),
                     kind,
                     ty,
                     value,
-                });
+                ));
             } else if self.take("struct") {
                 let name = self.name()?;
                 self.expect("{")?;
                 let fields = self.list("}", Self::parameter)?;
-                module.records.push(Record {
-                    name,
-                    public,
-                    fields,
-                    at,
-                });
+                module.records.push(Record::new(name, public, at, fields));
             } else if self.take("enum") {
                 let name = self.name()?;
                 self.expect("{")?;
                 let variants = self.list("}", |input| {
                     let name = input.name()?;
-                    let payload = if input.take("(") {
-                        input.list(")", Self::ty)?
-                    } else {
-                        Vec::new()
-                    };
-                    let tag = if input.take("=") {
-                        let negative = input.take("-");
-                        let Kind::Number(value) = input.token().kind.clone() else {
-                            return Err(input.at().error("expected integer discriminant"));
-                        };
-                        input.advance();
-                        Some(if negative { format!("-{value}") } else { value })
-                    } else {
-                        None
-                    };
+                    let payload = input
+                        .optional("(", |p| p.list(")", Self::ty))?
+                        .unwrap_or_default();
+                    let tag =
+                        input.optional("=", |p| p.integer("expected integer discriminant"))?;
                     Ok((name, payload, tag))
                 })?;
-                module.enums.push(Enumeration {
-                    name,
-                    public,
-                    variants,
-                    at,
-                });
+                module
+                    .enums
+                    .push(Enumeration::new(name, public, at, variants));
             } else {
                 let task = self.take("task");
                 if !task {
@@ -674,26 +618,16 @@ impl<'a> Cursor<'a> {
                 let name = self.name()?;
                 self.expect("(")?;
                 let parameters = self.list(")", Self::parameter)?;
-                let result = if self.take("->") {
-                    Some(self.ty()?)
-                } else {
-                    None
-                };
+                let result = self.optional("->", Self::ty)?;
                 let body = self.block()?;
-                module.functions.push(Function {
-                    name,
-                    public,
-                    task,
-                    at,
-                    parameters,
-                    result,
-                    body,
-                });
+                module.functions.push(Function::new(
+                    name, public, at, task, parameters, result, body,
+                ));
             }
         }
         Ok(module)
     }
-    fn block(&mut self) -> Result<Vec<Statement>, Diagnostic> {
+    fn block(&mut self) -> Checked<Vec<Statement>> {
         self.expect("{")?;
         let mut statements = Vec::new();
         while !self.take("}") {
@@ -701,7 +635,7 @@ impl<'a> Cursor<'a> {
         }
         Ok(statements)
     }
-    fn statement(&mut self) -> Result<Statement, Diagnostic> {
+    fn statement(&mut self) -> Checked<Statement> {
         let at = self.at().clone();
         let kind = if self.take("defer") {
             StatementKind::Defer(self.block()?)
@@ -710,11 +644,7 @@ impl<'a> Cursor<'a> {
         } else if self.take("let") {
             let mutable = self.take("mut");
             let name = self.name()?;
-            let ty = if self.take(":") {
-                Some(self.ty()?)
-            } else {
-                None
-            };
+            let ty = self.optional(":", Self::ty)?;
             self.expect("=")?;
             let value = self.expr(0)?;
             self.expect(";")?;
@@ -752,11 +682,7 @@ impl<'a> Cursor<'a> {
             let name = self.name()?;
             self.expect("in")?;
             let start = self.expr(0)?;
-            let end = if self.take("..") {
-                Some(self.expr(0)?)
-            } else {
-                None
-            };
+            let end = self.optional("..", |p| p.expr(0))?;
             StatementKind::For {
                 name,
                 start,
@@ -773,25 +699,16 @@ impl<'a> Cursor<'a> {
                     Pattern::Bool(true)
                 } else if input.take("false") {
                     Pattern::Bool(false)
-                } else if input.take("-") {
-                    let Kind::Number(number) = input.token().kind.clone() else {
-                        return Err(input.at().error("expected integer pattern"));
-                    };
-                    input.advance();
-                    Pattern::Integer(format!("-{number}"))
+                } else if input.token().is("-") || matches!(input.token().kind, Kind::Number(_)) {
+                    Pattern::Integer(input.integer("expected integer pattern")?)
                 } else if let Kind::Text(text) = input.token().kind.clone() {
                     input.advance();
                     Pattern::Text(text)
-                } else if let Kind::Number(number) = input.token().kind.clone() {
-                    input.advance();
-                    Pattern::Integer(number)
                 } else {
                     let name = input.path()?;
-                    let bindings = if input.take("(") {
-                        input.list(")", Self::name)?
-                    } else {
-                        Vec::new()
-                    };
+                    let bindings = input
+                        .optional("(", |p| p.list(")", Self::name))?
+                        .unwrap_or_default();
                     Pattern::Variant(name, bindings)
                 };
                 input.expect("=>")?;
@@ -806,11 +723,7 @@ impl<'a> Cursor<'a> {
             StatementKind::Continue
         } else {
             let expr = self.expr(0)?;
-            if let Some(op) = ["=", "+=", "-=", "*=", "/="]
-                .into_iter()
-                .find(|op| self.token().is(op))
-            {
-                self.advance();
+            if let Some(op) = self.one_of(&["=", "+=", "-=", "*=", "/="]) {
                 let value = self.expr(0)?;
                 self.expect(";")?;
                 StatementKind::Assign(expr, op.into(), value)
@@ -821,7 +734,7 @@ impl<'a> Cursor<'a> {
         };
         Ok(Statement { kind, at })
     }
-    fn expr(&mut self, minimum: u8) -> Result<Expr, Diagnostic> {
+    fn expr(&mut self, minimum: u8) -> Checked<Expr> {
         use Expression::*;
         let mut left = self.atom()?;
         loop {
@@ -854,7 +767,7 @@ impl<'a> Cursor<'a> {
         Ok(left)
     }
 
-    fn atom(&mut self) -> Result<Expr, Diagnostic> {
+    fn atom(&mut self) -> Checked<Expr> {
         use Expression::*;
         let at = self.at().clone();
         let kind = match self.token().kind.clone() {
@@ -902,7 +815,7 @@ impl<'a> Cursor<'a> {
                     Name(name)
                 }
             }
-            _ => return Err(at.error("expected expression")),
+            _ => return at.reject("expected expression"),
         };
         Ok(Expr { at, kind })
     }

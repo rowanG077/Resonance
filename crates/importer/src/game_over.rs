@@ -1,8 +1,7 @@
 //! Native defeat artwork and localized captions in the common document.
-use crate::{output, source::Source, ui_images};
-use anyhow::Result;
+use crate::prelude::*;
+use crate::ui_images;
 use resonance_content::{font::UiTexture, game_over};
-use std::path::Path;
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     let pixels = ui_images::read(source, "TITLE_PIC014.TOTEXB_D")?;
@@ -12,7 +11,7 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
 }
 
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let art: game_over::Art = crate::authoring::read_json(english, game_over::document::PATH)?;
+    let art: game_over::Art = english.load(game_over::document::PATH)?;
     publish(source, stage, art.background)
 }
 
@@ -26,5 +25,5 @@ fn publish(source: &Source, output: &Path, background: UiTexture) -> Result<()> 
         choices: [text(0x8d8140)?, text(0x8d8170)?],
     };
     definition.validate()?;
-    output::json(&output.join(game_over::document::PATH), &definition)
+    output.save(game_over::document::PATH, &definition)
 }

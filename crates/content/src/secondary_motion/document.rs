@@ -13,10 +13,7 @@ pub struct Definition {
 pub struct ChainDefinition {
     pub name: String,
     /// Keep a rig's joint and animation bindings available without simulating it.
-    #[serde(
-        default = "crate::defaults::enabled",
-        skip_serializing_if = "crate::defaults::is_enabled"
-    )]
+    #[initial(true)]
     pub enabled: bool,
     /// Ordered GLB joint names, including the terminal guide.
     pub joints: Vec<String>,
@@ -24,10 +21,7 @@ pub struct ChainDefinition {
     pub damping: Parameter,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub attraction: f32,
-    #[serde(
-        default = "pose_attraction",
-        skip_serializing_if = "default_pose_attraction"
-    )]
+    #[initial(pose_attraction())]
     pub pose_attraction: f32,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub preserve_rotation: bool,
@@ -40,15 +34,6 @@ pub struct ChainDefinition {
 
 fn pose_attraction() -> f32 {
     0.2
-}
-fn default_pose_attraction(value: &f32) -> bool {
-    *value == pose_attraction()
-}
-fn full_strength() -> f32 {
-    1.
-}
-fn default_strength(value: &f32) -> bool {
-    *value == full_strength()
 }
 
 /// One common value, or one value per named joint in the same order.
@@ -80,13 +65,12 @@ impl Parameter {
     }
 }
 
-#[symphonia_script::asset(strict, PartialEq)]
+#[symphonia_script::asset(sparse(offset), strict, PartialEq)]
 pub struct PlaneDefinition {
     pub anchor: String,
     pub normal: [f32; 3],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: f32,
-    #[serde(default = "full_strength", skip_serializing_if = "default_strength")]
+    #[initial(1.)]
     pub strength: f32,
 }
 

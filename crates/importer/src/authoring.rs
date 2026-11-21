@@ -1,7 +1,6 @@
 //! Resource names and prerequisites shared by native conversion stages.
-use anyhow::{Context, Result};
-use resonance_content::resources::{Key, NativeBindings, Resource};
-use std::{collections::BTreeSet, path::Path};
+use crate::prelude::*;
+use resonance_content::resources::Key;
 use symphonia_constants::KnownId;
 
 pub fn source_key<T: Resource>(id: impl KnownId) -> Result<Key<T>> {
@@ -17,19 +16,16 @@ pub fn music_recording(key: &resonance_content::music::Key) -> String {
 }
 
 pub fn native_bindings<T: Resource, I: KnownId>() -> Result<NativeBindings<T>> {
-    NativeBindings::new(
-        I::ALL
-            .iter()
-            .filter(|id| id.resource_name().is_some())
-            .map(|id| Ok((id.value(), source_key(*id)?)))
-            .collect::<Result<Vec<_>>>()?,
-    )
+    NativeBindings::new(read_rows(
+        I::ALL.iter().filter(|id| id.resource_name().is_some()),
+        |id| Ok((id.value(), source_key(*id)?)),
+    )?)
 }
 
 pub fn optional_document(library: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     resonance_content::library::validate_path(path)?;
     // Intermediate passes read staged files. Focused cooks read published banks.
-    let file = crate::output::checked(&library.join(path))?;
+    let file = output::checked(&library.join(path))?;
     if file.try_exists()? {
         return Ok(Some(std::fs::read(file)?));
     }
@@ -53,7 +49,7 @@ pub fn read_document(library: &Path, path: &str) -> Result<Vec<u8>> {
             !entry.source.is_empty(),
             "silent recording has no file: {path}"
         );
-        return crate::output::read(&library.join(entry.source.as_str()));
+        return output::read(&library.join(entry.source.as_str()));
     }
     optional_document(library, path)?.with_context(|| format!("missing cooked {path}"))
 }
@@ -71,6 +67,16 @@ pub fn optional_json<T: serde::de::DeserializeOwned>(
 
 pub fn read_json<T: serde::de::DeserializeOwned>(library: &Path, path: &str) -> Result<T> {
     optional_json(library, path)?.with_context(|| format!("missing cooked {path}"))
+}
+
+/// Merge later discoveries without hiding a repeated native selector.
+pub(crate) fn extend<T: Resource>(
+    bindings: &mut NativeBindings<T>,
+    extra: impl IntoIterator<Item = (u32, Key<T>)>,
+) -> Result<()> {
+    let existing = bindings.iter().map(|(id, key)| (id, key.clone()));
+    *bindings = NativeBindings::new(existing.chain(extra))?;
+    Ok(())
 }
 
 pub fn native_keys<T: Resource>(

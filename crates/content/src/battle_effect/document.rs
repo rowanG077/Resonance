@@ -75,12 +75,11 @@ impl<Child> TryFrom<Authored<programs::Programs, Child>> for Definition<Child> {
     }
 }
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct Artwork {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(with = "super::labels::atlas::bindings")]
     pub textures: BTreeMap<u8, Vec<EffectTexture>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<u8, crate::battle_model::document::Model>,
 }
 
@@ -157,12 +156,10 @@ fn capture_definition(
     let result = prepare(definition, path, diagnostics, snapshot.reader(cancelled));
     ensure!(!cancelled(), "battle effect preparation cancelled");
     let bank = result?;
-    crate::battle_model::document::capture_textures(
-        snapshot,
+    let models = bank.art.iter().flat_map(|art| art.models.values());
+    crate::battle_model::document::ModelLoader::new(snapshot, diagnostics, cancelled).textures(
         path,
-        bank.art.iter().flat_map(|art| art.models.values()),
-        diagnostics,
-        cancelled,
+        models,
         "battle effect",
     )?;
     Ok(bank)

@@ -41,10 +41,8 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
             0x80001 => {
                 let [value] = source.floats(at)?;
                 ensure!(matches!(value, 0. | 1.), "non-binary model rest visibility");
-                ensure!(
-                    visible.insert(binding, (offset, value != 0.)).is_none(),
-                    "duplicate model visibility channel"
-                );
+                declare!(visible, binding => (offset, value != 0.),
+                    "duplicate model visibility channel");
                 true
             }
             _ => true,
@@ -56,23 +54,20 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
         scales.keys().eq(rotations.keys()) && scales.keys().eq(translations.keys()),
         "incomplete model transform channels"
     );
-    let rest = scales
-        .into_iter()
-        .map(|(id, scale)| {
-            let rotation = glam::Quat::from_array(rotations[&id]);
-            ensure!(
-                rotation.is_finite() && (rotation.length_squared() - 1.).abs() < 0.00001,
-                "invalid model rest quaternion"
-            );
-            let transform = Transform {
-                scale,
-                rotation: rotation.normalize().to_array(),
-                translation: translations[&id],
-            };
-            transform.validate()?;
-            Ok((id, transform))
-        })
-        .collect::<Result<_>>()?;
+    let rest = read_table(scales, |(id, scale)| {
+        let rotation = glam::Quat::from_array(rotations[&id]);
+        ensure!(
+            rotation.is_finite() && (rotation.length_squared() - 1.).abs() < 0.00001,
+            "invalid model rest quaternion"
+        );
+        let transform = Transform {
+            scale,
+            rotation: rotation.normalize().to_array(),
+            translation: translations[&id],
+        };
+        transform.validate()?;
+        Ok((id, transform))
+    })?;
     // Material aliases can repeat a channel identity. Native sampling writes
     // each occurrence; do not deduplicate or confuse those with bone indices.
     Ok(Pose {

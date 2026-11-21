@@ -1,28 +1,19 @@
 //! Steam projectiles and contacts used by resident spells and stored scenes.
-use crate::le::signed;
-use crate::{
-    audio_effects, output,
-    pe::{self, half, word},
-    source::Source,
-};
-use anyhow::{Context, Result, bail, ensure};
-use resonance_content::battle_projectile::{
-    Contact, Effect, Projectile, ProjectileDeparture, ProjectileMotion, ProjectileResponse,
-    ProjectileShadow, ProjectileSteering, ProjectileVelocityReset,
-};
+use crate::{audio_effects, prelude::*};
 use resonance_content::{
     action::Release,
     battle_action::ActionHit,
     battle_conditions::{Condition, Duration, MAGIC_ATTACK_UP_PERCENT},
     battle_projectile::{
-        self, DamageKind, HitShape, ProjectileTurn, RecoilDirection, ResidentSpell,
-        ResidentStartup, ResidentVolume, SupportBenefit, SupportSpell, Table,
+        self, Contact, DamageKind, Effect, HitShape, Projectile, ProjectileDeparture,
+        ProjectileMotion, ProjectileResponse, ProjectileShadow, ProjectileSteering, ProjectileTurn,
+        ProjectileVelocityReset, RecoilDirection, ResidentSpell, ResidentStartup, ResidentVolume,
+        SupportBenefit, SupportSpell, Table,
     },
     battle_scene::{
         PatternAim, PatternContact, PatternEffect, PatternOrigin, PatternPlacement, RecoveryBenefit,
     },
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::{
     BattleCue, FIRST_SPELL_ACTION, ResidentProjectile, ResidentSpellId, SupportSpellId,
 };
@@ -31,14 +22,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let package = source.battle()?;
     let reset_scale = source.executable.double_as_float(0x882b38)?;
     ensure!(reset_scale.is_finite(), "non-finite projectile reset scale");
-    let records = rows(package)?
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            scene_record(row, reset_scale).with_context(|| format!("resident projectile {index}"))
-        })
-        .collect::<Result<_>>()?;
-    output::json(&library.join(battle_projectile::PATH), &Table { records })
+    let records = read_table(rows(package)?.iter().enumerate(), |(index, row)| {
+        scene_record(row, reset_scale).with_context(|| format!("resident projectile {index}"))
+    })?;
+    library.save(battle_projectile::PATH, &Table { records })
 }
 
 fn rows(package: &crate::package::Resident) -> Result<&[Template]> {
@@ -65,7 +52,7 @@ pub(crate) fn spells(source: &Source) -> Result<BTreeMap<u16, Release>> {
     for action in ResidentSpellId::ALL {
         let id = action.raw();
         let source = parameter(id)?.context("missing resident attack parameters")?;
-        let rules = crate::le::section(source, 0, "missing resident hit rules")?;
+        let rules = le::section(source, 0, "missing resident hit rules")?;
         let spell = resident_spell(image, rows, action, slot_duration(source)?, rules)?;
         releases.insert(id, Release::Resident { spell });
     }
@@ -111,7 +98,7 @@ pub(crate) fn scene_hit(row: &[u8], recoil: u8, skill: bool) -> Result<ActionHit
 }
 
 fn resident_spell(
-    image: &pe::Image,
+    image: &PeImage,
     rows: &[Template],
     action: ResidentSpellId,
     duration: u16,
@@ -261,7 +248,7 @@ fn resident_spell(
     Ok(spell)
 }
 
-pub(crate) fn call(image: &pe::Image, at: u32) -> Result<u32> {
+pub(crate) fn call(image: &PeImage, at: u32) -> Result<u32> {
     ensure!(
         image.byte(at)? == 0xe8,
         "expected Steam support call at {at:#x}"
@@ -272,7 +259,7 @@ pub(crate) fn call(image: &pe::Image, at: u32) -> Result<u32> {
 /// The condition helper receives a persistence flag separately from the
 /// counter override. A zero override selects the condition's default timer.
 pub(crate) fn stat_duration(
-    image: &pe::Image,
+    image: &PeImage,
     persistent: u8,
     ticks: u8,
     default: u32,
@@ -285,7 +272,7 @@ pub(crate) fn stat_duration(
     }
 }
 
-pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
+pub(crate) fn stat(image: &PeImage, at: u32) -> Result<RecoveryBenefit> {
     ensure!(
         call(image, at)? == 0x43d350,
         "missing Steam stat application"
@@ -308,7 +295,7 @@ pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
     })
 }
 
-fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Result<SupportSpell> {
+fn support_spell(image: &PeImage, action: SupportSpellId, duration: u16) -> Result<SupportSpell> {
     use SupportSpellId::*;
     use resonance_content::battle_scene::{RecipientEffect, RecoveryEffectPlacement::*};
     let boost = |at| stat(image, at).map(SupportBenefit::Recovery);
@@ -441,7 +428,7 @@ fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Re
         benefit,
         placement,
         flash: color
-            .map(|address| -> Result<_> { Ok(image.slice(address, 3)?.try_into()?) })
+            .map(|address| -> Result<_> { Ok(*image.bytes::<3>(address)?) })
             .transpose()?,
         aid_response: aid.map(|at| call(image, at)).transpose()? == Some(0x442010),
     })
@@ -470,7 +457,7 @@ pub fn decode(
     mode: u8,
     uses_bones: bool,
 ) -> Result<Projectile> {
-    let values = crate::le::Floats(row, "projectile value");
+    let values = le::Floats(row, "projectile value");
     ensure!(
         [0..8, 0x10..0x11, 0x18..0x24, 0x58..0x5c, 0x9e..400]
             .into_iter()
@@ -517,7 +504,7 @@ pub fn decode(
             width: values.get(0x4c)?,
         },
         4 => HitShape::Sphere,
-        kind => anyhow::bail!("unsupported projectile contact shape {kind}"),
+        kind => bail!("unsupported projectile contact shape {kind}"),
     };
     let response = (flags & 0x101020 != 0 && !departure)
         .then(|| -> Result<_> {
@@ -550,7 +537,7 @@ pub fn decode(
         2 => RecoilDirection::AwayFromContact,
         3 => RecoilDirection::TowardContact,
         4 => RecoilDirection::None,
-        kind => anyhow::bail!("unsupported projectile recoil direction {kind}"),
+        kind => bail!("unsupported projectile recoil direction {kind}"),
     };
     Ok(Projectile {
         lifetime: (lifetime > 0).then_some(lifetime as u32),

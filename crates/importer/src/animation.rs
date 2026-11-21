@@ -1,8 +1,8 @@
 //! Steam TOANMB curves. Native targets remain source identities until a model
 //! selects them; no channel is silently discarded while decoding a resource.
-pub(crate) use crate::output::Clips;
-use crate::{model::Rig, output, pe};
-use anyhow::{Context, Result, ensure};
+use crate::model::Rig;
+use crate::prelude::*;
+pub(crate) use output::Clips;
 use resonance_content::{
     SceneClip,
     animation::{Interpolation, MotionRef, Skeleton},
@@ -146,7 +146,7 @@ impl Animation {
         );
         let mut source = Cursor::new(&bytes[targets..directory]);
         let mut targets = Vec::new();
-        let mut unique = std::collections::BTreeSet::new();
+        let mut unique = BTreeSet::new();
         for _ in 0..count {
             let kind = source.word()?;
             let binding = source.word()?;
@@ -170,9 +170,9 @@ impl Animation {
         for i in 0..streams {
             let at = directory + i * 8;
             let start = at
-                .checked_add(pe::word(bytes, at)? as usize)
+                .checked_add(word(bytes, at)? as usize)
                 .context("animation pointer overflow")?;
-            let length = pe::word(bytes, at + 4)? as usize;
+            let length = word(bytes, at + 4)? as usize;
             ensure!(
                 start >= stream_start && start % 4 == 0,
                 "animation stream overlaps directory or is unaligned"

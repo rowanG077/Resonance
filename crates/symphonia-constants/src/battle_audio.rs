@@ -33,62 +33,40 @@ ids! {
     }
 }
 
-ids! {
+asset_schema_derive::catalogue! {
     /// Keys in bindings/voices.jsonc for streamed battle speech.
-    pub enum BattleStream: u16 {
-        ColetteStealSuccess = 179,
-        ColetteStealFailure = 180,
-        ColetteJudgmentFallback = 231,
-        ColetteHolySongFallback = 232,
-        PreseaCharge = 753,
-        UndineSummon = 1291,
-        SephieSummon = 1308,
-        YutisSummon = 1323,
-        FairessWindBlade = 1331,
-        EfreetSummon = 1347,
-        GnomeSummon = 1364,
-        CelsiusSummon = 1380,
-        ShadowDarkSphere = 1400,
-        LunaSummon = 1412,
-        MaxwellMeteorStorm = 1428,
-        OriginSummon = 1437,
-        PhotonTempest = 1946,
-        MirageThrust = 1950,
-        PowerThrust = 1951,
-        DarkSerpent = 1956,
-        CrossThrustLloydZelos = 1960,
-        CrossThrustLloydKratos = 1961,
-        CrossThrustZelosKratos = 1962,
-        LPunishment = 1969,
-        PhotonBlastOrPlasmaBlade = 1971,
-        Mjollnir = 1978,
-        StardustRain = 1979,
-        ArchWindZelos = 1985,
-        ArchWindKratos = 1986,
-        PrismStars = 1987,
-        ZelosOpening = 1998,
-        LloydZelosReply = 1999,
-        ZelosOpeningFollowup = 2000,
-        KratosDuelOpening = 2008,
-        KratosDuelFollowup = 2009,
-        LloydMithosReply = 2035,
-        MithosLloydResponse = 2036,
-        LloydMithosFollowup = 2037,
-        ColetteMithosReply = 2038,
-        LloydMithosWithColette = 2039,
-        MithosColetteResponse = 2040,
-        ColetteMithosFollowup = 2041,
-        YggdrasillOpening = 2047,
-        LloydYggdrasillReply = 2048,
-        YggdrasillOpeningFollowup = 2049,
-        MithosHalfHpFirst = 2050,
-        MithosHalfHpSecond = 2051,
-        MithosHalfHpThird = 2052,
-        AbyssionFirst = 2064,
-        AbyssionSecond = 2065,
-        AbyssionThird = 2066,
-        AbyssionFourth = 2067,
-        GnomeOpening = 2075,
-        CelsiusOpening = 2077,
+    pub enum BattleStream: u16 plain {
+        179..=180: ColetteStealSuccess, ColetteStealFailure;
+        231..=232: ColetteJudgmentFallback, ColetteHolySongFallback;
+        753: PreseaCharge;
+        1291: UndineSummon;
+        1308: SephieSummon;
+        1323: YutisSummon;
+        1331: FairessWindBlade;
+        1347: EfreetSummon;
+        1364: GnomeSummon;
+        1380: CelsiusSummon;
+        1400: ShadowDarkSphere;
+        1412: LunaSummon;
+        1428: MaxwellMeteorStorm;
+        1437: OriginSummon;
+        1946: PhotonTempest;
+        1950..=1951: MirageThrust, PowerThrust;
+        1956: DarkSerpent;
+        1960..=1962: CrossThrustLloydZelos, CrossThrustLloydKratos, CrossThrustZelosKratos;
+        1969: LPunishment;
+        1971: PhotonBlastOrPlasmaBlade;
+        1978..=1979: Mjollnir, StardustRain;
+        1985..=1987: ArchWindZelos, ArchWindKratos, PrismStars;
+        1998..=2000: ZelosOpening, LloydZelosReply, ZelosOpeningFollowup;
+        2008..=2009: KratosDuelOpening, KratosDuelFollowup;
+        2035..=2037: LloydMithosReply, MithosLloydResponse, LloydMithosFollowup;
+        2038..=2040: ColetteMithosReply, LloydMithosWithColette, MithosColetteResponse;
+        2041: ColetteMithosFollowup;
+        2047..=2049: YggdrasillOpening, LloydYggdrasillReply, YggdrasillOpeningFollowup;
+        2050..=2052: MithosHalfHpFirst, MithosHalfHpSecond, MithosHalfHpThird;
+        2064..=2067: AbyssionFirst, AbyssionSecond, AbyssionThird, AbyssionFourth;
+        2075: GnomeOpening;
+        2077: CelsiusOpening;
     }
 }

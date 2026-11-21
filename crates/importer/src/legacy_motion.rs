@@ -1,7 +1,6 @@
 //! Retained GC curves have little-endian records and original big-endian values.
 //! Normalize only the record tables and reuse the GameCube motion converter.
-use crate::pe;
-use anyhow::{Result, ensure};
+use crate::prelude::*;
 use resonance_content::animation::{Motion, Skeleton};
 
 pub(crate) fn convert_with_chains(
@@ -16,29 +15,25 @@ pub(crate) fn convert_with_chains(
     // unsafe on named clips (e.g. a Desian Mage wrist would drive an ear).
     // Restore only unambiguous spellings for both pose and curve binding.
     let labels = crate::world_motion::source_names(&native).unwrap_or_default();
-    let bindings = names
-        .iter()
-        .enumerate()
-        .map(|(id, name)| {
-            let mut matches = labels
-                .iter()
-                .filter(|label| name.eq_ignore_ascii_case(label));
-            let source = match matches.next() {
-                Some(label)
-                    if matches.all(|other| other == label)
-                        && names
-                            .iter()
-                            .filter(|n| n.eq_ignore_ascii_case(name))
-                            .count()
-                            == 1 =>
-                {
-                    label
-                }
-                _ => name,
-            };
-            Ok((u16::try_from(id)?, source.clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let bindings = read_rows(names.iter().enumerate(), |(id, name)| {
+        let mut matches = labels
+            .iter()
+            .filter(|label| name.eq_ignore_ascii_case(label));
+        let source = match matches.next() {
+            Some(label)
+                if matches.all(|other| other == label)
+                    && names
+                        .iter()
+                        .filter(|n| n.eq_ignore_ascii_case(name))
+                        .count()
+                        == 1 =>
+            {
+                label
+            }
+            _ => name,
+        };
+        Ok((u16::try_from(id)?, source.clone()))
+    })?;
     let pose_chains = if dynamics.is_empty() {
         Vec::new()
     } else {
@@ -69,12 +64,12 @@ fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
     ensure!(
-        pe::word(&bytes, 0)? == MAGIC && pe::word(&bytes, 4)? == 24,
+        word(&bytes, 0)? == MAGIC && word(&bytes, 4)? == 24,
         "unsupported retained motion header"
     );
-    let descriptors = usize::from(pe::half(&bytes, 10)?);
-    let tracks = usize::from(pe::half(&bytes, 12)?);
-    let keys = usize::from(pe::half(&bytes, 14)?);
+    let descriptors = usize::from(half(&bytes, 10)?);
+    let tracks = usize::from(half(&bytes, 12)?);
+    let keys = usize::from(half(&bytes, 14)?);
     let track_start = 24 + descriptors * 12;
     let key_start = track_start + tracks * 16;
     let end = key_start + keys * 12;
@@ -91,8 +86,8 @@ fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
     // Descriptors and tracks start with two words, a count and an ID.
     // The final four track bytes are individual flags.
     for row in bytes[24..track_start].as_chunks_mut::<12>().0 {
-        let start = pe::word(row, 4)? as usize;
-        let count = usize::from(pe::half(row, 8)?);
+        let start = word(row, 4)? as usize;
+        let count = usize::from(half(row, 8)?);
         ensure!(
             start >= track_start
                 && (start - track_start).is_multiple_of(16)
@@ -102,8 +97,8 @@ fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
         swap_record(row);
     }
     for row in bytes[track_start..key_start].as_chunks_mut::<16>().0 {
-        let start = pe::word(row, 4)? as usize;
-        let count = usize::from(pe::half(row, 8)?);
+        let start = word(row, 4)? as usize;
+        let count = usize::from(half(row, 8)?);
         ensure!(
             count > 0
                 && start >= key_start
@@ -116,7 +111,7 @@ fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {
     let payload = end..bytes.len();
     for row in bytes[key_start..end].as_chunks_mut::<12>().0 {
         for offset in [4, 8] {
-            let pointer = pe::word(row, offset)? as usize;
+            let pointer = word(row, offset)? as usize;
             ensure!(
                 pointer == 0 || payload.contains(&pointer),
                 "retained key overlaps tables or exceeds source"

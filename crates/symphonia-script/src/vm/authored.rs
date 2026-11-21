@@ -1,6 +1,6 @@
 use super::{
-    AUTHORED_CALL_LIMIT, AUTHORED_LOCAL_LIMIT, Completion, Fault, Frame, Host, NativeValue,
-    Payload, Status, Value, Vm, VmError,
+    AUTHORED_CALL_LIMIT, AUTHORED_LOCAL_LIMIT, Completion, Execution, Fault, Frame, Host,
+    NativeValue, Status, Value, Vm, VmError,
 };
 use crate::{
     Program,
@@ -11,23 +11,17 @@ use crate::{
 };
 use std::sync::Arc;
 
-fn check_type(program: &Program, value: i32, ty: Type) -> Result<(), Fault> {
+fn check_type(program: &Program, value: i32, ty: Type) -> Execution {
     let valid = match ty {
         Type::F32 => f32::from_bits(value as u32).is_finite(),
         Type::Bool => matches!(value, 0 | 1),
         Type::Ticks | Type::TextReference { .. } => value >= 0,
-        Type::String => {
-            value >= 0
-                && program
-                    .authored()
-                    .is_some_and(|module| (value as usize) < module.strings.len())
-        }
-        Type::Message => {
-            value >= 0
-                && program
-                    .authored()
-                    .is_some_and(|module| (value as usize) < module.texts.len())
-        }
+        Type::String => program
+            .authored()
+            .is_some_and(|m| (value as usize) < m.strings.len()),
+        Type::Message => program
+            .authored()
+            .is_some_and(|m| (value as usize) < m.texts.len()),
         // Handle lifetime and asset identity are checked by the owning host.
         Type::I32 | Type::Handle(_) | Type::Asset(_) | Type::Collection { .. } => true,
         Type::Record { .. } | Type::Enum { .. } | Type::Array { .. } => false,
@@ -43,25 +37,17 @@ fn check_slots(
     values: &[NativeValue],
     layout: &ValueLayout,
     native_base: Option<usize>,
-    reference: &mut impl FnMut(usize, Type, &NativeValue) -> Result<(), Fault>,
-) -> Result<(), Fault> {
+    reference: &mut impl FnMut(usize, Type, &NativeValue) -> Execution,
+) -> Execution {
     use ValueLayout::*;
-    let native_base = match layout {
-        Scalar(ty) if ty.aggregate() => Some(native_base.unwrap_or_default()),
-        _ => native_base,
-    };
+    let native_base =
+        native_base.or_else(|| matches!(layout,Scalar(ty) if ty.aggregate()).then_some(0));
     let base = native_base.unwrap_or_default();
     let mut offset = 0;
     let mut field = |layout: &ValueLayout, offset: &mut usize| {
-        let width = layout.slots().ok_or(Fault::CallShape)?;
-        let end = *offset + width;
-        check_slots(
-            program,
-            &values[*offset..end],
-            layout,
-            native_base.map(|base| base + *offset),
-            reference,
-        )?;
+        let end = *offset + layout.slots().ok_or(Fault::CallShape)?;
+        let nested = native_base.map(|base| base + *offset);
+        check_slots(program, &values[*offset..end], layout, nested, reference)?;
         *offset = end;
         Ok::<_, Fault>(())
     };
@@ -83,23 +69,20 @@ fn check_slots(
             return Ok(());
         }
         Array { .. } | Scalar(Type::Array { .. }) => {
+            // Empty elements have no domains to validate, even in nested arrays.
+            if values.is_empty() {
+                return Ok(());
+            }
             let item = match layout {
                 Array { element, .. } => element.as_ref(),
                 Scalar(Type::Array { element, .. }) => &Scalar(**element),
                 _ => unreachable!(),
             };
-            // Empty elements have no domains to validate, even in nested arrays.
-            if !values.is_empty() {
-                let width = item.slots().ok_or(Fault::CallShape)?;
-                for (i, slots) in values.chunks_exact(width).enumerate() {
-                    check_slots(
-                        program,
-                        slots,
-                        item,
-                        native_base.map(|base| base + i * width),
-                        reference,
-                    )?;
-                }
+            let width = item.slots().ok_or(Fault::CallShape)?;
+            for chunk in values.chunks_exact(width) {
+                let nested = native_base.map(|base| base + offset);
+                check_slots(program, chunk, item, nested, reference)?;
+                offset += width;
             }
             return Ok(());
         }
@@ -170,16 +153,9 @@ impl Vm {
         entry: u32,
         arguments: &[i32],
     ) -> Result<(), VmError> {
-        Self::validate_values(
-            program,
-            entry,
-            &arguments
-                .iter()
-                .copied()
-                .map(NativeValue::from)
-                .collect::<Vec<_>>(),
-            |_, _| Ok(()),
-        )
+        Self::validate_values(program, entry, &super::scalar_values(arguments), |_, _| {
+            Ok(())
+        })
     }
     pub fn validate_values(
         program: &Program,
@@ -234,7 +210,7 @@ impl Vm {
         Ok(Some(index))
     }
 
-    pub(super) fn check_type(&self, value: i32, ty: Type) -> Result<(), Fault> {
+    pub(super) fn check_type(&self, value: i32, ty: Type) -> Execution {
         check_type(&self.program, value, ty)
     }
 
@@ -244,7 +220,7 @@ impl Vm {
         ty: Type,
         check: super::AssetCheck<'_>,
         mut text: impl FnMut(usize),
-    ) -> Result<(), Fault> {
+    ) -> Execution {
         if values.len() != ty.slots() {
             return Err(Fault::Type(ty));
         }
@@ -265,40 +241,42 @@ impl Vm {
         )
     }
 
-    pub(super) fn prepare_arguments(&mut self, host: &impl Host) -> Result<(), Fault> {
+    pub(super) fn prepare_arguments(&mut self, host: &impl Host) -> Execution {
         for (asset, kind) in self.entry_assets.drain(..) {
             host.validate_asset(&asset, kind).map_err(Fault::Host)?;
         }
         Ok(())
     }
 
-    fn screen_interface(&self, index: u16) -> Result<&Arc<ScreenInterface>, Fault> {
+    fn screen_interface(&self, index: u16) -> Execution<&Arc<ScreenInterface>> {
         self.program
             .authored()
             .and_then(|module| module.screen_calls.get(usize::from(index)))
             .ok_or(Fault::Pc)
     }
 
-    fn screen_values(
-        &self,
-        layout: &ValueLayout,
-        slots: &[Value],
-    ) -> Result<Vec<NativeValue>, Fault> {
+    fn check_screen(&self, layout: &ValueLayout, values: &[NativeValue]) -> Execution {
+        if layout.slots() != Some(values.len()) {
+            return Err(Fault::CallShape);
+        }
+        check_slots(&self.program, values, layout, None, &mut |_, _, _| {
+            Err(Fault::CallShape)
+        })
+    }
+    fn screen_values(&self, layout: &ValueLayout, slots: &[Value]) -> Execution<Vec<NativeValue>> {
         let values = slots
             .iter()
             .map(Value::native_value)
-            .collect::<Result<Vec<_>, _>>()?;
-        check_slots(&self.program, &values, layout, None, &mut |_, _, _| {
-            Err(Fault::CallShape)
-        })?;
+            .collect::<Execution<Vec<_>>>()?;
+        self.check_screen(layout, &values)?;
         Ok(values)
     }
 
-    pub(super) fn call_screen(&mut self, host: &mut impl Host, index: u16) -> Result<(), Fault> {
+    pub(super) fn call_screen(&mut self, host: &mut impl Host, index: u16) -> Execution {
         let interface = self.screen_interface(index)?;
         let layout = &interface.request.layout;
         let start = self.value_start(1 + layout.slots().ok_or(Fault::CallShape)?)?;
-        let Payload::Native(NativeValue::Asset(screen)) = &self.values[start].payload else {
+        let Value::Native(NativeValue::Asset(screen)) = &self.values[start] else {
             return Err(Fault::Type(Type::Asset(SCREEN_KIND)));
         };
         host.validate_asset(screen, SCREEN_KIND)
@@ -319,25 +297,20 @@ impl Vm {
     /// Validate the complete reply before resuming the suspended caller.
     pub fn complete_screen(&mut self, results: &[NativeValue]) -> Result<(), VmError> {
         self.finish_pending(Fault::ScreenCompletion, |vm, completion| {
-            let Completion::Screen { interface } = completion else {
+            let Completion::Screen(interface) = completion else {
                 return None;
             };
             Some(vm.screen_results(interface, results))
         })
     }
 
-    fn screen_results(&mut self, index: u16, results: &[NativeValue]) -> Result<(), Fault> {
+    fn screen_results(&mut self, index: u16, results: &[NativeValue]) -> Execution {
         let layout = &self.screen_interface(index)?.result.layout;
-        if layout.slots() != Some(results.len()) {
-            return Err(Fault::CallShape);
-        }
-        check_slots(&self.program, results, layout, None, &mut |_, _, _| {
-            Err(Fault::CallShape)
-        })?;
+        self.check_screen(layout, results)?;
         self.push_results(results.iter().cloned())
     }
 
-    pub(super) fn local(&self, index: u16) -> Result<usize, Fault> {
+    pub(super) fn local(&self, index: u16) -> Execution<usize> {
         let frame = self.frames.last().ok_or(Fault::Local)?;
         let index = frame.local_base + usize::from(index);
         if index < self.locals.len() {
@@ -347,7 +320,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn indexed_slot(&mut self, base: u16, len: u16) -> Result<u16, Fault> {
+    pub(super) fn indexed_slot(&mut self, base: u16, len: u16) -> Execution<u16> {
         let index = self.pop()?.scalar_number()?;
         if index < 0 || index >= i32::from(len) {
             return Err(Fault::Bounds);
@@ -360,7 +333,7 @@ impl Vm {
         host: &mut impl Host,
         index: u16,
         stored: Option<NativeValue>,
-    ) -> Result<(), Fault> {
+    ) -> Execution {
         let module = self.program.authored().ok_or(Fault::Pc)?;
         let state = module.states.get(usize::from(index)).ok_or(Fault::Pc)?;
         let storing = stored.is_some();
@@ -391,7 +364,7 @@ impl Vm {
             .map_err(Fault::Host)?;
         }
         if !storing {
-            return self.push(Value::native(value));
+            return self.push(Value::Native(value));
         }
         match state.scope {
             StateScope::Persistent => host.store_state(&state.name, value),
@@ -400,12 +373,12 @@ impl Vm {
         .map_err(Fault::Host)
     }
 
-    pub(super) fn condition(&mut self) -> Result<bool, Fault> {
-        match self.pop()?.payload {
-            Payload::Managed(crate::value::Value::Bool(value)) => Ok(value),
-            Payload::Managed(_) => Err(Fault::Managed("condition requires bool".into())),
-            Payload::Native(value) => {
-                let value = value.as_scalar().map_err(Fault::ResourceValue)?;
+    pub(super) fn condition(&mut self) -> Execution<bool> {
+        match self.pop()? {
+            Value::Managed(crate::value::Value::Bool(value)) => Ok(value),
+            Value::Managed(_) => Err(Fault::Managed("condition requires bool".into())),
+            value => {
+                let value = value.scalar_number()?;
                 self.check_type(value, Type::Bool)?;
                 Ok(value != 0)
             }
@@ -419,7 +392,7 @@ impl Vm {
         next: u32,
         host: &mut impl Host,
         spawn: bool,
-    ) -> Result<(), Fault> {
+    ) -> Execution {
         let function = self
             .program
             .authored()
@@ -454,7 +427,7 @@ impl Vm {
         Ok(())
     }
 
-    pub(super) fn return_values(&mut self, count: u16) -> Result<bool, Fault> {
+    pub(super) fn return_values(&mut self, count: u16) -> Execution<bool> {
         let frame = self.frames.last().ok_or(Fault::CallShape)?;
         let module = self.program.authored().ok_or(Fault::CallShape)?;
         let function = &module.functions[usize::from(frame.function)];
@@ -481,7 +454,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn unary(&mut self, op: UnaryOp) -> Result<(), Fault> {
+    pub(super) fn unary(&mut self, op: UnaryOp) -> Execution {
         let value = self.pop()?.scalar_number()?;
         let value = match op {
             UnaryOp::NegI32 => value.checked_neg().ok_or(Fault::Overflow)?,
@@ -495,10 +468,10 @@ impl Vm {
         self.push(Value::scalar(value))
     }
 
-    pub(super) fn binary(&mut self, op: BinaryOp, host: &mut impl Host) -> Result<(), Fault> {
+    pub(super) fn binary(&mut self, op: BinaryOp, host: &mut impl Host) -> Execution {
         use BinaryOp::*;
-        let b = self.pop()?.native_value()?;
-        let a = self.pop()?.native_value()?;
+        let b = self.pop()?.into_native()?;
+        let a = self.pop()?.into_native()?;
         if matches!(op, Eq | Ne) {
             return self.push(Value::scalar(i32::from((a == b) == (op == Eq))));
         }
@@ -507,29 +480,8 @@ impl Vm {
             b.as_scalar().map_err(Fault::ResourceValue)?,
         );
         let value = match op {
-            AddI32 => a.checked_add(b).ok_or(Fault::Overflow)?,
-            SubI32 => a.checked_sub(b).ok_or(Fault::Overflow)?,
-            MulI32 => a.checked_mul(b).ok_or(Fault::Overflow)?,
-            DivI32 | RemI32 => {
-                if b == 0 {
-                    return Err(Fault::DivisionByZero);
-                }
-                if op == DivI32 {
-                    a.checked_div(b)
-                } else {
-                    a.checked_rem(b)
-                }
-                .ok_or(Fault::Overflow)?
-            }
-            Shl | Shr => {
-                if !(0..32).contains(&b) {
-                    return Err(Fault::Shift);
-                }
-                if op == Shl { a << b } else { a >> b }
-            }
-            BitAnd => a & b,
-            BitOr => a | b,
-            BitXor => a ^ b,
+            DivI32 | RemI32 if b == 0 => return Err(Fault::DivisionByZero),
+            Shl | Shr if !(0..32).contains(&b) => return Err(Fault::Shift),
             EqText | NeText => {
                 let store = host.text_store().unwrap_or(&mut self.texts);
                 let text = |id| {
@@ -540,31 +492,29 @@ impl Vm {
                 };
                 i32::from((text(a)? == text(b)?) == (op == EqText))
             }
-            _ if !op.floating() => i32::from(op.compare(a, b).unwrap()),
-            _ => {
+            _ if op.floating() => {
                 let a = f32::from_bits(a as u32);
                 let b = f32::from_bits(b as u32);
                 if !a.is_finite() || !b.is_finite() {
                     return Err(Fault::NonFinite);
                 }
-                match op {
-                    AddF32 => float(a + b)?,
-                    SubF32 => float(a - b)?,
-                    MulF32 => float(a * b)?,
-                    DivF32 | RemF32 => {
-                        if b == 0.0 {
-                            return Err(Fault::DivisionByZero);
-                        }
-                        float(if op == DivF32 { a / b } else { a % b })?
-                    }
-                    _ => i32::from(op.compare(a, b).unwrap()),
+                if matches!(op, DivF32 | RemF32) && b == 0.0 {
+                    return Err(Fault::DivisionByZero);
+                }
+                match op.compare(a, b) {
+                    Some(value) => i32::from(value),
+                    None => float(op.float(a, b).unwrap())?,
                 }
             }
+            _ => match op.compare(a, b) {
+                Some(value) => i32::from(value),
+                None => op.checked_word(a, b).ok_or(Fault::Overflow)?,
+            },
         };
         self.push(Value::scalar(value))
     }
 
-    pub(super) fn convert(&mut self, op: Conversion) -> Result<(), Fault> {
+    pub(super) fn convert(&mut self, op: Conversion) -> Execution {
         let value = self.pop()?.scalar_number()?;
         let value = match op {
             Conversion::I32ToTicks => {
@@ -590,7 +540,7 @@ impl Vm {
     }
 }
 
-fn float(value: f32) -> Result<i32, Fault> {
+fn float(value: f32) -> Execution<i32> {
     if value.is_finite() {
         Ok(value.to_bits() as i32)
     } else {

@@ -2,29 +2,24 @@
 //! ordinary character mapping. Random gates name the required sample bits.
 use super::*;
 
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse(required_leader, requirements), strict)]
 pub struct NamedGroup {
     pub id: u8,
     pub character: crate::characters::Key,
     pub voice: Option<crate::sound::Key>,
     pub participants: Vec<crate::characters::Key>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_leader: Option<crate::characters::Key>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub requirements: Requirements,
     pub selection: NamedSelection,
 }
-#[symphonia_script::asset]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(kind, strict)]
 pub enum NamedSelection<F = crate::battle_rules::FormationKey> {
     Encounter { priority: u8, formations: Vec<F> },
     Ordinary { priority: u8, gate: RandomBits },
 }
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(sparse, strict)]
 pub struct RandomBits {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear: Vec<u8>,
 }
 impl From<RandomGate> for RandomBits {
