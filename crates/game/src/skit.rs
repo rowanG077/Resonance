@@ -7,49 +7,54 @@ use symphonia_script::Program;
 
 #[derive(Clone)]
 pub struct Prepared {
-    id: u16,
+    key: resonance_content::skit::document::Key,
     title: String,
     allow_skip: bool,
     program: Arc<Program>,
     resources: Arc<ResourceLibrary>,
 }
 impl Prepared {
-    pub fn load(
+    /// The worker supplies the exact program compiled from these captured files.
+    pub fn load_one(
         catalog: Arc<SkitCatalog>,
         files: &Files,
         resources: &ResourceLibrary,
-        programs: &crate::screen_resources::Programs,
-    ) -> Result<BTreeMap<u16, Self>> {
+        key: &resonance_content::skit::document::Key,
+        program: Arc<Program>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            catalog.selected.as_ref() == Some(key),
+            "skit media scope belongs to another request"
+        );
+        let captured = files
+            .library()
+            .context("selected skit namespace was not captured")?;
+        if let Some(parent) = resources.library.as_ref() {
+            anyhow::ensure!(
+                parent.same_namespace(captured),
+                "skit inputs belong to another content namespace"
+            );
+        }
         catalog.validate()?;
-        catalog
-            .resources
-            .iter()
-            .map(|(&id, paths)| {
-                Ok((
-                    id,
-                    Self {
-                        id,
-                        allow_skip: paths.allow_skip,
-                        title: catalog
-                            .skits
-                            .iter()
-                            .find(|s| s.id == id)
-                            .map(|s| s.title.clone())
-                            .or_else(|| paths.title.clone())
-                            .unwrap_or_default(),
-                        program: programs.program(files, &paths.script)?,
-                        resources: Arc::new(ResourceLibrary {
-                            skits: Some(catalog.clone()),
-                            text: resources.text.clone(),
-                            session_data: resources.session_data.clone(),
-                            messages: files.json_or_default(paths.messages.as_deref())?,
-                            actor_names: ResourceLibrary::character_names(),
-                            ..Default::default()
-                        }),
-                    },
-                ))
-            })
-            .collect()
+        let definition = catalog.definitions.get(key)?;
+        files
+            .read(&definition.script)
+            .context("selected skit source was not captured")?;
+        Ok(Self {
+            key: key.clone(),
+            allow_skip: definition.allow_skip,
+            title: definition.title.clone(),
+            program,
+            resources: Arc::new(ResourceLibrary {
+                library: Some(captured.clone()),
+                skits: Some(catalog.clone()),
+                text: resources.text.clone(),
+                session_data: resources.session_data.clone(),
+                messages: files.json_or_default(definition.messages.as_deref())?,
+                actor_names: resources.actor_names.clone(),
+                ..Default::default()
+            }),
+        })
     }
 }
 
@@ -64,7 +69,7 @@ pub struct Input {
 }
 
 pub struct Playback {
-    pub id: u16,
+    pub key: resonance_content::skit::document::Key,
     pub title: String,
     pub events: EventRuntime,
     pub skippable: bool,
@@ -77,7 +82,7 @@ pub struct Playback {
 impl Playback {
     pub fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
         Self {
-            id: self.id,
+            key: self.key.clone(),
             title: self.title.clone(),
             events: self.events.fork_for_prediction(fork),
             skippable: self.skippable,
@@ -92,6 +97,29 @@ impl Playback {
             finished: self.finished,
         }
     }
+    pub fn start_pending(prepared: &Prepared, parent: &mut EventRuntime) -> Result<Self> {
+        let request = parent
+            .world
+            .skit_request
+            .as_ref()
+            .context("no pending skit")?
+            .clone();
+        anyhow::ensure!(
+            request.key == prepared.key,
+            "prepared skit does not match the pending request"
+        );
+        anyhow::ensure!(request.operation.is_pending(), "skit request was cancelled");
+        let playback = Self::start(
+            prepared,
+            parent,
+            request.skippable,
+            request.preview,
+            Some(request.operation),
+        )?;
+        parent.world.skit_request = None;
+        Ok(playback)
+    }
+
     pub fn start(
         prepared: &Prepared,
         parent: &mut EventRuntime,
@@ -99,14 +127,16 @@ impl Playback {
         preview: bool,
         completion: Option<Operation>,
     ) -> Result<Self> {
-        let id = prepared.id;
         let mut memory = symphonia_script_vm::Memory::default();
         memory.copy_from(parent.memory(), 0..0x2000)?;
         let mut world = resonance_events::GameWorld::default();
         world.inherit_prediction_allocator(&parent.world);
-        world.current_field = parent.world.current_field;
+        world.current_field = parent.world.current_field.clone();
         world.played_ticks = parent.world.played_ticks;
-        world.skit = Some(Default::default());
+        world.skit = Some(resonance_events::skit::Scene {
+            definition: Some(prepared.key.clone()),
+            ..Default::default()
+        });
         world.party = parent.world.party.clone();
         world.event_flags = parent.world.event_flags.clone();
         world.script_state = parent.world.script_state.clone();
@@ -126,7 +156,7 @@ impl Playback {
             .audio_commands
             .append(&mut events.world.audio_commands);
         Ok(Self {
-            id,
+            key: prepared.key.clone(),
             title: prepared.title.clone(),
             events,
             dialogue: BTreeMap::new(),
@@ -140,6 +170,14 @@ impl Playback {
     /// Returns true when the owner can retire this scene. Repeated completion is inert.
     pub fn step(&mut self, parent: &mut EventRuntime, input: Input) -> Result<bool> {
         if self.finished {
+            return Ok(true);
+        }
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|operation| !operation.is_pending())
+        {
+            self.retire(parent);
             return Ok(true);
         }
         self.events.world.played_ticks = parent.world.played_ticks;
@@ -212,12 +250,17 @@ impl Playback {
                 .as_mut()
                 .context("skit completion has no party")?
                 .viewed_skits
-                .insert(self.id);
+                .insert(self.key.clone());
         }
         if let Some(operation) = &self.completion {
             operation.complete(None).map_err(anyhow::Error::msg)?;
         }
         parent.world.random_state = self.events.world.random_state;
+        self.retire(parent);
+        Ok(true)
+    }
+
+    fn retire(&mut self, parent: &mut EventRuntime) {
         parent.world.audio_commands.extend([
             AudioCommand::StopVoice,
             AudioCommand::MusicVolume {
@@ -226,7 +269,6 @@ impl Playback {
             },
         ]);
         self.finished = true;
-        Ok(true)
     }
 }
 
@@ -242,39 +284,70 @@ mod tests {
         words.extend([
             0, 0x3000, 0x4000, 0x0200, 1000, 0, 0x3000, 0x4000, 0x2064, 0x20ff,
         ]);
+        words[2] = u16::try_from(words.len())?;
+        words.extend([0, 0]);
         let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
         let program = Arc::new(Program::decode(&bytes)?);
-        let mut files = Files::default();
-        files.insert("wait.ssb".into(), bytes.into());
-        files.insert("messages.json".into(), b"[]".to_vec().into());
-        let catalog = SkitCatalog {
-            skits: vec![],
-            preview_order: vec![],
-            portrait_recipes: Default::default(),
-            portraits: Default::default(),
-            media: Default::default(),
-            resources: [(472, true), (450, false)]
-                .into_iter()
-                .map(|(id, allow_skip)| {
-                    (
-                        id,
-                        resonance_content::skit::SkitResourcePaths {
-                            script: "wait.ssb".into(),
-                            messages: (id == 472).then(|| "messages.json".into()),
-                            allow_skip,
-                            title: None,
-                        },
-                    )
-                })
-                .collect(),
+        let root = tempfile::tempdir()?;
+        let write = |path: &str, bytes: &[u8]| -> Result<()> {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            Ok(std::fs::write(path, bytes)?)
         };
-        let mut parent = EventRuntime::new(program, Arc::default())?;
-        let prepared = Prepared::load(
-            Arc::new(catalog),
-            &files,
-            parent.resources(),
-            &Default::default(),
+        let definitions = symphonia_script_compiler::scenario::Definitions::from_sources(
+            &resonance_script_content::modules(),
         )?;
+        let source = symphonia_script_compiler::scenario::decompile_with_context(
+            &bytes,
+            &definitions,
+            symphonia_script_compiler::scenario::Context::Skit,
+        )?
+        .source;
+        for (relative, source) in resonance_script_content::files() {
+            write(&format!("scripts/{relative}"), source.as_bytes())?;
+        }
+        write("skits/shared/scenario.sym", source.as_bytes())?;
+        write(
+            resonance_content::library::DESCRIPTOR,
+            &serde_json::to_vec(&serde_json::json!({
+                "version":resonance_content::library::VERSION,"game":resonance_content::library::GAME
+            }))?,
+        )?;
+        for (id, allow_skip) in [(472, true), (450, false)] {
+            write(
+                &format!("skits/test-{id}/skit.jsonc"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "script":"skits/shared/scenario.sym","allow_skip":allow_skip
+                }))?,
+            )?;
+        }
+        let library = resonance_content::library::Library::open(root.path(), &[])?;
+        let mut parent = EventRuntime::new(program, Arc::default())?;
+        let mut prepared = BTreeMap::new();
+        for id in [472, 450] {
+            let key = resonance_content::skit::document::Key::new(format!("skits/test-{id}"))?;
+            let mut snapshot = library.snapshot();
+            let program = resonance_content::scenario::capture_program(
+                &mut snapshot,
+                "skits/shared/scenario.sym",
+                &|| false,
+            )?;
+            let catalog = resonance_content::skit::document::capture_selected(
+                &mut snapshot,
+                &key,
+                &program,
+                &|| false,
+            )?;
+            let files = Files::from_snapshot(
+                snapshot,
+                || false,
+                resonance_content::diagnostics::Diagnostics::new(true),
+            )?;
+            prepared.insert(
+                id,
+                Prepared::load_one(Arc::new(catalog), &files, parent.resources(), &key, program)?,
+            );
+        }
         for (id, caller_permission, expected) in [
             (472, true, true),
             (472, false, false),
@@ -298,6 +371,30 @@ mod tests {
                 assert_eq!(parent.world.audio_commands.len(), commands);
             }
         }
+        let key = prepared[&472].key.clone();
+        let retired = parent
+            .world
+            .queue_skit(key.clone(), true, false, None)
+            .map_err(anyhow::Error::msg)?;
+        retired.cancel();
+        assert!(Playback::start_pending(&prepared[&472], &mut parent).is_err());
+        let active = parent
+            .world
+            .queue_skit(key, true, false, None)
+            .map_err(anyhow::Error::msg)?;
+        assert_ne!(active.id(), retired.id());
+        assert!(Playback::start_pending(&prepared[&450], &mut parent).is_err());
+        assert!(parent.world.skit_request.is_some());
+        let mut playback = Playback::start_pending(&prepared[&472], &mut parent)?;
+        assert!(parent.world.skit_request.is_none());
+        active.cancel();
+        let tick = playback.events.tick();
+        assert!(playback.step(&mut parent, Input::default())?);
+        assert_eq!(
+            playback.events.tick(),
+            tick,
+            "retired skit must not advance or commit"
+        );
         Ok(())
     }
 }

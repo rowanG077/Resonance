@@ -1,6 +1,6 @@
 //! Source media request boundaries, independent of rendering and audio devices.
 mod common;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use resonance_content::{prepared::Files, skit};
 use resonance_events::{EventRuntime, ResourceLibrary};
 use resonance_game::skit::{Input, Playback, Prepared};
@@ -9,15 +9,13 @@ use std::sync::Arc;
 #[test]
 #[ignore = "requires original cooked skits; source observations from the GQSEAF oracle fixtures"]
 fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
-    let mut snapshot = common::library().snapshot();
+    let library = common::library();
+    let mut snapshot = library.snapshot();
     let catalog = Arc::new(skit::document::capture(&mut snapshot, &|| false)?);
-    let files = Files::capture_snapshot(
-        &snapshot,
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let resources = Arc::new(ResourceLibrary::default());
-    let prepared = Prepared::load(catalog, &files, &resources, &Default::default())?;
+    let resources = Arc::new(ResourceLibrary {
+        library: Some(library.clone()),
+        ..Default::default()
+    });
     let end: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
         .into_iter()
         .flat_map(u16::to_be_bytes)
@@ -67,15 +65,40 @@ fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
             ][..],
         ),
     ] {
+        let key = catalog.native_skit(id)?.clone();
+        let definition = catalog.definitions.get(&key)?;
+        let mut snapshot = library.snapshot();
+        let selected_program = resonance_content::scenario::capture_program(
+            &mut snapshot,
+            &definition.script,
+            &|| false,
+        )?;
+        let selected = Arc::new(skit::document::capture_selected(
+            &mut snapshot,
+            &key,
+            &selected_program,
+            &|| false,
+        )?);
+        let files = Files::capture_snapshot(
+            &snapshot,
+            || false,
+            resonance_content::diagnostics::Diagnostics::new(true),
+        )?;
+        let prepared = Prepared::load_one(selected, &files, &resources, &key, selected_program)?;
         let mut parent = EventRuntime::new(program.clone(), resources.clone())?;
-        let mut playback = Playback::start(&prepared[&id], &mut parent, false, true, None)?;
+        let mut playback = Playback::start(&prepared, &mut parent, false, true, None)?;
         let mut requests = Vec::new();
         let mut previous = None;
         let mut complete = false;
         for update in 0..=3600 {
             complete = update != 0 && playback.step(&mut parent, Input::default())?;
             if let Some(media) = &playback.events.world.skit.as_ref().unwrap().media {
-                let current = (media.id, media.started);
+                let current = (
+                    media
+                        .original
+                        .context("native timing fixture lost original voice")?,
+                    media.started,
+                );
                 if previous != Some(current) {
                     requests.push(media.started);
                     previous = Some(current);
