@@ -4,7 +4,7 @@ use crate::{
     DirectionRepeat,
     menu::{DESCRIPTION_FADE_START, Resources, fade_description},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use resonance_content::{field_audio::ServiceCue, menu_data::crafting::Recipe};
 use resonance_events::input::Button;
 use resonance_events::{
@@ -26,7 +26,7 @@ pub enum Focus {
 #[derive(Clone)]
 pub struct Crafting {
     pub resources: Arc<Resources>,
-    pub vendor: u8,
+    pub vendor: resonance_content::menu_data::crafting::VendorKey,
     pub row: usize,
     pub first: usize,
     pub scroll: i8,
@@ -50,16 +50,17 @@ impl Crafting {
         next.operation = fork.fork(&self.operation);
         next
     }
-    pub fn open(vendor: u8, resources: Arc<Resources>, operation: Operation) -> Result<Self> {
-        ensure!(
-            resources
-                .data
-                .crafting
-                .vendors
-                .get(usize::from(vendor))
-                .is_some(),
-            "crafting vendor {vendor} is not cooked"
-        );
+    pub fn open(
+        vendor: resonance_content::menu_data::crafting::VendorKey,
+        resources: Arc<Resources>,
+        operation: Operation,
+    ) -> Result<Self> {
+        resources
+            .data
+            .crafting
+            .vendors
+            .get(&vendor)
+            .context("crafting vendor is not prepared")?;
         Ok(Self {
             resources,
             vendor,
@@ -80,16 +81,17 @@ impl Crafting {
             repeat: Default::default(),
         })
     }
-    pub fn recipes(&self) -> &[u16] {
-        &self.resources.data.crafting.vendors[usize::from(self.vendor)].recipes
+    pub fn recipes(&self) -> Vec<resonance_content::menu_data::crafting::RecipeKey> {
+        self.resources.data.crafting.vendors[&self.vendor].recipes()
     }
     pub fn selected(&self) -> Option<&Recipe> {
         self.recipes()
             .get(self.row)
-            .map(|&id| &self.resources.data.crafting.recipes[usize::from(id)])
+            .and_then(|key| self.resources.data.crafting.recipes.get(key))
     }
     pub fn selected_item(&self) -> Option<u16> {
-        self.selected().map(|r| r.result)
+        self.selected()
+            .and_then(|recipe| self.resources.data.item_ui_handle(&recipe.result).ok())
     }
     fn availability(&self, party: &Party) -> Focus {
         let result = self
