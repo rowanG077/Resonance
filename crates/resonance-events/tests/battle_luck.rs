@@ -8,7 +8,7 @@ fn asset_root() -> std::path::PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets")
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
         })
 }
 
@@ -33,7 +33,7 @@ fn fixture(character: u32) -> (MenuData, Member, Library) {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF menu and session data; CPU only"]
+#[ignore = "requires imported menu and session data"]
 fn equipment_luck_is_nonnegative_and_matches_menu_stats() {
     let (menus, mut member, library) = fixture(8);
     let cursed = library
@@ -67,7 +67,7 @@ fn equipment_luck_is_nonnegative_and_matches_menu_stats() {
 }
 
 #[test]
-#[ignore = "requires locally cooked GQSEAF menu and session data; CPU only"]
+#[ignore = "requires imported menu and session data"]
 fn authored_lucky_ex_uses_base_luck_and_rounds_before_adding_to_equipment() {
     let (menus, mut member, library) = fixture(2);
     let lucky = library

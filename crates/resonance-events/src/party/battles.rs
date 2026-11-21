@@ -1,5 +1,6 @@
 //! Persistent battle records. Transient actors and result tasks never enter saves.
 use super::{CharacterKey, Party};
+use crate::battle::HuntingSymbol;
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     library::Library,
@@ -10,9 +11,7 @@ use symphonia_constants::EquipmentSlot;
 
 // Shared by runtime counters, save recovery and strict validation.
 const MAX_BATTLES: u16 = 9_999;
-const MAX_HUNTING_STREAK: u8 = 5;
 const MAX_ESCAPES: u32 = 99_999;
-const MAX_SHEENA_ESCAPES: u8 = 50;
 const MAX_COMBAT_TICKS: u32 = 359_999;
 const MAX_GRADE: i32 = super::MAX_GRADE as i32;
 const MAX_KILLS: u16 = 5_000;
@@ -56,7 +55,7 @@ pub struct BattleStatistics {
     /// Whether Lloyd entered battle or changed weapons with a non-Wooden Blade.
     pub lloyd_non_wooden_blade_used: bool,
     pub ordinary_escape_used: bool,
-    /// Ordinary escapes led by Sheena, capped at 50.
+    /// Ordinary escapes led by Sheena.
     #[serde(deserialize_with = "super::recovery::number")]
     pub sheena_escapes: u8,
     #[serde(deserialize_with = "super::recovery::number")]
@@ -64,8 +63,8 @@ pub struct BattleStatistics {
     /// Victories at Hard or Mania difficulty.
     #[serde(deserialize_with = "super::recovery::number")]
     pub hard_victories: u16,
-    /// Consecutive victories against the same field symbol while leading with Presea.
-    pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
+    /// Last field model or encounter group hunted with Presea in slot one.
+    pub hunting_symbol: Option<HuntingSymbol>,
     #[serde(deserialize_with = "super::recovery::number")]
     pub hunting_streak: u8,
     #[serde(deserialize_with = "super::recovery::number")]
@@ -102,9 +101,7 @@ impl BattleStatistics {
     pub(super) fn recover(&mut self) {
         self.total = self.total.min(MAX_BATTLES);
         self.hard_victories = self.hard_victories.min(MAX_BATTLES);
-        self.hunting_streak = self.hunting_streak.min(MAX_HUNTING_STREAK);
         self.escaped = self.escaped.min(MAX_ESCAPES);
-        self.sheena_escapes = self.sheena_escapes.min(MAX_SHEENA_ESCAPES);
         self.combat_ticks = self.combat_ticks.min(MAX_COMBAT_TICKS);
         self.grade = self.grade.min(MAX_GRADE);
         for count in self.participation.values_mut() {
@@ -164,9 +161,7 @@ impl BattleStatistics {
         ensure!(
             self.total <= MAX_BATTLES
                 && self.hard_victories <= MAX_BATTLES
-                && self.hunting_streak <= MAX_HUNTING_STREAK
                 && self.escaped <= MAX_ESCAPES
-                && self.sheena_escapes <= MAX_SHEENA_ESCAPES
                 && self.combat_ticks <= MAX_COMBAT_TICKS
                 && self.grade <= MAX_GRADE
                 && self.participation.values().all(|&n| n <= MAX_BATTLES)
@@ -182,23 +177,29 @@ impl BattleStatistics {
     pub fn record_ordinary_escape(&mut self, sheena_leads: bool) {
         self.ordinary_escape_used = true;
         if sheena_leads {
-            self.sheena_escapes = self
-                .sheena_escapes
-                .saturating_add(1)
-                .min(MAX_SHEENA_ESCAPES);
+            self.sheena_escapes = self.sheena_escapes.saturating_add(1);
         }
     }
 
-    pub fn record_hunt(&mut self, symbol: Option<resonance_content::field::document::ModelKey>) {
-        self.hunting_streak = match symbol {
-            Some(_) if symbol == self.hunting_symbol => self
-                .hunting_streak
-                .saturating_add(1)
-                .min(MAX_HUNTING_STREAK),
-            Some(_) => 1,
-            None => 0,
+    pub fn record_hunt(&mut self, symbol: Option<HuntingSymbol>) {
+        // Grouped hunts count repeats, with group zero selected at new game.
+        // Unrelated battles and escapes leave the group and repeat count intact.
+        self.hunting_streak = match (&symbol, &self.hunting_symbol) {
+            (None, Some(HuntingSymbol::Group(_))) => return,
+            (None, _) => 0,
+            _ if symbol == self.hunting_symbol => self.hunting_streak.saturating_add(1),
+            (Some(HuntingSymbol::Group(0)), None) => 1,
+            (Some(HuntingSymbol::Group(_)), _) => 0,
+            (Some(HuntingSymbol::Model(_)), _) => 1,
         };
         self.hunting_symbol = symbol;
+    }
+
+    pub fn hunting_repeats(&self) -> u8 {
+        match self.hunting_symbol {
+            Some(HuntingSymbol::Group(_)) => self.hunting_streak,
+            _ => self.hunting_streak.saturating_sub(1),
+        }
     }
 
     pub fn record_escape(&mut self) {
@@ -342,21 +343,19 @@ mod tests {
     #[test]
     fn ordinary_leader_history_caps_independently_of_total_escapes() -> Result<()> {
         let mut history = BattleStatistics {
-            sheena_escapes: 49,
+            sheena_escapes: u8::MAX - 1,
             ..Default::default()
         };
         history.record_ordinary_escape(false);
-        assert_eq!(history.sheena_escapes, 49);
+        assert_eq!(history.sheena_escapes, u8::MAX - 1);
         history.record_ordinary_escape(true);
         history.record_ordinary_escape(true);
-        assert_eq!(history.sheena_escapes, 50);
+        assert_eq!(history.sheena_escapes, u8::MAX);
         assert!(history.ordinary_escape_used);
         assert_eq!(history.escaped, 0);
         history.record_escape();
         assert_eq!(history.escaped, 1);
         history.validate()?;
-        history.sheena_escapes = 51;
-        assert!(history.validate().is_err());
         Ok(())
     }
 
@@ -393,17 +392,21 @@ mod tests {
     #[test]
     fn hunter_streak_survives_saves_and_resets_on_another_symbol_or_escape() -> Result<()> {
         let mut history = BattleStatistics::default();
-        let symbol =
-            resonance_content::field::document::ModelKey::new("models/field/hunting-symbol")?;
-        let other = resonance_content::field::document::ModelKey::new("models/field/other-symbol")?;
+        use resonance_content::field::document::ModelKey;
+        let symbol = HuntingSymbol::Model(ModelKey::new("models/field/hunting-symbol")?);
+        let other = HuntingSymbol::Model(ModelKey::new("models/field/other-symbol")?);
         for _ in 0..4 {
             history.record_hunt(Some(symbol.clone()));
         }
+        assert_eq!(
+            serde_json::to_value(&history)?["hunting_symbol"],
+            "models/field/hunting-symbol"
+        );
         let mut history: BattleStatistics = serde_json::from_slice(&serde_json::to_vec(&history)?)?;
         history.record_hunt(Some(symbol.clone()));
         assert_eq!(history.hunting_streak, 5);
         history.record_hunt(Some(symbol.clone()));
-        assert_eq!(history.hunting_streak, 5);
+        assert_eq!(history.hunting_streak, 6);
         history.record_hunt(Some(other));
         assert_eq!(history.hunting_streak, 1);
         history.record_escape();
@@ -411,6 +414,27 @@ mod tests {
             (history.hunting_symbol.as_ref(), history.hunting_streak),
             (None, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hunter_groups_count_repeats_across_unrelated_encounters() -> Result<()> {
+        let mut history = BattleStatistics::default();
+        for group in [0, 6, 0] {
+            if history.hunting_symbol.is_some() {
+                history.record_hunt(Some(HuntingSymbol::Group(group)));
+                assert_eq!(history.hunting_streak, 0);
+            }
+            for _ in 0..3 {
+                history.record_hunt(Some(HuntingSymbol::Group(group)));
+            }
+            history.record_hunt(None);
+            history.record_escape();
+            history = serde_json::from_slice(&serde_json::to_vec(&history)?)?;
+            assert_eq!(history.hunting_repeats(), 3);
+            history.record_hunt(Some(HuntingSymbol::Group(group)));
+            assert_eq!(history.hunting_repeats(), 4);
+        }
         Ok(())
     }
 }

@@ -74,6 +74,7 @@ mod tests {
         let pools = crate::resources::Catalogue::new([(
             weighted.clone(),
             FormationPool {
+                hunting: Default::default(),
                 choices: vec![
                     WeightedFormation {
                         formation: seven.clone(),
@@ -95,7 +96,10 @@ mod tests {
         ] {
             assert_eq!(&pools.get(&weighted)?.select(draw)?, formation);
         }
-        let empty_pool = FormationPool { choices: vec![] };
+        let empty_pool = FormationPool {
+            hunting: Default::default(),
+            choices: vec![],
+        };
         assert!(empty_pool.select(0).is_err());
         assert!(crate::resources::Catalogue::new([(empty, empty_pool)]).is_err());
         let missing = PoolKey::new("battle/encounter-pools/missing")?;

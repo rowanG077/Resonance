@@ -61,6 +61,28 @@ impl Resource for Pool {
 pub struct Pool {
     /// Order is significant for the same random draw.
     pub choices: Vec<runtime::WeightedFormation<FormationKey>>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub hunting: Hunting,
+}
+
+/// How the initiating field symbol contributes to Presea's Hunter title.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Hunting {
+    #[default]
+    Model,
+    Skip,
+    Group(u8),
 }
 impl Pool {
     pub fn select(&self, random: u32) -> Result<FormationKey> {

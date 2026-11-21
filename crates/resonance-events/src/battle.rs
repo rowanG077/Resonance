@@ -86,11 +86,19 @@ impl Setup {
 
 pub use symphonia_constants::BattleOutcome as Outcome;
 
+/// A field model keeps its original string representation in existing saves.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum HuntingSymbol {
+    Model(resonance_content::field::document::ModelKey),
+    Group(u8),
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub setup: Setup,
     pub additional_encounters: Vec<Encounter>,
-    pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
+    pub hunting_symbol: Option<HuntingSymbol>,
     /// Additional field symbols, paired with their instance to avoid retiring replacements.
     joined_symbols: Vec<(i32, u64)>,
     pub rules: Rules,
@@ -210,18 +218,38 @@ impl crate::GameWorld {
                 }
             }
         }
-        let mut request = self.request_battle(setup)?;
-        request.hunting_symbol = self.actors[&symbol]
-            .resource
-            .map(|resource| {
+        // Only the initiating field pool supplies Hunter credit. Neighboring
+        // symbols and overworld encounters do not select a hunting group.
+        use resonance_content::battle_rules::{FormationPool, Hunting};
+        let hunting = match &setup.encounter {
+            Encounter::Pool(pool) => {
                 resources
                     .namespace()?
-                    .catalogue::<resonance_content::field::document::Model>()
-                    .and_then(|c| c.key(resource as usize))
-                    .cloned()
-                    .map_err(|e| e.to_string())
-            })
-            .transpose()?;
+                    .catalogue::<FormationPool>()
+                    .and_then(|pools| pools.get(pool))
+                    .map_err(|e| e.to_string())?
+                    .hunting
+            }
+            _ => Hunting::Model,
+        };
+        let hunting_symbol = match hunting {
+            Hunting::Skip => None,
+            Hunting::Group(group) => Some(HuntingSymbol::Group(group)),
+            Hunting::Model => self.actors[&symbol]
+                .resource
+                .map(|resource| {
+                    resources
+                        .namespace()?
+                        .catalogue::<resonance_content::field::document::Model>()
+                        .and_then(|c| c.key(resource as usize))
+                        .cloned()
+                        .map(HuntingSymbol::Model)
+                        .map_err(|e| e.to_string())
+                })
+                .transpose()?,
+        };
+        let mut request = self.request_battle(setup)?;
+        request.hunting_symbol = hunting_symbol;
         for id in joined.into_iter().skip(1) {
             let actor = &self.actors[&id];
             request.additional_encounters.push(Encounter::Pool(
@@ -343,11 +371,11 @@ mod tests {
                     "bindings/arenas.jsonc",
                     &json!({"2":"battle/arenas/test"}),
                 )?;
-                for name in ["root", "neighbor-a", "neighbor-b"] {
+                for (name, group) in [("root", 0), ("neighbor-a", 1), ("neighbor-b", 2)] {
                     write(
                         root,
                         &format!("battle/encounter-pools/{name}/pool.jsonc"),
-                        &json!({"choices":[{"formation":"battle/formations/test","weight":1}]}),
+                        &json!({"choices":[{"formation":"battle/formations/test","weight":1}], "hunting":{"group":group}}),
                     )?;
                 }
                 write(
@@ -502,6 +530,7 @@ mod tests {
             let mut world = world(true);
             let request = request(&mut world);
             assert_eq!(request.formation_count(), 3);
+            assert_eq!(request.hunting_symbol, Some(HuntingSymbol::Group(0)));
             assert_eq!(
                 request.additional_encounters,
                 [Encounter::Pool(pool(11)), Encounter::Pool(pool(12))]
