@@ -235,7 +235,7 @@ impl Selection<'_, '_> {
     }
 
     fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
-        use crate::SpellBenefit::{Hp, HpByDistance};
+        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck};
         let wounded = self
             .allies()
             .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold));
@@ -256,22 +256,25 @@ impl Selection<'_, '_> {
         let target = wounded
             .min_by_key(|(index, actor)| (actor.hp_percent(), std::cmp::Reverse(index.index())))
             .map(|(id, _)| id)?;
-        let mut choices: Vec<_> =
-            self.techniques()
-                .filter(|row| {
-                    row.capabilities.healing
-                        && self
-                            .battle
-                            .prepared
-                            .casting(row.action)
-                            .is_some_and(|cast| {
-                                cast.release.recovery.iter().any(|pulse| {
-                                    matches!(pulse.benefit, Hp(_) | HpByDistance { .. })
-                                })
+        let mut choices: Vec<_> = self
+            .techniques()
+            .filter(|row| {
+                row.capabilities.healing
+                    && self
+                        .battle
+                        .prepared
+                        .casting(row.action)
+                        .is_some_and(|cast| {
+                            cast.release.recovery.iter().any(|pulse| {
+                                matches!(
+                                    pulse.benefit,
+                                    Hp(_) | HpWithoutLuck(_) | HpByDistance { .. }
+                                )
                             })
-                })
-                .copied()
-                .collect();
+                        })
+            })
+            .copied()
+            .collect();
         let group = needs_group
             && choices
                 .iter()
@@ -320,7 +323,9 @@ impl Selection<'_, '_> {
                         return false;
                     };
                     cast.release.recovery.iter().any(|pulse| {
-                        if let crate::SpellBenefit::Buff(Buff::Quartz(element)) = pulse.benefit
+                        if let crate::SpellBenefit::Buff(
+                            Buff::Enchant { element, .. } | Buff::Quartz(element),
+                        ) = pulse.benefit
                             && !battle.actors.iter().any(|foe| {
                                 foe.side != side
                                     && foe.weakness_known
@@ -583,6 +588,9 @@ fn condition_benefit_needed(
             (None, SpellBenefit::Stat { condition, .. }) => {
                 !actor.conditions.rejects(condition)
                     && !actor.conditions.effective().contains(condition)
+            }
+            (None, SpellBenefit::Revive { .. }) => {
+                actor.available() && actor.conditions.needs_buff(crate::conditions::Buff::Revive)
             }
             (None, SpellBenefit::Buff(buff)) => actor.conditions.needs_buff(buff),
             (None, SpellBenefit::Haste { percent, .. }) => {

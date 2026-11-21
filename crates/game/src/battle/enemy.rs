@@ -5,8 +5,10 @@ use anyhow::{Context, Result};
 use resonance_battle::Difficulty;
 use resonance_content::{battle_enemy, monster::MonsterStats};
 use symphonia_constants::BattleCue;
-use symphonia_constants::TechniqueEffect;
-use symphonia_constants::{MartialActionId, MonsterId};
+use symphonia_constants::MonsterId;
+
+#[cfg(test)]
+mod final_fury_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnemyStatistics {
@@ -238,7 +240,7 @@ impl super::encounter::resources::Resources<'_> {
                             cast.threat = projectile_threat(&cast.release);
                         }
                         if let Some(ticks) = metadata.cast_ticks {
-                            cast.duration = u32::from(ticks);
+                            cast.duration_override = Some(u32::from(ticks));
                             cast.profile_ticks = i16::try_from(ticks)?;
                         }
                         if let Some(key) = &metadata.voices.release {
@@ -273,7 +275,7 @@ impl super::encounter::resources::Resources<'_> {
             .target(u32::from(native))
             .cloned()
     }
-    fn enemy_spell(
+    pub(super) fn enemy_spell(
         &mut self,
         key: &resonance_content::arte::document::Key,
     ) -> Result<std::sync::Arc<resonance_battle::PreparedSpell>> {
@@ -401,56 +403,40 @@ impl super::encounter::resources::Resources<'_> {
             EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. } => attack,
         };
         let mut events = vec![(0, Event::Armor(attack.armor))];
-        let physical = match execution {
-            EnemyExecution::Physical { technique, .. } => {
-                MartialActionId::try_from(*technique).ok()
-            }
-            _ => None,
-        };
+        let mut dive_landing = None;
+        let mut callback_bank = None;
         if let EnemyExecution::Physical { technique, .. } = execution {
-            events.push(super::martial::ARTE_NOTICE);
             let common = self.voices.party_table().martial_attacks.variant(
                 resonance_content::battle_martial::Binding::enemy(*technique),
             )?;
-            let effect = common.effect;
-            let lightning_hit = if matches!(
-                physical,
-                Some(MartialActionId::LightningBlade | MartialActionId::SLightningBlade)
-            ) {
-                Some(
-                    *common
-                        .callback_hits
-                        .get(&1)
-                        .context("missing Lightning Blade follow-up hit")?,
-                )
-            } else {
-                None
-            };
-            let fierce_hit = if physical == Some(MartialActionId::FierceDemonFang) {
-                Some(
-                    common
-                        .fierce_fang
-                        .as_ref()
-                        .context("missing Fierce Demon Fang recipe")?
-                        .hits[0],
-                )
-            } else {
-                None
-            };
-            const ARTE_BRAKING: f32 = 0.55;
-            events.push((0, Event::Braking(ARTE_BRAKING)));
-            if let Some(member) = effect {
-                events.push((
-                    0,
-                    Event::ActionEffect {
-                        appearance: self.prepared.effect_member(&self.techniques, member)?,
-                        origin: resonance_battle::AttackOrigin::ActorRoot,
-                    },
-                ));
+            if common.skill_effects {
+                let skill = attack
+                    .events
+                    .iter()
+                    .find_map(|(_, event)| match event {
+                        EnemyEvent::AuthoredCallback { skill, .. } => Some(skill),
+                        _ => None,
+                    })
+                    .context("enemy physical action has no stored skill binding")?;
+                callback_bank = Some(
+                    self.skill_scenes
+                        .get(skill)
+                        .context("enemy action has no stored skill artwork")?
+                        .bank
+                        .clone(),
+                );
             }
-            if let Some(seal) = physical.and_then(|id| id.seal()) {
-                const SEAL_FOLLOW_UP: u16 = 15;
-                let mut at = SEAL_FOLLOW_UP;
+            let effect = common.effect;
+            // These callbacks run after the opening blend. The shared launch
+            // includes the party pose's blend, but enemy poses can differ.
+            let release = |mut at: u16| {
+                for (start, event) in &common.events {
+                    if let resonance_content::battle_normal::Event::Pose(pose) = event
+                        && *start == 0
+                    {
+                        at = at.saturating_sub(u16::from(pose.blend));
+                    }
+                }
                 for (start, event) in &attack.events {
                     if let EnemyEvent::Pose(pose) = event
                         && *start < at
@@ -462,16 +448,53 @@ impl super::encounter::resources::Resources<'_> {
                         });
                     }
                 }
-                events.push((at, Event::Seal(self.seal(seal)?)));
+                at
+            };
+            if let Some(landing) = common.landing
+                && matches!(
+                    landing.kind,
+                    resonance_content::battle_martial::LandingKind::Chain { .. }
+                )
+            {
+                dive_landing = Some((landing, common.callback_hits.get(&1).copied()));
             }
-            if let Some(hit) = lightning_hit {
-                events.push(self.lightning_blade_follow_up(
-                    &hit,
-                    physical == Some(MartialActionId::SLightningBlade),
-                )?);
+            let burst = if let Some(burst) = &common.contact_burst {
+                let at = common
+                    .launches
+                    .first()
+                    .context("missing physical arte release")?
+                    .at;
+                Some((release(at), burst.clone()))
+            } else {
+                None
+            };
+            let fierce_hit = common
+                .fierce_fang
+                .as_ref()
+                .map(|recipe| (recipe.clone(), common.launches.clone()));
+            const ARTE_BRAKING: f32 = 0.55;
+            events.push((0, Event::Braking(ARTE_BRAKING)));
+            if let Some(member) = effect {
+                let bank = callback_bank.as_ref().unwrap_or(&self.techniques);
+                let appearance = self.prepared.effect_member(bank, member)?;
+                let origin = resonance_battle::AttackOrigin::ActorRoot;
+                events.push((
+                    0,
+                    if callback_bank.is_some() {
+                        Event::InitializedActionEffect { appearance, origin }
+                    } else {
+                        Event::ActionEffect { appearance, origin }
+                    },
+                ));
             }
-            if let Some(hit) = fierce_hit {
-                events.extend(self.fierce_fang_shockwaves(&hit, 29)?);
+            if let Some(seal) = common.seal {
+                self.seal_events(common, seal, release, &mut events)?;
+            }
+            if let Some((at, burst)) = burst {
+                events.push((at, self.contact_burst(&burst)?));
+            }
+            if let Some((hit, launches)) = fierce_hit {
+                events.extend(self.fierce_fang_shockwaves(&hit, &launches)?);
             }
         }
         let weapons =
@@ -515,6 +538,47 @@ impl super::encounter::resources::Resources<'_> {
                 continue;
             }
             let event = match event {
+                EnemyEvent::SkillPresentation { skill, event } => {
+                    self.skill_presentation(*skill, model, event.clone())?
+                }
+                EnemyEvent::AuthoredCallback { skill, event } => match event.as_ref() {
+                    resonance_content::battle_normal::Event::EmitProjectile {
+                        definition,
+                        hit,
+                        feedback,
+                    } => {
+                        let local = self
+                            .skill_scenes
+                            .get(skill)
+                            .context("enemy callback has no stored skill artwork")?
+                            .bank
+                            .clone();
+                        Event::Projectile(super::martial::projectile_with_local(
+                            self,
+                            definition,
+                            hit,
+                            *feedback,
+                            self.recoil,
+                            Some(&local),
+                        )?)
+                    }
+                    resonance_content::battle_normal::Event::Voice(sound) => {
+                        let Some(sound) = self.voices.absolute(
+                            super::model::ModelSource::Enemy(enemy),
+                            *sound,
+                            &mut self.sound,
+                        )?
+                        else {
+                            continue;
+                        };
+                        Event::Voice {
+                            sound,
+                            priority: resonance_battle::VoicePriority::Action,
+                        }
+                    }
+                    other => super::normal::movement_event(other)?,
+                },
+                EnemyEvent::BattlePause(duration) => Event::BattlePause(*duration),
                 EnemyEvent::Effect(member) => Event::ActionEffect {
                     appearance: self.enemy_effect(enemy, *member)?,
                     origin: resonance_battle::AttackOrigin::ActorRoot,
@@ -683,7 +747,13 @@ impl super::encounter::resources::Resources<'_> {
                     }
                     let duration = contact.duration;
                     let definition = Arc::new(resonance_battle::MeleeDefinition {
-                        hit: self.enemy_hit(enemy, &contact.hit)?,
+                        hit: self.native_hit(&contact.hit, |resources, member| {
+                            if let Some(bank) = &callback_bank {
+                                resources.prepared.effect_member(bank, member)
+                            } else {
+                                resources.enemy_effect(enemy, member)
+                            }
+                        })?,
                         volume,
                         trail: None,
                     });
@@ -782,8 +852,13 @@ impl super::encounter::resources::Resources<'_> {
                     condition: *condition,
                     amount: *amount,
                 },
-                EnemyEvent::AfflictOpponents { groups, dispel } => Event::AfflictOpponents {
+                EnemyEvent::AfflictOpponents {
+                    groups,
+                    value,
+                    dispel,
+                } => Event::AfflictOpponents {
                     groups: groups.clone(),
+                    value: *value,
                     dispel: *dispel,
                 },
                 EnemyEvent::Stun => Event::Stun,
@@ -799,7 +874,7 @@ impl super::encounter::resources::Resources<'_> {
                     duration: resonance_battle::WeaponTrailDuration::Set(*duration),
                 },
                 EnemyEvent::Sound(cue) => {
-                    Event::Sound((self.sound)(super::voice::Sound::Cue(*cue))?)
+                    Event::sound((self.sound)(super::voice::Sound::Cue(*cue))?)
                 }
                 EnemyEvent::Voice {
                     sound,
@@ -819,6 +894,9 @@ impl super::encounter::resources::Resources<'_> {
                 }
             };
             events.push((*at, event));
+        }
+        if matches!(execution, EnemyExecution::Physical { .. }) {
+            super::martial::default_notice(&mut events);
         }
         // Recovery keeps an already selected clip running.
         let last_pose = events.iter().rev().find_map(|(at, event)| match event {
@@ -865,14 +943,16 @@ impl super::encounter::resources::Resources<'_> {
                 })
                 .transpose()?,
         };
-        if physical == Some(MartialActionId::EagleDive) {
-            super::martial::prepare_eagle_landing(
-                &mut prepared,
-                model,
-                self.prepared
-                    .effect_member(&self.techniques, TechniqueEffect::EagleLanding.raw())?,
-                None,
-            )?;
+        if let Some((landing, hit)) = dive_landing {
+            prepared.chain_at = None;
+            self.finish_landing(&mut prepared, model, landing, hit.as_ref())?;
+        }
+        if prepared
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::ActionScene { .. }))
+        {
+            prepared.chain_at = None;
         }
         let key = bindings.insert(ActionDefinition {
             normal: None,
