@@ -4,7 +4,7 @@ use crate::{
     DirectionRepeat,
     menu::{DESCRIPTION_FADE_START, Resources, fade_description, items::Description},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use resonance_content::{field_audio::ServiceCue, menu_data::ShopTrade};
 use resonance_events::input::Button;
 use resonance_events::{Operation, party::Party};
@@ -13,7 +13,6 @@ use std::sync::Arc;
 pub const VISIBLE_ITEMS: usize = 7;
 pub(super) const SLIDE_STEP: u8 = 25;
 pub(super) const OPENING_FADE: u8 = 231;
-const REGAL: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,7 +56,7 @@ enum Exit {
 #[derive(Clone)]
 pub struct Shop {
     pub resources: Arc<Resources>,
-    pub id: u8,
+    pub id: resonance_content::menu_data::world_map::ShopKey,
     pub choice: Choice,
     pub focus: Focus,
     pub rows: Vec<Row>,
@@ -87,25 +86,27 @@ impl Shop {
         next
     }
     pub fn open(
-        id: u8,
+        id: resonance_content::menu_data::world_map::ShopKey,
         resources: Arc<Resources>,
         party: &mut Party,
         operation: Operation,
     ) -> Result<Self> {
-        ensure!(
-            usize::from(id) < resources.data.world_map.shops.len(),
-            "shop {id} is not cooked"
-        );
-        resources.data.world_map.shops[usize::from(id)].validate(resources.data.items.len())?;
+        let shop = resources
+            .data
+            .world_map
+            .shops
+            .get(&id)
+            .context("shop is not prepared")?;
+        shop.validate(&resources.data.items)?;
         resources.data.world_map.validate_shop_visits()?;
         resources.data.items_text()?;
-        resources.data.shop_text(id)?;
+        resources.data.shop_text(&id)?;
         ensure!(!party.formation.is_empty(), "shop requires a party");
-        party.travel.visited_shops.insert(id);
+        party.travel.visited_shops.insert(id.clone());
         party
             .travel
             .visited_shops
-            .extend(resources.data.world_map.shop_visit_group(id));
+            .extend(shop.visits.iter().cloned());
         Ok(Self {
             resources,
             id,
@@ -152,17 +153,21 @@ impl Shop {
         }
     }
     pub fn unit_price(&self, id: u16, party: &Party) -> u32 {
-        let personal = party.has_ex_skill(
-            REGAL,
-            resonance_content::menu_data::ex_effect::SHOP_DISCOUNT,
-        );
-        self.resources.data.items[usize::from(id)].shop_price(self.trade(), personal)
+        let personal = party.has_ex_effect(resonance_content::menu_data::ex_effect::SHOP_DISCOUNT);
+        self.resources
+            .data
+            .item_ui(id)
+            .expect("listed shop item")
+            .shop_price(self.trade(), personal)
     }
     pub fn total(&self, party: &Party) -> u32 {
         self.rows
             .iter()
-            .map(|r| self.unit_price(r.id, party) * u32::from(r.quantity))
-            .sum()
+            .map(|r| {
+                self.unit_price(r.id, party)
+                    .saturating_mul(u32::from(r.quantity))
+            })
+            .fold(0, u32::saturating_add)
     }
     pub fn take_equipment_request(&mut self) -> bool {
         std::mem::take(&mut self.equipment_requested)
@@ -174,26 +179,31 @@ impl Shop {
 
     fn rebuild(&mut self, party: &Party) {
         let data = &self.resources.data;
-        let mut ids = if self.choice == Choice::Buy {
-            data.world_map.shops[usize::from(self.id)].items.clone()
+        let mut ids: Vec<u16> = if self.choice == Choice::Buy {
+            data.world_map.shops[&self.id]
+                .items()
+                .iter()
+                .map(|key| data.item_ui_handle(key).expect("prepared shop item"))
+                .collect()
         } else {
             party
                 .items
                 .keys()
-                .copied()
-                .filter(|id| {
-                    let item = &data.items[usize::from(*id)];
+                .filter(|key| {
+                    let item = &data.items[*key];
                     item.price != 0 && item.inventory_category() == Some(self.category + 1)
                 })
+                .map(|key| data.item_ui_handle(key).expect("prepared shop item"))
                 .collect()
         };
         if self.choice == Choice::Sell {
             ids.sort_by_key(|&id| {
-                let item = &data.items[usize::from(id)];
+                let item = &*data.item_ui(id).expect("listed shop item");
                 (
                     self.category == 0 && !item.field_usable,
                     item.category,
-                    data.item_text(id).ok().map(|text| text.name.as_str()),
+                    data.item_ui_text(id).ok().map(|text| text.name.as_str()),
+                    item.sort_priority(),
                 )
             });
         }
@@ -211,10 +221,25 @@ impl Shop {
             return false;
         };
         let quantity = row.quantity;
-        let owned = party.items.get(&row.id).copied().unwrap_or(0);
+        let owned = party
+            .items
+            .get(
+                self.resources
+                    .data
+                    .item_ui_key(row.id)
+                    .expect("listed shop item"),
+            )
+            .copied()
+            .unwrap_or(0);
         let maximum = if self.choice == Choice::Buy {
             let capacity = party
-                .item_limit(&self.resources.session.items[usize::from(row.id)])
+                .item_limit(
+                    &self.resources.session.items[self
+                        .resources
+                        .data
+                        .item_ui_key(row.id)
+                        .expect("listed shop item")],
+                )
                 .saturating_sub(owned);
             let price = self.unit_price(row.id, party);
             let affordable = party
@@ -240,12 +265,27 @@ impl Shop {
         );
         // Validate every line first so a rejected basket cannot partly modify a save.
         for row in &self.rows {
-            let owned = party.items.get(&row.id).copied().unwrap_or(0);
+            let owned = party
+                .items
+                .get(
+                    self.resources
+                        .data
+                        .item_ui_key(row.id)
+                        .expect("listed shop item"),
+                )
+                .copied()
+                .unwrap_or(0);
             ensure!(
                 if self.choice == Choice::Buy {
                     u16::from(owned) + u16::from(row.quantity)
                         <= u16::from(
-                            party.item_limit(&self.resources.session.items[usize::from(row.id)]),
+                            party.item_limit(
+                                &self.resources.session.items[self
+                                    .resources
+                                    .data
+                                    .item_ui_key(row.id)
+                                    .expect("listed shop item")],
+                            ),
                         )
                 } else {
                     row.quantity <= owned
@@ -258,7 +298,14 @@ impl Shop {
                 let delta = row.quantity as i8 * if self.choice == Choice::Buy { 1 } else { -1 };
                 ensure!(
                     party
-                        .change_item(&self.resources.session, row.id, delta)
+                        .change_item(
+                            &self.resources.session,
+                            self.resources
+                                .data
+                                .item_ui_key(row.id)
+                                .context("listed shop item")?,
+                            delta
+                        )
                         .map_err(anyhow::Error::msg)?,
                     "shop item transfer failed"
                 );
@@ -268,7 +315,7 @@ impl Shop {
         party.add_gald(if self.choice == Choice::Buy {
             -(total as i32)
         } else {
-            total as i32
+            i32::try_from(total).unwrap_or(i32::MAX)
         });
         party.spent_gald = party.spent_gald.min(999_999_999);
         if self.choice == Choice::Buy {
