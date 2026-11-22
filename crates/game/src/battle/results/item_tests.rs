@@ -790,7 +790,7 @@ fn colette_critical_up_activation_and_finish_preserve_discovery_once() -> Result
 
 #[test]
 fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()> {
-    use resonance_battle::item::StealRequest;
+    use resonance_battle::item::{StealRequest, Stolen};
     let PreparedFixture { mut candidate, .. } = native_fixture(
         &[2],
         |party, session, menus| {
@@ -805,8 +805,8 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
                     item,
                     Some(resonance_content::menu_data::ItemText {
                         name: "Panacea Bottle".into(),
-                        description: String::new(),
-                        details: String::new(),
+                        description: Default::default(),
+                        details: Default::default(),
                     }),
                 )]
                 .into(),
@@ -914,7 +914,7 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
         gald: true,
         ..request
     };
-    assert_eq!(candidate.steal(rover)?.as_deref(), Some("12 Gald"));
+    assert_eq!(candidate.steal(rover)?, Some(Stolen::Gald(12)));
     assert_eq!(candidate.party.gald, 99_999_999);
     assert!(candidate.steal(rover)?.is_none());
     assert_eq!(candidate.setup.enemies[0].reward.gald, 127);
@@ -926,13 +926,11 @@ fn stealing_consumes_each_enemy_once_even_when_inventory_is_full() -> Result<()>
     candidate.party.gald = 500;
     candidate.party.items.insert(item.clone(), 20);
     assert_eq!(
-        candidate
-            .steal(StealRequest {
-                target: second,
-                ..rover
-            })?
-            .as_deref(),
-        Some("Panacea Bottle + 12 Gald")
+        candidate.steal(StealRequest {
+            target: second,
+            ..rover
+        })?,
+        Some(Stolen::ItemAndGald("Panacea Bottle".into(), 12))
     );
     assert_eq!(candidate.party.gald, 512);
     assert_eq!(candidate.party.items[&item], 20);

@@ -129,12 +129,12 @@ fn stat_effects_expire_independently() {
 fn holy_song_compounds_with_stat_buffs_and_survives_dispel_until_expiry() {
     let mut owner = actor(Side::Party);
     owner.conditions = Conditions::new(Layers {
-        base: Weak.into(),
+        base: ConditionSet::of(&[Weak, Flare, Guard, Acuity, Revive]),
         ..Default::default()
     });
     owner
         .conditions
-        .prepare_buff(Buff::HolySong, false)
+        .prepare_buff(Buff::HolySong { duration: 7 }, false)
         .commit(&mut owner);
     owner
         .conditions
@@ -147,10 +147,16 @@ fn holy_song_compounds_with_stat_buffs_and_survives_dispel_until_expiry() {
 
     owner.advance_conditions(true);
     owner.conditions.cure(Cure::AntiMagic);
-    assert!(!owner.conditions.effective().contains(Weak));
+    assert_eq!(
+        owner.conditions.base(),
+        ConditionSet::of(&[HolySong, AttackUp, DefenseUp, Revive])
+    );
+    assert_eq!(owner.conditions.attack_with_conditions(1000), 1265);
+    assert_eq!(owner.conditions.defense_with_conditions(300), 379);
+    owner.advance_conditions(true);
     assert_eq!(owner.conditions.attack_with_conditions(1000), 1100);
     assert_eq!(owner.conditions.defense_with_conditions(300), 330);
-    for _ in 0..1798 {
+    for _ in 0..4 {
         owner.advance_conditions(true);
     }
     assert_eq!(owner.conditions.remaining(HolySong), Some(1));
@@ -181,6 +187,28 @@ fn cures_preserve_passive_effects_and_equipment_layers() {
     assert!(conditions.effective().is_empty());
     assert!(conditions.periodic_effects().is_empty());
     assert!(conditions.arte_queue_allowed());
+}
+
+#[test]
+fn ailment_cure_preserves_stronger_blessings_and_revival() {
+    let mut conditions = Conditions::new(Layers {
+        base: ConditionSet::of(&[
+            Petrified,
+            PoisonSevere,
+            AttackDown,
+            Flare,
+            AttackUp,
+            PhysicalProtection,
+            RegenerateHp,
+            Revive,
+        ]),
+        ..Default::default()
+    });
+    conditions.cure(Cure::Ailments);
+    assert_eq!(
+        conditions.base(),
+        ConditionSet::of(&[AttackUp, PhysicalProtection, RegenerateHp, Revive,])
+    );
 }
 
 #[test]
@@ -320,48 +348,46 @@ fn persistent_ailments_survive_elapsed_time() {
 
 #[test]
 fn protection_has_an_explicit_persistent_or_timed_lifetime() {
-    for (buff, condition, ailment, persistent, cure) in [
+    for (buff, condition, ailment, persistent) in [
         (
             Buff::PhysicalAilmentGuard,
             PhysicalProtection,
             HitAilment::Paralysis,
             true,
-            Cure::AntiMagic,
         ),
         (
             Buff::MagicalAilmentGuard,
             MagicalProtection,
             HitAilment::Weak,
             true,
-            Cure::AntiMagic,
         ),
         (
-            Buff::PhysicalBarrier { persistent: false },
+            Buff::PhysicalBarrier {
+                duration: Some(900),
+            },
             PhysicalBarrier,
             HitAilment::Paralysis,
             false,
-            Cure::All,
         ),
         (
-            Buff::MagicalBarrier { persistent: false },
+            Buff::MagicalBarrier {
+                duration: Some(900),
+            },
             MagicalBarrier,
             HitAilment::Weak,
             false,
-            Cure::All,
         ),
         (
-            Buff::PhysicalBarrier { persistent: true },
+            Buff::PhysicalBarrier { duration: None },
             PhysicalBarrier,
             HitAilment::Paralysis,
             true,
-            Cure::All,
         ),
         (
-            Buff::MagicalBarrier { persistent: true },
+            Buff::MagicalBarrier { duration: None },
             MagicalBarrier,
             HitAilment::Weak,
             true,
-            Cure::All,
         ),
     ] {
         let mut owner = actor(Side::Party);
@@ -369,13 +395,17 @@ fn protection_has_an_explicit_persistent_or_timed_lifetime() {
             .conditions
             .prepare_buff(buff, false)
             .commit(&mut owner);
-        // Restore and Anti-Magic can refresh a summon blessing of the same type.
-        let timed = match condition {
-            PhysicalBarrier => Some(Buff::PhysicalBarrier { persistent: false }),
-            MagicalBarrier => Some(Buff::MagicalBarrier { persistent: false }),
+        // Restore and Anti-Magic can refresh a barrier granted by a summon.
+        let timed = match buff {
+            Buff::PhysicalBarrier { duration: None } => Some(Buff::PhysicalBarrier {
+                duration: Some(900),
+            }),
+            Buff::MagicalBarrier { duration: None } => Some(Buff::MagicalBarrier {
+                duration: Some(900),
+            }),
             _ => None,
         };
-        if persistent && let Some(buff) = timed {
+        if let Some(buff) = timed {
             owner
                 .conditions
                 .prepare_buff(buff, false)
@@ -391,9 +421,10 @@ fn protection_has_an_explicit_persistent_or_timed_lifetime() {
         for _ in 0..=900 {
             owner.advance_conditions(true);
         }
+        owner.conditions.cure(Cure::AntiMagic);
         assert_eq!(owner.conditions.effective().contains(condition), persistent);
         assert_eq!(owner.conditions.apply_hit(hit).is_none(), persistent);
-        owner.conditions.cure(cure);
+        owner.conditions.cure(Cure::All);
         assert!(!owner.conditions.effective().contains(condition));
         assert!(owner.conditions.apply_hit(hit).is_some());
     }
@@ -426,9 +457,16 @@ fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
         extended_duration: true,
         ..Default::default()
     });
+    let enchant = Buff::Enchant {
+        element: Element::Wind,
+        duration: resonance_content::battle_conditions::Duration {
+            ticks: 1200,
+            prolonged: 1800,
+        },
+    };
     owner
         .conditions
-        .prepare_buff(Buff::Quartz(Element::Wind), true)
+        .prepare_buff(enchant, true)
         .commit(&mut owner);
     assert_eq!(owner.conditions.remaining(Quartz), Some(2250));
     assert!(owner.conditions.cure(Cure::All));
