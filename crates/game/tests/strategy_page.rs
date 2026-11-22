@@ -18,7 +18,9 @@ fn cooked_fixture() -> (Arc<SessionData>, Arc<MenuData>, Party) {
     let data = Arc::new(common::menu());
     data.validate().unwrap();
     let mut party = Party::new(&session, Default::default()).unwrap();
-    party.formation = vec![1, 2, 3, 4, 5, 7, 8, 9];
+    party.formation = [1, 2, 3, 4, 5, 7, 8, 9]
+        .map(common::original::<resonance_content::characters::Entry>)
+        .to_vec();
     (session, data, party)
 }
 fn fixture() -> (Arc<SessionData>, Arc<MenuData>, Party) {
@@ -30,12 +32,14 @@ fn field_menu(session: Arc<SessionData>, data: Arc<MenuData>, party: Party) -> M
         menu::Page::Main,
         Some(resonance_game::Checkpoint::Field(FieldCheckpoint {
             allow_incomplete_scripts: false,
-            map_id: 330,
+            new_game_plus: false,
+            field: resonance_content::field::document::Key::new("fields/test").unwrap(),
             position: [0.; 3],
             heading: 0.,
             camera: Some(common::checkpoint_camera()),
             played_ticks: 17,
             progress: SavedProgress {
+                legacy_assets: Default::default(),
                 script_state: Default::default(),
                 script_globals: vec![0; 256],
                 party,
@@ -54,6 +58,76 @@ fn field_menu(session: Arc<SessionData>, data: Arc<MenuData>, party: Party) -> M
         files: Arc::new(Files::default()),
     }));
     menu
+}
+
+#[test]
+fn title_mod_orders_titles_and_uses_the_first_unlock_for_each_costume() -> anyhow::Result<()> {
+    use menu::status::{Choice, Focus};
+    use resonance_content::{library::Library, titles::Key};
+    use serde_json::json;
+
+    let shared = "costumes/test-1";
+    let other = "costumes/other";
+    let owner = menu_fixture::character(1);
+    let first = Key::new("titles/test-1")?;
+    let alias = Key::new("titles/mod/a")?;
+    let last = Key::new("titles/mod/b")?;
+    let (base, _) = menu_fixture::library_with(|root| {
+        menu_fixture::write(
+            root,
+            &first.entry_path(),
+            &json!({"character":owner,"order":20,"costume":shared}),
+        )
+    })?;
+    let edits = tempfile::tempdir()?;
+    let patch = edits.path().join(first.as_str());
+    std::fs::create_dir_all(&patch)?;
+    std::fs::write(
+        patch.join("title.patch.sym"),
+        r#"script assets;
+use assets::Title;
+pub fn patch(original: Title) -> Title {
+    let mut title = original;
+    title.order = -2;
+    return title;
+}
+"#,
+    )?;
+    menu_fixture::write(
+        edits.path(),
+        &format!("{other}/costume.jsonc"),
+        &json!({"character":owner}),
+    )?;
+    for (key, costume) in [(&alias, shared), (&last, other)] {
+        menu_fixture::write(
+            edits.path(),
+            &key.entry_path(),
+            &json!({"character":owner,"order":4,"costume":costume}),
+        )?;
+    }
+    let library = Library::open_paths(base.path(), &[edits.path().into()])?;
+    let files = menu_fixture::files(&library)?;
+    let session = Arc::new(SessionData::load(&files)?);
+    let mut party = Party::new(&session, Default::default())?;
+    party.members[0]
+        .titles
+        .extend([last.clone(), alias.clone()]);
+    party.members[0].costume = resonance_content::costumes::Key::new(shared)?;
+    let mut menu = field_menu(session.clone(), session.rules.clone().unwrap(), party);
+    assert_eq!(menu.titles(), [first.clone(), alias, last.clone()]);
+    menu.status.focus = Focus::Costume;
+    assert_eq!(
+        menu.status_choices(),
+        (
+            vec![
+                Choice::Default,
+                Choice::Title(first.clone()),
+                Choice::Title(last)
+            ],
+            Some(Choice::Title(first))
+        )
+    );
+    Ok(())
 }
 
 #[test]
@@ -85,19 +159,26 @@ fn borrowed_strategy_page_covers_all_nine_character_masks_and_names() {
         ..Default::default()
     };
     for member in 0..9 {
-        party.formation = vec![member as u8 + 1];
+        party.formation = vec![party.members[member].character.clone()];
         for group in 0..3 {
             state.group = group;
             let page = state.page(&party, &data);
             let expected: Vec<_> = data.strategy.groups[group]
                 .iter()
                 .enumerate()
-                .filter_map(|(i, row)| (row.characters & (1u16 << member) != 0u16).then_some(i))
+                .filter_map(|(i, row)| {
+                    row.characters
+                        .contains(&party.members[member].character)
+                        .then_some(i)
+                })
                 .collect();
             assert!(!expected.is_empty());
             assert_eq!(page.options(), expected);
             assert_eq!(page.choices(member), party.members[member].strategy);
-            assert_eq!(page.character_name(member), data.initial_names[member]);
+            assert_eq!(
+                page.character_name(member),
+                data.initial_names[&party.members[member].character]
+            );
         }
         party.members[member].name = Some(format!("Member{member}"));
         assert_eq!(
@@ -109,7 +190,7 @@ fn borrowed_strategy_page_covers_all_nine_character_masks_and_names() {
         let mask = |member: usize| {
             data.strategy.groups[group]
                 .iter()
-                .map(|row| row.characters & (1u16 << member) != 0u16)
+                .map(|row| row.characters.contains(&party.members[member].character))
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -158,7 +239,10 @@ fn confirmed_personal_and_named_preset_edits_keep_separate_persistent_authority(
     state
         .step(Some(MenuAction::Confirm), &mut party, &data)
         .unwrap();
-    assert_eq!(party.strategy_presets.as_ref().unwrap()[1].members[0][0], 2);
+    assert_eq!(
+        party.strategy_presets.as_ref().unwrap()[1].members[&party.members[0].character][0],
+        2
+    );
     assert_eq!(party.members[0].strategy[0], 1);
     state.focus = Focus::Presets;
     state
@@ -243,7 +327,9 @@ fn equipment_pages_through_reserves_and_accepts_edits_during_transitions() {
     use menu::equipment::{Equipment, Focus as EquipmentFocus, equipment_items_for};
     use menu_fixture::SPARE_WEAPON;
     let (session, data, mut party) = fixture();
-    party.change_item(&session, SPARE_WEAPON, 1).unwrap();
+    party
+        .change_item(&session, &menu_fixture::item(SPARE_WEAPON), 1)
+        .unwrap();
     let mut character = 3;
     let mut state = Equipment::opening();
     for (action, expected) in [
@@ -259,8 +345,8 @@ fn equipment_pages_through_reserves_and_accepts_edits_during_transitions() {
             .unwrap();
         assert_eq!(character, expected);
     }
-    let member = usize::from(party.formation[character] - 1);
-    let old_weapon = party.members[member].equipment[0];
+    let member = party.member_index(&party.formation[character]).unwrap();
+    let old_weapon = party.members[member].equipment[0].clone();
     state.focus = EquipmentFocus::List;
     state.scroll = 1;
     state.row = equipment_items_for(&party, &session, &data, member, &state)
@@ -277,8 +363,11 @@ fn equipment_pages_through_reserves_and_accepts_edits_during_transitions() {
         )
         .unwrap();
     assert!(visit.changed);
-    assert_eq!(party.members[member].equipment[0], SPARE_WEAPON);
-    assert_ne!(old_weapon, SPARE_WEAPON);
+    assert_eq!(
+        party.members[member].equipment[0],
+        Some(menu_fixture::item(SPARE_WEAPON))
+    );
+    assert_ne!(old_weapon, Some(menu_fixture::item(SPARE_WEAPON)));
     let committed = serde_json::to_value(&party).unwrap();
     assert!(
         !state
@@ -344,7 +433,11 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
     state
         .step(Some(MenuAction::Alternate), &mut party, &data)
         .unwrap();
-    for (mode, cue) in [(1, None), (2, None), (0, Some(1))] {
+    for (mode, cue) in [
+        (1, None),
+        (2, None),
+        (0, Some(symphonia_constants::ServiceCue::Navigate)),
+    ] {
         assert_eq!(
             state
                 .step(Some(MenuAction::Details), &mut party, &data)
@@ -394,7 +487,7 @@ fn rename_rejects_empty_names_restores_original_and_cancels_without_saving() {
             .step(Some(MenuAction::Confirm), &mut party, &data)
             .unwrap()
             .cue,
-        Some(4)
+        Some(symphonia_constants::ServiceCue::Error)
     );
     assert_eq!(state.focus, Focus::Rename);
     state
