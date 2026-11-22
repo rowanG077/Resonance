@@ -14,7 +14,8 @@ fn menu() -> Menu {
         Page::Main,
         Some(resonance_game::Checkpoint::Field(FieldCheckpoint {
             allow_incomplete_scripts: false,
-            map_id: 330,
+            new_game_plus: false,
+            field: resonance_content::field::document::Key::new("fields/test").unwrap(),
             position: [0.; 3],
             heading: 0.,
             camera: None,
