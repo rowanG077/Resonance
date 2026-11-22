@@ -2,6 +2,13 @@ use super::*;
 use crate::conditions::{Condition, ConditionSet};
 use crate::conditions::{Conditions, Layers};
 use crate::{Actor, ActorAvailability, RecoveryKind};
+use resonance_content::battle_action::EventHpHold;
+
+const HOLD: EventHpHold = EventHpHold {
+    hold_ticks: 600,
+    hp_floor_percent: 50,
+    attack_reduction_percent: 25,
+};
 
 #[test]
 fn kill_voice_requires_two_surviving_enemies_and_observes_its_cooldown() -> Result<()> {
@@ -39,9 +46,14 @@ fn kill_voice_requires_two_surviving_enemies_and_observes_its_cooldown() -> Resu
 fn encounter_health_hold_prevents_kill_credit_until_released() -> Result<()> {
     let mut victim = target(Side::Enemy, 1);
     victim.equipment.max_hp = 1001;
+    victim.equipment.stats.slash = 210;
+    victim.equipment.stats.thrust = 200;
     let mut battle = battle(killer(Side::Party, BOTH), victim)?;
     battle.update = 181;
-    battle.hold_event_boss_hp(Some(ActorId(1)))?;
+    battle.hold_event_boss_hp(Some((ActorId(1), HOLD)))?;
+    battle.hold_event_boss_hp(Some((ActorId(1), HOLD)))?;
+    let stats = battle.actors[1].equipment.stats;
+    assert_eq!((stats.slash, stats.thrust), (158, 150));
     assert_eq!(battle.actors[1].hp, 500);
     let cues = resolve(&mut battle, 700, false)?;
     assert_eq!(battle.actors[1].hp, 500);
@@ -51,6 +63,8 @@ fn encounter_health_hold_prevents_kill_credit_until_released() -> Result<()> {
     assert_eq!((battle.actors[0].hp, battle.actors[0].tp), (100, 20));
     assert!(!cues.iter().any(|cue| matches!(cue, Cue::Defeated { .. })));
     battle.hold_event_boss_hp(None)?;
+    let stats = battle.actors[1].equipment.stats;
+    assert_eq!((stats.slash, stats.thrust), (210, 200));
     battle.actors[1].hit_stop = 0;
     let cues = resolve(&mut battle, 700, false)?;
     assert_eq!(battle.actors[1].availability, ActorAvailability::Dead);
@@ -89,7 +103,7 @@ fn finisher_grade_requires_a_confirmed_enemy_defeat() -> Result<()> {
         let mut finisher = battle(killer(owner_side, BOTH), target(side, hp))?;
         for actual in [&mut ordinary, &mut finisher] {
             if held {
-                actual.hold_event_boss_hp(Some(ActorId(1)))?;
+                actual.hold_event_boss_hp(Some((ActorId(1), HOLD)))?;
             }
         }
         let mut hit = rule(700);

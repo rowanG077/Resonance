@@ -444,8 +444,12 @@ fn ailment_guards_block_their_own_group_and_explicit_immunity_blocks_both() {
     use crate::conditions::Buff;
     let physical = Buff::PhysicalAilmentGuard;
     let magical = Buff::MagicalAilmentGuard;
-    let physical_barrier = Buff::PhysicalBarrier { persistent: false };
-    let magical_barrier = Buff::MagicalBarrier { persistent: false };
+    let physical_barrier = Buff::PhysicalBarrier {
+        duration: Some(900),
+    };
+    let magical_barrier = Buff::MagicalBarrier {
+        duration: Some(900),
+    };
     for (buff, condition, immune, accepted) in [
         (physical, HitAilment::Curse, false, false),
         (physical, HitAilment::Weak, false, true),

@@ -59,6 +59,7 @@ pub struct Guard {
     pub enemy_chance: i8,
     /// Guard preference contribution at controller entry.
     pub recovery_bonus: u8,
+    pub recovery_rule: resonance_content::battle_recoil::GuardRecovery,
     pub allow_airborne: bool,
     pub auto_disabled: bool,
     pub recent_hurt_ticks: u8,
@@ -72,9 +73,10 @@ impl Guard {
         self.recovery > BLOCK_RECOVERY_TICKS - COUNTER_WINDOW_TICKS
     }
 
-    /// Vary the controller's guard chance by at most four percentage points.
-    pub(crate) fn reset_auto_chance(&mut self, base: u8, random: &mut Random) {
-        let variation = (random.next_u16() % 9) as i16 - 4;
+    pub(crate) fn reset_auto_chance(&mut self, random: &mut Random) {
+        // Steam uses the signed remainder of the upper half of the roll.
+        let variation = random.next_u16() as i16 % (i16::from(self.recovery_rule.variation) + 1);
+        let base = self.recovery_rule.base_chance;
         self.auto_chance =
             (i16::from(base) + i16::from(self.recovery_bonus) + variation).clamp(0, 100) as u8;
     }
@@ -637,9 +639,14 @@ mod tests {
                 let mut guard = Guard {
                     enemy_chance: -30,
                     recovery_bonus: bonus,
+                    recovery_rule: resonance_content::battle_recoil::GuardRecovery {
+                        base_chance: base,
+                        variation: 4,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
-                guard.reset_auto_chance(base, &mut random);
+                guard.reset_auto_chance(&mut random);
                 assert!(expected.contains(&guard.auto_chance));
                 assert_eq!(guard.enemy_chance, -30);
             }

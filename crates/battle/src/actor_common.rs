@@ -44,6 +44,27 @@ impl Battle {
         self.advance_common_ex_recovery(index, combat, cues);
         self.actors[index].control_ex_state.advance_charge();
         self.advance_enemy_behavior(index, action_advanced)?;
+        // The independent slot can release a self-buff during an ordinary attack
+        // or cast. A busy slot skips this attempt without delaying the next roll.
+        if let Some(periodic) = &self.prepared.actor_setup[index].periodic_spell
+            && combat
+            && self.actors[index].available()
+            && self.update != 0
+            && self
+                .update
+                .is_multiple_of(u64::from(periodic.interval_ticks))
+        {
+            let actor = crate::ActorId(index as u8);
+            let choice = usize::from(self.random.next_u16()) % periodic.choices.len();
+            self.release_volley(
+                periodic.choices[choice].clone(),
+                actor,
+                actor,
+                crate::SpellSlot::Secondary,
+                None,
+                cues,
+            )?;
+        }
         Ok(())
     }
 }
