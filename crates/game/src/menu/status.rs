@@ -1,7 +1,13 @@
 use super::*;
 use resonance_content::appearance;
 use resonance_events::party::Member;
+use symphonia_constants::ServiceCue;
 pub const VISIBLE_TITLES: usize = 9;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    Default,
+    Title(resonance_content::titles::Key),
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -94,62 +100,99 @@ impl Menu {
     }
 
     pub fn member_index(&self) -> usize {
-        usize::from(self.party().formation[self.character] - 1)
+        self.party()
+            .member_index(&self.party().formation[self.character])
+            .expect("selected party member")
     }
     pub fn member(&self) -> &Member {
         &self.party().members[self.member_index()]
     }
-    pub fn titles(&self) -> Vec<u8> {
-        self.member().titles.iter().copied().collect()
+    pub fn titles(&self) -> Vec<resonance_content::titles::Key> {
+        let Some(resources) = &self.resources else {
+            return self.member().titles.iter().cloned().collect();
+        };
+        self.member()
+            .ordered_titles(&resources.data.titles)
+            .into_iter()
+            .cloned()
+            .collect()
     }
     /// Default appearance followed by unique costumes unlocked by owned titles.
-    /// Title IDs supply captions; zero denotes the story's default outfit.
-    pub fn costumes(&self) -> Vec<u8> {
-        let mut costumes = vec![0];
+    pub fn costumes(&self) -> Vec<Choice> {
+        let mut costumes = vec![Choice::Default];
         let Some(resources) = &self.resources else {
             return costumes;
         };
-        let titles = &resources.data.titles[self.member_index()];
         let mut seen = std::collections::BTreeSet::new();
-        for &id in &self.member().titles {
-            if let Some(costume) = titles[usize::from(id - 1)].costume
-                && seen.insert(costume)
+        for key in self.member().ordered_titles(&resources.data.titles) {
+            if let Some(costume) = resources
+                .data
+                .titles
+                .get(key)
+                .and_then(|title| title.costume.as_ref())
+                && seen.insert(costume.clone())
             {
-                costumes.push(id);
+                costumes.push(Choice::Title(key.clone()));
             }
         }
         costumes
     }
-
-    fn costume_title(&self) -> Option<u8> {
-        let rules = &self.resources.as_ref()?.data.titles[self.member_index()];
-        self.member().costume_title(rules)
+    fn costume_title(&self) -> Option<resonance_content::titles::Key> {
+        self.member()
+            .costume_title(&self.resources.as_ref()?.data.titles)
     }
-
-    fn default_costume(&self) -> u8 {
-        let progress = self.checkpoint.as_ref().unwrap().progress();
-        appearance::story_costume(
-            self.member_index() as u32 + 1,
+    fn default_costume(&self) -> Option<resonance_content::costumes::Key> {
+        let resources = self.resources.as_ref()?;
+        let owner = &self.member().character;
+        let default = resources.session.characters.get(owner)?.costume.clone();
+        let Some(namespace) = &resources.session.namespace else {
+            return Some(default);
+        };
+        let role = namespace
+            .catalogue::<resonance_content::characters::Entry>()
+            .ok()?
+            .get(owner)
+            .ok()?
+            .native_role;
+        let Some(role) = role else {
+            return Some(default);
+        };
+        let bindings = namespace
+            .document::<std::collections::BTreeMap<
+                resonance_content::characters::Key,
+                resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
+            >>("bindings/costumes.jsonc")
+            .ok()?;
+        let Some(bindings) = bindings.get(owner) else {
+            return Some(default);
+        };
+        let progress = self.checkpoint.as_ref()?.progress();
+        let selector = appearance::story_costume(
+            u32::from(u8::from(role)),
             progress.script_globals[usize::from(appearance::ANGEL_PROGRESS / 4)],
             &progress.event_flags,
-        )
+        );
+        bindings.target(u32::from(selector)).ok().cloned()
     }
-
-    /// Entries use title IDs; zero is Default. None means the equipped outfit
-    /// has no selectable entry (for example, an outfit selected by an event).
-    pub fn status_choices(&self) -> (Vec<u8>, Option<u8>) {
+    /// None means an event selected an outfit that has no selectable entry.
+    pub fn status_choices(&self) -> (Vec<Choice>, Option<Choice>) {
         if self.status.focus == Focus::Costume {
             (
                 self.costumes(),
-                self.costume_title()
-                    .or_else(|| (self.member().costume == self.default_costume()).then_some(0)),
+                self.costume_title().map(Choice::Title).or_else(|| {
+                    (Some(&self.member().costume) == self.default_costume().as_ref())
+                        .then_some(Choice::Default)
+                }),
             )
         } else {
-            (self.titles(), Some(self.member().title))
+            (
+                self.titles().into_iter().map(Choice::Title).collect(),
+                Some(Choice::Title(self.member().title.clone())),
+            )
         }
     }
 
-    pub(super) fn step_status(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_status(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let length = self.checkpoint.as_ref()?.progress().party.formation.len();
         match self.page {
@@ -158,7 +201,7 @@ impl Menu {
                     || input == Some(PageUp) && self.status.details
                 {
                     self.status.details = input == Some(PageDown);
-                    return Some(0x26);
+                    return Some(ServiceCue::Page);
                 }
                 if matches!(input, Some(Left | Right | PreviousTab | NextTab)) {
                     self.character = (self.character
@@ -168,7 +211,7 @@ impl Menu {
                             1
                         })
                         % length;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 let focus = match (self.status.focus, input) {
                     (Focus::Name, Some(Down)) | (Focus::Costume, Some(Up)) => Focus::Title,
@@ -178,28 +221,28 @@ impl Menu {
                 };
                 if focus != self.status.focus {
                     self.status.focus = focus;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) && self.status.focus != Focus::Name {
                     if !self.admit_page(Page::Titles) {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     let (choices, selected) = self.status_choices();
                     self.status.row = choices
                         .iter()
-                        .position(|id| Some(*id) == selected)
+                        .position(|id| Some(id) == selected.as_ref())
                         .unwrap_or(0);
                     self.status.title_first = self.status.row.saturating_sub(VISIBLE_TITLES - 1);
                     self.page = Page::Titles;
                     self.status.title_closing = false;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if input == Some(Confirm) && self.can_rename() {
                     return Some(
                         if self.open_rename(rename::Origin::Status, self.member_index()) {
-                            2
+                            ServiceCue::Confirm
                         } else {
-                            4
+                            ServiceCue::Error
                         },
                     );
                 }
@@ -225,25 +268,30 @@ impl Menu {
                 );
                 if input == Some(Confirm) {
                     let index = self.member_index();
-                    let title = choices[self.status.row];
+                    let choice = choices.get(self.status.row)?;
                     if costumes {
-                        let costume = title
-                            .checked_sub(1)
-                            .and_then(|title| {
-                                self.resources.as_ref()?.data.titles[index][usize::from(title)]
-                                    .costume
-                            })
-                            .map_or_else(|| self.default_costume(), |costume| costume as u8);
+                        let costume = match choice {
+                            Choice::Default => self.default_costume()?,
+                            Choice::Title(key) => self
+                                .resources
+                                .as_ref()?
+                                .data
+                                .titles
+                                .get(key)?
+                                .costume
+                                .clone()?,
+                        };
                         self.checkpoint.as_mut()?.progress_mut().party.members[index].costume =
                             costume;
-                    } else {
-                        self.checkpoint.as_mut()?.progress_mut().party.members[index].title = title;
+                    } else if let Choice::Title(key) = choice {
+                        self.checkpoint.as_mut()?.progress_mut().party.members[index].title =
+                            key.clone();
                     }
                     self.party_changed = true;
                     self.status.title_closing = true;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
-                (previous != self.status.row).then_some(1)
+                (previous != self.status.row).then_some(ServiceCue::Navigate)
             }
             _ => unreachable!(),
         }

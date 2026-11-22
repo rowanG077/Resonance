@@ -3,6 +3,7 @@ use crate::{Checkpoint, DirectionRepeat};
 use anyhow::Context;
 use resonance_content::{menu_data, prepared::Files};
 use std::sync::Arc;
+use symphonia_constants::ServiceCue;
 pub mod collection;
 pub mod cooking;
 pub mod customize;
@@ -247,7 +248,7 @@ pub enum Slot {
         location: String,
         played_ticks: u64,
         party: Box<resonance_events::party::Party>,
-        vitals: std::collections::BTreeMap<u8, [u16; 2]>,
+        vitals: std::collections::BTreeMap<resonance_content::characters::Key, [u16; 2]>,
     },
     Invalid(String),
 }
@@ -279,11 +280,11 @@ pub struct Popup {
 pub struct Menu {
     pub grade_shop: grade_shop::State,
     pub resources: Option<Arc<Resources>>,
-    manual_data: Option<menu_data::TrainingManual>,
+    manual_data: Option<Arc<menu_data::TrainingManual>>,
     figurines_data: Option<resonance_content::figurine::FigurineBook>,
-    synopsis_data: Option<menu_data::SynopsisData>,
-    customize_data: Option<menu_data::CustomizeData>,
-    rename_data: Option<menu_data::RenameData>,
+    synopsis_data: Option<Arc<menu_data::SynopsisData>>,
+    customize_data: Option<resonance_content::options::Prepared>,
+    rename_data: Option<Arc<menu_data::RenameData>>,
     failure: Option<Arc<anyhow::Error>>,
     /// Index into the party's formation, independent of the current list row.
     pub character: usize,
@@ -311,7 +312,7 @@ pub struct Menu {
     pub cooking: cooking::Cooking,
     pub customize: customize::Customize,
     party_changed: bool,
-    initial_field_leader: Option<u8>,
+    initial_field_leader: Option<resonance_content::characters::Key>,
     pub play_time: crate::clock::PlayTime,
     pub page: Page,
     pub selected: usize,
@@ -350,32 +351,30 @@ impl Menu {
                 .context("menu resources are unavailable")?;
             match page {
                 Page::Manual if self.manual_data.is_none() => {
-                    let data: menu_data::TrainingManual =
-                        resources.files.json(menu_data::MANUAL_PATH)?;
-                    data.validate()?;
-                    self.manual_data = Some(data);
+                    self.manual_data = Some(resources.files.validated_document(
+                        menu_data::MANUAL_PATH,
+                        menu_data::TrainingManual::validate,
+                    )?);
                 }
                 Page::Figurines if self.figurines_data.is_none() => {
-                    let data = resonance_content::figurine::FigurineBook::load(&resources.files)?;
-                    data.validate()?;
-                    self.figurines_data = Some(data);
+                    self.figurines_data = Some(resonance_content::figurine::FigurineBook::load(
+                        &resources.files,
+                    )?);
                 }
                 Page::Synopsis if self.synopsis_data.is_none() => {
-                    let data: menu_data::SynopsisData =
-                        resources.files.json(menu_data::SYNOPSIS_PATH)?;
-                    data.validate()?;
-                    self.synopsis_data = Some(data);
+                    self.synopsis_data = Some(resources.files.validated_document(
+                        menu_data::SYNOPSIS_PATH,
+                        menu_data::SynopsisData::validate,
+                    )?);
                 }
                 Page::Customize if self.customize_data.is_none() => {
-                    let data = resonance_content::options::load(&resources.files)?;
-                    data.validate()?;
-                    self.customize_data = Some(data);
+                    self.customize_data = Some(resonance_content::options::load(&resources.files)?);
                 }
                 Page::Rename if self.rename_data.is_none() => {
-                    let data: menu_data::RenameData =
-                        resources.files.json(menu_data::RENAME_PATH)?;
-                    data.validate()?;
-                    self.rename_data = Some(data);
+                    self.rename_data = Some(resources.files.validated_document(
+                        menu_data::RENAME_PATH,
+                        menu_data::RenameData::validate,
+                    )?);
                 }
                 _ => {}
             }
@@ -457,7 +456,9 @@ impl Menu {
             cooking: Default::default(),
             customize: Default::default(),
             party_changed: false,
-            initial_field_leader: checkpoint.as_ref().map(|c| c.progress().party.field_leader),
+            initial_field_leader: checkpoint
+                .as_ref()
+                .and_then(|c| c.progress().party.field_leader.clone()),
             play_time: Default::default(),
             page,
             selected: 0,
@@ -582,7 +583,7 @@ impl Menu {
     pub(crate) fn field_leader_changed(&self) -> bool {
         self.checkpoint
             .as_ref()
-            .map(|c| c.progress().party.field_leader)
+            .and_then(|c| c.progress().party.field_leader.clone())
             != self.initial_field_leader
     }
     pub(crate) fn set_play_time(&mut self, time: crate::clock::PlayTime) {
@@ -693,7 +694,7 @@ impl Menu {
         }
         self.clamp_party_view();
         self.step_popup();
-        cue
+        cue.map(ServiceCue::raw)
     }
 
     fn step_popup(&mut self) {
@@ -726,7 +727,7 @@ impl Menu {
         }
     }
 
-    fn step_input(&mut self, input: crate::field::FieldInput) -> Option<i16> {
+    fn step_input(&mut self, input: crate::field::FieldInput) -> Option<ServiceCue> {
         let navigation = input.navigation();
         let held = navigation.map(|(held, _)| held);
         let [left, right, up, down, page_up, page_down] = std::array::from_fn(|i| {
@@ -775,7 +776,7 @@ impl Menu {
         if self.notice.is_some() {
             if input == Some(MenuAction::Confirm) || input == Some(MenuAction::Cancel) {
                 self.notice = None;
-                return Some(3);
+                return Some(ServiceCue::Cancel);
             }
             return None;
         }
@@ -786,15 +787,19 @@ impl Menu {
             )
         {
             self.party_statistics = !self.party_statistics;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         if let Some(yes) = &mut self.confirmation {
             if input == Some(MenuAction::Cancel) {
                 self.confirmation = None;
-                return Some(3);
+                return Some(ServiceCue::Cancel);
             }
             if input == Some(MenuAction::Confirm) {
-                let cue = if *yes { 2 } else { 3 };
+                let cue = if *yes {
+                    ServiceCue::Confirm
+                } else {
+                    ServiceCue::Cancel
+                };
                 if *yes {
                     self.command = Some(match self.page {
                         Page::Slots(Mode::Save) => Command::Save(self.index()),
@@ -808,7 +813,7 @@ impl Menu {
             }
             if up && !*yes || down && *yes {
                 *yes = up;
-                return Some(1);
+                return Some(ServiceCue::Navigate);
             }
             return None;
         }
@@ -858,7 +863,7 @@ impl Menu {
                 }
                 _ => unreachable!("submenu input was already dispatched"),
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         let navigated = left || right || up || down;
         match self.page {
@@ -867,11 +872,11 @@ impl Menu {
                 let col = self.selected % MAIN_COLUMNS;
                 if down && row == 1 && self.checkpoint.is_some() {
                     if !self.admit_page(Page::Party) {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.page = Page::Party;
                     self.swap_character = None;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if let Some(cue) = self.page_party(input) {
                     return Some(cue);
@@ -889,7 +894,7 @@ impl Menu {
                     let available = self.resources.is_some() && self.checkpoint.is_some();
                     let page = MAIN_ENTRIES[self.selected].0;
                     if page != Page::System && available && !self.admit_page(page) {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     match page {
                         Page::Unison if self.has_unison() => return self.open_unison(),
@@ -929,9 +934,9 @@ impl Menu {
                             self.system_closing = false;
                             self.selected = 0;
                         }
-                        _ => return Some(4),
+                        _ => return Some(ServiceCue::Error),
                     }
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Page::Character(destination) => {
@@ -940,7 +945,7 @@ impl Menu {
                     if matches!(destination, CharacterMenu::Tech | CharacterMenu::Equip)
                         && self.member().knocked_out()
                     {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.entering = Some(match destination {
                         CharacterMenu::ExSkills => {
@@ -949,7 +954,7 @@ impl Menu {
                         }
                         CharacterMenu::Tech => {
                             if !self.open_techniques() {
-                                return Some(4);
+                                return Some(ServiceCue::Error);
                             }
                             Page::Tech
                         }
@@ -967,7 +972,7 @@ impl Menu {
                             Page::Equip
                         }
                     });
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 return cue;
             }
@@ -987,11 +992,11 @@ impl Menu {
                     && self.checkpoint.is_some()
                 {
                     if !self.admit_page(Page::Customize) {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.open_customize();
                     self.system_closing = true;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if input == Some(MenuAction::Confirm)
                     && (self.selected == 1 || self.selected == 0 && self.at_save_point)
@@ -1002,21 +1007,21 @@ impl Menu {
                         Mode::Load
                     }));
                     self.system_closing = true;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if input == Some(MenuAction::Confirm) {
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 }
             }
             Page::Slots(mode) => {
                 if self.focus == SlotFocus::Bank {
                     if input == Some(MenuAction::Confirm) {
                         self.focus = SlotFocus::List;
-                        return Some(2);
+                        return Some(ServiceCue::Confirm);
                     }
                     if left && self.bank == 1 || right && self.bank == 0 {
                         self.bank = usize::from(right);
-                        return Some(1);
+                        return Some(ServiceCue::Navigate);
                     }
                     return None;
                 }
@@ -1048,22 +1053,22 @@ impl Menu {
                         self.confirmation = Some(
                             mode == Mode::Load || matches!(self.slots[self.index()], Slot::Empty),
                         );
-                        return Some(2);
+                        return Some(ServiceCue::Confirm);
                     }
                     if let Slot::Invalid(error) = &self.slots[self.index()] {
                         self.notice = Some(error.clone());
                     }
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 }
                 return (self.slot != previous).then_some(if page_up || page_down {
-                    38
+                    ServiceCue::Page
                 } else {
-                    1
+                    ServiceCue::Navigate
                 });
             }
             _ => unreachable!("submenu input was already dispatched"),
         }
-        navigated.then_some(1)
+        navigated.then_some(ServiceCue::Navigate)
     }
 }
 

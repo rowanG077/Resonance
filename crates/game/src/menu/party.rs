@@ -1,4 +1,5 @@
 use super::*;
+use symphonia_constants::ServiceCue;
 
 pub(super) fn page_shift(input: Input, length: usize, first: usize) -> isize {
     use MenuAction::*;
@@ -33,15 +34,15 @@ impl Menu {
         }
     }
 
-    pub(super) fn page_party(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn page_party(&mut self, input: Input) -> Option<ServiceCue> {
         let length = self.checkpoint.as_ref()?.progress().party.formation.len();
         let shift = page_shift(input, length, self.first_character);
         self.first_character = self.first_character.saturating_add_signed(shift);
         self.character = self.character.saturating_add_signed(shift);
-        (shift != 0).then_some(0x26)
+        (shift != 0).then_some(ServiceCue::Page)
     }
 
-    pub(super) fn move_party_cursor(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn move_party_cursor(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let length = self.checkpoint.as_ref()?.progress().party.formation.len();
         let previous = self.character;
@@ -52,16 +53,16 @@ impl Menu {
         } else {
             return self.page_party(input);
         }
-        (previous != self.character).then_some(1)
+        (previous != self.character).then_some(ServiceCue::Navigate)
     }
 
-    pub(super) fn step_party(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_party(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         if input == Some(Cancel) {
             if self.swap_character.take().is_none() {
                 self.page = Page::Main;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if matches!(input, Some(Confirm | Menu)) {
             let party = &mut self.checkpoint.as_mut()?.progress_mut().party;
@@ -69,20 +70,24 @@ impl Menu {
                 party.formation.swap(origin, self.character);
             } else if input == Some(Menu) {
                 self.swap_character = Some(self.character);
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             } else {
-                let id = party.formation[self.character];
-                if party.leader_locked || !party.members[usize::from(id - 1)].can_lead_field() {
-                    return Some(4);
+                let id = party.formation[self.character].clone();
+                if party.leader_locked
+                    || !party
+                        .member(&id)
+                        .is_some_and(|member| member.can_lead_field())
+                {
+                    return Some(ServiceCue::Error);
                 }
-                party.field_leader = id;
+                party.field_leader = Some(id);
             }
             self.party_changed = true;
-            return Some(2);
+            return Some(ServiceCue::Confirm);
         }
         if input == Some(Up) && self.character == 0 && self.swap_character.is_none() {
             self.page = Page::Main;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         self.move_party_cursor(input)
     }
@@ -94,16 +99,21 @@ mod tests {
     use crate::field::FieldInput;
     use resonance_events::input::Button;
 
+    fn character(id: usize) -> resonance_content::characters::Key {
+        resonance_content::characters::Key::new(format!("characters/test-{id}")).unwrap()
+    }
+
     fn menu(page: Page, length: usize) -> anyhow::Result<Menu> {
         let checkpoint = serde_json::from_value(serde_json::json!({
-            "map_id": 330, "position": [0, 0, 0], "heading": 0, "played_ticks": 0,
+            "field": "fields/test", "position": [0, 0, 0], "heading": 0, "played_ticks": 0,
             "progress": {
-                "script_globals": [], "event_flags": [], "random_state": 0, "tick": 0,
+                "script_globals": [], "legacy_assets": [], "event_flags": [], "random_state": 0, "tick": 0,
                 "gameplay_random": resonance_events::GameplayRandom::default(),
                 "event_records": {},
                 "party": {
                     "battles": resonance_events::party::BattleStatistics::default(),
-                    "members": [], "formation": (1..=length).collect::<Vec<_>>(),
+                    "members": [], "formation": (1..=length).map(character).collect::<Vec<_>>(),
+                    "cooking": {"known": [], "recipe": null, "chef": character(1), "full": false},
                     "items": {}, "found_items": [], "recent_items": [],
                     "gald": 0, "spent_gald": 0,
                     "settings": resonance_events::party::Settings::default()
@@ -185,7 +195,10 @@ mod tests {
             assert_eq!(menu.swap_character, Some(2));
             menu.step(Default::default());
             assert_eq!(menu.step(exchange), Some(2));
-            assert_eq!(menu.party().formation, [1, 2, 7, 4, 5, 6, 3, 8]);
+            assert_eq!(
+                menu.party().formation,
+                [1, 2, 7, 4, 5, 6, 3, 8].map(character)
+            );
             assert_eq!(menu.swap_character, None);
             menu.step(Default::default());
             assert_eq!(menu.step(exchange), Some(2));
@@ -202,7 +215,10 @@ mod tests {
             );
             assert_eq!(menu.swap_character, None);
             assert_eq!(menu.page, Page::Party);
-            assert_eq!(menu.party().formation, [1, 2, 7, 4, 5, 6, 3, 8]);
+            assert_eq!(
+                menu.party().formation,
+                [1, 2, 7, 4, 5, 6, 3, 8].map(character)
+            );
         }
         Ok(())
     }
