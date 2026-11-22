@@ -1,25 +1,17 @@
 //! Seal contacts share their chance, timed stat reduction, and target feedback.
 use crate::{ActorId, Battle, ContactSource, Cue, EffectAppearance, conditions::Condition};
 use anyhow::{Result, ensure};
-
-const STAT_REDUCTION_PERCENT: i16 = -10;
-const BASE_SUCCESS_PERCENT: u16 = 25;
-const LUCK_PER_PERCENT: u16 = 10;
-
-/// The caster's Prolong applies before the recipient's duration modifier.
-pub(crate) fn duration(base: u16, prolonged: bool) -> u32 {
-    let ticks = u32::from(base);
-    if prolonged { ticks + ticks / 2 } else { ticks }
-}
+use resonance_content::{battle_conditions::Duration, battle_martial::SealChance};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SealDefinition {
     pub condition: Condition,
-    pub duration: u16,
+    pub percent: i16,
+    pub duration: Duration,
     pub effect: EffectAppearance,
     pub tint: [u8; 3],
     /// Absolute seals always pass the chance check after a successful strike.
-    pub guaranteed: bool,
+    pub chance: Option<SealChance>,
 }
 
 impl SealDefinition {
@@ -28,7 +20,8 @@ impl SealDefinition {
             matches!(
                 self.condition,
                 Condition::DefenseDown | Condition::EvasionDown | Condition::AccuracyDown
-            ) && self.duration > 0,
+            ) && self.duration.ticks > 0
+                && self.chance.is_none_or(|chance| chance.luck_divisor > 0),
             "invalid seal condition"
         );
         Ok(())
@@ -41,15 +34,18 @@ impl Battle {
         owner: ActorId,
         target: ActorId,
         color: [u8; 3],
+        duration: Duration,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        let actor = self.actor(target)?;
-        if !actor.available() {
+        let caster = self.actor(owner)?.equipment.contact;
+        if !self.actor(target)?.available() {
             return Ok(());
         }
-        let prolonged = self.actor(owner)?.equipment.contact.prolong;
         let actor = &mut self.actors[target.index()];
-        if !actor.conditions.apply_recovery_down(prolonged) {
+        if !actor
+            .conditions
+            .apply_recovery_down(duration.for_caster(caster.prolong))
+        {
             return Ok(());
         }
         let position = actor.condition_label_origin();
@@ -58,12 +54,10 @@ impl Battle {
             color,
             fade_first: false,
         });
-        cues.push(Cue::CustomLabel {
+        cues.push(Cue::ConditionLabel {
             actor: target,
             position,
-            left: "RECOVER".into(),
-            right: "DOWN".into(),
-            duration: 45,
+            kind: crate::conditions::ConditionLabel::RecoverDown,
         });
         Ok(())
     }
@@ -76,12 +70,10 @@ impl Battle {
         let projectile = self.projectiles.get_mut(&id).unwrap();
         let owner = projectile.frame.owner;
         if let Some((target, seal)) = projectile.take_seal() {
-            let prolonged = self.actor(owner)?.equipment.contact.prolong;
             self.attempt_seal(
                 owner,
                 Some(target),
                 seal,
-                prolonged,
                 ContactSource::Projectile(id),
                 cues,
             )?;
@@ -89,7 +81,7 @@ impl Battle {
         Ok(())
     }
 
-    /// The caller supplies the successful melee victim or a projectile's contact victim.
+    /// The caller supplies the successful melee victim or the projectile's launch target.
     /// Released Pinion projectiles call this independently of their caster's action.
     /// Returns whether the chance check passed; immunity can still reject the stat change.
     pub(crate) fn attempt_seal(
@@ -97,60 +89,62 @@ impl Battle {
         owner: ActorId,
         target: Option<ActorId>,
         seal: SealDefinition,
-        prolonged: bool,
         source: ContactSource,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
+        let caster = &self.actor(owner)?.equipment;
+        let chance = seal.chance.map(|roll| {
+            roll.base_percent
+                .saturating_add(caster.luck / roll.luck_divisor)
+                .min(100)
+        });
+        let duration = seal.duration.for_caster(caster.contact.prolong);
+        #[cfg(any(test, feature = "test-support"))]
+        let observed = if let (Some(inputs), Some(target), Some(chance)) =
+            (&mut self.random_inputs, target, chance)
+        {
+            let (action, contact) = match source {
+                ContactSource::Melee { action, .. } => {
+                    (action, crate::random_inputs::Contact::Attached)
+                }
+                ContactSource::Projectile(id) => (
+                    self.projectiles[&id].action,
+                    crate::random_inputs::Contact::Projectile(id.0),
+                ),
+                ContactSource::Weapon { .. } => {
+                    anyhow::bail!("seal input requested by a detached weapon")
+                }
+            };
+            inputs.seal(
+                crate::random_inputs::Key {
+                    clock: self.ledger.elapsed_ticks,
+                    owner,
+                    target,
+                    action: action.0,
+                    contact,
+                },
+                seal.condition,
+                chance,
+            )?
+        } else {
+            None
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let observed: Option<u16> = None;
+        // Steam draws even on a miss or an Absolute seal. Recorded inputs
+        // already use the reverse percentile, with the highest rolls winning.
+        let percentile = observed.unwrap_or_else(|| 99 - self.random.next_u16() % 100);
         let Some(target) = target else {
             return Ok(false);
         };
-        self.actor(target)?;
-        let chance =
-            (BASE_SUCCESS_PERCENT + self.actor(owner)?.equipment.luck / LUCK_PER_PERCENT).min(100);
-        if !seal.guaranteed {
-            #[cfg(any(test, feature = "test-support"))]
-            let observed = if let Some(inputs) = &mut self.random_inputs {
-                let (action, contact) = match source {
-                    ContactSource::Melee { action, .. } => {
-                        (action, crate::random_inputs::Contact::Attached)
-                    }
-                    ContactSource::Projectile(id) => (
-                        self.projectiles[&id].action,
-                        crate::random_inputs::Contact::Projectile(id.0),
-                    ),
-                    ContactSource::Weapon { .. } => {
-                        anyhow::bail!("seal input requested by a detached weapon")
-                    }
-                };
-                inputs.seal(
-                    crate::random_inputs::Key {
-                        clock: self.ledger.elapsed_ticks,
-                        owner,
-                        target,
-                        action: action.0,
-                        contact,
-                    },
-                    seal.condition,
-                    chance,
-                )?
-            } else {
-                None
-            };
-            #[cfg(any(test, feature = "test-support"))]
-            let roll = observed.unwrap_or_else(|| self.random.next_u16() % 100);
-            #[cfg(not(any(test, feature = "test-support")))]
-            let roll = self.random.next_u16() % 100;
-            if roll >= chance {
-                return Ok(false);
-            }
+        if chance.is_some_and(|chance| percentile >= chance) {
+            return Ok(false);
         }
+        self.actor(target)?;
         let recipient = &mut self.actors[target.index()];
-        recipient.conditions.apply_stat_condition(
-            seal.condition,
-            STAT_REDUCTION_PERCENT,
-            duration(seal.duration, prolonged),
-            false,
-        );
+        recipient
+            .conditions
+            .apply_stat_condition(seal.condition, seal.percent, duration, false);
         let origin = recipient.effect_origin();
         let label_position = recipient.condition_label_origin();
         let effect = crate::EffectRequest {
@@ -195,7 +189,7 @@ mod tests {
     };
 
     #[test]
-    fn observed_seal_attempt_applies_only_its_hit_recipient_and_consumes_one_draw() {
+    fn seal_attempt_consumes_one_draw_even_on_miss_or_guaranteed_success() {
         for (percentile, applied) in [(24, true), (25, false)] {
             let mut owner = crate::tests::actor(Side::Party);
             owner.equipment.luck = 0;
@@ -231,28 +225,38 @@ mod tests {
             battle.ledger.elapsed_ticks = 12;
             let seal = SealDefinition {
                 condition: Condition::DefenseDown,
-                duration: 900,
+                percent: -10,
+                duration: Duration {
+                    ticks: 900,
+                    prolonged: 1350,
+                },
                 effect: EffectAppearance {
                     resource: crate::ResourceId(0),
                     member: 1,
                 },
                 tint: [255, 128, 128],
-                guaranteed: false,
+                chance: Some(SealChance {
+                    base_percent: 25,
+                    luck_divisor: 10,
+                }),
             };
             let source = ContactSource::Melee {
                 actor: ActorId(0),
                 action,
             };
             let mut cues = Vec::new();
+            let mut expected_rng = battle.random;
             assert!(
                 !battle
-                    .attempt_seal(ActorId(0), None, seal, false, source, &mut cues)
+                    .attempt_seal(ActorId(0), None, seal, source, &mut cues)
                     .unwrap()
             );
+            expected_rng.next_u16();
+            assert_eq!(battle.random, expected_rng);
             assert!(battle.finish_random_inputs().is_err());
             assert_eq!(
                 battle
-                    .attempt_seal(ActorId(0), Some(ActorId(1)), seal, false, source, &mut cues)
+                    .attempt_seal(ActorId(0), Some(ActorId(1)), seal, source, &mut cues)
                     .unwrap(),
                 applied
             );
@@ -284,9 +288,20 @@ mod tests {
             battle.finish_random_inputs().unwrap();
             assert!(
                 battle
-                    .attempt_seal(ActorId(0), Some(ActorId(1)), seal, false, source, &mut cues)
+                    .attempt_seal(ActorId(0), Some(ActorId(1)), seal, source, &mut cues)
                     .is_err()
             );
+            let absolute = SealDefinition {
+                chance: None,
+                ..seal
+            };
+            assert!(
+                battle
+                    .attempt_seal(ActorId(0), Some(ActorId(1)), absolute, source, &mut cues)
+                    .unwrap()
+            );
+            expected_rng.next_u16();
+            assert_eq!(battle.random, expected_rng);
         }
     }
 }

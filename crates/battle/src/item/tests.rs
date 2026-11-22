@@ -316,7 +316,18 @@ fn recovery_modifiers_bind_single_target_or_group_user_and_tp_ignores_ex21() {
             actor.equipment.recovery.boost = true;
         }
         let mut storage = Storage::new(item, 1);
-        use_item(&mut battle, &mut storage, request(item, 1));
+        let frame = use_item(&mut battle, &mut storage, request(item, 1));
+        if group {
+            let recipients: Vec<_> = frame
+                .cues
+                .iter()
+                .filter_map(|cue| match cue {
+                    Cue::AidReceived { actor } => Some(*actor),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(recipients, [ActorId(1)]);
+        }
         // Single5 uses target118:37%, EX21 HP44%, TP37%.
         // Group8/9 uses user without118:30%, individual EX21 HP36%, TP30%.
         if item != 9 {

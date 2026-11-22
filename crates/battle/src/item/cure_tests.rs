@@ -176,7 +176,11 @@ fn cures_remove_matching_effects_without_promoting_gear_or_intrinsic_conditions(
         (
             13,
             ConditionSet::of(&[Condition::Weak]),
-            ConditionSet::of(&[Condition::Quartz, Condition::Enchanted]),
+            ConditionSet::of(&[
+                Condition::PhysicalProtection,
+                Condition::Quartz,
+                Condition::Enchanted,
+            ]),
             true,
         ),
         (

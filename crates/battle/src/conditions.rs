@@ -38,6 +38,9 @@ pub const MAGICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
     MagicDefenseDown,
     EvasionDown,
 ]);
+// Anti-Magic also clears buffs, but only magical ailments qualify an item target.
+const ANTI_MAGIC_REMOVALS: ConditionSet =
+    MAGICAL_AILMENTS.union(ConditionSet::of(&[Flare, Guard, Acuity]));
 pub(crate) const PROTECTION: ConditionSet =
     ConditionSet::of(&[PhysicalProtection, MagicalProtection]);
 
@@ -60,9 +63,9 @@ pub struct GearRegeneration {
 /// Active EX recipes, independent of mutable condition layers and clocks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Traits {
-    /// EX58/94: the contact owner rejects physical ailments before its draw.
+    /// EX58/94 reject physical ailments before the chance roll.
     pub physical_ailment_guard: bool,
-    /// EX99 rejects contact and magical ailments.
+    /// EX99/94 reject magical ailments before the chance roll.
     pub magical_ailment_guard: bool,
     /// Extend condition duration by 25% on the actual recipient.
     pub extended_duration: bool,
@@ -88,7 +91,7 @@ pub struct PeriodicEffect {
 pub struct Conditions {
     effects: Vec<ActiveEffect>,
     periodic: Vec<PeriodicEffect>,
-    // Both kinds of poison are untimed. Only persistent applications rearm at 360.
+    // Poison has no expiry. Persistent applications rearm on a longer cycle.
     persistent_poison: ConditionSet,
     intrinsic: ConditionSet,
     equipment_overlay: ConditionSet,
@@ -129,6 +132,14 @@ pub(crate) fn paralysis_controller_roll(actor: &Actor, random: &mut crate::state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConditionLabel {
     StatUp(Condition),
+    Drain(crate::RecoveryKind),
+    RecoverDown,
+    StatusCancel,
+    StatusUp,
+    SpeedUp,
+    StatusSet,
+    SummonAccuracyUp,
+    SummonMagicUp,
     Applied,
     StatusDown,
     /// An EX skill activated.
@@ -141,6 +152,40 @@ pub enum ConditionLabel {
     RevivalEffect,
 }
 
+pub(crate) enum AilmentRoll {
+    Apply,
+    Resisted(ConditionLabel),
+    Miss,
+}
+
+impl crate::Battle {
+    /// Mithos and Acid Rain use a fixed chance. Check EX guards before
+    /// the roll and ordinary immunity afterward.
+    pub(crate) fn roll_direct_ailment(
+        &mut self,
+        target: crate::ActorId,
+        condition: Condition,
+        chance: u8,
+    ) -> AilmentRoll {
+        if self.is_captured(target) {
+            return AilmentRoll::Miss;
+        }
+        let actor = &self.actors[target.index()];
+        if actor.conditions.contact_ailment_guard(condition) {
+            return AilmentRoll::Resisted(ConditionLabel::ExSkillEffect);
+        }
+        if self.random.next_u16() % 100 >= u16::from(chance) {
+            return AilmentRoll::Miss;
+        }
+        if PHYSICAL_AILMENTS.contains(condition)
+            && let Some(label) = actor.resist_ailment(|| self.random.next_u16())
+        {
+            return AilmentRoll::Resisted(label);
+        }
+        AilmentRoll::Apply
+    }
+}
+
 /// Supported condition requests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Buff {
@@ -149,11 +194,21 @@ pub enum Buff {
     Acuity,
     PhysicalAilmentGuard,
     MagicalAilmentGuard,
-    PhysicalBarrier { persistent: bool },
-    MagicalBarrier { persistent: bool },
+    PhysicalBarrier {
+        duration: Option<u16>,
+    },
+    MagicalBarrier {
+        duration: Option<u16>,
+    },
     Quartz(Element),
+    Enchant {
+        element: Element,
+        duration: resonance_content::battle_conditions::Duration,
+    },
     Revive,
-    HolySong,
+    HolySong {
+        duration: u16,
+    },
 }
 
 /// Cure requests inspect mutable ailments independently of equipment layers and availability.
@@ -165,13 +220,15 @@ pub enum Cure {
     AntiMagic,
     /// Miracle Bottle.
     All,
+    /// Clear ailments and consumable stat boosts, retaining persistent blessings.
+    Ailments,
 }
 
 impl Cure {
     /// Panacea and Miracle thaw petrified actors. Anti-Magic changes ailments while retaining
     /// petrification.
     pub(crate) fn thaws_petrify(self) -> bool {
-        matches!(self, Self::Physical | Self::All)
+        matches!(self, Self::Physical | Self::All | Self::Ailments)
     }
 
     pub(crate) fn eligible_base(self, base: ConditionSet) -> bool {
@@ -179,6 +236,7 @@ impl Cure {
             Self::Physical => PHYSICAL_AILMENTS,
             Self::AntiMagic => MAGICAL_AILMENTS,
             Self::All => PHYSICAL_AILMENTS.union(MAGICAL_AILMENTS),
+            Self::Ailments => PHYSICAL_AILMENTS.union(ANTI_MAGIC_REMOVALS),
         })
     }
 }
@@ -334,7 +392,7 @@ impl Conditions {
             .iter_mut()
             .find(|current| current.condition == effect.condition)
         {
-            // Refreshing a live effect leaves its persistence bit set until removal.
+            // A timed refresh cannot end a blessing or persistent ailment.
             if current.remaining.is_none() {
                 effect.remaining = None;
             }
@@ -408,27 +466,28 @@ impl Conditions {
         }
     }
     pub fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
-        self.apply_ailment(hit.condition, i16::from(hit.value), false)
+        self.apply_ailment(hit.condition, hit.value, false)
     }
 
     pub(crate) fn apply_persistent_ailment(
         &mut self,
         condition: Condition,
+        value: i8,
     ) -> Option<ConditionLabel> {
-        self.apply_ailment(condition, 0, true)
+        self.apply_ailment(condition, value, true)
     }
 
     fn apply_ailment(
         &mut self,
         condition: Condition,
-        value: i16,
+        value: i8,
         persistent: bool,
     ) -> Option<ConditionLabel> {
         if STAT_CONDITIONS.contains(condition) {
             return self
                 .apply_stat(
                     condition,
-                    value,
+                    i16::from(value),
                     (!persistent).then_some(DEFAULT_STAT_CONDITION_DURATION),
                     false,
                 )
@@ -450,6 +509,18 @@ impl Conditions {
         } else {
             ConditionLabel::Applied
         })
+    }
+
+    pub(crate) fn apply_recovery_down(&mut self, ticks: u32) -> bool {
+        if self.rejects(RecoveryDown) {
+            return false;
+        }
+        self.set_effect(ActiveEffect {
+            condition: RecoveryDown,
+            remaining: Some(self.duration(ticks)),
+            magnitude: 0,
+        });
+        true
     }
 
     pub fn apply_stat_condition(
@@ -575,38 +646,21 @@ impl Conditions {
     pub(crate) fn evasion_with_conditions(&self, base: i32) -> i32 {
         self.stat_with_conditions(base, None, EvasionDown)
     }
-    pub(crate) fn apply_recovery_down(&mut self, prolonged: bool) -> bool {
-        if self.rejects(RecoveryDown) {
-            return false;
-        }
-        self.set_effect(ActiveEffect {
-            condition: RecoveryDown,
-            remaining: Some(self.duration(crate::seals::duration(900, prolonged))),
-            magnitude: 0,
-        });
-        true
-    }
-
-    pub(crate) fn prepare_buff(&self, buff: Buff, prolonged: bool) -> PreparedBuff {
+    pub(crate) fn prepare_buff(&self, buff: Buff, prolong: bool) -> PreparedBuff {
         let (condition, duration, element) = match buff {
             Buff::Flare => (Flare, Some(1200), None),
             Buff::Guard => (Guard, Some(1200), None),
             Buff::Acuity => (Acuity, Some(1200), None),
             Buff::PhysicalAilmentGuard => (PhysicalProtection, None, None),
             Buff::MagicalAilmentGuard => (MagicalProtection, None, None),
-            Buff::PhysicalBarrier { persistent } => {
-                (PhysicalBarrier, (!persistent).then_some(900), None)
+            Buff::PhysicalBarrier { duration } => (PhysicalBarrier, duration.map(u32::from), None),
+            Buff::MagicalBarrier { duration } => (MagicalBarrier, duration.map(u32::from), None),
+            Buff::Quartz(element) => (Quartz, Some(1200), Some(element)),
+            Buff::Enchant { element, duration } => {
+                (Quartz, Some(duration.for_caster(prolong)), Some(element))
             }
-            Buff::MagicalBarrier { persistent } => {
-                (MagicalBarrier, (!persistent).then_some(900), None)
-            }
-            Buff::Quartz(element) => (
-                Quartz,
-                Some(crate::seals::duration(1200, prolonged)),
-                Some(element),
-            ),
             Buff::Revive => (Revive, None, None),
-            Buff::HolySong => (HolySong, Some(DEFAULT_STAT_CONDITION_DURATION), None),
+            Buff::HolySong { duration } => (HolySong, Some(u32::from(duration)), None),
         };
         PreparedBuff {
             effect: (!self.immunity().contains(condition)).then(|| ActiveEffect {
@@ -621,17 +675,8 @@ impl Conditions {
     pub(crate) fn cure(&mut self, cure: Cure) -> bool {
         self.remove(match cure {
             Cure::Physical => PHYSICAL_AILMENTS,
-            Cure::AntiMagic => STAT_CONDITIONS
-                .union(MAGICAL_AILMENTS)
-                .union(ConditionSet::of(&[
-                    PhysicalProtection,
-                    MagicalProtection,
-                    Flare,
-                    Guard,
-                    Acuity,
-                    Revive,
-                    DefenseHalved,
-                ])),
+            Cure::Ailments => PHYSICAL_AILMENTS.union(ANTI_MAGIC_REMOVALS),
+            Cure::AntiMagic => ANTI_MAGIC_REMOVALS,
             Cure::All => self.base().without(ConditionSet::of(&[
                 ShortStun,
                 AilmentResistance,
@@ -753,6 +798,17 @@ impl PreparedBuff {
 }
 
 impl Actor {
+    pub(crate) fn resist_ailment(&self, roll: impl FnOnce() -> u16) -> Option<ConditionLabel> {
+        let label = if self.equipment.damage.ailment_resistance {
+            ConditionLabel::ExSkillEffect
+        } else if self.conditions.effective().contains(AilmentResistance) {
+            ConditionLabel::EquipmentEffect
+        } else {
+            return None;
+        };
+        (roll() % 100 < 20 + self.equipment.luck / 10).then_some(label)
+    }
+
     fn tick_conditions(&mut self, combat: bool) -> ConditionTick {
         if !combat || !self.available() {
             return ConditionTick::default();
