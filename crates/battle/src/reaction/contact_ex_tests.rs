@@ -8,6 +8,9 @@ fn hitstun_modifiers_adjust_recovery_with_a_positive_floor() {
     let base = hitstun(&owner, &target, 20);
     owner.equipment.reaction_ex.follow_up = true;
     assert_eq!(hitstun(&owner, &target, 20), base + 5);
+    owner.equipment.contact.technique_balance = -100;
+    assert_eq!(hitstun(&owner, &target, 20), base + 5 + 4);
+    owner.equipment.contact.technique_balance = 0;
     target.equipment.contact.endure = true;
     assert_eq!(hitstun(&owner, &target, 20), base);
     target.equipment.contact.endure = false;

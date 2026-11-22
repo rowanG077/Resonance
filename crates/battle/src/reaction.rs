@@ -268,7 +268,7 @@ fn hitstun(owner: &Actor, target: &Actor, base: u8) -> u32 {
         duration += 10;
     }
     if owner.side == Side::Party && owner.equipment.contact.technique_balance <= -100 {
-        duration += 5;
+        duration += 4;
     }
     if target.equipment.contact.endure {
         duration -= 5;
@@ -570,7 +570,7 @@ impl Battle {
         actor.reaction.armor.reset();
         actor.reaction.stagger.received = 0;
         actor.reaction.stagger.initialized = false;
-        actor.guard.reset_auto_chance(75, &mut self.random);
+        actor.guard.reset_auto_chance(&mut self.random);
         actor.guard.pressure = 0;
         actor.guard.active = false;
         actor.guard.kind = crate::GuardKind::Normal;
