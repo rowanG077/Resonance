@@ -4,11 +4,13 @@ use super::MenuAction;
 use anyhow::{Result, ensure};
 pub use resonance_battle::TechniqueTarget as TargetKind;
 use resonance_battle::{ActorId, Battle, PreparedTechnique};
+use resonance_content::{arte::document::Key as ArteKey, characters::Key as CharacterKey};
 use resonance_content::{
     menu_data::{MenuData, TechniqueUse},
     session::SessionData,
 };
 use resonance_events::party::{Member, Party, TechniqueShortcut};
+use symphonia_constants::ServiceCue;
 
 pub const VISIBLE_SHORTCUT_CHOICES: usize = 8;
 
@@ -20,7 +22,7 @@ pub enum Context<'a> {
     },
     Battle {
         battle: &'a Battle,
-        actors: &'a [(ActorId, crate::battle::party::Character)],
+        actors: &'a [(ActorId, CharacterKey)],
         connected: &'a [bool; 4],
     },
 }
@@ -29,27 +31,41 @@ impl<'a> Context<'a> {
     fn battle(self) -> bool {
         matches!(self, Self::Battle { .. })
     }
-    fn connected(self, slot: usize) -> bool {
+    fn control_slot(self, slot: usize) -> usize {
         match self {
-            Self::Field { connected, .. } => connected[slot],
-            Self::Battle {
-                battle,
-                actors,
-                connected,
-            } => connected[battle.actors()[actors[slot].0.index()].control_slot.index()],
+            Self::Field { .. } => slot,
+            Self::Battle { battle, actors, .. } => {
+                battle.actors()[actors[slot].0.index()].control_slot.index()
+            }
         }
     }
-    fn prepared(self, member: usize, catalogue: u16) -> Option<(ActorId, &'a PreparedTechnique)> {
+    fn connected(self, slot: usize) -> bool {
+        let connected = match self {
+            Self::Field { connected, .. } | Self::Battle { connected, .. } => connected,
+        };
+        connected[self.control_slot(slot)]
+    }
+    fn prepared(
+        self,
+        session: &SessionData,
+        owner: &CharacterKey,
+        arte: &ArteKey,
+    ) -> Option<(ActorId, &'a PreparedTechnique)> {
         let Self::Battle { battle, actors, .. } = self else {
             return None;
         };
-        let actor = actors
-            .iter()
-            .find(|(_, character)| character.index() == member)?
-            .0;
+        let actor = actors.iter().find(|(_, character)| character == owner)?.0;
+        let index = session
+            .catalogue::<resonance_content::arte::document::Entry>()
+            .ok()?
+            .resolve(arte)
+            .ok()?;
         Some((
             actor,
-            battle.prepared_technique(actor, resonance_battle::TechniqueId(catalogue))?,
+            battle.prepared_technique(
+                actor,
+                resonance_battle::TechniqueId(u16::try_from(index).ok()?),
+            )?,
         ))
     }
 }
@@ -96,25 +112,26 @@ pub struct Tech {
     pub capture: Option<super::input_capture::Capture>,
     pub binding_message: Option<String>,
     pub binding_error: Option<String>,
-    pub binding_technique: u16,
+    pub binding_technique: Option<ArteKey>,
+    pub binding_member: Option<CharacterKey>,
     pub pending_binding: Option<BindingReplacement>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BindingReplacement {
     pub member: usize,
-    pub technique: u16,
+    pub technique: ArteKey,
     pub chord: resonance_content::input::InputChord,
     pub previous: TechniqueShortcut,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
     Unison {
         member: usize,
-        technique: Option<u16>,
+        technique: Option<ArteKey>,
     },
     RemoveBinding {
         member: usize,
-        technique: u16,
+        technique: ArteKey,
     },
     Control {
         slot: usize,
@@ -127,24 +144,24 @@ pub enum Edit {
     },
     Enabled {
         member: usize,
-        technique: u16,
+        technique: ArteKey,
         enabled: bool,
     },
     FieldForget {
         member: usize,
-        technique: u16,
+        technique: ArteKey,
     },
     FieldCast {
         member: usize,
         target: usize,
-        technique: u16,
+        technique: ArteKey,
         at_save_point: bool,
     },
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditResult {
     pub changed: bool,
-    pub cue: Option<u16>,
+    pub cue: Option<ServiceCue>,
 }
 
 pub(crate) fn shortcut_selection(
@@ -154,11 +171,11 @@ pub(crate) fn shortcut_selection(
 ) -> Option<TechniqueShortcut> {
     let owner = party.members.get(member)?;
     if slot >= 4 {
-        return owner.assist_shortcuts.get(slot - 4).copied().flatten();
+        return owner.assist_shortcuts.get(slot - 4).cloned().flatten();
     }
-    let technique = owner.shortcuts[slot];
-    (technique != 0).then_some(TechniqueShortcut {
-        character: member,
+    let technique = owner.shortcuts[slot].clone()?;
+    Some(TechniqueShortcut {
+        character: owner.character.clone(),
         technique,
     })
 }
@@ -166,12 +183,17 @@ pub(crate) fn shortcut_selection(
 pub(crate) fn shortcut_choice(
     choices: &[u16],
     selected: Option<TechniqueShortcut>,
+    data: &MenuData,
 ) -> Option<(usize, usize)> {
     if choices.is_empty() {
         return None;
     }
     let row = selected
-        .and_then(|selected| choices.iter().position(|&id| id == selected.technique))
+        .and_then(|selected| {
+            choices
+                .iter()
+                .position(|&id| data.arte_ui_key(id) == Some(&selected.technique))
+        })
         .unwrap_or(0);
     Some((row, row.saturating_sub(VISIBLE_SHORTCUT_CHOICES - 1)))
 }
@@ -229,7 +251,7 @@ impl Edit {
                 }
             }
             Self::FieldForget { member, technique } => party
-                .forget_technique(data, member, technique)
+                .forget_technique(data, member, &technique)
                 .map_err(anyhow::Error::msg)?,
             Self::FieldCast {
                 member,
@@ -238,29 +260,29 @@ impl Edit {
                 at_save_point,
             } => {
                 let cue = party
-                    .cast_technique(data, member, target, technique, at_save_point)
+                    .cast_technique(data, member, target, &technique, at_save_point)
                     .map_err(anyhow::Error::msg)?;
                 return Ok(EditResult {
                     changed: cue.is_some(),
-                    cue: Some(cue.map_or(4, |v| v as u16)),
+                    cue: Some(cue.unwrap_or(ServiceCue::Error)),
                 });
             }
         };
         Ok(EditResult { changed, cue: None })
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exit {
     pub character: usize,
     pub member: usize,
-    pub technique: Option<u16>,
+    pub technique: Option<ArteKey>,
     /// Formation slot selected by the party target panel.
     pub target: usize,
     pub target_kind: Option<TargetKind>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Visit {
-    pub cue: Option<u16>,
+    pub cue: Option<ServiceCue>,
     pub changed: bool,
     pub exit: Option<Exit>,
 }
@@ -280,25 +302,30 @@ pub struct Page<'a> {
     pub context: Context<'a>,
 }
 impl<'a> Page<'a> {
+    fn owner(self, slot: usize) -> &'a CharacterKey {
+        match self.context {
+            Context::Field { .. } => &self.party.formation[slot],
+            Context::Battle { actors, .. } => &actors[slot].1,
+        }
+    }
+
     pub fn target_stats(
         self,
-        field: super::stats::Projection,
+        field: super::stats::Projection<'_>,
     ) -> Result<resonance_events::party::Stats> {
-        let index = usize::from(self.party.formation[self.state.target] - 1);
+        let index = self
+            .party
+            .member_index(self.owner(self.state.target))
+            .map_err(anyhow::Error::msg)?;
         let member = &self.party.members[index];
         match self.context {
-            Context::Field { .. } => Ok(field.member(self.data, member, index)),
+            Context::Field { .. } => Ok(field.member(self.data, member)),
             Context::Battle { battle, actors, .. } => {
-                let actor = actors
-                    .iter()
-                    .find(|(_, character)| character.index() == index)
-                    .ok_or_else(|| anyhow::anyhow!("Tech target has no live actor"))?
-                    .0;
-                Ok(super::stats::live_member(
+                let actor = actors[self.state.target].0;
+                Ok(super::stats::equipped_stats(
                     self.data,
                     member,
-                    index,
-                    &battle.actors()[actor.index()],
+                    &battle.actors()[actor.index()].equipment,
                 ))
             }
         }
@@ -323,7 +350,9 @@ impl<'a> Page<'a> {
         }
     }
     pub fn member_index(self) -> usize {
-        usize::from(self.party.formation[self.state.character] - 1)
+        self.party
+            .member_index(self.owner(self.state.character))
+            .expect("selected Tech member")
     }
     pub fn member(self) -> &'a Member {
         &self.party.members[self.member_index()]
@@ -334,20 +363,24 @@ impl<'a> Page<'a> {
     pub fn tech_member_index(self) -> usize {
         let assisted = matches!(self.state.focus, Focus::AssistCharacter | Focus::AssistList)
             || self.state.focus == Focus::Target && self.state.return_to == Focus::AssistList;
-        usize::from(
-            self.party.formation[if assisted {
+        self.party
+            .member_index(self.owner(if assisted {
                 self.state.assist
             } else {
                 self.state.character
-            }] - 1,
-        )
+            }))
+            .expect("selected Tech member")
     }
-    pub fn tech_auto(self) -> bool {
+    pub fn control_mode(self) -> u8 {
         self.party
             .settings
             .battle_controls
-            .get(self.state.character)
-            .is_none_or(|&v| v == 2)
+            .get(self.context.control_slot(self.state.character))
+            .copied()
+            .unwrap_or(2)
+    }
+    pub fn tech_auto(self) -> bool {
+        self.control_mode() == 2
     }
     pub fn tech_unison_available(self) -> bool {
         self.state.character < 4
@@ -360,32 +393,28 @@ impl<'a> Page<'a> {
     pub fn technique_list(self) -> Vec<u16> {
         let index = self.tech_member_index();
         let member = &self.party.members[index];
-        self.session.characters[index]
+        self.session.characters[&member.character]
             .allowed_techniques
             .iter()
-            .copied()
-            .filter(|&id| {
-                member.techniques.contains(&id)
-                    || self
-                        .data
-                        .techniques
-                        .get(usize::from(id))
-                        .is_some_and(|tech| {
-                            tech.level <= u16::from(member.level)
-                                && match tech.route {
-                                    0 => true,
-                                    1 => {
-                                        self.party.settings.preferences.learn_both_arte_paths
-                                            || member.technique_balance <= 0
-                                    }
-                                    2 => {
-                                        self.party.settings.preferences.learn_both_arte_paths
-                                            || member.technique_balance > 0
-                                    }
-                                    _ => false,
+            .filter(|id| {
+                member.techniques.contains(*id)
+                    || self.data.techniques.get(*id).is_some_and(|tech| {
+                        tech.level <= u16::from(member.level)
+                            && match tech.route {
+                                0 => true,
+                                1 => {
+                                    self.party.settings.preferences.learn_both_arte_paths
+                                        || member.technique_balance <= 0
                                 }
-                        })
+                                2 => {
+                                    self.party.settings.preferences.learn_both_arte_paths
+                                        || member.technique_balance > 0
+                                }
+                                _ => false,
+                            }
+                    })
             })
+            .filter_map(|key| self.data.arte_ui_handle(key).ok())
             .collect()
     }
     pub fn selected_technique(self) -> Option<TechniqueShortcut> {
@@ -400,8 +429,14 @@ impl<'a> Page<'a> {
             self.technique_list()
                 .get(self.state.row)
                 .map(|&technique| TechniqueShortcut {
-                    character: self.tech_member_index(),
-                    technique,
+                    character: self.party.members[self.tech_member_index()]
+                        .character
+                        .clone(),
+                    technique: self
+                        .data
+                        .arte_ui_key(technique)
+                        .expect("listed Tech arte")
+                        .clone(),
                 })
         }
     }
@@ -412,7 +447,7 @@ impl<'a> Page<'a> {
     pub fn tech_targets_all(self) -> bool {
         self.selected_technique().is_some_and(|s| {
             matches!(
-                self.data.techniques[usize::from(s.technique)].field_use,
+                self.data.techniques[&s.technique].field_use,
                 Some(
                     TechniqueUse::Recover { party: true, .. } | TechniqueUse::Cure { party: true }
                 )
@@ -422,25 +457,28 @@ impl<'a> Page<'a> {
     pub fn battle_party_target(self) -> bool {
         self.selected_technique().is_some_and(|selected| {
             self.context
-                .prepared(selected.character, selected.technique)
+                .prepared(self.session, &selected.character, &selected.technique)
                 .is_some_and(|(_, row)| row.capabilities.target == TargetKind::Ally)
         })
     }
     pub fn character_name(self, member: usize) -> &'a str {
         self.party.members[member]
-            .name
-            .as_deref()
-            .unwrap_or(&self.data.initial_names[member])
+            .display_name(self.data)
+            .expect("prepared character name")
     }
     pub fn technique_cost(self, member: usize, id: u16) -> Option<u32> {
         if !self.battle() {
             return Some(u32::from(self.party.members.get(member)?.technique_cost(
                 self.data,
-                id,
+                self.data.arte_ui_key(id)?,
                 self.at_save_point(),
             )));
         }
-        let (actor, prepared) = self.context.prepared(member, id)?;
+        let (actor, prepared) = self.context.prepared(
+            self.session,
+            &self.party.members[member].character,
+            self.data.arte_ui_key(id)?,
+        )?;
         let Context::Battle { battle, .. } = self.context else {
             return None;
         };
@@ -449,7 +487,14 @@ impl<'a> Page<'a> {
     pub fn ready(self, member: usize, id: u16) -> bool {
         if let Context::Battle { battle, .. } = self.context {
             self.context
-                .prepared(member, id)
+                .prepared(
+                    self.session,
+                    &self.party.members[member].character,
+                    match self.data.arte_ui_key(id) {
+                        Some(key) => key,
+                        None => return false,
+                    },
+                )
                 .is_some_and(|(actor, prepared)| {
                     battle.technique_queue_admitted(actor, prepared.action)
                 })
@@ -459,7 +504,12 @@ impl<'a> Page<'a> {
         }
     }
     pub fn available(self, member: usize, id: u16) -> bool {
-        !self.battle() || self.context.prepared(member, id).is_some()
+        !self.battle()
+            || self.data.arte_ui_key(id).is_some_and(|key| {
+                self.context
+                    .prepared(self.session, &self.party.members[member].character, key)
+                    .is_some()
+            })
     }
 }
 impl Tech {
@@ -501,14 +551,13 @@ impl Tech {
         let count = party.formation.len();
         ensure!(
             (1..=8).contains(&count)
-                && party.members.len() == 9
                 && self.character < count
                 && (!context.battle() || self.character < 4),
             "invalid Tech party selection"
         );
-        for (slot, &id) in party.formation.iter().enumerate() {
+        for (slot, id) in party.formation.iter().enumerate() {
             ensure!(
-                (1..=9).contains(&id) && !party.formation[..slot].contains(&id),
+                party.member(id).is_some() && !party.formation[..slot].contains(id),
                 "invalid Tech formation"
             );
             ensure!(
@@ -580,7 +629,7 @@ impl Tech {
             Step::Navigate(visit) => Ok(visit),
             Step::BindingDecision(yes) => Ok(self.finish_binding_replacement(party, yes)),
             Step::Edit(edit) => {
-                let result = edit.apply_field(party, data)?;
+                let result = edit.clone().apply_field(party, data)?;
                 Ok(self.finish_edit(edit, result, party, session, data, context))
             }
         }
@@ -601,7 +650,7 @@ impl Tech {
                 self.focus = Focus::List;
             }
             return Ok(Step::Navigate(self.visit(
-                dismissed.then_some(3),
+                dismissed.then_some(ServiceCue::Cancel),
                 false,
                 party,
                 session,
@@ -616,7 +665,7 @@ impl Tech {
                 Some(MenuAction::Left | MenuAction::Right | MenuAction::Up | MenuAction::Down) => {
                     self.focus = Focus::ReplaceBinding { yes: !yes };
                     return Ok(Step::Navigate(self.visit(
-                        Some(1),
+                        Some(ServiceCue::Navigate),
                         false,
                         party,
                         session,
@@ -651,20 +700,20 @@ impl Tech {
         let cue = match edit {
             Edit::RemoveBinding { .. } => {
                 self.binding_message = Some("Combo cleared.".into());
-                Some(1)
+                Some(ServiceCue::Navigate)
             }
             Edit::Control { .. } => {
                 self.first = 0;
-                Some(1)
+                Some(ServiceCue::Navigate)
             }
             Edit::Shortcut {
                 selected: Some(_), ..
             } => {
                 self.focus = Focus::Shortcuts;
-                Some(2)
+                Some(ServiceCue::Confirm)
             }
             Edit::Shortcut { selected: None, .. } | Edit::Enabled { .. } | Edit::Unison { .. } => {
-                Some(1)
+                Some(ServiceCue::Navigate)
             }
             Edit::FieldForget { .. } => {
                 self.focus = self.return_to;
@@ -674,15 +723,15 @@ impl Tech {
                     .len();
                 self.row = self.row.min(count.saturating_sub(1));
                 self.reveal(self.page(party, session, data, context).tech_columns());
-                Some(2)
+                Some(ServiceCue::Confirm)
             }
             Edit::FieldCast {
                 member, technique, ..
             } => {
                 if result.changed
-                    && !self
-                        .page(party, session, data, context)
-                        .ready(member, technique)
+                    && !data
+                        .arte_ui_handle(&technique)
+                        .is_ok_and(|id| self.page(party, session, data, context).ready(member, id))
                 {
                     self.focus = self.return_to;
                 }
@@ -701,7 +750,7 @@ impl Tech {
 
     fn visit(
         &self,
-        cue: Option<u16>,
+        cue: Option<ServiceCue>,
         changed: bool,
         party: &Party,
         session: &SessionData,
@@ -710,16 +759,18 @@ impl Tech {
     ) -> Visit {
         let exit = if let Focus::Closed { technique } = self.focus {
             let member = self.page(party, session, data, context).member_index();
+            let technique = technique.and_then(|id| data.arte_ui_key(id)).cloned();
+            let target_kind = technique.as_ref().and_then(|key| {
+                context
+                    .prepared(session, &party.members[member].character, key)
+                    .map(|(_, row)| row.capabilities.target)
+            });
             Some(Exit {
                 character: self.character,
                 member,
                 technique,
                 target: self.target,
-                target_kind: technique.and_then(|technique| {
-                    context
-                        .prepared(member, technique)
-                        .map(|(_, row)| row.capabilities.target)
-                }),
+                target_kind,
             })
         } else {
             None
@@ -733,7 +784,7 @@ impl Tech {
         session: &SessionData,
         data: &MenuData,
         context: Context<'_>,
-    ) -> Result<(Option<u16>, Option<Edit>)> {
+    ) -> Result<(Option<ServiceCue>, Option<Edit>)> {
         if self.capture.is_some() {
             return Ok((None, None));
         }
@@ -758,13 +809,13 @@ impl Tech {
             Focus::CannotForget => {
                 if matches!(action, MenuAction::Confirm | MenuAction::Cancel) {
                     self.focus = self.return_to;
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 }
             }
             Focus::Forget { yes } => {
                 if action == MenuAction::Cancel {
                     self.focus = self.return_to;
-                    cue = Some(3);
+                    cue = Some(ServiceCue::Cancel);
                 } else if action == MenuAction::Confirm {
                     if yes {
                         let selected = selected
@@ -773,55 +824,59 @@ impl Tech {
                             None,
                             Some(Edit::FieldForget {
                                 member,
-                                technique: selected.technique,
+                                technique: selected.technique.clone(),
                             }),
                         ));
                     } else {
                         self.focus = self.return_to;
                         cue = Some(
                             if self.page(party, session, data, context).tech_columns() == 2 {
-                                2
+                                ServiceCue::Confirm
                             } else {
-                                3
+                                ServiceCue::Cancel
                             },
                         );
                     }
                 } else if matches!(action, MenuAction::Left | MenuAction::Right) {
                     self.focus = Focus::Forget { yes: !yes };
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 }
             }
             Focus::Control => {
                 if action == MenuAction::Cancel {
                     self.close(None);
-                    cue = Some(3);
+                    cue = Some(ServiceCue::Cancel);
                 } else if matches!(action, MenuAction::Left | MenuAction::Right) {
-                    let value = (party.settings.battle_controls[self.character]
+                    let value = (party.settings.battle_controls
+                        [context.control_slot(self.character)]
                         + if action == MenuAction::Left { 2 } else { 1 })
                         % 3;
                     return Ok((
                         None,
                         Some(Edit::Control {
-                            slot: self.character,
+                            slot: context.control_slot(self.character),
                             value,
                         }),
                     ));
                 } else if action == MenuAction::Confirm || action == MenuAction::Down {
                     self.focus = Focus::Character;
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 }
             }
             Focus::Character => {
                 if action == MenuAction::Cancel {
                     self.close(None);
-                    cue = Some(3);
+                    cue = Some(ServiceCue::Cancel);
                 } else if action == MenuAction::Details {
                     if self.character < 4 {
-                        let value = (party.settings.battle_controls[self.character] + 1) % 3;
+                        let value = (party.settings.battle_controls
+                            [context.control_slot(self.character)]
+                            + 1)
+                            % 3;
                         return Ok((
                             None,
                             Some(Edit::Control {
-                                slot: self.character,
+                                slot: context.control_slot(self.character),
                                 value,
                             }),
                         ));
@@ -833,12 +888,12 @@ impl Tech {
                         self.slot = 0;
                         self.row = 0;
                         self.first = 0;
-                        cue = Some(1);
+                        cue = Some(ServiceCue::Navigate);
                     }
                 } else if action == MenuAction::Up {
                     if self.character < 4 {
                         self.focus = Focus::Control;
-                        cue = Some(1);
+                        cue = Some(ServiceCue::Navigate);
                     }
                 } else if action == MenuAction::Confirm || action == MenuAction::Down {
                     if page.tech_auto() {
@@ -847,13 +902,13 @@ impl Tech {
                         self.focus = Focus::Shortcuts;
                         self.slot = 0;
                     }
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 } else if action == MenuAction::Left || action == MenuAction::PreviousTab {
                     self.cycle_character(true, true, party, session, data, context);
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 } else if action == MenuAction::Right || action == MenuAction::NextTab {
                     self.cycle_character(false, true, party, session, data, context);
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 }
             }
             Focus::Shortcuts => {
@@ -866,7 +921,7 @@ impl Tech {
                     } else {
                         self.focus = Focus::Character;
                     }
-                    cue = Some(3);
+                    cue = Some(ServiceCue::Cancel);
                 } else if matches!(action, MenuAction::PreviousTab | MenuAction::NextTab) {
                     if !self.unison && party.formation.len() > 1 {
                         self.cycle_character(
@@ -877,23 +932,23 @@ impl Tech {
                             data,
                             context,
                         );
-                        cue = Some(1);
+                        cue = Some(ServiceCue::Navigate);
                     }
                 } else if action == MenuAction::Confirm {
                     if self.slot < 4 {
                         let list = self.page(party, session, data, context).technique_list();
-                        if let Some((row, first)) = shortcut_choice(&list, selected) {
+                        if let Some((row, first)) = shortcut_choice(&list, selected, data) {
                             self.focus = Focus::List;
                             self.row = row;
                             self.first = first;
-                            cue = Some(2);
+                            cue = Some(ServiceCue::Confirm);
                         } else {
-                            cue = Some(4);
+                            cue = Some(ServiceCue::Error);
                         }
                     } else {
                         self.focus = Focus::AssistCharacter;
                         self.assist = self.character;
-                        cue = Some(2);
+                        cue = Some(ServiceCue::Confirm);
                     }
                 } else if action == MenuAction::Alternate {
                     if selected.is_some() {
@@ -916,7 +971,7 @@ impl Tech {
                     } else {
                         self.slot -= 1;
                     }
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 } else if action == MenuAction::Down {
                     let count = if self.unison || self.character >= 4 {
                         4
@@ -930,20 +985,20 @@ impl Tech {
                     } else {
                         self.focus = Focus::Character;
                     }
-                    cue = Some(1);
+                    cue = Some(ServiceCue::Navigate);
                 }
             }
             Focus::AssistCharacter => {
                 if action == MenuAction::Cancel {
                     self.focus = Focus::Shortcuts;
-                    cue = Some(3);
+                    cue = Some(ServiceCue::Cancel);
                 } else if action == MenuAction::Left || action == MenuAction::PreviousTab {
                     let count = party.formation.len().min(4);
                     if party.formation.len() > 1 {
                         self.assist = (self.assist + count - 1) % count;
                         self.row = 0;
                         self.first = 0;
-                        cue = Some(1);
+                        cue = Some(ServiceCue::Navigate);
                     }
                 } else if action == MenuAction::Right || action == MenuAction::NextTab {
                     let count = party.formation.len().min(4);
@@ -951,34 +1006,38 @@ impl Tech {
                         self.assist = (self.assist + 1) % count;
                         self.row = 0;
                         self.first = 0;
-                        cue = Some(1);
+                        cue = Some(ServiceCue::Navigate);
                     }
                 } else if action == MenuAction::Confirm {
                     self.focus = Focus::AssistList;
                     self.row = 0;
                     self.first = 0;
-                    cue = Some(2);
+                    cue = Some(ServiceCue::Confirm);
                 }
             }
             Focus::Target => {
                 if action == MenuAction::Cancel {
                     self.focus = self.return_to;
-                    cue = Some(3);
+                    cue = Some(ServiceCue::Cancel);
                 } else if action == MenuAction::Confirm {
                     let selected = selected
                         .ok_or_else(|| anyhow::anyhow!("missing Tech field target selection"))?;
                     if battle {
-                        self.close(Some(selected.technique));
-                        cue = Some(2);
+                        self.close(Some(data.arte_ui_handle(&selected.technique)?));
+                        cue = Some(ServiceCue::Confirm);
                         return Ok((cue, None));
                     }
-                    let target = usize::from(party.formation[self.target] - 1);
+                    let target = party
+                        .member_index(&party.formation[self.target])
+                        .map_err(anyhow::Error::msg)?;
                     return Ok((
                         None,
                         Some(Edit::FieldCast {
-                            member: selected.character,
+                            member: party
+                                .member_index(&selected.character)
+                                .map_err(anyhow::Error::msg)?,
                             target,
-                            technique: selected.technique,
+                            technique: selected.technique.clone(),
                             at_save_point,
                         }),
                     ));
@@ -995,7 +1054,7 @@ impl Tech {
                         }
                         _ => {}
                     }
-                    cue = (old != self.target).then_some(1);
+                    cue = (old != self.target).then_some(ServiceCue::Navigate);
                 }
             }
             Focus::List | Focus::AssistList => {
@@ -1016,7 +1075,7 @@ impl Tech {
                             data,
                             context,
                         );
-                        cue = Some(1);
+                        cue = Some(ServiceCue::Navigate);
                     }
                 }
                 let (next_cue, requested_edit) =
@@ -1043,13 +1102,16 @@ impl Tech {
             self.reject_binding(error);
             return (true, false);
         }
-        let member = usize::from(party.formation[self.character] - 1);
+        let member = party
+            .member_index(self.binding_member.as_ref().expect("captured Tech owner"))
+            .expect("captured Tech member");
         if let Some(previous) = party.arte_binding_owner(&chord)
-            && (previous.character != member || previous.technique != self.binding_technique)
+            && (previous.character != party.members[member].character
+                || Some(&previous.technique) != self.binding_technique.as_ref())
         {
             self.pending_binding = Some(BindingReplacement {
                 member,
-                technique: self.binding_technique,
+                technique: self.binding_technique.clone().expect("captured Tech arte"),
                 chord,
                 previous,
             });
@@ -1057,7 +1119,11 @@ impl Tech {
             self.focus = Focus::ReplaceBinding { yes: false };
             return (true, false);
         }
-        let result = party.assign_arte_binding(member, self.binding_technique, chord);
+        let result = party.assign_arte_binding(
+            member,
+            self.binding_technique.clone().expect("captured Tech arte"),
+            chord,
+        );
         let changed = result.as_ref().copied().unwrap_or(false);
         match result {
             Ok(_) => self.binding_message = Some("Combo assigned.".into()),
@@ -1073,7 +1139,7 @@ impl Tech {
         if !yes {
             self.binding_message = None;
             return Visit {
-                cue: Some(3),
+                cue: Some(ServiceCue::Cancel),
                 changed: false,
                 exit: None,
             };
@@ -1089,7 +1155,11 @@ impl Tech {
                 )
             });
         let changed = result.as_ref().copied().unwrap_or(false);
-        let cue = if result.is_ok() { 2 } else { 4 };
+        let cue = if result.is_ok() {
+            ServiceCue::Confirm
+        } else {
+            ServiceCue::Error
+        };
         match result {
             Ok(_) => self.binding_message = Some("Combo assigned.".into()),
             Err(error) => self.reject_binding(error),
@@ -1116,7 +1186,7 @@ impl Tech {
         session: &SessionData,
         data: &MenuData,
         context: Context<'_>,
-    ) -> Result<(Option<u16>, Option<Edit>)> {
+    ) -> Result<(Option<ServiceCue>, Option<Edit>)> {
         use MenuAction::*;
         let Some(action) = input else {
             return Ok((None, None));
@@ -1140,15 +1210,18 @@ impl Tech {
                         return Ok((
                             None,
                             Some(Edit::Control {
-                                slot: self.character,
-                                value: (party.settings.battle_controls[self.character] + 1) % 3,
+                                slot: context.control_slot(self.character),
+                                value: (party.settings.battle_controls
+                                    [context.control_slot(self.character)]
+                                    + 1)
+                                    % 3,
                             }),
                         ));
                     }
                     Confirm | Down => self.focus = Focus::List,
                     _ => return Ok((None, None)),
                 }
-                Ok((Some(1), None))
+                Ok((Some(ServiceCue::Navigate), None))
             }
             Focus::Control => {
                 match action {
@@ -1156,8 +1229,9 @@ impl Tech {
                         return Ok((
                             None,
                             Some(Edit::Control {
-                                slot: self.character,
-                                value: (party.settings.battle_controls[self.character]
+                                slot: context.control_slot(self.character),
+                                value: (party.settings.battle_controls
+                                    [context.control_slot(self.character)]
                                     + if action == Left { 2 } else { 1 })
                                     % 3,
                             }),
@@ -1166,7 +1240,7 @@ impl Tech {
                     Cancel | Confirm | Down => self.focus = Focus::Character,
                     _ => return Ok((None, None)),
                 }
-                Ok((Some(1), None))
+                Ok((Some(ServiceCue::Navigate), None))
             }
             Focus::List | Focus::Shortcuts => {
                 let selected = page.selected_technique();
@@ -1191,14 +1265,19 @@ impl Tech {
                     ),
                     Confirm => {
                         let Some(selected) = selected.filter(|s| {
-                            party.members[s.character].techniques.contains(&s.technique)
+                            party
+                                .member(&s.character)
+                                .expect("selected Tech member")
+                                .techniques
+                                .contains(&s.technique)
                         }) else {
                             self.reject_binding(
                                 "Learn this arte before assigning an input.".into(),
                             );
-                            return Ok((Some(4), None));
+                            return Ok((Some(ServiceCue::Error), None));
                         };
-                        self.binding_technique = selected.technique;
+                        self.binding_technique = Some(selected.technique.clone());
+                        self.binding_member = Some(selected.character.clone());
                         self.binding_message = None;
                         self.binding_error = None;
                         self.capture = Some(super::input_capture::Capture::chord(
@@ -1213,7 +1292,7 @@ impl Tech {
                     }
                     Details => {
                         let Some(selected) = selected else {
-                            return Ok((Some(4), None));
+                            return Ok((Some(ServiceCue::Error), None));
                         };
                         if party.members[member]
                             .arte_bindings
@@ -1224,23 +1303,27 @@ impl Tech {
                                 None,
                                 Some(Edit::RemoveBinding {
                                     member,
-                                    technique: selected.technique,
+                                    technique: selected.technique.clone(),
                                 }),
                             ));
                         }
-                        return Ok((Some(4), None));
+                        return Ok((Some(ServiceCue::Error), None));
                     }
                     Alternate => {
                         let Some(selected) = selected.filter(|s| {
-                            party.members[s.character].techniques.contains(&s.technique)
+                            party
+                                .member(&s.character)
+                                .expect("selected Tech member")
+                                .techniques
+                                .contains(&s.technique)
                         }) else {
-                            return Ok((Some(4), None));
+                            return Ok((Some(ServiceCue::Error), None));
                         };
                         return Ok((
                             None,
                             Some(Edit::Enabled {
                                 member,
-                                technique: selected.technique,
+                                technique: selected.technique.clone(),
                                 enabled: party.members[member]
                                     .disabled_techniques
                                     .contains(&selected.technique),
@@ -1249,29 +1332,26 @@ impl Tech {
                     }
                     Menu => {
                         let Some(selected) = selected else {
-                            return Ok((Some(4), None));
+                            return Ok((Some(ServiceCue::Error), None));
                         };
                         if !party.members[member]
                             .techniques
                             .contains(&selected.technique)
-                            || !page.available(member, selected.technique)
-                            || !page.ready(member, selected.technique)
+                            || !page.available(member, data.arte_ui_handle(&selected.technique)?)
+                            || !page.ready(member, data.arte_ui_handle(&selected.technique)?)
                         {
-                            return Ok((Some(4), None));
+                            return Ok((Some(ServiceCue::Error), None));
                         }
                         if context.battle() {
                             if page.battle_party_target() {
                                 self.begin_target(party, session, data, context);
                             } else {
-                                self.close(Some(selected.technique));
+                                self.close(Some(data.arte_ui_handle(&selected.technique)?));
                             }
-                        } else if data.techniques[usize::from(selected.technique)]
-                            .field_use
-                            .is_some()
-                        {
+                        } else if data.techniques[&selected.technique].field_use.is_some() {
                             self.begin_target(party, session, data, context);
                         } else {
-                            return Ok((Some(4), None));
+                            return Ok((Some(ServiceCue::Error), None));
                         }
                     }
                     PreviousPosition if !context.battle() => {
@@ -1285,7 +1365,7 @@ impl Tech {
                         return Ok((self.navigate_list(action, 1, count), None));
                     }
                 }
-                Ok((Some(2), None))
+                Ok((Some(ServiceCue::Confirm), None))
             }
             // Reuse execution targets and forgetting confirmation from the shared page.
             Focus::Target | Focus::Forget { .. } | Focus::CannotForget => {
@@ -1297,7 +1377,7 @@ impl Tech {
             Focus::Closed { .. } => Ok((None, None)),
             _ => {
                 self.focus = Focus::List;
-                Ok((Some(1), None))
+                Ok((Some(ServiceCue::Navigate), None))
             }
         }
     }
@@ -1310,27 +1390,29 @@ impl Tech {
         session: &SessionData,
         data: &MenuData,
         context: Context<'_>,
-    ) -> Result<Option<u16>> {
+    ) -> Result<Option<ServiceCue>> {
         let page = self.page(party, session, data, context);
         let selected = page
             .selected_technique()
             .ok_or_else(|| anyhow::anyhow!("missing Tech forget row"))?;
-        if !party.members[selected.character]
+        if !party
+            .member(&selected.character)
+            .expect("selected Tech member")
             .techniques
             .contains(&selected.technique)
         {
-            return Ok(Some(4));
+            return Ok(Some(ServiceCue::Error));
         }
         self.return_to = self.focus;
-        self.focus = if data.techniques[usize::from(selected.technique)].alternatives[0] == 0 {
+        self.focus = if data.techniques[&selected.technique].alternatives.is_empty() {
             Focus::CannotForget
         } else {
             Focus::Forget { yes: false }
         };
         Ok(Some(if self.focus == Focus::CannotForget {
-            4
+            ServiceCue::Error
         } else {
-            2
+            ServiceCue::Confirm
         }))
     }
     fn list_pass(
@@ -1340,7 +1422,7 @@ impl Tech {
         session: &SessionData,
         data: &MenuData,
         context: Context<'_>,
-    ) -> Result<(Option<u16>, Option<Edit>)> {
+    ) -> Result<(Option<ServiceCue>, Option<Edit>)> {
         let page = self.page(party, session, data, context);
         let member = page.member_index();
         let battle = page.battle();
@@ -1355,26 +1437,29 @@ impl Tech {
             } else {
                 self.focus = Focus::Shortcuts;
             }
-            return Ok((Some(3), None));
+            return Ok((Some(ServiceCue::Cancel), None));
         }
         let selected = page.selected_technique();
         if action == MenuAction::Confirm {
             let Some(selected) = selected else {
-                return Ok((Some(4), None));
+                return Ok((Some(ServiceCue::Error), None));
             };
-            if !party.members[selected.character]
+            if !party
+                .member(&selected.character)
+                .expect("selected Tech member")
                 .techniques
                 .contains(&selected.technique)
-                || !page.available(selected.character, selected.technique)
+                || !page.available(
+                    party
+                        .member_index(&selected.character)
+                        .map_err(anyhow::Error::msg)?,
+                    data.arte_ui_handle(&selected.technique)?,
+                )
             {
-                return Ok((Some(4), None));
+                return Ok((Some(ServiceCue::Error), None));
             }
             ensure!(
-                selected.technique != 0
-                    && data
-                        .techniques
-                        .get(usize::from(selected.technique))
-                        .is_some(),
+                data.techniques.get(&selected.technique).is_some(),
                 "selected Tech technique description is missing"
             );
             if assist || !two {
@@ -1388,29 +1473,42 @@ impl Tech {
                 ));
             }
             if !battle
-                && ((party.members[selected.character].knocked_out()
-                    || party.members[selected.character].ailments.petrified
-                    || party.members[selected.character].ailments.curse)
-                    || !page.ready(selected.character, selected.technique))
+                && ((party
+                    .member(&selected.character)
+                    .expect("selected Tech member")
+                    .knocked_out()
+                    || party
+                        .member(&selected.character)
+                        .expect("selected Tech member")
+                        .ailments
+                        .petrified
+                    || party
+                        .member(&selected.character)
+                        .expect("selected Tech member")
+                        .ailments
+                        .curse)
+                    || !page.ready(
+                        party
+                            .member_index(&selected.character)
+                            .map_err(anyhow::Error::msg)?,
+                        data.arte_ui_handle(&selected.technique)?,
+                    ))
             {
-                return Ok((Some(4), None));
+                return Ok((Some(ServiceCue::Error), None));
             }
             if battle {
                 if page.battle_party_target() {
                     self.begin_target(party, session, data, context);
                 } else {
-                    self.close(Some(selected.technique));
+                    self.close(Some(data.arte_ui_handle(&selected.technique)?));
                 }
             } else {
-                if data.techniques[usize::from(selected.technique)]
-                    .field_use
-                    .is_none()
-                {
-                    return Ok((Some(4), None));
+                if data.techniques[&selected.technique].field_use.is_none() {
+                    return Ok((Some(ServiceCue::Error), None));
                 }
                 self.begin_target(party, session, data, context);
             }
-            return Ok((Some(2), None));
+            return Ok((Some(ServiceCue::Confirm), None));
         }
         if action == MenuAction::Menu {
             if two {
@@ -1418,23 +1516,34 @@ impl Tech {
                     return Ok((None, None));
                 }
                 let Some(selected) = selected else {
-                    return Ok((Some(4), None));
+                    return Ok((Some(ServiceCue::Error), None));
                 };
-                if !party.members[selected.character]
+                if !party
+                    .member(&selected.character)
+                    .expect("selected Tech member")
                     .techniques
                     .contains(&selected.technique)
-                    || !page.available(selected.character, selected.technique)
+                    || !page.available(
+                        party
+                            .member_index(&selected.character)
+                            .map_err(anyhow::Error::msg)?,
+                        data.arte_ui_handle(&selected.technique)?,
+                    )
                 {
-                    return Ok((Some(4), None));
+                    return Ok((Some(ServiceCue::Error), None));
                 }
-                let enabled = party.members[selected.character]
+                let enabled = party
+                    .member(&selected.character)
+                    .expect("selected Tech member")
                     .disabled_techniques
                     .contains(&selected.technique);
                 return Ok((
                     None,
                     Some(Edit::Enabled {
-                        member: selected.character,
-                        technique: selected.technique,
+                        member: party
+                            .member_index(&selected.character)
+                            .map_err(anyhow::Error::msg)?,
+                        technique: selected.technique.clone(),
                         enabled,
                     }),
                 ));
@@ -1443,23 +1552,39 @@ impl Tech {
                 return Ok((None, None));
             }
             let Some(selected) = selected else {
-                return Ok((Some(4), None));
+                return Ok((Some(ServiceCue::Error), None));
             };
-            if !party.members[selected.character]
+            if !party
+                .member(&selected.character)
+                .expect("selected Tech member")
                 .techniques
                 .contains(&selected.technique)
-                || (party.members[selected.character].knocked_out()
-                    || party.members[selected.character].ailments.petrified
-                    || party.members[selected.character].ailments.curse)
-                || !page.ready(selected.character, selected.technique)
-                || data.techniques[usize::from(selected.technique)]
-                    .field_use
-                    .is_none()
+                || (party
+                    .member(&selected.character)
+                    .expect("selected Tech member")
+                    .knocked_out()
+                    || party
+                        .member(&selected.character)
+                        .expect("selected Tech member")
+                        .ailments
+                        .petrified
+                    || party
+                        .member(&selected.character)
+                        .expect("selected Tech member")
+                        .ailments
+                        .curse)
+                || !page.ready(
+                    party
+                        .member_index(&selected.character)
+                        .map_err(anyhow::Error::msg)?,
+                    data.arte_ui_handle(&selected.technique)?,
+                )
+                || data.techniques[&selected.technique].field_use.is_none()
             {
-                return Ok((Some(4), None));
+                return Ok((Some(ServiceCue::Error), None));
             }
             self.begin_target(party, session, data, context);
-            return Ok((Some(2), None));
+            return Ok((Some(ServiceCue::Confirm), None));
         }
         if !two && action == MenuAction::Alternate {
             return Ok((
@@ -1500,7 +1625,12 @@ impl Tech {
             .min(self.row / columns * columns)
             .max(self.row.saturating_sub(visible - 1).div_ceil(columns) * columns);
     }
-    fn navigate_list(&mut self, action: MenuAction, columns: usize, count: usize) -> Option<u16> {
+    fn navigate_list(
+        &mut self,
+        action: MenuAction,
+        columns: usize,
+        count: usize,
+    ) -> Option<ServiceCue> {
         if count == 0 {
             return None;
         }
@@ -1513,7 +1643,7 @@ impl Tech {
                 if self.focus == Focus::List {
                     self.focus = Focus::Character;
                 }
-                return Some(1);
+                return Some(ServiceCue::Navigate);
             }
             MenuAction::Left => self.row = self.row.saturating_sub(1),
             MenuAction::Right if old + 1 < count => self.row += 1,
@@ -1524,9 +1654,9 @@ impl Tech {
         self.reveal(columns);
         (old != self.row).then_some(
             if matches!(action, MenuAction::PageUp | MenuAction::PageDown) {
-                38
+                ServiceCue::Page
             } else {
-                1
+                ServiceCue::Navigate
             },
         )
     }
@@ -1596,7 +1726,7 @@ impl super::Menu {
             }
         }
     }
-    pub(super) fn step_techniques(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_techniques(&mut self, input: Input) -> Option<ServiceCue> {
         let resources = self.resources.as_ref()?;
         let visit = self.tech.step(
             input,
@@ -1615,11 +1745,11 @@ impl super::Menu {
                 if visit.exit.is_some() {
                     self.return_to_main();
                 }
-                visit.cue.map(|v| v as i16)
+                visit.cue
             }
             Err(error) => {
                 self.notice = Some(error.to_string());
-                Some(4)
+                Some(ServiceCue::Error)
             }
         }
     }
@@ -1639,27 +1769,30 @@ mod tests {
             };
             for _ in 0..2 {
                 let before = state.row;
-                assert_eq!(state.navigate_list(MenuAction::Down, columns, 20), Some(1));
+                assert_eq!(
+                    state.navigate_list(MenuAction::Down, columns, 20),
+                    Some(symphonia_constants::ServiceCue::Navigate)
+                );
                 assert_eq!(state.row, before + columns);
                 assert!((state.first..state.first + visible).contains(&state.row));
             }
             assert_eq!(
                 state.navigate_list(MenuAction::PageDown, columns, 20),
-                Some(38)
+                Some(symphonia_constants::ServiceCue::Page)
             );
             assert_eq!(state.row, if columns == 1 { 17 } else { 19 });
             assert!((state.first..state.first + visible).contains(&state.row));
             if columns == 1 {
                 assert_eq!(
                     state.navigate_list(MenuAction::PageDown, columns, 20),
-                    Some(38)
+                    Some(symphonia_constants::ServiceCue::Page)
                 );
                 assert_eq!(state.row, 19);
             }
             assert_eq!(state.navigate_list(MenuAction::PageDown, columns, 20), None);
             assert_eq!(
                 state.navigate_list(MenuAction::PageUp, columns, 20),
-                Some(38)
+                Some(symphonia_constants::ServiceCue::Page)
             );
             assert_eq!(state.row, 19 - visible);
             assert!((state.first..state.first + visible).contains(&state.row));

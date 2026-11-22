@@ -15,12 +15,12 @@ use resonance_game::menu::{
 fn selecting_unison_changes_only_the_independent_loadout() {
     let (session, data, mut party) = menu_fixture::fixture();
     let mut state = Unison::opening(0, &party).unwrap();
-    party.members[0].shortcuts = [1, 2, 3, 4];
+    party.members[0].shortcuts = [1, 2, 3, 4].map(|id| Some(menu_fixture::arte(id)));
     party.members[0].arte_bindings = vec![ArteBinding {
-        technique: 1,
+        technique: menu_fixture::arte(1),
         chord: InputChord(vec![PhysicalInput::Key("F11".into())]),
     }];
-    let shortcuts = party.members[0].shortcuts;
+    let shortcuts = party.members[0].shortcuts.clone();
     let bindings = party.members[0].arte_bindings.clone();
     let map = party.settings.preferences.keymap.clone();
     state
@@ -36,7 +36,7 @@ fn selecting_unison_changes_only_the_independent_loadout() {
             .unwrap()
             .changed
     );
-    assert_eq!(party.members[0].unison_arte, Some(chosen.technique));
+    assert_eq!(party.members[0].unison_arte, Some(chosen.technique.clone()));
     assert_eq!(party.members[0].shortcuts, shortcuts);
     assert_eq!(party.members[0].arte_bindings, bindings);
     assert_eq!(party.settings.preferences.keymap, map);
@@ -44,15 +44,15 @@ fn selecting_unison_changes_only_the_independent_loadout() {
         StandardAction::Confirm,
         PhysicalInput::Axis(AxisDirection::RightDown),
     );
-    party.members[0].shortcuts = [0; 4];
+    party.members[0].shortcuts = Default::default();
     party.members[0].arte_bindings.clear();
     assert_eq!(
         state.page(&party, &session, &data).selection(),
-        Some(chosen)
+        Some(chosen.clone())
     );
     let saved: resonance_events::party::Party =
         serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
-    assert_eq!(saved.members[0].unison_arte, Some(chosen.technique));
+    assert_eq!(saved.members[0].unison_arte, Some(chosen.technique.clone()));
     assert!(
         state
             .step(Some(A::Alternate), &mut party, &session, &data)
@@ -65,24 +65,24 @@ fn selecting_unison_changes_only_the_independent_loadout() {
 #[test]
 fn choices_are_learned_unison_eligible_artes_in_catalogue_order() {
     let (session, mut data, mut party) = menu_fixture::fixture();
-    let allowed = &session.characters[0].allowed_techniques;
-    data.techniques[usize::from(allowed[1])].unison_usable = false;
+    let allowed = &session.characters[&party.members[0].character].allowed_techniques;
+    data.techniques.get_mut(&allowed[1]).unwrap().unison_usable = false;
     party.members[0].techniques.remove(&allowed[2]);
     let state = Unison::opening(0, &party).unwrap();
     let expected: Vec<_> = allowed
         .iter()
-        .copied()
-        .filter(|id| *id != allowed[1] && *id != allowed[2])
+        .filter(|id| **id != allowed[1] && **id != allowed[2])
+        .map(|id| data.arte_ui_handle(id).unwrap())
         .collect();
     assert_eq!(state.page(&party, &session, &data).techniques(), expected);
     assert!(
         party
-            .assign_unison_arte(&data, 0, Some(allowed[1]))
+            .assign_unison_arte(&data, 0, Some(allowed[1].clone()))
             .is_err()
     );
     assert!(
         party
-            .assign_unison_arte(&data, 0, Some(allowed[2]))
+            .assign_unison_arte(&data, 0, Some(allowed[2].clone()))
             .is_err()
     );
     assert_eq!(party.members[0].unison_arte, None);
@@ -156,7 +156,7 @@ fn empty_choices_and_cancellation_do_not_read_missing_arte_text() {
             .step(Some(A::Confirm), &mut party, &session, &data)
             .unwrap()
             .cue,
-        Some(4)
+        Some(symphonia_constants::ServiceCue::Error)
     );
     for focus in [Focus::Loadout, Focus::List] {
         state.focus = focus;
