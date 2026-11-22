@@ -1,4 +1,5 @@
 use super::*;
+use symphonia_constants::ServiceCue;
 
 pub const VISIBLE_CHOICES: usize = 4;
 const PREVIEW_STEP: u8 = 32;
@@ -18,12 +19,12 @@ pub enum Focus {
     Compounds,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub enum Description {
     #[default]
     None,
     Gem(u8),
-    Skill(u8),
+    Skill(resonance_content::ex_skills::Key),
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -102,38 +103,40 @@ impl Menu {
             resources.data.ex_skills.gem_items[..4]
                 .iter()
                 .any(|id| party.items.contains_key(id))
-                || party
-                    .formation
-                    .iter()
-                    .any(|&id| party.members[usize::from(id - 1)].ex_gems != [0; 4])
+                || party.formation.iter().any(|key| {
+                    party
+                        .member(key)
+                        .is_some_and(|member| member.ex_gems != [0; 4])
+                })
         })
     }
 
     pub fn ex_gems(&self) -> Vec<u8> {
+        let ex = &self.resources.as_ref().unwrap().data.ex_skills;
+        if !ex.characters.contains_key(&self.member().character) {
+            return Vec::new();
+        }
         let party = self.party();
-        self.resources
-            .as_ref()
-            .unwrap()
-            .data
-            .ex_skills
-            .gem_items
+        ex.gem_items
             .iter()
             .enumerate()
             .filter_map(|(i, id)| party.items.contains_key(id).then_some(i as u8 + 1))
             .collect()
     }
 
-    pub fn ex_choices(&self) -> Vec<u8> {
+    pub fn ex_choices(&self) -> Vec<resonance_content::ex_skills::Key> {
+        let ex = &self.resources.as_ref().unwrap().data.ex_skills;
+        let Some(owner) = ex.characters.get(&self.member().character) else {
+            return Vec::new();
+        };
         let level = if matches!(self.ex_skills.focus, Focus::GemList | Focus::Confirm { .. }) {
             self.ex_gems().get(self.ex_skills.gem).copied().unwrap_or(0)
         } else {
             self.member().ex_gems[self.ex_skills.slot]
         };
-        let choices =
-            &self.resources.as_ref().unwrap().data.ex_skills.characters[self.member_index()].levels;
         match level {
-            1..=4 => choices[usize::from(level - 1)].to_vec(),
-            5 => choices.iter().flatten().copied().collect(),
+            1..=4 => owner.levels[usize::from(level - 1)].to_vec(),
+            5 => owner.levels.iter().flatten().cloned().collect(),
             _ => Vec::new(),
         }
     }
@@ -142,30 +145,25 @@ impl Menu {
     pub fn ex_preview(&self) -> resonance_events::party::Member {
         let mut member = self.member().clone();
         if self.ex_skills.focus == Focus::SkillList {
-            member.ex_skills[self.ex_skills.slot] = self.ex_choices()[self.ex_skills.skill];
+            member.ex_skills[self.ex_skills.slot] =
+                Some(self.ex_choices()[self.ex_skills.skill].clone());
         }
         member
     }
 
     /// Equipped, learned compounds available for navigation.
-    pub fn ex_compounds(&self) -> Vec<u8> {
-        self.member().active_compound_ex(
-            &self.resources.as_ref().unwrap().data.ex_skills,
-            self.member_index(),
-        )
+    pub fn ex_compounds(&self) -> Vec<resonance_content::ex_skills::Key> {
+        self.member()
+            .active_compound_ex(&self.resources.as_ref().unwrap().data.ex_skills)
     }
 
     pub fn ex_description(&self) -> Description {
         let state = &self.ex_skills;
         let skill = match state.focus {
-            Focus::Skills => self.member().ex_skills[state.slot],
-            Focus::SkillList => self.ex_choices()[state.skill],
-            Focus::Compounds => {
-                self.resources.as_ref().unwrap().data.ex_skills.characters[self.member_index()]
-                    .compounds[usize::from(self.ex_compounds()[state.compound])]
-                .skill
-            }
-            _ => 0,
+            Focus::Skills => self.member().ex_skills[state.slot].clone(),
+            Focus::SkillList => self.ex_choices().get(state.skill).cloned(),
+            Focus::Compounds => self.ex_compounds().get(state.compound).cloned(),
+            _ => None,
         };
         let gem = match state.focus {
             Focus::GemList | Focus::Confirm { .. } => self.ex_gems()[state.gem],
@@ -173,9 +171,9 @@ impl Menu {
             _ => 0,
         };
         match (skill, gem) {
-            (0, 0) => Description::None,
-            (0, gem) => Description::Gem(gem),
-            (skill, _) => Description::Skill(skill),
+            (None, 0) => Description::None,
+            (None, gem) => Description::Gem(gem),
+            (Some(skill), _) => Description::Skill(skill),
         }
     }
 
@@ -194,7 +192,7 @@ impl Menu {
         );
     }
 
-    pub(super) fn step_ex_skills(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_ex_skills(&mut self, input: Input) -> Option<ServiceCue> {
         let state = &mut self.ex_skills;
         if let Some(focus) = state.preview_closing {
             state.preview_opacity = state.preview_opacity.saturating_sub(PREVIEW_STEP);
@@ -225,7 +223,7 @@ impl Menu {
         cue
     }
 
-    fn ex_input(&mut self, input: Input) -> Option<i16> {
+    fn ex_input(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [left, right, up, down, page_up, page_down] =
             [Left, Right, Up, Down, PageUp, PageDown].map(|action| input == Some(action));
@@ -248,7 +246,11 @@ impl Menu {
                 Focus::Compounds => Focus::Skills,
                 Focus::Confirm { .. } => Focus::GemList,
             };
-            return Some(if focus == Focus::Compounds { 1 } else { 3 });
+            return Some(if focus == Focus::Compounds {
+                ServiceCue::Navigate
+            } else {
+                ServiceCue::Cancel
+            });
         }
         if matches!(focus, Focus::Character | Focus::Gems | Focus::Skills)
             && (input == Some(PreviousTab)
@@ -267,14 +269,14 @@ impl Menu {
                 self.ex_skills.focus = Focus::Gems;
             }
             self.ex_skills.first = 0;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         match focus {
             Focus::Character => {
                 if input == Some(Confirm) || down {
                     self.ex_skills.focus = Focus::Gems;
                     self.ex_skills.slot = 0;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::Gems | Focus::Skills => {
@@ -303,40 +305,40 @@ impl Menu {
                         self.ex_skills.focus = Focus::Character;
                     }
                     self.ex_skills.first = 0;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if focus == Focus::Gems && right {
                     if self.member().ex_gems[self.ex_skills.slot] == 0 {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.ex_skills.focus = Focus::Skills;
                     self.ex_skills.first = 0;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if focus == Focus::Skills && left {
                     self.ex_skills.focus = Focus::Gems;
                     self.ex_skills.first = 0;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if focus == Focus::Skills && right && !self.ex_compounds().is_empty() {
                     self.ex_skills.focus = Focus::Compounds;
                     self.ex_skills.compound = 0;
                     self.ex_skills.first = 0;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     if focus == Focus::Gems {
                         if self.ex_gems().is_empty() {
-                            return Some(4);
+                            return Some(ServiceCue::Error);
                         }
                         self.ex_skills.gem = 0;
                         self.ex_skills.focus = Focus::GemList;
                     } else {
-                        let equipped = self.member().ex_skills[self.ex_skills.slot];
+                        let equipped = self.member().ex_skills[self.ex_skills.slot].as_ref();
                         self.ex_skills.skill = self
                             .ex_choices()
                             .iter()
-                            .position(|&s| s == equipped)
+                            .position(|s| Some(s) == equipped)
                             .unwrap_or(0);
                         self.ex_skills.focus = Focus::SkillList;
                     }
@@ -347,7 +349,7 @@ impl Menu {
                     };
                     self.ex_skills.scroll = 0;
                     self.ex_skills.preview_opacity = 0;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::GemList | Focus::SkillList => {
@@ -360,14 +362,14 @@ impl Menu {
                     if focus == Focus::GemList {
                         let current = self.member().ex_gems[self.ex_skills.slot];
                         if current == self.ex_gems()[self.ex_skills.gem] {
-                            return Some(4);
+                            return Some(ServiceCue::Error);
                         }
                         self.ex_skills.focus = Focus::Confirm {
                             yes: true,
                             replacing: current != 0,
                         };
                     } else {
-                        let skill = self.ex_choices()[self.ex_skills.skill];
+                        let skill = self.ex_choices()[self.ex_skills.skill].clone();
                         let member = self.member_index();
                         let session = &self.resources.as_ref().unwrap().session;
                         let result = self
@@ -376,15 +378,15 @@ impl Menu {
                             .unwrap()
                             .progress_mut()
                             .party
-                            .set_ex_skill(session, member, self.ex_skills.slot, skill)
+                            .set_ex_skill(session, member, self.ex_skills.slot, &skill)
                             .expect("validated EX skill selection");
                         if !result {
-                            return Some(4);
+                            return Some(ServiceCue::Error);
                         }
                         self.party_changed = true;
                         self.ex_skills.preview_closing = Some(Focus::Skills);
                     }
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 let row = if focus == Focus::GemList {
                     &mut self.ex_skills.gem
@@ -419,7 +421,11 @@ impl Menu {
                         (self.ex_skills.first as isize - before.1 as isize).signum() as i8;
                 }
                 if before != (*row, self.ex_skills.first) {
-                    return Some(if page_up || page_down { 38 } else { 1 });
+                    return Some(if page_up || page_down {
+                        ServiceCue::Page
+                    } else {
+                        ServiceCue::Navigate
+                    });
                 }
             }
             Focus::Confirm { yes, replacing } => {
@@ -428,12 +434,12 @@ impl Menu {
                         yes: !yes,
                         replacing,
                     };
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     if !yes {
                         self.ex_skills.focus = Focus::GemList;
-                        return Some(3);
+                        return Some(ServiceCue::Cancel);
                     }
                     let member = self.member_index();
                     let level = self.ex_gems()[self.ex_skills.gem];
@@ -454,13 +460,13 @@ impl Menu {
                     self.ex_skills.scroll = 0;
                     self.ex_skills.preview_opacity = 0;
                     self.ex_skills.preview_previous_opacity = 255;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::Compounds => {
                 if left {
                     self.ex_skills.focus = Focus::Skills;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 let previous = self.ex_skills.compound;
                 if up {
@@ -470,7 +476,7 @@ impl Menu {
                     self.ex_skills.compound = (previous + 1).min(self.ex_compounds().len() - 1);
                 }
                 if previous != self.ex_skills.compound {
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
             }
         }

@@ -1,154 +1,178 @@
 mod common;
 use anyhow::Result;
 use common::gameplay;
-use resonance_content::{
-    ex_skills::Document,
-    library::{Library, Mod},
-    session::SessionData,
-};
+use resonance_content::session::SessionData;
 use resonance_events::party::Party;
 
 #[test]
 #[ignore = "requires current EX library; metadata-only mods"]
 fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> Result<()> {
-    use resonance_content::{characters::Gem, foraging::Area, overworld::PartyCharacter};
-    let root = common::asset_root();
-    let retained = gameplay(&Library::open(&root, &[])?, true)?;
+    use resonance_content::{characters::Gem, resources::Key};
+    let retained = gameplay(&common::library(), true)?;
     let original = SessionData::load(&retained)?;
-    let mut document: Document = retained.json(resonance_content::ex_skills::PATH)?;
-    document.skills.get_mut("strong").unwrap().stat_bonuses[0].percent = 10;
-    document.skills.get_mut("strong").unwrap().text["name"] = "Mighty".into();
-    let shared = document
-        .skills
-        .get_mut("ex-attack")
-        .unwrap()
+    let strong_key = Key::<resonance_content::ex_skills::Skill>::new("ex-skills/strong")?;
+    let dodge = Key::<resonance_content::ex_skills::Skill>::new("ex-skills/dodge")?;
+    let compound = Key::<resonance_content::ex_skills::Skill>::new("ex-skills/ex-attack")?;
+    let lloyd = common::original::<resonance_content::characters::Entry>(1);
+    let sheena = common::original::<resonance_content::characters::Entry>(5);
+    let regal = common::original::<resonance_content::characters::Entry>(8);
+    let presea = common::original::<resonance_content::characters::Entry>(7);
+    let lemon = Key::<resonance_content::items::Entry>::new("items/lemon")?;
+    let mut strong = retained
+        .catalogue::<resonance_content::ex_skills::Skill>()?
+        .get(&strong_key)?
+        .clone();
+    strong.stat_bonuses[0].percent = 10;
+    strong.text["name"] = "Mighty".into();
+    let mut skill = retained
+        .catalogue::<resonance_content::ex_skills::Skill>()?
+        .get(&compound)?
+        .clone();
+    let shared = skill
         .combinations
         .iter_mut()
-        .find(|c| c.characters.contains(&PartyCharacter::Lloyd))
+        .find(|c| c.characters.contains(&lloyd))
         .unwrap();
     assert_eq!(
         shared.characters,
-        [
-            PartyCharacter::Lloyd,
-            PartyCharacter::Sheena,
-            PartyCharacter::Regal
-        ]
+        [lloyd.clone(), sheena.clone(), regal.clone()].into()
     );
-    shared.requires = vec!["strong".into(), "dodge".into()];
-    let mut characters: resonance_content::characters::Document =
-        retained.json(resonance_content::characters::PATH)?;
-    let initial = characters
-        .characters
-        .get_mut("lloyd")
-        .unwrap()
-        .initial
-        .as_mut()
-        .unwrap();
+    shared.requires = vec![strong_key.clone(), dodge.clone()];
+    let mut character = retained
+        .catalogue::<resonance_content::characters::Entry>()?
+        .get(&lloyd)?
+        .clone();
+    let initial = character.initial.as_mut().unwrap();
     initial.ex_gems = [
         (
             1,
             Gem {
                 level: 5,
-                skill: Some("strong".into()),
+                skill: Some(strong_key.clone()),
             },
         ),
         (
             2,
             Gem {
                 level: 5,
-                skill: Some("dodge".into()),
+                skill: Some(dodge.clone()),
             },
         ),
     ]
     .into();
-    initial.compound_ex_skills = vec!["ex-attack".into()];
-    initial.recent_compound_ex_skills = vec!["ex-attack".into()];
-    let mut forage: resonance_content::foraging::Document =
-        retained.json(resonance_content::foraging::PATH)?;
+    initial.compound_ex_skills = vec![compound.clone()];
+    initial.recent_compound_ex_skills = vec![compound.clone()];
+    let mut forage = retained
+        .document::<resonance_content::foraging::Document>(resonance_content::foraging::PATH)?
+        .clone();
     forage
         .pools
-        .insert("lemon-grove".into(), vec!["lemon".into()]);
-    let field = forage.areas[0].fields[0].clone();
-    for area in &mut forage.areas {
-        area.fields.retain(|f| *f != field);
-    }
-    forage.areas.retain(|a| !a.fields.is_empty());
-    forage.areas.push(Area {
-        fields: vec![field.clone()],
-        pools: vec!["lemon-grove".into()],
-    });
+        .insert("lemon-grove".into(), vec![lemon.clone()]);
+    let field = forage.fields.keys().next().unwrap().clone();
+    forage
+        .fields
+        .insert(field.clone(), vec!["lemon-grove".into()]);
+    let berry = Key::<resonance_content::items::Entry>::new("items/wild-berry")?;
+    forage
+        .pools
+        .insert("berry-grove".into(), vec![berry.clone(), lemon.clone()]);
+    let second_field = forage
+        .fields
+        .keys()
+        .find(|key| *key != &field)
+        .unwrap()
+        .clone();
+    forage.fields.insert(
+        second_field.clone(),
+        vec!["lemon-grove".into(), "berry-grove".into()],
+    );
     let edits = tempfile::tempdir()?;
-    common::write_mod(edits.path(), resonance_content::ex_skills::PATH, &document)?;
     common::write_mod(
         edits.path(),
-        resonance_content::characters::PATH,
-        &characters,
+        &berry.entry_path(),
+        retained.catalogue()?.get(&lemon)?,
     )?;
+    common::write_mod(edits.path(), &strong_key.entry_path(), &strong)?;
+    common::write_mod(edits.path(), &compound.entry_path(), &skill)?;
+    common::write_mod(edits.path(), &lloyd.entry_path(), &character)?;
     common::write_mod(edits.path(), resonance_content::foraging::PATH, &forage)?;
-    let files = gameplay(
-        &Library::open(
-            &root,
-            &[Mod {
-                name: "EX edits".into(),
-                root: edits.path().into(),
-            }],
-        )?,
-        true,
-    )?;
+    let files = gameplay(&common::mod_library("EX edits", edits.path())?, true)?;
     let data = SessionData::load(&files)?;
     let menu = data.rules.as_ref().unwrap();
-    assert_eq!(menu.ex_skill_text()?.skills[&1].name, "Mighty");
-    for (character, index) in [(0, 0), (4, 4), (7, 0)] {
+    assert_eq!(menu.ex_skill_text()?.skills[&strong_key].name, "Mighty");
+    for character in [&lloyd, &sheena, &regal] {
         assert_eq!(
-            menu.ex_skills.characters[character].compounds[index].required,
-            [1, 5]
+            menu.ex_skills.characters[character].compounds[&compound].required,
+            [strong_key.clone(), dodge.clone()]
         );
     }
     let mut party = Party::new(&data, Default::default())?;
     for _ in 0..511 {
         party
-            .step_field_ex(&data, 0, &mut || panic!("early foraging draw"))
+            .step_field_ex(&data, &field, &mut || panic!("early foraging draw"))
             .map_err(anyhow::Error::msg)?;
     }
     party.validate(&data)?;
-    assert_eq!(party.members[0].active_compound_ex(&menu.ex_skills, 0), [0]);
-    assert_eq!(party.members[0].recent_compound_ex_skills, [0].into());
+    assert_eq!(
+        party.members[0].active_compound_ex(&menu.ex_skills),
+        [compound.clone()]
+    );
+    assert_eq!(
+        party.members[0].recent_compound_ex_skills,
+        [compound].into()
+    );
     assert_eq!(party.members[0].stats(menu).strength, 48);
-    let fields: resonance_content::library::Mappings =
-        files.json(resonance_content::library::FIELDS)?;
-    let id = fields.iter().find(|(_, name)| *name == field).unwrap().0;
-    party.formation = vec![7];
-    party.field_leader = 7;
-    party.members[6].ex_gems[0] = 2;
-    party.members[6].ex_skills[0] = 44;
+    party.formation = vec![presea.clone()];
+    party.field_leader = Some(presea.clone());
+    let index = party.member_index(&presea).map_err(anyhow::Error::msg)?;
+    party.members[index].ex_gems[0] = 2;
+    party.members[index].ex_skills[0] =
+        Some(common::original::<resonance_content::ex_skills::Skill>(44));
     let mut draws = 0;
     let found = party
-        .step_field_ex(&data, id, &mut || {
+        .step_field_ex(&data, &field, &mut || {
             draws += 1;
             0
         })
         .map_err(anyhow::Error::msg)?;
-    let items: resonance_content::items::Document = files.json(resonance_content::items::PATH)?;
-    let lemon = items
-        .mappings
-        .iter()
-        .find(|(_, name)| *name == "lemon")
-        .unwrap()
-        .0 as u16;
-    assert_eq!((draws, found), (1, Some(lemon)));
+    assert_eq!((draws, found), (1, Some(lemon.clone())));
+    // Two distinct draws select the pool and its item. The berry has no native selector.
+    for (steps, pool, item, expected) in [
+        (3583, 1, 0, &berry),
+        (511, 1, 1, &lemon),
+        (3583, 0, 1, &lemon),
+    ] {
+        for _ in 0..steps {
+            party
+                .step_field_ex(&data, &second_field, &mut || panic!("early foraging draw"))
+                .map_err(anyhow::Error::msg)?;
+        }
+        let mut draws = [pool, item].into_iter();
+        let found = party
+            .step_field_ex(&data, &second_field, &mut || {
+                draws.next().expect("extra draw")
+            })
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(found.as_ref(), Some(expected));
+        assert_eq!(draws.next(), None);
+    }
+    let mut gathered: Party = serde_json::from_slice(&serde_json::to_vec(&party)?)?;
+    gathered.recover(&data)?;
+    assert_eq!(gathered.items[&berry], 1);
+    assert!(gathered.found_items.contains(&berry));
     let mut saved: Party = serde_json::from_slice(&serde_json::to_vec(&Party::new(
         &original,
         Default::default(),
     )?)?)?;
     saved.bind_rules(&data);
     saved.validate(&data)?;
-    assert_eq!(saved.members[0].ex_skills, [0; 4]);
+    assert_eq!(saved.members[0].ex_skills, std::array::from_fn(|_| None));
     assert_eq!(
         SessionData::load(&retained)?
             .rules
             .unwrap()
             .ex_skill_text()?
-            .skills[&1]
+            .skills[&strong_key]
             .name,
         "Strong"
     );
