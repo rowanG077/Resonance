@@ -5,8 +5,11 @@ use super::{MenuAction, VISIBLE_PARTY};
 use anyhow::{Result, ensure};
 use resonance_content::{menu_data::MenuData, session::SessionData};
 use resonance_events::party::{Party, TechniqueShortcut};
+use symphonia_constants::ServiceCue;
+use symphonia_constants::{GlobalId, StoryStage};
+use symphonia_script::scenario::known_global_address;
 
-pub const UNLOCK_STORY: i32 = 1_403_000;
+pub const UNLOCK_STORY: i32 = StoryStage::UnisonAttackTutorialComplete.raw() as i32;
 pub const VISIBLE_TECHNIQUES: usize = 8;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -23,7 +26,7 @@ pub struct Unison {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Visit {
-    pub cue: Option<u16>,
+    pub cue: Option<ServiceCue>,
     pub changed: bool,
     pub closed: bool,
 }
@@ -42,14 +45,9 @@ impl<'a> Page<'a> {
         if self.state.character >= self.party_count() {
             return None;
         }
-        let member = usize::from(
-            self.party
-                .formation
-                .get(self.state.character)?
-                .checked_sub(1)?,
-        );
-        self.party.members.get(member)?;
-        Some(member)
+        self.party
+            .member_index(self.party.formation.get(self.state.character)?)
+            .ok()
     }
     pub fn techniques(self) -> Vec<u16> {
         let Some(member) = self.member_index() else {
@@ -57,38 +55,36 @@ impl<'a> Page<'a> {
         };
         self.session
             .characters
-            .get(member)
+            .get(&self.party.members[member].character)
             .into_iter()
-            .flat_map(|c| c.allowed_techniques.iter().copied())
+            .flat_map(|c| c.allowed_techniques.iter())
             .filter(|id| {
-                self.party.members[member].techniques.contains(id)
+                self.party.members[member].techniques.contains(*id)
                     && self
                         .data
                         .techniques
-                        .get(usize::from(*id))
+                        .get(*id)
                         .is_some_and(|t| t.unison_usable)
             })
+            .filter_map(|key| self.data.arte_ui_handle(key).ok())
             .collect()
     }
     pub fn selection(self) -> Option<TechniqueShortcut> {
         let character = self.member_index()?;
         let technique = if self.state.focus == Focus::List {
-            *self.techniques().get(self.state.row)?
+            self.data
+                .arte_ui_key(*self.techniques().get(self.state.row)?)?
+                .clone()
         } else {
-            self.party.members[character].unison_arte?
+            self.party.members[character].unison_arte.clone()?
         };
         Some(TechniqueShortcut {
-            character,
+            character: self.party.members[character].character.clone(),
             technique,
         })
     }
     pub fn character_name(self, member: usize) -> Option<&'a str> {
-        self.party
-            .members
-            .get(member)?
-            .name
-            .as_deref()
-            .or_else(|| self.data.initial_names.get(member).map(String::as_str))
+        self.party.members.get(member)?.display_name(self.data)
     }
 }
 impl Unison {
@@ -96,10 +92,9 @@ impl Unison {
         let count = party.formation.len().min(VISIBLE_PARTY);
         ensure!(
             count != 0
-                && party.members.len() == 9
                 && party.formation[..count]
                     .iter()
-                    .all(|id| (1..=9).contains(id)),
+                    .all(|id| party.member(id).is_some()),
             "invalid Unison formation"
         );
         Ok(Self {
@@ -153,7 +148,7 @@ impl Unison {
             } else {
                 visit.closed = true;
             }
-            visit.cue = Some(3);
+            visit.cue = Some(ServiceCue::Cancel);
             return Ok(visit);
         }
         if self.focus == Focus::Loadout {
@@ -161,11 +156,11 @@ impl Unison {
             match action {
                 MenuAction::Up | MenuAction::Left | MenuAction::PreviousTab => {
                     self.character = (self.character + count - 1) % count;
-                    visit.cue = Some(1);
+                    visit.cue = Some(ServiceCue::Navigate);
                 }
                 MenuAction::Down | MenuAction::Right | MenuAction::NextTab => {
                     self.character = (self.character + 1) % count;
-                    visit.cue = Some(1);
+                    visit.cue = Some(ServiceCue::Navigate);
                 }
                 MenuAction::Alternate => {
                     let member = self.page(party, session, data).member_index().unwrap();
@@ -177,22 +172,26 @@ impl Unison {
                         },
                     )?
                     .changed;
-                    visit.cue = Some(1);
+                    visit.cue = Some(ServiceCue::Navigate);
                 }
                 MenuAction::Confirm => {
                     let page = self.page(party, session, data);
                     let choices = page.techniques();
                     if choices.is_empty() {
-                        visit.cue = Some(4);
+                        visit.cue = Some(ServiceCue::Error);
                         return Ok(visit);
                     }
                     self.row = page
                         .selection()
-                        .and_then(|s| choices.iter().position(|&id| id == s.technique))
+                        .and_then(|s| {
+                            choices
+                                .iter()
+                                .position(|&id| data.arte_ui_key(id) == Some(&s.technique))
+                        })
                         .unwrap_or(0);
                     self.first = self.row.saturating_sub(VISIBLE_TECHNIQUES - 1);
                     self.focus = Focus::List;
-                    visit.cue = Some(1);
+                    visit.cue = Some(ServiceCue::Navigate);
                 }
                 _ => {}
             }
@@ -200,19 +199,22 @@ impl Unison {
         }
         if action == MenuAction::Confirm {
             let Some(selected) = self.page(party, session, data).selection() else {
-                visit.cue = Some(4);
+                visit.cue = Some(ServiceCue::Error);
                 return Ok(visit);
             };
+            let member = party
+                .member_index(&selected.character)
+                .map_err(anyhow::Error::msg)?;
             visit.changed = edit(
                 party,
                 Edit::Unison {
-                    member: selected.character,
+                    member,
                     technique: Some(selected.technique),
                 },
             )?
             .changed;
             self.focus = Focus::Loadout;
-            visit.cue = Some(2);
+            visit.cue = Some(ServiceCue::Confirm);
             return Ok(visit);
         }
         let count = self.page(party, session, data).techniques().len();
@@ -237,9 +239,9 @@ impl Unison {
             delta,
         );
         visit.cue = (before != (self.row, self.first)).then_some(if delta.unsigned_abs() > 1 {
-            38
+            ServiceCue::Page
         } else {
-            1
+            ServiceCue::Navigate
         });
         Ok(visit)
     }
@@ -256,7 +258,7 @@ impl super::Menu {
             && self.checkpoint.as_ref().is_some_and(|c| {
                 c.progress()
                     .script_globals
-                    .get(16)
+                    .get(usize::from(known_global_address(GlobalId::Story) / 4))
                     .is_some_and(|&story| story >= UNLOCK_STORY)
             })
     }
@@ -275,21 +277,21 @@ impl super::Menu {
         self.unison_page().selection()
     }
 
-    pub(super) fn open_unison(&mut self) -> Option<i16> {
+    pub(super) fn open_unison(&mut self) -> Option<ServiceCue> {
         self.resources.as_ref()?;
         match Unison::opening(self.unison.character, self.party()) {
             Ok(state) => {
                 self.unison = state;
                 self.entering = Some(super::Page::Unison);
-                Some(2)
+                Some(ServiceCue::Confirm)
             }
             Err(error) => {
                 self.notice = Some(error.to_string());
-                Some(4)
+                Some(ServiceCue::Error)
             }
         }
     }
-    pub(super) fn step_unison(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_unison(&mut self, input: Input) -> Option<ServiceCue> {
         let resources = self.resources.as_ref()?;
         let visit = self.unison.step(
             input,
@@ -305,11 +307,11 @@ impl super::Menu {
                     self.select_main(super::Page::Unison);
                     self.return_to_main();
                 }
-                visit.cue.map(|cue| cue as i16)
+                visit.cue
             }
             Err(error) => {
                 self.notice = Some(error.to_string());
-                Some(4)
+                Some(ServiceCue::Error)
             }
         }
     }
