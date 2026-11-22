@@ -1,15 +1,13 @@
 //! Session-screen dependencies discovered from current native scripts before
 //! field activation. No generated dependency list needs updating after an edit.
 use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    credits, diagnostics::Diagnostics, game_over, library::Snapshot, preparation,
-};
-use std::{collections::BTreeMap, sync::Arc};
+use resonance_content::{credits, diagnostics::Diagnostics, game_over, library::Snapshot};
+use std::{collections::BTreeSet, sync::Arc};
 use symphonia_script::{NativeCall, Program, scenario::calls};
 
-/// Immutable code belongs to the captured inputs which were inspected.
+/// Scripts whose session-screen dependencies were inspected before freezing.
 #[derive(Clone, Default)]
-pub struct Programs(BTreeMap<String, (Arc<[u8]>, Arc<Program>)>);
+pub struct Programs(BTreeSet<String>);
 impl Programs {
     /// Combine independently captured scripts from the same preparation.
     pub fn extend(&mut self, programs: Self) {
@@ -21,13 +19,11 @@ impl Programs {
         files: &resonance_content::prepared::Files,
         path: &str,
     ) -> Result<Arc<Program>> {
-        let bytes = files.read(path)?;
-        if let Some((captured, program)) = self.0.get(path)
-            && resonance_content::same_bytes(captured, &bytes)
-        {
-            return Ok(program.clone());
-        }
-        Ok(Arc::new(Program::decode(&bytes)?))
+        ensure!(
+            self.0.contains(path),
+            "session screens were not prepared for {path}"
+        );
+        resonance_content::scenario::program(files, path)
     }
 }
 
@@ -43,18 +39,16 @@ pub fn capture<'a>(
     let mut programs = Programs::default();
     let mut captured_credits = false;
     for path in scripts {
-        if programs.0.contains_key(path) {
+        if programs.0.contains(path) {
             continue;
         }
-        let (bytes, program, credits) = inspect(snapshot, path, cancelled)?;
+        let (_, credits) = inspect(snapshot, path, cancelled)?;
         if credits && !captured_credits {
             credits::document::capture(snapshot, cancelled)
                 .with_context(|| format!("credits requested by {path}"))?;
             captured_credits = true;
         }
-        programs
-            .0
-            .insert(path.to_owned(), (bytes, Arc::new(program)));
+        programs.0.insert(path.to_owned());
     }
     ensure!(!cancelled(), "session-screen preparation cancelled");
     Ok(programs)
@@ -68,26 +62,25 @@ pub fn capture_program(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Program> {
     game_over::document::capture(snapshot, diagnostics, cancelled)?;
-    let (_, program, credits) = inspect(snapshot, path, cancelled)?;
+    let (program, credits) = inspect(snapshot, path, cancelled)?;
     if credits {
         credits::document::capture(snapshot, cancelled)
             .with_context(|| format!("credits requested by {path}"))?;
     }
     ensure!(!cancelled(), "session-screen preparation cancelled");
-    Ok(program)
+    Ok((*program).clone())
 }
 fn inspect(
     snapshot: &mut Snapshot,
     path: &str,
     cancelled: &impl Fn() -> bool,
-) -> Result<(Arc<[u8]>, Program, bool)> {
+) -> Result<(Arc<Program>, bool)> {
     ensure!(!cancelled(), "session-screen preparation cancelled");
-    let bytes = snapshot.read(path, preparation::JSON_LIMIT)?;
-    let (program, calls) = calls::program_arguments(&bytes, NativeCall::ConfigureSession, 2)
+    let prepared = resonance_content::scenario::capture_prepared(snapshot, path, cancelled)?;
+    let calls = calls::decoded_arguments(&prepared.analysis, NativeCall::ConfigureSession)
         .with_context(|| format!("discover session screens in {path}"))?;
     Ok((
-        bytes,
-        program,
+        prepared.program.clone(),
         calls
             .values()
             .any(|args| args[0].is_none_or(|setting| setting == 18)),
