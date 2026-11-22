@@ -1,6 +1,7 @@
 use super::*;
-use resonance_content::menu_data::{MealEffect, MenuData, RECIPE_COUNT, RECIPE_ROWS};
+use resonance_content::menu_data::{MealEffect, MenuData, RECIPE_ROWS};
 use resonance_events::party::{CookingError, Meal};
+use symphonia_constants::ServiceCue;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -15,12 +16,18 @@ pub enum Content {
     Notice(Notice),
 }
 impl Content {
-    pub fn text(&self, data: &MenuData, recipe: u8) -> anyhow::Result<(String, Vec<String>)> {
+    pub fn text(
+        &self,
+        data: &MenuData,
+        recipe: Option<&resonance_content::cooking::Key>,
+    ) -> anyhow::Result<(String, Vec<String>)> {
         let captions = data.cooking_text()?;
         match self {
             Self::Notice(notice) => Ok((captions.label(notice.label())?.into(), vec![])),
             Self::Meal(meal) => {
-                let name = &captions.recipe(usize::from(recipe))?.name;
+                let name = &captions
+                    .recipe(recipe.context("meal popup has no selected recipe")?)?
+                    .name;
                 let title = format!(
                     "{}{}{}",
                     captions.label("result_join")?,
@@ -81,7 +88,7 @@ pub struct Cooking {
     pub recipe: usize,
     pub first: usize,
     pub scroll: i8,
-    pub description_previous: usize,
+    pub description_previous: Option<resonance_content::cooking::Key>,
     pub description_fade: u8,
     /// The outgoing recipe is drawn before the fade counter advances.
     pub description_opacity: u8,
@@ -123,33 +130,50 @@ impl Cooking {
     }
 }
 impl Menu {
+    pub fn cooking_recipes(&self) -> Vec<resonance_content::cooking::Key> {
+        let Some(resources) = &self.resources else {
+            return vec![];
+        };
+        let mut rows: Vec<_> = resources.data.cooking.recipes.iter().collect();
+        rows.sort_by_key(|(key, recipe)| (recipe.order, *key));
+        rows.into_iter().map(|(key, _)| key.clone()).collect()
+    }
     pub(super) fn open_cooking(&mut self) {
+        let recipes = self.cooking_recipes();
         let party = &mut self.checkpoint.as_mut().unwrap().progress_mut().party;
-        if !party.formation.contains(&(party.cooking.chef + 1)) {
-            party.cooking.chef = party.formation[0] - 1;
+        if !party.formation.contains(&party.cooking.chef) {
+            party.cooking.chef = party.formation[0].clone();
             self.party_changed = true;
         }
         self.cooking = Cooking {
             transition: super::Transition::opening(),
             choose_recipe: self.cooking.choose_recipe,
-            recipe: usize::from(party.cooking.recipe),
+            recipe: recipes
+                .iter()
+                .position(|key| Some(key) == party.cooking.recipe.as_ref())
+                .unwrap_or(0),
             description_fade: DESCRIPTION_FADE_START,
             ..Default::default()
         };
         self.entering = Some(Page::Cooking);
     }
-    pub fn cooking_selection(&self) -> (usize, usize) {
+    pub fn cooking_selection(
+        &self,
+    ) -> (
+        resonance_content::characters::Key,
+        Option<resonance_content::cooking::Key>,
+    ) {
         let party = self.party();
         (
             if self.cooking.focus == Focus::Cooks {
-                usize::from(party.formation[self.cooking.chef_slot] - 1)
+                party.formation[self.cooking.chef_slot].clone()
             } else {
-                usize::from(party.cooking.chef)
+                party.cooking.chef.clone()
             },
             if self.cooking.focus == Focus::Recipes {
-                self.cooking.recipe
+                self.cooking_recipes().get(self.cooking.recipe).cloned()
             } else {
-                usize::from(party.cooking.recipe)
+                party.cooking.recipe.clone()
             },
         )
     }
@@ -164,7 +188,7 @@ impl Menu {
         self.cooking.description_opacity =
             255 - fade_description(&mut self.cooking.description_fade, changed);
     }
-    pub(super) fn step_cooking(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_cooking(&mut self, input: Input) -> Option<ServiceCue> {
         let state = &mut self.cooking;
         state.scroll = (state.scroll + state.scroll.signum()) % 5;
         if state.transition.animating() || state.scroll != 0 {
@@ -174,7 +198,7 @@ impl Menu {
         self.cooking.fade();
         cue
     }
-    fn cooking_input(&mut self, input: Input) -> Option<i16> {
+    fn cooking_input(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [left, right, up, down] = [Left, Right, Up, Down].map(|action| input == Some(action));
         if let Some(popup) = &mut self.cooking.popup
@@ -182,7 +206,7 @@ impl Menu {
         {
             if matches!(input, Some(Confirm | Cancel)) {
                 popup.active = false;
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             }
             return None;
         }
@@ -192,9 +216,9 @@ impl Menu {
             let (content, cue) = match progress.cook(data) {
                 Ok(meal) => {
                     self.party_changed = true;
-                    (Content::Meal(meal), 2)
+                    (Content::Meal(meal), ServiceCue::Confirm)
                 }
-                Err(CookingError::UnavailableCook) => return Some(4),
+                Err(CookingError::UnavailableCook) => return Some(ServiceCue::Error),
                 Err(error) => (
                     Content::Notice(match error {
                         CookingError::Full => Notice::Full,
@@ -202,12 +226,14 @@ impl Menu {
                         CookingError::UnknownRecipe => Notice::UnknownRecipe,
                         CookingError::UnavailableCook => unreachable!(),
                     }),
-                    4,
+                    ServiceCue::Error,
                 ),
             };
             self.cooking.show(content);
             return Some(cue);
         }
+        let recipes = self.cooking_recipes();
+        let count = recipes.len();
         let state = &mut self.cooking;
         let progress = self.checkpoint.as_mut().unwrap().progress_mut();
         let party = &mut progress.party;
@@ -218,7 +244,7 @@ impl Menu {
             } else {
                 state.focus = Focus::Header;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         match state.focus {
             Focus::Header => {
@@ -228,7 +254,10 @@ impl Menu {
                     } else {
                         Focus::Cooks
                     };
-                    state.recipe = usize::from(party.cooking.recipe);
+                    state.recipe = recipes
+                        .iter()
+                        .position(|key| Some(key) == party.cooking.recipe.as_ref())
+                        .unwrap_or(0);
                     state.first = state
                         .first
                         .min(state.recipe / 2 * 2)
@@ -236,21 +265,21 @@ impl Menu {
                     state.chef_slot = party
                         .formation
                         .iter()
-                        .position(|&id| id == party.cooking.chef + 1)
+                        .position(|key| key == &party.cooking.chef)
                         .unwrap();
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if up || down {
                     state.choose_recipe = !state.choose_recipe;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
             }
             Focus::Cooks => {
                 if input == Some(Confirm) {
-                    party.cooking.chef = party.formation[state.chef_slot] - 1;
+                    party.cooking.chef = party.formation[state.chef_slot].clone();
                     self.party_changed = true;
                     state.focus = Focus::Header;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 let old = state.chef_slot;
                 let step = if up || down { 4 } else { 1 };
@@ -259,18 +288,21 @@ impl Menu {
                 } else if (right || down) && old + step < party.formation.len() {
                     state.chef_slot = old + step;
                 }
-                return (state.chef_slot != old).then_some(1);
+                return (state.chef_slot != old).then_some(ServiceCue::Navigate);
             }
             Focus::Recipes => {
                 if input == Some(Confirm) {
-                    if !party.cooking.knows(state.recipe as u8) {
+                    let Some(recipe) = recipes.get(state.recipe) else {
+                        return Some(ServiceCue::Error);
+                    };
+                    if !party.cooking.knows(recipe) {
                         state.show(Content::Notice(Notice::UnknownRecipe));
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
-                    party.cooking.recipe = state.recipe as u8;
+                    party.cooking.recipe = Some(recipe.clone());
                     self.party_changed = true;
                     state.focus = Focus::Header;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 let old = state.recipe;
                 if matches!(input, Some(PreviousTab | PageUp)) {
@@ -278,16 +310,16 @@ impl Menu {
                     state.first -= step;
                     state.recipe -= step;
                 } else if matches!(input, Some(NextTab | PageDown)) {
-                    if state.first + RECIPE_ROWS < RECIPE_COUNT {
+                    if state.first + RECIPE_ROWS < count {
                         state.first += RECIPE_ROWS;
-                        state.recipe = (old + RECIPE_ROWS).min(RECIPE_COUNT - 1);
+                        state.recipe = (old + RECIPE_ROWS).min(count.saturating_sub(1));
                     }
                 } else {
                     let first = state.first;
                     let step = if up || down { 2 } else { 1 };
                     if left || up {
                         state.recipe = old.checked_sub(step).unwrap_or(old);
-                    } else if (right || down) && old + step < RECIPE_COUNT {
+                    } else if (right || down) && old + step < count {
                         state.recipe = old + step;
                     }
                     state.first = state
@@ -298,9 +330,9 @@ impl Menu {
                 }
                 return (state.recipe != old).then_some(
                     if matches!(input, Some(PreviousTab | NextTab | PageUp | PageDown)) {
-                        38
+                        ServiceCue::Page
                     } else {
-                        1
+                        ServiceCue::Navigate
                     },
                 );
             }
